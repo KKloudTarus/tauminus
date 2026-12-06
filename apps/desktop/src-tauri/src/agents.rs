@@ -240,12 +240,6 @@ impl HelperLocator for NoHelperKnown {
     }
 }
 
-/// A launch key a restore verified, and the events the journal reader kept for it.
-pub(crate) struct Verified {
-    token: LaunchToken,
-    early: Vec<tauminus_app::ports::Replay>,
-}
-
 /// The tasks one host has: its process check and its journal reader.
 #[derive(Default)]
 pub(crate) struct Feeds {
@@ -323,14 +317,14 @@ impl AgentsState {
         launches: &[tauminus_app::PaneLaunch],
         cli: Option<AgentCli>,
     ) {
-        let Some(verified) = self.verify(key, marker, launches) else {
+        if !self.verify(key, marker, launches) {
             return;
-        };
+        }
         let status = self.track_host(hosts, links, &key.host).await;
         let lost = status
             .as_ref()
             .is_some_and(|status| status.borrow().is_lost());
-        self.adopt(key, marker, launches, cli, lost, &verified);
+        self.adopt(key, marker, launches, cli, lost);
         // The host's helper is looked for, which can take as long as the host
         // takes to answer, after the row and its key exist: the terminal that is
         // being attached does not wait for it.
@@ -363,10 +357,20 @@ impl AgentsState {
         key: &SessionKey,
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
-    ) -> Option<Verified> {
-        let (token, _pane) = self.discovery_identity(key, marker, launches)?;
-        let early = self.sources.watched.watch_and_take(&key.host, &token);
-        Some(Verified { token, early })
+    ) -> bool {
+        let Some((token, _pane)) = self.discovery_identity(key, marker, launches) else {
+            return false;
+        };
+        // The key goes in and the retained history goes to the use case in one step
+        // (under the set's lock): the history is the front of the key's queue, and
+        // every live line of the key, which can only come after, is behind it. The
+        // row, when it is made, takes the whole queue in order, under one lock.
+        self.sources
+            .watched
+            .watch_and_hand(&key.host, &token, |early| {
+                self.sessions.replay(&key.host, &token, early);
+            });
+        true
     }
 
     /// The second step: the row, from the link state as it was read (`lost`), and
@@ -378,7 +382,6 @@ impl AgentsState {
         launches: &[tauminus_app::PaneLaunch],
         cli: Option<AgentCli>,
         lost: bool,
-        verified: &Verified,
     ) {
         // A row made while the link is down is stale at once. The host's own loss
         // is the link watcher's to set (it is the one writer of it, so the order of
@@ -387,8 +390,6 @@ impl AgentsState {
         if self.discover(key, marker, launches, cli) && lost {
             self.sessions.mark_stale(key);
         }
-        self.sessions
-            .replay(&key.host, &verified.token, verified.early.clone());
     }
 
     /// Makes the bare row of the restart discovery, if it applies: see

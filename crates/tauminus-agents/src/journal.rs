@@ -153,17 +153,35 @@ impl Watched {
     /// first.
     #[must_use]
     pub fn watch_and_take(&self, host: &HostRef, agent: &LaunchToken) -> Vec<Replay> {
+        let mut taken = Vec::new();
+        self.watch_and_hand(host, agent, |items| taken = items);
+        taken
+    }
+
+    /// As [`Self::watch_and_take`], and `hand` runs with what was kept before the
+    /// lock is let go. A line of `agent` is accepted (and so passed on to the use
+    /// case) only after the key is watched, and the decision for each line is made
+    /// under this same lock: what `hand` does with the retained events is done
+    /// before any live line of the key can reach the use case, so whatever `hand`
+    /// puts in front of the use case's own queue for the key is ahead of every live
+    /// line. `hand` must not wait, and must not take this lock.
+    pub fn watch_and_hand(
+        &self,
+        host: &HostRef,
+        agent: &LaunchToken,
+        hand: impl FnOnce(Vec<Replay>),
+    ) {
         let mut state = self.state();
         state.keys.insert(agent.clone());
-        let Some(kept) = state.kept.remove(&(host.clone(), agent.clone())) else {
-            return Vec::new();
-        };
-        let mut taken = Vec::with_capacity(kept.items.len() + 1);
-        if kept.lost {
-            taken.push(Replay::Gap);
+        let mut taken = Vec::new();
+        if let Some(kept) = state.kept.remove(&(host.clone(), agent.clone())) {
+            taken.reserve(kept.items.len() + 1);
+            if kept.lost {
+                taken.push(Replay::Gap);
+            }
+            taken.extend(kept.items);
         }
-        taken.extend(kept.items);
-        taken
+        hand(taken);
     }
 
     pub fn forget(&self, agent: &LaunchToken) {

@@ -8,7 +8,10 @@
 //! against a reference that is written from the rules and shares no code with
 //! them.
 //!
-//! The row model has the events of a restart: the restore of the session, the
+//! The row model has the events of a restart: the three steps of the restore of
+//! the session (the key is watched and its retained history handed over, the host's
+//! link is followed, the row is made), each of which a live journal line or a link
+//! event can come between, the
 //! link going down and coming up, the link watcher's first pass, a hook line of
 //! the restored agent, a verified break of the journal, the retry of the start,
 //! a pane stream that enrols, and a PTY that registers. The invariants:
@@ -16,7 +19,10 @@
 //! - (a) the row is stale exactly while the link is down or evidence was lost
 //!   since its last good event;
 //! - (b) a hook line of a verified key is never dropped without a trace: it is
-//!   applied, or kept for the row that will exist;
+//!   applied, or kept for the row that will exist, and the row ends in what the
+//!   newest line that reached it says, never in an older state (the lines and
+//!   the breaks of a key are one list in arrival order, whichever step of the
+//!   restore each came during);
 //! - (d) the CLI, once known, is in the row and in its screen worker;
 //! - (e) the row's stream is only ever the pane-bound stream that enrolled.
 //!
@@ -160,32 +166,44 @@ impl tauminus_app::ports::Terminator for Nothing {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ev {
-    Restore,
+    /// The first step of a restore: the key is watched and what the reader kept for
+    /// it goes to the use case's queue for the key.
+    Register,
+    /// The second: the host's link is followed, which is awaited.
+    Track,
+    /// The third: the row is made, with the queue applied in order.
+    Insert,
     LinkDown,
     LinkUp,
     WatcherRuns,
-    BLine,
+    /// A hook line of B that says it waits for a permission.
+    BPerm,
+    /// A hook line of B that says it works.
+    BWork,
     Break,
     StartRetry,
     PaneEnrols,
     PtyRegisters,
 }
 
-const CORE: [Ev; 6] = [
-    Ev::Restore,
+const CORE: [Ev; 9] = [
+    Ev::Register,
+    Ev::Track,
+    Ev::Insert,
     Ev::LinkDown,
     Ev::LinkUp,
     Ev::WatcherRuns,
-    Ev::BLine,
+    Ev::BPerm,
+    Ev::BWork,
     Ev::Break,
 ];
 
 const WITH_SESSIONS: [Ev; 9] = [
-    Ev::Restore,
+    Ev::Register,
+    Ev::Track,
+    Ev::Insert,
     Ev::LinkDown,
-    Ev::LinkUp,
-    Ev::WatcherRuns,
-    Ev::BLine,
+    Ev::BPerm,
     Ev::Break,
     Ev::StartRetry,
     Ev::PaneEnrols,
@@ -194,7 +212,8 @@ const WITH_SESSIONS: [Ev; 9] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tok {
-    Line,
+    /// A line, and whether it says the agent waits.
+    Line(bool),
     Break,
 }
 
@@ -214,9 +233,14 @@ struct Reference {
         reason = "not registered, registered and not run, or what its last pass saw"
     )]
     watcher: Option<Option<bool>>,
+    /// The first step of a restore is done, and the second, and the row exists.
+    registered: bool,
+    tracked: bool,
     restored: bool,
     cli: Option<AgentCli>,
     applied: bool,
+    /// What the newest line applied says: the agent waits.
+    waiting: bool,
     stale_evidence: bool,
     gap: bool,
     pending: Vec<Tok>,
@@ -348,35 +372,44 @@ impl Run {
     async fn apply(&mut self, event: Ev, cli: Option<AgentCli>) {
         let launch = Self::launch();
         match event {
-            Ev::Restore => {
-                let Some(verified) =
+            Ev::Register => {
+                assert!(
                     self.state
-                        .verify(&key_b(), Some(&token_b()), std::slice::from_ref(&launch))
-                else {
-                    panic!("the identity of B is verified");
-                };
+                        .verify(&key_b(), Some(&token_b()), std::slice::from_ref(&launch)),
+                    "the identity of B is verified"
+                );
+                self.reference.registered = true;
+            }
+            Ev::Track => {
+                if self.reference.registered && self.reference.watcher.is_none() {
+                    self.reference.watcher = Some(None);
+                    self.reference.tracked = true;
+                }
+            }
+            Ev::Insert => {
+                if !self.reference.tracked || self.reference.restored {
+                    return;
+                }
                 let down = self.reference.down;
                 self.state
-                    .adopt(&key_b(), Some(&token_b()), &[launch], cli, down, &verified);
+                    .adopt(&key_b(), Some(&token_b()), &[launch], cli, down);
                 let reference = &mut self.reference;
-                if reference.watcher.is_none() {
-                    reference.watcher = Some(None);
+                reference.restored = true;
+                reference.cli = cli;
+                // The row is stale at once; the host is marked by the watcher.
+                if down {
+                    reference.stale_evidence = true;
                 }
-                if !reference.restored {
-                    reference.restored = true;
-                    reference.cli = cli;
-                    // The row is stale at once; the host is marked by the watcher.
-                    if down {
-                        reference.stale_evidence = true;
-                    }
-                    for token in std::mem::take(&mut reference.pending) {
-                        match token {
-                            Tok::Line => {
-                                reference.applied = true;
-                                reference.lines_after_restore_clear();
-                            }
-                            Tok::Break => reference.gap = true,
+                // The queue of the key, in arrival order: what the reader kept, then
+                // what came after the key was watched.
+                for token in std::mem::take(&mut reference.pending) {
+                    match token {
+                        Tok::Line(waiting) => {
+                            reference.applied = true;
+                            reference.waiting = waiting;
+                            reference.lines_after_restore_clear();
                         }
+                        Tok::Break => reference.gap = true,
                     }
                 }
             }
@@ -390,10 +423,16 @@ impl Run {
                     self.watcher_pass();
                 }
             }
-            Ev::BLine => {
+            Ev::BPerm | Ev::BWork => {
+                let waiting = event == Ev::BPerm;
                 self.seq += 1;
+                let name = if waiting {
+                    "PermissionRequest"
+                } else {
+                    "UserPromptSubmit"
+                };
                 let line = format!(
-                    "{{\"agent\":\"{}\",\"seq\":{},\"ms\":5,\"event\":\"PermissionRequest\"}}\n",
+                    "{{\"agent\":\"{}\",\"seq\":{},\"ms\":5,\"event\":\"{name}\"}}\n",
                     token_b(),
                     self.seq
                 );
@@ -402,9 +441,10 @@ impl Run {
                 let reference = &mut self.reference;
                 if reference.restored {
                     reference.applied = true;
+                    reference.waiting = waiting;
                     reference.lines_after_restore_clear();
                 } else {
-                    reference.pending.push(Tok::Line);
+                    reference.pending.push(Tok::Line(waiting));
                 }
             }
             Ev::Break => {
@@ -418,7 +458,7 @@ impl Run {
                 let reference = &mut self.reference;
                 if reference.restored {
                     reference.gap = true;
-                } else if reference.pending.last() == Some(&Tok::Line) {
+                } else if matches!(reference.pending.last(), Some(Tok::Line(_))) {
                     reference.pending.push(Tok::Break);
                 }
             }
@@ -518,10 +558,11 @@ impl Run {
             return Err("(a) fresh while the link is down".into());
         }
         // (b) every line of the verified key reached the row.
-        let expected = if reference.applied {
-            Activity::NeedsInput
-        } else {
-            Activity::Unknown
+        // (b) and the order: the row says what the newest line says.
+        let expected = match (reference.applied, reference.waiting) {
+            (false, _) => Activity::Unknown,
+            (true, true) => Activity::NeedsInput,
+            (true, false) => Activity::Working,
         };
         if row.state.activity() != expected {
             return Err(format!(
@@ -593,12 +634,20 @@ fn explore(events: &[Ev], depth: usize, cli: Option<AgentCli>) -> usize {
                 for event in &sequence {
                     run.apply(*event, cli).await;
                 }
-                // The watcher's first pass is a task that runs soon after the
-                // restore: the checks are of the state after it has.
-                if run.reference.watcher == Some(None) {
-                    run.apply(Ev::WatcherRuns, cli).await;
+                // A restore that stopped part way makes no row.
+                let early = if run.reference.restored {
+                    Ok(())
+                } else {
+                    run.check(cli)
+                };
+                // Then the restore is finished, whatever step it stopped at, and
+                // the watcher's first pass (a task that runs soon after it is
+                // registered) has run: the checks are of that state, whatever
+                // happened between the steps.
+                for event in [Ev::Register, Ev::Track, Ev::Insert, Ev::WatcherRuns] {
+                    run.apply(event, cli).await;
                 }
-                let verdict = run.check(cli);
+                let verdict = early.and_then(|()| run.check(cli));
                 run.finish().await;
                 if let Err(why) = verdict {
                     panic!("{sequence:?} with cli {cli:?}: {why}");
@@ -613,10 +662,9 @@ fn explore(events: &[Ev], depth: usize, cli: Option<AgentCli>) -> usize {
 #[test]
 fn every_ordering_of_the_restore_the_link_and_the_journal_keeps_the_rules() {
     let mut count = 0;
-    for cli in [None, Some(AgentCli::Codex)] {
-        count += explore(&CORE, 5, cli);
-    }
-    assert!(count > 15_000, "{count}");
+    // The CLI does not matter to what the journal and the link do to a row.
+    count += explore(&CORE, 5, None);
+    assert!(count > 60_000, "{count}");
 }
 
 #[test]

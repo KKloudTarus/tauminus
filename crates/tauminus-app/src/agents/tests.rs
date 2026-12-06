@@ -2851,3 +2851,96 @@ mod restore_and_link {
         watcher.abort();
     }
 }
+
+/// The retained history of a key (what the journal reader kept before the key was
+/// watched) goes to the use case first, and every live line of the key after it:
+/// the row, when it is made, takes them as one list in arrival order. A restart
+/// marker in the history must not reset the baseline after a newer line was
+/// applied.
+mod retained_then_live {
+    use super::*;
+
+    const PERMISSION: HookReport = HookReport::NeedsInput(Some(InputKind::Permission));
+
+    fn evidence(seq: u64, report: HookReport) -> Replay {
+        Replay::Evidence(Evidence::Hook(
+            Stamp {
+                seq,
+                at: HostTime(seq),
+            },
+            report,
+        ))
+    }
+
+    /// `retained`, then `live` (items of the journal, held for the row), then the
+    /// row: what its activity is.
+    fn activity_after(retained: Vec<Replay>, live: Vec<JournalItem>) -> Activity {
+        let world = world();
+        let web = host("web");
+        let key = key_on(&web, 1);
+        world.agents.replay(&web, &token(1), retained);
+        for item in live {
+            world.agents.journal(&web, item);
+        }
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        row(&world.agents, &key).state.activity()
+    }
+
+    /// The case of the review: [restart, older Working], and a permission request
+    /// that comes while the restore is between taking the history and making the
+    /// row.
+    #[test]
+    fn a_live_permission_after_a_retained_restart_and_an_older_working_line_wins() {
+        let activity = activity_after(
+            vec![Replay::Restarted, evidence(5, HookReport::Working)],
+            vec![hook(1, 6, PERMISSION)],
+        );
+        assert_eq!(activity, Activity::NeedsInput);
+    }
+
+    #[test]
+    fn the_newest_of_the_retained_and_the_live_lines_is_what_the_row_says() {
+        use crate::ports::JournalItem::Restarted;
+        // Two live lines: the newer one wins, whichever it says.
+        assert_eq!(
+            activity_after(
+                vec![evidence(3000, HookReport::Working), Replay::Restarted],
+                vec![hook(1, 2, PERMISSION), hook(1, 3, HookReport::Working)],
+            ),
+            Activity::Working
+        );
+        assert_eq!(
+            activity_after(
+                vec![evidence(3000, HookReport::Working)],
+                vec![
+                    hook(1, 3001, HookReport::Working),
+                    hook(1, 3002, PERMISSION)
+                ],
+            ),
+            Activity::NeedsInput
+        );
+        // A restart that comes live while the row is not made yet: the line after
+        // it is a baseline of its own, and it is newer than the history.
+        assert_eq!(
+            activity_after(
+                vec![evidence(3000, HookReport::Working)],
+                vec![Restarted, hook(1, 2, PERMISSION)],
+            ),
+            Activity::NeedsInput
+        );
+        // Nothing retained: the live lines alone.
+        assert_eq!(
+            activity_after(Vec::new(), vec![hook(1, 1, PERMISSION)]),
+            Activity::NeedsInput
+        );
+        // The history alone, with a restart in it that no line follows: the row
+        // keeps what the line before it said, and says the break lost events.
+        assert_eq!(
+            activity_after(vec![evidence(7, PERMISSION), Replay::Restarted], Vec::new()),
+            Activity::NeedsInput
+        );
+    }
+}

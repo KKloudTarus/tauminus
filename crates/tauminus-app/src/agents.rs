@@ -964,7 +964,7 @@ impl AgentSessions {
         pane: LaunchPane,
         cli: Option<AgentCli>,
     ) -> Result<(), AgentError> {
-        self.insert(
+        self.insert_with(
             key,
             Record {
                 agent: Some(agent),
@@ -972,14 +972,15 @@ impl AgentSessions {
                 cli,
                 project: None,
                 folder: None,
-                // After a restart the launch's numbers are far on: its first hook
-                // report is the baseline, once.
-                state: AgentState::discovered(HostTime::default()).resync_hook(),
+                state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
                 conversation: None,
             },
             false,
+            // After a restart the launch's numbers are far on: its first hook report
+            // is the baseline, once.
+            true,
         )
         .map(drop)
     }
@@ -989,8 +990,22 @@ impl AgentSessions {
     fn insert(
         &self,
         key: SessionKey,
+        record: Record,
+        launched: bool,
+    ) -> Result<SessionKey, AgentError> {
+        self.insert_with(key, record, launched, false)
+    }
+
+    /// As [`Self::insert`]; `resync`: the row is made from a launch that ran for
+    /// long (a restart found it), so its numbers are far on and its first hook
+    /// line is its baseline, whatever the number. The row's state is made here, so
+    /// the baseline is set here, before any line held for it is applied.
+    fn insert_with(
+        &self,
+        key: SessionKey,
         mut record: Record,
         launched: bool,
+        resync: bool,
     ) -> Result<SessionKey, AgentError> {
         let mut book = self.book();
         // A start (or the runtime's adoption of an unconfirmed one) of a launch the
@@ -1080,6 +1095,9 @@ impl AgentSessions {
         } else {
             AgentState::discovered(at)
         };
+        if resync {
+            record.state = record.state.resync_hook();
+        }
         // The invariant of staleness: a row is stale if its host's link was
         // down when the row was made or has been down since, and it stays so
         // until evidence says otherwise. The link is read here, under the

@@ -3401,16 +3401,13 @@ mod runtime {
         // The restore of the session, as `restore` does it but for the host's
         // link, which is not under test here: with no watcher and no host monitor
         // nothing marks the host lost or ends a loss while the test runs.
-        let verified = state
-            .verify(&key, Some(&agent), std::slice::from_ref(&launch))
-            .unwrap();
+        assert!(state.verify(&key, Some(&agent), std::slice::from_ref(&launch)));
         state.adopt(
             &key,
             Some(&agent),
             std::slice::from_ref(&launch),
             Some(AgentCli::ClaudeCode),
             false,
-            &verified,
         );
         let row = state.sessions.rows().remove(0);
         assert_eq!(row.cli, Some(AgentCli::ClaudeCode));
@@ -3490,6 +3487,98 @@ mod runtime {
             "{refused}"
         );
         assert!(tmux.keys.lock().unwrap().is_empty());
+    }
+
+    /// The review's case: B's retained history is [Working at 3000, a verified
+    /// restart, Working at 5], and a permission request of B comes live while the
+    /// restore is between watching the key (which hands the history over) and making
+    /// the row. The history and the live line are one list in arrival order: the row
+    /// ends in needs-input, as the newest line says. The interleaving is the restore's
+    /// own steps, with the real reader and the fake host's journal between them: A's
+    /// line, sent after B's, shows when the reader has passed B's.
+    #[test]
+    fn a_live_permission_between_the_restore_steps_follows_the_retained_restart_and_older_line() {
+        use tauminus_app::ports::TerminalEvent;
+        use tauminus_domain::agent_status::Activity;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        hosts.host.install_helper();
+        let feed = hosts.host.next_journal();
+        let (app, _scratch, _tmux, _events) = app_over("agent-restore-retained-live", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let hosts_state = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let key = |id: &str| {
+            SessionKey::new(
+                web.clone(),
+                RuntimeInstance::tmux(4242, 1_700_000_000),
+                RuntimeId::parse(id).unwrap(),
+            )
+        };
+        let token = |byte: u8| LaunchToken::from_bytes([byte; 16]);
+        let launch = |key: &SessionKey, byte: u8| tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: token(byte),
+            pane: launch_pane(u32::from(byte) * 10),
+        };
+        let line = |agent: u8, seq: u64, event: &str| {
+            format!(
+                "{{\"agent\":\"{}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n",
+                token(agent)
+            )
+        };
+        let send = |text: String| {
+            feed.try_send(TerminalEvent::Output(text.into_bytes()))
+                .unwrap();
+        };
+        let (key_a, key_b) = (key("$71"), key("$72"));
+        // A is restored first: its reader runs, and passes B's events unwatched.
+        let launch_a = launch(&key_a, 71);
+        tauri::async_runtime::block_on(state.restore(
+            &hosts_state,
+            &links,
+            &key_a,
+            Some(&token(71)),
+            std::slice::from_ref(&launch_a),
+            None,
+        ));
+        tauri::async_runtime::block_on(row_where(&state.sessions, |row| row.tracking.hooks));
+        send(format!(
+            "{{\"start\":\"continue\"}}\n{{\"generation\":1,\"created_ms\":1}}\n{}{}{}{}",
+            line(72, 3000, "UserPromptSubmit"),
+            "{\"start\":\"restart\"}\n{\"generation\":2,\"created_ms\":2}\n",
+            line(72, 5, "UserPromptSubmit"),
+            line(71, 1, "SessionStart"),
+        ));
+        let on_a = |activity: Activity| {
+            tauri::async_runtime::block_on(row_where(&state.sessions, |row| {
+                row.key == key_a && row.state.activity() == activity
+            }));
+        };
+        on_a(Activity::Idle);
+
+        // B's restore, step one: the key is watched and the history handed over.
+        let launch_b = launch(&key_b, 72);
+        assert!(state.verify(&key_b, Some(&token(72)), std::slice::from_ref(&launch_b)));
+        // A permission request of B arrives before the row is made. A's next line
+        // comes after it in the journal, so A shows it when B's has been passed on.
+        send(line(72, 6, "PermissionRequest"));
+        send(line(71, 2, "UserPromptSubmit"));
+        on_a(Activity::Working);
+        assert!(
+            state.sessions.rows().iter().all(|row| row.key != key_b),
+            "no row yet"
+        );
+        // Steps two and three: the row, with the history and the live line in order.
+        state.adopt(&key_b, Some(&token(72)), &[launch_b], None, false);
+        let row = state
+            .sessions
+            .rows()
+            .into_iter()
+            .find(|row| row.key == key_b)
+            .unwrap();
+        assert_eq!(row.state.activity(), Activity::NeedsInput);
     }
 
     /// A reader that already runs for agent A passes the events of agent B before
