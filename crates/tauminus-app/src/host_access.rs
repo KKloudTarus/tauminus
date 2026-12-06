@@ -2842,7 +2842,6 @@ mod journal_scan;
 mod tmux_scan;
 pub(crate) use herdr_cli::{
     HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command,
-    message as herdr_message,
 };
 pub(crate) use tmux_scan::{
     Attach, Guarded, attach_acknowledgement, attach_refusal, check_create_request,

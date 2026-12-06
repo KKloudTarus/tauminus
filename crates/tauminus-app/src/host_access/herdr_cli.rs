@@ -23,31 +23,33 @@
 //! A host with neither binary prints `#absent` and nothing else.
 //!
 //! The JSON read here follows herdr-core's v0.1.22 `OpenRPC` schema
-//! (`StatusResult`, `ListResult`, `Terminal`) and `cli.rs` ("JSON when piped
-//! or `--json`"). It was not recorded from a running core (ADR 0044,
-//! unverified item 3), so the reader asks only for the fields the schema
-//! marks required and that the check needs.
+//! (`StatusResult`, `Terminal`) and `cli.rs` ("JSON when piped or
+//! `--json`"). `hc ls` prints short rows without `created_ms`
+//! (`cli/output.rs`), so a Rescan reads its one terminal with `hc get`, which
+//! prints the whole `terminal.get` result. It was not recorded from a running
+//! core (ADR 0044, unverified item 3), so the reader asks only for the fields
+//! the schema marks required and that the check needs.
 
 use serde::Deserialize;
 use tauminus_domain::{RuntimeId, RuntimeInstance, shown_text};
 
-use crate::tmux::herdr::HerdrError;
+use crate::tmux::herdr::{HerdrChange, HerdrError};
 
 use super::{
     Arc, ExecError, ExecOutput, ExecRequest, HostId, OpenClass, SshConnection, SshHosts,
     remote_command, run_command,
 };
 
-/// The fixed script. `$1` is the action: `rescan` (status, then the
-/// listing, in one call, so the core id and the terminals come from the same
-/// core), `status` or `start`. The locale is C, so `${#o}` counts bytes.
+/// The fixed script. `$1` is the action: `rescan` (status, then `get` of the
+/// terminal `$2`, in one call, so the core id and the terminal come from the
+/// same core), `status` or `start`. The locale is C, so `${#o}` counts bytes.
 pub(crate) const SCRIPT: &str = concat!(
     r#"c=; if command -v herdr-core >/dev/null 2>&1; then c=herdr-core; "#,
     r#"elif command -v hc >/dev/null 2>&1; then case $(hc --version 2>/dev/null) in "hc "[0-9]*.[0-9]*.[0-9]*) c=hc;; esac; fi; "#,
     r#"if [ -z "$c" ]; then printf '#absent\n'; exit 0; fi; "#,
     r#"printf '#client %s\n' "$c"; "#,
     r#"run() { o=$("$c" --json "$@" 2>&1); s=$?; printf '#out %s %s\n%s\n' "$s" "${#o}" "$o"; return $s; }; "#,
-    r#"case $1 in rescan) run server status && run ls;; status) run server status;; start) run server start;; *) exit 2;; esac; "#,
+    r#"case $1 in rescan) run server status && run get "$2";; status) run server status;; start) run server start;; *) exit 2;; esac; "#,
     r#"exit 0"#,
 );
 
@@ -56,7 +58,7 @@ pub(crate) const SCRIPT: &str = concat!(
 const ATTACH_SCRIPT: &str = concat!(
     r#"c=; if command -v herdr-core >/dev/null 2>&1; then c=herdr-core; "#,
     r#"elif command -v hc >/dev/null 2>&1; then case $(hc --version 2>/dev/null) in "hc "[0-9]*.[0-9]*.[0-9]*) c=hc;; esac; fi; "#,
-    r#"if [ -z "$c" ]; then printf 'Herdr is not installed on this host.\r\n'; exit 127; fi; "#,
+    r#"if [ -z "$c" ]; then printf 'error: Herdr is not installed on this host.\r\n'; exit 127; fi; "#,
     r#"exec "$c" attach "$1" 2>&1"#,
 );
 
@@ -72,18 +74,16 @@ const ENV_REMOVE: [&str; 5] = [
 
 /// How long one action may take. A start waits for the core to come up.
 const ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-/// The listing of 20 000 terminals fits well within this.
+/// One terminal record, with the screen `hc get` includes, fits well within this.
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
-/// Most terminals read from one listing, as the snapshot reads.
-const MAX_TERMINALS: usize = 20_000;
 /// Most characters of a message from `hc` that are shown.
 const MAX_MESSAGE: usize = 200;
 
 /// An explicit Herdr action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HerdrAction {
-    /// `server status`, then `ls`: what a Rescan reads.
-    Rescan,
+    /// `server status`, then `get` of this terminal: what a Rescan reads.
+    Rescan(RuntimeId),
     /// `server status`: the check after an attach.
     Status,
     /// `server start`: Start core.
@@ -91,11 +91,12 @@ pub(crate) enum HerdrAction {
 }
 
 impl HerdrAction {
-    fn word(self) -> &'static str {
+    /// The script's arguments: the action, and a Rescan's terminal.
+    fn words(&self) -> Vec<String> {
         match self {
-            Self::Rescan => "rescan",
-            Self::Status => "status",
-            Self::Start => "start",
+            Self::Rescan(id) => vec!["rescan".into(), id.as_str().to_owned()],
+            Self::Status => vec!["status".into()],
+            Self::Start => vec!["start".into()],
         }
     }
 }
@@ -108,20 +109,20 @@ pub(crate) struct HerdrStatus {
     pub uptime_ms: u64,
 }
 
-/// One terminal of the listing, as the check needs it.
+/// The terminal a Rescan read, as the check needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HerdrTerminal {
     pub id: RuntimeId,
     /// `state` is `live`: the program still runs.
     pub live: bool,
-    pub created_ms: Option<u64>,
+    pub created_ms: u64,
 }
 
-/// What a Rescan read: the core, and its terminals at that moment.
+/// What a Rescan read: the core, and the terminal at that moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HerdrRescan {
     pub status: HerdrStatus,
-    pub terminals: Vec<HerdrTerminal>,
+    pub terminal: HerdrTerminal,
 }
 
 #[derive(Deserialize)]
@@ -136,17 +137,13 @@ struct CoreJson {
     id: String,
 }
 
-#[derive(Deserialize)]
-struct ListJson {
-    terminals: Vec<TerminalJson>,
-}
-
+/// The fields of `terminal.get`'s `Terminal` that the check reads; the
+/// schema requires all three.
 #[derive(Deserialize)]
 struct TerminalJson {
     address: String,
     state: String,
-    #[serde(default)]
-    created_ms: Option<u64>,
+    created_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +153,8 @@ struct ErrorJson {
 
 #[derive(Deserialize)]
 struct ErrorBody {
+    #[serde(default)]
+    kind: String,
     message: String,
 }
 
@@ -172,7 +171,7 @@ impl SshHosts {
         &self,
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
-        action: HerdrAction,
+        action: &HerdrAction,
     ) -> Result<HerdrReply, HerdrError> {
         let command = herdr_command(action).map_err(|e| exec_failure(&e))?;
         let channels = self.exec_channels(host, connection);
@@ -201,13 +200,17 @@ pub(crate) enum HerdrReply {
     Rescan(HerdrRescan),
 }
 
-/// The exec command of `action`.
-pub(crate) fn herdr_command(action: HerdrAction) -> Result<String, ExecError> {
-    let mut request = ExecRequest::new(
-        ["sh", "-c", SCRIPT, "sh", action.word()]
-            .map(str::to_owned)
-            .to_vec(),
-    );
+/// The exec command of `action`. A Rescan's terminal is `t` and digits,
+/// checked here, so it needs no quoting.
+pub(crate) fn herdr_command(action: &HerdrAction) -> Result<String, ExecError> {
+    if let HerdrAction::Rescan(id) = action
+        && !terminal_id(id.as_str())
+    {
+        return Err(ExecError::Spawn("not a Herdr terminal address".into()));
+    }
+    let mut argv: Vec<String> = ["sh", "-c", SCRIPT, "sh"].map(str::to_owned).to_vec();
+    argv.extend(action.words());
+    let mut request = ExecRequest::new(argv);
     request.env = vec![("LC_ALL".into(), "C".into())];
     request.env_remove = ENV_REMOVE.map(str::to_owned).to_vec();
     remote_command(&request)
@@ -232,7 +235,7 @@ pub(crate) fn herdr_attach_command(id: &RuntimeId) -> Result<String, HerdrError>
 }
 
 /// Reads the framed output of [`SCRIPT`]. O(output).
-pub(crate) fn parse(action: HerdrAction, output: &ExecOutput) -> Result<HerdrReply, HerdrError> {
+pub(crate) fn parse(action: &HerdrAction, output: &ExecOutput) -> Result<HerdrReply, HerdrError> {
     if output.truncated || output.code != Some(0) {
         return Err(unreadable());
     }
@@ -244,7 +247,10 @@ pub(crate) fn parse(action: HerdrAction, output: &ExecOutput) -> Result<HerdrRep
     if first != b"#client herdr-core" && first != b"#client hc" {
         return Err(unreadable());
     }
-    let status = block(&mut rest)?;
+    let status = match block(&mut rest)? {
+        Block::Answer(body) => body,
+        Block::Failed { message, .. } => return Err(HerdrError::Refused(message)),
+    };
     let status: StatusJson = serde_json::from_slice(status).map_err(|_| unreadable())?;
     let status = read_status(&status)?;
     match action {
@@ -254,15 +260,23 @@ pub(crate) fn parse(action: HerdrAction, output: &ExecOutput) -> Result<HerdrRep
             }
             Ok(HerdrReply::Status(status))
         }
-        HerdrAction::Rescan => {
-            let listing = block(&mut rest)?;
+        HerdrAction::Rescan(id) => {
+            let terminal = match block(&mut rest)? {
+                Block::Answer(body) => body,
+                // The core has no terminal at this address: the session is gone.
+                Block::Failed { kind, .. } if kind == "not_found" => {
+                    return Err(HerdrError::Changed(HerdrChange::Gone));
+                }
+                Block::Failed { message, .. } => return Err(HerdrError::Refused(message)),
+            };
             if !rest.is_empty() {
                 return Err(unreadable());
             }
-            let listing: ListJson = serde_json::from_slice(listing).map_err(|_| unreadable())?;
+            let terminal: TerminalJson =
+                serde_json::from_slice(terminal).map_err(|_| unreadable())?;
             Ok(HerdrReply::Rescan(HerdrRescan {
                 status,
-                terminals: read_terminals(listing)?,
+                terminal: read_terminal(id, &terminal)?,
             }))
         }
     }
@@ -287,36 +301,28 @@ fn read_status(status: &StatusJson) -> Result<HerdrStatus, HerdrError> {
     })
 }
 
-fn read_terminals(listing: ListJson) -> Result<Vec<HerdrTerminal>, HerdrError> {
-    if listing.terminals.len() > MAX_TERMINALS {
+/// The terminal `get` answered for `id`: it must be that very address.
+fn read_terminal(id: &RuntimeId, terminal: &TerminalJson) -> Result<HerdrTerminal, HerdrError> {
+    if terminal.address != id.as_str() {
         return Err(unreadable());
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut terminals = Vec::new();
-    for terminal in listing.terminals {
-        // A core can relay other machines' terminals: they are not this core's.
-        if terminal.address.contains('/') {
-            continue;
-        }
-        if !terminal_id(&terminal.address) {
-            return Err(unreadable());
-        }
-        let id = RuntimeId::parse(&terminal.address).map_err(|_| unreadable())?;
-        if !seen.insert(id.clone()) {
-            return Err(unreadable());
-        }
-        terminals.push(HerdrTerminal {
-            id,
-            live: terminal.state == "live",
-            created_ms: terminal.created_ms,
-        });
-    }
-    Ok(terminals)
+    Ok(HerdrTerminal {
+        id: id.clone(),
+        live: terminal.state == "live",
+        created_ms: terminal.created_ms,
+    })
 }
 
-/// One `#out <status> <bytes>` block. A command that failed gives what it
-/// said, as [`HerdrError::Refused`].
-fn block<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], HerdrError> {
+/// One framed answer of the script.
+enum Block<'a> {
+    /// The command succeeded: its output.
+    Answer(&'a [u8]),
+    /// The command failed: its error's kind, when it gave one, and message.
+    Failed { kind: String, message: String },
+}
+
+/// One `#out <status> <bytes>` block. O(bytes).
+fn block<'a>(rest: &mut &'a [u8]) -> Result<Block<'a>, HerdrError> {
     let header = take_line(rest).ok_or_else(unreadable)?;
     let header = std::str::from_utf8(header).map_err(|_| unreadable())?;
     let mut words = header.split(' ');
@@ -327,37 +333,42 @@ fn block<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], HerdrError> {
     };
     let status: u8 = number(status).ok_or_else(unreadable)?;
     let len: usize = number(len).ok_or_else(unreadable)?;
-    if rest.len() < len + 1 || rest[len] != b'\n' {
+    // A length the host made up must not reach past the output.
+    if rest.get(len) != Some(&b'\n') {
         return Err(unreadable());
     }
     let (body, after) = rest.split_at(len);
-    *rest = &after[1..];
+    *rest = after.get(1..).ok_or_else(unreadable)?;
     if status != 0 {
-        return Err(HerdrError::Refused(message(body)));
+        let (kind, message) = failure(body);
+        return Ok(Block::Failed { kind, message });
     }
-    Ok(body)
+    Ok(Block::Answer(body))
 }
 
-/// What `hc` said when it failed: the JSON error's message, or its first
-/// line, shown safely.
-pub(crate) fn message(body: &[u8]) -> String {
-    let text = serde_json::from_slice::<ErrorJson>(body).map_or_else(
+/// The kind and message of what `hc` said when it failed: the JSON error's,
+/// or the first line of text, shown safely. A text error has no kind.
+fn failure(body: &[u8]) -> (String, String) {
+    let (kind, text) = serde_json::from_slice::<ErrorJson>(body).map_or_else(
         |_| {
             let text = String::from_utf8_lossy(body);
-            text.lines()
+            let line = text
+                .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty())
                 .map(|line| line.strip_prefix("error: ").unwrap_or(line).to_owned())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (String::new(), line)
         },
-        |e| e.error.message,
+        |e| (e.error.kind, e.error.message),
     );
     let shown = shown_text(&text, MAX_MESSAGE).trim().to_owned();
-    if shown.is_empty() {
+    let message = if shown.is_empty() {
         "the Herdr command failed with no message".into()
     } else {
         shown
-    }
+    };
+    (kind, message)
 }
 
 fn take_line<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {

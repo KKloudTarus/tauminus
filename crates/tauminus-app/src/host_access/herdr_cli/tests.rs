@@ -2,12 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The fixtures follow herdr-core v0.1.22's `OpenRPC` schema (`StatusResult`,
-//! `ListResult`, `Terminal`), not a recorded run (ADR 0044, unverified item 3).
+//! `Terminal`) and `hc get` printing the whole `terminal.get` result, not a
+//! recorded run (ADR 0044, unverified item 3).
 
 use super::*;
 
 const STATUS: &str = r#"{"core":{"id":"core-1","name":"gpu"},"version":"0.1.22","pid":4242,"uptime_ms":90000,"holders":[],"live":2,"finished":0}"#;
-const LIST: &str = r#"{"terminals":[{"address":"t1","state":"live","created_ms":1700000000123,"cwd":"/srv/train","labels":{"herdr.space":"s1"}},{"address":"t2","state":"finished","created_ms":1700000000456,"cwd":"/srv","labels":{}},{"address":"lab/t9","state":"live","created_ms":1,"cwd":"/","labels":{}}],"hidden_finished":0}"#;
+const GET: &str = r#"{"address":"t1","name":"train","labels":{"herdr.space":"s1"},"argv":["bash"],"cwd":"/srv/train","state":"live","created_ms":1700000000123,"screen":"$ ","cols":80,"rows":24}"#;
+
+fn t1() -> HerdrAction {
+    HerdrAction::Rescan(RuntimeId::parse("t1").unwrap())
+}
 
 fn framed(client: &str, blocks: &[(u8, &str)]) -> String {
     use std::fmt::Write as _;
@@ -30,10 +35,10 @@ fn output(stdout: &str) -> ExecOutput {
 }
 
 #[test]
-fn a_rescan_reads_the_core_and_its_own_terminals() {
+fn a_rescan_reads_the_core_and_the_whole_record_of_its_terminal() {
     let reply = parse(
-        HerdrAction::Rescan,
-        &output(&framed("herdr-core", &[(0, STATUS), (0, LIST)])),
+        &t1(),
+        &output(&framed("herdr-core", &[(0, STATUS), (0, GET)])),
     )
     .unwrap();
     let HerdrReply::Rescan(rescan) = reply else {
@@ -45,29 +50,62 @@ fn a_rescan_reads_the_core_and_its_own_terminals() {
     );
     assert_eq!(rescan.status.uptime_ms, 90_000);
     assert_eq!(rescan.status.version, "0.1.22");
-    // The relayed terminal of another machine is not this core's.
     assert_eq!(
-        rescan.terminals,
-        vec![
-            HerdrTerminal {
-                id: RuntimeId::parse("t1").unwrap(),
-                live: true,
-                created_ms: Some(1_700_000_000_123),
-            },
-            HerdrTerminal {
-                id: RuntimeId::parse("t2").unwrap(),
-                live: false,
-                created_ms: Some(1_700_000_000_456),
-            },
-        ]
+        rescan.terminal,
+        HerdrTerminal {
+            id: RuntimeId::parse("t1").unwrap(),
+            live: true,
+            created_ms: 1_700_000_000_123,
+        }
     );
+    let finished = GET.replace(r#""state":"live""#, r#""state":"finished""#);
+    let reply = parse(
+        &t1(),
+        &output(&framed("hc", &[(0, STATUS), (0, &finished)])),
+    )
+    .unwrap();
+    assert!(matches!(reply, HerdrReply::Rescan(r) if !r.terminal.live));
+}
+
+#[test]
+fn a_terminal_the_core_does_not_have_is_gone() {
+    let missing = r#"{"error":{"kind":"not_found","message":"no terminal t1","hint":""}}"#;
+    let error = parse(
+        &t1(),
+        &output(&framed("herdr-core", &[(0, STATUS), (1, missing)])),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, HerdrError::Changed(HerdrChange::Gone)),
+        "{error}"
+    );
+    // Any other failure of `get` is what Herdr said.
+    let other = r#"{"error":{"kind":"io","message":"the core went away"}}"#;
+    let error = parse(
+        &t1(),
+        &output(&framed("herdr-core", &[(0, STATUS), (1, other)])),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, HerdrError::Refused(m) if m == "the core went away"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_rescan_needs_a_terminal_address() {
+    assert!(herdr_command(&t1()).is_ok());
+    for bad in ["$3", "t0", "t1;x"] {
+        let action = HerdrAction::Rescan(RuntimeId::parse(bad).unwrap());
+        assert!(herdr_command(&action).is_err(), "{bad}");
+    }
 }
 
 #[test]
 fn status_and_start_read_one_answer_from_either_binary() {
     for action in [HerdrAction::Status, HerdrAction::Start] {
         for client in ["herdr-core", "hc"] {
-            let reply = parse(action, &output(&framed(client, &[(0, STATUS)]))).unwrap();
+            let reply = parse(&action, &output(&framed(client, &[(0, STATUS)]))).unwrap();
             assert!(matches!(reply, HerdrReply::Status(s) if s.uptime_ms == 90_000));
         }
     }
@@ -76,7 +114,7 @@ fn status_and_start_read_one_answer_from_either_binary() {
 #[test]
 fn no_binary_is_not_installed_never_an_error() {
     assert!(matches!(
-        parse(HerdrAction::Rescan, &output("#absent\n")),
+        parse(&t1(), &output("#absent\n")),
         Err(HerdrError::NotInstalled)
     ));
 }
@@ -84,7 +122,7 @@ fn no_binary_is_not_installed_never_an_error() {
 #[test]
 fn a_core_outside_the_range_needs_an_update_and_names_its_version() {
     let old = STATUS.replace("0.1.22", "0.1.20");
-    let error = parse(HerdrAction::Status, &output(&framed("hc", &[(0, &old)]))).unwrap_err();
+    let error = parse(&HerdrAction::Status, &output(&framed("hc", &[(0, &old)]))).unwrap_err();
     assert!(
         matches!(&error, HerdrError::NeedsUpdate(v) if v == "0.1.20"),
         "{error}"
@@ -94,13 +132,13 @@ fn a_core_outside_the_range_needs_an_update_and_names_its_version() {
 #[test]
 fn a_failed_command_gives_what_it_said() {
     let json = r#"{"error":{"kind":"io","message":"cannot reach the core","hint":"x"}}"#;
-    let error = parse(HerdrAction::Status, &output(&framed("hc", &[(1, json)]))).unwrap_err();
+    let error = parse(&HerdrAction::Status, &output(&framed("hc", &[(1, json)]))).unwrap_err();
     assert!(
         matches!(&error, HerdrError::Refused(m) if m == "cannot reach the core"),
         "{error}"
     );
     let text = "error: no terminal t7\nhint: pass an address like t7 or a name";
-    let error = parse(HerdrAction::Status, &output(&framed("hc", &[(1, text)]))).unwrap_err();
+    let error = parse(&HerdrAction::Status, &output(&framed("hc", &[(1, text)]))).unwrap_err();
     assert!(
         matches!(&error, HerdrError::Refused(m) if m == "no terminal t7"),
         "{error}"
@@ -109,34 +147,44 @@ fn a_failed_command_gives_what_it_said() {
 
 #[test]
 fn output_that_is_not_exactly_framed_describes_nothing() {
-    let good = framed("herdr-core", &[(0, STATUS), (0, LIST)]);
+    let good = framed("herdr-core", &[(0, STATUS), (0, GET)]);
+    let status_only = framed("herdr-core", &[(0, STATUS)]);
     let cases = [
         String::new(),
         "#absent\nmore\n".to_owned(),
         "#client other\n".to_owned(),
-        framed("herdr-core", &[(0, STATUS)]),
+        status_only.clone(),
         format!("{good}#out 0 2\n{{}}\n"),
         good.replace(
-            &format!("#out 0 {}", LIST.len()),
-            &format!("#out 0 {}", LIST.len() + 3),
+            &format!("#out 0 {}", GET.len()),
+            &format!("#out 0 {}", GET.len() + 3),
         ),
         good.replace("#out 0 ", "#out 00 "),
+        // A length past the end, up to the largest number, reads nothing.
+        format!("{status_only}#out 0 {}\n{{}}\n", usize::MAX),
+        format!("{status_only}#out 0 {}\n", usize::MAX - 1),
+        format!("{status_only}#out 0 18446744073709551616\n{{}}\n"),
+        // Another address than the one asked for.
         framed(
             "herdr-core",
-            &[(0, STATUS), (0, &LIST.replace("\"t1\"", "\"t01\""))],
+            &[(0, STATUS), (0, &GET.replace("\"t1\"", "\"t2\""))],
+        ),
+        // A short `ls` row has no creation time.
+        framed(
+            "herdr-core",
+            &[
+                (0, STATUS),
+                (0, r#"{"address":"t1","state":"live","cwd":"/"}"#),
+            ],
         ),
         framed(
             "herdr-core",
-            &[(0, STATUS), (0, &LIST.replace("\"t2\"", "\"t1\""))],
+            &[(0, &STATUS.replace("core-1", "core 1")), (0, GET)],
         ),
-        framed(
-            "herdr-core",
-            &[(0, &STATUS.replace("core-1", "core 1")), (0, LIST)],
-        ),
-        framed("herdr-core", &[(0, "{}"), (0, LIST)]),
+        framed("herdr-core", &[(0, "{}"), (0, GET)]),
     ];
     for text in cases {
-        let error = parse(HerdrAction::Rescan, &output(&text)).unwrap_err();
+        let error = parse(&t1(), &output(&text)).unwrap_err();
         assert!(
             matches!(error, HerdrError::CheckFailed(_)),
             "{text}: {error}"
@@ -144,10 +192,10 @@ fn output_that_is_not_exactly_framed_describes_nothing() {
     }
     let mut cut = output(&good);
     cut.truncated = true;
-    assert!(parse(HerdrAction::Rescan, &cut).is_err());
+    assert!(parse(&t1(), &cut).is_err());
     let mut failed = output(&good);
     failed.code = Some(2);
-    assert!(parse(HerdrAction::Rescan, &failed).is_err());
+    assert!(parse(&t1(), &failed).is_err());
 }
 
 #[test]
@@ -174,11 +222,12 @@ mod wire {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    async fn run(dir: &std::path::Path, action: HerdrAction) -> ExecOutput {
+    async fn run(dir: &std::path::Path, action: &HerdrAction) -> ExecOutput {
         // The login shell's own wrapper is not here: the script runs as the
         // inner `sh -c` would.
         let out = tokio::process::Command::new("sh")
-            .args(["-c", SCRIPT, "sh", action.word()])
+            .args(["-c", SCRIPT, "sh"])
+            .args(action.words())
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
             .env("LC_ALL", "C")
             .output()
@@ -207,7 +256,8 @@ mod wire {
             r#"echo "$@" >> {log}
 case "$*" in
   "--json server status"|"--json server start") printf '%s\n' '{STATUS}' ;;
-  "--json ls") printf '%s\n' '{LIST}' ;;
+  "--json get t1") printf '%s\n' '{GET}' ;;
+  "--json get t2") echo '{{"error":{{"kind":"not_found","message":"no terminal t2"}}}}' >&2; exit 1 ;;
   "--version") echo "hc 0.1.22" ;;
   *) echo "error: unknown" >&2; exit 3 ;;
 esac"#,
@@ -221,12 +271,20 @@ esac"#,
         let log = dir.join("log");
         fake(&dir, "herdr-core", &core(&log));
         fake(&dir, "hc", "echo hc ran >> /dev/null; exit 9");
-        let reply = parse(HerdrAction::Rescan, &run(&dir, HerdrAction::Rescan).await).unwrap();
-        assert!(matches!(reply, HerdrReply::Rescan(r) if r.terminals.len() == 2));
+        let reply = parse(&t1(), &run(&dir, &t1()).await).unwrap();
+        assert!(
+            matches!(reply, HerdrReply::Rescan(r) if r.terminal.created_ms == 1_700_000_000_123)
+        );
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
-            "--json server status\n--json ls\n"
+            "--json server status\n--json get t1\n"
         );
+        // A terminal the core does not have: its JSON error on stderr says so.
+        let t2 = HerdrAction::Rescan(RuntimeId::parse("t2").unwrap());
+        assert!(matches!(
+            parse(&t2, &run(&dir, &t2).await),
+            Err(HerdrError::Changed(HerdrChange::Gone))
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -235,7 +293,7 @@ esac"#,
         let dir = folder("hc");
         let log = dir.join("log");
         fake(&dir, "hc", &core(&log));
-        let reply = parse(HerdrAction::Start, &run(&dir, HerdrAction::Start).await).unwrap();
+        let reply = parse(&HerdrAction::Start, &run(&dir, &HerdrAction::Start).await).unwrap();
         assert!(matches!(reply, HerdrReply::Status(_)));
         // Another program named hc is never run past its version.
         fake(
@@ -245,7 +303,7 @@ esac"#,
         );
         std::fs::write(&log, "").unwrap();
         assert!(matches!(
-            parse(HerdrAction::Start, &run(&dir, HerdrAction::Start).await),
+            parse(&HerdrAction::Start, &run(&dir, &HerdrAction::Start).await),
             Err(HerdrError::NotInstalled)
         ));
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "--version\n");
@@ -253,7 +311,7 @@ esac"#,
     }
 
     #[tokio::test]
-    async fn a_failing_status_skips_the_listing_and_says_why() {
+    async fn a_failing_status_skips_the_terminal_and_says_why() {
         let dir = folder("fail");
         let log = dir.join("log");
         fake(
@@ -264,7 +322,7 @@ esac"#,
                 log.display()
             ),
         );
-        let error = parse(HerdrAction::Rescan, &run(&dir, HerdrAction::Rescan).await).unwrap_err();
+        let error = parse(&t1(), &run(&dir, &t1()).await).unwrap_err();
         assert!(
             matches!(&error, HerdrError::Refused(m) if m == "socket refused"),
             "{error}"

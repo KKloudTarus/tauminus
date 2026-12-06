@@ -158,6 +158,12 @@ function holds(terminal: TerminalController | undefined): boolean {
   return kind === "starting" || kind === "running" || kind === "cached";
 }
 
+/** Whether a controller is a Herdr session that waits for the person. */
+function waits(terminal: TerminalController | undefined): boolean {
+  const status = terminal?.getStatus();
+  return status?.kind === "failed" && status.waiting === true;
+}
+
 /** Resolves once a terminal stopped starting: it is up, or it failed. */
 function settled(terminal: TerminalController): Promise<void> {
   return new Promise((resolve) => {
@@ -183,6 +189,9 @@ export class RuntimeTabs {
   #splits: ReadonlyMap<string, readonly number[]> = new Map();
   #keys: ReadonlySet<string> = new Set();
   #tabSessions: ReadonlyMap<string, string> = new Map();
+  #waiting: ReadonlySet<string> = new Set();
+  /** The terminals whose status changes are followed, for `#waiting`. */
+  readonly #watched = new WeakSet<TerminalController>();
   #reconciling = false;
   /** The record whose pane is being replaced by one that attaches its key. */
   #adopting: Record | undefined;
@@ -224,6 +233,44 @@ export class RuntimeTabs {
 
   /** The key of the session each tab shows, by tab id. For `useSyncExternalStore`. */
   readonly getTabSessions = (): ReadonlyMap<string, string> => this.#tabSessions;
+
+  /**
+   * The keys of `getKeys` whose tab waits for the person (a restored Herdr
+   * session): nothing is attached, so the tree keeps their rows, whose
+   * Attach rescans that tab. For `useSyncExternalStore`.
+   */
+  readonly getWaitingKeys = (): ReadonlySet<string> => this.#waiting;
+
+  /** Whether `record`'s tab waits for the person and holds no client. O(P). */
+  #waits(record: Record): boolean {
+    const { workspace } = this.#host;
+    const panes = [record.primary, ...record.shown.values()];
+    return (
+      !record.ended &&
+      !this.#holdsClient(record) &&
+      panes.some((pane) => waits(workspace.terminal(pane)))
+    );
+  }
+
+  /**
+   * Follows the status of `record`'s terminals, so a tab that starts or
+   * stops waiting is published. A change is O(P) unless the waiting set
+   * changes.
+   */
+  #watch(text: string, record: Record): void {
+    const { workspace } = this.#host;
+    for (const pane of [record.primary, ...record.shown.values()]) {
+      const terminal = workspace.terminal(pane);
+      if (!terminal || this.#watched.has(terminal)) continue;
+      this.#watched.add(terminal);
+      terminal.subscribe(() => {
+        const current = this.#byKey.get(text);
+        if (current !== undefined && this.#waits(current) !== this.#waiting.has(text)) {
+          this.#publish();
+        }
+      });
+    }
+  }
 
   /** Whether a pane of `record` holds a client, or is getting one. O(P). */
   #holdsClient(record: Record): boolean {
@@ -1080,7 +1127,10 @@ export class RuntimeTabs {
     const waiting = this.#waitingTab(hostId, key);
     if (waiting) {
       this.#host.workspace.activateTab(waiting.tab.id);
-      waiting.terminal.rescanHerdr();
+      const { session, space } = origin;
+      waiting.terminal.rescanHerdr(
+        session === undefined ? undefined : { session, ...(space === undefined ? {} : { space }) },
+      );
       return { ok: true, selected: true };
     }
     // The tab of this key that the person detached is the one to attach: a
@@ -1205,6 +1255,14 @@ export class RuntimeTabs {
       tabSessions.size === this.#tabSessions.size &&
       [...tabSessions].every(([id, text]) => this.#tabSessions.get(id) === text);
     if (!tabsSame) this.#tabSessions = tabSessions;
+    const waiting = new Set<string>();
+    for (const [text, record] of this.#byKey) {
+      this.#watch(text, record);
+      if (this.#waits(record)) waiting.add(text);
+    }
+    const waitingSame =
+      waiting.size === this.#waiting.size && [...waiting].every((k) => this.#waiting.has(k));
+    if (!waitingSame) this.#waiting = waiting;
     const splitsSame =
       this.#splits.size === splits.size &&
       [...splits].every(([id, windows]) => {
@@ -1229,7 +1287,7 @@ export class RuntimeTabs {
           )
         );
       });
-    if (same && splitsSame && keysSame && tabsSame) return;
+    if (same && splitsSame && keysSame && tabsSame && waitingSame) return;
     this.#bars = same ? this.#bars : next;
     for (const listener of this.#listeners) listener();
   }

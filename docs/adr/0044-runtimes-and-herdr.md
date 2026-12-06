@@ -490,10 +490,19 @@ shows no kind when no source gives one.
   - **As built (issue #140).** The waiting pane carries the dialog's text, and
     its **Rescan** button is the confirmation. An attach from the host tree asks
     in a dialog first. Each tab runs its own Rescan: one Rescan reads
-    `hc server status --json` and `hc ls --json` in a single SSH command and
-    verifies only that tab's key. The restart message gives no HH:MM, like the
-    tmux messages. The parser follows the schema and `cli.rs` (open question 3):
-    its fixtures are not recorded output.
+    `hc server status --json` and `hc get tN --json` in a single SSH command and
+    verifies only that tab's key. It reads `get` because `hc ls` short rows
+    carry no `created_ms`. A core younger than the Rescan's own run started
+    during it: the attach stops there and asks for another Rescan. Step 2 counts
+    as attached only once `hc attach` wrote focus reporting on (`ESC[?1004h`),
+    which herdr-core writes after the core accepted `terminal.attach`. A client
+    that exits before then fails step 2 with its `error:` line, or with a
+    generic cause when it wrote none. Step 3 measures the core's uptime against
+    the time from the Rescan's question to the arrival of step 3's answer. A
+    client exit already queued when that answer arrives fails the attach. The
+    restart message gives no HH:MM, like the tmux messages. The parser follows
+    the schema and `cli.rs` (open question 3): its fixtures are not recorded
+    output.
   - Tests, with a Herdr fake behind `HostExec` that counts core starts and keeps
     a stale socket file:
     - **Stale socket.** A restore with the socket file present and no core

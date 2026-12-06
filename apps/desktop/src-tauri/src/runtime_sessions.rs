@@ -98,6 +98,7 @@ impl From<HerdrError> for CommandError {
             // attached, and trying again is safe.
             HerdrError::CheckFailed(_)
             | HerdrError::Refused(_)
+            | HerdrError::JustStarted
             | HerdrError::AttachFailed { .. } => ErrorCode::CheckFailed,
             HerdrError::Changed(HerdrChange::Reset) => {
                 return changed(

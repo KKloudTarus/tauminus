@@ -107,6 +107,10 @@ export function TerminalView({
             message={status.message}
             docked={runtime || status.afterLoss === true}
             {...(runtime && controller.newSession ? { onNewSession: controller.newSession } : {})}
+            {...(controller.spec.kind === "runtime" &&
+            controller.spec.key.instance.startsWith("herdr:")
+              ? { herdr: true }
+              : {})}
             onRetry={() => controller.retry()}
             {...(controller.rescan ? { onRescan: controller.rescan } : {})}
             {...(onUnlockVault ? { onUnlockVault } : {})}

@@ -270,6 +270,11 @@ fn each_herdr_failure_has_the_code_the_view_acts_on_and_says_what_happened() {
             "Attach failed at step 2: no terminal t7",
         ),
         (
+            HerdrError::JustStarted,
+            ErrorCode::CheckFailed,
+            "started during the check, perhaps because of it. Nothing is attached. Rescan",
+        ),
+        (
             HerdrError::Changed(HerdrChange::Reset),
             ErrorCode::SessionChanged,
             "reset",

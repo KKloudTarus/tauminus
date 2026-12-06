@@ -12,6 +12,7 @@ import {
   type SessionClient,
   SessionCommandError,
   type SessionEvents,
+  type SessionKeyView,
   type SessionSpec,
   type TerminalSession,
 } from "@/ipc/index.ts";
@@ -25,7 +26,7 @@ import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ENTER_GUARD_MS } from "@/design/focus.ts";
 
 import { ACK_THRESHOLD_BYTES } from "./ack-batcher.ts";
-import { TerminalController, mostUrgent } from "./controller.ts";
+import { type HerdrOrigin, TerminalController, mostUrgent } from "./controller.ts";
 import { OutputScheduler } from "./output-scheduler.ts";
 import type { RecordedCommand } from "./recorder.ts";
 import { ZmodemHub, SETTLE } from "./zmodem.ts";
@@ -1940,6 +1941,29 @@ describe("a Herdr session whose link comes back", () => {
     controller.rescanHerdr();
     await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
     expect(sessions.opened[1]?.spec).toMatchObject({ key: { runtimeId: "t1" }, waiting: false });
+    controller.dispose();
+  });
+
+  it("takes its session and space from a scan of this very terminal once it attached", async () => {
+    const herdrOrigin = vi.fn<(key: SessionKeyView, witness: number) => HerdrOrigin | undefined>(
+      (_key, witness) =>
+        witness === HERDR.witness ? { session: "train", space: "s1" } : undefined,
+    );
+    const specChanged = vi.fn<() => void>();
+    const { sessions, controller } = setup({ spec: HERDR, herdrOrigin, specChanged });
+    await mount(controller);
+    expect(controller.spec).not.toHaveProperty("session");
+    sessions.opened[0]?.events.runtime?.attached({
+      key: { instance: "herdr:core", runtimeId: "t1" },
+      witness: HERDR.witness,
+      path: "pty",
+    });
+    expect(herdrOrigin).toHaveBeenCalledWith(
+      { instance: "herdr:core", runtimeId: "t1" },
+      1_700_000_000_123,
+    );
+    expect(controller.spec).toMatchObject({ session: "train", space: "s1" });
+    expect(specChanged).toHaveBeenCalledOnce();
     controller.dispose();
   });
 });

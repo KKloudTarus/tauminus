@@ -87,21 +87,24 @@ impl Core {
         )
     }
 
-    fn list(&self) -> String {
-        let rows: Vec<String> = self
-            .terminals
-            .iter()
-            .map(|(n, created, live)| {
+    /// What `hc get tN` prints: the whole record, or a `not_found` error.
+    fn get(&self, address: &str) -> (u8, String) {
+        let n: u32 = address[1..].parse().unwrap();
+        match self.terminals.iter().find(|t| t.0 == n) {
+            Some((_, created, live)) => (
+                0,
                 format!(
-                    r#"{{"address":"t{n}","state":"{}","created_ms":{created},"cwd":"/srv","labels":{{}}}}"#,
+                    r#"{{"address":"t{n}","name":"","labels":{{}},"argv":["bash"],"cwd":"/srv","state":"{}","created_ms":{created},"screen":"$ ","cols":80,"rows":24}}"#,
                     if *live { "live" } else { "finished" }
-                )
-            })
-            .collect();
-        format!(
-            r#"{{"terminals":[{}],"hidden_finished":0}}"#,
-            rows.join(",")
-        )
+                ),
+            ),
+            None => (
+                1,
+                format!(
+                    r#"{{"error":{{"kind":"not_found","message":"no terminal {address}","hint":""}}}}"#
+                ),
+            ),
+        }
     }
 }
 
@@ -124,19 +127,22 @@ impl Host {
         lock(&self.0)
     }
 
-    /// The framed answer of the fixed script for `action`.
-    fn answer(&self, action: &str) -> String {
+    /// The framed answer of the fixed script for `words`: the action, and a
+    /// Rescan's terminal.
+    fn answer(&self, words: &[String]) -> String {
         let mut state = self.state();
+        let action = words[0].as_str();
         state.seen.push(action.to_owned());
         if !state.installed {
             return "#absent\n".into();
         }
-        let block = |body: &str| format!("#out 0 {}\n{body}\n", body.len());
+        let block = |status: u8, body: &str| format!("#out {status} {}\n{body}\n", body.len());
         let mut out = "#client herdr-core\n".to_owned();
         state.core.ensure();
-        out.push_str(&block(&state.core.status()));
+        out.push_str(&block(0, &state.core.status()));
         if action == "rescan" {
-            out.push_str(&block(&state.core.list()));
+            let (status, body) = state.core.get(&words[1]);
+            out.push_str(&block(status, &body));
             if let Some(hook) = state.after_rescan.take() {
                 hook(&mut state.core);
             }
@@ -145,8 +151,8 @@ impl Host {
     }
 }
 
-/// The last word of a command the app built, unquoted: the action or the
-/// terminal address.
+/// The last word of a command the app built, unquoted: the terminal address
+/// of an attach.
 fn last_word(command: &str) -> String {
     command
         .rsplit(' ')
@@ -156,17 +162,35 @@ fn last_word(command: &str) -> String {
         .to_owned()
 }
 
+/// The script's arguments in a command the app built, unquoted: the action
+/// word and what follows it.
+fn script_words(command: &str) -> Vec<String> {
+    let words: Vec<String> = command
+        .split(' ')
+        .map(|w| w.trim_matches('\'').to_owned())
+        .collect();
+    let at = words
+        .iter()
+        .rposition(|w| ["rescan", "status", "start"].contains(&w.as_str()))
+        .expect("an action word");
+    words[at..].to_vec()
+}
+
 struct ExecChannel(Host, StdMutex<Option<String>>);
 
 impl ControlChannel for ExecChannel {
     fn exec(&self, command: String) -> BoxFuture<'_, Result<(), ConnectError>> {
         *lock(&self.1) = Some(command);
-        Box::pin(async { Ok(()) })
+        // The command takes a moment, so a core it starts is younger than it.
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(())
+        })
     }
 
     fn stream(self: Box<Self>) -> TerminalStream {
         let command = lock(&self.1).take().unwrap_or_default();
-        let text = self.0.answer(&last_word(&command));
+        let text = self.0.answer(&script_words(&command));
         let (to_app, events) = mpsc::channel(8);
         let (input, _inputs) = mpsc::channel(1);
         to_app
@@ -208,8 +232,15 @@ impl SshConnection for Host {
                 state.core.terminals.iter().any(|t| t.0 == n && t.2)
             };
             if live {
+                // The client asks the display first, then writes its proof
+                // once the core accepted, here split across two reads.
                 to_app
-                    .try_send(TerminalEvent::Output(b"\x1b[H$ screen".to_vec()))
+                    .try_send(TerminalEvent::Output(
+                        b"\x1b]11;?\x07\x1b[c\x1b[?10".to_vec(),
+                    ))
+                    .unwrap();
+                to_app
+                    .try_send(TerminalEvent::Output(b"04h\x1b[H$ screen".to_vec()))
                     .unwrap();
                 tokio::spawn(async move {
                     let _keep = to_app;
@@ -417,9 +448,10 @@ async fn a_verified_terminal_attaches_after_the_three_steps_and_shows_its_screen
     assert_eq!(attached.witness, 1_700_000_000_123);
     assert!(matches!(attached.how, AttachedHow::Pty(_)));
     assert_eq!(rig.seen(), ["rescan", "attach t1", "status"]);
-    // What the client drew before the attach settled reaches the view.
+    // What the client drew from its proof on reaches the view; its
+    // questions to the display before it do not.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(sink.bytes().ends_with(b"$ screen"));
+    assert_eq!(sink.bytes(), b"[?1004h[H$ screen");
     assert!(rig.tmuxes.is_open(&key));
     // A second attach of the open key is refused before anything runs.
     assert!(matches!(
@@ -564,6 +596,147 @@ async fn an_attach_needs_a_creation_time_and_a_herdr_key() {
         Err(HerdrError::CheckFailed(_))
     ));
     assert!(rig.seen().is_empty(), "nothing ran on the host");
+}
+
+#[tokio::test]
+async fn a_core_the_rescan_itself_started_attaches_nothing() {
+    let mut core = Core::live();
+    core.running = false;
+    let rig = rig(core);
+    let key = rig.key("core-1", "t1");
+    // The started core resumed t1 with a new creation time, so give the
+    // witness it now has: only the core's age stops the attach.
+    let error = rig.attach(&key, Some(1_700_000_000_124)).await.unwrap_err();
+    assert!(matches!(error, HerdrError::JustStarted), "{error}");
+    assert_eq!(rig.seen(), ["rescan"], "no client was opened");
+    assert_eq!(rig.starts(), 1);
+    assert!(!rig.tmuxes.is_open(&key));
+}
+
+/// A PTY stream the test feeds by hand, and the sender that feeds it.
+fn hand_stream() -> (TerminalStream, mpsc::Sender<TerminalEvent>) {
+    let (to_app, events) = mpsc::channel(16);
+    let (input, _inputs) = mpsc::channel(1);
+    (
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(attach::NoTerminator),
+        },
+        to_app,
+    )
+}
+
+fn status(uptime_ms: u64) -> HerdrStatus {
+    HerdrStatus {
+        instance: RuntimeInstance::herdr("core-1").unwrap(),
+        version: "0.1.22".into(),
+        uptime_ms,
+    }
+}
+
+fn answered(uptime_ms: u64) -> (Instant, Result<HerdrReply, HerdrError>) {
+    (Instant::now(), Ok(HerdrReply::Status(status(uptime_ms))))
+}
+
+#[tokio::test]
+async fn the_restart_check_counts_until_the_status_answer_arrived() {
+    // The core answers 100 ms of uptime, 300 ms after the Rescan was asked:
+    // it started after the Rescan read it, though the check was asked at once.
+    let (stream, to_app) = hand_stream();
+    to_app
+        .try_send(TerminalEvent::Output(ATTACHED.to_vec()))
+        .unwrap();
+    let slow = || async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        answered(100)
+    };
+    let error = confirm_herdr(stream, slow, Instant::now(), &status(60_000))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, HerdrError::Restarted), "{error}");
+    // A core up all along passes the same slow check.
+    let (stream, to_app) = hand_stream();
+    to_app
+        .try_send(TerminalEvent::Output(ATTACHED.to_vec()))
+        .unwrap();
+    let slow = || async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        answered(60_300)
+    };
+    assert!(
+        confirm_herdr(stream, slow, Instant::now(), &status(60_000))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_exits_while_the_status_runs_fails_the_attach() {
+    let (stream, to_app) = hand_stream();
+    to_app
+        .try_send(TerminalEvent::Output(ATTACHED.to_vec()))
+        .unwrap();
+    // The client's end is queued by the time the answer is read.
+    let exits = to_app.clone();
+    let check = move || async move {
+        exits
+            .send(TerminalEvent::Exited { code: Some(0) })
+            .await
+            .unwrap();
+        answered(60_000)
+    };
+    let error = confirm_herdr(stream, check, Instant::now(), &status(60_000))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 3, .. }),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_never_proves_the_attach_fails_at_step_2() {
+    let (stream, to_app) = hand_stream();
+    to_app
+        .try_send(TerminalEvent::Output(b"]11;?[c".to_vec()))
+        .unwrap();
+    let check = || async { panic!("no check before the proof") };
+    let error = confirm_herdr(stream, check, Instant::now(), &status(60_000))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause == "Herdr did not confirm the attach."),
+        "{error}"
+    );
+    drop(to_app);
+}
+
+#[tokio::test]
+async fn a_client_that_exits_without_an_error_line_is_not_given_a_cause() {
+    let (stream, to_app) = hand_stream();
+    to_app
+        .try_send(TerminalEvent::Output(
+            b"[2J$ something
+"
+            .to_vec(),
+        ))
+        .unwrap();
+    to_app
+        .try_send(TerminalEvent::Exited { code: Some(1) })
+        .unwrap();
+    let check = || async { panic!("no check before the proof") };
+    let error = confirm_herdr(stream, check, Instant::now(), &status(60_000))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause == "The Herdr client exited before it attached."),
+        "{error}"
+    );
 }
 
 #[test]

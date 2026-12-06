@@ -7,22 +7,28 @@
 //! prevents it, so both run only from a person's click. An attach reports
 //! the step that failed and never a success it did not see:
 //!
-//! 1. Rescan: `server status` and `ls` in one call. The key is judged against
-//!    that answer: the core id, the address, `state: live` and `created_ms`.
-//! 2. `hc attach tN` in a PTY. An address that no longer exists makes the
-//!    client exit with an error: what it said is the cause.
-//! 3. `server status` on a second channel. A core id that differs says the
-//!    core was reset; an uptime shorter than the time since the Rescan
-//!    answered says a core started after it. Either closes the PTY.
+//! 1. Rescan: `server status` and `get tN` in one call. The key is judged
+//!    against that answer: the core id, the address, `state: live` and
+//!    `created_ms`.
+//! 2. `hc attach tN` in a PTY. The client writes [`ATTACHED`] once the core
+//!    accepted the attach (herdr-core `attach.rs`): that is the proof it
+//!    attached. A client that exits before has failed, and the `error:` line
+//!    it wrote is the cause: nothing of the terminal's screen comes before.
+//! 3. `server status` on a second channel, after that proof. A core id that
+//!    differs says the core was reset. An uptime shorter than the time from
+//!    the Rescan's question to this answer says a core started after the
+//!    Rescan read it. Either closes the PTY.
 //!
-//! Until step 3 is settled, and a short time after, the PTY's output is held
-//! and nothing reaches the view. A client that ends in that time is step 2's
-//! failure. The attach shares the open-key table of tmux sessions: one
-//! client holds a key at a time, whatever its runtime.
+//! Until step 3 is settled the PTY's output is held and nothing reaches the
+//! view; what the client wrote before [`ATTACHED`] (its questions to the
+//! display) is dropped. A client that ends in that time fails the attach.
+//! The attach shares the open-key table of tmux sessions: one client holds a
+//! key at a time, whatever its runtime.
 
 use std::time::Duration;
 
-use tauminus_domain::RuntimeKind;
+use tauminus_domain::{RuntimeKind, shown_text};
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::Instant;
 
 use super::attach::{AttachRequest, Attached, AttachedHow, Slot};
@@ -67,6 +73,12 @@ pub enum HerdrError {
     Refused(String),
     #[error("the Herdr session on the host is not the one this tab holds")]
     Changed(HerdrChange),
+    /// The core the Rescan read had started while the Rescan ran, perhaps by
+    /// it: a restart after it could not be told apart. Nothing is attached.
+    #[error(
+        "The Herdr core on this host started during the check, perhaps because of it. Nothing is attached. Rescan to attach."
+    )]
+    JustStarted,
     /// Step 2 or 3 of an attach failed. Nothing is attached.
     #[error("Attach failed at step {step}: {cause}")]
     AttachFailed { step: u8, cause: String },
@@ -80,12 +92,17 @@ pub enum HerdrError {
     Reset,
 }
 
-/// How long after step 3 the output is still held: a client that failed to
-/// attach ends by then. A client that attached keeps running and draws.
-const SETTLE: Duration = if cfg!(test) {
-    Duration::from_millis(150)
+/// What `hc attach` writes once the core answered its `terminal.attach`
+/// request: focus reporting on (herdr-core v0.1.22 `attach.rs`). Before it
+/// the client only asks the display for its colours and size.
+pub(super) const ATTACHED: &[u8] = b"\x1b[?1004h";
+
+/// How long the client may take to attach: it first waits up to 500 ms for
+/// the display's answers, which are held and never come.
+const ATTACH_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
 } else {
-    Duration::from_millis(500)
+    ANSWER
 };
 
 /// Most bytes held before the attach is settled: a full screen is far below.
@@ -163,7 +180,7 @@ impl TmuxSessions {
         let connection = dial
             .connect(login, prompter, Arc::clone(&login.credentials), false)
             .await?;
-        let start = access.run_herdr(&login.host, &connection, HerdrAction::Start);
+        let start = access.run_herdr(&login.host, &connection, &HerdrAction::Start);
         tokio::select! {
             biased;
             () = revoked => Err(ConnectError::HostDisabled.into()),
@@ -182,9 +199,9 @@ impl TmuxSessions {
         access: &SshHosts,
     ) -> Result<Attached, HerdrError> {
         // Step 1.
-        let HerdrReply::Rescan(rescan) = access
-            .run_herdr(&login.host, connection, HerdrAction::Rescan)
-            .await?
+        let asked = Instant::now();
+        let rescan = HerdrAction::Rescan(request.key.runtime_id.clone());
+        let HerdrReply::Rescan(rescan) = access.run_herdr(&login.host, connection, &rescan).await?
         else {
             return Err(HerdrError::CheckFailed(
                 "The reply of the Herdr command could not be read.".into(),
@@ -192,6 +209,11 @@ impl TmuxSessions {
         };
         let answered = Instant::now();
         judge_herdr(&request.key, witness, &rescan)?;
+        // A core younger than the Rescan started while it ran: step 3 could
+        // not tell a restart after it from that start.
+        if u128::from(rescan.status.uptime_ms) < answered.duration_since(asked).as_millis() {
+            return Err(HerdrError::JustStarted);
+        }
         // Step 2.
         let command = herdr_attach_command(&request.key.runtime_id)?;
         let slot = self.sessions.reserve()?;
@@ -201,15 +223,15 @@ impl TmuxSessions {
             .await
             .map_err(|_| step2("The host did not answer."))?
             .map_err(|error| step2(&error.to_string()))?;
-        // Step 3, on a second channel, while the client's output is held.
-        let check = async {
-            let asked = Instant::now();
+        // Step 3, on a second channel once the client attached, while its
+        // output is held. The answer's time is when it arrived.
+        let check = || async {
             let reply = access
-                .run_herdr(&login.host, connection, HerdrAction::Status)
+                .run_herdr(&login.host, connection, &HerdrAction::Status)
                 .await;
-            (asked, reply)
+            (Instant::now(), reply)
         };
-        let stream = confirm_herdr(stream, check, answered, &rescan.status).await?;
+        let stream = confirm_herdr(stream, check, asked, &rescan.status).await?;
         let session = self.sessions.attach(
             slot,
             stream,
@@ -228,12 +250,10 @@ impl TmuxSessions {
     }
 }
 
-/// Judges `key` against what a Rescan read. O(terminals).
+/// Judges `key` against what a Rescan read. O(1).
 ///
 /// # Errors
-/// [`HerdrError::Changed`] for each way the key does not hold, and
-/// [`HerdrError::CheckFailed`] when the terminal has no creation time to
-/// compare.
+/// [`HerdrError::Changed`] for each way the key does not hold.
 pub(crate) fn judge_herdr(
     key: &SessionKey,
     witness: u64,
@@ -242,21 +262,19 @@ pub(crate) fn judge_herdr(
     if rescan.status.instance != key.instance {
         return Err(HerdrError::Changed(HerdrChange::Reset));
     }
-    let terminal = rescan
-        .terminals
-        .iter()
-        .find(|t| t.id == key.runtime_id)
-        .ok_or(HerdrError::Changed(HerdrChange::Gone))?;
-    match terminal.created_ms {
-        None => Err(HerdrError::CheckFailed(
-            "The Herdr core did not say when this terminal was created.".into(),
-        )),
-        Some(created) if created != witness => {
-            Err(HerdrError::Changed(HerdrChange::WitnessChanged))
-        }
-        Some(_) if !terminal.live => Err(HerdrError::Changed(HerdrChange::Finished)),
-        Some(_) => Ok(()),
+    let terminal = &rescan.terminal;
+    if terminal.id != key.runtime_id {
+        return Err(HerdrError::CheckFailed(
+            "The Herdr core answered for another terminal.".into(),
+        ));
     }
+    if terminal.created_ms != witness {
+        return Err(HerdrError::Changed(HerdrChange::WitnessChanged));
+    }
+    if !terminal.live {
+        return Err(HerdrError::Changed(HerdrChange::Finished));
+    }
+    Ok(())
 }
 
 fn step2(cause: &str) -> HerdrError {
@@ -266,19 +284,47 @@ fn step2(cause: &str) -> HerdrError {
     }
 }
 
-/// Holds the client's output until step 3 says the core is the one the
-/// Rescan read, and [`SETTLE`] after. Confirmed, what was held and what
-/// follows go on in order; failed, the PTY closes and nothing is shown.
+/// The client ended once it had attached: what it wrote may be the
+/// terminal's screen, so none of it is shown as the cause.
+fn ended_after_attach() -> HerdrError {
+    HerdrError::AttachFailed {
+        step: 3,
+        cause: "The Herdr client exited while the attach was checked.".into(),
+    }
+}
+
+fn lost() -> HerdrError {
+    HerdrError::CheckFailed("The connection to the host was lost before Herdr attached.".into())
+}
+
+/// Adds `bytes` to what is held, within [`MAX_HELD`].
+fn hold(held: &mut Vec<u8>, bytes: &[u8]) -> Result<(), HerdrError> {
+    held.extend_from_slice(bytes);
+    if held.len() > MAX_HELD {
+        return Err(step2("Herdr sent too much before it attached."));
+    }
+    Ok(())
+}
+
+/// Holds the client's output until it wrote [`ATTACHED`] and step 3 says the
+/// core is the one the Rescan read. Confirmed, what the client wrote from
+/// [`ATTACHED`] on goes on in order; failed, the PTY closes and nothing is
+/// shown. `rescan_asked` is when the Rescan was asked: a core that ran all
+/// along has been up at least from then until step 3's answer arrived.
 ///
 /// # Errors
-/// Step 2 for a client that ended, with the first line it wrote; step 3 for a
-/// check that failed, [`HerdrError::Reset`] and [`HerdrError::Restarted`].
-pub(super) async fn confirm_herdr(
+/// Step 2 for a client that ended or never attached, with the `error:` line
+/// it wrote; step 3 for a check that failed or a client that ended during
+/// it, [`HerdrError::Reset`] and [`HerdrError::Restarted`].
+pub(super) async fn confirm_herdr<F>(
     stream: TerminalStream,
-    check: impl Future<Output = (Instant, Result<HerdrReply, HerdrError>)>,
-    answered: Instant,
+    check: impl FnOnce() -> F,
+    rescan_asked: Instant,
     rescanned: &HerdrStatus,
-) -> Result<TerminalStream, HerdrError> {
+) -> Result<TerminalStream, HerdrError>
+where
+    F: Future<Output = (Instant, Result<HerdrReply, HerdrError>)>,
+{
     let TerminalStream {
         input,
         mut events,
@@ -286,56 +332,56 @@ pub(super) async fn confirm_herdr(
     } = stream;
     let mut guard = attach::Unconfirmed(Some(terminator));
     let mut held: Vec<u8> = Vec::new();
-    let mut settle: Option<Instant> = None;
-    let mut check = std::pin::pin!(check);
-    let mut checked = false;
+    // Step 2: the client's own proof that it attached.
+    let deadline = Instant::now() + ATTACH_WAIT;
     loop {
         tokio::select! {
-            (asked, reply) = &mut check, if !checked => {
-                checked = true;
-                let status = match reply {
-                    Ok(HerdrReply::Status(status)) => status,
-                    Ok(HerdrReply::Rescan(_)) => {
-                        return Err(HerdrError::AttachFailed {
-                            step: 3,
-                            cause: "The reply of the Herdr command could not be read.".into(),
-                        });
-                    }
-                    Err(error) => {
-                        return Err(HerdrError::AttachFailed { step: 3, cause: error.to_string() });
-                    }
-                };
-                if status.instance != rescanned.instance {
-                    return Err(HerdrError::Reset);
-                }
-                // The core answered the Rescan before `answered` and this
-                // check after `asked`: a core that ran all along has been up
-                // at least that long.
-                let between = asked.saturating_duration_since(answered).as_millis();
-                if u128::from(status.uptime_ms) < between {
-                    return Err(HerdrError::Restarted);
-                }
-                settle = Some(Instant::now() + SETTLE);
-            }
-            () = tokio::time::sleep_until(settle.unwrap_or_else(Instant::now)), if settle.is_some() => {
-                break;
-            }
+            biased;
             event = events.recv() => match event {
                 Some(TerminalEvent::Output(bytes)) => {
-                    held.extend_from_slice(&bytes);
-                    if held.len() > MAX_HELD {
-                        return Err(step2("Herdr sent too much before it attached."));
+                    let from = held.len().saturating_sub(ATTACHED.len() - 1);
+                    hold(&mut held, &bytes)?;
+                    if let Some(at) = find(&held[from..], ATTACHED) {
+                        held.drain(..from + at);
+                        break;
                     }
                 }
-                Some(TerminalEvent::Lost) => {
-                    return Err(HerdrError::CheckFailed(
-                        "The connection to the host was lost before Herdr attached.".into(),
-                    ));
-                }
+                Some(TerminalEvent::Lost) => return Err(lost()),
                 Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => {
-                    return Err(step2(&crate::host_access::herdr_message(&strip_escapes(&held))));
+                    return Err(step2(&client_error(&held)));
                 }
             },
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(step2("Herdr did not confirm the attach."));
+            }
+        }
+    }
+    // Step 3. A client that ends first wins over the answer.
+    let mut check = std::pin::pin!(check());
+    loop {
+        tokio::select! {
+            biased;
+            event = events.recv() => match event {
+                Some(TerminalEvent::Output(bytes)) => hold(&mut held, &bytes)?,
+                Some(TerminalEvent::Lost) => return Err(lost()),
+                Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => {
+                    return Err(ended_after_attach());
+                }
+            },
+            (arrived, reply) = &mut check => {
+                judge_status(reply, arrived.saturating_duration_since(rescan_asked), rescanned)?;
+                break;
+            }
+        }
+    }
+    // An end already queued is not hidden behind the answer.
+    loop {
+        match events.try_recv() {
+            Ok(TerminalEvent::Output(bytes)) => hold(&mut held, &bytes)?,
+            Ok(TerminalEvent::Lost) => return Err(lost()),
+            Ok(TerminalEvent::Exited { .. } | TerminalEvent::Closed)
+            | Err(TryRecvError::Disconnected) => return Err(ended_after_attach()),
+            Err(TryRecvError::Empty) => break,
         }
     }
     let terminator = guard.0.take();
@@ -355,6 +401,56 @@ pub(super) async fn confirm_herdr(
         events: relayed,
         terminator: terminator.unwrap_or_else(|| Box::new(attach::NoTerminator)),
     })
+}
+
+/// Judges step 3's answer. `since` runs from the Rescan's question to this
+/// answer's arrival: the core the Rescan read had been up before the
+/// question, so the same core has been up at least that long.
+fn judge_status(
+    reply: Result<HerdrReply, HerdrError>,
+    since: Duration,
+    rescanned: &HerdrStatus,
+) -> Result<(), HerdrError> {
+    let status = match reply {
+        Ok(HerdrReply::Status(status)) => status,
+        Ok(HerdrReply::Rescan(_)) => {
+            return Err(HerdrError::AttachFailed {
+                step: 3,
+                cause: "The reply of the Herdr command could not be read.".into(),
+            });
+        }
+        Err(error) => {
+            return Err(HerdrError::AttachFailed {
+                step: 3,
+                cause: error.to_string(),
+            });
+        }
+    };
+    if status.instance != rescanned.instance {
+        return Err(HerdrError::Reset);
+    }
+    if u128::from(status.uptime_ms) < since.as_millis() {
+        return Err(HerdrError::Restarted);
+    }
+    Ok(())
+}
+
+/// Where `needle` starts in `haystack`. O(n·m), m is a few bytes.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The cause a client gave before it attached: its `error:` line. Before
+/// [`ATTACHED`] the client draws nothing of the terminal, so that line is its
+/// own. Without one the cause is not guessed.
+fn client_error(held: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&strip_escapes(held)).into_owned();
+    text.lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("error: "))
+        .map(|message| shown_text(message, 200).trim().to_owned())
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| "The Herdr client exited before it attached.".into())
 }
 
 /// `bytes` without CSI and OSC escape sequences, so the message a client

@@ -803,6 +803,41 @@ describe("a Herdr space", () => {
     expect(herdrCommands()).toEqual([]);
   });
 
+  it("keeps the row of a terminal whose tab waits, and its Attach rescans that tab", async () => {
+    const { app, host } = await withSpace();
+    fakeRuntimeControls.herdr(host.id, [{ id: "t1", name: "t1", witness: 1_700_000_000 }]);
+    // A restored tab of t1 waits for the person: nothing is attached.
+    app.workspace.newTab(
+      { host: null, project: "home", kind: "terminal" },
+      {
+        kind: "runtime",
+        hostId: host.id,
+        label: host.label,
+        key: { instance: "herdr:core", runtimeId: "t1" },
+        witness: 1_700_000_000,
+        waiting: true,
+      },
+    );
+    const pane = app.workspace.activeTab!.focused;
+    await expect
+      .poll(() => app.workspace.terminal(pane)?.getStatus())
+      .toMatchObject({ kind: "failed", waiting: true });
+    const before = tabs(app).length;
+    await page.getByRole("button", { name: "Show tabs in train" }).click();
+    const button = herdrAttach("t1");
+    await expect.element(button).toBeInTheDocument();
+    await button.click();
+    await page
+      .getByRole("dialog", { name: "Attach Herdr terminal t1?" })
+      .getByRole("button", { name: "Attach" })
+      .click();
+    // The waiting tab attaches: no second tab, and the row leaves with it.
+    await expect.poll(() => app.workspace.terminal(pane)?.getStatus().kind).toBe("running");
+    expect(tabs(app)).toHaveLength(before);
+    expect(herdrCommands()).toEqual(["herdr attach t1"]);
+    await expect.element(button).not.toBeInTheDocument();
+  });
+
   it("attaches by hand only a terminal whose metadata could not be read", async () => {
     const made = await setup();
     made.inventory.spaces = [{ id: SPACE_ID, space: "s1", folder: "/srv/train", name: "train" }];

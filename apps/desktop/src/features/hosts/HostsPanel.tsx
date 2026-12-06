@@ -162,6 +162,12 @@ export function HostsPanel({
     shell.runtimeTabs.subscribe,
     shell.runtimeTabs.getTabSessions,
   );
+  // A tab that waits for the person attached nothing: its row stays, and its
+  // Attach rescans that tab.
+  const waitingKeys = useSyncExternalStore(
+    shell.runtimeTabs.subscribe,
+    shell.runtimeTabs.getWaitingKeys,
+  );
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<Editing | undefined>();
   const [cloud, setCloud] = useState(false);
@@ -335,9 +341,14 @@ export function HostsPanel({
     () => (projectsReady ? [...projects.projects, ...spaceProjects(inventory)] : projects.projects),
     [projects.projects, projectsReady, inventory],
   );
+  const attachedKeys = useMemo(() => {
+    const open = openKeys ?? NO_KEYS;
+    if (!waitingKeys || waitingKeys.size === 0) return open;
+    return new Set([...open].filter((key) => !waitingKeys.has(key)));
+  }, [openKeys, waitingKeys]);
   const sessionRows = useMemo(
-    () => indexSessions(inventory, treeProjects, openKeys ?? NO_KEYS, projectsReady, pages),
-    [inventory, treeProjects, openKeys, projectsReady, pages],
+    () => indexSessions(inventory, treeProjects, attachedKeys, projectsReady, pages),
+    [inventory, treeProjects, attachedKeys, projectsReady, pages],
   );
   const lostTabs = useMemo(() => {
     const lost = new Set<string>();

@@ -47,7 +47,7 @@ import {
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
-import { InventoryStore } from "@/features/hosts/inventory-store.ts";
+import { herdrOriginOf, InventoryStore } from "@/features/hosts/inventory-store.ts";
 import { AvatarStore } from "@/features/hosts/avatar-store.ts";
 import { ProjectsStore } from "@/features/hosts/projects-store.ts";
 import { TreeState } from "@/features/hosts/tree-state.ts";
@@ -709,6 +709,8 @@ export class AppShell {
             ? {
                 startHerdr: (ask: PromptHandler) =>
                   this.runtime?.startHerdr?.(spec.hostId, ask) ?? Promise.resolve(),
+                herdrOrigin: (key: SessionKeyView, witness: number) =>
+                  herdrOriginOf(this.inventory?.getSnapshot(), spec.hostId, key, witness),
               }
             : {}),
           ...(links

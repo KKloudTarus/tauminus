@@ -25,6 +25,7 @@ import {
   type LinkView,
   type PromptKind,
   type SessionClient,
+  type SessionKeyView,
   SessionCommandError,
   type SessionSpec,
   type SettingView,
@@ -193,6 +194,22 @@ function isHerdr(spec: SessionSpec): boolean {
   return spec.kind === "runtime" && spec.key.instance.startsWith("herdr:");
 }
 
+/** The session name and space of a Herdr terminal, as a scan read them. */
+export interface HerdrOrigin {
+  readonly session: string;
+  readonly space?: string;
+}
+
+/** `spec` marked with `origin`: its session and its space, or none. */
+function withOrigin<T extends { session?: string; space?: string }>(
+  spec: T,
+  origin: HerdrOrigin,
+): T {
+  const next = { ...spec, session: origin.session };
+  delete next.space;
+  return origin.space === undefined ? next : { ...next, space: origin.space };
+}
+
 /** A link on which a session can attach: SSH is up, with or without the host state. */
 function linkIsUp(link: LinkView | undefined): boolean {
   return link?.kind === "connected" || link?.kind === "stateUnavailable";
@@ -227,6 +244,9 @@ export class TerminalController {
   readonly #retryByKey: (() => boolean) | undefined;
   readonly #mayReattach: (() => boolean) | undefined;
   readonly #specChanged: (() => void) | undefined;
+  readonly #herdrOrigin:
+    | ((key: SessionKeyView, witness: number) => HerdrOrigin | undefined)
+    | undefined;
   /** Settles once this terminal's session is closed; at once when it had none. */
   closed: Promise<void> = Promise.resolve();
   #openGate: Promise<unknown> | undefined;
@@ -417,6 +437,11 @@ export class TerminalController {
       /** Starts a new session in this pane's place, offered once its session is gone. */
       newSession?: () => void;
       rescan?: () => void;
+      /**
+       * For a Herdr pane: the session name and space the host's last scan
+       * read for this key and creation time, if it read them.
+       */
+      herdrOrigin?: (key: SessionKeyView, witness: number) => HerdrOrigin | undefined;
       /** Runs Start core on the host of this pane's Herdr session, asking SSH questions through `ask`. */
       startHerdr?: (
         ask: (prompt: PromptKind, withdrawn?: AbortSignal) => Promise<AnswerSpec>,
@@ -473,6 +498,7 @@ export class TerminalController {
     this.#runtime = options.runtime;
     this.newSession = options.newSession;
     this.rescan = options.rescan;
+    this.#herdrOrigin = options.herdrOrigin;
     const startHerdr = options.startHerdr;
     this.startHerdr = startHerdr
       ? () => startHerdr((prompt, withdrawn) => this.#ask(prompt, withdrawn))
@@ -784,12 +810,13 @@ export class TerminalController {
    * The person's Rescan of a waiting Herdr session: the backend reads the
    * core with the Herdr command, checks this key against it, and attaches.
    * The pane said beforehand that the command starts a stopped core.
+   * `origin` is what the tree row the person attached from says of it.
    */
-  rescanHerdr(): void {
+  rescanHerdr(origin?: HerdrOrigin): void {
     const spec = this.#spec;
     if (this.#status.kind !== "failed" || this.#status.waiting !== true) return;
     if (spec.kind !== "runtime") return;
-    this.#spec = { ...spec, waiting: false };
+    this.#spec = { ...(origin ? withOrigin(spec, origin) : spec), waiting: false };
     this.retry();
   }
 
@@ -851,6 +878,14 @@ export class TerminalController {
         ...(spec.project === undefined ? {} : { project: spec.project }),
       };
       this.#specChanged?.();
+    } else if (spec.kind === "runtime" && isHerdr(spec) && spec.session === undefined) {
+      // Restored with its key only: the names come from a scan of this very
+      // terminal, or stay unknown.
+      const origin = this.#herdrOrigin?.(info.key, info.witness);
+      if (origin) {
+        this.#spec = withOrigin(spec, origin);
+        this.#specChanged?.();
+      }
     }
     this.#runtime?.attached(info);
   }
