@@ -1317,7 +1317,9 @@ fn read_process_lines(code: Option<i32>, text: &str) -> Result<Option<Vec<Proces
         );
         tmux_session_id(session).ok_or(())?;
         let pane = number(pane.strip_prefix('%').ok_or(())?).ok_or(())?;
-        let pane_pid = number(pane_pid).filter(|pid| *pid > 0).ok_or(())?;
+        // A pane with no process (`split-window -I` makes one) reports pid 0: an
+        // ordinary pane. No target is bound to a pid of 0, so it ends nobody.
+        let pane_pid = number(pane_pid).ok_or(())?;
         let ended = match state {
             "-" => None,
             dead => {
@@ -1678,7 +1680,8 @@ fn read_pane_list(code: Option<i32>, text: &str) -> PaneList {
         };
         let (Some(id), Some(pid), Some(state), Some(tagged)) = (
             number(id),
-            number(pid).filter(|pid| *pid > 0),
+            // A pane with no process (`split-window -I`) reports pid 0: ordinary.
+            number(pid),
             state,
             tagged,
         ) else {
@@ -1703,7 +1706,7 @@ fn launch_pane(lines: &[PaneLine]) -> Option<LaunchPane> {
     let mut found = None;
     for line in lines
         .iter()
-        .filter(|line| line.tagged && line.state == PaneState::Running)
+        .filter(|line| line.tagged && line.state == PaneState::Running && line.pid > 0)
     {
         if found.is_some() {
             return None;
@@ -1867,8 +1870,10 @@ fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxErr
             .and_then(|id| id.parse::<u32>().ok())
             .ok_or_else(unreadable)?;
         let tagged = length(tag).ok_or_else(unreadable)? > 0;
+        // The pane's own pid, a canonical decimal: 0 for a pane with no process
+        // (`split-window -I`), which is an ordinary pane and no launch pane.
         let pid = Some(pid)
-            .filter(|pid| !pid.starts_with('0'))
+            .filter(|pid| *pid == "0" || !pid.starts_with('0'))
             .and_then(length)
             .and_then(|pid| u32::try_from(pid).ok())
             .ok_or_else(unreadable)?;
@@ -1877,7 +1882,7 @@ fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxErr
         }
         panes.push((PaneId(id), tagged));
         // `<32 hex key><decimal pid>`: the pid the tag names is the pane's own.
-        if hex.len() > 32 && hex.is_char_boundary(32) {
+        if pid > 0 && hex.len() > 32 && hex.is_char_boundary(32) {
             let (key, tag_pid) = hex.split_at(32);
             if tag_pid == pid.to_string() {
                 launches.push((
@@ -2519,6 +2524,12 @@ mod tests {
             let other = marks(&format!("A 0\nP %7 41 {hex} 4242\n")).unwrap();
             assert!(other.agent() && other.launches.is_empty(), "{hex}");
         }
+        // A pane with no process reports pid 0: an ordinary pane when it has no
+        // tag, and a tagged pane (protected) that is no launch pane when it has one.
+        let empty = marks("A 0\nP %1 0  0\n").unwrap();
+        assert!(!empty.agent() && empty.launches.is_empty());
+        let tagged_empty = marks(&format!("A 0\nP %1 41 {KEY}0 0\n")).unwrap();
+        assert!(tagged_empty.agent() && tagged_empty.launches.is_empty());
         assert_eq!(marks("A 0\n").unwrap().panes.len(), 0);
         assert!(matches!(
             marks("MISMATCH\n"),
@@ -2545,7 +2556,7 @@ mod tests {
             "A 3\nP %1 -1  4242\n",
             "A 3\nP %1 1  4242 1\n",
             "A 3\nP %1 1 zz 4242\n",
-            "A 3\nP %1 1  0\n",
+            "A 3\nP %1 1  007\n",
             "A 3\nP %1 1  x\n",
             "A 3\nP %1 0  4242",
             "A 3\nQ %1 0  4242\n",
@@ -2613,6 +2624,108 @@ mod tests {
             );
         }
         assert!(!real.dir.join("HACKED2").exists());
+    }
+
+    /// `split-window -I` makes a pane with no process, which reports pid 0 and
+    /// is dead. The listings of the marker read, the launch pane and the process
+    /// check all read it as an ordinary pane: it fails no attach and no read, and
+    /// it is no launch pane, with a tag or without one.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_pane_with_no_process_is_an_ordinary_pane_in_every_listing_on_a_real_tmux() {
+        const KEY: &str = "fedcba9876543210fedcba9876543210";
+        let Some(real) = RealTmux::new("empty-pane").await else {
+            return;
+        };
+        let empty_pane = |session: &str| {
+            use std::io::Write as _;
+            let mut child = std::process::Command::new("tmux")
+                .args([
+                    "-L",
+                    "default",
+                    "split-window",
+                    "-dI",
+                    "-t",
+                    session,
+                    "-P",
+                    "-F",
+                ])
+                .arg("#{pane_id}")
+                .env("TMUX_TMPDIR", &real.dir)
+                .env_remove("TMUX")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"output").unwrap();
+            let out = child.wait_with_output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        for tagged in [false, true] {
+            let name = format!("empty-{tagged}");
+            let (identity, agent_pane) = session_of_two(&real, &name).await;
+            let empty = empty_pane(&name);
+            assert!(empty.starts_with('%'), "{empty:?}");
+            let pid = real
+                .tmux(&["display-message", "-p", "-t", &empty, "#{pane_pid}"])
+                .1
+                .trim()
+                .to_owned();
+            assert_eq!(pid, "0", "the pane has no process");
+            let agent_pid = real
+                .tmux(&["display-message", "-p", "-t", &agent_pane, "#{pane_pid}"])
+                .1
+                .trim()
+                .to_owned();
+            if tagged {
+                let set = real.tmux(&[
+                    "set-option",
+                    "-p",
+                    "-t",
+                    &agent_pane,
+                    LAUNCH_PANE_OPTION,
+                    &format!("{KEY}:{agent_pid}"),
+                ]);
+                assert_eq!(set.0, Some(0), "{set:?}");
+            }
+
+            // The marker read: the attach works.
+            let reply = real
+                .sh(&agent_marker_command(&identity).unwrap(), &[])
+                .await;
+            let marks =
+                read_agent_marks(reply.0, &reply.1).unwrap_or_else(|e| panic!("{e:?}: {reply:?}"));
+            assert_eq!(marks.agent(), tagged, "{reply:?}");
+            let flags: Vec<(String, bool)> = marks
+                .panes
+                .iter()
+                .map(|(id, tagged)| (format!("%{}", id.0), *tagged))
+                .collect();
+            assert!(flags.contains(&(empty.clone(), false)), "{flags:?}");
+            assert!(flags.contains(&(agent_pane.clone(), tagged)), "{flags:?}");
+            // Only the agent's pane is a launch pane, and only when it is tagged.
+            assert_eq!(marks.launches.len(), usize::from(tagged), "{marks:?}");
+            if tagged {
+                assert_eq!(format!("%{}", marks.launches[0].1.id.0), agent_pane);
+            }
+
+            // The launch pane read and the recovery listing read it too.
+            let reply = real
+                .sh(&agent_pane_command(&identity, KEY).unwrap(), &[])
+                .await;
+            let PaneList::Panes(lines) = read_pane_list(reply.0, &reply.1) else {
+                panic!("{reply:?}");
+            };
+            assert_eq!(lines.len(), 3);
+            assert_eq!(
+                launch_pane(&lines).is_some(),
+                tagged,
+                "a pane with no process is never the launch pane"
+            );
+            // The process check lists every pane of the server.
+            let all = real.tmux(&["list-panes", "-a", "-F", FORMAT_PROCESS]);
+            assert!(read_process_lines(all.0, &all.1).is_ok(), "{all:?}");
+        }
     }
 
     /// The marker read prints lengths, hex digits and pids, whatever a pane or
@@ -3529,7 +3642,7 @@ mod tests {
             (Some(0), "Q 4000 1700000000 $1 %3 900 - -\n"),
             (Some(0), "Q 4000 1700000000 1 %3 900 -\n"),
             (Some(0), "Q 4000 1700000000 $1 3 900 -\n"),
-            (Some(0), "Q 4000 1700000000 $1 %3 0 -\n"),
+            (Some(0), "Q 4000 1700000000 $1 %3 007 -\n"),
             (Some(0), "Q 4000 1700000000 $1 %3 900 x3\n"),
             (Some(0), "Q 4000 1700000000 $1 %3 900 xa:b\n"),
             (Some(0), "Q 4000 1700000000 $1 %3 900 -\nnonsense\n"),
@@ -3540,6 +3653,11 @@ mod tests {
         ] {
             assert!(read_process_lines(code, text).is_err(), "{code:?} {text:?}");
         }
+        // A pane with no process reports pid 0: a pane like any other.
+        let lines = read_process_lines(Some(0), "Q 4000 1700000000 $1 %3 0 x0:\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lines[0].pane.pid, 0);
     }
 
     /// On a real tmux the one listing tells a running agent from one whose
