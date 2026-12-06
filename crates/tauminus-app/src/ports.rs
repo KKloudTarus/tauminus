@@ -105,6 +105,12 @@ impl fmt::Debug for TerminalStream {
 
 #[derive(Debug, Error)]
 pub enum LaunchError {
+    #[error("could not open shell folder {}: {source}", path.display())]
+    FolderUnavailable {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("failed to start {program}: {source}")]
     Spawn {
         program: String,
