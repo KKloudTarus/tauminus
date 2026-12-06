@@ -24,6 +24,7 @@ import { type MoveOutcome, orderHosts } from "./reorder.ts";
 
 export interface HostsState {
   readonly view: HostsView;
+  readonly pendingDeletes: ReadonlyMap<string, Promise<void>>;
   readonly status: "loading" | "ready" | "failed";
   /** Why the list could not load; the sidebar shows it instead of hosts. */
   readonly error: string | undefined;
@@ -74,6 +75,7 @@ export class HostsStore {
   readonly #listeners = new Set<() => void>();
   #state: HostsState = {
     view: EMPTY,
+    pendingDeletes: new Map(),
     status: "loading",
     error: undefined,
     configAliases: 0,
@@ -201,9 +203,23 @@ export class HostsStore {
     await this.#publish(epoch, await this.#client.setFavourite(id, favourite));
   }
 
-  async deleteHost(id: string): Promise<void> {
+  deleteHost(id: string): Promise<void> {
+    const existing = this.#state.pendingDeletes.get(id);
+    if (existing) return existing;
     const epoch = this.#epoch;
-    await this.#publish(epoch, await this.#client.deleteHost(id));
+    const request = Promise.resolve()
+      .then(() => this.#client.deleteHost(id))
+      .then((view) => this.#publish(epoch, view))
+      .finally(() => {
+        const pendingDeletes = new Map(this.#state.pendingDeletes);
+        pendingDeletes.delete(id);
+        this.#set({ ...this.#state, pendingDeletes });
+      });
+    this.#set({
+      ...this.#state,
+      pendingDeletes: new Map(this.#state.pendingDeletes).set(id, request),
+    });
+    return request;
   }
 
   /**

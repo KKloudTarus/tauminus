@@ -570,7 +570,9 @@ export function HostsPanel({
     }
     entries.push({
       label: "Edit host",
-      run: () => setEditing({ kind: "host", host: view }),
+      ...(state.pendingDeletes.has(view.id)
+        ? { reason: "Deletion in progress" }
+        : { run: () => setEditing({ kind: "host", host: view }) }),
     });
     const group = state.view.groups.find((g) => g.id === view.group);
     if (group)

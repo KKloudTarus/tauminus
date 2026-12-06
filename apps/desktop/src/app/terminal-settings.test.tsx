@@ -33,6 +33,7 @@ interface Started {
   web: string;
   db: string;
   settings: SettingsClient;
+  hosts: ReturnType<typeof fakeHosts>;
 }
 
 /** Two saved hosts, web and db, and the settings the test seeded. */
@@ -76,7 +77,7 @@ async function start(
       <Root shell={app} />
     </div>,
   );
-  const started: Started = { app, web: ids["web"] ?? "", db: ids["db"] ?? "", settings };
+  const started: Started = { app, web: ids["web"] ?? "", db: ids["db"] ?? "", settings, hosts };
   return started;
 }
 
@@ -453,15 +454,15 @@ describe("Terminal settings in the dialog", () => {
   });
 
   it("finishes deleting one host while preserving another host's open draft", async () => {
-    const { app, web, db } = await start(async () => {});
-    const remove = app.hosts.deleteHost.bind(app.hosts);
+    const { app, web, db, hosts } = await start(async () => {});
+    const remove = hosts.deleteHost.bind(hosts);
     let release!: () => void;
     const wait = new Promise<void>((done) => {
       release = done;
     });
-    const pending = vi.spyOn(app.hosts, "deleteHost").mockImplementation(async (id) => {
+    const pending = vi.spyOn(hosts, "deleteHost").mockImplementation(async (id) => {
       await wait;
-      await remove(id);
+      return remove(id);
     });
     app.openHostTools(web);
     const dialog = page.getByRole("dialog", { name: "Host tools" });
@@ -540,16 +541,16 @@ describe("Terminal settings in the dialog", () => {
   it.each(["success", "failure"])(
     "holds both forms until a same-target deletion settles with %s",
     async (outcome) => {
-      const { app, web, db } = await start(async () => {});
-      const remove = app.hosts.deleteHost.bind(app.hosts);
+      const { app, web, db, hosts } = await start(async () => {});
+      const remove = hosts.deleteHost.bind(hosts);
       let release!: () => void;
       const waiting = new Promise<void>((resolve) => {
         release = resolve;
       });
-      vi.spyOn(app.hosts, "deleteHost").mockImplementation(async (id) => {
+      vi.spyOn(hosts, "deleteHost").mockImplementation(async (id) => {
         await waiting;
         if (outcome === "failure") throw new Error("Delete refused");
-        await remove(id);
+        return remove(id);
       });
       app.openHostTools(web);
       const dialog = page.getByRole("dialog", { name: "Host tools" });
@@ -571,6 +572,53 @@ describe("Terminal settings in the dialog", () => {
       release();
       await expect.element(add).toBeEnabled();
       await expect.element(target).toHaveValue(outcome === "success" ? "" : web);
+    },
+  );
+
+  it.each([
+    { initialEdit: true, success: true },
+    { initialEdit: false, success: false },
+  ])(
+    "keeps a pending deletion guarded after reopening (initialEdit=$initialEdit, success=$success)",
+    async ({ initialEdit, success }) => {
+      const { app, hosts, web } = await start(async () => {});
+      const remove = hosts.deleteHost.bind(hosts);
+      let finish!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const request = vi.spyOn(hosts, "deleteHost").mockImplementation(async (id) => {
+        await waiting;
+        if (!success) throw new Error("Delete refused");
+        return remove(id);
+      });
+      app.openHostTools(web);
+      const dialog = page.getByRole("dialog", { name: "Host tools" });
+      await dialog.getByRole("button", { name: "Delete host" }).click();
+      await dialog.getByRole("button", { name: "Confirm delete" }).click();
+      const sameRequest = app.hosts.deleteHost(web);
+      await dialog.getByRole("button", { name: "Close", exact: true }).click();
+      await expect.element(dialog).not.toBeInTheDocument();
+      app.openHostTools(web, initialEdit);
+      const edit = dialog.getByRole("button", { name: "Edit host" });
+      const add = dialog.getByRole("button", { name: "Add host" });
+      await expect.element(edit).toBeDisabled();
+      await expect.element(add).toBeDisabled();
+      await expect.element(dialog.getByRole("button", { name: "Delete host" })).toBeDisabled();
+      expect(request).toHaveBeenCalledTimes(1);
+      finish();
+      const outcome = await sameRequest.then(
+        () => "deleted",
+        (error: Error) => error.message,
+      );
+      expect(outcome).toBe(success ? "deleted" : "Delete refused");
+      await expect.element(add).toBeEnabled();
+      expect(app.hosts.getSnapshot().view.hosts.some((host) => host.id === web)).toBe(!success);
+      expect(edit.elements()).toHaveLength(success ? 0 : 1);
+      if (!success) await edit.click();
+      expect(dialog.getByRole("textbox", { name: "Notes" }).elements()).toHaveLength(
+        success ? 0 : 1,
+      );
     },
   );
 

@@ -169,7 +169,7 @@ export function HostToolsDialog({
   initialEdit?: boolean;
   onClose: () => void;
 }) {
-  const { view, status, error } = useSyncExternalStore(
+  const { view, status, error, pendingDeletes } = useSyncExternalStore(
     shell.hosts.subscribe,
     shell.hosts.getSnapshot,
   );
@@ -180,7 +180,7 @@ export function HostToolsDialog({
   const [dirty, setDirty] = useState(false);
   const leave = useRef<((then: () => void) => void) | null>(null);
   const [editing, setEditing] = useState<"add" | "edit" | undefined>(
-    initialEdit ? "edit" : undefined,
+    initialEdit && !pendingDeletes.has(target) ? "edit" : undefined,
   );
   const titleId = useId();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
@@ -195,12 +195,12 @@ export function HostToolsDialog({
   const compact = useSyncExternalStore(subscribeCompact, isCompact);
   const [level, setLevel] = useState<"sections" | "page">("page");
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [deleting, setDeleting] = useState<string>();
+  const deleting = pendingDeletes.has(target);
   const [tag, setTag] = useState("");
   const [section, setSection] = useState<Section>("Hosts");
   const [message, setMessage] = useState("");
   const host = view.hosts.find((item) => item.id === target);
-  const targetPending = target === savingFavourite || target === deleting;
+  const targetPending = target === savingFavourite || deleting;
   const identity = host?.settings.identity
     ? (vault.identities.find((item) => item.id === host.settings.identity)?.name ??
       "Saved identity")
@@ -259,15 +259,12 @@ export function HostToolsDialog({
 
   const deleteTarget = async () => {
     if (!host || deleting) return;
-    setDeleting(host.id);
     try {
       await shell.hosts.deleteHost(host.id);
       if (selected.current === host.id) changeTarget("");
     } catch (failure) {
       if (selected.current === host.id)
         setMessage(failure instanceof Error ? failure.message : String(failure));
-    } finally {
-      setDeleting(undefined);
     }
   };
 
@@ -492,7 +489,7 @@ export function HostToolsDialog({
                         <button
                           className="btn btn-danger"
                           type="button"
-                          disabled={Boolean(deleting)}
+                          disabled={deleting}
                           onClick={() => void deleteTarget()}
                         >
                           Confirm delete
@@ -502,7 +499,7 @@ export function HostToolsDialog({
                       <button
                         className="btn"
                         type="button"
-                        disabled={Boolean(deleting)}
+                        disabled={deleting}
                         onClick={() => setConfirmDelete(true)}
                       >
                         Delete host
