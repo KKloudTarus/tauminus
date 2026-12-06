@@ -379,6 +379,53 @@ mod book {
             Some(PolicyError::NoSuchHost)
         );
     }
+
+    /// The fence of a reply reads the policy and the name of a `prod` host.
+    /// A rename saved while that read waits lands on one side of it: the
+    /// read never pairs the old revision with the new name.
+    #[tokio::test]
+    async fn the_policy_and_the_name_of_a_prod_host_come_from_one_saved_list() {
+        let (book, prod) = book_with("prod-db", &["prod"]).await;
+        let before = BookPolicy(Arc::clone(&book)).snapshot(&prod).await.unwrap();
+        // The list is held: the read queues for it first, the rename second.
+        let reading = book.reading().await;
+        let read = tokio::spawn({
+            let (book, prod) = (Arc::clone(&book), prod.clone());
+            async move { BookPolicy(book).snapshot(&prod).await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let rename = tokio::spawn({
+            let (book, prod) = (Arc::clone(&book), prod.clone());
+            async move {
+                book.edit(|inventory| {
+                    let mut host = inventory.host(&prod).unwrap().clone();
+                    host.label = Label::parse("prod-db2").unwrap();
+                    inventory.put_host(host)
+                })
+                .await
+            }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        drop(reading);
+        let read = read.await.unwrap().unwrap();
+        rename.await.unwrap().unwrap();
+        let after = BookPolicy(book).snapshot(&prod).await.unwrap();
+        assert!(
+            after.revision > before.revision,
+            "a rename of a prod host is a new revision"
+        );
+        assert_eq!(after.confirm_name.as_deref(), Some("prod-db2"));
+        let pair = (read.revision, read.confirm_name);
+        assert!(
+            pair == (before.revision, before.confirm_name.clone())
+                || pair == (after.revision, after.confirm_name.clone()),
+            "{pair:?} is neither {before:?} nor {after:?}"
+        );
+    }
 }
 
 #[test]

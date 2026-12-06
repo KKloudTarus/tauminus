@@ -74,20 +74,15 @@ pub(crate) struct BookPolicy(pub(crate) Arc<HostBook>);
 impl PolicySource for BookPolicy {
     fn snapshot<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Snapshot, PolicyError>> {
         Box::pin(async move {
-            match self.0.guard_policy(host).await {
-                Ok(policy) => {
+            // One read of the host book: the name and the policy are of the same
+            // saved list, and a rename of a `prod` host is a new revision.
+            match self.0.guard_policy_named(host).await {
+                Ok((policy, label)) => {
                     let mut snapshot = Snapshot::from_policy(&policy);
                     // On a `prod` host every finding is high impact (ADR 0006),
                     // and an Allow needs the typed host name, checked on the reply.
                     if policy.prod {
-                        let hosts = self.0.snapshot().await;
-                        snapshot.confirm_name = hosts
-                            .host(host)
-                            .map(|saved| saved.label.as_str().to_owned());
-                        // A prod host whose name cannot be read allows nothing.
-                        if snapshot.confirm_name.is_none() {
-                            return Err(PolicyError::Unavailable);
-                        }
+                        snapshot.confirm_name = Some(label);
                     }
                     Ok(snapshot)
                 }

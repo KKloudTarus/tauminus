@@ -599,6 +599,19 @@ impl HostBook {
         self.inventory.lock().await.guard_policy(id)
     }
 
+    /// The guard policy of a host and its label, read under one lock: both
+    /// belong to the same saved list, so the label is the name a `prod`
+    /// policy of that revision asks for. O(log H + d·p).
+    pub async fn guard_policy_named(&self, id: &HostId) -> Result<(Policy, String), HostsError> {
+        let inventory = self.inventory.lock().await;
+        let policy = inventory.guard_policy(id)?;
+        let label = inventory
+            .host(id)
+            .map(|host| host.label.as_str().to_owned())
+            .ok_or_else(|| HostsError::NoSuchHost(id.clone()))?;
+        Ok((policy, label))
+    }
+
     /// The current revision of a host's guard policy, for a verdict made
     /// with an older snapshot to be told apart (`agent_decision`).
     /// O(log H).
