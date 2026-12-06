@@ -414,7 +414,7 @@ describe("HostsPanel", () => {
     expect(connected.map((h) => h.id)).toEqual([web.id]);
     await page.getByRole("button", { name: "More actions for web" }).click();
     await page.getByRole("menuitem", { name: "Edit host" }).click();
-    await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("web");
+    expect(app.getState().hostTools).toEqual({ host: web.id, edit: true });
   });
   it("gives focus back to what opened Add host, and to the pane only once that is gone", async () => {
     const { app } = await setup();

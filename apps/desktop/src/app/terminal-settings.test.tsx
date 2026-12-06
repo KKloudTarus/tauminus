@@ -431,9 +431,11 @@ describe("Terminal settings in the dialog", () => {
     expect(app.hosts.getSnapshot().view.hosts.some((h) => h.id === web)).toBe(false);
   });
 
-  it("keeps unsaved host notes through Escape, Close and a scrim press until discarded", async () => {
+  it("guards the tree editor's unsaved notes through Escape, Close and a scrim press until discarded", async () => {
     const { app, web } = await start(async () => {});
-    app.openHostTools(web, true);
+    app.showTree();
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Edit host" }).click();
     const dialog = page.getByRole("dialog", { name: "Host tools" });
     const notes = dialog.getByRole("textbox", { name: "Notes" });
     await notes.fill("pending maintenance");
