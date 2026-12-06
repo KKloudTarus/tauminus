@@ -336,18 +336,14 @@ export const commands = {
 	stamp: string,
 } | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_input", { session, confirmed })),
 	/**
-	 *  Admits one automatic write to the live session. `lease` names it for
-	 *  [`agent_withdraw_input`] while it waits for the transport.
+	 *  Admits one automatic write to the live session. It goes out only if its
+	 *  transport takes it at once; a busy refusal says so, and the caller checks
+	 *  its target again before it retries.
 	 */
 	agentWriteInput: (session: SessionHandle, data: string, confirmed: {
 	key: AgentKeyView,
 	stamp: string,
-} | null, lease: string | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed, lease })),
-	/**
-	 *  The caller's target or prompt changed: refuse the automatic write named
-	 *  `lease` unless it already reached the transport.
-	 */
-	agentWithdrawInput: (session: SessionHandle, lease: string) => __TAURI_INVOKE<void>("agent_withdraw_input", { session, lease }),
+} | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed })),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
 	/**  The current workspace; empty when none was saved. */
@@ -972,7 +968,12 @@ export type AgentInputConfirmationView = {
 	stamp: string,
 };
 
-export type AgentInputGateView = { kind: "allowed" } | { kind: "skipped"; reason: string; confirmation: AgentInputConfirmationView | null };
+export type AgentInputGateView = { kind: "allowed" } | { kind: "skipped"; reason: string; confirmation: AgentInputConfirmationView | null; 
+/**
+ *  Only the queue or the transport stood in the way: the same write
+ *  may succeed once the caller has checked its target again.
+ */
+busy: boolean };
 
 /**
  *  A session key over IPC: the host, the runtime instance and the id the

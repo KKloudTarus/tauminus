@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { AgentInputConfirmationView, TerminalSession } from "@/ipc/index.ts";
+import type {
+  AgentInputConfirmationView,
+  AgentInputGateView,
+  TerminalSession,
+} from "@/ipc/index.ts";
 
 export interface AutomaticAdmission {
   write(session: TerminalSession, data: string): Promise<boolean>;
@@ -19,7 +23,7 @@ interface Target {
 
 export type InputDecision<Key> =
   | { kind: "allowed" }
-  | { kind: "skipped"; reason: string; confirmation: Key | null };
+  | { kind: "skipped"; reason: string; confirmation: Key | null; busy?: boolean };
 
 export interface SendReport {
   outcome: "skipped" | "sent";
@@ -37,16 +41,15 @@ type Check<Key> = (
   confirmed: Key | null,
 ) => InputDecision<Key> | Promise<InputDecision<Key>>;
 
-/** A write the native side holds until its writer takes the first byte. */
-interface InFlight {
-  /** Why the write no longer fits its target, if it does not. */
-  readonly invalid: () => string | undefined;
-  readonly withdraw: () => void;
-  /** Set once withdrawn: the reason the user sees. */
-  reason?: string;
-}
-
-let leases = 0;
+/**
+ * A write its transport could not take at once was refused and sent nothing.
+ * It is tried again after this wait, doubled each time up to
+ * {@link RETRY_MAX_MS}, for at most {@link RETRY_FOR_MS}: at most 23 tries.
+ * Each try checks the target first, as it is then.
+ */
+const RETRY_FIRST_MS = 10;
+const RETRY_MAX_MS = 100;
+const RETRY_FOR_MS = 2000;
 
 export class AutomaticInput {
   readonly #check: Check<AgentInputConfirmationView>;
@@ -63,7 +66,6 @@ export class AutomaticInput {
   #tails = new Map<number, Promise<boolean>>();
   #epochs = new WeakMap<Target, number>();
   #depth = new Map<number, number>();
-  #inFlight = new Set<InFlight>();
 
   getSnapshot = () => this.#reports;
   subscribe = (notify: () => void) => {
@@ -90,25 +92,8 @@ export class AutomaticInput {
     return retry();
   }
 
-  /**
-   * Rechecks every write the native side still holds against its target: the
-   * session, the broadcast group, a sign-in prompt and the completion's line.
-   * One that no longer fits is withdrawn, and refused unless its first byte
-   * already left. Call it whenever any of these may have changed.
-   */
-  recheck() {
-    for (const write of this.#inFlight) {
-      if (write.reason !== undefined) continue;
-      const reason = this.#disposed ? "Session unavailable" : write.invalid();
-      if (reason === undefined) continue;
-      write.reason = reason;
-      write.withdraw();
-    }
-  }
-
   dispose() {
     this.#disposed = true;
-    this.recheck();
     this.#pending.clear();
     this.#publish([]);
     this.#listeners.clear();
@@ -164,11 +149,20 @@ export class AutomaticInput {
     deliver: () => void,
     valid = () => true,
   ): Promise<boolean> {
+    // Earlier keys not yet sent must not follow it.
     this.#epochs.set(controller, (this.#epochs.get(controller) ?? 0) + 1);
-    // Earlier keys still held by the native writer must not follow it.
-    this.recheck();
     const session = controller.sessionId;
-    if (session !== undefined) this.#tails.delete(session);
+    // A pane still taking earlier input is busy now: the interrupt is
+    // skipped, never kept for when that input is done.
+    if (session !== undefined && this.#tails.has(session)) {
+      this.skipped(
+        controller.title || controller.defaultTitle || "Terminal",
+        session,
+        action,
+        "Input busy",
+      );
+      return Promise.resolve(false);
+    }
     return this.send(controller, action, deliver, valid, false, false, true);
   }
 
@@ -216,7 +210,8 @@ export class AutomaticInput {
       };
       // Confirmation is checked and consumed only by the native write. Probing with it
       // here could spend it while a paste or production guard still awaits a decision.
-      if (confirmed === null) {
+      // An interrupt waits for no probe: the native write decides at once.
+      if (confirmed === null && !priority) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           const probe = this.#check(session, null);
@@ -242,30 +237,30 @@ export class AutomaticInput {
         let reported = false;
         const admission: AutomaticAdmission = {
           write: async (stream, data) => {
-            const changed = invalid();
-            if (this.#disposed || changed || stream.id !== session || !stream.writeAutomatic) {
-              reported = true;
-              return skip(changed ?? "Session unavailable");
-            }
-            const lease = `automatic-${++leases}`;
-            const write: InFlight = {
-              invalid,
-              withdraw: () => {
-                stream.withdrawAutomatic?.(lease).catch(() => {});
-              },
-            };
-            this.#inFlight.add(write);
-            try {
-              const verdict = await stream.writeAutomatic(data, confirmed, lease);
+            const until = Date.now() + RETRY_FOR_MS;
+            for (let wait = RETRY_FIRST_MS; ; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
+              // Checked right before each native write, which never waits
+              // for its transport: no write goes out on an older check.
+              const changed = invalid();
+              if (this.#disposed || changed || stream.id !== session || !stream.writeAutomatic) {
+                reported = true;
+                return skip(changed ?? "Session unavailable");
+              }
+              let verdict: AgentInputGateView;
+              try {
+                // oxlint-disable-next-line no-await-in-loop -- a retry follows a busy answer
+                verdict = await stream.writeAutomatic(data, confirmed);
+              } catch {
+                reported = true;
+                return skip("Automatic write could not be verified");
+              }
               if (verdict.kind === "allowed") return true;
-              reported = true;
-              // A withdrawal names its own cause; the native reason is generic.
-              return write.reason === undefined ? refuse(verdict) : skip(write.reason);
-            } catch {
-              reported = true;
-              return skip("Automatic write could not be verified");
-            } finally {
-              this.#inFlight.delete(write);
+              if (!verdict.busy || priority || Date.now() + wait > until) {
+                reported = true;
+                return refuse(verdict);
+              }
+              // oxlint-disable-next-line no-await-in-loop -- each try waits on the one before
+              await new Promise((wake) => setTimeout(wake, wait));
             }
           },
           finish: (sent) => {

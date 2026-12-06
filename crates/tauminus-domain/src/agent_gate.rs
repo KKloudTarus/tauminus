@@ -36,15 +36,12 @@ pub enum Refusal {
     Starting,
     /// Not enough reliable data, also after the agent exited.
     Unknown,
-    /// No space is available for the action in the terminal input queue.
+    /// The terminal input queue or its transport cannot take the action now.
     Busy,
     /// The terminal stream no longer exists.
     Gone,
     /// The stream no longer shows the confirmed session.
     Changed,
-    /// The caller withdrew the input before it reached the transport: its
-    /// target or prompt changed while the write waited.
-    Withdrawn,
     /// The transport failed the first write: nothing reached the terminal.
     Failed,
     /// Only the agent or its pane reported the status.
@@ -64,7 +61,6 @@ impl Refusal {
             Self::Busy => "the terminal input queue is busy",
             Self::Gone => "the terminal session is no longer open",
             Self::Changed => "status changed since confirmation",
-            Self::Withdrawn => "the target changed before the input was sent",
             Self::Failed => "the terminal did not accept the input",
             Self::Advisory => "the agent reports its own status; type in this pane",
             Self::Inferred => "the agent's status is read from its screen only",

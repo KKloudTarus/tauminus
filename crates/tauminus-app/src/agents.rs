@@ -141,9 +141,10 @@ pub const HELD_FOR: Duration = Duration::from_secs(120);
 /// Changes a subscriber may fall behind by before it gets every row again.
 const CHANGES: usize = 1024;
 
-/// Withdrawals kept for writes that have not arrived. Past this, those whose
-/// write is gone or never came are dropped.
-const MAX_LEASES: usize = 256;
+/// How long an automatic write may take from admission to its transport.
+/// Its caller checked the target just before; a write that waited longer is
+/// refused as busy, and the caller checks again before it retries.
+const HANDOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -785,8 +786,6 @@ pub struct AgentSessions {
     /// source, strictly increasing, so a poller that replaces another does not
     /// start again from one under the numbers the rows already took.
     process_seq: std::sync::atomic::AtomicU64,
-    /// Withdrawal flags of automatic writes, by stream and the caller's lease.
-    leases: Mutex<HashMap<(SessionId, String), Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl std::fmt::Debug for AgentSessions {
@@ -810,7 +809,6 @@ impl AgentSessions {
             sessions,
             clock: Arc::new(clock),
             process_seq: std::sync::atomic::AtomicU64::new(0),
-            leases: Mutex::default(),
         }
     }
 
@@ -1993,65 +1991,17 @@ impl AgentSessions {
     }
 
     /// Reserves capacity without holding the record lock, then validates and
-    /// enqueues before any other evidence or confirmation can intervene.
+    /// enqueues before any other evidence or confirmation can intervene. The
+    /// write is decided once more where its transport takes the first byte,
+    /// under the record lock: it goes out only if the transport takes it at
+    /// once, within [`HANDOFF`], and the agent still allows it. Otherwise it
+    /// is refused, as busy when only the transport or the time stood in the
+    /// way, and nothing of it is sent.
     pub async fn write_input(
         self: &Arc<Self>,
         id: SessionId,
         text: String,
         confirmed: Option<&InputConfirmation>,
-        lease: Option<&str>,
-    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
-        let withdrawn = lease.map(|lease| self.lease(id, lease));
-        let result = self
-            .admit_input(id, text, confirmed, withdrawn.clone())
-            .await;
-        if let (Some(lease), Some(flag)) = (lease, withdrawn) {
-            let mut leases = self.leases();
-            let key = (id, lease.to_owned());
-            if leases
-                .get(&key)
-                .is_some_and(|held| Arc::ptr_eq(held, &flag))
-            {
-                leases.remove(&key);
-            }
-        }
-        result
-    }
-
-    /// The caller's view of the target changed while its write waits: a
-    /// broadcast peer left the group, a sign-in prompt showed, or the
-    /// completion's line moved. A write not yet handed to the transport is
-    /// then refused; one already handed off is not recalled. A withdrawal
-    /// may arrive before the write it names.
-    pub fn withdraw_input(&self, id: SessionId, lease: &str) {
-        let mut leases = self.leases();
-        if leases.len() >= MAX_LEASES {
-            // Withdrawals whose write has come and gone, or never came.
-            leases.retain(|_, flag| Arc::strong_count(flag) > 1);
-        }
-        leases
-            .entry((id, lease.to_owned()))
-            .or_default()
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    fn leases(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<(SessionId, String), Arc<std::sync::atomic::AtomicBool>>>
-    {
-        self.leases.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn lease(&self, id: SessionId, lease: &str) -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::clone(self.leases().entry((id, lease.to_owned())).or_default())
-    }
-
-    async fn admit_input(
-        self: &Arc<Self>,
-        id: SessionId,
-        text: String,
-        confirmed: Option<&InputConfirmation>,
-        withdrawn: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
         let refused = move |key, refusal| {
             Box::new(InputRefused {
@@ -2059,19 +2009,11 @@ impl AgentSessions {
                 confirmation: None,
             })
         };
-        let is_withdrawn = move || {
-            withdrawn
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        };
-        if is_withdrawn() {
-            return Ok(Err(refused(None, Refusal::Withdrawn)));
-        }
         let Some(permit) = self.sessions.try_reserve_input(id)? else {
             return Ok(Err(refused(None, Refusal::Busy)));
         };
-        // An interrupt is skipped, never queued, wherever it would wait.
         let nonblocking = text.contains(char::from(3));
+        let admitted = Instant::now();
         let (reply, written) = tokio::sync::oneshot::channel();
         // Held only by the check and the report: once both are gone without
         // answering, the wait below ends.
@@ -2091,47 +2033,51 @@ impl AgentSessions {
             let ticket = confirmed.and_then(|_| book.prompt_tickets.get(&id).cloned());
             let agents = Arc::downgrade(self);
             let decide = answer.clone();
-            let check = Box::new(move |start: &mut dyn FnMut() -> bool| {
-                let Some(agents) = agents.upgrade() else {
-                    return Some(false);
-                };
-                let mut book = agents.book();
-                let result = if is_withdrawn() {
-                    Err(refused(
-                        ticket.as_ref().map(|t| t.offer.key.clone()),
-                        Refusal::Withdrawn,
-                    ))
-                } else if let Some(ticket) = &ticket {
-                    let same = book.current_stream_key(id).as_ref() == Some(&ticket.offer.key)
-                        && agents.sessions.meta(id).is_ok()
-                        && book.records.get(&ticket.offer.key).is_some_and(|record| {
-                            let state = record.state;
-                            agent_gate::check(&state) == Err(Refusal::NeedsInput)
-                                && ticket.revision == state.prompt_revision()
-                                && ticket.changed_at == state.changed_at()
-                                && ticket.kind == state.input_kind()
-                                && Some(ticket.source) == state.source()
-                        });
-                    same.then_some(())
-                        .ok_or_else(|| refused(Some(ticket.offer.key.clone()), Refusal::Changed))
-                } else {
-                    agents.check_locked(&mut book, id, None)
-                };
-                if let Err(refusal) = result {
-                    decide(Err(refusal));
-                    return Some(false);
-                }
-                if start() {
+            let check: crate::ports::BeginWrite =
+                Box::new(move |start: &mut dyn FnMut() -> bool| {
+                    let Some(agents) = agents.upgrade() else {
+                        return false;
+                    };
+                    let mut book = agents.book();
+                    let result = if let Some(ticket) = &ticket {
+                        let same = book.current_stream_key(id).as_ref() == Some(&ticket.offer.key)
+                            && book
+                                .prompt_tickets
+                                .get(&id)
+                                .is_some_and(|current| current.offer == ticket.offer)
+                            && agents.sessions.meta(id).is_ok()
+                            && book.records.get(&ticket.offer.key).is_some_and(|record| {
+                                let state = record.state;
+                                agent_gate::check(&state) == Err(Refusal::NeedsInput)
+                                    && ticket.revision == state.prompt_revision()
+                                    && ticket.changed_at == state.changed_at()
+                                    && ticket.kind == state.input_kind()
+                                    && Some(ticket.source) == state.source()
+                            });
+                        same.then_some(()).ok_or_else(|| {
+                            refused(Some(ticket.offer.key.clone()), Refusal::Changed)
+                        })
+                    } else {
+                        agents.check_locked(&mut book, id, None)
+                    };
+                    if let Err(refusal) = result {
+                        decide(Err(refusal));
+                        return false;
+                    }
+                    // Checked after the prompt, so a changed prompt is named.
+                    if admitted.elapsed() > HANDOFF || !start() {
+                        decide(Err(refused(None, Refusal::Busy)));
+                        return false;
+                    }
+                    // The confirmation is spent by the write it let out, and
+                    // stays for a retry when the write was busy.
+                    if ticket.is_some() {
+                        book.prompt_tickets.remove(&id);
+                    }
                     // The report sends the outcome of this first write.
-                    return Some(true);
-                }
-                if nonblocking {
-                    decide(Err(refused(None, Refusal::Busy)));
-                    return Some(false);
-                }
-                None
-            });
-            let report = Box::new(move |sent: bool| {
+                    true
+                });
+            let report: crate::ports::ReportWrite = Box::new(move |sent: bool| {
                 answer(if sent {
                     Ok(())
                 } else {
@@ -2143,9 +2089,6 @@ impl AgentSessions {
                 .admit_text(id, permit, text, nonblocking, (check, report))?
             {
                 return Ok(Err(refused(None, Refusal::Busy)));
-            }
-            if confirmed.is_some() {
-                book.prompt_tickets.remove(&id);
             }
         }
         written

@@ -275,8 +275,9 @@ impl Wire {
         Ok(())
     }
 
-    /// Queue an interrupt only when nothing is queued or being written, so it
-    /// never waits behind other bytes. Otherwise it is refused as busy.
+    /// Queue a conditional write only when nothing is queued or being
+    /// written, so it never waits behind other bytes. Otherwise it is refused
+    /// as busy.
     fn send_alone(&self, item: WireItem) -> Result<(), ()> {
         if self
             .queued
@@ -320,7 +321,8 @@ async fn write_wire<W: AsyncWrite + Unpin>(
                 continue;
             }
             // The decision is made when the socket takes the first bytes,
-            // which is the most it will take now. Bytes it took are sent.
+            // which is the most it will take now; a socket that takes none
+            // now is a busy refusal. Bytes it took are sent.
             let first = std::future::poll_fn(|cx| {
                 delivery.poll_start(
                     || std::pin::Pin::new(&mut writer).poll_write(cx, rest),
@@ -362,7 +364,7 @@ async fn forward_input(
         if bytes.is_empty() && delivery.is_none() {
             continue;
         }
-        let sent = if delivery.as_ref().is_some_and(InputDelivery::is_nonblocking) {
+        let sent = if delivery.as_ref().is_some_and(InputDelivery::is_conditional) {
             wire.send_alone((bytes, delivery))
         } else {
             wire.send((bytes, delivery)).await
@@ -434,14 +436,8 @@ mod tests {
             rx,
             Arc::clone(&wire.queued),
         ));
-        wire.send((b"ls\r".to_vec(), Some(delivery))).await.unwrap();
+        wire.send_alone((b"ls\r".to_vec(), Some(delivery))).unwrap();
         drop(wire);
-        if matches!(socket, Socket::Full) && !nonblocking {
-            // A full socket keeps the writer waiting; the prompt check runs
-            // on every wake, so give it time to refuse.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            writing.abort();
-        }
         let _ = writing.await;
         let seen = outcome.try_recv().ok();
         let bytes = written.lock().unwrap().clone();
@@ -470,25 +466,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prompt_change_while_the_socket_is_full_refuses() {
-        let (outcome, written) = write_one(Socket::Full, false, || false).await;
+    async fn a_changed_prompt_refuses_before_any_byte() {
+        let (outcome, written) = write_one(Socket::Open, false, || false).await;
         assert_eq!(outcome, Some(TestOutcome::Refused));
         assert_eq!(written, b"");
     }
 
     #[tokio::test]
-    async fn an_interrupt_on_a_full_socket_is_busy() {
-        let (outcome, written) = write_one(Socket::Full, true, || true).await;
-        assert_eq!(outcome, Some(TestOutcome::Busy));
-        assert_eq!(written, b"");
+    async fn a_write_or_an_interrupt_on_a_full_socket_is_busy_at_once() {
+        for nonblocking in [false, true] {
+            let (outcome, written) = write_one(Socket::Full, nonblocking, || true).await;
+            assert_eq!(outcome, Some(TestOutcome::Busy));
+            assert_eq!(written, b"");
+        }
     }
 
     #[tokio::test]
-    async fn an_interrupt_behind_queued_bytes_is_busy_and_never_queued() {
+    async fn a_conditional_write_behind_queued_bytes_is_busy_and_never_queued() {
         let (wire, mut rx) = Wire::new();
         wire.send((b"reply".to_vec(), None)).await.unwrap();
-        let (delivery, outcome) = InputDelivery::for_test(true, || true);
-        wire.send_alone((b"\x03".to_vec(), Some(delivery))).unwrap();
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        wire.send_alone((b"ls\r".to_vec(), Some(delivery))).unwrap();
         assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
         assert_eq!(
             rx.recv().await.map(|(bytes, _)| bytes),

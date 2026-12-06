@@ -60,7 +60,7 @@ it("broadcasts to two peers and names the third peer that now needs input", asyn
   let denied: number | undefined;
   const shell = make((id) =>
     id === denied
-      ? { kind: "skipped", reason: "Waiting for an answer", confirmation: null }
+      ? { kind: "skipped", reason: "Waiting for an answer", confirmation: null, busy: false }
       : allowed,
   );
   shell.workspace.newTab(HOME_TERMINAL);
@@ -99,7 +99,7 @@ it("reports each of four snippet targets and rechecks a single confirmation once
   const gate: AgentsClient["gateInput"] = (session) => {
     denied ??= session;
     return session === denied
-      ? { kind: "skipped", reason: "Waiting for an answer", confirmation: token }
+      ? { kind: "skipped", reason: "Waiting for an answer", confirmation: token, busy: false }
       : allowed;
   };
   const sessions: SessionClient = {
@@ -107,7 +107,12 @@ it("reports each of four snippet targets and rechecks a single confirmation once
       const stream = await fakeSessions.open(spec, size, events);
       stream.writeAutomatic = async (data, confirmed) => {
         if (stream.id === denied && confirmed?.stamp !== token.stamp)
-          return { kind: "skipped", reason: "Waiting for an answer", confirmation: token };
+          return {
+            kind: "skipped",
+            reason: "Waiting for an answer",
+            confirmation: token,
+            busy: false,
+          };
         if (confirmed) calls.push(stream.id);
         await stream.write(data);
         return allowed;
@@ -147,9 +152,14 @@ it("reports the current prompt when native admission refuses a snippet or its co
       session.writeAutomatic = async (data, confirmed) => {
         admissions.push(confirmed?.stamp);
         if (!confirmed)
-          return { kind: "skipped", reason: "Waiting for an answer", confirmation: first };
+          return {
+            kind: "skipped",
+            reason: "Waiting for an answer",
+            confirmation: first,
+            busy: false,
+          };
         if (confirmed.stamp !== next.stamp)
-          return { kind: "skipped", reason: "Status changed", confirmation: next };
+          return { kind: "skipped", reason: "Status changed", confirmation: next, busy: false };
         chunks.push(data);
         await session.write(data);
         return allowed;
@@ -184,6 +194,7 @@ it("counts trigger refusals without typing into an agent that needs input", asyn
     kind: "skipped",
     reason: "Waiting for an answer",
     confirmation: null,
+    busy: false,
   }));
   await shell.triggers!.save({
     name: "questions",

@@ -692,12 +692,9 @@ async fn a_refused_write_at_the_tmux_transport_preserves_the_next_reply() {
                 false,
                 (
                     Box::new(move |start| {
-                        let allowed = prompt.load(Ordering::Acquire);
-                        if allowed && !start() {
-                            return None;
-                        }
+                        let allowed = prompt.load(Ordering::Acquire) && start();
                         refused.take().unwrap().send(!allowed).unwrap();
-                        Some(allowed)
+                        allowed
                     }),
                     Box::new(|_| {})
                 )
@@ -5611,7 +5608,7 @@ fn admit_interrupt(world: &World, id: SessionId) -> oneshot::Receiver<&'static s
                             .unwrap()
                             .send(if started { "sent" } else { "busy" })
                             .unwrap();
-                        Some(started)
+                        started
                     }),
                     Box::new(|_| {})
                 )

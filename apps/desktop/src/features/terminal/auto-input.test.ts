@@ -23,6 +23,13 @@ const needsInput = {
   kind: "skipped",
   reason: "Waiting for an answer",
   confirmation: token,
+  busy: false,
+} as const;
+const busy = {
+  kind: "skipped",
+  reason: "the terminal input queue is busy",
+  confirmation: null,
+  busy: true,
 } as const;
 const target = (write: NonNullable<TerminalSession["writeAutomatic"]> = async () => allowed) => ({
   title: "build",
@@ -69,11 +76,7 @@ describe("Automatic input", () => {
       false,
     ]);
     expect(check).toHaveBeenCalledExactlyOnceWith(42, null);
-    expect(write).toHaveBeenCalledExactlyOnceWith(
-      "text",
-      token,
-      expect.stringMatching(/^automatic-\d+$/),
-    );
+    expect(write).toHaveBeenCalledExactlyOnceWith("text", token);
     expect(deliver).toHaveBeenCalledOnce();
   });
 
@@ -102,7 +105,7 @@ describe("Automatic input", () => {
     expect(store.getSnapshot().every((row) => !row.confirmable)).toBe(true);
   });
 
-  it("prioritizes an interrupt and invalidates earlier pending keys", async () => {
+  it("skips an interrupt to a pane still taking earlier keys, at once, and drops those keys", async () => {
     const pending = deferred<InputDecision<AgentInputConfirmationView>>();
     let checks = 0;
     const store = new AutomaticInput(() => (++checks === 1 ? pending.promise : allowed));
@@ -110,55 +113,96 @@ describe("Automatic input", () => {
     const pane = target();
     const first = store.send(pane, "Broadcast keys", () => delivered.push("a"));
     const second = store.send(pane, "Broadcast keys", () => delivered.push("b"));
-    expect(await store.interrupt(pane, "Interrupt", () => delivered.push("interrupt"))).toBe(true);
+    const interrupt = store.interrupt(pane, "Interrupt", () => delivered.push("interrupt"));
+    // The earlier keys drain before their probe answers: the interrupt was
+    // already decided when it was pressed, and the drained pane never gets it.
     pending.resolve(allowed);
+    expect(await interrupt).toBe(false);
     await Promise.all([first, second]);
-    expect(delivered).toEqual(["interrupt"]);
+    expect(delivered).toEqual([]);
+    expect(store.getSnapshot()).toMatchObject([
+      { action: "Interrupt", reason: "Input busy" },
+      { action: "Broadcast keys", reason: "Session unavailable" },
+    ]);
+    expect(checks).toBe(1);
   });
 
-  it("withdraws a held native write once its target is no longer valid", async () => {
-    const native = deferred<InputDecision<AgentInputConfirmationView>>();
-    const leases: (string | undefined)[] = [];
-    const withdrawn: string[] = [];
-    const pane = target(async (_data, _confirmed, lease) => {
-      leases.push(lease);
-      return native.promise;
-    });
-    const withdraw = (lease: string) => {
-      withdrawn.push(lease);
-      return Promise.resolve();
-    };
+  it("sends an interrupt to an idle pane through the native write alone", async () => {
+    const check = vi.fn<() => Promise<InputDecision<AgentInputConfirmationView>>>(
+      async () => allowed,
+    );
+    const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async () => allowed);
+    const store = new AutomaticInput(check);
+    const deliver = vi.fn<() => void>();
+    expect(await store.interrupt(target(write), "Interrupt", deliver)).toBe(true);
+    expect(check).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledOnce();
+    expect(deliver).toHaveBeenCalledOnce();
+  });
+
+  it("does not retry an interrupt its transport could not take", async () => {
+    const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async () => busy);
     const store = new AutomaticInput(async () => allowed);
     const deliver = vi.fn<() => void>();
-    const result = store.send(
-      {
-        ...pane,
-        withAutomaticInput: (admission: AutomaticAdmission, run: () => void) =>
-          pane.withAutomaticInput(
-            {
-              write: (stream, data) =>
-                admission.write({ ...stream, withdrawAutomatic: withdraw }, data),
-              finish: (sent) => admission.finish(sent),
-            },
-            run,
-          ),
-        get atSecretPrompt() {
-          return pane.atSecretPrompt;
-        },
-      },
-      "Broadcast keys",
-      deliver,
-    );
-    await vi.waitFor(() => expect(leases).toHaveLength(1));
-    store.recheck();
-    expect(withdrawn).toEqual([]);
-    pane.atSecretPrompt = true;
-    store.recheck();
-    store.recheck();
-    expect(withdrawn).toEqual([leases[0]]);
-    native.resolve({ kind: "skipped", reason: "the target changed", confirmation: null });
-    expect(await result).toBe(false);
+    expect(await store.interrupt(target(write), "Interrupt", deliver)).toBe(false);
+    expect(write).toHaveBeenCalledOnce();
     expect(deliver).not.toHaveBeenCalled();
-    expect(store.getSnapshot()).toMatchObject([{ reason: "Authentication prompt" }]);
+    expect(store.getSnapshot()).toMatchObject([{ reason: busy.reason }]);
+  });
+
+  it("retries a busy write and sends it once its transport takes it", async () => {
+    let calls = 0;
+    const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async () =>
+      ++calls < 3 ? busy : allowed,
+    );
+    const store = new AutomaticInput(async () => allowed);
+    const deliver = vi.fn<() => void>();
+    expect(await store.send(target(write), "Broadcast keys", deliver)).toBe(true);
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(store.getSnapshot()).toEqual([]);
+  });
+
+  it.each(["secret", "replace", "invalid"])(
+    "checks the target before each retry and sends nothing after a %s during the wait",
+    async (transition) => {
+      let pane: ReturnType<typeof target>;
+      let ok = true;
+      const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async () => {
+        if (transition === "secret") pane.atSecretPrompt = true;
+        if (transition === "replace") pane.sessionId++;
+        if (transition === "invalid") ok = false;
+        return busy;
+      });
+      pane = target(write);
+      const store = new AutomaticInput(async () => allowed);
+      const deliver = vi.fn<() => void>();
+      expect(await store.send(pane, "Broadcast keys", deliver, () => ok)).toBe(false);
+      expect(write).toHaveBeenCalledOnce();
+      expect(deliver).not.toHaveBeenCalled();
+      expect(store.getSnapshot()).toMatchObject([
+        {
+          reason: transition === "secret" ? "Authentication prompt" : "Session unavailable",
+        },
+      ]);
+    },
+  );
+
+  it("gives up on a write that stays busy and reports why", async () => {
+    vi.useFakeTimers();
+    try {
+      const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async () => busy);
+      const store = new AutomaticInput(async () => allowed);
+      const deliver = vi.fn<() => void>();
+      const result = store.send(target(write), "Broadcast keys", deliver);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(await result).toBe(false);
+      // Tries at 0, 10, 30 and 70 ms, then every 100 ms from 150 to 1950 ms.
+      expect(write).toHaveBeenCalledTimes(23);
+      expect(deliver).not.toHaveBeenCalled();
+      expect(store.getSnapshot()).toMatchObject([{ reason: busy.reason }]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

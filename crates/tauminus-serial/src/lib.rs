@@ -14,8 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use tauminus_app::ports::{
-    InputDelivery, LaunchError, SerialPorts, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator,
+    LaunchError, SerialPorts, TerminalEvent, TerminalInput, TerminalStream, Terminator,
 };
 use tauminus_charset::Transcoder;
 use tauminus_domain::{Parity, SerialFlow, SerialPortInfo, SerialSettings, StopBits};
@@ -205,50 +204,79 @@ fn read_loop(
     let _ = events.blocking_send(TerminalEvent::Exited { code: None });
 }
 
-fn write_loop(
-    mut port: Box<dyn serialport::SerialPort>,
+/// What the writer needs of a port, so a test can hold the line.
+trait Line {
+    /// Bytes written and not sent yet: a held line keeps them.
+    fn queued(&self) -> std::io::Result<u32>;
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize>;
+}
+
+impl Line for Box<dyn serialport::SerialPort> {
+    fn queued(&self) -> std::io::Result<u32> {
+        Ok(self.bytes_to_write()?)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(self.as_mut(), bytes)
+    }
+}
+
+fn write_loop<L: Line>(
+    mut port: L,
     mut input: mpsc::Receiver<TerminalInput>,
     closed: &AtomicBool,
     codec: &Transcoder,
 ) {
     while let Some(message) = input.blocking_recv() {
-        let Some((message, delivery)) = message.at_writer() else {
-            continue;
-        };
+        let (message, delivery) = message.split_delivery();
         let bytes = match message {
-            TerminalInput::Pending(..) => unreachable!("delivery unwrapped at writer"),
+            TerminalInput::Pending(..) => unreachable!("delivery split above"),
             TerminalInput::Text(text) => zeroize::Zeroizing::new(codec.encode(&text)),
             TerminalInput::Secret(secret) => zeroize::Zeroizing::new(codec.encode(&secret)),
             TerminalInput::Data(bytes) => zeroize::Zeroizing::new(bytes),
             // A serial line carries no window size.
             TerminalInput::Resize(_) => continue,
         };
-        let written = if delivery.as_ref().is_some_and(InputDelivery::is_nonblocking) {
-            // An interrupt does not wait for a held line: one attempt, and
-            // a line that takes nothing is reported as not accepting it.
-            match port.write(&bytes) {
-                Ok(n) if n > 0 => write_held(&mut *port, &bytes[n..], closed),
-                Ok(_) => Err(std::io::ErrorKind::WouldBlock.into()),
-                Err(e) => Err(e),
+        let mut rest: &[u8] = &bytes;
+        if let Some(delivery) = delivery.as_ref().filter(|d| d.is_conditional()) {
+            if rest.is_empty() {
+                delivery.begin();
+                continue;
             }
-        } else {
-            write_held(&mut *port, &bytes, closed)
-        };
-        match written {
-            Ok(()) => {}
-            Err(e) if is_held(&e) => {
-                if let Some(delivery) = &delivery {
-                    delivery.failed();
+            // Decided as the line takes the first bytes. A line still
+            // holding earlier bytes (XOFF, or CTS low), or taking none now,
+            // makes the write busy: it is refused, never kept to go out
+            // once the line frees, into whatever prompt shows by then.
+            let first = delivery.poll_start(
+                || first_write(&mut port, rest),
+                |written| matches!(written, Ok(n) if *n > 0),
+            );
+            match first {
+                std::task::Poll::Ready(Some(Ok(n))) => rest = &rest[n..],
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    debug!(error = %e, "serial write failed");
+                    return;
                 }
-            }
-            Err(e) => {
-                if let Some(delivery) = &delivery {
-                    delivery.failed();
-                }
-                debug!(error = %e, "serial write failed");
-                return;
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => continue,
             }
         }
+        if let Err(e) = write_held(&mut port, rest, closed) {
+            debug!(error = %e, "serial write failed");
+            return;
+        }
+    }
+}
+
+/// One write, only if the line holds nothing written before.
+fn first_write<L: Line>(port: &mut L, bytes: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+    use std::task::Poll;
+    if !matches!(port.queued(), Ok(0)) {
+        return Poll::Pending;
+    }
+    match port.write(bytes) {
+        Ok(0) => Poll::Pending,
+        Err(e) if is_held(&e) => Poll::Pending,
+        written => Poll::Ready(written),
     }
 }
 
@@ -265,11 +293,7 @@ fn is_held(e: &std::io::Error) -> bool {
 /// Writes all of `bytes`, waiting as long as the device holds the line
 /// (XOFF, or CTS low): each wait is one poll, and only a close or a real
 /// error gives up. No drain: a held line would block one forever.
-fn write_held(
-    port: &mut dyn serialport::SerialPort,
-    mut bytes: &[u8],
-    closed: &AtomicBool,
-) -> std::io::Result<()> {
+fn write_held<L: Line>(port: &mut L, mut bytes: &[u8], closed: &AtomicBool) -> std::io::Result<()> {
     while !bytes.is_empty() {
         if closed.load(Ordering::Acquire) {
             return Err(std::io::ErrorKind::BrokenPipe.into());
@@ -342,7 +366,98 @@ fn is_com_name(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_com_name;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    use tauminus_app::ports::{InputDelivery, TerminalInput, TestOutcome};
+    use tauminus_charset::Transcoder;
+    use tauminus_domain::Encoding;
+    use tokio::sync::mpsc;
+
+    use super::{Line, is_com_name, write_loop};
+
+    /// A line that holds `queued` earlier bytes, or times out every write.
+    #[derive(Default)]
+    struct FakeLine {
+        queued: u32,
+        timed_out: bool,
+        sent: std::sync::Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Line for FakeLine {
+        fn queued(&self) -> std::io::Result<u32> {
+            Ok(self.queued)
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.timed_out {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.sent.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    /// Runs one conditional write through the writer; what the delivery
+    /// reported and what the line took.
+    fn write_one(line: FakeLine, allow: bool) -> (Option<TestOutcome>, Vec<u8>) {
+        let sent = std::sync::Arc::clone(&line.sent);
+        let (tx, rx) = mpsc::channel(4);
+        let (delivery, outcome) = InputDelivery::for_test(false, move || allow);
+        tx.try_send(TerminalInput::Pending(
+            Box::new(TerminalInput::Text("ls\r".into())),
+            delivery,
+        ))
+        .unwrap();
+        drop(tx);
+        write_loop(
+            line,
+            rx,
+            &AtomicBool::new(false),
+            &Transcoder::new(Encoding::default()),
+        );
+        let seen = outcome.try_recv().ok();
+        let bytes = sent.lock().unwrap().clone();
+        (seen, bytes)
+    }
+
+    #[test]
+    fn a_held_line_makes_the_write_busy_and_keeps_nothing_for_later() {
+        let (outcome, sent) = write_one(
+            FakeLine {
+                queued: 3,
+                ..FakeLine::default()
+            },
+            true,
+        );
+        assert_eq!(outcome, Some(TestOutcome::Busy));
+        assert_eq!(sent, b"");
+        let (outcome, sent) = write_one(
+            FakeLine {
+                timed_out: true,
+                ..FakeLine::default()
+            },
+            true,
+        );
+        assert_eq!(outcome, Some(TestOutcome::Busy));
+        assert_eq!(sent, b"");
+    }
+
+    #[test]
+    fn a_prompt_change_while_the_line_was_held_refuses_the_retry() {
+        // The line frees after the busy refusal, and a sign-in prompt has
+        // come meanwhile: the retry is refused before any byte.
+        let (outcome, sent) = write_one(FakeLine::default(), false);
+        assert_eq!(outcome, Some(TestOutcome::Refused));
+        assert_eq!(sent, b"");
+    }
+
+    #[test]
+    fn a_free_line_takes_the_write_and_reports_it_sent() {
+        let (outcome, sent) = write_one(FakeLine::default(), true);
+        assert_eq!(outcome, Some(TestOutcome::Sent));
+        assert_eq!(sent, b"ls\r");
+    }
 
     #[test]
     fn only_com_names_pass_on_windows() {

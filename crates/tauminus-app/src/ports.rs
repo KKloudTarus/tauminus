@@ -56,17 +56,20 @@ impl fmt::Debug for TerminalInput {
 
 /// Counts a managed write until its last byte leaves the native writer. A
 /// conditional write additionally makes a single prompt decision at handoff,
-/// and reports whether its first write reached the transport.
+/// and reports whether its first write reached the transport. It never
+/// waits for the transport: either the first write is taken at once, or the
+/// write is refused as busy and the caller, which knows its target, decides
+/// again before it retries.
 #[derive(Clone)]
 pub struct InputDelivery(Arc<DeliveryState>);
 
-/// The check runs with the agent record lock held. `start` tries the first
-/// write and says whether the transport took it, failed or not, or must wait
-/// for capacity. The check returns `None` while waiting, so the next poll
-/// checks fresh evidence, `Some(false)` once it has refused and answered,
-/// and `Some(true)` once the write started; the outcome then goes to the
-/// [`ReportWrite`].
-pub(crate) type BeginWrite = Box<dyn FnMut(&mut dyn FnMut() -> bool) -> Option<bool> + Send>;
+/// The check runs once, with the agent record lock held. `start` tries the
+/// first write and says whether the transport took it, failed or not; false
+/// means the transport cannot take it now. The check returns false once it
+/// has refused and answered (a transport that cannot take the write is a
+/// busy refusal), and true once the write started; the outcome then goes to
+/// the [`ReportWrite`].
+pub(crate) type BeginWrite = Box<dyn FnOnce(&mut dyn FnMut() -> bool) -> bool + Send>;
 
 /// Receives whether the first write of an allowed delivery reached the
 /// transport. Called at most once; a delivery dropped undecided reports false.
@@ -104,8 +107,7 @@ impl Drop for WriteDecision {
 
 struct DeliveryState {
     pending: Arc<std::sync::atomic::AtomicUsize>,
-    /// An interrupt: it is skipped, never queued, when its first handoff
-    /// cannot happen at once.
+    /// An interrupt: also skipped behind a reply a shared writer awaits.
     nonblocking: bool,
     decision: Option<Arc<WriteDecision>>,
 }
@@ -146,7 +148,9 @@ impl InputDelivery {
         check: Option<(BeginWrite, ReportWrite)>,
     ) -> Option<Self> {
         use std::sync::atomic::Ordering;
-        if nonblocking {
+        // A conditional write never queues behind another write of its
+        // session: it is refused as busy instead.
+        if check.is_some() {
             pending
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                 .ok()?;
@@ -171,8 +175,8 @@ impl InputDelivery {
         self.0.decision.is_some()
     }
 
-    /// An interrupt that must be skipped rather than wait behind anything:
-    /// a queue in front of it or a transport without capacity.
+    /// An interrupt: a writer shared by several targets skips it behind any
+    /// line still waiting for its answer.
     pub fn is_nonblocking(&self) -> bool {
         self.0.nonblocking && self.is_conditional()
     }
@@ -181,14 +185,13 @@ impl InputDelivery {
         self.0.decision.clone()
     }
 
-    /// Try the real writer once. A pending first write releases the record
-    /// lock and keeps the prompt check live; for an interrupt it is a refusal.
+    /// Try the real writer once. A pending first write is a busy refusal.
     /// After the first handoff, all chunks share its decision. `sent` says
     /// whether a ready first write delivered anything: an error or a
     /// zero-byte write is reported as a failed target.
     ///
     /// # Panics
-    /// If the check calls `start` twice. The check is taken only when the
+    /// If the check calls `start` twice. The check is taken when the
     /// decision is set, under the same lock, so it is there while undecided.
     pub fn poll_start<T>(
         &self,
@@ -212,15 +215,11 @@ impl InputDelivery {
         }
         let mut write = Some(write);
         let mut result = Poll::Pending;
-        let verdict = check.as_mut().expect("pending write check")(&mut || {
+        let allowed = check.take().expect("pending write check")(&mut || {
             result = write.take().expect("one writer poll")().map(Some);
             result.is_ready()
         });
-        let Some(allowed) = verdict else {
-            return result;
-        };
         let _ = decision.allowed.set(allowed);
-        check.take();
         drop(check);
         if !allowed {
             return Poll::Ready(None);
@@ -239,6 +238,16 @@ impl InputDelivery {
     /// Never: the check is taken only when the decision is set, under the
     /// same lock, so it is there while undecided.
     pub fn begin(&self) -> bool {
+        self.begin_if(true)
+    }
+
+    /// As [`Self::begin`], for a writer that knows before it writes whether
+    /// its transport takes the first write now. `ready` false is a busy
+    /// refusal for a conditional write. Returns whether to write.
+    ///
+    /// # Panics
+    /// Never, as for [`Self::begin`].
+    pub fn begin_if(&self, ready: bool) -> bool {
         let Some(decision) = &self.0.decision else {
             return true;
         };
@@ -252,9 +261,8 @@ impl InputDelivery {
         if let Some(allowed) = decision.allowed.get() {
             return *allowed;
         }
-        let allowed = check.as_mut().expect("pending write check")(&mut || true) == Some(true);
+        let allowed = check.take().expect("pending write check")(&mut || ready);
         let _ = decision.allowed.set(allowed);
-        check.take();
         allowed
     }
 
@@ -266,20 +274,11 @@ impl InputDelivery {
         }
     }
 
-    /// Refuse an interrupt that would have to wait for a queue in front of
-    /// it. Rechecks the prompt first, so the reason is the current one.
+    /// Refuse a write that would have to wait for a queue or a transport.
+    /// Checks the prompt first, so the reason is the current one.
     pub fn skip_busy(&self) {
-        debug_assert!(self.is_nonblocking());
+        debug_assert!(self.is_conditional());
         let _ = self.poll_start(|| std::task::Poll::<()>::Pending, |()| false);
-    }
-
-    /// Recheck the prompt while waiting for capacity, without writing.
-    /// Returns false once the delivery is refused.
-    pub fn still_allowed(&self) -> bool {
-        !matches!(
-            self.poll_start(|| std::task::Poll::<()>::Pending, |()| false),
-            std::task::Poll::Ready(None)
-        )
     }
 }
 
@@ -293,7 +292,7 @@ pub enum TestOutcome {
     Failed,
     /// The check refused at handoff.
     Refused,
-    /// An interrupt could not be handed off at once.
+    /// The transport could not take the first write at once.
     Busy,
 }
 
@@ -313,16 +312,13 @@ impl InputDelivery {
         let check: BeginWrite = Box::new(move |start| {
             if !allow() {
                 let _ = refused.send(TestOutcome::Refused);
-                return Some(false);
+                return false;
             }
             if start() {
-                return Some(true);
+                return true;
             }
-            if nonblocking {
-                let _ = refused.send(TestOutcome::Busy);
-                return Some(false);
-            }
-            None
+            let _ = refused.send(TestOutcome::Busy);
+            false
         });
         let report: ReportWrite = Box::new(move |sent| {
             let _ = tell.send(if sent {

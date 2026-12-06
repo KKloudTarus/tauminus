@@ -83,11 +83,14 @@ const write = (
 const identity = (shell: string) => "\x1b]1337;ShellIntegrationVersion=25;shell=" + shell + "\x07";
 const ghost = () => document.querySelector(".terminal-history-suggestion")?.textContent;
 
-/** Streams whose native write waits until the test answers or it is withdrawn. */
+/**
+ * Streams whose native write waits until the test answers it: taken, or busy
+ * (the transport could not take it at once and sent nothing).
+ */
 function heldWrites() {
   const writes = new Map<number, string[]>();
-  const held = new Map<number, { lease: string; answer: () => void }>();
-  const withdrawn: { session: number; lease: string }[] = [];
+  const calls = new Map<number, number>();
+  const held = new Map<number, { answer: (take?: boolean) => void }>();
   const sessions: SessionClient = {
     async open(spec, size, events) {
       const stream = await fakeSessions.open(spec, size, events);
@@ -96,34 +99,30 @@ function heldWrites() {
       stream.write = async (data) => {
         bytes.push(data);
       };
-      stream.writeAutomatic = (data, _confirmed, lease) =>
-        new Promise((resolve) => {
-          let gone = false;
+      stream.writeAutomatic = (data) => {
+        calls.set(stream.id, (calls.get(stream.id) ?? 0) + 1);
+        return new Promise((resolve) => {
           held.set(stream.id, {
-            lease: lease!,
-            answer: () => {
+            answer: (take = true) => {
               held.delete(stream.id);
-              if (gone)
-                resolve({
-                  kind: "skipped",
-                  reason: "the target changed before the input was sent",
-                  confirmation: null,
-                });
-              else {
+              if (take) {
                 bytes.push(data);
                 resolve({ kind: "allowed" });
-              }
+              } else
+                resolve({
+                  kind: "skipped",
+                  reason: "the terminal input queue is busy",
+                  confirmation: null,
+                  busy: true,
+                });
             },
           });
-          stream.withdrawAutomatic = async (named) => {
-            withdrawn.push({ session: stream.id, lease: named });
-            if (named === lease) gone = true;
-          };
         });
+      };
       return stream;
     },
   };
-  return { sessions, writes, held, withdrawn };
+  return { sessions, writes, calls, held };
 }
 
 describe("broadcast at authentication prompts", () => {
@@ -317,6 +316,7 @@ describe("broadcast at authentication prompts", () => {
       kind: "skipped",
       reason: "Waiting for an answer",
       confirmation: null,
+      busy: false,
     }));
     const [left] = paneIds(app.workspace.activeTab!.root);
     app.workspace.focusPane(left!);
@@ -596,7 +596,12 @@ describe("broadcast at authentication prompts", () => {
       async () => {
         if (++checks > 1) return { kind: "allowed" };
         await held;
-        return { kind: "skipped", reason: "Waiting for an answer", confirmation: null };
+        return {
+          kind: "skipped",
+          reason: "Waiting for an answer",
+          confirmation: null,
+          busy: false,
+        };
       },
       { sessions },
     );
@@ -616,19 +621,17 @@ describe("broadcast at authentication prompts", () => {
   });
 
   it.each(["leaves the group", "shows a sign-in prompt"])(
-    "withdraws a peer's held write when the peer %s after the native call started",
+    "sends nothing to a busy peer that %s before the retry",
     async (change) => {
-      const { sessions, writes, held, withdrawn } = heldWrites();
+      const { sessions, writes, calls, held } = heldWrites();
       const { app, one, two } = await twoPanes(undefined, { sessions });
       broadcastTab(app);
       one.terminal.input("x");
       await vi.waitFor(() => expect(held.has(two.sessionId!)).toBe(true));
-      const { lease, answer } = held.get(two.sessionId!)!;
       if (change === "leaves the group")
         app.broadcast.toggle(paneIds(app.workspace.activeTab!.root)[1]!);
       else await write(two, "\r\nPassword: ");
-      await vi.waitFor(() => expect(withdrawn).toEqual([{ session: two.sessionId, lease }]));
-      answer();
+      held.get(two.sessionId!)!.answer(false);
       await vi.waitFor(() =>
         expect(app.automaticInput.getSnapshot()).toMatchObject([
           {
@@ -638,12 +641,13 @@ describe("broadcast at authentication prompts", () => {
           },
         ]),
       );
+      expect(calls.get(two.sessionId!)).toBe(1);
       expect(writes.get(two.sessionId!)).toEqual([]);
     },
   );
 
-  it("withdraws a held completion when the source's prompt changes and keeps it from peers", async () => {
-    const { sessions, writes, held, withdrawn } = heldWrites();
+  it("sends nothing for a busy completion once the source's prompt changed and keeps it from peers", async () => {
+    const { sessions, writes, calls, held } = heldWrites();
     const { app, one, two } = await twoPanes(undefined, { sessions });
     app.workspace.focusPane(paneIds(app.workspace.activeTab!.root)[0]!);
     broadcastTab(app);
@@ -651,16 +655,15 @@ describe("broadcast at authentication prompts", () => {
     expect(await one.complete()).toBe(true);
     one.acceptCompletion(one.getCompletion()!.items.findIndex((item) => item.name === "status"));
     await vi.waitFor(() => expect(held.has(one.sessionId!)).toBe(true));
-    const { lease, answer } = held.get(one.sessionId!)!;
-    // Another client advances the shell to a new prompt while the write waits.
+    // Another client advances the shell to a new prompt while the write is in flight.
     await write(one, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
-    await vi.waitFor(() => expect(withdrawn).toEqual([{ session: one.sessionId, lease }]));
-    answer();
+    held.get(one.sessionId!)!.answer(false);
     await vi.waitFor(() =>
       expect(app.automaticInput.getSnapshot()).toMatchObject([
         { action: "Completion", session: one.sessionId },
       ]),
     );
+    expect(calls.get(one.sessionId!)).toBe(1);
     expect(held.has(two.sessionId!)).toBe(false);
     expect(writes.get(one.sessionId!)).toEqual([]);
     expect(writes.get(two.sessionId!)).toEqual([]);
