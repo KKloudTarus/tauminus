@@ -1,0 +1,1044 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Reporting what a guarded host has of the guard helper, and installing it
+//! on the user's yes (ADR 0045, "Installing and checking the version", ADR 0043).
+//!
+//! Two parts:
+//!
+//! - [`Install`] is the install as a sequence of decisions with no I/O. The
+//!   executor in [`HelperInstaller::install`] carries out each [`Step`] and
+//!   reports what happened as an [`Event`], so every ordering of results is a
+//!   function call, and the model in `tests/model.rs` runs all of them.
+//! - [`HelperInstaller`] reads a host (`status`, read-only, safe in the
+//!   background) and writes to it (`install`, only for a click).
+//!
+//! What the install holds to:
+//!
+//! 1. Nothing is written to the host until the consent record is stored. The
+//!    record names the host, the version, the SHA-256 of the bundled helper, the
+//!    account, the path and the steps shown.
+//! 2. A background caller never writes: [`Install::new`] with
+//!    [`Origin::Background`] ends at once.
+//! 3. The file goes to `tauminus-guard.partial-<16 random hex>`, mode 0700 and
+//!    created exclusively. It is read back and its SHA-256 compared with the
+//!    bundled digest. A difference removes it and nothing is renamed.
+//! 4. The verified partial is run once (`<partial> version`) before it is
+//!    published: a home folder mounted `noexec` ends the install there, with
+//!    nothing left on the host.
+//! 5. The rename replaces a file only if the target is a regular file of the
+//!    account with no group or other write bit, and only under the user's
+//!    install. Every folder from the home down is checked with `lstat`
+//!    (a link, another owner or a group or other write bit refuses the install),
+//!    and is created only when missing. No link is followed.
+//! 6. An older version's folder is never touched: a new version is a new folder.
+//! 7. The helper is bundled with the app: nothing is downloaded on the host.
+//!
+//! One deviation from the ADR text: a folder this install creates gets the
+//! host's default mode (the filesystem port has no `chmod` for a folder), and is
+//! accepted when no group or other write bit is set, the rule `HelperLocator`
+//! applies to every folder it trusts. The file itself is 0700.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER, HELPER_PROTOCOL};
+use tauminus_domain::agent_launch::is_plain_path;
+use tauminus_domain::{HostId, HostRef, OsFamily};
+
+use super::Unavailable;
+use super::ports::{
+    Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource, RunOutcome, Target,
+    expected, hex,
+};
+use crate::host_install::InstallGuard;
+use crate::ports::{
+    BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator, HostExec,
+    HostFolders, HostFs, ProjectFs, ProjectStage, PublishTarget,
+};
+
+/// The mode of the helper file.
+const FILE_MODE: u32 = 0o700;
+/// Read-back chunk.
+const CHUNK: u64 = 256 << 10;
+/// A command on the host: `uname`, `id`, `<path> version`.
+const COMMAND: Duration = Duration::from_secs(15);
+const COMMAND_OUTPUT: usize = 1024;
+/// Versions listed in a guard folder, at most.
+const MAX_VERSIONS: usize = 64;
+
+/// Who asked for the install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A click on **Install helper** or **Update helper**.
+    User,
+    /// A connection, a reconnect, a launch or a status read.
+    Background,
+}
+
+/// What an install is about, fixed before the first write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub host: HostId,
+    pub account: String,
+    pub version: String,
+    pub sha256: String,
+    pub size: u64,
+    pub home: String,
+    /// The folders below the home, outermost first: the last is the version's.
+    pub folders: Vec<String>,
+    pub path: String,
+    pub partial: String,
+}
+
+/// What the executor does next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Store the consent record.
+    Consent,
+    /// Check this folder with `lstat`, create it when missing.
+    Folder(String),
+    /// Write the partial file and read it back.
+    Upload,
+    /// Look at the target file with `lstat`.
+    Inspect,
+    /// Run `<partial> version`.
+    Exec,
+    /// Rename the partial onto the target.
+    Publish {
+        replace: bool,
+    },
+    /// Remove the partial.
+    Discard,
+    /// Run `<path> version`.
+    Final,
+    Done(InstallOutcome),
+}
+
+/// What happened, for the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Start,
+    Consented(bool),
+    FolderOk,
+    FolderUnsafe,
+    FolderFailed,
+    /// The partial was written and read back: its SHA-256.
+    Uploaded(String),
+    UploadFailed,
+    Target(TargetFile),
+    Exec(ExecVerdict),
+    Published(bool),
+    Discarded,
+    Final(ExecVerdict),
+}
+
+/// What `lstat` of the target file found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetFile {
+    Absent,
+    /// A regular file of the account with no group or other write bit.
+    Trusted,
+    /// Anything else: a link, another owner, a folder.
+    Unsafe,
+}
+
+/// What running `<path> version` came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecVerdict {
+    Ok,
+    /// The system refused to run the file.
+    NoExec,
+    /// It ran and said something else, or did not run.
+    Bad,
+}
+
+/// Why an install was refused before it wrote anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejected {
+    /// What the user confirmed is not what this app would install now.
+    Differs,
+    /// The typed host name is not the host's.
+    Name,
+    /// Another install of the host is running.
+    Busy,
+    /// The install was not asked for by a click.
+    NotAsked,
+    Unavailable(Unavailable),
+}
+
+/// Where an install failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedAt {
+    Record,
+    Folder,
+    Upload,
+    Rename,
+}
+
+/// How an install ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed {
+        path: String,
+        version: String,
+    },
+    Rejected(Rejected),
+    /// The read-back differs from the bundled bytes: the partial was removed.
+    Corrupted,
+    /// The home folder does not allow running programs.
+    NoExec,
+    /// It was written and does not report this app's version and protocol.
+    CheckFailed,
+    /// A folder or the target is a link, another account's or open to others.
+    Unsafe,
+    Failed(FailedAt),
+}
+
+impl InstallOutcome {
+    /// Fixed text for the dialog.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Installed { version, .. } => format!("Guard helper {version} is installed."),
+            Self::Rejected(Rejected::Differs) => {
+                "What you confirmed no longer matches. Review the install again.".to_owned()
+            }
+            Self::Rejected(Rejected::Name) => "The host name you typed does not match.".to_owned(),
+            Self::Rejected(Rejected::Busy) => "An install is already running on this host.".to_owned(),
+            Self::Rejected(Rejected::NotAsked) => {
+                "The helper is installed only when you ask for it.".to_owned()
+            }
+            Self::Rejected(Rejected::Unavailable(why)) => why.message(),
+            Self::Corrupted => {
+                "The upload was corrupted: the file on the host differs from the helper in this app. It was removed."
+                    .to_owned()
+            }
+            Self::NoExec => Unavailable::NoExec.message(),
+            Self::CheckFailed => Unavailable::CheckFailed.message(),
+            Self::Unsafe => Unavailable::UnsafeFolder.message(),
+            Self::Failed(FailedAt::Record) => {
+                "The install was not recorded, so nothing was written to the host.".to_owned()
+            }
+            Self::Failed(FailedAt::Folder) => "A folder for the helper could not be made.".to_owned(),
+            Self::Failed(FailedAt::Upload) => "The upload failed.".to_owned(),
+            Self::Failed(FailedAt::Rename) => {
+                "The helper could not be put in place. The partial file was removed.".to_owned()
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn installed(&self) -> bool {
+        matches!(self, Self::Installed { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stage {
+    New,
+    Consenting,
+    Folders(usize),
+    Uploading,
+    Inspecting,
+    Running,
+    Publishing,
+    /// The partial is being removed, then the install ends with this.
+    Discarding(Box<InstallOutcome>),
+    Finishing,
+    Over,
+}
+
+/// The decisions of an install. O(folders) in all.
+#[derive(Debug, Clone)]
+pub struct Install {
+    plan: Plan,
+    origin: Origin,
+    stage: Stage,
+}
+
+impl Install {
+    #[must_use]
+    pub const fn new(plan: Plan, origin: Origin) -> Self {
+        Self {
+            plan,
+            origin,
+            stage: Stage::New,
+        }
+    }
+
+    fn end(&mut self, outcome: InstallOutcome) -> Step {
+        self.stage = Stage::Over;
+        Step::Done(outcome)
+    }
+
+    /// Discards the partial and then ends with `outcome`.
+    fn discard_then(&mut self, outcome: InstallOutcome) -> Step {
+        self.stage = Stage::Discarding(Box::new(outcome));
+        Step::Discard
+    }
+
+    fn folder_step(&mut self, index: usize) -> Step {
+        if let Some(folder) = self.plan.folders.get(index) {
+            self.stage = Stage::Folders(index);
+            Step::Folder(folder.clone())
+        } else {
+            self.stage = Stage::Uploading;
+            Step::Upload
+        }
+    }
+
+    /// The next step for `event`. An event that does not belong to the step
+    /// in flight ends the install as failed: a driver that reports out of
+    /// order never gets a write out of it.
+    pub fn next(&mut self, event: Event) -> Step {
+        let stage = std::mem::replace(&mut self.stage, Stage::Over);
+        match (stage, event) {
+            (Stage::New, Event::Start) => {
+                if self.origin == Origin::Background {
+                    return self.end(InstallOutcome::Rejected(Rejected::NotAsked));
+                }
+                self.stage = Stage::Consenting;
+                Step::Consent
+            }
+            (Stage::Consenting, Event::Consented(true)) => self.folder_step(0),
+            (Stage::Consenting, Event::Consented(false)) => {
+                self.end(InstallOutcome::Failed(FailedAt::Record))
+            }
+            (Stage::Folders(index), Event::FolderOk) => self.folder_step(index + 1),
+            (Stage::Folders(_), Event::FolderUnsafe) => self.end(InstallOutcome::Unsafe),
+            (Stage::Folders(_), Event::FolderFailed) => {
+                self.end(InstallOutcome::Failed(FailedAt::Folder))
+            }
+            (Stage::Uploading, Event::Uploaded(digest)) => {
+                if digest == self.plan.sha256 {
+                    self.stage = Stage::Running;
+                    Step::Exec
+                } else {
+                    self.discard_then(InstallOutcome::Corrupted)
+                }
+            }
+            (Stage::Uploading, Event::UploadFailed) => {
+                self.end(InstallOutcome::Failed(FailedAt::Upload))
+            }
+            (Stage::Running, Event::Exec(ExecVerdict::Ok)) => {
+                self.stage = Stage::Inspecting;
+                Step::Inspect
+            }
+            (Stage::Running, Event::Exec(ExecVerdict::NoExec)) => {
+                self.discard_then(InstallOutcome::NoExec)
+            }
+            (Stage::Running, Event::Exec(ExecVerdict::Bad)) => {
+                self.discard_then(InstallOutcome::CheckFailed)
+            }
+            (Stage::Inspecting, Event::Target(found)) => match found {
+                TargetFile::Absent => {
+                    self.stage = Stage::Publishing;
+                    Step::Publish { replace: false }
+                }
+                // The user's own install replaces a file of the same version
+                // that failed its check: nothing else ever does.
+                TargetFile::Trusted if self.origin == Origin::User => {
+                    self.stage = Stage::Publishing;
+                    Step::Publish { replace: true }
+                }
+                TargetFile::Trusted | TargetFile::Unsafe => {
+                    self.discard_then(InstallOutcome::Unsafe)
+                }
+            },
+            (Stage::Publishing, Event::Published(true)) => {
+                self.stage = Stage::Finishing;
+                Step::Final
+            }
+            (Stage::Publishing, Event::Published(false)) => {
+                // A failed publish removes the staged file itself and leaves
+                // the target untouched (`ProjectStage::publish_*`).
+                self.end(InstallOutcome::Failed(FailedAt::Rename))
+            }
+            (Stage::Discarding(outcome), Event::Discarded) => self.end(*outcome),
+            (Stage::Finishing, Event::Final(ExecVerdict::Ok)) => {
+                self.end(InstallOutcome::Installed {
+                    path: self.plan.path.clone(),
+                    version: self.plan.version.clone(),
+                })
+            }
+            (Stage::Finishing, Event::Final(_)) => self.end(InstallOutcome::CheckFailed),
+            // Out of order: end without another write. A partial that may
+            // exist is removed by the executor's guard.
+            (_, _) => self.end(InstallOutcome::Failed(FailedAt::Upload)),
+        }
+    }
+}
+
+/// What `<path> version` printed, as the app expects it.
+#[must_use]
+pub fn expected_version_line(version: &str) -> String {
+    format!("tauminus-guard {version} protocol {HELPER_PROTOCOL}\n")
+}
+
+/// Whether the output of `<path> version` is the helper of this app. O(n).
+#[must_use]
+pub fn exec_verdict(version: &str, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> ExecVerdict {
+    if code == Some(0) && stdout == expected_version_line(version).as_bytes() {
+        return ExecVerdict::Ok;
+    }
+    let refused = |text: &[u8]| {
+        let text = String::from_utf8_lossy(text).to_lowercase();
+        text.contains("permission denied")
+            || text.contains("operation not permitted")
+            || text.contains("noexec")
+    };
+    // 126 is the shell's "found, cannot execute".
+    if code == Some(126) || refused(stderr) {
+        return ExecVerdict::NoExec;
+    }
+    ExecVerdict::Bad
+}
+
+/// A version as three numbers, `None` for anything else: a folder name on a
+/// host is hostile input, and only a parsed version is ever shown. O(n).
+#[must_use]
+pub fn parse_version(name: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = name.split('.');
+    let mut next = || -> Option<u64> {
+        let part = parts.next()?;
+        (!part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let version = (next()?, next()?, next()?);
+    parts.next().is_none().then_some(version)
+}
+
+/// What the version folders in the guard folder say, against `current`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Versions {
+    /// No folder names a version.
+    None,
+    /// The newest older version.
+    Older((u64, u64, u64)),
+    /// Only versions that are not older than `current`, and none is it.
+    Newer,
+}
+
+/// Classifies folder names. O(n).
+#[must_use]
+pub fn classify_versions<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    current: (u64, u64, u64),
+) -> Versions {
+    let mut older = None;
+    let mut newer = false;
+    for version in names.into_iter().filter_map(parse_version) {
+        if version < current {
+            older = older.max(Some(version));
+        } else if version > current {
+            newer = true;
+        }
+    }
+    match older {
+        Some(version) => Versions::Older(version),
+        None if newer => Versions::Newer,
+        None => Versions::None,
+    }
+}
+
+fn show(version: (u64, u64, u64)) -> String {
+    format!("{}.{}.{}", version.0, version.1, version.2)
+}
+
+/// What a click on **Install helper** shows and confirms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallOffer {
+    pub host: HostId,
+    pub version: String,
+    pub sha256: String,
+    pub size: u64,
+    pub account: String,
+    pub path: String,
+    pub steps: Vec<String>,
+    /// The host name to type, when the guard is on for the host.
+    pub confirm_name: Option<String>,
+    pub policy_revision: u64,
+    /// An older version is on the host: the action is **Update helper**.
+    pub update: bool,
+}
+
+/// What the user confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallRequest {
+    pub host: HostId,
+    pub version: String,
+    pub sha256: String,
+    pub account: String,
+    pub path: String,
+    pub policy_revision: u64,
+    pub confirm_name: Option<String>,
+}
+
+/// What a host has of the helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperStatus {
+    /// A verified helper of this app's version and protocol is installed.
+    Installed { path: String, version: String },
+    /// Not usable, with why and what the user can do: the offer, when the
+    /// install is possible.
+    Unavailable {
+        why: Unavailable,
+        offer: Option<InstallOffer>,
+    },
+}
+
+/// A host's helper: status for any caller, install for a click.
+pub struct HelperInstaller {
+    version: String,
+    fs: Arc<dyn HostFs>,
+    folders: Arc<dyn HostFolders>,
+    exec: Arc<dyn HostExec>,
+    source: Arc<dyn HelperSource>,
+    locator: Arc<dyn HelperLocator>,
+    records: Arc<dyn GuardRecords>,
+    guard: Arc<dyn InstallGuard>,
+    clock: Arc<dyn Clock>,
+    busy: Arc<Mutex<HashSet<HostId>>>,
+}
+
+impl std::fmt::Debug for HelperInstaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperInstaller").finish_non_exhaustive()
+    }
+}
+
+/// What `HelperInstaller` is built from.
+pub struct InstallerDeps {
+    /// The helper version of this app: the workspace version. A parameter so a
+    /// test can name an older one; the app passes `HELPER_VERSION`.
+    pub version: String,
+    pub fs: Arc<dyn HostFs>,
+    pub folders: Arc<dyn HostFolders>,
+    pub exec: Arc<dyn HostExec>,
+    pub source: Arc<dyn HelperSource>,
+    pub locator: Arc<dyn HelperLocator>,
+    pub records: Arc<dyn GuardRecords>,
+    pub guard: Arc<dyn InstallGuard>,
+    pub clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for InstallerDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallerDeps").finish_non_exhaustive()
+    }
+}
+
+/// The one install of a host, held until it ends.
+struct BusyGuard {
+    busy: Arc<Mutex<HashSet<HostId>>>,
+    host: HostId,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.host);
+    }
+}
+
+/// A host seen over its live link: what the steps work on.
+struct Seen {
+    target: Target,
+    bundled: Bundled,
+    fs: Arc<dyn ProjectFs>,
+    plan: Plan,
+}
+
+impl HelperInstaller {
+    #[must_use]
+    pub fn new(deps: InstallerDeps) -> Self {
+        Self {
+            version: deps.version,
+            fs: deps.fs,
+            folders: deps.folders,
+            exec: deps.exec,
+            source: deps.source,
+            locator: deps.locator,
+            records: deps.records,
+            guard: deps.guard,
+            clock: deps.clock,
+            busy: Arc::default(),
+        }
+    }
+
+    async fn run(
+        &self,
+        host: &HostId,
+        argv: &[&str],
+    ) -> Result<crate::ports::ExecOutput, ExecError> {
+        let mut request = ExecRequest::new(argv.iter().map(|word| (*word).to_owned()).collect())
+            .limited(COMMAND_OUTPUT, COMMAND)
+            .with_stderr(COMMAND_OUTPUT);
+        request.live_only = true;
+        self.exec.run(&HostRef::Saved(host.clone()), request).await
+    }
+
+    /// What the host is and what an install would write, read-only: the link
+    /// must be up, and nothing is changed on the host.
+    async fn see(&self, host: &HostId) -> Result<Seen, Unavailable> {
+        let at = HostRef::Saved(host.clone());
+        match self.folders.family_live(&at).await {
+            Ok(OsFamily::Posix) => {}
+            Ok(OsFamily::Windows) => return Err(Unavailable::WindowsHost),
+            Err(_) => return Err(Unavailable::NoLink),
+        }
+        let uname = self
+            .run(host, &["uname", "-sm"])
+            .await
+            .map_err(|_| Unavailable::NoLink)?;
+        let text = String::from_utf8_lossy(&uname.stdout).into_owned();
+        let mut words = text.split_whitespace();
+        let target = match (words.next(), words.next(), words.next(), uname.code) {
+            (Some(system), Some(machine), None, Some(0)) => Target::from_uname(system, machine),
+            _ => None,
+        }
+        .ok_or(Unavailable::UnsupportedTarget)?;
+        let bundled = self
+            .source
+            .helper(target)
+            .filter(|bundled| bundled.version() == self.version)
+            .ok_or(Unavailable::NoBundledHelper)?;
+        let id = self
+            .run(host, &["id", "-u"])
+            .await
+            .map_err(|_| Unavailable::NoLink)?;
+        let account = String::from_utf8_lossy(&id.stdout).trim().to_owned();
+        if id.code != Some(0) || account.is_empty() || !account.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Unavailable::NoLink);
+        }
+        let home = self
+            .folders
+            .home(&at)
+            .await
+            .map_err(|_| Unavailable::NoLink)?;
+        let fs = self
+            .fs
+            .open_live(&at)
+            .await
+            .map_err(|error| map_open(&error))?;
+        let fs = Arc::clone(&fs)
+            .bind_root(home.as_str())
+            .await
+            .map_err(|error| map_open(&error))?;
+        let home = fs
+            .canonicalize(home.as_str())
+            .await
+            .map_err(|error| map_open(&error))?;
+        let home = home.trim_end_matches('/').to_owned();
+        let guard = format!("{home}/{HELPER_FOLDER}");
+        let version = format!("{guard}/{}", self.version);
+        let path = format!("{version}/{HELPER_FILE}");
+        if !is_plain_path(&path) {
+            return Err(Unavailable::PathNotPlain);
+        }
+        let mut chain = Vec::new();
+        let mut at_path = home.clone();
+        for part in HELPER_FOLDER.split('/').chain([self.version.as_str()]) {
+            at_path = format!("{at_path}/{part}");
+            chain.push(at_path.clone());
+        }
+        let partial = format!("{version}/{HELPER_FILE}.partial-{}", random_hex());
+        let size = bundled.bytes().len() as u64;
+        Ok(Seen {
+            target,
+            plan: Plan {
+                host: host.clone(),
+                account,
+                version: self.version.clone(),
+                sha256: bundled.sha256().to_owned(),
+                size,
+                home,
+                folders: chain,
+                path,
+                partial,
+            },
+            bundled,
+            fs,
+        })
+    }
+
+    /// What the host has. Read-only, so a background caller may ask: it opens
+    /// no channel to write, makes no folder and puts no file.
+    pub async fn status(&self, host: &HostId) -> HelperStatus {
+        let seen = match self.see(host).await {
+            Ok(seen) => seen,
+            Err(why) => return HelperStatus::Unavailable { why, offer: None },
+        };
+        let at = HostRef::Saved(host.clone());
+        if let Some(path) = self.locator.path(&at).await
+            && path == seen.plan.path
+        {
+            return HelperStatus::Installed {
+                path,
+                version: seen.plan.version.clone(),
+            };
+        }
+        let (why, update) = self.why_not(&seen).await;
+        let offer = if matches!(why, Unavailable::UnsafeFolder | Unavailable::NoExec) {
+            None
+        } else {
+            self.offer(&seen, update).await
+        };
+        HelperStatus::Unavailable { why, offer }
+    }
+
+    /// Why no verified helper is there, read-only.
+    async fn why_not(&self, seen: &Seen) -> (Unavailable, bool) {
+        let plan = &seen.plan;
+        let mut parent_exists = true;
+        for folder in std::iter::once(&plan.home).chain(&plan.folders) {
+            match seen.fs.lstat(folder).await {
+                Ok(stat) if folder_trusted(&stat, &plan.account) => {}
+                Ok(_) => return (Unavailable::UnsafeFolder, false),
+                Err(FsError::NotFound(_)) => {
+                    parent_exists = false;
+                    break;
+                }
+                Err(_) => return (Unavailable::CheckFailed, false),
+            }
+        }
+        if parent_exists && seen.fs.lstat(&plan.path).await.is_ok() {
+            return (Unavailable::CheckFailed, false);
+        }
+        let guard = plan
+            .folders
+            .get(HELPER_FOLDER.split('/').count() - 1)
+            .cloned()
+            .unwrap_or_default();
+        let current = parse_version(&self.version).unwrap_or((0, 0, 0));
+        let listed = match seen.fs.list(&guard).await {
+            Ok(entries) => entries
+                .into_iter()
+                .filter(|entry| entry.kind == EntryKind::Dir)
+                .take(MAX_VERSIONS)
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        match classify_versions(listed.iter().map(String::as_str), current) {
+            Versions::Older(have) => (
+                Unavailable::TooOld {
+                    have: show(have),
+                    need: show(current),
+                },
+                true,
+            ),
+            Versions::None | Versions::Newer => (Unavailable::NotInstalled, false),
+        }
+    }
+
+    async fn offer(&self, seen: &Seen, update: bool) -> Option<InstallOffer> {
+        let plan = &seen.plan;
+        let read = self
+            .guard
+            .read(&HostRef::Saved(plan.host.clone()))
+            .await
+            .ok()?;
+        Some(InstallOffer {
+            host: plan.host.clone(),
+            version: plan.version.clone(),
+            sha256: plan.sha256.clone(),
+            size: plan.size,
+            account: plan.account.clone(),
+            path: plan.path.clone(),
+            steps: steps(plan),
+            confirm_name: read.confirm_name,
+            policy_revision: read.revision,
+            update,
+        })
+    }
+
+    /// Installs the helper on `host`, for a click. Re-reads the host and
+    /// compares it with what the user confirmed before the first write.
+    pub async fn install(&self, request: InstallRequest, origin: Origin) -> InstallOutcome {
+        let seen = match self.see(&request.host).await {
+            Ok(seen) => seen,
+            Err(why) => return InstallOutcome::Rejected(Rejected::Unavailable(why)),
+        };
+        let at = HostRef::Saved(request.host.clone());
+        let Ok(read) = self.guard.read(&at).await else {
+            return InstallOutcome::Rejected(Rejected::Unavailable(Unavailable::NoPolicy));
+        };
+        let plan = seen.plan.clone();
+        if request.version != plan.version
+            || request.sha256 != plan.sha256
+            || request.account != plan.account
+            || request.path != plan.path
+            || request.policy_revision != read.revision
+        {
+            return InstallOutcome::Rejected(Rejected::Differs);
+        }
+        if let Some(name) = &read.confirm_name
+            && request.confirm_name.as_ref() != Some(name)
+        {
+            return InstallOutcome::Rejected(Rejected::Name);
+        }
+        let mut machine = Install::new(plan.clone(), origin);
+        // One install per host.
+        let _busy = {
+            let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+            if !busy.insert(request.host.clone()) {
+                return InstallOutcome::Rejected(Rejected::Busy);
+            }
+            BusyGuard {
+                busy: Arc::clone(&self.busy),
+                host: request.host.clone(),
+            }
+        };
+        let mut stage: Option<Box<dyn ProjectStage>> = None;
+        let mut record: Option<String> = None;
+        let mut step = machine.next(Event::Start);
+        let outcome = loop {
+            let event = match step {
+                Step::Done(outcome) => break outcome,
+                Step::Consent => Event::Consented(self.consent(&plan, &mut record).await),
+                Step::Folder(folder) => self.folder(&seen, &folder).await,
+                Step::Upload => self.upload(&seen, &mut stage).await,
+                Step::Inspect => Event::Target(self.inspect(&seen).await),
+                Step::Exec => Event::Exec(self.verdict(&request.host, &plan.partial).await),
+                Step::Publish { replace } => {
+                    Event::Published(self.publish(&seen, &mut stage, replace).await)
+                }
+                Step::Discard => {
+                    if let Some(stage) = stage.take() {
+                        let _ = stage.discard().await;
+                    }
+                    Event::Discarded
+                }
+                Step::Final => Event::Final(self.verdict(&request.host, &plan.path).await),
+            };
+            step = machine.next(event);
+        };
+        // Whatever ended the install, a partial still held is removed.
+        if let Some(stage) = stage.take() {
+            let _ = stage.discard().await;
+        }
+        if let Some(id) = record {
+            let run = if outcome.installed() {
+                RunOutcome::Succeeded
+            } else {
+                RunOutcome::Failed
+            };
+            let _ = self.records.finish(&request.host, &id, run).await;
+        }
+        if outcome.installed() {
+            // A verdict of "no helper" kept for the host is stale now.
+            self.locator.forget(&at);
+        }
+        outcome
+    }
+
+    async fn consent(&self, plan: &Plan, record: &mut Option<String>) -> bool {
+        let steps = steps(plan);
+        let id = random_hex();
+        let consent = ConsentRecord {
+            id: id.clone(),
+            host: plan.host.clone(),
+            account: plan.account.clone(),
+            version: plan.version.clone(),
+            sha256: plan.sha256.clone(),
+            path: plan.path.clone(),
+            steps_digest: hex(&Sha256::digest(steps.join("\n").as_bytes())),
+            steps,
+            started_ms: self.clock.unix_ms(),
+        };
+        if self.records.begin(consent).await.is_ok() {
+            *record = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn folder(&self, seen: &Seen, folder: &str) -> Event {
+        let plan = &seen.plan;
+        // The home is checked too: everything below is only as safe as it.
+        if let Ok(stat) = seen.fs.lstat(&plan.home).await {
+            if !folder_trusted(&stat, &plan.account) {
+                return Event::FolderUnsafe;
+            }
+        } else {
+            return Event::FolderFailed;
+        }
+        match seen.fs.lstat(folder).await {
+            Ok(stat) if folder_trusted(&stat, &plan.account) => Event::FolderOk,
+            Ok(_) => Event::FolderUnsafe,
+            Err(FsError::NotFound(_)) => match seen.fs.mkdir(folder).await {
+                // Made, or another install made it first: look at what is there.
+                Ok(()) | Err(FsError::AlreadyExists(_)) => match seen.fs.lstat(folder).await {
+                    Ok(stat) if folder_trusted(&stat, &plan.account) => Event::FolderOk,
+                    Ok(_) => Event::FolderUnsafe,
+                    Err(_) => Event::FolderFailed,
+                },
+                Err(_) => Event::FolderFailed,
+            },
+            Err(_) => Event::FolderFailed,
+        }
+    }
+
+    /// Writes the partial (exclusive, 0700) and reads it back, hashing as it
+    /// reads. The size is checked before and while: a read-back longer than
+    /// the bundled bytes stops at one byte past them.
+    async fn upload(&self, seen: &Seen, stage: &mut Option<Box<dyn ProjectStage>>) -> Event {
+        let bytes = seen.bundled.bytes();
+        if bytes.is_empty() || bytes.len() > super::ports::MAX_HELPER_BYTES {
+            return Event::UploadFailed;
+        }
+        let Ok(written) = seen
+            .fs
+            .write_staged(&seen.plan.partial, bytes, Some(FILE_MODE))
+            .await
+        else {
+            return Event::UploadFailed;
+        };
+        *stage = Some(written);
+        let Ok(handle) = seen.fs.open_read(&seen.plan.partial).await else {
+            return Event::UploadFailed;
+        };
+        let want = bytes.len() as u64;
+        let mut hasher = Sha256::new();
+        let mut offset = 0_u64;
+        let read = async {
+            while offset <= want {
+                let chunk = handle
+                    .read_at(offset, CHUNK.min(want + 1 - offset))
+                    .await
+                    .ok()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                hasher.update(&chunk);
+                offset += chunk.len() as u64;
+            }
+            Some(())
+        }
+        .await;
+        let _ = handle.close().await;
+        if read.is_none() {
+            return Event::UploadFailed;
+        }
+        // A length that differs is a different digest: the machine compares.
+        let digest = if offset == want {
+            hex(&hasher.finalize())
+        } else {
+            format!("length {offset}")
+        };
+        Event::Uploaded(digest)
+    }
+
+    async fn inspect(&self, seen: &Seen) -> TargetFile {
+        match seen.fs.lstat(&seen.plan.path).await {
+            Ok(stat)
+                if stat.entry.kind == EntryKind::File
+                    && file_trusted(&stat, &seen.plan.account) =>
+            {
+                TargetFile::Trusted
+            }
+            Err(FsError::NotFound(_)) => TargetFile::Absent,
+            // A link, another account's file, a folder, an error: not ours to replace.
+            Ok(_) | Err(_) => TargetFile::Unsafe,
+        }
+    }
+
+    async fn verdict(&self, host: &HostId, path: &str) -> ExecVerdict {
+        match self.run(host, &[path, "version"]).await {
+            Ok(output) if !output.truncated => {
+                exec_verdict(&self.version, output.code, &output.stdout, &output.stderr)
+            }
+            Err(ExecError::Spawn(text)) => exec_verdict(&self.version, None, b"", text.as_bytes()),
+            Ok(_) | Err(_) => ExecVerdict::Bad,
+        }
+    }
+
+    async fn publish(
+        &self,
+        seen: &Seen,
+        stage: &mut Option<Box<dyn ProjectStage>>,
+        replace: bool,
+    ) -> bool {
+        let Some(held) = stage.take() else {
+            return false;
+        };
+        let to = seen.plan.path.as_str();
+        if replace {
+            held.publish_replace(
+                to,
+                PublishTarget {
+                    kind: EntryKind::File,
+                    mode: Some(FILE_MODE),
+                },
+            )
+            .await
+            .is_ok()
+        } else {
+            held.publish_no_replace(to).await.is_ok()
+        }
+    }
+}
+
+/// The steps the dialog lists and the record keeps. O(folders).
+fn steps(plan: &Plan) -> Vec<String> {
+    let mut steps: Vec<String> = plan
+        .folders
+        .iter()
+        .map(|folder| format!("mkdir {folder} (when missing)"))
+        .collect();
+    steps.push(format!(
+        "put {} {} sha256:{}",
+        plan.partial, plan.size, plan.sha256
+    ));
+    steps.push(format!("rename {} {}", plan.partial, plan.path));
+    steps.push(format!("{} version", plan.path));
+    steps
+}
+
+fn map_open(error: &FsError) -> Unavailable {
+    match error {
+        FsError::Unsupported(_) => Unavailable::WindowsHost,
+        _ => Unavailable::NoLink,
+    }
+}
+
+/// A real directory of the account with no group or other write bit. `lstat`
+/// does not follow a link, so a link is not a directory here. O(1).
+fn folder_trusted(stat: &FsStat, account: &str) -> bool {
+    stat.entry.kind == EntryKind::Dir
+        && stat.entry.uid.is_some_and(|uid| uid.to_string() == account)
+        && stat.entry.mode.is_some_and(|mode| mode & 0o022 == 0)
+}
+
+/// A file of the account with no group or other write bit. O(1).
+fn file_trusted(stat: &FsStat, account: &str) -> bool {
+    stat.entry.uid.is_some_and(|uid| uid.to_string() == account)
+        && stat.entry.mode.is_some_and(|mode| mode & 0o022 == 0)
+}
+
+/// 16 random lower-case hex digits.
+fn random_hex() -> String {
+    use rand::RngExt as _;
+    format!("{:016x}", rand::rng().random::<u64>())
+}
+
+impl ExpectedHelper for HelperInstaller {
+    fn expected<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> BoxFuture<'a, Result<super::core::Expected, Unavailable>> {
+        Box::pin(async move {
+            let seen = self.see(host).await?;
+            Ok(expected(seen.target, &seen.bundled))
+        })
+    }
+}

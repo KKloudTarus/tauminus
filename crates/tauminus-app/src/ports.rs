@@ -2584,6 +2584,10 @@ pub trait HelperLocator: Send + Sync + 'static {
     /// The absolute path of the helper on `host`, `None` when none is known to
     /// be installed there.
     fn path<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Option<String>>;
+
+    /// Forgets what is kept of `host`, so the next [`Self::path`] looks at the
+    /// host again: an install put a helper there, and "none" must not outlive it.
+    fn forget(&self, _host: &HostRef) {}
 }
 
 /// An agent's pane, as a process check names it: the session and the pane

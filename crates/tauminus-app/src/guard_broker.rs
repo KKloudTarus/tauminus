@@ -89,6 +89,7 @@
 pub mod core;
 pub mod held;
 pub(crate) mod hub;
+pub mod install;
 pub mod ports;
 mod run;
 pub mod wire;
@@ -98,11 +99,17 @@ mod tests;
 
 pub use self::core::{Approval, ApprovalId, Expected, Snapshot, Why};
 pub use self::hub::{ApprovalEvent, ApprovalStream, Availability, BrokerState, LiveInfo};
+pub use self::install::{
+    HelperInstaller, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, InstallerDeps,
+    Origin, classify_versions, parse_version,
+};
 pub use self::ports::{
     BrokerTransport, Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource,
     MAX_HELPER_BYTES, OpenError, PolicyError, PolicySource, RecordError, RunOutcome, Target,
 };
-pub use self::run::{GuardBroker, GuardDeps, RegisterError, ReplyError, StartResult, backoff};
+pub use self::run::{
+    GuardBroker, GuardDeps, RegisterError, ReplyError, StartResult, backoff,
+};
 
 /// Why agents are unavailable on a guarded host, with the action that cures it.
 /// Every message is fixed text: nothing the host said is in it.

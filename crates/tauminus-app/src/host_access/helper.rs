@@ -555,6 +555,12 @@ impl HelperLocator for SshHosts {
             self.verified_helper(&link).await.map(|found| found.path)
         })
     }
+
+    fn forget(&self, host: &HostRef) {
+        if let HostRef::Saved(id) = host {
+            self.helpers.forget(id);
+        }
+    }
 }
 
 impl AgentEventSource for SshHosts {

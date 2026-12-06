@@ -1,0 +1,749 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The install and the status of a host's helper, against an in-memory host.
+
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use tauminus_domain::OsFamily;
+use tokio::sync::Notify;
+
+use super::fake_host::{Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig};
+use crate::guard_broker::install::{
+    FailedAt, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, Origin, Rejected,
+    classify_versions, exec_verdict, parse_version,
+};
+use crate::guard_broker::ports::{BundleError, Bundled, MAX_HELPER_BYTES, RunOutcome, Target, hex};
+use crate::guard_broker::{ExpectedHelper, Unavailable};
+
+async fn offer(rig: &Rig) -> InstallOffer {
+    match rig.installer.status(&host()).await {
+        HelperStatus::Unavailable {
+            offer: Some(offer), ..
+        } => offer,
+        other => panic!("no offer: {other:?}"),
+    }
+}
+
+fn request(offer: &InstallOffer) -> InstallRequest {
+    InstallRequest {
+        host: offer.host.clone(),
+        version: offer.version.clone(),
+        sha256: offer.sha256.clone(),
+        account: offer.account.clone(),
+        path: offer.path.clone(),
+        policy_revision: offer.policy_revision,
+        confirm_name: offer.confirm_name.clone(),
+    }
+}
+
+async fn install(rig: &Rig) -> InstallOutcome {
+    let offer = offer(rig).await;
+    rig.installer.install(request(&offer), Origin::User).await
+}
+
+fn trusted_dirs(rig: &Rig) {
+    for path in [
+        dir(".local"),
+        dir(".local/share"),
+        dir(".local/share/tauminus"),
+        dir(".local/share/tauminus/guard"),
+    ] {
+        rig.fs.set(
+            &path,
+            Node::Dir {
+                mode: 0o700,
+                uid: UID,
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_helper_is_installed_after_the_consent_record_and_checked() {
+    let rig = rig();
+    let outcome = install(&rig).await;
+    assert_eq!(
+        outcome,
+        InstallOutcome::Installed {
+            path: helper_path(),
+            version: VERSION.to_owned()
+        }
+    );
+    // The file is the bundled one, mode 0700, in the version folder, and no
+    // partial file is left.
+    let Some(Node::File { bytes, mode, uid }) = rig.fs.node(&helper_path()) else {
+        panic!("no helper");
+    };
+    assert_eq!(bytes, rig.bytes);
+    assert_eq!((mode, uid), (0o700, UID));
+    assert!(rig.fs.partials().is_empty(), "expected nothing");
+    // The folders were made outermost first, then the file, then published.
+    let writes = rig.fs.writes();
+    assert_eq!(writes.len(), 5 + 2, "{writes:?}");
+    assert!(writes[0].starts_with("mkdir ") && writes[0].contains("/.local"));
+    assert!(writes[4].ends_with(VERSION));
+    assert!(writes[5].starts_with("write "));
+    assert!(writes[6].starts_with("publish "));
+    // The record came first, names what was installed, and was closed.
+    let log = rig.log.lock().unwrap().clone();
+    assert_eq!(log[0], "record:begin");
+    let begun = rig.records.begun.lock().unwrap().clone();
+    assert_eq!(begun.len(), 1);
+    let record = &begun[0];
+    assert_eq!(record.host, host());
+    assert_eq!(record.version, VERSION);
+    assert_eq!(record.sha256, hex(&Sha256::digest(&rig.bytes)));
+    assert_eq!(record.account, UID.to_string());
+    assert_eq!(record.path, helper_path());
+    assert!(record.steps.iter().any(|step| step.starts_with("put ")
+        && step.ends_with(&format!("{} sha256:{}", rig.bytes.len(), record.sha256))));
+    assert_eq!(
+        record.steps_digest,
+        hex(&Sha256::digest(record.steps.join("\n").as_bytes()))
+    );
+    assert_eq!(
+        rig.records.finished.lock().unwrap().clone(),
+        vec![(record.id.clone(), RunOutcome::Succeeded)]
+    );
+    // The verdict kept for the host is dropped, so the status is read again.
+    assert_eq!(*rig.locator.forgot.lock().unwrap(), 1);
+    // The helper was run twice with `version`: the partial and the final file.
+    let ran = rig.commands.ran.lock().unwrap().clone();
+    let versions: Vec<_> = ran.iter().filter(|argv| argv[1] == "version").collect();
+    assert_eq!(versions.len(), 2);
+    assert!(versions[0][0].contains(".partial-"));
+    assert_eq!(versions[1][0], helper_path());
+}
+
+#[tokio::test]
+async fn no_helper_file_is_written_without_a_consent_record() {
+    // The record cannot be stored: nothing reaches the host.
+    let rig = rig();
+    let offer = offer(&rig).await;
+    *rig.records.fail.lock().unwrap() = true;
+    assert_eq!(
+        rig.installer.install(request(&offer), Origin::User).await,
+        InstallOutcome::Failed(FailedAt::Record)
+    );
+    assert!(rig.fs.writes().is_empty(), "expected nothing");
+    assert!(
+        rig.records.begun.lock().unwrap().is_empty(),
+        "expected nothing"
+    );
+
+    // Not asked for by a click: no record, no write, nothing run but reads.
+    let rig = self::rig();
+    let offer = self::offer(&rig).await;
+    assert_eq!(
+        rig.installer
+            .install(request(&offer), Origin::Background)
+            .await,
+        InstallOutcome::Rejected(Rejected::NotAsked)
+    );
+    assert!(rig.fs.writes().is_empty(), "expected nothing");
+    assert!(
+        rig.records.begun.lock().unwrap().is_empty(),
+        "expected nothing"
+    );
+
+    // What the user confirmed is not what would be installed: the digest, the
+    // version, the account, the path or the policy revision differ.
+    for change in [
+        |r: &mut InstallRequest| r.sha256 = "0".repeat(64),
+        |r: &mut InstallRequest| r.version = "1.2.2".into(),
+        |r: &mut InstallRequest| r.account = "0".into(),
+        |r: &mut InstallRequest| r.path = "/tmp/x".into(),
+        |r: &mut InstallRequest| r.policy_revision += 1,
+    ] {
+        let rig = self::rig();
+        let mut asked = request(&self::offer(&rig).await);
+        change(&mut asked);
+        assert_eq!(
+            rig.installer.install(asked, Origin::User).await,
+            InstallOutcome::Rejected(Rejected::Differs)
+        );
+        assert!(rig.fs.writes().is_empty(), "expected nothing");
+        assert!(
+            rig.records.begun.lock().unwrap().is_empty(),
+            "expected nothing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_host_asks_for_its_typed_name_before_anything_is_written() {
+    let rig = rig();
+    rig.guard.0.lock().unwrap().confirm_name = Some("web".to_owned());
+    let mut asked = request(&offer(&rig).await);
+    assert_eq!(asked.confirm_name.as_deref(), Some("web"));
+    for typed in [None, Some("db".to_owned()), Some("WEB".to_owned())] {
+        asked.confirm_name = typed;
+        assert_eq!(
+            rig.installer.install(asked.clone(), Origin::User).await,
+            InstallOutcome::Rejected(Rejected::Name)
+        );
+    }
+    assert!(
+        rig.fs.writes().is_empty() && rig.records.begun.lock().unwrap().is_empty(),
+        "expected nothing"
+    );
+    asked.confirm_name = Some("web".to_owned());
+    assert!(rig.installer.install(asked, Origin::User).await.installed());
+}
+
+#[tokio::test]
+async fn an_upload_whose_checksum_differs_is_removed_and_reported() {
+    for fault in ["corrupt", "longer"] {
+        let rig = rig();
+        match fault {
+            "corrupt" => rig.fs.state().corrupt_read = true,
+            _ => rig.fs.state().extra_read = 5,
+        }
+        assert_eq!(install(&rig).await, InstallOutcome::Corrupted, "{fault}");
+        // Removed: no partial, no helper, and nothing was run or published.
+        assert!(rig.fs.partials().is_empty(), "expected nothing");
+        assert!(rig.fs.node(&helper_path()).is_none());
+        let writes = rig.fs.writes();
+        assert!(writes.iter().any(|w| w.starts_with("write ")));
+        assert!(writes.iter().any(|w| w.starts_with("discard ")));
+        assert!(!writes.iter().any(|w| w.starts_with("publish ")));
+        assert!(
+            rig.commands
+                .ran
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|argv| argv[1] != "version"),
+            "a file that failed its checksum was run"
+        );
+        // Reported, and the record is closed as failed.
+        assert!(InstallOutcome::Corrupted.message().contains("corrupted"));
+        assert_eq!(
+            rig.records.finished.lock().unwrap()[0].1,
+            RunOutcome::Failed
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_older_helper_is_never_replaced_by_a_background_connection() {
+    let rig = rig();
+    trusted_dirs(&rig);
+    let old_dir = dir(".local/share/tauminus/guard/1.2.2");
+    let old_file = format!("{old_dir}/tauminus-guard");
+    rig.fs.set(
+        &old_dir,
+        Node::Dir {
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+    rig.fs.set(
+        &old_file,
+        Node::File {
+            bytes: b"old helper".to_vec(),
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+    // Everything a background caller does: status, again and again, and the
+    // helper the broker would expect.
+    for _ in 0..3 {
+        let status = rig.installer.status(&host()).await;
+        let HelperStatus::Unavailable { why, offer } = status else {
+            panic!("installed");
+        };
+        assert_eq!(
+            why,
+            Unavailable::TooOld {
+                have: "1.2.2".into(),
+                need: VERSION.into()
+            }
+        );
+        assert!(offer.unwrap().update);
+        assert!(rig.installer.expected(&host()).await.is_ok());
+    }
+    assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
+    assert!(
+        rig.records.begun.lock().unwrap().is_empty(),
+        "expected nothing"
+    );
+    // A background install request is refused.
+    let asked = request(&offer(&rig).await);
+    assert_eq!(
+        rig.installer
+            .install(asked.clone(), Origin::Background)
+            .await,
+        InstallOutcome::Rejected(Rejected::NotAsked)
+    );
+    assert!(rig.fs.writes().is_empty(), "expected nothing");
+    // The user's install puts the new version beside it and leaves it alone.
+    assert!(rig.installer.install(asked, Origin::User).await.installed());
+    let Some(Node::File { bytes, .. }) = rig.fs.node(&old_file) else {
+        panic!("the older helper is gone");
+    };
+    assert_eq!(bytes, b"old helper");
+    assert!(rig.fs.node(&helper_path()).is_some());
+    assert!(
+        !rig.fs.writes().iter().any(|w| w.contains("1.2.2")),
+        "a write touched the older version's folder"
+    );
+}
+
+#[tokio::test]
+async fn only_the_users_install_replaces_a_file_of_the_same_version() {
+    let rig = rig();
+    trusted_dirs(&rig);
+    rig.fs.set(
+        &helper_dir(),
+        Node::Dir {
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+    rig.fs.set(
+        &helper_path(),
+        Node::File {
+            bytes: b"damaged".to_vec(),
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+    // Not usable: the status says so and offers the install, and reading it
+    // writes nothing.
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::CheckFailed);
+    let asked = request(&offer.unwrap());
+    assert!(rig.fs.writes().is_empty(), "expected nothing");
+    assert_eq!(
+        rig.installer
+            .install(asked.clone(), Origin::Background)
+            .await,
+        InstallOutcome::Rejected(Rejected::NotAsked)
+    );
+    assert!(matches!(
+        rig.fs.node(&helper_path()),
+        Some(Node::File { ref bytes, .. }) if bytes == b"damaged"
+    ));
+    assert!(rig.installer.install(asked, Origin::User).await.installed());
+    let Some(Node::File { bytes, .. }) = rig.fs.node(&helper_path()) else {
+        panic!();
+    };
+    assert_eq!(bytes, rig.bytes);
+    assert!(rig.fs.writes().iter().any(|w| w.starts_with("replace ")));
+}
+
+#[tokio::test]
+async fn a_target_that_is_a_link_or_another_accounts_is_never_replaced() {
+    for node in [
+        Node::Link,
+        Node::File {
+            bytes: b"theirs".to_vec(),
+            mode: 0o700,
+            uid: 0,
+        },
+        Node::File {
+            bytes: b"open".to_vec(),
+            mode: 0o777,
+            uid: UID,
+        },
+        Node::Dir {
+            mode: 0o700,
+            uid: UID,
+        },
+    ] {
+        let rig = rig();
+        trusted_dirs(&rig);
+        rig.fs.set(
+            &helper_dir(),
+            Node::Dir {
+                mode: 0o700,
+                uid: UID,
+            },
+        );
+        rig.fs.set(&helper_path(), node);
+        let outcome = install(&rig).await;
+        assert_eq!(outcome, InstallOutcome::Unsafe);
+        assert!(rig.fs.partials().is_empty(), "expected nothing");
+        assert!(!rig.fs.writes().iter().any(|w| w.starts_with("replace ")));
+        assert!(!rig.fs.writes().iter().any(|w| w.starts_with("publish ")));
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_is_a_link_or_open_to_others_refuses_the_install() {
+    for (path, node) in [
+        (
+            HOME.to_owned(),
+            Node::Dir {
+                mode: 0o775,
+                uid: UID,
+            },
+        ),
+        (
+            HOME.to_owned(),
+            Node::Dir {
+                mode: 0o755,
+                uid: 0,
+            },
+        ),
+        (dir(".local"), Node::Link),
+        (
+            dir(".local"),
+            Node::Dir {
+                mode: 0o757,
+                uid: UID,
+            },
+        ),
+        (
+            dir(".local"),
+            Node::Dir {
+                mode: 0o755,
+                uid: 0,
+            },
+        ),
+    ] {
+        let rig = rig();
+        rig.fs.set(&path, node);
+        if path != HOME {
+            rig.fs.set(
+                HOME,
+                Node::Dir {
+                    mode: 0o755,
+                    uid: UID,
+                },
+            );
+        }
+        let HelperStatus::Unavailable { why, .. } = rig.installer.status(&host()).await else {
+            panic!("installed");
+        };
+        assert_eq!(why, Unavailable::UnsafeFolder, "{path}");
+        // An install asked for by hand is refused at the same folder.
+        let asked = InstallRequest {
+            host: host(),
+            version: VERSION.to_owned(),
+            sha256: hex(&Sha256::digest(&rig.bytes)),
+            account: UID.to_string(),
+            path: helper_path(),
+            policy_revision: 4,
+            confirm_name: None,
+        };
+        let outcome = rig.installer.install(asked, Origin::User).await;
+        assert_eq!(outcome, InstallOutcome::Unsafe, "{path}");
+        assert!(rig.fs.writes().is_empty(), "{path}: {:?}", rig.fs.writes());
+    }
+}
+
+use super::fake_host::HOME;
+
+#[tokio::test]
+async fn a_home_that_does_not_allow_running_programs_is_unsupported_with_nothing_left() {
+    let rig = rig();
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    let outcome = install(&rig).await;
+    assert_eq!(outcome, InstallOutcome::NoExec);
+    assert!(outcome.message().contains("noexec"));
+    assert!(rig.fs.partials().is_empty(), "expected nothing");
+    assert!(rig.fs.node(&helper_path()).is_none());
+    assert!(!rig.fs.writes().iter().any(|w| w.starts_with("publish ")));
+}
+
+#[tokio::test]
+async fn a_helper_that_reports_another_version_is_a_failed_check_and_is_not_published() {
+    let rig = rig();
+    *rig.commands.says.lock().unwrap() = Some("tauminus-guard 9.9.9 protocol 1\n".to_owned());
+    assert_eq!(install(&rig).await, InstallOutcome::CheckFailed);
+    assert!(rig.fs.partials().is_empty(), "expected nothing");
+    assert!(rig.fs.node(&helper_path()).is_none());
+}
+
+#[tokio::test]
+async fn a_publish_that_fails_leaves_no_partial_and_the_old_file() {
+    let rig = rig();
+    rig.fs.state().fail_publish = true;
+    assert_eq!(
+        install(&rig).await,
+        InstallOutcome::Failed(FailedAt::Rename)
+    );
+    assert!(rig.fs.partials().is_empty(), "expected nothing");
+    assert!(rig.fs.node(&helper_path()).is_none());
+}
+
+#[tokio::test]
+async fn on_a_windows_host_the_launcher_says_agents_are_unavailable_and_why() {
+    let rig = rig();
+    *rig.hosts.family.lock().unwrap() = OsFamily::Windows;
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::WindowsHost);
+    assert!(offer.is_none(), "no install is offered on Windows");
+    let message = why.message();
+    assert!(message.contains("unavailable"), "{message}");
+    assert!(message.contains("guarded Windows host"), "{message}");
+    assert!(message.contains("no Windows build"), "{message}");
+    assert_eq!(why.action(), None);
+    // The broker is refused the same way, and an install writes nothing.
+    assert_eq!(
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::WindowsHost
+    );
+    let asked = InstallRequest {
+        host: host(),
+        version: VERSION.to_owned(),
+        sha256: "0".repeat(64),
+        account: "1".into(),
+        path: "/x".into(),
+        policy_revision: 1,
+        confirm_name: None,
+    };
+    assert_eq!(
+        rig.installer.install(asked, Origin::User).await,
+        InstallOutcome::Rejected(Rejected::Unavailable(Unavailable::WindowsHost))
+    );
+    assert!(rig.fs.writes().is_empty(), "expected nothing");
+}
+
+#[tokio::test]
+async fn systems_and_paths_the_helper_cannot_serve_say_why() {
+    let rig = rig();
+    *rig.commands.uname.lock().unwrap() = "FreeBSD amd64\n".to_owned();
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::UnsupportedTarget,
+            offer: None
+        }
+    ));
+    // Linux on another architecture: supported system, no bundled helper.
+    *rig.commands.uname.lock().unwrap() = "Linux aarch64\n".to_owned();
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::NoBundledHelper,
+            offer: None
+        }
+    ));
+    // A bundled helper of another version is not this app's.
+    *rig.commands.uname.lock().unwrap() = "Linux x86_64\n".to_owned();
+    rig.source.0.lock().unwrap().insert(
+        Target::LinuxX86_64.triple().to_owned(),
+        Bundled::new("1.0.0", vec![1, 2, 3]).unwrap(),
+    );
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::NoBundledHelper,
+            ..
+        }
+    ));
+    // A home path a command line would have to quote.
+    let rig = self::rig();
+    *rig.hosts.home.lock().unwrap() = "/home/a b".to_owned();
+    rig.fs.set(
+        "/home/a b",
+        Node::Dir {
+            mode: 0o755,
+            uid: UID,
+        },
+    );
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::PathNotPlain,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_verified_helper_is_installed_and_offers_nothing() {
+    let rig = rig();
+    *rig.locator.path.lock().unwrap() = Some(helper_path());
+    assert_eq!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Installed {
+            path: helper_path(),
+            version: VERSION.to_owned()
+        }
+    );
+    // A verified helper somewhere else than this app's path is not it.
+    *rig.locator.path.lock().unwrap() = Some("/opt/other".to_owned());
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable { .. }
+    ));
+}
+
+#[tokio::test]
+async fn one_install_runs_per_host() {
+    let rig = rig();
+    let asked = request(&offer(&rig).await);
+    let gate = Arc::new(Notify::new());
+    *rig.records.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let first = {
+        let installer = Arc::clone(&rig.installer);
+        let asked = asked.clone();
+        tokio::spawn(async move { installer.install(asked, Origin::User).await })
+    };
+    // The first install is at the consent, holding the host.
+    rig.records.reached.notified().await;
+    assert_eq!(
+        rig.installer.install(asked, Origin::User).await,
+        InstallOutcome::Rejected(Rejected::Busy)
+    );
+    assert!(rig.fs.writes().is_empty(), "expected nothing");
+    gate.notify_one();
+    assert!(first.await.unwrap().installed());
+    // The host is free again.
+    *rig.records.gate.lock().unwrap() = None;
+    let again = request(&offer(&rig).await.clone());
+    let _ = again;
+    assert_eq!(rig.records.begun.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_partial_file_is_private_exclusive_and_named_at_random() {
+    let rig = rig();
+    install(&rig).await;
+    let ran = rig.commands.ran.lock().unwrap().clone();
+    let partial = ran
+        .iter()
+        .find(|argv| argv[1] == "version" && argv[0].contains(".partial-"))
+        .unwrap()[0]
+        .clone();
+    let name = partial.rsplit("partial-").next().unwrap();
+    assert_eq!(name.len(), 16);
+    assert!(
+        name.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert!(partial.starts_with(&helper_dir()));
+    // Two installs name two files.
+    let again = super::fake_host::rig();
+    install(&again).await;
+    let other = again
+        .commands
+        .ran
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|argv| argv[0].contains(".partial-"))
+        .unwrap()[0]
+        .clone();
+    assert_ne!(partial, other);
+}
+
+#[test]
+fn the_output_of_version_is_read_strictly() {
+    let line = crate::guard_broker::install::expected_version_line(VERSION);
+    assert_eq!(
+        exec_verdict(VERSION, Some(0), line.as_bytes(), b""),
+        crate::guard_broker::install::ExecVerdict::Ok
+    );
+    for (code, out, err, want) in [
+        (Some(0), "tauminus-guard 9.9.9 protocol 1\n", "", "Bad"),
+        (Some(0), "tauminus-guard 1.2.3 protocol 2\n", "", "Bad"),
+        (Some(0), "", "", "Bad"),
+        (Some(1), "", "", "Bad"),
+        (None, "", "", "Bad"),
+        (Some(126), "", "", "NoExec"),
+        (Some(1), "", "Operation not permitted", "NoExec"),
+        (Some(1), "", "sh: PERMISSION DENIED", "NoExec"),
+        (Some(127), "", "not found", "Bad"),
+    ] {
+        assert_eq!(
+            format!(
+                "{:?}",
+                exec_verdict(VERSION, code, out.as_bytes(), err.as_bytes())
+            ),
+            want,
+            "{code:?} {out:?} {err:?}"
+        );
+    }
+    // Exit 0 with the right line and more after it is not the helper.
+    let more = format!("{line}extra");
+    assert_eq!(
+        format!("{:?}", exec_verdict(VERSION, Some(0), more.as_bytes(), b"")),
+        "Bad"
+    );
+}
+
+#[test]
+fn folder_names_on_a_host_are_parsed_before_they_are_shown() {
+    assert_eq!(parse_version("0.5.1"), Some((0, 5, 1)));
+    for bad in [
+        "",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "1.2.x",
+        "1.2.-3",
+        "a.b.c",
+        "1..3",
+        "1.2.3 ",
+        "+1.2.3",
+        "1.2.3\n",
+        "9999999999.0.0",
+    ] {
+        assert_eq!(parse_version(bad), None, "{bad:?}");
+    }
+    let current = (0, 6, 0);
+    assert_eq!(
+        classify_versions(["0.5.1", "0.4.9", "junk", "0.6.0"], current),
+        crate::guard_broker::install::Versions::Older((0, 5, 1))
+    );
+    assert_eq!(
+        classify_versions(["0.7.0", "junk"], current),
+        crate::guard_broker::install::Versions::Newer
+    );
+    assert_eq!(
+        classify_versions(["junk", "../x", "0.6.0"], current),
+        crate::guard_broker::install::Versions::None
+    );
+}
+
+#[test]
+fn targets_come_from_uname_and_a_bundle_is_capped_at_3_mib() {
+    assert_eq!(
+        Target::from_uname("Linux", "x86_64"),
+        Some(Target::LinuxX86_64)
+    );
+    assert_eq!(
+        Target::from_uname("Linux", "arm64"),
+        Some(Target::LinuxAarch64)
+    );
+    assert_eq!(
+        Target::from_uname("Darwin", "arm64"),
+        Some(Target::MacAarch64)
+    );
+    assert_eq!(
+        Target::from_uname("Darwin", "x86_64"),
+        Some(Target::MacX86_64)
+    );
+    assert_eq!(Target::from_uname("FreeBSD", "amd64"), None);
+    assert_eq!(Target::from_uname("Linux", "riscv64"), None);
+    assert_eq!(Target::LinuxX86_64.os(), "linux");
+    assert_eq!(Target::MacAarch64.os(), "macos");
+    assert_eq!(Target::MacAarch64.arch(), "aarch64");
+    assert_eq!(Target::MacX86_64.triple(), "x86_64-apple-darwin");
+    assert_eq!(MAX_HELPER_BYTES, 3 << 20);
+    assert!(Bundled::new("1.0.0", vec![0; MAX_HELPER_BYTES]).is_ok());
+    assert_eq!(
+        Bundled::new("1.0.0", vec![0; MAX_HELPER_BYTES + 1]).unwrap_err(),
+        BundleError::TooLarge
+    );
+    assert_eq!(
+        Bundled::new("1.0.0", Vec::new()).unwrap_err(),
+        BundleError::Empty
+    );
+    let bundled = Bundled::new("1.0.0", b"abc".to_vec()).unwrap();
+    assert_eq!(
+        bundled.sha256(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}

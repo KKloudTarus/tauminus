@@ -1,0 +1,695 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A host the install runs against: an in-memory filesystem with faults the
+//! test turns on, a command runner, the records and the other ports of
+//! `HelperInstaller`. Fakes of our own ports only.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER};
+use tauminus_domain::{HostId, HostPath, HostRef, OsFamily};
+use tokio::sync::Notify;
+
+use crate::guard_broker::install::{HelperInstaller, InstallerDeps, expected_version_line};
+use crate::guard_broker::ports::{
+    Bundled, ConsentRecord, GuardRecords, HelperSource, RecordError, RunOutcome, Target,
+};
+use crate::host_install::{GuardRead, InstallGuard};
+use crate::ports::{
+    BoxFuture, Clock, EntryKind, ExecError, ExecOutput, ExecRequest, FolderProblem, FolderScan,
+    FsError, FsStat, HelperLocator, HostExec, HostFolders, HostFs, ProjectFs, ProjectReadHandle,
+    ProjectStage, PublishTarget, RemoteEntry,
+};
+
+pub(super) const HOME: &str = "/home/a";
+/// The helper version these tests install: above the ones they call older.
+pub(super) const VERSION: &str = "1.2.3";
+pub(super) const UID: u32 = 1000;
+
+pub(super) fn host() -> HostId {
+    HostId::parse("web").unwrap()
+}
+
+pub(super) fn dir(path: &str) -> String {
+    format!("{HOME}/{path}")
+}
+
+pub(super) fn helper_dir() -> String {
+    format!("{HOME}/{HELPER_FOLDER}/{VERSION}")
+}
+
+pub(super) fn helper_path() -> String {
+    format!("{}/{HELPER_FILE}", helper_dir())
+}
+
+#[derive(Clone)]
+pub(super) enum Node {
+    Dir { mode: u32, uid: u32 },
+    File { bytes: Vec<u8>, mode: u32, uid: u32 },
+    Link,
+}
+
+#[derive(Default)]
+pub(super) struct FsState {
+    pub(super) nodes: BTreeMap<String, Node>,
+    /// Every write: `mkdir`, `write`, `publish`, `discard`.
+    pub(super) writes: Vec<String>,
+    /// The read-back of a written file differs.
+    pub(super) corrupt_read: bool,
+    /// The read-back has this many bytes more than were written.
+    pub(super) extra_read: usize,
+    pub(super) fail_publish: bool,
+    /// The commands that ran: the path of each `<path> version`.
+    pub(super) log: Option<Arc<Mutex<Vec<String>>>>,
+}
+
+#[derive(Clone)]
+pub(super) struct FakeFs(pub(super) Arc<Mutex<FsState>>);
+
+impl FakeFs {
+    pub(super) fn with_home() -> Self {
+        let fs = Self(Arc::default());
+        fs.set(
+            HOME,
+            Node::Dir {
+                mode: 0o755,
+                uid: UID,
+            },
+        );
+        fs
+    }
+
+    pub(super) fn set(&self, path: &str, node: Node) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes
+            .insert(path.to_owned(), node);
+    }
+
+    pub(super) fn node(&self, path: &str) -> Option<Node> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes
+            .get(path)
+            .cloned()
+    }
+
+    pub(super) fn writes(&self) -> Vec<String> {
+        self.state().writes.clone()
+    }
+
+    pub(super) fn state(&self) -> std::sync::MutexGuard<'_, FsState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The paths of the partial files left.
+    pub(super) fn partials(&self) -> Vec<String> {
+        self.state()
+            .nodes
+            .keys()
+            .filter(|path| path.contains(".partial-"))
+            .cloned()
+            .collect()
+    }
+
+    fn note(&self, what: String) {
+        let mut state = self.state();
+        if let Some(log) = &state.log {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!("fs:{what}"));
+        }
+        state.writes.push(what);
+    }
+
+    fn stat_of(path: &str, node: &Node) -> FsStat {
+        let (kind, mode, uid, size) = match node {
+            Node::Dir { mode, uid } => (EntryKind::Dir, *mode, *uid, 0),
+            Node::File { bytes, mode, uid } => (EntryKind::File, *mode, *uid, bytes.len() as u64),
+            Node::Link => (EntryKind::Link, 0o777, UID, 0),
+        };
+        FsStat {
+            entry: RemoteEntry {
+                name: path.rsplit('/').next().unwrap_or_default().to_owned(),
+                kind,
+                size,
+                modified: Some(1),
+                mode: Some(mode),
+                uid: Some(uid),
+                gid: Some(uid),
+                owner: None,
+                group: None,
+            },
+            known_size: Some(size),
+            hard_links: Some(1),
+        }
+    }
+}
+
+struct Handle {
+    bytes: Vec<u8>,
+}
+
+impl ProjectReadHandle for Handle {
+    fn stat(&self) -> BoxFuture<'_, Result<FsStat, FsError>> {
+        Box::pin(async { Err(FsError::Unsupported("stat".into())) })
+    }
+
+    fn read_at(&self, offset: u64, len: u64) -> BoxFuture<'_, Result<Vec<u8>, FsError>> {
+        Box::pin(async move {
+            let start = usize::try_from(offset).unwrap().min(self.bytes.len());
+            let end = (start + usize::try_from(len).unwrap()).min(self.bytes.len());
+            Ok(self.bytes[start..end].to_vec())
+        })
+    }
+}
+
+struct Stage {
+    fs: FakeFs,
+    path: String,
+    stat: FsStat,
+}
+
+impl Stage {
+    fn finish(self, to: &str, replace: bool) -> Result<(), FsError> {
+        let mut state = self.fs.state();
+        let exists = state.nodes.contains_key(to);
+        let refuse = state.fail_publish || (exists && !replace);
+        let node = state.nodes.remove(&self.path);
+        if refuse {
+            // A failed publish removes the staged file itself.
+            drop(state);
+            self.fs.note(format!("discard {}", self.path));
+            return Err(if exists && !replace {
+                FsError::AlreadyExists(to.to_owned())
+            } else {
+                FsError::CannotReplace {
+                    path: to.to_owned(),
+                    reason: "refused".into(),
+                }
+            });
+        }
+        state.nodes.insert(to.to_owned(), node.expect("staged"));
+        drop(state);
+        self.fs.note(format!(
+            "{} {to}",
+            if replace { "replace" } else { "publish" }
+        ));
+        Ok(())
+    }
+}
+
+impl ProjectStage for Stage {
+    fn stat(&self) -> &FsStat {
+        &self.stat
+    }
+
+    fn publish_replace_if(
+        self: Box<Self>,
+        to: &str,
+        _expected: PublishTarget,
+        _admit: Option<crate::ports::Admission>,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        let to = to.to_owned();
+        Box::pin(async move { (*self).finish(&to, true) })
+    }
+
+    fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
+        let to = to.to_owned();
+        Box::pin(async move { (*self).finish(&to, false) })
+    }
+
+    fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
+        Box::pin(async move {
+            self.fs.state().nodes.remove(&self.path);
+            self.fs.note(format!("discard {}", self.path));
+            Ok(())
+        })
+    }
+}
+
+impl ProjectFs for FakeFs {
+    fn bind_root(
+        self: Arc<Self>,
+        _root: &str,
+    ) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
+        Box::pin(async move { Ok(self as Arc<dyn ProjectFs>) })
+    }
+
+    fn family(&self) -> OsFamily {
+        OsFamily::Posix
+    }
+
+    fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, FsError>> {
+        Box::pin(async move { Ok(path.to_owned()) })
+    }
+
+    fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>> {
+        self.lstat(path)
+    }
+
+    fn lstat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>> {
+        Box::pin(async move {
+            self.node(path)
+                .map(|node| Self::stat_of(path, &node))
+                .ok_or_else(|| FsError::NotFound(path.to_owned()))
+        })
+    }
+
+    fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, FsError>> {
+        Box::pin(async move {
+            let state = self.state();
+            if !state.nodes.contains_key(dir) {
+                return Err(FsError::NotFound(dir.to_owned()));
+            }
+            Ok(state
+                .nodes
+                .iter()
+                .filter(|(path, _)| {
+                    path.strip_prefix(dir)
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .is_some_and(|rest| !rest.contains('/'))
+                })
+                .map(|(path, node)| Self::stat_of(path, node).entry)
+                .collect())
+        })
+    }
+
+    fn open_read<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectReadHandle>, FsError>> {
+        Box::pin(async move {
+            let state = self.state();
+            let Some(Node::File { bytes, .. }) = state.nodes.get(path) else {
+                return Err(FsError::NotFound(path.to_owned()));
+            };
+            let mut bytes = bytes.clone();
+            if state.corrupt_read
+                && let Some(first) = bytes.first_mut()
+            {
+                *first ^= 0xff;
+            }
+            bytes.extend(std::iter::repeat_n(7_u8, state.extra_read));
+            Ok(Box::new(Handle { bytes }) as Box<dyn ProjectReadHandle>)
+        })
+    }
+
+    fn probe_writable<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported("probe".into())) })
+    }
+
+    fn write_staged<'a>(
+        &'a self,
+        staged_path: &'a str,
+        data: &'a [u8],
+        mode: Option<u32>,
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
+        Box::pin(async move {
+            if self.node(staged_path).is_some() {
+                return Err(FsError::AlreadyExists(staged_path.to_owned()));
+            }
+            self.set(
+                staged_path,
+                Node::File {
+                    bytes: data.to_vec(),
+                    mode: mode.unwrap_or(0o600),
+                    uid: UID,
+                },
+            );
+            self.note(format!("write {staged_path} {}", data.len()));
+            let node = self.node(staged_path).unwrap();
+            Ok(Box::new(Stage {
+                fs: self.clone(),
+                path: staged_path.to_owned(),
+                stat: Self::stat_of(staged_path, &node),
+            }) as Box<dyn ProjectStage>)
+        })
+    }
+
+    fn copy_to_staged<'a>(
+        &'a self,
+        _from: &'a str,
+        _staged_to: &'a str,
+        _mode: Option<u32>,
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
+        Box::pin(async { Err(FsError::Unsupported("copy".into())) })
+    }
+
+    fn rename_no_replace<'a>(
+        &'a self,
+        _from: &'a str,
+        _to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported("rename".into())) })
+    }
+
+    fn rename_replace<'a>(
+        &'a self,
+        _from: &'a str,
+        _to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported("rename".into())) })
+    }
+
+    fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            if self.node(path).is_some() {
+                return Err(FsError::AlreadyExists(path.to_owned()));
+            }
+            self.set(
+                path,
+                Node::Dir {
+                    mode: 0o755,
+                    uid: UID,
+                },
+            );
+            self.note(format!("mkdir {path}"));
+            Ok(())
+        })
+    }
+
+    fn create_empty_file<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported("create".into())) })
+    }
+}
+
+pub(super) struct Hosts {
+    pub(super) fs: FakeFs,
+    pub(super) family: Mutex<OsFamily>,
+    pub(super) home: Mutex<String>,
+}
+
+impl HostFs for Hosts {
+    fn open<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
+        let fs = Arc::new(self.fs.clone()) as Arc<dyn ProjectFs>;
+        Box::pin(async move { Ok(fs) })
+    }
+
+    fn open_live<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
+        self.open(host)
+    }
+}
+
+impl HostFolders for Hosts {
+    fn family_live<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
+        let family = *self.family.lock().unwrap_or_else(PoisonError::into_inner);
+        Box::pin(async move { Ok(family) })
+    }
+
+    fn family<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
+        self.family_live(host)
+    }
+
+    fn probe<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        _path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<(), FolderProblem>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn home<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<HostPath, FolderProblem>> {
+        let home = self
+            .home
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let home = HostPath::parse(OsFamily::Posix, &home).unwrap();
+        Box::pin(async move { Ok(home) })
+    }
+
+    fn list<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        _path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<FolderScan, FolderProblem>> {
+        Box::pin(async { Ok(FolderScan::default()) })
+    }
+}
+
+/// What commands print and how they end.
+pub(super) struct Commands {
+    pub(super) fs: FakeFs,
+    pub(super) uname: Mutex<String>,
+    /// `<path> version` ends with this status and message when set.
+    pub(super) refuse: Mutex<Option<(i32, String)>>,
+    /// What `<path> version` prints in place of the right line.
+    pub(super) says: Mutex<Option<String>>,
+    pub(super) ran: Mutex<Vec<Vec<String>>>,
+}
+
+impl HostExec for Commands {
+    fn run<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        request: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            self.ran
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.argv.clone());
+            let out = |code: i32, stdout: &str, stderr: &str| ExecOutput {
+                code: Some(code),
+                post_pin_error: None,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+                truncated: false,
+                stopped_at_cap: false,
+            };
+            match request.argv.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                ["uname", "-sm"] => {
+                    let uname = self
+                        .uname
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    Ok(out(0, &uname, ""))
+                }
+                ["id", "-u"] => Ok(out(0, &format!("{UID}\n"), "")),
+                [path, "version"] => {
+                    if self.fs.node(path).is_none() {
+                        return Ok(out(127, "", "not found"));
+                    }
+                    if let Some((code, text)) = self
+                        .refuse
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                    {
+                        return Ok(out(code, "", &text));
+                    }
+                    let said = self
+                        .says
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    Ok(out(
+                        0,
+                        &said.unwrap_or_else(|| expected_version_line(VERSION)),
+                        "",
+                    ))
+                }
+                _ => Err(ExecError::Spawn("unexpected command".into())),
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Records {
+    pub(super) begun: Mutex<Vec<ConsentRecord>>,
+    pub(super) finished: Mutex<Vec<(String, RunOutcome)>>,
+    pub(super) fail: Mutex<bool>,
+    /// Holds `begin` until released, to keep an install in flight.
+    pub(super) gate: Mutex<Option<Arc<Notify>>>,
+    pub(super) reached: Notify,
+    pub(super) log: Mutex<Option<Arc<Mutex<Vec<String>>>>>,
+}
+
+impl GuardRecords for Records {
+    fn begin(&self, record: ConsentRecord) -> BoxFuture<'_, Result<(), RecordError>> {
+        Box::pin(async move {
+            self.reached.notify_one();
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            if *self.fail.lock().unwrap_or_else(PoisonError::into_inner) {
+                return Err(RecordError);
+            }
+            if let Some(log) = self
+                .log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("record:begin".to_owned());
+            }
+            self.begun
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(record);
+            Ok(())
+        })
+    }
+
+    fn finish<'a>(
+        &'a self,
+        _host: &'a HostId,
+        id: &'a str,
+        outcome: RunOutcome,
+    ) -> BoxFuture<'a, Result<(), RecordError>> {
+        Box::pin(async move {
+            self.finished
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((id.to_owned(), outcome));
+            Ok(())
+        })
+    }
+}
+
+pub(super) struct Guard(pub(super) Mutex<GuardRead>);
+
+impl InstallGuard for Guard {
+    fn read<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<GuardRead, ()>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone())
+        })
+    }
+}
+
+pub(super) struct Source(pub(super) Mutex<BTreeMap<String, Bundled>>);
+
+impl HelperSource for Source {
+    fn helper(&self, target: Target) -> Option<Bundled> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(target.triple())
+            .cloned()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Locator {
+    pub(super) path: Mutex<Option<String>>,
+    pub(super) forgot: Mutex<usize>,
+}
+
+impl HelperLocator for Locator {
+    fn path<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            self.path
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    fn forget(&self, _host: &HostRef) {
+        *self.forgot.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    }
+}
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn unix_ms(&self) -> u64 {
+        1_700_000_000_000
+    }
+}
+
+/// Everything a test turns.
+pub(super) struct Rig {
+    pub(super) installer: Arc<HelperInstaller>,
+    pub(super) fs: FakeFs,
+    pub(super) hosts: Arc<Hosts>,
+    pub(super) commands: Arc<Commands>,
+    pub(super) records: Arc<Records>,
+    pub(super) guard: Arc<Guard>,
+    pub(super) source: Arc<Source>,
+    pub(super) locator: Arc<Locator>,
+    pub(super) log: Arc<Mutex<Vec<String>>>,
+    pub(super) bytes: Vec<u8>,
+}
+
+pub(super) fn rig() -> Rig {
+    let fs = FakeFs::with_home();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    fs.state().log = Some(Arc::clone(&log));
+    let bytes: Vec<u8> = (0..4096_u32).map(|n| (n % 251) as u8).collect();
+    let bundled = Bundled::new(VERSION, bytes.clone()).unwrap();
+    let source = Arc::new(Source(Mutex::new(BTreeMap::from([(
+        Target::LinuxX86_64.triple().to_owned(),
+        bundled,
+    )]))));
+    let hosts = Arc::new(Hosts {
+        fs: fs.clone(),
+        family: Mutex::new(OsFamily::Posix),
+        home: Mutex::new(HOME.to_owned()),
+    });
+    let commands = Arc::new(Commands {
+        fs: fs.clone(),
+        uname: Mutex::new("Linux x86_64\n".to_owned()),
+        refuse: Mutex::default(),
+        says: Mutex::default(),
+        ran: Mutex::default(),
+    });
+    let records = Arc::new(Records::default());
+    *records.log.lock().unwrap() = Some(Arc::clone(&log));
+    let guard = Arc::new(Guard(Mutex::new(GuardRead {
+        label: "web".to_owned(),
+        confirm_name: None,
+        revision: 4,
+    })));
+    let locator = Arc::new(Locator::default());
+    let installer = Arc::new(HelperInstaller::new(InstallerDeps {
+        version: VERSION.to_owned(),
+        fs: Arc::clone(&hosts) as _,
+        folders: Arc::clone(&hosts) as _,
+        exec: Arc::clone(&commands) as _,
+        source: Arc::clone(&source) as _,
+        locator: Arc::clone(&locator) as _,
+        records: Arc::clone(&records) as _,
+        guard: Arc::clone(&guard) as _,
+        clock: Arc::new(FixedClock),
+    }));
+    Rig {
+        installer,
+        fs,
+        hosts,
+        commands,
+        records,
+        guard,
+        source,
+        locator,
+        log,
+        bytes,
+    }
+}
