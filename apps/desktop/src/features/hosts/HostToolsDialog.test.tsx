@@ -735,7 +735,6 @@ describe("Host tools edit form", () => {
       methods: ["agent"],
     });
   });
-
   it("keeps what a host inherited when its group is deleted from the host form", async () => {
     const client = fakeHosts();
     const guard = { enabled: true, allow: [], deny: ["reboot"] };
@@ -762,6 +761,71 @@ describe("Host tools edit form", () => {
     expect(saved.guarded).toBe(true);
     expect(saved.group).toBeNull();
     expect(saved.notes).toBe("moved");
+  });
+
+  it("shows no group jump host for a host with its own ProxyCommand", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({ name: "ops", settings: { jumps: ["bastion"] } });
+    const group = (await client.list()).groups[0]!.id;
+    await client.saveHost({
+      label: "legacy",
+      address: "legacy.lan",
+      group,
+      settings: { route: { kind: "proxyCommand", command: "nc %h %p" } },
+    });
+    await client.saveHost({ label: "db", address: "db.lan", group });
+    const legacy = await open(client, { host: "legacy" });
+    await expect
+      .element(legacy.screen.getByText(/Connects through ProxyCommand nc %h %p/u))
+      .toBeVisible();
+    expect(legacy.screen.getByText(/Inherited from ops: bastion/u).query()).toBeNull();
+    await legacy.rendered.unmount();
+
+    const db = await open(client, { host: "db" });
+    await expect.element(db.screen.getByText("Inherited from ops: bastion")).toBeVisible();
+  });
+
+  it("shows the guard a prod host inherits, and its groups' patterns apart from its own", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({
+      name: "all",
+      settings: { guard: { enabled: true, allow: ["ls *"], deny: ["reboot"] } },
+    });
+    const all = (await client.list()).groups[0]!.id;
+    await client.saveGroup({
+      name: "ops",
+      parent: all,
+      settings: { guard: { enabled: false, allow: [], deny: ["rm *"] } },
+    });
+    const ops = (await client.list()).groups.find((item) => item.name === "ops")!.id;
+    await client.saveHost({
+      label: "db",
+      address: "db.lan",
+      group: ops,
+      tags: ["prod"],
+      settings: { guard: { enabled: null, allow: [], deny: ["shutdown *"] } },
+    });
+    const { screen, hosts } = await open(client, { host: "db" });
+    expect(hosts()[0]!.guarded).toBe(false);
+    await screen.getByText("Prod guard").click();
+    const choice = screen.getByRole("combobox", { name: "Check commands before they run" });
+    await expect.element(choice).toHaveDisplayValue("Inherit: Off (from ops)");
+    await expect.element(screen.getByLabelText(/Always ask before/u)).toHaveValue("shutdown *");
+    const items = (name: string) =>
+      screen
+        .getByRole("list", { name })
+        .getByRole("listitem")
+        .elements()
+        .map((item) => item.textContent);
+    await expect
+      .element(screen.getByRole("list", { name: "Groups also ask before" }))
+      .toBeVisible();
+    expect(items("Groups also ask before")).toEqual(["rm * from ops", "reboot from all"]);
+    expect(items("Groups also never ask before")).toEqual(["ls * from all"]);
+    // Without a group the prod tag decides.
+    await screen.getByRole("combobox", { name: "Group" }).selectOptions("");
+    await expect.element(choice).toHaveDisplayValue("Inherit: On (tagged prod)");
+    expect(screen.getByRole("list", { name: "Groups also ask before" }).query()).toBeNull();
   });
 
   it.each(["save", "delete"] as const)(

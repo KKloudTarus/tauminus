@@ -28,6 +28,7 @@ import {
   labelProblem,
   rustTrim,
 } from "./add-host.ts";
+import { PROD_TAG } from "./hosts-store.ts";
 
 /** `a, b ,c` → `["a", "b", "c"]`; blank → `undefined`, meaning inherit. */
 export function list(text: string): string[] | undefined {
@@ -414,6 +415,7 @@ export function inheritedConnection(
   let forwarding: { group: string; enabled: boolean } | undefined;
   let history: { group: string; enabled: boolean } | undefined;
   let encoding: { group: string; encoding: EncodingSpec } | undefined;
+  let reached = false;
   // As `Inventory::session` merges them: from the root down, a nearer group's
   // value for a name winning. Walking up, the first group to name one wins.
   const env = new Map<string, InheritedEnv>();
@@ -437,17 +439,102 @@ export function inheritedConnection(
     if (!forwarding && group.settings.forwardAgent != null) {
       forwarding = { group: group.name, enabled: group.settings.forwardAgent };
     }
-    for (const key of ["user", "port", "jumps", "identityFiles", "identityAgent"] as const) {
+    for (const key of ["user", "port", "identityFiles", "identityAgent"] as const) {
       const value = group.settings[key];
       if (inherited[key] === undefined && value != null) {
         inherited[key] =
           `Inherited from ${group.name}: ${Array.isArray(value) ? value.join(", ") || "None" : value}`;
       }
     }
+    // As `Inventory::resolve_route` picks them: jump hosts and the route are
+    // one choice, both from the nearest level that sets either.
+    if (!reached && (group.settings.jumps != null || group.settings.route != null)) {
+      reached = true;
+      inherited.jumps = `Inherited from ${group.name}: ${pathText(group.settings)}`;
+    }
     group = group.parent ? byId.get(group.parent) : undefined;
   }
   const variables = [...env.values()].toSorted((a, b) => (a.name < b.name ? -1 : 1));
   return { ...inherited, identity, forwarding, history, encoding, env: variables };
+}
+
+/** How one level's jump hosts and route reach the server. */
+function pathText(settings: SettingsSpec): string {
+  const hops = settings.jumps?.join(", ") ?? "";
+  const route =
+    settings.route && settings.route.kind !== "direct" ? describeRoute(settings.route) : "";
+  if (hops && route) return `${hops}, then ${route}`;
+  return hops || route || "None";
+}
+
+/**
+ * Whether a host's own settings choose how to reach the server, as
+ * `Inventory::resolve_route` reads them: its jump hosts, "connect directly"
+ * (an empty list), or any route of its own, a `ProxyCommand` from
+ * ~/.ssh/config among them. Then no group's jump hosts apply.
+ */
+export function ownsPath(fields: {
+  jumps: string;
+  direct: boolean;
+  route: SettingsSpec["route"];
+}): boolean {
+  return fields.direct || fields.route != null || list(fields.jumps) !== undefined;
+}
+
+/** A pattern a host gets from a group, and that group's name. */
+export interface InheritedPattern {
+  readonly pattern: string;
+  readonly group: string;
+}
+
+/** The guard a host or group gets from the groups above it. */
+export interface InheritedGuard {
+  /** The nearest group that turns the guard on or off. */
+  readonly enabled: { readonly on: boolean; readonly group: string } | undefined;
+  readonly allow: readonly InheritedPattern[];
+  readonly deny: readonly InheritedPattern[];
+}
+
+/**
+ * The guard settings of `groupId` and the groups above it, as
+ * `Inventory::guarded` and `guard_policy` read them: the nearest level's
+ * on or off wins, and the patterns of every level apply. O(d·p).
+ */
+export function inheritedGuard(groups: readonly GroupView[], groupId: string): InheritedGuard {
+  const byId = new Map(groups.map((group) => [group.id, group]));
+  const seen = new Set<string>();
+  let enabled: InheritedGuard["enabled"];
+  const allow: InheritedPattern[] = [];
+  const deny: InheritedPattern[] = [];
+  let group = byId.get(groupId);
+  while (group && !seen.has(group.id)) {
+    seen.add(group.id);
+    const guard = group.settings.guard;
+    if (!enabled && guard?.enabled != null) enabled = { on: guard.enabled, group: group.name };
+    for (const pattern of guard?.allow ?? []) allow.push({ pattern, group: group.name });
+    for (const pattern of guard?.deny ?? []) deny.push({ pattern, group: group.name });
+    group = group.parent ? byId.get(group.parent) : undefined;
+  }
+  return { enabled, allow, deny };
+}
+
+/**
+ * What "inherit" means for a host's guard, as `Inventory::guarded` decides:
+ * the nearest group that turns it on or off, else on when the host is
+ * tagged `prod`. Tags compare as `Tag::parse` stores them, lower case.
+ */
+export function inheritedGuardText(inherited: InheritedGuard, tags: string): string {
+  if (inherited.enabled)
+    return `Inherit: ${inherited.enabled.on ? "On" : "Off"} (from ${inherited.enabled.group})`;
+  const prod = (list(tags) ?? []).some((tag) => tag.toLowerCase() === PROD_TAG);
+  return prod ? "Inherit: On (tagged prod)" : "Inherit: Off (not tagged prod)";
+}
+
+/** What "inherit" means for a group's guard: its parents', else the hosts' tags. */
+export function inheritedGroupGuardText(inherited: InheritedGuard): string {
+  return inherited.enabled
+    ? `Inherit: ${inherited.enabled.on ? "On" : "Off"} (from ${inherited.enabled.group})`
+    : "Inherit: On for hosts tagged prod";
 }
 
 /** An environment variable a host gets from a group, and that group's name. */

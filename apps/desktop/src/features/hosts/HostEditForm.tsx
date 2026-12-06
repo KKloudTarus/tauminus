@@ -20,6 +20,8 @@ import {
   ENCODINGS,
   type GuardFieldsState,
   type HostFields,
+  type InheritedGuard,
+  type InheritedPattern,
   type ProblemField,
   type Problems,
   type SessionFieldsState,
@@ -34,6 +36,10 @@ import {
   hostFields,
   hostFieldsFor,
   inheritedConnection,
+  inheritedGroupGuardText,
+  inheritedGuard,
+  inheritedGuardText,
+  ownsPath,
   rebased,
   list,
   mergedEnvProblem,
@@ -170,6 +176,7 @@ export function HostForm({
   };
   const changed = changedFields(current, base).length > 0;
   useEffect(() => onDirtyChange?.(groupDirty || changed), [changed, groupDirty, onDirtyChange]);
+  const guardInherited = inheritedGuard(view.groups, group);
 
   /** Puts `next` in the form, field by field. */
   const show = (next: HostFields) => {
@@ -471,7 +478,9 @@ export function HostForm({
               spellCheck={false}
               className={`${FIELD} font-mono`}
             />
-            {!jumps.trim() && !direct && inherited.jumps && <small>{inherited.jumps}</small>}
+            {!ownsPath({ jumps, direct, route: host.settings.route }) && inherited.jumps && (
+              <small>{inherited.jumps}</small>
+            )}
           </Field>
           <label className="mb-3 flex items-center gap-2">
             <input
@@ -553,7 +562,8 @@ export function HostForm({
           check.clear("deny");
           check.clear("allow");
         }}
-        inherited="Inherit (on when tagged prod)"
+        inherited={inheritedGuardText(guardInherited, tags)}
+        patterns={guardInherited}
         check={check}
       />
       {highlightSets && (
@@ -625,6 +635,7 @@ export function GroupForm({
   const [initialDraft] = useState(draft);
   useEffect(() => onDirtyChange?.(draft !== initialDraft), [draft, initialDraft, onDirtyChange]);
   const excluded = group ? descendants(view.groups, group.id) : new Set<string>();
+  const parentGuard = inheritedGuard(view.groups, parent);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -754,7 +765,8 @@ export function GroupForm({
           check.clear("deny");
           check.clear("allow");
         }}
-        inherited="Inherit from the parent group"
+        inherited={inheritedGroupGuardText(parentGuard)}
+        patterns={parentGuard}
         check={check}
       />
       {highlightSets && (
@@ -960,11 +972,15 @@ function GuardFields({
   value,
   onChange,
   inherited,
+  patterns,
   check,
 }: {
   value: GuardFieldsState;
   onChange: (next: GuardFieldsState) => void;
+  /** What "inherit" turns the guard to, and why. */
   inherited: string;
+  /** The groups' patterns, which apply with this level's own. */
+  patterns: InheritedGuard;
   /** The form's problems; each pattern list's shows under it. */
   check: Pick<ReturnType<typeof useProblems>, "error" | "aria">;
 }) {
@@ -998,6 +1014,7 @@ function GuardFields({
             className={`${FIELD} font-mono`}
           />
         </Field>
+        <InheritedPatterns label="Groups also ask before" patterns={patterns.deny} />
         <Field label="Never ask before" {...check.error("allow")}>
           <textarea
             value={value.allow}
@@ -1009,12 +1026,39 @@ function GuardFields({
             className={`${FIELD} font-mono`}
           />
         </Field>
+        <InheritedPatterns label="Groups also never ask before" patterns={patterns.allow} />
         <p className="text-xs opacity-60">
           Patterns from the host and all its groups apply. A deny pattern always asks, even when an
           allow pattern matches.
         </p>
       </div>
     </details>
+  );
+}
+
+/** Patterns a level gets from its groups: shown, not edited here. */
+function InheritedPatterns({
+  label,
+  patterns,
+}: {
+  label: string;
+  patterns: readonly InheritedPattern[];
+}) {
+  const id = useId();
+  if (patterns.length === 0) return null;
+  return (
+    <div className="mb-3 text-xs">
+      <p id={id} className="opacity-70">
+        {label}
+      </p>
+      <ul aria-labelledby={id}>
+        {patterns.map((item) => (
+          <li key={`${item.group}\n${item.pattern}`}>
+            <code>{item.pattern}</code> <span className="opacity-70">from {item.group}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

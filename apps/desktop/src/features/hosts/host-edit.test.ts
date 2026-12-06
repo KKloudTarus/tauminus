@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { ForwardSpec, HostView } from "@/ipc/index.ts";
+import type { ForwardSpec, GroupView, HostView } from "@/ipc/index.ts";
 
 import { newRow, ruleRow } from "@/features/forwards/rules.ts";
 
@@ -16,8 +16,13 @@ import {
   hostFields,
   hostFieldsFor,
   identityAgentProblem,
+  inheritedConnection,
+  inheritedGroupGuardText,
+  inheritedGuard,
+  inheritedGuardText,
   keyFilesProblem,
   mergedEnvProblem,
+  ownsPath,
   patternsProblem,
   problemsOf,
   rebased,
@@ -471,6 +476,87 @@ describe("mergedEnvProblem", () => {
       "At most 32 environment variables with those its groups set: this host would get 33",
     );
     expect(mergedEnvProblem([], [])).toBeUndefined();
+  });
+});
+
+const group = (id: string, parent: string | null, settings: GroupView["settings"]): GroupView => ({
+  id,
+  name: id,
+  parent,
+  settings,
+});
+
+describe("inheritedConnection's jump hosts, as Inventory::resolve_route picks the path", () => {
+  it("takes jump hosts and route together from the nearest group that sets either", () => {
+    const groups = [
+      group("all", null, { jumps: ["bastion"] }),
+      group("eu", "all", { route: { kind: "proxyCommand", command: "nc %h %p" } }),
+    ];
+    expect(inheritedConnection(groups, "eu", []).jumps).toBe(
+      "Inherited from eu: ProxyCommand nc %h %p",
+    );
+    expect(inheritedConnection(groups, "all", []).jumps).toBe("Inherited from all: bastion");
+    // "Connect directly" on a nearer group stops the outer jump hosts.
+    const direct = [group("all", null, { jumps: ["bastion"] }), group("lan", "all", { jumps: [] })];
+    expect(inheritedConnection(direct, "lan", []).jumps).toBe("Inherited from lan: None");
+  });
+
+  it("names both when one group sets jump hosts and a route", () => {
+    const groups = [
+      group("ops", null, { jumps: ["bastion"], route: { kind: "socks5", host: "p", port: 1080 } }),
+    ];
+    expect(inheritedConnection(groups, "ops", []).jumps).toBe(
+      "Inherited from ops: bastion, then SOCKS5 proxy p:1080",
+    );
+  });
+});
+
+describe("ownsPath", () => {
+  it("is true for the host's own jump hosts, Connect directly, or any route of its own", () => {
+    expect(ownsPath({ jumps: "", direct: false, route: undefined })).toBe(false);
+    expect(ownsPath({ jumps: " , ", direct: false, route: null })).toBe(false);
+    expect(ownsPath({ jumps: "bastion", direct: false, route: null })).toBe(true);
+    expect(ownsPath({ jumps: "", direct: true, route: null })).toBe(true);
+    const proxy = { kind: "proxyCommand", command: "nc %h %p" } as const;
+    expect(ownsPath({ jumps: "", direct: false, route: proxy })).toBe(true);
+    expect(ownsPath({ jumps: "", direct: false, route: { kind: "direct" } })).toBe(true);
+  });
+});
+
+describe("inheritedGuard, as Inventory::guarded and guard_policy read it", () => {
+  const groups = [
+    group("all", null, { guard: { enabled: true, allow: ["ls *"], deny: ["reboot"] } }),
+    group("ops", "all", { guard: { enabled: false, allow: [], deny: ["rm *"] } }),
+  ];
+
+  it("takes on or off from the nearest group, and every group's patterns", () => {
+    expect(inheritedGuard(groups, "ops")).toEqual({
+      enabled: { on: false, group: "ops" },
+      allow: [{ pattern: "ls *", group: "all" }],
+      deny: [
+        { pattern: "rm *", group: "ops" },
+        { pattern: "reboot", group: "all" },
+      ],
+    });
+    expect(inheritedGuard(groups, "")).toEqual({ enabled: undefined, allow: [], deny: [] });
+  });
+
+  it("says a group's off beats the prod tag, and the tag decides when no group does", () => {
+    expect(inheritedGuardText(inheritedGuard(groups, "ops"), "prod")).toBe(
+      "Inherit: Off (from ops)",
+    );
+    expect(inheritedGuardText(inheritedGuard(groups, "all"), "")).toBe("Inherit: On (from all)");
+    const none = inheritedGuard([], "");
+    // `Tag::parse` stores tags in lower case.
+    expect(inheritedGuardText(none, "web, Prod")).toBe("Inherit: On (tagged prod)");
+    expect(inheritedGuardText(none, "production")).toBe("Inherit: Off (not tagged prod)");
+    expect(inheritedGroupGuardText(none)).toBe("Inherit: On for hosts tagged prod");
+    expect(inheritedGroupGuardText(inheritedGuard(groups, "ops"))).toBe("Inherit: Off (from ops)");
+  });
+
+  it("stops at a loop in the group parents", () => {
+    const loop = [group("a", "b", { guard: { deny: ["x"] } }), group("b", "a", {})];
+    expect(inheritedGuard(loop, "a").deny).toEqual([{ pattern: "x", group: "a" }]);
   });
 });
 
