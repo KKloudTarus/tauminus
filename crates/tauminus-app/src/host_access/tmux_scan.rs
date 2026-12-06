@@ -1782,6 +1782,11 @@ fn launch_failed(status: Option<u32>, kept: bool) -> TmuxError {
 pub(crate) struct AgentMarks {
     /// The session carries `TAUMINUS_AGENT`.
     pub(crate) session: bool,
+    /// The session's own marker read as a launch key: its value is exactly 32 hex
+    /// digits. The start sets it to the launch key of the agent it made. `None`
+    /// for a marker that holds anything else (a marker is still a marker, and the
+    /// session still an agent's, but it names no launch).
+    pub(crate) session_key: Option<String>,
     /// Each pane of the session and whether it carries `@tauminus_launch`.
     pub(crate) panes: Vec<(PaneId, bool)>,
     /// The panes whose tag is `<32 hex>:<pid>` with the pane's own current pid:
@@ -1804,8 +1809,8 @@ impl AgentMarks {
     }
 }
 
-/// The command that prints the length of the session's `TAUMINUS_AGENT` as
-/// `A <digits>` and, one line each, for every pane `P %<pane> <length of the
+/// The command that prints the length of the session's `TAUMINUS_AGENT` and its
+/// hex digits as `A <digits> <hex>` and, one line each, for every pane `P %<pane> <length of the
 /// tag> <the tag's hex digits> <the pane's pid>`, when the identity holds in the
 /// server's own queue. The tag is printed with every character but `0-9a-f`
 /// removed by tmux, so what runs in the pane cannot put anything else in the
@@ -1817,7 +1822,7 @@ fn agent_marker_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxEr
     // client's current session otherwise, which may be another one. Both reads
     // are in the one branch, so the identity holds for both.
     let then = format!(
-        "display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}}' ; list-panes -s -t '{id}' -F 'P #{{pane_id}} #{{n:#{{{LAUNCH_PANE_OPTION}}}}} #{{s/[^0-9a-f]//:{LAUNCH_PANE_OPTION}}} #{{pane_pid}}'"
+        "display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}} #{{s/[^0-9a-f]//:TAUMINUS_AGENT}}' ; list-panes -s -t '{id}' -F 'P #{{pane_id}} #{{n:#{{{LAUNCH_PANE_OPTION}}}}} #{{s/[^0-9a-f]//:{LAUNCH_PANE_OPTION}}} #{{pane_pid}}'"
     );
     default_tmux_command([
         "if-shell",
@@ -1851,12 +1856,22 @@ fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxErr
     };
     let body = text.strip_suffix('\n').ok_or_else(unreadable)?;
     let mut lines = body.split('\n');
-    let session = lines
+    let first = lines
         .next()
         .and_then(|line| line.strip_prefix("A "))
-        .and_then(length)
-        .ok_or_else(unreadable)?
-        > 0;
+        .ok_or_else(unreadable)?;
+    let (marker, marker_hex) = first.split_once(' ').ok_or_else(unreadable)?;
+    let marker = length(marker).ok_or_else(unreadable)?;
+    if !marker_hex
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(unreadable());
+    }
+    let session = marker > 0;
+    // The marker is a key only when nothing but its 32 hex digits is in it: the
+    // length counts every character, the hex digits are what is left of them.
+    let session_key = (marker == 32 && marker_hex.len() == 32).then(|| marker_hex.to_owned());
     let mut panes = Vec::new();
     let mut launches = Vec::new();
     for line in lines {
@@ -1897,6 +1912,7 @@ fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxErr
     }
     Ok(AgentMarks {
         session,
+        session_key,
         panes,
         launches,
     })
@@ -2570,12 +2586,22 @@ mod tests {
     fn the_agent_marker_reply_is_read_in_its_documented_shapes_only() {
         const KEY: &str = "fedcba9876543210fedcba9876543210";
         let marks = |text: &str| read_agent_marks(Some(0), text);
-        let one = marks("A 32\nP %1 0  4242\n").unwrap();
+        let one = marks(&format!("A 32 {KEY}\nP %1 0  4242\n")).unwrap();
         assert!(one.session && one.agent() && one.panes == [(PaneId(1), false)]);
+        assert_eq!(one.session_key.as_deref(), Some(KEY));
         assert_eq!(one.launches.len(), 0);
-        let none = marks("A 0\nP %1 0  10\nP %7 0  11\n").unwrap();
-        assert!(!none.agent());
-        let tagged = marks(&format!("A 0\nP %1 0  10\nP %7 41 {KEY}4242 4242\n")).unwrap();
+        // A marker that holds more than its key, or less, is a marker and no key.
+        for text in [
+            format!("A 33 {KEY}\n"),
+            "A 24 c1\n".to_owned(),
+            "A 5 abcde\n".to_owned(),
+        ] {
+            let odd = marks(&text).unwrap();
+            assert!(odd.session && odd.session_key.is_none(), "{text:?}");
+        }
+        let none = marks("A 0 \nP %1 0  10\nP %7 0  11\n").unwrap();
+        assert!(!none.agent() && none.session_key.is_none());
+        let tagged = marks(&format!("A 0 \nP %1 0  10\nP %7 41 {KEY}4242 4242\n")).unwrap();
         assert!(!tagged.session && tagged.agent());
         assert_eq!(tagged.panes, [(PaneId(1), false), (PaneId(7), true)]);
         // The launch pane: the tag names the key and the pane's own pid.
@@ -2591,16 +2617,16 @@ mod tests {
         );
         // A tag with another pid, a short one and a bare key name no launch pane.
         for hex in [format!("{KEY}77"), KEY[..31].to_owned(), KEY.to_owned()] {
-            let other = marks(&format!("A 0\nP %7 41 {hex} 4242\n")).unwrap();
+            let other = marks(&format!("A 0 \nP %7 41 {hex} 4242\n")).unwrap();
             assert!(other.agent() && other.launches.is_empty(), "{hex}");
         }
         // A pane with no process reports pid 0: an ordinary pane when it has no
         // tag, and a tagged pane (protected) that is no launch pane when it has one.
-        let empty = marks("A 0\nP %1 0  0\n").unwrap();
+        let empty = marks("A 0 \nP %1 0  0\n").unwrap();
         assert!(!empty.agent() && empty.launches.is_empty());
-        let tagged_empty = marks(&format!("A 0\nP %1 41 {KEY}0 0\n")).unwrap();
+        let tagged_empty = marks(&format!("A 0 \nP %1 41 {KEY}0 0\n")).unwrap();
         assert!(tagged_empty.agent() && tagged_empty.launches.is_empty());
-        assert_eq!(marks("A 0\n").unwrap().panes.len(), 0);
+        assert_eq!(marks("A 0 \n").unwrap().panes.len(), 0);
         assert!(matches!(
             marks("MISMATCH\n"),
             Err(TmuxError::Changed(Change::Mismatch))
@@ -2612,31 +2638,33 @@ mod tests {
         for text in [
             "",
             "A \n",
-            "A x\n",
+            "A x \n",
             "A 3",
-            "A 3\nA 4\n",
-            "A -1\n",
-            "B 3\n",
-            "A 3 \n",
-            "A 3\nP %1\n",
-            "A 3\nP %1 0\n",
-            "A 3\nP %1 0 4242\n",
-            "A 3\nP %x 1  4242\n",
-            "A 3\nP 1 1  4242\n",
-            "A 3\nP %1 -1  4242\n",
-            "A 3\nP %1 1  4242 1\n",
-            "A 3\nP %1 1 zz 4242\n",
-            "A 3\nP %1 1  007\n",
-            "A 3\nP %1 1  x\n",
-            "A 3\nP %1 0  4242",
-            "A 3\nQ %1 0  4242\n",
+            "A 3 abc\nA 4 abcd\n",
+            "A -1 \n",
+            "B 3 abc\n",
+            "A 3\n",
+            "A 3 zz\n",
+            "A 3 abc \n",
+            "A 3 abc\nP %1\n",
+            "A 3 abc\nP %1 0\n",
+            "A 3 abc\nP %1 0 4242\n",
+            "A 3 abc\nP %x 1  4242\n",
+            "A 3 abc\nP 1 1  4242\n",
+            "A 3 abc\nP %1 -1  4242\n",
+            "A 3 abc\nP %1 1  4242 1\n",
+            "A 3 abc\nP %1 1 zz 4242\n",
+            "A 3 abc\nP %1 1  007\n",
+            "A 3 abc\nP %1 1  x\n",
+            "A 3 abc\nP %1 0  4242",
+            "A 3 abc\nQ %1 0  4242\n",
         ] {
             assert!(
                 matches!(marks(text), Err(TmuxError::CheckFailed(_))),
                 "{text:?}"
             );
         }
-        assert!(read_agent_marks(Some(127), "A 3\n").is_err());
+        assert!(read_agent_marks(Some(127), "A 3 abc\n").is_err());
     }
 
     /// The launch read prints only hex digits of the tag and tmux's own pane pid,

@@ -571,7 +571,7 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
             &hosts,
             &links,
             &record_key,
-            attached.session_marked,
+            attached.session_key.as_ref(),
             &attached.launches,
         )
         .await;

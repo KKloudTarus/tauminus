@@ -107,8 +107,12 @@ const NO_SERVER: &str = "no server running on /tmp/tmux-1000/default\n";
 /// for each pane its tag's length, the tag's hex digits and the pane's pid, as
 /// the real listing prints them.
 fn marker_reply(server: &Server, session: &Sess) -> String {
-    let length = session.agent.as_deref().map_or(0, str::len);
-    let mut out = format!("A {length}\n");
+    let marker = session.agent.as_deref().unwrap_or("");
+    let hex: String = marker
+        .chars()
+        .filter(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        .collect();
+    let mut out = format!("A {} {hex}\n", marker.len());
     for n in &session.pane_ids {
         let tag = session
             .launch_tag
@@ -3782,6 +3786,11 @@ mod agent {
             .unwrap();
         assert!(is_control(&attached), "{attached:?}");
         assert!(attached.session_marked);
+        // The marker is read as the launch key the start gave the session.
+        assert_eq!(
+            attached.session_key,
+            Some(LaunchToken::parse(AGENT).unwrap())
+        );
         rig.close(&attached);
         // In a split window it takes a PTY.
         rig.host.state().server.sessions[0].windows = vec![1, 2];
@@ -3822,6 +3831,8 @@ mod agent {
                 .unwrap();
             let marked = !value.is_empty();
             assert_eq!(attached.session_marked, marked, "{value:?}");
+            // None of these values is a key, whatever they hold.
+            assert_eq!(attached.session_key, None, "{value:?}");
             rig.close(&attached);
         }
     }

@@ -2519,7 +2519,7 @@ mod runtime {
             &hosts,
             &links,
             &key,
-            true,
+            Some(&launch.agent),
             std::slice::from_ref(&launch),
         ));
 
@@ -2553,7 +2553,7 @@ mod runtime {
             key.instance.clone(),
             RuntimeId::parse("$42").unwrap(),
         );
-        tauri::async_runtime::block_on(state.restore(&hosts, &links, &other, false, &[]));
+        tauri::async_runtime::block_on(state.restore(&hosts, &links, &other, None, &[]));
         assert_eq!(state.sessions.rows().len(), 1);
     }
 
@@ -2577,7 +2577,7 @@ mod runtime {
             pane: launch_pane(310),
         };
         // The attach found the marker and the pane; the discovery makes the row.
-        state.discover(&key, true, std::slice::from_ref(&launch));
+        state.discover(&key, Some(&launch.agent), std::slice::from_ref(&launch));
         assert_eq!(state.sessions.rows().len(), 1);
         assert_eq!(state.sessions.rows()[0].attached, None);
 
@@ -2619,24 +2619,27 @@ mod runtime {
             agent: LaunchToken::from_bytes([byte; 16]),
             pane: launch_pane(u32::from(byte)),
         };
-        let attach = |key: &SessionKey, marked: bool, launches: &[tauminus_app::PaneLaunch]| {
+        let token = |byte: u8| LaunchToken::from_bytes([byte; 16]);
+        let attach = |key: &SessionKey,
+                      marker: Option<&LaunchToken>,
+                      launches: &[tauminus_app::PaneLaunch]| {
             let (feed, session, _stream) = begin_agent_stream(&app, Quiet);
             release_pty(&manager, session);
-            state.discover(key, marked, launches);
+            state.discover(key, marker, launches);
             (feed, session)
         };
         let (a, b, c) = (key("$21"), key("$22"), key("$23"));
 
         // Marked but its agent pane is gone (a shell only): no row.
-        attach(&a, true, &[]);
+        attach(&a, Some(&token(1)), &[]);
         // Launch pane but no marker of the session's own: no row.
-        attach(&b, false, &[pane(&b, 2)]);
+        attach(&b, None, &[pane(&b, 2)]);
         assert_eq!(state.sessions.rows(), []);
 
         // Marked with a launch pane: one row, not attached, and a second attach
         // makes no other.
-        let (_feed, first) = attach(&c, true, &[pane(&c, 3)]);
-        let (_feed, again) = attach(&c, true, &[pane(&c, 3)]);
+        let (_feed, first) = attach(&c, Some(&token(3)), &[pane(&c, 3)]);
+        let (_feed, again) = attach(&c, Some(&token(3)), &[pane(&c, 3)]);
         let rows = state.sessions.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, c);
@@ -2654,7 +2657,7 @@ mod runtime {
         );
         assert!(other.is_ok());
         let d = key("$25");
-        attach(&d, true, &[pane(&key("$24"), 4)]);
+        attach(&d, Some(&token(4)), &[pane(&key("$24"), 4)]);
         assert!(!state.sessions.is_agent(&d));
         let other_row = state
             .sessions
@@ -2663,6 +2666,60 @@ mod runtime {
             .find(|row| row.key == key("$24"))
             .unwrap();
         assert_eq!(other_row.attached, None, "no PTY joined the other record");
+    }
+
+    /// The session's own marker holds the launch key a start gave it. Agent B's
+    /// window is linked into agent A's session ahead of A's own: reopening A binds
+    /// only the pane whose tag has A's key. B's pane tagged with another key is not
+    /// A's, so B's record keeps its token and is still found by B's pane. A marker
+    /// that holds no key, a key that matches no pane or two, and a key another
+    /// record owns make no row.
+    #[test]
+    fn a_pane_is_bound_to_the_session_only_when_its_tag_has_the_session_s_own_key() {
+        let (app, _scratch, _tmux, _events) = app("agent-discovery-identity");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let key = |id: &str| {
+            SessionKey::new(
+                HostRef::Saved(HostId::parse("web").unwrap()),
+                RuntimeInstance::tmux(4242, 1_700_000_000),
+                RuntimeId::parse(id).unwrap(),
+            )
+        };
+        let token = |byte: u8| LaunchToken::from_bytes([byte; 16]);
+        let pane = |server: &SessionKey, byte: u8, id: u32| tauminus_app::PaneLaunch {
+            server: server.clone(),
+            agent: token(byte),
+            pane: launch_pane(id),
+        };
+        let (a, b) = (key("$51"), key("$52"));
+        // B's own record already has its token (it was started in this run).
+        state
+            .sessions
+            .discovered(b.clone(), Some(token(8)), None, None)
+            .unwrap();
+
+        // B's window is linked into A's session, ahead of A's own.
+        let linked = [pane(&a, 8, 80), pane(&a, 7, 70)];
+        assert!(state.discover(&a, Some(&token(7)), &linked));
+        assert_eq!(state.sessions.rows().len(), 2);
+        // A's row has A's token: A's pane finds it, and B's pane finds B's row.
+        let found = |agent: u8, id: u32| {
+            state
+                .sessions
+                .launch_record(&a.host, &a.instance, &token(agent), launch_pane(id))
+        };
+        assert_eq!(found(7, 70), Some(a.clone()));
+        assert_eq!(found(8, 80), Some(b.clone()), "B's record keeps its token");
+
+        // No row: an unreadable marker, a key no pane has, two panes with the key,
+        // and a key that another record owns.
+        let c = key("$53");
+        assert!(!state.discover(&c, None, &[pane(&c, 6, 60)]));
+        assert!(!state.discover(&c, Some(&token(5)), &[pane(&c, 6, 60)]));
+        assert!(!state.discover(&c, Some(&token(6)), &[pane(&c, 6, 60), pane(&c, 6, 61)]));
+        assert!(!state.discover(&c, Some(&token(8)), &[pane(&c, 8, 80)]));
+        assert!(!state.sessions.is_agent(&c));
     }
 
     /// The capture a control client sends first reaches the stream before the

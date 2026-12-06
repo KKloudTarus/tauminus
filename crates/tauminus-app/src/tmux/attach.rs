@@ -65,6 +65,11 @@ pub struct Attached {
     /// another session) is not marked: it owns nothing, and the pane's own
     /// record, if it has one, keeps following the pane.
     pub session_marked: bool,
+    /// The launch key the session's own marker holds: a start sets
+    /// `TAUMINUS_AGENT` to the key of the agent it made. `None` when the marker is
+    /// absent or holds anything but a key. The restart discovery binds a pane to
+    /// the session only when the pane's tag has this key.
+    pub session_key: Option<tauminus_domain::agent_launch::LaunchToken>,
     /// The panes of the session that are an agent's launch pane at the attach: a
     /// tag `<launch key>:<pid>` whose pid is the pane's own process, with the
     /// attached session as the server's. Read in the same listing as the tags. A
@@ -550,6 +555,10 @@ impl TmuxSessions {
             witness: probe.created,
             how,
             session_marked: marks.session,
+            session_key: marks
+                .session_key
+                .as_deref()
+                .and_then(|key| tauminus_domain::agent_launch::LaunchToken::parse(key).ok()),
             launches: marks
                 .launches
                 .iter()

@@ -258,24 +258,35 @@ impl AgentsState {
         }
     }
 
-    /// Whether the restart discovery makes a row for the session `key`: it carries
-    /// `TAUMINUS_AGENT` itself (a start made it, and the app restarted) and holds a
-    /// launch pane that belongs to no other record. `marked` is the session's
-    /// marker, never a pane's tag. A marked session with only a shell, a launch
-    /// pane with no session marker, and a pane that belongs to another record make
-    /// no row.
-    fn discovery_applies(
+    /// The launch key the restart discovery may give the session `key`, or `None`
+    /// when it makes no row. The identity comes from the session's own marker:
+    /// `marker` is the key the session's `TAUMINUS_AGENT` holds (a start set it to
+    /// the key of the agent it made), and a pane is bound to the session only when
+    /// its tag has exactly that key and the pid of the pane's own process (the
+    /// panes in `launches` are the ones whose tag names their own process). A marker
+    /// that holds no key, a marker key that matches no pane or more than one, and a
+    /// key that another session's record already has make no row (the safest:
+    /// an unbound row would have no identity to find a stream, a journal line or a
+    /// process by, and must not take another record's). A pane tagged with another
+    /// key, such as another agent's window linked into this session, is never
+    /// bound to this session and does not stop that agent's own record from
+    /// owning its token.
+    fn discovery_identity(
         &self,
         key: &SessionKey,
-        marked: bool,
+        marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
-    ) -> bool {
-        marked
-            && !launches.is_empty()
-            && self
-                .sessions
-                .launches_owner(key, launches)
-                .is_none_or(|owner| &owner == key)
+    ) -> Option<LaunchToken> {
+        let marker = marker?;
+        let mut matching = launches.iter().filter(|launch| &launch.agent == marker);
+        let only = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        self.sessions
+            .launches_owner(key, std::slice::from_ref(only))
+            .is_none_or(|owner| &owner == key)
+            .then(|| marker.clone())
     }
 
     /// The restart discovery, for a PTY and for a control client. The row is made
@@ -293,14 +304,14 @@ impl AgentsState {
         hosts: &crate::hosts::Hosts,
         links: &crate::host_links::SavedLinks,
         key: &SessionKey,
-        marked: bool,
+        marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
     ) {
-        if !self.discovery_applies(key, marked, launches) {
+        if self.discovery_identity(key, marker, launches).is_none() {
             return;
         }
         self.watch_host(hosts, links, &key.host).await;
-        if self.discover(key, marked, launches)
+        if self.discover(key, marker, launches)
             && let HostRef::Saved(id) = &key.host
             && links
                 .status(id)
@@ -316,17 +327,14 @@ impl AgentsState {
     pub(crate) fn discover(
         &self,
         key: &SessionKey,
-        marked: bool,
+        marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
     ) -> bool {
-        if !self.discovery_applies(key, marked, launches) {
-            return false;
-        }
-        let Some(first) = launches.first() else {
+        let Some(token) = self.discovery_identity(key, marker, launches) else {
             return false;
         };
         self.sessions
-            .discovered(key.clone(), Some(first.agent.clone()), None, None)
+            .discovered(key.clone(), Some(token), None, None)
             .is_ok()
     }
 
