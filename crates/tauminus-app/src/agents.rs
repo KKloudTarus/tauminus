@@ -1867,6 +1867,13 @@ impl AgentSessions {
     }
 
     /// Reserves the row and stream capacity before the plain process is started.
+    ///
+    /// # Errors
+    /// [`AgentError::Cap`] when every stream is taken, or a failed read of the
+    /// system's random source.
+    ///
+    /// # Panics
+    /// Never: `pty` is a valid runtime id.
     pub fn reserve_plain(
         &self,
         host: &HostRef,
