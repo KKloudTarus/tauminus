@@ -55,32 +55,105 @@ pub fn journal_channel() -> (mpsc::Sender<JournalItem>, mpsc::Receiver<JournalIt
     mpsc::channel(EVIDENCE_CAPACITY)
 }
 
-/// The agent keys this device watches on one host. The launcher adds a key
-/// before the agent starts, so its first event is never unknown.
+/// The most hook events kept for one launch key that is not watched yet, the most
+/// kept in all, and how long one is kept. A key that is watched later gets what is
+/// kept for it, so an agent restored after the reader passed its events does not
+/// wait for another to arrive.
+pub const KEPT_PER_KEY: usize = 64;
+pub const KEPT_IN_ALL: usize = 512;
+pub const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The agent keys this device watches on one host, and the hook events the reader
+/// passed for keys it did not watch, kept within [`KEPT_IN_ALL`] events,
+/// [`KEPT_PER_KEY`] for a key and [`KEPT_FOR`]. The launcher adds a key before the
+/// agent starts, so its first event is never unknown; a key verified after a
+/// restart is added with [`Watched::watch_and_take`], which gives back what the
+/// reader saw of it, in order, and the same lock decides for each line whether it is
+/// watched or kept, so no line falls between the two. An event for a key that is
+/// never watched is never accepted into a row: it only waits here and ages out.
 #[derive(Debug, Clone, Default)]
-pub struct Watched(Arc<Mutex<HashSet<LaunchToken>>>);
+pub struct Watched(Arc<Mutex<WatchState>>);
+
+#[derive(Debug, Default)]
+struct WatchState {
+    keys: HashSet<LaunchToken>,
+    kept: std::collections::VecDeque<(std::time::Instant, LaunchToken, Evidence)>,
+}
 
 impl Watched {
+    fn state(&self) -> std::sync::MutexGuard<'_, WatchState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn watch(&self, agent: LaunchToken) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(agent);
+        self.state().keys.insert(agent);
+    }
+
+    /// Watches `agent` and returns the events kept for it, oldest first.
+    #[must_use]
+    pub fn watch_and_take(&self, agent: &LaunchToken) -> Vec<Evidence> {
+        let mut state = self.state();
+        state.keys.insert(agent.clone());
+        let now = std::time::Instant::now();
+        let mut taken = Vec::new();
+        state.kept.retain(|(at, key, evidence)| {
+            if key != agent {
+                return true;
+            }
+            if now.duration_since(*at) < KEPT_FOR {
+                taken.push(*evidence);
+            }
+            false
+        });
+        taken
     }
 
     pub fn forget(&self, agent: &LaunchToken) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(agent);
+        let mut state = self.state();
+        state.keys.remove(agent);
+        state.kept.retain(|(_, key, _)| key != agent);
     }
 
     #[must_use]
     pub fn contains(&self, agent: &LaunchToken) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(agent)
+        self.state().keys.contains(agent)
+    }
+
+    /// Whether `agent` is watched; when it is not, keeps `evidence` for it, in
+    /// the same step. O([`KEPT_IN_ALL`]).
+    fn accepts_or_keeps(&self, agent: &LaunchToken, evidence: Option<Evidence>) -> bool {
+        let mut state = self.state();
+        if state.keys.contains(agent) {
+            return true;
+        }
+        let Some(evidence) = evidence else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        while state
+            .kept
+            .front()
+            .is_some_and(|(at, _, _)| now.duration_since(*at) >= KEPT_FOR)
+        {
+            state.kept.pop_front();
+        }
+        let of_key = state.kept.iter().filter(|(_, key, _)| key == agent).count();
+        if of_key >= KEPT_PER_KEY
+            && let Some(at) = state.kept.iter().position(|(_, key, _)| key == agent)
+        {
+            state.kept.remove(at);
+        }
+        if state.kept.len() >= KEPT_IN_ALL {
+            state.kept.pop_front();
+        }
+        state.kept.push_back((now, agent.clone(), evidence));
+        false
+    }
+
+    /// How many events are kept for keys that are not watched.
+    #[must_use]
+    pub fn kept(&self) -> usize {
+        self.state().kept.len()
     }
 }
 
@@ -316,7 +389,18 @@ impl Decoder {
             Dropped::count(&self.dropped.malformed);
             return;
         };
-        if !self.watched.contains(&agent) {
+        // A key that is not watched yet may be watched later (an agent restored after
+        // a restart): its events are kept, bounded, for that.
+        let kept = hook_report(&event.event, event.kind.as_deref()).map(|report| {
+            Evidence::Hook(
+                Stamp {
+                    seq: event.seq,
+                    at: HostTime(event.ms),
+                },
+                report,
+            )
+        });
+        if !self.watched.accepts_or_keeps(&agent, kept) {
             Dropped::count(&self.dropped.unknown_agent);
             return;
         }

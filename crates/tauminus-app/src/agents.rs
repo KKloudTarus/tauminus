@@ -924,7 +924,9 @@ impl AgentSessions {
                 cli: None,
                 project: None,
                 folder: None,
-                state: AgentState::discovered(HostTime::default()),
+                // After a restart the launch's numbers are far on: its first hook
+                // report is the baseline, once.
+                state: AgentState::discovered(HostTime::default()).resync_hook(),
                 attached: None,
                 seen_serial: 0,
                 conversation: None,

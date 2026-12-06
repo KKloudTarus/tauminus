@@ -2633,6 +2633,117 @@ mod runtime {
         assert_eq!(state.sessions.rows().len(), 1, "no row for the other key");
     }
 
+    /// A reader that already runs for agent A passes the events of agent B before
+    /// B is restored, and its cursor moves on. B's events were kept (bounded) and
+    /// are given to B's row when B is verified and watched, in order, with no new
+    /// event of B: its permission prompt shows. A's row is not touched by that, and
+    /// what is kept stays within its cap however long the journal is.
+    #[test]
+    fn a_restored_agent_gets_the_events_the_running_reader_passed_before_it_was_watched() {
+        use tauminus_app::ports::TerminalEvent;
+        use tauminus_domain::agent_status::Activity;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        hosts.host.install_helper();
+        let feed = hosts.host.next_journal();
+        let (app, _scratch, _tmux, events) = app_over("agent-restored-catch-up", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let hosts_state = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let key = |id: &str| {
+            SessionKey::new(
+                HostRef::Saved(HostId::parse("web").unwrap()),
+                RuntimeInstance::tmux(4242, 1_700_000_000),
+                RuntimeId::parse(id).unwrap(),
+            )
+        };
+        let token = |byte: u8| LaunchToken::from_bytes([byte; 16]);
+        let restore = |id: &str, byte: u8| {
+            let key = key(id);
+            let launch = tauminus_app::PaneLaunch {
+                server: key.clone(),
+                agent: token(byte),
+                pane: launch_pane(u32::from(byte) * 10),
+            };
+            tauri::async_runtime::block_on(state.restore(
+                &hosts_state,
+                &links,
+                &key,
+                Some(&token(byte)),
+                std::slice::from_ref(&launch),
+            ));
+            key
+        };
+        let activity = |key: &SessionKey| {
+            state
+                .sessions
+                .rows()
+                .into_iter()
+                .find(|row| &row.key == key)
+                .map(|row| row.state.activity())
+        };
+        let wait = |key: &SessionKey, want: Activity| {
+            for _ in 0..400 {
+                if activity(key) == Some(want) {
+                    return;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(25));
+            }
+            panic!("{key:?} never became {want:?}: {:?}", activity(key));
+        };
+        let line = |agent: u8, seq: u64, event: &str| {
+            format!(
+                "{{\"agent\":\"{}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n",
+                token(agent)
+            )
+        };
+        let send = |text: String| {
+            feed.try_send(TerminalEvent::Output(text.into_bytes()))
+                .unwrap();
+        };
+
+        // A is restored first: the reader runs for A only.
+        let a = restore("$71", 71);
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        for _ in 0..200 {
+            if state.sessions.rows().iter().any(|row| row.tracking.hooks) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        // The journal holds B's events before B is known, then A's, and the reader
+        // reaches catch-up.
+        send(format!(
+            "{{\"start\":\"continue\"}}\n{{\"generation\":1,\"created_ms\":1}}\n{}{}{}{}",
+            line(72, 1, "SessionStart"),
+            line(72, 2, "PermissionRequest"),
+            line(71, 1, "SessionStart"),
+            String::from_utf8_lossy(tauminus_domain::agent_journal::CAUGHT_UP),
+        ));
+        wait(&a, Activity::Idle);
+        assert!(state.sources.watched.kept() >= 2, "B's events were kept");
+
+        // B is restored: no new event of B comes, and its prompt shows.
+        let b = restore("$72", 72);
+        wait(&b, Activity::NeedsInput);
+        assert_eq!(activity(&a), Some(Activity::Idle), "A is not touched");
+
+        // A journal longer than the cap: only the newest of a key are kept.
+        let mut long = String::new();
+        for seq in 1..=600 {
+            long.push_str(&line(73, seq, "UserPromptSubmit"));
+        }
+        long.push_str(&line(73, 601, "PermissionRequest"));
+        long.push_str(&line(71, 2, "UserPromptSubmit"));
+        send(long);
+        wait(&a, Activity::Working);
+        assert!(state.sources.watched.kept() <= tauminus_agents::journal::KEPT_IN_ALL);
+        let c = restore("$73", 73);
+        wait(&c, Activity::NeedsInput);
+        assert_eq!(activity(&a), Some(Activity::Working));
+    }
+
     /// The restart discovery, then the attach: a marked session with no record and a
     /// launch pane gets one bare row that has the pane's launch key, and the
     /// control client's stream of that pane joins it.

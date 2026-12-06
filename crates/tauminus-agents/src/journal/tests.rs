@@ -681,3 +681,60 @@ async fn a_full_channel_holds_the_reader_back_and_never_the_host() {
     assert_eq!(got, (1..=total as u64).collect::<Vec<_>>());
     task.abort();
 }
+
+/// Events of a key that is not watched are kept, bounded, and given to the key
+/// when it is watched, oldest first; a key that is never watched gets nothing into
+/// a row.
+#[test]
+fn the_events_of_a_key_watched_later_are_kept_in_order_within_the_caps() {
+    use crate::journal::{KEPT_IN_ALL, KEPT_PER_KEY};
+    let watched = Watched::default();
+    let mut decoder = Decoder::new(watched.clone(), None);
+    let mut items = feed(&mut decoder, "{\"start\":\"continue\"}\n");
+    items.extend(feed(&mut decoder, "{\"generation\":1,\"created_ms\":1}\n"));
+    // More than a key may keep, then another key's.
+    for seq in 1..=(KEPT_PER_KEY as u64 + 10) {
+        items.extend(feed(&mut decoder, &event(OTHER, seq, "UserPromptSubmit")));
+    }
+    items.extend(feed(&mut decoder, &event(OTHER, 99, "PermissionRequest")));
+    assert!(
+        items.is_empty(),
+        "nothing reaches a row for an unwatched key"
+    );
+    assert!(watched.kept() <= KEPT_PER_KEY);
+    let taken = watched.watch_and_take(&token(OTHER));
+    assert_eq!(taken.len(), KEPT_PER_KEY);
+    // Oldest first, the newest kept, and the last is the permission request.
+    let seqs: Vec<u64> = taken
+        .iter()
+        .map(|e| match e {
+            Evidence::Hook(stamp, _) => stamp.seq,
+            _ => 0,
+        })
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(*seqs.last().unwrap(), 99);
+    assert_eq!(watched.kept(), 0);
+    // Once watched, a line is accepted as before.
+    let more = feed(&mut decoder, &event(OTHER, 100, "Stop"));
+    assert_eq!(more.len(), 1);
+
+    // The whole store is bounded across keys.
+    let mut keys = Vec::new();
+    for n in 0..40_u8 {
+        keys.push(LaunchToken::from_bytes([n; 16]));
+    }
+    for round in 0..40 {
+        for key in &keys {
+            let line = format!(
+                "{{\"agent\":\"{key}\",\"seq\":{},\"ms\":1,\"event\":\"Stop\"}}\n",
+                round + 1
+            );
+            decoder.feed(line.as_bytes(), &mut Vec::new());
+        }
+    }
+    assert!(watched.kept() <= KEPT_IN_ALL);
+    // A forgotten key keeps nothing.
+    watched.forget(&keys[0]);
+    assert_eq!(watched.watch_and_take(&keys[0]).len(), 0);
+}

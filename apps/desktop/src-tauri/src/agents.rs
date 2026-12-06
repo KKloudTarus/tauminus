@@ -314,7 +314,13 @@ impl AgentsState {
         // and only such a key is watched: after a restart the journal reader's set
         // is empty, and a hook line of a key that is not in it is dropped. It goes in
         // before the host's feeds start, so no line of this agent is read first.
-        self.sources.watched.watch(token);
+        //
+        // A reader that already runs for another agent passed this one's events
+        // before it was watched, and its cursor is on: the reader kept them
+        // (bounded), and they are given to the row here, in order, so an agent that
+        // is still waiting at a prompt is not Unknown until another event comes.
+        // The numbers of a restored row start from its first report.
+        let early = self.sources.watched.watch_and_take(&token);
         self.watch_host(hosts, links, &key.host).await;
         if self.discover(key, marker, launches)
             && let HostRef::Saved(id) = &key.host
@@ -323,6 +329,19 @@ impl AgentsState {
                 .is_some_and(|status| status.borrow().is_lost())
         {
             self.sessions.link_lost(&key.host);
+        }
+        for evidence in early {
+            self.sessions.journal(
+                &key.host,
+                tauminus_app::ports::JournalItem::Evidence {
+                    agent: token.clone(),
+                    evidence,
+                    position: tauminus_domain::agent_journal::Position {
+                        generation: 0,
+                        offset: 0,
+                    },
+                },
+            );
         }
     }
 
