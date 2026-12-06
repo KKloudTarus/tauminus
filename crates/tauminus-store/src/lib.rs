@@ -54,8 +54,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rand::TryRng;
 use tauminus_app::ports::{
-    BoxFuture, HostStore, ImportDeadline, ImportExpired, ProjectStore, SnippetStore, StoreError,
-    StoreVersion, TriggerStore, TrustStore,
+    BoxFuture, HostStore, ImportDeadline, ImportExpired, ImportPublicationUncertain, ProjectStore,
+    SnippetStore, StoreError, StoreVersion, TriggerStore, TrustStore,
 };
 use tauminus_app::trust::Approvals;
 use tauminus_domain::{Inventory, Library, ProjectList};
@@ -906,7 +906,7 @@ fn replace_if(
     if let Some(before) = check.before {
         before()?;
     }
-    write_atomic_by(path, bytes, temp_name, check.commit)
+    write_atomic_by(path, bytes, temp_name, check.commit, sync_directory)
 }
 
 /// An exclusive lock on `<path>.lock`, held until the handle drops; every
@@ -973,7 +973,13 @@ pub(crate) fn lock_writers(path: &Path, what: &str) -> std::io::Result<std::fs::
 /// The temporary file has an unguessable name and is created exclusively,
 /// which also refuses to follow a symlink planted at that name.
 fn write_atomic(path: &Path, bytes: &[u8], temp_name: &str) -> Result<(), StoreError> {
-    write_atomic_by(path, bytes, temp_name, None)
+    write_atomic_by(path, bytes, temp_name, None, sync_directory)
+}
+
+fn sync_directory(_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(_dir)?.sync_all()?;
+    Ok(())
 }
 
 fn write_atomic_by(
@@ -981,6 +987,7 @@ fn write_atomic_by(
     bytes: &[u8],
     temp_name: &str,
     commit: Option<(tokio::time::Instant, &AtomicBool, &Pause)>,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), StoreError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut builder = std::fs::DirBuilder::new();
@@ -1007,11 +1014,17 @@ fn write_atomic_by(
             }
             admitted.run();
         }
-        std::fs::rename(&temp, path)?;
-        // The rename is durable only once the directory entry is on disk.
-        #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        // A reported rename failure can be a lost acknowledgement. Once
+        // rename succeeded, any directory flush failure can leave the new file visible.
+        std::fs::rename(&temp, path)
+            .and_then(|()| sync(dir))
+            .map_err(|error| {
+                if commit.is_some() {
+                    ImportPublicationUncertain::error(error)
+                } else {
+                    error
+                }
+            })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);

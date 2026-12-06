@@ -15,7 +15,8 @@ use tokio::sync::{Mutex, watch};
 
 use crate::link_settings::LinkSettingsSource;
 use crate::ports::{
-    ConfigHost, HostStore, ImportDeadline, ImportExpired, SshConfigSource, StoreError, StoreVersion,
+    ConfigHost, HostStore, ImportDeadline, ImportExpired, ImportPublicationUncertain,
+    SshConfigSource, StoreError, StoreVersion,
 };
 
 #[derive(Debug, Error)]
@@ -601,10 +602,9 @@ impl HostBook {
                 return Err(HostBookError::TimedOut);
             }
             Err(StoreError::Io(error))
-                if at.is_some() && error.kind() == std::io::ErrorKind::TimedOut =>
+                if at.is_some() && ImportPublicationUncertain::matches(&error) =>
             {
-                // A filesystem timeout can be a lost acknowledgement of a
-                // successful rename. Reconcile the actual list and version.
+                // The rename or its durability flush failed after admission.
                 let before = current.clone();
                 let reconciled = {
                     let check = self.reload(&mut current);
@@ -621,14 +621,14 @@ impl HostBook {
                 };
                 reconciled.map_err(|why| {
                     StoreError::Io(std::io::Error::other(format!(
-                        "the import write timed out and its outcome could not be verified: {why}"
+                        "the import write failed ({error}) and its outcome could not be verified: {why}"
                     )))
                 })?;
                 if *current == next {
                     return Ok((before, next));
                 }
                 return Err(StoreError::Io(std::io::Error::other(format!(
-                    "the import write timed out; the saved host list was reloaded and does not match the requested change: {error}"
+                    "the import write failed; the saved host list was reloaded and does not match the requested change: {error}"
                 ))).into());
             }
             Err(e) => return Err(e.into()),

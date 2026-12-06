@@ -46,11 +46,16 @@ impl HostStore for MemoryStore {
             if self.write_timeout.load(Ordering::Relaxed)
                 && !self.timeout_after_write.load(Ordering::Relaxed)
             {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                return Err(
+                    ImportPublicationUncertain::error(std::io::ErrorKind::TimedOut.into()).into(),
+                );
             }
             *self.saved.lock().unwrap() = Some(inventory.clone());
             if self.write_timeout.load(Ordering::Relaxed) {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                return Err(ImportPublicationUncertain::error(std::io::Error::other(
+                    "directory flush failed",
+                ))
+                .into());
             }
             Ok(StoreVersion(None))
         })
@@ -1502,7 +1507,7 @@ async fn a_config_import_past_its_deadline_saves_nothing() {
 }
 
 #[tokio::test]
-async fn import_reconciles_a_filesystem_timeout_with_the_actual_file() {
+async fn import_reconciles_an_uncertain_rename_or_failed_directory_flush_with_the_actual_file() {
     for landed in [false, true] {
         let (store, book) = book().await;
         store.write_timeout.store(true, Ordering::Relaxed);

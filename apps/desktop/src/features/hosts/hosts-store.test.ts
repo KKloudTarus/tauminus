@@ -67,6 +67,96 @@ describe("HostsStore", () => {
     },
   );
 
+  it("publishes a settled import while an alias count from an earlier load is still pending", async () => {
+    const client = fakeHosts();
+    let release!: (count: number) => void;
+    const aliases = new Promise<number>((resolve) => {
+      release = resolve;
+    });
+    let probes = 0;
+    const store = new HostsStore({
+      ...client,
+      configAliases: () => {
+        probes += 1;
+        return aliases;
+      },
+      async importSshConfig(token, chosen, finalizing) {
+        finalizing?.();
+        return client.importSshConfig(token, chosen);
+      },
+    });
+    const loading = store.load();
+    const preview = await store.sshConfigPreview();
+    await store.importSshConfig(preview.token, [
+      preview.hosts.findIndex((h) => h.state.kind === "new"),
+    ]);
+    expect(probes).toBe(1);
+    expect(store.getSnapshot()).toMatchObject({
+      status: "ready",
+      sshImport: { kind: "complete" },
+      view: await client.list(),
+    });
+    release(7);
+    await loading;
+    expect(store.getSnapshot().configAliases).toBe(7);
+  });
+
+  it("ignores a stale alias probe that finishes after a newer load", async () => {
+    const client = fakeHosts();
+    let release!: (count: number) => void;
+    const first = new Promise<number>((resolve) => {
+      release = resolve;
+    });
+    let probes = 0;
+    const store = new HostsStore({
+      ...client,
+      configAliases: () => (++probes === 1 ? first : Promise.resolve(8)),
+    });
+    const loading = store.load();
+    await store.load();
+    release(3);
+    await loading;
+    expect(store.getSnapshot().configAliases).toBe(8);
+  });
+
+  it("preserves a host saved while the finalization refresh is waiting to reply", async () => {
+    const client = fakeHosts();
+    let captured!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      captured = resolve;
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store = new HostsStore({
+      ...client,
+      async list() {
+        const snapshot = await client.list();
+        captured();
+        await held;
+        return snapshot;
+      },
+      async importSshConfig(token, chosen, finalizing) {
+        finalizing?.();
+        return client.importSshConfig(token, chosen);
+      },
+    });
+    const preview = await store.sshConfigPreview();
+    const settling = store.importSshConfig(preview.token, [
+      preview.hosts.findIndex((h) => h.state.kind === "new"),
+    ]);
+    await reading;
+    await store.saveHost({ label: "concurrent", address: "concurrent.test" });
+    release();
+    await settling;
+    expect(store.getSnapshot()).toMatchObject({
+      view: await client.list(),
+      status: "ready",
+      sshImport: { kind: "complete" },
+    });
+  });
+
   it("keeps the old list when a save fails", async () => {
     const client: HostsClient = {
       ...fakeHosts(),

@@ -986,6 +986,22 @@ impl ImportExpired {
     }
 }
 
+/// A failure at the host-file rename or its durability flush. Reading the
+/// saved list is necessary to determine whether the requested change landed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ImportPublicationUncertain(#[source] std::io::Error);
+
+impl ImportPublicationUncertain {
+    pub fn error(cause: std::io::Error) -> std::io::Error {
+        std::io::Error::new(cause.kind(), Self(cause))
+    }
+
+    pub fn matches(error: &std::io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+    }
+}
+
 /// The last time a host import may start its file rename. An admitted
 /// rename still running at that instant signals its caller to stop waiting.
 #[derive(Clone, Debug)]

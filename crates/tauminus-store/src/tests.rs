@@ -1429,6 +1429,62 @@ async fn a_timed_import_can_retry_while_the_first_writer_holds_the_migration_not
     assert!(!path.exists());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_retry_returns_the_writer_lock_timeout_before_the_notice_is_released() {
+    let dir = Dir::new();
+    let path = dir.0.join("hosts.json");
+    dir.store().save(&rich()).await.unwrap();
+    let store = Arc::new(JsonHostStore::new(path.clone()));
+    let book = tauminus_app::HostBook::open(store.clone()).await.unwrap();
+    let (ready, held) = tokio::sync::oneshot::channel();
+    let (release, done) = std::sync::mpsc::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _writer = lock_writers(&path, "host list").unwrap();
+        let _notice = store.notice.lock().unwrap();
+        ready.send(()).unwrap();
+        let _ = done.recv_timeout(LOCK_WAIT * 4);
+    });
+    held.await.unwrap();
+    let entry = tauminus_app::ports::ConfigHost {
+        alias: "retry".into(),
+        hostname: "retry.test".into(),
+        ..Default::default()
+    };
+    let until = tokio::time::Instant::now() + LOCK_WAIT * 5;
+    let result = tokio::time::timeout(
+        LOCK_WAIT * 2,
+        book.import_entries_by("Imported", vec![entry], until),
+    )
+    .await;
+    release.send(()).unwrap();
+    worker.await.unwrap();
+    let error = result
+        .expect("a pre-write failure must not wait for the notice")
+        .unwrap_err();
+    assert!(
+        matches!(error, tauminus_app::HostBookError::Store(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut && !ImportPublicationUncertain::matches(&e))
+    );
+    assert_eq!(book.snapshot().await, rich());
+    assert_eq!(dir.store().load().await.unwrap(), rich());
+}
+
+#[test]
+fn a_directory_flush_error_reports_possible_publication_and_leaves_the_new_file() {
+    let dir = Dir::new();
+    let path = dir.0.join("hosts.json");
+    let gate = AtomicBool::new(false);
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let result = write_atomic_by(
+        &path,
+        b"new list",
+        "flush-test",
+        Some((until, &gate, &Pause::default())),
+        |_| Err(std::io::Error::other("directory flush failed")),
+    );
+    assert!(matches!(result, Err(StoreError::Io(e)) if ImportPublicationUncertain::matches(&e)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"new list");
+}
+
 #[tokio::test]
 async fn an_admitted_rename_signals_finalizing_then_reports_its_actual_result() {
     for fail in [false, true] {

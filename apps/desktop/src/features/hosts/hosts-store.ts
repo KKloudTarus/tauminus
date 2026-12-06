@@ -91,6 +91,7 @@ export class HostsStore {
   #guarded = new Map<string, boolean>();
   #hosts = new Map<string, HostView>();
   #epoch = 0;
+  #aliasEpoch = 0;
   #moveQueue: Promise<unknown> = Promise.resolve();
 
   constructor(client: HostsClient) {
@@ -110,23 +111,26 @@ export class HostsStore {
   getSnapshot = (): HostsState => this.#state;
 
   async load(): Promise<void> {
-    const epoch = ++this.#epoch;
-    try {
-      const [view, configAliases] = await Promise.all([
-        this.#client.list(),
-        this.#client.configAliases().catch((error: unknown) => {
-          // The import offer is optional; the list still loads.
+    const aliases = ++this.#aliasEpoch;
+    await Promise.all([
+      this.#loadView(),
+      this.#client
+        .configAliases()
+        .catch((error: unknown) => {
           console.warn("could not read ~/.ssh/config", error);
           return 0;
+        })
+        .then((configAliases) => {
+          if (aliases === this.#aliasEpoch) this.#set({ ...this.#state, configAliases });
         }),
-      ]);
-      // A mutation or newer load already landed while aliases were probing;
-      // keep the newer host list and update only the alias count.
-      if (epoch !== this.#epoch) {
-        this.#set({ ...this.#state, configAliases });
-        return;
-      }
-      this.#setView(view, { status: "ready", error: undefined, configAliases }, false);
+    ]);
+  }
+
+  async #loadView(): Promise<void> {
+    const epoch = ++this.#epoch;
+    try {
+      const view = await this.#client.list();
+      if (epoch === this.#epoch) this.#setView(view, {}, false);
     } catch (error) {
       if (epoch !== this.#epoch) return;
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
@@ -293,7 +297,7 @@ export class HostsStore {
           sshImport: { kind: "complete", done, count: chosen.length },
           notice: importNotice(done.result, "~/.ssh/config"),
         });
-        await this.load();
+        await this.#loadView();
       } else {
         this.#setView(done.result.view);
       }
@@ -356,7 +360,7 @@ export class HostsStore {
     this.#groupNames = new Map(view.groups.map((g) => [g.id, g.name]));
     this.#guarded = new Map(view.hosts.map((h) => [h.id, h.guarded]));
     this.#hosts = new Map(view.hosts.map((h) => [h.id, h]));
-    this.#set({ ...this.#state, ...extra, view });
+    this.#set({ ...this.#state, status: "ready", error: undefined, ...extra, view });
   }
 
   #set(state: HostsState): void {
