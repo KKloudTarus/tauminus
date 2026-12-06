@@ -751,6 +751,56 @@ describe("Terminal settings in the dialog", () => {
     expect(scan).toHaveBeenCalledTimes(2);
   });
 
+  it("shows inherited environment variables beside the host's own and follows a group move", async () => {
+    const { app, web } = await start(async () => {});
+    await app.hosts.saveGroup({
+      name: "Ops",
+      settings: {
+        env: [{ name: "LANG", value: "C.UTF-8" }],
+        history: false,
+        encoding: "windows-1252",
+      },
+    });
+    await app.hosts.saveGroup({ name: "Dev", settings: { env: [{ name: "TZ", value: "UTC" }] } });
+    const ops = app.hosts.getSnapshot().view.groups.find((g) => g.name === "Ops")!;
+    const dev = app.hosts.getSnapshot().view.groups.find((g) => g.name === "Dev")!;
+    await app.hosts.saveHost({ id: web, label: "web", address: "web.test", group: ops.id });
+    app.openHostTools(web, true);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    await dialog.getByText("Session", { exact: true }).click();
+    const inherited = dialog.getByRole("list", { name: "Inherited environment variables" });
+    const items = () =>
+      inherited
+        .getByRole("listitem")
+        .elements()
+        .map((item) => item.textContent);
+    await expect.element(inherited).toBeVisible();
+    expect(items()).toEqual(["Inherited from Ops: LANG=C.UTF-8"]);
+    const history = dialog.getByRole("combobox", { name: "Record commands in the history" });
+    expect(history.element().querySelector("option:checked")?.textContent).toBe(
+      "Inherited from Ops: Off",
+    );
+    const encoding = dialog.getByRole("combobox", { name: "Character set" });
+    expect(encoding.element().querySelector("option:checked")?.textContent).toBe(
+      "Inherited from Ops: Western (Windows-1252, ISO-8859-1)",
+    );
+    const own = dialog.getByRole("textbox", { name: /^Environment variables/u });
+    await own.fill("LANG=en_US.UTF-8");
+    expect(items()).toEqual(["Inherited from Ops: LANG=C.UTF-8. Overridden here"]);
+    await dialog.getByRole("combobox", { name: "Group", exact: true }).selectOptions(dev.id);
+    expect(items()).toEqual(["Inherited from Dev: TZ=UTC"]);
+    expect(history.element().querySelector("option:checked")?.textContent).toBe(
+      "Inherit (on by default)",
+    );
+    await expect.element(own).toHaveValue("LANG=en_US.UTF-8");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.element(dialog.getByRole("button", { name: "Edit host" })).toBeVisible();
+    expect(app.hosts.getSnapshot().view.hosts.find((h) => h.id === web)).toMatchObject({
+      group: dev.id,
+      settings: { env: [{ name: "LANG", value: "en_US.UTF-8" }] },
+    });
+  });
+
   it("cancels a late SSH prompt when a compact page goes back to sections", async () => {
     const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
     const { app, web } = await start(async () => {}, {

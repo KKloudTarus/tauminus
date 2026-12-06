@@ -217,9 +217,23 @@ export function inheritedConnection(
   > = {};
   let identity: string | undefined;
   let forwarding: { group: string; enabled: boolean } | undefined;
+  let history: { group: string; enabled: boolean } | undefined;
+  let encoding: { group: string; encoding: EncodingSpec } | undefined;
+  // As `Inventory::session` merges them: from the root down, a nearer group's
+  // value for a name winning. Walking up, the first group to name one wins.
+  const env = new Map<string, InheritedEnv>();
   let group = byId.get(groupId);
   while (group && !seen.has(group.id)) {
     seen.add(group.id);
+    if (!history && group.settings.history != null) {
+      history = { group: group.name, enabled: group.settings.history };
+    }
+    if (!encoding && group.settings.encoding != null) {
+      encoding = { group: group.name, encoding: group.settings.encoding };
+    }
+    for (const variable of group.settings.env ?? []) {
+      if (!env.has(variable.name)) env.set(variable.name, { ...variable, group: group.name });
+    }
     if (identity === undefined && group.settings.identity) {
       const identityId = group.settings.identity;
       const name = identities.find((item) => item.id === identityId)?.name ?? "Saved identity";
@@ -237,7 +251,25 @@ export function inheritedConnection(
     }
     group = group.parent ? byId.get(group.parent) : undefined;
   }
-  return { ...inherited, identity, forwarding };
+  const variables = [...env.values()].toSorted((a, b) => (a.name < b.name ? -1 : 1));
+  return { ...inherited, identity, forwarding, history, encoding, env: variables };
+}
+
+/** An environment variable a host gets from a group, and that group's name. */
+export interface InheritedEnv {
+  readonly name: string;
+  readonly value: string;
+  readonly group: string;
+}
+
+/** The names a `NAME=value` list sets, as `withSession` reads it. */
+function ownEnvNames(text: string): Set<string> {
+  const names = new Set<string>();
+  for (const line of text.split("\n")) {
+    const at = line.indexOf("=");
+    if (at > 0) names.add(line.slice(0, at).trim());
+  }
+  return names;
 }
 
 /** A group and everything below it, which cannot become its parent. */
@@ -645,7 +677,7 @@ export function HostForm({
             identities={identities}
             inherited={inherited.identity}
           />
-          <SessionFields value={session} onChange={setSession} forwarding={inherited.forwarding} />
+          <SessionFields value={session} onChange={setSession} inherited={inherited} />
         </>
       )}
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit (on when tagged prod)" />
@@ -795,7 +827,11 @@ function GroupForm({
         />
       </Field>
       <IdentityField value={identity} onChange={setIdentity} identities={identities} />
-      <SessionFields value={session} onChange={setSession} />
+      <SessionFields
+        value={session}
+        onChange={setSession}
+        inherited={inheritedConnection(view.groups, parent, identities)}
+      />
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit from the parent group" />
       {highlightSets && (
         <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />
@@ -839,13 +875,22 @@ function IdentityField({
 function SessionFields({
   value,
   onChange,
-  forwarding,
+  inherited,
 }: {
   value: SessionFieldsState;
   onChange: (next: SessionFieldsState) => void;
-  /** Forwarding is on through a group. */
-  forwarding?: { group: string; enabled: boolean } | undefined;
+  /** What the groups above set, as `inheritedConnection` resolves it. */
+  inherited?: Pick<
+    ReturnType<typeof inheritedConnection>,
+    "forwarding" | "history" | "encoding" | "env"
+  >;
 }) {
+  const forwarding = inherited?.forwarding;
+  const history = inherited?.history;
+  const encoding = inherited?.encoding;
+  const inheritedEnv = inherited?.env ?? [];
+  const own = ownEnvNames(value.env);
+  const envListId = useId();
   const forwards =
     value.forwardAgent === "on" || (value.forwardAgent === "inherit" && forwarding?.enabled);
   const set = (patch: Partial<SessionFieldsState>) => onChange({ ...value, ...patch });
@@ -880,7 +925,11 @@ function SessionFields({
             onChange={(e) => set({ history: guardChoice(e.target.value) })}
             className={FIELD}
           >
-            <option value="inherit">Inherit (on by default)</option>
+            <option value="inherit">
+              {history
+                ? `Inherited from ${history.group}: ${history.enabled ? "On" : "Off"}`
+                : "Inherit (on by default)"}
+            </option>
             <option value="on">On</option>
             <option value="off">Off</option>
           </select>
@@ -891,7 +940,13 @@ function SessionFields({
             onChange={(e) => set({ encoding: encodingChoice(e.target.value) })}
             className={FIELD}
           >
-            <option value="inherit">Inherit (UTF-8 by default)</option>
+            <option value="inherit">
+              {encoding
+                ? `Inherited from ${encoding.group}: ${
+                    ENCODINGS.find(([spec]) => spec === encoding.encoding)?.[1] ?? encoding.encoding
+                  }`
+                : "Inherit (UTF-8 by default)"}
+            </option>
             {ENCODINGS.map(([spec, name]) => (
               <option key={spec} value={spec}>
                 {name}
@@ -906,9 +961,21 @@ function SessionFields({
             rows={2}
             placeholder="LC_ALL=C.UTF-8"
             spellCheck={false}
+            aria-describedby={inheritedEnv.length > 0 ? envListId : undefined}
             className={`${FIELD} font-mono`}
           />
         </Field>
+        {inheritedEnv.length > 0 && (
+          <ul id={envListId} aria-label="Inherited environment variables" className="mb-2 text-xs">
+            {inheritedEnv.map((variable) => (
+              <li key={variable.name} className={own.has(variable.name) ? "opacity-60" : undefined}>
+                {`Inherited from ${variable.group}: `}
+                <span className="font-mono">{`${variable.name}=${variable.value}`}</span>
+                {own.has(variable.name) ? ". Overridden here" : ""}
+              </li>
+            ))}
+          </ul>
+        )}
         <p className="text-xs opacity-60">
           The server keeps only the names its AcceptEnv allows. Values are saved in the host list as
           plain text: keep secrets out of them.
