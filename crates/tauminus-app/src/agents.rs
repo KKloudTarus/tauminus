@@ -901,6 +901,39 @@ impl AgentSessions {
         .map(drop)
     }
 
+    /// Records a session found running after a restart, with the launch it was
+    /// verified to hold: the launch key the session's own marker and a pane's tag
+    /// agree on, and that pane (its id and the pid of its own process). The row
+    /// has no CLI, project or conversation until a start finds the same launch. The
+    /// pane is what the process check, a cancel and the pane's own stream are bound
+    /// to, as for a started agent.
+    ///
+    /// # Errors
+    /// [`AgentError::Duplicate`] when `key` has a record or a record has `agent`.
+    pub fn restored(
+        &self,
+        key: SessionKey,
+        agent: LaunchToken,
+        pane: LaunchPane,
+    ) -> Result<(), AgentError> {
+        self.insert(
+            key,
+            Record {
+                agent: Some(agent),
+                pane: Some(pane),
+                cli: None,
+                project: None,
+                folder: None,
+                state: AgentState::discovered(HostTime::default()),
+                attached: None,
+                seen_serial: 0,
+                conversation: None,
+            },
+            false,
+        )
+        .map(drop)
+    }
+
     /// Records `key`. `launched`: Tauminus asked for the launch, so it is
     /// Starting where something will confirm its readiness.
     fn insert(

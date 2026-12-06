@@ -276,7 +276,7 @@ impl AgentsState {
         key: &SessionKey,
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
-    ) -> Option<LaunchToken> {
+    ) -> Option<(LaunchToken, LaunchPane)> {
         let marker = marker?;
         let mut matching = launches.iter().filter(|launch| &launch.agent == marker);
         let only = matching.next()?;
@@ -286,7 +286,7 @@ impl AgentsState {
         self.sessions
             .launches_owner(key, std::slice::from_ref(only))
             .is_none_or(|owner| &owner == key)
-            .then(|| marker.clone())
+            .then(|| (marker.clone(), only.pane))
     }
 
     /// The restart discovery, for a PTY and for a control client. The row is made
@@ -307,7 +307,7 @@ impl AgentsState {
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
     ) {
-        let Some(token) = self.discovery_identity(key, marker, launches) else {
+        let Some((token, _pane)) = self.discovery_identity(key, marker, launches) else {
             return;
         };
         // The key the session's own marker and a pane's tag agree on is verified,
@@ -335,12 +335,10 @@ impl AgentsState {
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
     ) -> bool {
-        let Some(token) = self.discovery_identity(key, marker, launches) else {
+        let Some((token, pane)) = self.discovery_identity(key, marker, launches) else {
             return false;
         };
-        self.sessions
-            .discovered(key.clone(), Some(token), None, None)
-            .is_ok()
+        self.sessions.restored(key.clone(), token, pane).is_ok()
     }
 
     /// Shows `pane` of `window` of the control client `control` and enrols its

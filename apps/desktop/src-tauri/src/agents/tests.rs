@@ -2786,6 +2786,9 @@ mod runtime {
                 .launch_record(&a.host, &a.instance, &token(agent), launch_pane(id))
         };
         assert_eq!(found(7, 70), Some(a.clone()));
+        // The row has the verified pane and no other: the process check and a
+        // cancel are bound to it as for a started agent.
+        assert_eq!(found(7, 71), None);
         assert_eq!(found(8, 80), Some(b.clone()), "B's record keeps its token");
 
         // No row: an unreadable marker, a key no pane has, two panes with the key,
