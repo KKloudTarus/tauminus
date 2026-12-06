@@ -133,6 +133,11 @@ export function agentRows(
 }
 
 /** The same launcher opens under the tab strip button or a project row's opener. */
+const unclaimedStarts = new WeakMap<
+  AppShell,
+  Map<string, Promise<Awaited<ReturnType<typeof tauriAgents.start>>>>
+>();
+
 export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLauncher }) {
   const { at, target, menuId } = launcher;
   useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
@@ -187,14 +192,29 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     if (!hostId || !store || current.hostId !== hostId || current.unavailable) return;
     const project = target.kind === "project" ? target.project.id : null;
     try {
-      const key = await tauriAgents.start({
-        hostId,
-        projectId: project,
-        folder: current.path ?? null,
-        cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
-        executable: null,
-        args: [],
-      });
+      const identity = JSON.stringify([hostId, project, group]);
+      let pending = unclaimedStarts.get(shell);
+      if (!pending) {
+        pending = new Map();
+        unclaimedStarts.set(shell, pending);
+      }
+      let start = pending.get(identity);
+      if (!start) {
+        start = tauriAgents.start({
+          hostId,
+          projectId: project,
+          folder: current.path ?? null,
+          cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
+          executable: null,
+          args: [],
+        });
+        pending.set(identity, start);
+        const attempts = pending;
+        void start.catch(() => {
+          if (attempts.get(identity) === start) attempts.delete(identity);
+        });
+      }
+      const key = await start;
       if (key.hostId !== hostId) throw new Error("Started session belongs to another host");
       await store.scan(hostId);
       const state = store.state(hostId);
@@ -207,14 +227,17 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
         state.confirmedScanMs === undefined ||
         row?.witness == null
       ) {
-        throw new Error("Agent started, but the host did not confirm its session for attachment");
+        throw new Error(
+          "Agent started. Select this agent again to retry attaching its existing session.",
+        );
       }
-      shell.attachRuntimeSession(
+      const attached = shell.attachRuntimeSession(
         hostId,
         { instance: key.instance, runtimeId: key.runtimeId },
         row.witness,
         { host: hostId, project: project ?? HOME_PROJECT, kind: "agent" },
       );
+      if (attached.ok && pending.get(identity) === start) pending.delete(identity);
     } catch (error) {
       shell.hosts.notify(error instanceof Error ? error.message : String(error));
     }

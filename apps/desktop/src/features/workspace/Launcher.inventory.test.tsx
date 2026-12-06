@@ -36,7 +36,10 @@ it("starts once from the installed menu row and attaches only the returned host,
   });
   const start = vi.spyOn(tauriAgents, "start").mockReturnValueOnce(opened);
   const scan = vi.fn(async () => {});
-  const attachRuntimeSession = vi.fn();
+  const attachRuntimeSession = vi
+    .fn()
+    .mockReturnValueOnce({ ok: false, reason: "Pane limit" })
+    .mockReturnValue({ ok: true });
   const shell = {
     hosts: { ...read, notify: vi.fn() },
     projects: read,
@@ -94,6 +97,9 @@ it("starts once from the installed menu row and attaches only the returned host,
       ),
     );
     expect(scan).toHaveBeenCalledExactlyOnceWith("build-id");
+    await view.getByRole("menuitem", { name: "Codex", exact: true }).click();
+    await vi.waitFor(() => expect(attachRuntimeSession).toHaveBeenCalledTimes(2));
+    expect(start).toHaveBeenCalledOnce();
   } finally {
     start.mockRestore();
   }
