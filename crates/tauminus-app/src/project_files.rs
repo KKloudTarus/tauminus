@@ -26,8 +26,8 @@ use thiserror::Error;
 use zeroize::Zeroize as _;
 
 use crate::ports::{
-    BoxFuture, EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs, ProjectReadHandle,
-    ProjectStage, PublishTarget, RemoteEntry,
+    Admission, BoxFuture, EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs,
+    ProjectReadHandle, ProjectStage, PublishTarget, RemoteEntry,
 };
 
 /// Identifies the project root and host that confines a file operation.
@@ -256,11 +256,21 @@ pub enum Expected {
     Missing,
 }
 
-/// Decides whether an automatic save may go on: called before any I/O on
-/// the host (step 2) and again before the file is replaced (step 5). The
-/// second call also refuses when the host's policy changed since the first.
+/// Decides whether an automatic save may go on, in two parts.
+///
+/// [`check`](Self::check) reads the host's policy, which may take a while:
+/// it is called before any I/O on the host (step 2) and again before the
+/// file is read for its last baseline (step 5), and the second call also
+/// refuses when the policy changed since the first.
+///
+/// [`admission`](Self::admission) is the last word, asked by the stage right
+/// before it sends the rename with nothing awaited between: it refuses when
+/// the policy has changed since the last `check` began. Nothing slow stands
+/// between the last baseline and the rename but the stage's own checks.
 pub trait SaveGate: Send + Sync {
     fn check(&self) -> BoxFuture<'_, Result<(), String>>;
+    /// The last word for the save that the latest `check` let on.
+    fn admission(&self) -> Admission;
 }
 
 /// Kind of entry to create in [`ProjectFiles::create`].
@@ -1267,9 +1277,10 @@ struct Staged {
     path: String,
 }
 
-/// Steps 5 and 6: the baseline again, the editability check, the gate
-/// again, then the rename. The gate goes last, next to the rename, so a host
-/// guarded while the file is read again stops the save. A failed check
+/// Steps 5 and 6: the gate again, the baseline again, the editability check,
+/// then the rename, which the stage sends only after the gate's last word
+/// (`admission`) with nothing awaited between: a host guarded while the file
+/// was read or the stage checked it stops the save there. A failed check
 /// removes the staged file.
 async fn publish_save(
     fs: &dyn ProjectFs,
@@ -1281,7 +1292,15 @@ async fn publish_save(
     gate: Option<&dyn SaveGate>,
 ) -> Result<(), ProjectFilesError> {
     let Staged { stage, path } = staged;
-    if existing.is_some() {
+    // The slow part first, before the file is read for the last time: the
+    // policy read leaves no gap after the baseline.
+    if let Some(gate) = gate
+        && let Err(reason) = gate.check().await
+    {
+        let primary = ProjectFilesError::NotEligible(reason);
+        return Err(discard_after_error(stage, path, primary).await);
+    }
+    if let Some(stat) = existing {
         if let Expected::Baseline(baseline) = expected
             && let Err(primary) = check_baseline(fs, &target.full_path, baseline).await
         {
@@ -1290,17 +1309,18 @@ async fn publish_save(
         if let Err(primary) = ensure_editable_target(fs, target, original).await {
             return Err(discard_after_error(stage, path, primary).await);
         }
-    }
-    if let Some(gate) = gate
-        && let Err(reason) = gate.check().await
-    {
-        let primary = ProjectFilesError::NotEligible(reason);
-        return Err(discard_after_error(stage, path, primary).await);
-    }
-    if let Some(stat) = existing {
         stage
-            .publish_replace(&target.full_path, publish_target(stat))
-            .await?;
+            .publish_replace_if(
+                &target.full_path,
+                publish_target(stat),
+                gate.map(SaveGate::admission),
+            )
+            .await
+            .map_err(|error| match error {
+                // The stage has removed its file.
+                FsError::NotAdmitted(reason) => ProjectFilesError::NotEligible(reason),
+                other => other.into(),
+            })?;
     } else {
         match stage.publish_no_replace(&target.full_path).await {
             // Something was created there since the check: Recreate shows it as a conflict.

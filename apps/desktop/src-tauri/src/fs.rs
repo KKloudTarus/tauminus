@@ -714,7 +714,7 @@ fn fs_error_code(error: &ProjectFilesError) -> ErrorCode {
 fn filesystem_error_code(error: &FsError) -> ErrorCode {
     match error {
         FsError::NotFound(_) => ErrorCode::NotFound,
-        FsError::PermissionDenied(_) => ErrorCode::NotAllowed,
+        FsError::PermissionDenied(_) | FsError::NotAdmitted(_) => ErrorCode::NotAllowed,
         FsError::AlreadyExists(_) => ErrorCode::AlreadyExists,
         FsError::EscapesRoot | FsError::NotADirectory(_) | FsError::NotAFile(_) => {
             ErrorCode::InvalidArgument

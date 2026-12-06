@@ -10,8 +10,8 @@ use tauminus_domain::project_files::{
 use tauminus_domain::{HostPath, HostRef, OsFamily};
 
 use crate::ports::{
-    BoxFuture, DecodedFileText, EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs,
-    ProjectReadHandle, ProjectStage, PublishTarget, RemoteEntry,
+    Admission, BoxFuture, DecodedFileText, EntryKind, FileCodec, FsError, FsStat, HostFs,
+    ProjectFs, ProjectReadHandle, ProjectStage, PublishTarget, RemoteEntry,
 };
 use crate::project_files::{
     Baseline, CreateKind, Expected, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError,
@@ -503,13 +503,19 @@ impl ProjectStage for FakeStage {
         &self.stat
     }
 
-    fn publish_replace(
+    fn publish_replace_if(
         mut self: Box<Self>,
         to: &str,
         expected: PublishTarget,
+        admit: Option<Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>> {
         let to = to.to_owned();
         Box::pin(async move {
+            // The last word, as a stage asks it: nothing awaited before the
+            // rename. Dropping the stage removes its file.
+            if let Some(admit) = admit {
+                admit().map_err(FsError::NotAdmitted)?;
+            }
             self.fs
                 .replace(&self.path, &to, "publish_replace", Some(expected))
                 .await?;
@@ -2640,6 +2646,9 @@ async fn a_gone_file_is_recreated_only_when_asked() {
 struct ScriptedGate {
     answers: Mutex<Vec<Result<(), String>>>,
     calls: Mutex<usize>,
+    /// The last word, and how many times it was asked.
+    last_word: Result<(), String>,
+    admissions: Arc<Mutex<usize>>,
 }
 
 impl ScriptedGate {
@@ -2647,7 +2656,14 @@ impl ScriptedGate {
         Self {
             answers: Mutex::new(answers.into_iter().rev().collect()),
             calls: Mutex::new(0),
+            last_word: Ok(()),
+            admissions: Arc::new(Mutex::new(0)),
         }
+    }
+
+    fn refusing_the_last_word(mut self, reason: &str) -> Self {
+        self.last_word = Err(reason.into());
+        self
     }
 }
 
@@ -2657,23 +2673,36 @@ impl SaveGate for ScriptedGate {
         let answer = self.answers.lock().unwrap().pop().unwrap_or(Ok(()));
         Box::pin(async move { answer })
     }
+
+    fn admission(&self) -> Admission {
+        let (word, asked) = (self.last_word.clone(), Arc::clone(&self.admissions));
+        Box::new(move || {
+            *asked.lock().unwrap() += 1;
+            word
+        })
+    }
 }
 
 /// A host turned guarded while the save reads `app.rs` again, once the file
-/// is staged: from that read on, the gate refuses.
+/// is staged: from that read on, the last word refuses. Its `check` always
+/// passes, as a slow policy read does before the last read.
 struct GuardedOnReread(Arc<Mutex<FakeFsState>>);
 
 impl SaveGate for GuardedOnReread {
     fn check(&self) -> BoxFuture<'_, Result<(), String>> {
-        let reread = {
-            let state = self.0.lock().unwrap();
-            state
+        Box::pin(async { Ok(()) })
+    }
+
+    fn admission(&self) -> Admission {
+        let state = Arc::clone(&self.0);
+        Box::new(move || {
+            let reread = state
+                .lock()
+                .unwrap()
                 .ops
                 .iter()
                 .skip_while(|op| !op.starts_with("write_staged:"))
-                .any(|op| op.as_str() == "open_read:/srv/project/app.rs")
-        };
-        Box::pin(async move {
+                .any(|op| op.as_str() == "open_read:/srv/project/app.rs");
             if reread {
                 Err("guarded".into())
             } else {
@@ -2683,8 +2712,62 @@ impl SaveGate for GuardedOnReread {
     }
 }
 
+/// Records where the gate is asked among the host's operations.
+struct RecordingGate(Arc<Mutex<FakeFsState>>);
+
+impl SaveGate for RecordingGate {
+    fn check(&self) -> BoxFuture<'_, Result<(), String>> {
+        self.0.lock().unwrap().ops.push("gate:check".into());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn admission(&self) -> Admission {
+        let state = Arc::clone(&self.0);
+        Box::new(move || {
+            state.lock().unwrap().ops.push("gate:admit".into());
+            Ok(())
+        })
+    }
+}
+
 #[tokio::test]
-async fn an_automatic_save_asks_the_gate_after_its_last_read_so_a_guard_turned_on_then_stops_it() {
+async fn an_automatic_save_awaits_the_gate_before_its_last_read_and_asks_for_the_last_word_at_the_rename()
+ {
+    let (pf, state) = saving_project(b"original");
+    let gate = RecordingGate(Arc::clone(&state));
+    pf.save(
+        &scope(),
+        "app.rs",
+        "auto",
+        WriteOptions::default(),
+        &Expected::Baseline(identity(b"original")),
+        Some(&gate),
+    )
+    .await
+    .unwrap();
+    let ops = state.lock().unwrap().ops.clone();
+    let position = |what: &dyn Fn(&String) -> bool| ops.iter().position(what).unwrap();
+    let last_check = ops.iter().rposition(|op| op == "gate:check").unwrap();
+    let last_read = ops
+        .iter()
+        .rposition(|op| op == "open_read:/srv/project/app.rs")
+        .unwrap();
+    let admit = position(&|op| op == "gate:admit");
+    let rename = position(&|op| op.starts_with("publish_replace:"));
+    assert!(
+        last_check < last_read,
+        "the policy is read before the file is, so no wait follows the last hash: {ops:?}"
+    );
+    assert_eq!(
+        admit + 1,
+        rename,
+        "nothing stands between the last word and the rename: {ops:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_automatic_save_asks_for_its_last_word_after_its_last_read_so_a_guard_turned_on_then_stops_it()
+ {
     let (pf, state) = saving_project(b"original");
     let gate = GuardedOnReread(Arc::clone(&state));
     let err = pf
@@ -2743,6 +2826,7 @@ async fn an_automatic_save_stops_when_the_gate_refuses_before_it_starts_or_befor
         .unwrap_err();
     assert_eq!(err, ProjectFilesError::NotEligible("policy changed".into()));
     assert_eq!(*gate.calls.lock().unwrap(), 2);
+    assert_eq!(*gate.admissions.lock().unwrap(), 0);
     {
         let s = state.lock().unwrap();
         assert_eq!(s.entries["/srv/project/app.rs"].1, b"original");
@@ -2750,7 +2834,33 @@ async fn an_automatic_save_stops_when_the_gate_refuses_before_it_starts_or_befor
     }
     assert!(!staged_left(&state));
 
-    // Both checks pass: saved.
+    // Both checks pass, and the host turns guarded right before the rename:
+    // the stage's own last word stops it, and removes its file.
+    let gate = ScriptedGate::new(vec![]).refusing_the_last_word("guarded at the rename");
+    let err = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "auto",
+            WriteOptions::default(),
+            &expected,
+            Some(&gate),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ProjectFilesError::NotEligible("guarded at the rename".into())
+    );
+    assert_eq!(*gate.admissions.lock().unwrap(), 1);
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.entries["/srv/project/app.rs"].1, b"original");
+        assert!(!s.ops.iter().any(|op| op.starts_with("publish_replace:")));
+    }
+    assert!(!staged_left(&state));
+
+    // Both checks and the last word pass: saved.
     let gate = ScriptedGate::new(vec![]);
     pf.save(
         &scope(),
@@ -2763,6 +2873,7 @@ async fn an_automatic_save_stops_when_the_gate_refuses_before_it_starts_or_befor
     .await
     .unwrap();
     assert_eq!(*gate.calls.lock().unwrap(), 2);
+    assert_eq!(*gate.admissions.lock().unwrap(), 1);
     assert_eq!(
         state.lock().unwrap().entries["/srv/project/app.rs"].1,
         b"auto"

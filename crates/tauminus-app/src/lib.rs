@@ -67,7 +67,9 @@ pub use git_changes::{
     CachedGitStatus, CommitResult, GitChanges, GitError, ProjectScopeFence, ScopeFenceGuard,
 };
 pub use host_access::{BookLogins, HostLoginError, LoginSource, Routed, SshHosts};
-pub use hosts::{Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
+pub use hosts::{
+    Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, PolicyMarks, Reading,
+};
 pub use local::{LocalShells, UnknownShell};
 pub use mosh::{MoshOpenError, MoshSessions};
 pub use preview::{

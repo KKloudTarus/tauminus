@@ -382,7 +382,8 @@ const POLICY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// policy. A saved host allows one only when its guard is off, it is not
 /// tagged production, no change from another device waits for review, and
 /// its policy could be read in time. The second check also needs the policy
-/// revision the first one saw.
+/// revision the first one saw, and the admission, the last word right before
+/// the rename, needs it again, read without awaiting.
 pub(crate) struct AutoSaveGate<R: tauri::Runtime> {
     app: tauri::AppHandle<R>,
     host: tauminus_domain::HostRef,
@@ -433,6 +434,27 @@ impl<R: tauri::Runtime> AutoSaveGate<R> {
 }
 
 impl<R: tauri::Runtime> tauminus_app::SaveGate for AutoSaveGate<R> {
+    fn admission(&self) -> tauminus_app::ports::Admission {
+        let tauminus_domain::HostRef::Saved(id) = &self.host else {
+            return Box::new(|| Ok(()));
+        };
+        let seen = *self
+            .first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marks = self
+            .app
+            .state::<crate::hosts::Hosts>()
+            .book()
+            .map(tauminus_app::HostBook::policy_marks);
+        let id = id.clone();
+        Box::new(move || match (&marks, seen) {
+            (Ok(marks), Some(seen)) if marks.revision(&id) == Some(seen) => Ok(()),
+            (Ok(_), Some(_)) => Err(AUTO_CHANGED.to_owned()),
+            _ => Err(AUTO_UNREADABLE.to_owned()),
+        })
+    }
+
     fn check(&self) -> tauminus_app::ports::BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             match &self.host {

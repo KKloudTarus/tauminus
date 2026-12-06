@@ -3815,12 +3815,24 @@ fn an_automatic_save_runs_only_on_a_host_whose_policy_allows_it() {
     let pending = gate(&plain);
     assert_eq!(check(&pending), Ok(()));
     assert_eq!(check(&pending), Ok(()), "an unchanged policy passes again");
+    // The last word, asked with nothing awaited, passes while it is as it was
+    // and refuses once a policy change was published, though no check ran.
+    let word = tauminus_app::SaveGate::admission(&pending);
+    let late = tauminus_app::SaveGate::admission(&pending);
+    assert_eq!(word(), Ok(()));
+    let never_checked = gate(&plain);
+    assert!(tauminus_app::SaveGate::admission(&never_checked)().is_err());
+    assert_eq!(tauminus_app::SaveGate::admission(&local)(), Ok(()));
     save(json!({
         "id": plain,
         "label": "plain",
         "address": "plain.internal",
         "settings": { "guard": { "allow": ["ls *"] } }
     }));
+    assert_eq!(
+        late().unwrap_err(),
+        "The host's policy changed during the save, so it did not finish. Save by hand"
+    );
     assert_eq!(
         check(&pending).unwrap_err(),
         "The host's policy changed during the save, so it did not finish. Save by hand"
