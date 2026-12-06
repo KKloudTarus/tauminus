@@ -851,9 +851,10 @@ impl HelperInstaller {
                 path,
                 version: seen.plan.version.clone(),
             },
-            // An unsafe folder is the user's to fix: no install is offered. A
+            // An unsafe folder is the user's to fix, and a host whose files
+            // could not be read says nothing yet: no install is offered. A
             // noexec home stays offered, since running it again is the retry.
-            Err((why, _)) if why == Unavailable::UnsafeFolder => {
+            Err((why, _)) if matches!(why, Unavailable::UnsafeFolder | Unavailable::Unchecked) => {
                 HelperStatus::Unavailable { why, offer: None }
             }
             Err((why, update)) => HelperStatus::Unavailable {
@@ -869,8 +870,10 @@ impl HelperInstaller {
     ///
     /// What the host shows now comes first: an unsafe folder or a file the
     /// check cannot place is said even when an earlier install found the home
-    /// noexec. The noexec mark is honoured only for the login, account,
-    /// version and path it was observed with.
+    /// noexec, and so is a look that failed ([`Unavailable::Unchecked`]): only a
+    /// file the server says is not there counts as absent. The noexec mark is
+    /// honoured only for the login, account, version and path it was observed
+    /// with.
     async fn diagnose(&self, seen: &Seen) -> Result<String, (Unavailable, bool)> {
         let plan = &seen.plan;
         if let Some(path) = self.locator.path(&HostRef::Saved(plan.host.clone())).await
@@ -879,7 +882,10 @@ impl HelperInstaller {
             return Ok(path);
         }
         let (why, update) = self.why_not(seen).await;
-        if matches!(why, Unavailable::UnsafeFolder | Unavailable::CheckFailed) {
+        if matches!(
+            why,
+            Unavailable::UnsafeFolder | Unavailable::CheckFailed | Unavailable::Unchecked
+        ) {
             return Err((why, update));
         }
         if let Some(mark) = self.records.unsupported(&plan.host).await
@@ -899,7 +905,9 @@ impl HelperInstaller {
         }
     }
 
-    /// Why no verified helper is there, read-only.
+    /// Why no verified helper is there, read-only. Only "no such file" from
+    /// the server is absence: any other error of a look is
+    /// [`Unavailable::Unchecked`], never "not installed" or "cannot be used".
     async fn why_not(&self, seen: &Seen) -> (Unavailable, bool) {
         let plan = &seen.plan;
         let mut parent_exists = true;
@@ -911,11 +919,15 @@ impl HelperInstaller {
                     parent_exists = false;
                     break;
                 }
-                Err(_) => return (Unavailable::CheckFailed, false),
+                Err(_) => return (Unavailable::Unchecked, false),
             }
         }
-        if parent_exists && seen.fs.lstat(&plan.path).await.is_ok() {
-            return (Unavailable::CheckFailed, false);
+        if parent_exists {
+            match seen.fs.lstat(&plan.path).await {
+                Ok(_) => return (Unavailable::CheckFailed, false),
+                Err(FsError::NotFound(_)) => {}
+                Err(_) => return (Unavailable::Unchecked, false),
+            }
         }
         let guard = plan
             .folders
@@ -930,7 +942,8 @@ impl HelperInstaller {
                 .take(MAX_VERSIONS)
                 .map(|entry| entry.name)
                 .collect::<Vec<_>>(),
-            Err(_) => Vec::new(),
+            Err(FsError::NotFound(_)) => Vec::new(),
+            Err(_) => return (Unavailable::Unchecked, false),
         };
         match classify_versions(listed.iter().map(String::as_str), current) {
             Versions::Older(have) => (

@@ -961,6 +961,34 @@ async fn a_probe_that_failed_is_retried_and_only_a_missing_file_parks_the_host()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_live_broker_whose_next_helper_look_fails_once_waits_and_starts_again() {
+    let rig = rig();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    // The run ends, and the next look at the helper fails: the link dropped or
+    // timed out, so whether the helper is there is not known.
+    *rig.helper.0.lock().unwrap() = Err(Unavailable::Unchecked);
+    let mut second = rig.channels.add(16);
+    peer.events.send(TerminalEvent::Lost).await.unwrap();
+    until(|| peer.terminated()).await;
+    tokio::time::advance(Duration::from_millis(1_001)).await;
+    until(|| {
+        rig.broker.availability(&host())
+            == Availability::Unavailable(Unavailable::BrokerLost("the helper could not be checked"))
+    })
+    .await;
+    assert_eq!(rig.channels.opens.load(Ordering::SeqCst), 1);
+    // The look answers again: the host is started after the wait, not parked
+    // until the user retries.
+    *rig.helper.0.lock().unwrap() = Ok(super::support::expected());
+    tokio::time::advance(Duration::from_millis(2_001)).await;
+    until(|| rig.channels.opens.load(Ordering::SeqCst) == 2).await;
+    second.handshake(1).await;
+    until(|| matches!(rig.broker.availability(&host()), Availability::Live(_))).await;
+    register(&rig, &mut second, AGENT).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_socket_nobody_asked_for_or_a_path_a_hook_cannot_take_ends_the_run() {
     for (hello, bound, why) in [
         (

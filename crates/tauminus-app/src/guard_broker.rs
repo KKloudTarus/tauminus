@@ -146,6 +146,10 @@ pub enum Unavailable {
     TooOld { have: String, need: String },
     /// A file is there and cannot be used: **Install helper** again.
     CheckFailed,
+    /// The host's files could not be read to say what it has: a link that
+    /// dropped or timed out, or another I/O error. Nothing is known, so the
+    /// broker tries again and offers no install.
+    Unchecked,
     /// The broker is starting: the launch waits.
     Starting,
     /// The channel ended and is tried again.
@@ -179,6 +183,7 @@ impl Unavailable {
             Self::NotInstalled => "not-installed",
             Self::TooOld { .. } => "too-old",
             Self::CheckFailed => "check-failed",
+            Self::Unchecked => "unchecked",
             Self::Starting => "starting",
             Self::BrokerLost(_) => "broker-lost",
             Self::NeedsAttention(_) => "needs-attention",
@@ -224,6 +229,10 @@ impl Unavailable {
             ),
             Self::CheckFailed => {
                 "The guard helper on this host cannot be used: its file, folders or version are not what this app expects. Install it again."
+                    .to_owned()
+            }
+            Self::Unchecked => {
+                "The guard helper on this host could not be checked. Tauminus tries again."
                     .to_owned()
             }
             Self::Starting => "Starting the guard on this host.".to_owned(),

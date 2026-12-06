@@ -10,7 +10,7 @@ use tauminus_domain::OsFamily;
 use tokio::sync::Notify;
 
 use super::fake_host::{
-    FakeFs, Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig, server,
+    FakeFs, HOME, Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig, server,
 };
 use super::fakes::{Channels, Policy};
 use crate::guard_broker::install::{
@@ -471,8 +471,6 @@ async fn a_folder_that_is_a_link_or_open_to_others_refuses_the_install() {
         assert!(rig.fs.writes().is_empty(), "{path}: {:?}", rig.fs.writes());
     }
 }
-
-use super::fake_host::HOME;
 
 #[tokio::test]
 async fn a_home_that_does_not_allow_running_programs_is_unsupported_with_nothing_left() {
@@ -1459,4 +1457,58 @@ async fn the_launch_gate_says_what_the_status_says() {
     let (admitted, opens) = launch_gate(&rig).await;
     assert!(admitted.is_err(), "the fake channel never opens");
     assert_eq!(opens, 1);
+}
+
+#[tokio::test]
+async fn a_look_at_the_host_that_failed_is_unchecked_and_offers_nothing() {
+    // Each look the diagnosis makes: the home, a folder on the way, the helper
+    // file and the list of installed versions.
+    let guard = dir(".local/share/tauminus/guard");
+    for (at, version_folder) in [
+        (HOME.to_owned(), false),
+        (dir(".local/share"), false),
+        (helper_path(), true),
+        (guard, false),
+    ] {
+        let rig = rig();
+        trusted_dirs(&rig);
+        if version_folder {
+            rig.fs.set(
+                &helper_dir(),
+                Node::Dir {
+                    mode: 0o700,
+                    uid: UID,
+                },
+            );
+        }
+        // The link drops or times out on that look: nothing is known, so the
+        // host is neither "not installed" nor "cannot be used".
+        rig.fs.drop_looks(&at, 1);
+        assert_eq!(
+            rig.installer.status(&host()).await,
+            HelperStatus::Unavailable {
+                why: Unavailable::Unchecked,
+                offer: None,
+            },
+            "{at}"
+        );
+        rig.fs.drop_looks(&at, 1);
+        assert_eq!(
+            rig.installer.expected(&host()).await.unwrap_err(),
+            Unavailable::Unchecked,
+            "{at}"
+        );
+        rig.fs.drop_looks(&at, 1);
+        let (admitted, opens) = launch_gate(&rig).await;
+        // The gate refuses the launch and says the helper could not be checked.
+        let refused = admitted.expect_err("a launch went through");
+        assert!(refused.contains("could not be checked"), "{at}: {refused}");
+        assert_eq!(opens, 0);
+        // The next look answers: the server says what is there.
+        let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+            panic!("installed");
+        };
+        assert_eq!(why, Unavailable::NotInstalled, "{at}");
+        assert!(offer.is_some(), "{at}");
+    }
 }

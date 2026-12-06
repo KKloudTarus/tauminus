@@ -451,13 +451,15 @@ impl GuardBroker {
                 }
                 Ended::Blocked(why) => {
                     self.hub.run_ended(&host, task);
-                    let transient = matches!(why, Unavailable::NoLink | Unavailable::NoPolicy);
-                    if transient {
-                        let code = if why == Unavailable::NoLink {
-                            "no link"
-                        } else {
-                            "policy unavailable"
-                        };
+                    // A reason that may be gone at the next look waits and
+                    // tries again; only a confirmed one parks the host.
+                    let transient = match why {
+                        Unavailable::NoLink => Some("no link"),
+                        Unavailable::NoPolicy => Some("policy unavailable"),
+                        Unavailable::Unchecked => Some("the helper could not be checked"),
+                        _ => None,
+                    };
+                    if let Some(code) = transient {
                         self.hub
                             .set_state(&host, task, 0, BrokerState::Waiting(code));
                         Some(backoff(attempt, (self.deps.jitter)()))

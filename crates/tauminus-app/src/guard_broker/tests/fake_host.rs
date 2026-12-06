@@ -75,6 +75,9 @@ pub(super) struct FsState {
     pub(super) log: Option<Arc<Mutex<Vec<String>>>>,
     /// Runs once, the first time this path is looked at with `lstat`.
     pub(super) on_lstat: Option<(String, Box<dyn FnOnce() + Send>)>,
+    /// The looks (`lstat`, `list`) at a path that fail with a dropped link
+    /// before it answers again: the count left for each path.
+    pub(super) drop_looks: BTreeMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -91,6 +94,26 @@ impl FakeFs {
             },
         );
         fs
+    }
+
+    /// The next `times` looks at `path` fail as if the link dropped.
+    pub(super) fn drop_looks(&self, path: &str, times: usize) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drop_looks
+            .insert(path.to_owned(), times);
+    }
+
+    fn dropped(&self, path: &str) -> Result<(), FsError> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.drop_looks.get_mut(path) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                Err(FsError::Disconnected(path.to_owned()))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn set(&self, path: &str, node: Node) {
@@ -340,6 +363,7 @@ impl ProjectFs for FakeFs {
             if let Some(hook) = hook {
                 hook();
             }
+            self.dropped(path)?;
             self.node(path)
                 .map(|node| self.stat_of(path, &node))
                 .ok_or_else(|| FsError::NotFound(path.to_owned()))
@@ -348,6 +372,7 @@ impl ProjectFs for FakeFs {
 
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, FsError>> {
         Box::pin(async move {
+            self.dropped(dir)?;
             let state = self.state();
             if !state.nodes.contains_key(dir) {
                 return Err(FsError::NotFound(dir.to_owned()));

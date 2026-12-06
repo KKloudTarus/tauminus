@@ -67,6 +67,7 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
             Some(GuardActionView::Install),
         ),
         (Unavailable::NoExec, "no-exec", None),
+        (Unavailable::Unchecked, "unchecked", None),
     ] {
         let HelperStateView::Unavailable {
             code: got,
