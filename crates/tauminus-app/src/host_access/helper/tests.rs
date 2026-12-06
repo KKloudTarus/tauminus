@@ -5,10 +5,13 @@
 //! connection of `helper_host`: a host with a helper in its place, with none,
 //! and with one that is not this app's.
 
+use std::sync::Arc;
+
 use tauminus_domain::HostRef;
 use tauminus_domain::agent_journal::{HELPER_PROTOCOL, HELPER_VERSION, Position};
 
 use super::*;
+use crate::SshBroker;
 use crate::helper_host::{HelperHosts, helper_hosts};
 use crate::ports::{AgentEventSource, EntryKind, HelperLocator, TerminalEvent};
 
@@ -462,4 +465,110 @@ async fn the_journal_stream_ends_when_the_host_is_disabled() {
         "{:?}",
         refused.err()
     );
+}
+
+/// The broker's channel: the verified helper's `broker --socket <path>`, one
+/// channel, a socket named by digests of the device and the host.
+#[tokio::test]
+async fn the_broker_runs_the_verified_helper_with_a_socket_named_by_digests() {
+    use crate::guard_broker::BrokerTransport;
+    use sha2::Digest as _;
+    let digest =
+        |text: &str| crate::guard_broker::ports::hex(&sha2::Sha256::digest(text.as_bytes())[..8]);
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    let path = hosts.host.helper_path();
+    let broker = SshBroker::new(Arc::clone(&hosts.hosts), "device-a");
+    let feed = hosts.host.next_journal();
+    let mut stream = broker.open(&hosts.id).await.unwrap();
+    let commands = hosts.host.record(|s| s.journals.clone());
+    assert_eq!(commands.len(), 1);
+    let socket = format!(
+        "/home/dev/.local/state/tauminus/guard/{}-{}.sock",
+        digest("device-a"),
+        digest("web")
+    );
+    assert!(commands[0].contains(&path), "{}", commands[0]);
+    assert!(
+        commands[0].contains(&format!("'broker' '--socket' '{socket}'")),
+        "{}",
+        commands[0]
+    );
+    // The channel carries the helper's frames and ends with the link.
+    feed.send(TerminalEvent::Output(b"x".to_vec()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.events.recv().await,
+        Some(TerminalEvent::Output(_))
+    ));
+    // Another device gets another socket on the same host.
+    let other = SshBroker::new(Arc::clone(&hosts.hosts), "device-b");
+    let _second = hosts.host.next_journal();
+    drop(other.open(&hosts.id).await.unwrap());
+    let commands = hosts.host.record(|s| s.journals.clone());
+    assert!(commands[1].contains(&digest("device-b")), "{}", commands[1]);
+    assert!(!commands[1].contains(&digest("device-a")));
+    // Dropping the stream's terminator asks the helper to stop.
+    let before = hosts.host.record(|s| s.terminated);
+    drop(stream);
+    assert!(hosts.host.record(|s| s.terminated) > before);
+}
+
+/// No broker without a verified helper, or when it changed since it was
+/// verified, or when the host is not connected.
+#[tokio::test]
+async fn no_broker_channel_opens_without_a_verified_helper() {
+    use crate::guard_broker::{BrokerTransport, OpenError};
+    let hosts = helper_hosts("web").await;
+    let broker = SshBroker::new(Arc::clone(&hosts.hosts), "device-a");
+    assert_eq!(
+        broker.open(&hosts.id).await.err(),
+        Some(OpenError::NoHelper)
+    );
+    assert!(hosts.host.record(|s| s.journals.is_empty()));
+    hosts.host.install_helper();
+    // The "none" kept for the host is stale after an install: `forget` ends it.
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &reference(&hosts)).await,
+        None
+    );
+    HelperLocator::forget(&*hosts.hosts, &reference(&hosts));
+    assert!(
+        HelperLocator::path(&*hosts.hosts, &reference(&hosts))
+            .await
+            .is_some()
+    );
+    hosts.host.change_file(|m| m.mode = Some(0o775));
+    let _feed = hosts.host.next_journal();
+    assert_eq!(
+        broker.open(&hosts.id).await.err(),
+        Some(OpenError::NoHelper)
+    );
+    assert!(
+        hosts.host.record(|s| s.journals.is_empty()),
+        "it was not run"
+    );
+    hosts.host.drop_link();
+    assert_eq!(broker.open(&hosts.id).await.err(), Some(OpenError::NoLink));
+}
+
+/// The channel ends when the host is disabled, as the journal does.
+#[tokio::test]
+async fn the_broker_channel_is_ended_when_the_host_is_disabled() {
+    use crate::guard_broker::BrokerTransport;
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    let broker = SshBroker::new(Arc::clone(&hosts.hosts), "device-a");
+    let _feed = hosts.host.next_journal();
+    let _stream = broker.open(&hosts.id).await.unwrap();
+    assert_eq!(hosts.host.record(|s| s.terminated), 0);
+    hosts.hosts.connections.set_disabled(&hosts.id, true);
+    for _ in 0..1000 {
+        if hosts.host.record(|s| s.terminated) > 0 {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the channel was not ended");
 }

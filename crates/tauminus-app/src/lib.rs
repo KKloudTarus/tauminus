@@ -70,7 +70,7 @@ pub use forwards::{
 pub use git_changes::{
     CachedGitStatus, CommitResult, GitChanges, GitError, ProjectScopeFence, ScopeFenceGuard,
 };
-pub use host_access::{BookLogins, HostLoginError, LoginSource, Routed, SshHosts};
+pub use host_access::{BookLogins, HostLoginError, LoginSource, Routed, SshBroker, SshHosts};
 pub use hosts::{
     Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, PolicyMarks, Reading,
 };

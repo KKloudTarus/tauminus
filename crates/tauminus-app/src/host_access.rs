@@ -2947,6 +2947,7 @@ mod herdr_cli;
 mod herdr_scan;
 mod journal_scan;
 mod tmux_scan;
+pub use helper::SshBroker;
 pub(crate) use herdr_cli::{
     GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command, read_gate,
 };

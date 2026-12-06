@@ -548,6 +548,160 @@ impl Drop for SshJournal {
     }
 }
 
+/// The broker's exec channel over the saved hosts (ADR 0045, "When a broker
+/// runs"): the verified helper's `broker --socket <path>` on one channel with no
+/// PTY, stdin left open, which the helper reads for as long as it lives.
+///
+/// The socket is `<base>/tauminus/guard/<device>-<host>.sock`. `<base>` is
+/// `$XDG_RUNTIME_DIR` when the host's login sets it to an absolute path, else
+/// `<home>/.local/state`. `<device>` and `<host>` are the first 16 hex digits of
+/// the SHA-256 of this device's id and of the saved host's id, so two devices,
+/// or two saved hosts that reach one account, get separate sockets.
+pub struct SshBroker {
+    hosts: Arc<SshHosts>,
+    device: String,
+}
+
+impl SshBroker {
+    /// `device` is this desktop's stable id; only its digest reaches a host.
+    #[must_use]
+    pub fn new(hosts: Arc<SshHosts>, device: &str) -> Self {
+        Self {
+            hosts,
+            device: digest16(device),
+        }
+    }
+
+    /// The socket path for `host`, `None` when it would not be a plain path.
+    fn socket(&self, base: &str, host: &HostId) -> Option<String> {
+        let socket = format!(
+            "{}/tauminus/guard/{}-{}.sock",
+            base.trim_end_matches('/'),
+            self.device,
+            digest16(host.as_str())
+        );
+        is_plain_path(&socket).then_some(socket)
+    }
+}
+
+impl std::fmt::Debug for SshBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshBroker").finish_non_exhaustive()
+    }
+}
+
+/// The first 16 lower-case hex digits of the SHA-256 of `text`. O(n).
+fn digest16(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .take(8)
+        .fold(String::new(), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// Ends the channel when the host is disabled or its sign-in changes, and
+/// when the stream is dropped: the helper's stdin closes, so its broker denies
+/// every call and exits.
+struct BrokerEnd {
+    inner: Arc<dyn crate::ports::Terminator>,
+    watcher: tokio::task::AbortHandle,
+}
+
+impl crate::ports::Terminator for BrokerEnd {
+    fn terminate(&self) {
+        self.inner.terminate();
+    }
+
+    fn kill(&self) {
+        self.inner.kill();
+    }
+}
+
+impl Drop for BrokerEnd {
+    fn drop(&mut self) {
+        self.watcher.abort();
+        self.inner.terminate();
+    }
+}
+
+impl crate::guard_broker::BrokerTransport for SshBroker {
+    fn open<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> BoxFuture<'a, Result<TerminalStream, crate::guard_broker::OpenError>> {
+        use crate::guard_broker::OpenError;
+        Box::pin(async move {
+            let at = HostRef::Saved(host.clone());
+            let link = self
+                .hosts
+                .agent_link(&at)
+                .await
+                .map_err(|_| OpenError::NoLink)?;
+            let found = self
+                .hosts
+                .verified_helper(&link)
+                .await
+                .ok_or(OpenError::NoHelper)?;
+            // The file is looked at again right before it is run.
+            if !self.hosts.still_the_same(&link, &found).await {
+                return Err(OpenError::NoHelper);
+            }
+            let channels = self.hosts.exec_channels(&link.host, &link.connection);
+            let (_sftp, env) =
+                tokio::time::timeout(PROBE_TIMEOUT, snapshot_env(&channels, &link.connection))
+                    .await
+                    .map_err(|_| OpenError::Failed("the host did not answer in time"))?
+                    .map_err(|_| OpenError::Failed("the host's state paths could not be read"))?;
+            let base = match env.runtime_dir.as_deref() {
+                Some(dir) if dir.starts_with('/') => dir.to_owned(),
+                _ => format!("{}/.local/state", found.home.trim_end_matches('/')),
+            };
+            let socket = self
+                .socket(&base, host)
+                .ok_or(OpenError::Failed("the socket path is not a plain path"))?;
+            let command = super::remote_command(&ExecRequest::new(vec![
+                found.path,
+                "broker".to_owned(),
+                "--socket".to_owned(),
+                socket,
+            ]))
+            .map_err(|_| OpenError::Failed("the command could not be built"))?;
+            let mut stream =
+                tokio::time::timeout(PROBE_TIMEOUT, link.connection.open_stdout_control(&command))
+                    .await
+                    .map_err(|_| OpenError::Failed("the guard channel did not open in time"))?
+                    .map_err(|_| OpenError::Failed("the guard channel could not be opened"))?;
+            // Raced against the host being disabled and its sign-in changing,
+            // as the journal stream is.
+            let inner: Arc<dyn crate::ports::Terminator> = Arc::from(stream.terminator);
+            let ended = Arc::clone(&inner);
+            let revoked = link.revoked();
+            let signed = link.sign_in.clone();
+            let watcher = tokio::spawn(async move {
+                tokio::select! {
+                    () = revoked => {}
+                    () = async {
+                        match signed {
+                            Some(key) => key.sign_in_changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
+                }
+                ended.terminate();
+            });
+            stream.terminator = Box::new(BrokerEnd {
+                inner,
+                watcher: watcher.abort_handle(),
+            });
+            Ok(stream)
+        })
+    }
+}
+
 impl HelperLocator for SshHosts {
     fn path<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
