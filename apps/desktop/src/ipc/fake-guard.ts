@@ -1,0 +1,359 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// An in-memory guard for the e2e build and the unit tests. It keeps the rules
+// of the backend that the view depends on: nothing is written to a host before
+// the consent is recorded and only an install the user confirmed writes, an
+// install is refused when what the user saw is not what would be installed, an
+// upload whose checksum differs is removed and reported, a Windows host is
+// unavailable with its reason, a call is delivered once to each listener, a
+// reply is refused for a call that ended, for another revision or for another
+// run, a policy change withdraws every held call, and a closed channel does
+// too and replays nothing.
+
+import type { ErrorCode } from "./bindings.ts";
+import {
+  type ApprovalView,
+  type GuardApprovalEventView,
+  type GuardClient,
+  type GuardHelperStatusView,
+  type GuardInstallResultView,
+  type GuardReplyView,
+  type InstallOfferView,
+  type InstallRequestView,
+  approvalId,
+} from "./guard.ts";
+import { SessionCommandError } from "./sessions.ts";
+
+/** Subscriptions at once, as the backend caps them. */
+export const MAX_STREAMS = 8;
+/** Calls held at once on one host, as the broker caps them. */
+export const MAX_HELD = 16;
+
+export const VERSION = "0.5.0";
+export const SHA256 = "ab".repeat(32);
+const HOME = "/home/dev";
+
+/** What a Windows host says: agents are unavailable on a guarded host, and why. */
+export const WINDOWS_REASON =
+  "Agents are unavailable on a guarded Windows host: the guard helper has no Windows build.";
+
+function outcome(
+  kind: string,
+  message: string,
+  installed = false,
+): Promise<GuardInstallResultView> {
+  return Promise.resolve({ installed, kind, message });
+}
+
+function failure(code: ErrorCode, message: string): SessionCommandError {
+  return new SessionCommandError({ code, message });
+}
+
+/** The yes the backend records before the first byte reaches a host. */
+export interface FakeConsent {
+  readonly hostId: string;
+  readonly version: string;
+  readonly sha256: string;
+  readonly account: string;
+  readonly path: string;
+}
+
+interface HostState {
+  windows: boolean;
+  noExec: boolean;
+  /** An older version is on the host. */
+  older: string | null;
+  installed: boolean;
+  /** The host name to type, when the guard is on for the host. */
+  confirmName: string | null;
+  policyRevision: number;
+  /** The broker's channel is live. */
+  live: boolean;
+  /** The channel run: a new number for each channel. */
+  run: number;
+  nextId: number;
+  held: Map<string, ApprovalView>;
+}
+
+export class FakeGuard implements GuardClient {
+  readonly #hosts = new Map<string, HostState>();
+  readonly #listeners = new Set<(event: GuardApprovalEventView) => void>();
+  #runs = 0;
+  #corrupt = false;
+  /** The consent of every install, in order. */
+  readonly consents: FakeConsent[] = [];
+  /** The helper files written on hosts: the host id of each, in order. */
+  readonly written: string[] = [];
+  /** Every reply the backend accepted. */
+  readonly answers: GuardReplyView[] = [];
+  /** Whether `consents` had the install's record when its file was written. */
+  readonly consentedBeforeWrite: boolean[] = [];
+
+  reset(): void {
+    this.#hosts.clear();
+    this.#listeners.clear();
+    this.#runs = 0;
+    this.#corrupt = false;
+    this.consents.length = 0;
+    this.written.length = 0;
+    this.answers.length = 0;
+    this.consentedBeforeWrite.length = 0;
+  }
+
+  #host(hostId: string): HostState {
+    let state = this.#hosts.get(hostId);
+    if (!state) {
+      state = {
+        windows: false,
+        noExec: false,
+        older: null,
+        installed: false,
+        confirmName: null,
+        policyRevision: 1,
+        live: false,
+        run: 0,
+        nextId: 0,
+        held: new Map(),
+      };
+      this.#hosts.set(hostId, state);
+    }
+    return state;
+  }
+
+  // -- controls of the test --
+
+  /** The host runs Windows, or its home folder does not allow running programs. */
+  setHost(
+    hostId: string,
+    patch: Partial<Pick<HostState, "windows" | "noExec" | "older" | "confirmName">>,
+  ): void {
+    Object.assign(this.#host(hostId), patch);
+  }
+
+  /** The next upload reads back as another file. */
+  corruptNextUpload(): void {
+    this.#corrupt = true;
+  }
+
+  /** A broker starts a new channel on `hostId`, with the helper installed. */
+  startBroker(hostId: string): void {
+    const state = this.#host(hostId);
+    if (!state.installed) throw new Error("no helper on this host");
+    state.live = true;
+    state.run = ++this.#runs;
+    state.nextId = 0;
+  }
+
+  /** A call needs the user. Throws unless the broker is live: nothing is held without one. */
+  hold(
+    hostId: string,
+    call: { agent: string; cwd: string; command: string; session?: string | null },
+  ): ApprovalView {
+    const state = this.#host(hostId);
+    if (!state.live) throw new Error("the broker is not live: the call is denied");
+    if (state.held.size >= MAX_HELD) throw new Error("16 calls already wait for the user");
+    state.nextId += 1;
+    const approval: ApprovalView = {
+      hostId,
+      run: String(state.run),
+      id: String(state.nextId),
+      revision: String(state.policyRevision),
+      agent: call.agent,
+      session: call.session ?? null,
+      cwd: call.cwd,
+      command: call.command,
+      findings: [{ rule: "recursive-delete", command: call.command }],
+    };
+    state.held.set(approval.id, approval);
+    this.#emit({ kind: "request", approval });
+    return approval;
+  }
+
+  /** The host's policy changed: every held call is denied, and the agent asks again. */
+  changePolicy(hostId: string): void {
+    const state = this.#host(hostId);
+    state.policyRevision += 1;
+    this.#withdrawAll(hostId, state, "policy changed, ask again");
+  }
+
+  /** The channel closed: every held call is denied, and nothing replays. */
+  loseLink(hostId: string): void {
+    const state = this.#host(hostId);
+    state.live = false;
+    this.#withdrawAll(hostId, state, "guard link lost");
+    state.run = 0;
+  }
+
+  /** The backend dropped every subscription because the view fell behind. */
+  dropListeners(): void {
+    const listeners = [...this.#listeners];
+    this.#listeners.clear();
+    for (const listener of listeners) listener({ kind: "closed" });
+  }
+
+  #withdrawAll(hostId: string, state: HostState, reason: string): void {
+    for (const approval of state.held.values()) {
+      this.#emit({ kind: "withdrawn", hostId, run: approval.run, id: approval.id, reason });
+    }
+    state.held.clear();
+  }
+
+  #emit(event: GuardApprovalEventView): void {
+    for (const listener of this.#listeners) listener(event);
+  }
+
+  // -- the client --
+
+  #offer(state: HostState): InstallOfferView {
+    const path = `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
+    return {
+      version: VERSION,
+      sha256: SHA256,
+      size: 2_000_000,
+      account: "1000",
+      path,
+      steps: [
+        `mkdir ${HOME}/.local/share/tauminus/guard/${VERSION} (when missing)`,
+        `put ${path}.partial-0 2000000 sha256:${SHA256}`,
+        `rename ${path}.partial-0 ${path}`,
+        `${path} version`,
+      ],
+      confirmName: state.confirmName,
+      policyRevision: String(state.policyRevision),
+      update: state.older !== null,
+    };
+  }
+
+  helperStatus(hostId: string): Promise<GuardHelperStatusView> {
+    const state = this.#host(hostId);
+    const broker = state.live ? ({ state: "live" } as const) : ({ state: "none" } as const);
+    if (state.windows) {
+      return Promise.resolve({
+        hostId,
+        broker,
+        helper: {
+          state: "unavailable",
+          code: "windows-host",
+          reason: WINDOWS_REASON,
+          action: null,
+          offer: null,
+        },
+      });
+    }
+    if (state.installed) {
+      return Promise.resolve({
+        hostId,
+        broker,
+        helper: {
+          state: "installed",
+          version: VERSION,
+          path: `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus-guard`,
+        },
+      });
+    }
+    const older = state.older;
+    return Promise.resolve({
+      hostId,
+      broker,
+      helper: {
+        state: "unavailable",
+        code: older === null ? "not-installed" : "too-old",
+        reason:
+          older === null
+            ? "The guard helper is not installed on this host. Install it to use agents here."
+            : `This app needs guard helper ${VERSION}; the host has ${older}. Update the helper to use agents here.`,
+        action: older === null ? "install" : "update",
+        offer: this.#offer(state),
+      },
+    });
+  }
+
+  installHelper(request: InstallRequestView): Promise<GuardInstallResultView> {
+    const state = this.#host(request.hostId);
+    if (state.windows) return outcome("rejected", WINDOWS_REASON);
+    const offer = this.#offer(state);
+    if (
+      request.version !== offer.version ||
+      request.sha256 !== offer.sha256 ||
+      request.account !== offer.account ||
+      request.path !== offer.path ||
+      request.policyRevision !== offer.policyRevision
+    ) {
+      return outcome("rejected", "What you confirmed no longer matches. Review the install again.");
+    }
+    if (state.confirmName !== null && request.confirmName !== state.confirmName) {
+      return outcome("rejected", "The host name you typed does not match.");
+    }
+    // The consent is recorded before the first byte is written.
+    this.consents.push({
+      hostId: request.hostId,
+      version: request.version,
+      sha256: request.sha256,
+      account: request.account,
+      path: request.path,
+    });
+    this.consentedBeforeWrite.push(this.consents.length > 0);
+    if (this.#corrupt) {
+      // Written, read back as another file, removed.
+      this.#corrupt = false;
+      return outcome(
+        "corrupted",
+        "The upload was corrupted: the file on the host differs from the helper in this app. It was removed.",
+      );
+    }
+    if (state.noExec) {
+      return outcome(
+        "noExec",
+        "Agents are unavailable on this guarded host: its home folder does not allow running programs (noexec). A sudo-free install has nowhere else to go.",
+      );
+    }
+    this.written.push(request.hostId);
+    state.installed = true;
+    return outcome("installed", `Guard helper ${VERSION} is installed.`, true);
+  }
+
+  reply(reply: GuardReplyView): Promise<void> {
+    const state = this.#host(reply.hostId);
+    const approval = state.held.get(reply.id);
+    if (!state.live || String(state.run) !== reply.run || !approval) {
+      return Promise.reject(
+        failure("not_found", "That call has ended. The agent has to ask again."),
+      );
+    }
+    if (approval.revision !== reply.revision) {
+      return Promise.reject(
+        failure("not_allowed", "The policy changed. The agent has to ask again."),
+      );
+    }
+    state.held.delete(reply.id);
+    this.answers.push(reply);
+    // The other windows' dialogs close.
+    this.#emit({
+      kind: "withdrawn",
+      hostId: reply.hostId,
+      run: reply.run,
+      id: reply.id,
+      reason: "answered",
+    });
+    return Promise.resolve();
+  }
+
+  approvals(onEvent: (event: GuardApprovalEventView) => void): Promise<() => void> {
+    if (this.#listeners.size >= MAX_STREAMS) {
+      return Promise.reject(failure("limit_reached", "Too many approval subscriptions"));
+    }
+    // What waits now, once, in the order of the ids.
+    const waiting = new Map<string, ApprovalView>();
+    for (const state of this.#hosts.values()) {
+      for (const approval of state.held.values()) waiting.set(approvalId(approval), approval);
+    }
+    for (const approval of waiting.values()) onEvent({ kind: "request", approval });
+    this.#listeners.add(onEvent);
+    return Promise.resolve(() => {
+      this.#listeners.delete(onEvent);
+    });
+  }
+}
+
+export const fakeGuard = new FakeGuard();
