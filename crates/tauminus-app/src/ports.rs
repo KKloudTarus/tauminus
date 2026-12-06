@@ -971,6 +971,21 @@ pub trait MoshClient: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<TerminalStream, LaunchError>>;
 }
 
+/// Only this timeout guarantees that the import cannot publish.
+#[derive(Debug, thiserror::Error)]
+#[error("the import deadline expired before publication")]
+pub struct ImportExpired;
+
+impl ImportExpired {
+    pub fn error() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, Self)
+    }
+
+    pub fn matches(error: &std::io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+    }
+}
+
 /// The last time a host import may start its file rename. An admitted
 /// rename still running at that instant signals its caller to stop waiting.
 #[derive(Clone, Debug)]
@@ -1019,7 +1034,7 @@ pub trait HostStore: Send + Sync + 'static {
         Box::pin(async move {
             tokio::time::timeout_at(deadline.at, self.save(inventory, read))
                 .await
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+                .map_err(|_| ImportExpired::error())?
         })
     }
     /// A fresh, unguessable id for a new host or group.

@@ -54,8 +54,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rand::TryRng;
 use tauminus_app::ports::{
-    BoxFuture, HostStore, ImportDeadline, ProjectStore, SnippetStore, StoreError, StoreVersion,
-    TriggerStore, TrustStore,
+    BoxFuture, HostStore, ImportDeadline, ImportExpired, ProjectStore, SnippetStore, StoreError,
+    StoreVersion, TriggerStore, TrustStore,
 };
 use tauminus_app::trust::Approvals;
 use tauminus_domain::{Inventory, Library, ProjectList};
@@ -273,7 +273,7 @@ impl JsonFile {
                     until.finalizing.notify_one();
                     work.await
                 } else {
-                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+                    Err(ImportExpired::error().into())
                 }
             }
         }
@@ -488,11 +488,6 @@ impl JsonHostStore {
         let notice = Arc::clone(&self.notice);
         let fail = Arc::clone(&self.fail_host_write);
         let now = Arc::clone(&self.clock);
-        let has_report = notice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unstored
-            .is_some();
         Box::pin(async move {
             // The file is about to lose the settings an older version held:
             // what the notice still needs goes beside it first, under the
@@ -502,26 +497,26 @@ impl JsonHostStore {
             // one beside the file is written, and the process carries it on.
             // The file it was saved with does not matter, so a host write
             // that then fails leaves a report that any process finds.
-            let before: Option<Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>> = has_report
-                .then(|| {
-                    Arc::new(move || {
-                        let mut notice = notice.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(kept) = read_notice_sidecar(&sidecar, now()) {
-                            notice.adopt_if_newer(&kept);
-                        }
-                        if let Some(report) = &notice.unstored {
-                            write_notice_sidecar(&sidecar, report)?;
-                        }
-                        drop(notice);
-                        if fail.swap(false, Ordering::SeqCst) {
-                            return Err(std::io::Error::other(
-                                "the host file could not be written",
-                            ));
-                        }
-                        Ok(())
-                    }) as Arc<_>
-                });
-            self.file.save_at(bytes, read, before, deadline).await
+            // Look up the pending migration notice inside the timed blocking
+            // worker. A previous writer may still hold it across sidecar I/O.
+            let before: Arc<dyn Fn() -> std::io::Result<()> + Send + Sync> = Arc::new(move || {
+                let mut notice = notice.lock().unwrap_or_else(PoisonError::into_inner);
+                if notice.unstored.is_none() {
+                    return Ok(());
+                }
+                if let Some(kept) = read_notice_sidecar(&sidecar, now()) {
+                    notice.adopt_if_newer(&kept);
+                }
+                if let Some(report) = &notice.unstored {
+                    write_notice_sidecar(&sidecar, report)?;
+                }
+                drop(notice);
+                if fail.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::other("the host file could not be written"));
+                }
+                Ok(())
+            });
+            self.file.save_at(bytes, read, Some(before), deadline).await
         })
     }
 }
@@ -900,7 +895,7 @@ fn replace_if(
         .commit
         .is_some_and(|(until, _, _)| tokio::time::Instant::now() >= until)
     {
-        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        return Err(ImportExpired::error().into());
     }
     if let Some(expected) = check.expected
         && read_with(path, check.strict)?.as_deref().map(fingerprint) != expected
@@ -1008,7 +1003,7 @@ fn write_atomic_by(
         drop(file);
         if let Some((until, admission, admitted)) = commit {
             if tokio::time::Instant::now() >= until || admission.swap(true, Ordering::SeqCst) {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                return Err(ImportExpired::error());
             }
             admitted.run();
         }

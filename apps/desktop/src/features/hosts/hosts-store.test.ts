@@ -28,6 +28,45 @@ describe("HostsStore", () => {
     expect(store.groupName(store.getSnapshot().view.hosts[0]!)).toBe("");
   });
 
+  it.each(["save", "delete"])(
+    "keeps a later %s when a finalizing import settles",
+    async (mutation) => {
+      const client = fakeHosts();
+      const existing = (await client.saveHost({ label: "existing", address: "existing.test" }))
+        .hosts[0]!;
+      let committed!: () => void;
+      const written = new Promise<void>((done) => {
+        committed = done;
+      });
+      let release!: () => void;
+      const held = new Promise<void>((done) => {
+        release = done;
+      });
+      const store = new HostsStore({
+        ...client,
+        async importSshConfig(token, chosen, finalizing) {
+          finalizing?.();
+          const stale = await client.importSshConfig(token, chosen);
+          committed();
+          await held;
+          return stale;
+        },
+      });
+      await store.load();
+      const preview = await store.sshConfigPreview();
+      const selected = preview.hosts.findIndex((h) => h.state.kind === "new");
+      const saving = store.importSshConfig(preview.token, [selected]);
+      await written;
+      if (mutation === "save") await store.saveHost({ label: "later", address: "later.test" });
+      else await store.deleteHost(existing.id);
+      release();
+      await saving;
+      expect(store.getSnapshot().view).toEqual(await client.list());
+      expect(store.getSnapshot().sshImport?.kind).toBe("complete");
+      expect(store.getSnapshot().notice).toContain("Imported 1 host");
+    },
+  );
+
   it("keeps the old list when a save fails", async () => {
     const client: HostsClient = {
       ...fakeHosts(),

@@ -1377,6 +1377,58 @@ async fn timed_host_import_cannot_publish_after_the_writer_lock_is_released() {
     assert!(!path.exists());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_import_can_retry_while_the_first_writer_holds_the_migration_notice() {
+    let dir = Dir::new();
+    let path = dir.0.join("hosts.json");
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let reached = Mutex::new(Some(reached));
+    let (release, hold) = std::sync::mpsc::channel();
+    let hold = Mutex::new(hold);
+    let store = JsonHostStore::new(path.clone()).with_clock(move || {
+        if let Some(reached) = reached.lock().unwrap().take() {
+            let _ = reached.send(());
+            hold.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
+        42
+    });
+    store.notice.lock().unwrap().unstored = Some(TmuxReport {
+        identity: "migration".into(),
+        generation: 42,
+        items: Vec::new(),
+    });
+    let write = |store: JsonHostStore| {
+        tokio::spawn(async move {
+            store
+                .save_by(
+                    &rich(),
+                    StoreVersion(None),
+                    (tokio::time::Instant::now() + std::time::Duration::from_millis(250)).into(),
+                )
+                .await
+        })
+    };
+    let first = write(store.clone());
+    ready.await.unwrap();
+    let first_result = first.await.unwrap();
+    assert!(matches!(first_result, Err(StoreError::Io(e)) if ImportExpired::matches(&e)));
+    {
+        let attempt = write(store);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(StoreError::Io(e)) if ImportExpired::matches(&e)));
+    }
+    assert!(!path.exists());
+    release.send(()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert!(!path.exists());
+}
+
 #[tokio::test]
 async fn an_admitted_rename_signals_finalizing_then_reports_its_actual_result() {
     for fail in [false, true] {

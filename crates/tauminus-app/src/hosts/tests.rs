@@ -10,6 +10,8 @@ use super::*;
 
 #[derive(Default)]
 struct MemoryStore {
+    write_timeout: AtomicBool,
+    timeout_after_write: AtomicBool,
     saved: StdMutex<Option<Inventory>>,
     fail: AtomicBool,
     /// The next save reports that another window changed the list.
@@ -41,7 +43,15 @@ impl HostStore for MemoryStore {
             if self.conflict.swap(false, Ordering::Relaxed) {
                 return Err(StoreError::Conflict);
             }
+            if self.write_timeout.load(Ordering::Relaxed)
+                && !self.timeout_after_write.load(Ordering::Relaxed)
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
             *self.saved.lock().unwrap() = Some(inventory.clone());
+            if self.write_timeout.load(Ordering::Relaxed) {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
             Ok(StoreVersion(None))
         })
     }
@@ -1489,6 +1499,33 @@ async fn a_config_import_past_its_deadline_saves_nothing() {
 
     assert!(store.saved.lock().unwrap().is_none());
     assert_eq!(book.snapshot().await, Inventory::default());
+}
+
+#[tokio::test]
+async fn import_reconciles_a_filesystem_timeout_with_the_actual_file() {
+    for landed in [false, true] {
+        let (store, book) = book().await;
+        store.write_timeout.store(true, Ordering::Relaxed);
+        store.timeout_after_write.store(landed, Ordering::Relaxed);
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![reached("db", "user", "db.internal", 22)],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+        if landed {
+            let (report, inventory) = result.unwrap();
+            assert_eq!(report.added.len(), 1);
+            assert_eq!(book.snapshot().await, inventory);
+            assert_eq!(store.saved.lock().unwrap().as_ref(), Some(&inventory));
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("reloaded"), "{message}");
+            assert!(!message.contains("nothing was saved"), "{message}");
+            assert_eq!(book.snapshot().await, Inventory::default());
+        }
+    }
 }
 
 #[tokio::test]

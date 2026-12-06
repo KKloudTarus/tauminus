@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::link_settings::LinkSettingsSource;
 use crate::ports::{
-    ConfigHost, HostStore, ImportDeadline, SshConfigSource, StoreError, StoreVersion,
+    ConfigHost, HostStore, ImportDeadline, ImportExpired, SshConfigSource, StoreError, StoreVersion,
 };
 
 #[derive(Debug, Error)]
@@ -579,6 +579,7 @@ impl HostBook {
         if at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err(HostBookError::TimedOut);
         }
+        let finalizing = deadline.as_ref().map(|d| Arc::clone(&d.finalizing));
         let save = match deadline {
             Some(until) => self.store.save_by(&next, self.version(), until),
             None => self.store.save(&next, self.version()),
@@ -596,10 +597,39 @@ impl HostBook {
                 }
                 return Err(StoreError::Conflict.into());
             }
+            Err(StoreError::Io(error)) if ImportExpired::matches(&error) => {
+                return Err(HostBookError::TimedOut);
+            }
             Err(StoreError::Io(error))
                 if at.is_some() && error.kind() == std::io::ErrorKind::TimedOut =>
             {
-                return Err(HostBookError::TimedOut);
+                // A filesystem timeout can be a lost acknowledgement of a
+                // successful rename. Reconcile the actual list and version.
+                let before = current.clone();
+                let reconciled = {
+                    let check = self.reload(&mut current);
+                    tokio::pin!(check);
+                    let until = at.expect("timed import");
+                    tokio::select! {
+                        biased;
+                        result = &mut check => result,
+                        () = tokio::time::sleep_until(until) => {
+                            finalizing.expect("timed import").notify_one();
+                            check.await
+                        }
+                    }
+                };
+                reconciled.map_err(|why| {
+                    StoreError::Io(std::io::Error::other(format!(
+                        "the import write timed out and its outcome could not be verified: {why}"
+                    )))
+                })?;
+                if *current == next {
+                    return Ok((before, next));
+                }
+                return Err(StoreError::Io(std::io::Error::other(format!(
+                    "the import write timed out; the saved host list was reloaded and does not match the requested change: {error}"
+                ))).into());
             }
             Err(e) => return Err(e.into()),
         };

@@ -286,10 +286,14 @@ export class HostsStore {
         onFinalizing?.();
       });
       if (finalizing) {
-        this.#setView(done.result.view, {
+        // The committed snapshot can precede another mutation already shown
+        // in this window. Keep the complete report and read today's list.
+        this.#set({
+          ...this.#state,
           sshImport: { kind: "complete", done, count: chosen.length },
           notice: importNotice(done.result, "~/.ssh/config"),
         });
+        await this.load();
       } else {
         this.#setView(done.result.view);
       }
