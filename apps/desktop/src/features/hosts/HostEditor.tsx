@@ -201,6 +201,28 @@ export function groupPaths(groups: readonly GroupView[]): { id: string; path: st
     .toSorted((a, b) => a.path.localeCompare(b.path));
 }
 
+/** Nearest group providing each connection field in the currently selected ancestry. */
+function inheritedConnection(groups: readonly GroupView[], groupId: string) {
+  const byId = new Map(groups.map((group) => [group.id, group]));
+  const seen = new Set<string>();
+  const inherited: Partial<
+    Record<"user" | "port" | "jumps" | "identityFiles" | "identityAgent", string>
+  > = {};
+  let group = byId.get(groupId);
+  while (group && !seen.has(group.id)) {
+    seen.add(group.id);
+    for (const key of ["user", "port", "jumps", "identityFiles", "identityAgent"] as const) {
+      const value = group.settings[key];
+      if (inherited[key] === undefined && value != null) {
+        inherited[key] =
+          `Inherited from ${group.name}: ${Array.isArray(value) ? value.join(", ") || "None" : value}`;
+      }
+    }
+    group = group.parent ? byId.get(group.parent) : undefined;
+  }
+  return inherited;
+}
+
 /** A group and everything below it, which cannot become its parent. */
 function descendants(groups: readonly GroupView[], id: string): Set<string> {
   const found = new Set([id]);
@@ -299,6 +321,7 @@ export function HostForm({
   const [user, setUser] = useState(host?.settings.user ?? "");
   const [portText, setPortText] = useState(host?.settings.port?.toString() ?? "");
   const [group, setGroup] = useState(host?.group ?? "");
+  const inherited = inheritedConnection(view.groups, group);
   const [tags, setTags] = useState(host?.tags.join(", ") ?? "");
   const [jumps, setJumps] = useState(host?.settings.jumps?.join(", ") ?? "");
   const [direct, setDirect] = useState(host?.settings.jumps?.length === 0);
@@ -312,11 +335,14 @@ export function HostForm({
   const [startup, setStartup] = useState<readonly string[]>(() => host?.startup ?? []);
   const [error, setError] = useState<string | undefined>();
   const [saving, setSaving] = useState(false);
+  const [portError, setPortError] = useState(false);
+  const portId = useId();
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (port(portText) === null) {
-      setError("Port must be a whole number");
+    const number = port(portText);
+    if (number === null || (number !== undefined && (number < 1 || number > 65535))) {
+      setPortError(true);
       return;
     }
     const forwards = rulesToSave(rules);
@@ -433,16 +459,28 @@ export function HostForm({
               spellCheck={false}
               className={FIELD}
             />
+            {!user.trim() && inherited.user && <small>{inherited.user}</small>}
           </Field>
         )}
         <Field label="Port">
           <input
             value={portText}
-            onChange={(e) => setPortText(e.target.value)}
+            onChange={(e) => {
+              setPortText(e.target.value);
+              setPortError(false);
+            }}
             inputMode="numeric"
-            placeholder="22"
+            aria-invalid={portError || undefined}
+            aria-describedby={portError ? portId : undefined}
+            placeholder={protocol === "telnet" ? "23" : "22"}
             className={FIELD}
           />
+          {!portText.trim() && inherited.port && <small>{inherited.port}</small>}
+          {portError && (
+            <span id={portId} role="alert" className="block text-error">
+              Port must be 1 to 65535
+            </span>
+          )}
         </Field>
       </div>
       <Field label="Group">
@@ -474,6 +512,7 @@ export function HostForm({
               spellCheck={false}
               className={`${FIELD} font-mono`}
             />
+            {!jumps.trim() && !direct && inherited.jumps && <small>{inherited.jumps}</small>}
           </Field>
           <label className="mb-3 flex items-center gap-2">
             <input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} />
@@ -493,6 +532,9 @@ export function HostForm({
               spellCheck={false}
               className={`${FIELD} font-mono`}
             />
+            {!identityFiles.trim() && inherited.identityFiles && (
+              <small>{inherited.identityFiles}</small>
+            )}
           </Field>
           <Field label="Agent socket (IdentityAgent; blank inherits, else the default agent; none turns it off)">
             <input
@@ -502,6 +544,9 @@ export function HostForm({
               spellCheck={false}
               className={`${FIELD} font-mono`}
             />
+            {!identityAgent.trim() && inherited.identityAgent && (
+              <small>{inherited.identityAgent}</small>
+            )}
           </Field>
           <IdentityField value={identity} onChange={setIdentity} identities={identities} />
           <SessionFields

@@ -226,6 +226,36 @@ describe("Terminal settings in the dialog", () => {
     expect(app.workspace.activeTab).toBe(active);
   });
 
+  it("shows the nearest inherited connection values and keeps overrides when moving a host", async () => {
+    const { app, web } = await start(async () => {});
+    await app.hosts.saveGroup({ name: "Parent", settings: { user: "operator", port: 2222 } });
+    const parent = app.hosts.getSnapshot().view.groups[0]!;
+    await app.hosts.saveGroup({ name: "Child", parent: parent.id, settings: { port: 2022 } });
+    const child = app.hosts.getSnapshot().view.groups.find((g) => g.name === "Child")!;
+    await app.hosts.saveHost({ id: web, label: "web", address: "web.test", group: child.id });
+    app.openHostTools(web, true);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    await expect.element(dialog.getByText("Inherited from Parent: operator")).toBeVisible();
+    await expect.element(dialog.getByText("Inherited from Child: 2022")).toBeVisible();
+    const port = dialog.getByRole("textbox", { name: /^Port/u });
+    await port.fill("65536");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.element(port).toHaveAttribute("aria-invalid", "true");
+    await expect.element(dialog.getByText("Port must be 1 to 65535")).toBeVisible();
+    expect(
+      app.hosts.getSnapshot().view.hosts.find((h) => h.id === web)?.settings.port ?? null,
+    ).toBeNull();
+    await port.fill("3022");
+    await dialog.getByRole("combobox", { name: "Group", exact: true }).selectOptions(parent.id);
+    await expect.element(port).toHaveValue("3022");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.element(dialog.getByRole("button", { name: "Edit host" })).toBeVisible();
+    expect(app.hosts.getSnapshot().view.hosts.find((h) => h.id === web)).toMatchObject({
+      group: parent.id,
+      settings: { port: 3022 },
+    });
+  });
+
   it("opens no editor for a host that is not saved", async () => {
     const { app } = await start(async () => {});
     const before = app.getState().sidebar;
