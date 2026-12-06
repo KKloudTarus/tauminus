@@ -570,6 +570,18 @@ struct Consumer {
     follower: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl Drop for Consumer {
+    /// A reader that is aborted (its host removed) takes its follower with it
+    /// instead of leaving it to drain what was buffered. What the use case applies
+    /// does not depend on this: a follower that a newer one replaced is dropped
+    /// there by its identity.
+    fn drop(&mut self) {
+        if let Some(follower) = self.follower.take() {
+            follower.abort();
+        }
+    }
+}
+
 impl Announcing {
     fn new(
         inner: Arc<dyn AgentEventSource>,

@@ -582,6 +582,11 @@ struct Book {
     /// an older one that stops after a newer one began leaves it alone.
     journals: HashMap<HostRef, u64>,
     followers: u64,
+    /// The link watcher that is the current one of each host, and how many were
+    /// made: what a watcher that a removed and re-added host replaced does is
+    /// dropped.
+    watchers: HashMap<HostRef, u64>,
+    watcher_count: u64,
 }
 
 impl Book {
@@ -745,6 +750,10 @@ pub struct AgentSessions {
     runtime: Arc<dyn AgentRuntime>,
     sessions: Arc<SessionManager>,
     clock: Arc<dyn Fn() -> HostTime + Send + Sync>,
+    /// The numbers of the process reports, for every poller of every host: one
+    /// source, strictly increasing, so a poller that replaces another does not
+    /// start again from one under the numbers the rows already took.
+    process_seq: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for AgentSessions {
@@ -767,6 +776,7 @@ impl AgentSessions {
             runtime,
             sessions,
             clock: Arc::new(clock),
+            process_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1208,7 +1218,31 @@ impl AgentSessions {
     /// section). A gap or a restart only marks records stale and is taken
     /// whatever the link.
     pub fn journal(&self, host: &HostRef, item: JournalItem) {
-        let mut book = self.book();
+        let book = self.book();
+        self.journal_in(book, host, item);
+    }
+
+    /// As [`Self::journal`], for an item that follower `follower` (see
+    /// [`Self::install_follower`]) took off its channel. Whatever the item is (a
+    /// line, a gap, a restart, a caught-up mark), it is applied only if that follower
+    /// is the host's current one, which is checked under the lock that applies it. A
+    /// follower that a newer one replaced (its reader was aborted, the host removed
+    /// and added again) and that still drains what was buffered is a no-op for
+    /// rows, stale marks and baselines.
+    pub fn journal_from(&self, host: &HostRef, follower: u64, item: JournalItem) {
+        let book = self.book();
+        if book.journals.get(host) != Some(&follower) {
+            return;
+        }
+        self.journal_in(book, host, item);
+    }
+
+    fn journal_in(
+        &self,
+        mut book: std::sync::MutexGuard<'_, Book>,
+        host: &HostRef,
+        item: JournalItem,
+    ) {
         match item {
             JournalItem::Evidence {
                 agent,
@@ -1434,26 +1468,31 @@ impl AgentSessions {
     ///
     /// The caller starts one for a host whose helper was verified and plans the
     /// launch's hook only there. Where no helper is verified, none runs.
+    /// Makes a new follower the current one of `host` and says on its rows that
+    /// hooks are tracked: the identity of everything that follower delivers. The
+    /// follower before it is not current any more, and what it delivers is dropped.
+    pub fn install_follower(&self, host: &HostRef) -> u64 {
+        let mut book = self.book();
+        book.followers += 1;
+        let follower = book.followers;
+        book.journals.insert(host.clone(), follower);
+        self.set_hooks(&mut book, host, true);
+        follower
+    }
+
     pub fn follow_journal(
         self: &Arc<Self>,
         host: HostRef,
         mut items: tokio::sync::mpsc::Receiver<JournalItem>,
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
-        let follower = {
-            let mut book = self.book();
-            book.followers += 1;
-            let follower = book.followers;
-            book.journals.insert(host.clone(), follower);
-            self.set_hooks(&mut book, &host, true);
-            follower
-        };
+        let follower = self.install_follower(&host);
         tokio::spawn(async move {
             while let Some(item) = items.recv().await {
                 let Some(sessions) = weak.upgrade() else {
                     return;
                 };
-                sessions.journal(&host, item);
+                sessions.journal_from(&host, follower, item);
             }
             if let Some(sessions) = weak.upgrade() {
                 sessions.journal_ended(&host, follower);
@@ -1545,8 +1584,6 @@ impl AgentSessions {
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            // The number of the next report, strictly increasing for the source.
-            let mut seq = 0_u64;
             // What each record has been told: Running, or ended for good.
             let mut told: HashMap<SessionKey, bool> = HashMap::new();
             loop {
@@ -1566,7 +1603,10 @@ impl AgentSessions {
                         Ok(verdicts) => {
                             sessions.set_process(&host, true);
                             for (key, verdict) in verdicts {
-                                seq += 1;
+                                let seq = sessions
+                                    .process_seq
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
                                 sessions.apply_verdict(&key, seq, verdict, &mut told);
                             }
                         }
@@ -1724,11 +1764,15 @@ impl AgentSessions {
     /// is removed, finished or cancelled (9.2-R13).
     pub fn link_lost(&self, host: &HostRef) {
         let mut book = self.book();
+        self.lose(&mut book, host);
+    }
+
+    fn lose(&self, book: &mut Book, host: &HostRef) {
         book.lost.insert(host.clone());
-        self.mark_host(&mut book, host, AgentState::mark_stale);
+        self.mark_host(book, host, AgentState::mark_stale);
         // Nothing reads the host's panes now: the rows say so at once, and the
         // process check says it again with its first answer after the link.
-        self.set_process_in(&mut book, host, false);
+        self.set_process_in(book, host, false);
     }
 
     /// Marks one row stale, as a loss of the link does for every row of a host,
@@ -2117,6 +2161,16 @@ impl AgentSessions {
         mut status: watch::Receiver<LinkStatus>,
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
+        // This watcher is the current one of the host from now on; one that a
+        // removed and re-added host replaced (it is still waiting to see its channel
+        // close) changes nothing of what the new one set.
+        let mine = {
+            let mut book = self.book();
+            book.watcher_count += 1;
+            let mine = book.watcher_count;
+            book.watchers.insert(HostRef::Saved(host.clone()), mine);
+            mine
+        };
         tokio::spawn(async move {
             // The first pass sets the host's state from the link as it is, whatever
             // was set before the task ran: a loss marked by a restore that the link
@@ -2128,17 +2182,31 @@ impl AgentSessions {
                 let Some(sessions) = weak.upgrade() else {
                     return;
                 };
-                match link_edge(was_lost, lost) {
-                    LinkEdge::Lost => sessions.link_lost(&HostRef::Saved(host.clone())),
-                    LinkEdge::Regained => sessions.link_regained(&HostRef::Saved(host.clone())),
-                    LinkEdge::None => {}
+                {
+                    let at = HostRef::Saved(host.clone());
+                    let mut book = sessions.book();
+                    if book.watchers.get(&at) == Some(&mine) {
+                        match link_edge(was_lost, lost) {
+                            LinkEdge::Lost => sessions.lose(&mut book, &at),
+                            LinkEdge::Regained => {
+                                book.lost.remove(&at);
+                            }
+                            LinkEdge::None => {}
+                        }
+                    }
                 }
                 was_lost = Some(lost);
                 drop(sessions);
                 if status.changed().await.is_err() {
                     if let Some(sessions) = weak.upgrade() {
                         let host = HostRef::Saved(host.clone());
-                        sessions.link_regained(&host);
+                        {
+                            let mut book = sessions.book();
+                            if book.watchers.get(&host) == Some(&mine) {
+                                book.lost.remove(&host);
+                                book.watchers.remove(&host);
+                            }
+                        }
                         sessions.runtime.host_removed(&host);
                     }
                     return;

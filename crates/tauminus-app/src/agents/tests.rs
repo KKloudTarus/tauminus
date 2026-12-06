@@ -3062,3 +3062,225 @@ mod retained_then_live {
         assert!(stale);
     }
 }
+
+/// Everything a follower delivers carries the follower's identity, and the use case
+/// applies it only while that follower is the host's current one. A follower that a
+/// newer one replaced (its reader aborted, the host removed and added again) and that
+/// still drains what was buffered changes nothing.
+mod follower_identity {
+    use super::*;
+    use crate::ports::JournalItem;
+
+    const PERMISSION: HookReport = HookReport::NeedsInput(Some(InputKind::Permission));
+
+    fn gap() -> JournalItem {
+        JournalItem::Gap {
+            agent: token(1),
+            last: 3,
+            next: 9,
+        }
+    }
+
+    fn caught_up() -> JournalItem {
+        JournalItem::CaughtUp {
+            position: Position {
+                generation: 1,
+                offset: 100,
+            },
+        }
+    }
+
+    /// Waits, by the use case's own change stream, for the row to be what `wanted`
+    /// says. The limit is only a guard.
+    async fn until(agents: &AgentSessions, key: &SessionKey, wanted: impl Fn(&AgentRow) -> bool) {
+        let mut list = agents.subscribe();
+        loop {
+            if agents
+                .rows()
+                .iter()
+                .any(|row| &row.key == key && wanted(row))
+            {
+                return;
+            }
+            tokio::time::timeout(Duration::from_secs(20), list.next())
+                .await
+                .expect("the row never became what was waited for")
+                .expect("the use case is gone");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_follower_that_drains_after_a_new_one_applied_a_line_changes_nothing() {
+        let world = world();
+        let web = host("web");
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        // The only follower: what it delivers is applied.
+        let (old_tx, old_rx) = mpsc::channel(16);
+        let old = world.agents.follow_journal(web.clone(), old_rx);
+        old_tx.send(hook(1, 1, HookReport::Working)).await.unwrap();
+        until(&world.agents, &key, |row| {
+            row.state.activity() == Activity::Working
+        })
+        .await;
+        // A new follower replaces it and applies a permission request.
+        let (new_tx, new_rx) = mpsc::channel(16);
+        let new = world.agents.follow_journal(web.clone(), new_rx);
+        new_tx.send(hook(1, 2, PERMISSION)).await.unwrap();
+        until(&world.agents, &key, |row| {
+            row.state.activity() == Activity::NeedsInput
+        })
+        .await;
+        assert!(!row(&world.agents, &key).state.is_stale());
+        // The old one still drains: a queued gap, a caught-up mark, a line, a
+        // restart. It ends, and its end is no news either.
+        for item in [
+            gap(),
+            caught_up(),
+            hook(1, 3, HookReport::Working),
+            JournalItem::Restarted { restart: 7 },
+        ] {
+            old_tx.send(item).await.unwrap();
+        }
+        drop(old_tx);
+        old.await.unwrap();
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.state.activity(), Activity::NeedsInput);
+        assert!(!shown.state.is_stale(), "a late gap marked the fresh row");
+        assert!(
+            shown.tracking.hooks,
+            "the old follower's end changed nothing"
+        );
+        // The new one is still the current follower.
+        new_tx.send(gap()).await.unwrap();
+        until(&world.agents, &key, |row| row.state.is_stale()).await;
+        drop(new_tx);
+        new.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_old_follower_makes_no_row_and_holds_nothing_for_a_launch_without_one() {
+        let world = world();
+        let web = host("web");
+        let (old_tx, old_rx) = mpsc::channel(16);
+        let old = world.agents.follow_journal(web.clone(), old_rx);
+        let (new_tx, new_rx) = mpsc::channel(16);
+        let new = world.agents.follow_journal(web.clone(), new_rx);
+        // The host was removed and added again: no row of the old one is left, and
+        // the old follower delivers a line of a launch nobody has a row for.
+        old_tx.send(hook(2, 1, PERMISSION)).await.unwrap();
+        old_tx.send(gap()).await.unwrap();
+        drop(old_tx);
+        old.await.unwrap();
+        assert!(
+            world.agents.book().held.is_empty(),
+            "nothing is held for it"
+        );
+        // A row made afterwards starts from nothing, not from what the old one held.
+        let key = key_on(&web, 2);
+        world
+            .agents
+            .restored(key.clone(), token(2), launch_pane(20), None)
+            .unwrap();
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.state.activity(), Activity::Unknown);
+        assert!(!shown.state.is_stale());
+        drop(new_tx);
+        new.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_followers_that_overlap_apply_only_the_current_ones_items() {
+        let world = world();
+        let web = host("web");
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        let (old_tx, old_rx) = mpsc::channel(16);
+        let old = world.agents.follow_journal(web.clone(), old_rx);
+        let (new_tx, new_rx) = mpsc::channel(16);
+        let new = world.agents.follow_journal(web.clone(), new_rx);
+        // Interleaved: each channel's items are in order, the two are not.
+        old_tx.send(hook(1, 1, HookReport::Working)).await.unwrap();
+        new_tx.send(hook(1, 2, PERMISSION)).await.unwrap();
+        old_tx.send(gap()).await.unwrap();
+        until(&world.agents, &key, |row| {
+            row.state.activity() == Activity::NeedsInput
+        })
+        .await;
+        old_tx.send(hook(1, 3, HookReport::Working)).await.unwrap();
+        drop(old_tx);
+        old.await.unwrap();
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.state.activity(), Activity::NeedsInput);
+        assert!(!shown.state.is_stale());
+        drop(new_tx);
+        new.await.unwrap();
+    }
+
+    /// A poller that replaces another (its host was removed and added again) numbers
+    /// its reports from the same source: the numbers the rows took from the old one
+    /// do not make the new one's reports repeats.
+    #[tokio::test]
+    async fn a_process_poller_that_replaces_another_is_not_judged_by_the_old_ones_numbers() {
+        let world = world();
+        let web = host("web");
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let check = Arc::new(FakeCheck::default());
+        // The first poller reports the process running: report number one.
+        let first = world
+            .agents
+            .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+        until(&world.agents, &key, |row| row.tracking.process).await;
+        first.abort();
+        let _ = first.await;
+        // The second starts from nothing (it has told nobody anything) and finds the
+        // process ended: its report is number two, not number one again.
+        check.answers.lock().unwrap().insert(
+            key.clone(),
+            ProcessVerdict::Ended {
+                code: Some(0),
+                signal: None,
+            },
+        );
+        let second = world
+            .agents
+            .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+        until(&world.agents, &key, |row| row.state.has_exited()).await;
+        second.abort();
+    }
+
+    /// A link watcher that a removed and re-added host replaced sees its channel
+    /// close after the new one marked the host lost: its end does not end the loss.
+    #[tokio::test]
+    async fn a_replaced_link_watcher_does_not_end_the_loss_the_new_one_marked() {
+        use crate::host_links::LinkStatus;
+        let world = world();
+        let web = host("web");
+        let id = HostId::parse("web").unwrap();
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        let (old_link, old_status) = watch::channel(LinkStatus::Idle);
+        let old = world.agents.watch_link(id.clone(), old_status);
+        let (_link, status) = watch::channel(LinkStatus::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 0,
+        });
+        let new = world.agents.watch_link(id, status);
+        until(&world.agents, &key, |row| row.state.is_stale()).await;
+        assert!(world.agents.book().lost.contains(&web));
+        // The old watcher's channel closes: it ends, and the loss stands.
+        drop(old_link);
+        old.await.unwrap();
+        assert!(world.agents.book().lost.contains(&web));
+        new.abort();
+    }
+}

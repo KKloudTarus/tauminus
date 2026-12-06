@@ -3809,7 +3809,7 @@ mod runtime {
             format!("{{\"agent\":\"{agent}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n")
         };
         let activity = || state.sessions.rows().remove(0).state.activity();
-        let stale = || state.sessions.rows().remove(0).state.is_stale();
+        let shows_stale = || state.sessions.rows().remove(0).state.is_stale();
         let decode = |decoder: &mut Decoder, text: String| {
             let mut items = Vec::new();
             decoder.feed(text.as_bytes(), &mut items);
@@ -3847,7 +3847,7 @@ mod runtime {
                 format!("{opens}{header}{}", line(3000, "PermissionRequest")),
             );
             assert_eq!(activity(), Activity::NeedsInput, "{opens}");
-            assert!(!stale(), "{opens}");
+            assert!(!shows_stale(), "{opens}");
             // A late line of the old reader, older than what the row applied, is
             // ignored: the row does not go back.
             decode(&mut old, line(41, "UserPromptSubmit"));

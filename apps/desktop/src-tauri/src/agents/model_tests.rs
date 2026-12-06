@@ -23,6 +23,8 @@
 //!   newest line that reached it says, never in an older state (the lines and
 //!   the breaks of a key are one list in arrival order, whichever step of the
 //!   restore each came during);
+//!   An older reader's follower that keeps draining after a newer one was installed
+//!   changes nothing of a row (a replaced reader's items are dropped whole);
 //! - (d) the CLI, once known, is in the row and in its screen worker;
 //! - (e) the row's stream is only ever the pane-bound stream that enrolled.
 //!
@@ -189,6 +191,9 @@ enum Ev {
     /// again, or the reader ended and was made anew): a new decoder, with an epoch
     /// of its own, that opens at a break and reads on from far ahead.
     ReplaceReader,
+    /// The follower that the replaced reader had keeps draining what was buffered: a
+    /// gap, a caught-up mark, a line and a restart, all of the older reader.
+    OldDrains,
     StartRetry,
     PaneEnrols,
     PtyRegisters,
@@ -203,7 +208,7 @@ const CORE: [Ev; 9] = [
     Ev::BWork,
     Ev::Break,
     Ev::ReplaceReader,
-    Ev::LinkDown,
+    Ev::OldDrains,
 ];
 
 /// The link and the watcher against the journal.
@@ -339,6 +344,9 @@ struct Run {
     open: Vec<SessionId>,
     /// What the reader decoded and the follower has not delivered.
     queue: Vec<JournalItem>,
+    /// The follower of the current reader, and the one it replaced.
+    follower: u64,
+    old_follower: Option<u64>,
     reference: Reference,
 }
 
@@ -369,6 +377,7 @@ impl Run {
                 watched: watched.clone(),
             },
         );
+        let follower = sessions.install_follower(&web());
         let mut decoder = Decoder::new(web(), watched, None);
         feed(&mut decoder, "{\"start\":\"continue\"}\n");
         feed(&mut decoder, "{\"generation\":1,\"created_ms\":1}\n");
@@ -382,6 +391,8 @@ impl Run {
             generation: 1,
             open: Vec::new(),
             queue: Vec::new(),
+            follower,
+            old_follower: None,
             reference: Reference::default(),
         }
     }
@@ -450,7 +461,7 @@ impl Run {
             }
             Ev::Deliver => {
                 for item in std::mem::take(&mut self.queue) {
-                    self.sessions.journal(&web(), item);
+                    self.sessions.journal_from(&web(), self.follower, item);
                 }
                 self.reference.deliver();
             }
@@ -521,6 +532,8 @@ impl Run {
             }
             Ev::Break | Ev::ReplaceReader => {
                 if event == Ev::ReplaceReader {
+                    self.old_follower = Some(self.follower);
+                    self.follower = self.sessions.install_follower(&web());
                     self.decoder = Decoder::new(web(), self.state.sources.watched.clone(), None)
                         .open_is_a_break();
                 }
@@ -543,6 +556,43 @@ impl Run {
                     reference.kept.push(Tok::Break(restart));
                 }
                 reference.queue.push(Tok::Break(restart));
+            }
+            Ev::OldDrains => {
+                // What the replaced follower delivers is dropped whole: no reference
+                // of the row changes.
+                if let Some(old) = self.old_follower {
+                    for item in [
+                        JournalItem::Gap {
+                            agent: token_b(),
+                            last: 1,
+                            next: 9,
+                        },
+                        JournalItem::CaughtUp {
+                            position: tauminus_domain::agent_journal::Position {
+                                generation: 1,
+                                offset: 1,
+                            },
+                        },
+                        JournalItem::Evidence {
+                            agent: token_b(),
+                            evidence: tauminus_domain::agent_status::Evidence::Hook(
+                                tauminus_domain::agent_status::Stamp {
+                                    seq: 1,
+                                    at: HostTime(1),
+                                },
+                                tauminus_domain::agent_status::HookReport::Working,
+                            ),
+                            position: tauminus_domain::agent_journal::Position {
+                                generation: 1,
+                                offset: 1,
+                            },
+                            restart: 1 << 32,
+                        },
+                        JournalItem::Restarted { restart: 1 << 32 },
+                    ] {
+                        self.sessions.journal_from(&web(), old, item);
+                    }
+                }
             }
             Ev::StartRetry => {
                 if !self.reference.restored {
