@@ -37,6 +37,17 @@ type Check<Key> = (
   confirmed: Key | null,
 ) => InputDecision<Key> | Promise<InputDecision<Key>>;
 
+/** A write the native side holds until its writer takes the first byte. */
+interface InFlight {
+  /** Why the write no longer fits its target, if it does not. */
+  readonly invalid: () => string | undefined;
+  readonly withdraw: () => void;
+  /** Set once withdrawn: the reason the user sees. */
+  reason?: string;
+}
+
+let leases = 0;
+
 export class AutomaticInput {
   readonly #check: Check<AgentInputConfirmationView>;
 
@@ -52,6 +63,7 @@ export class AutomaticInput {
   #tails = new Map<number, Promise<boolean>>();
   #epochs = new WeakMap<Target, number>();
   #depth = new Map<number, number>();
+  #inFlight = new Set<InFlight>();
 
   getSnapshot = () => this.#reports;
   subscribe = (notify: () => void) => {
@@ -78,8 +90,25 @@ export class AutomaticInput {
     return retry();
   }
 
+  /**
+   * Rechecks every write the native side still holds against its target: the
+   * session, the broadcast group, a sign-in prompt and the completion's line.
+   * One that no longer fits is withdrawn, and refused unless its first byte
+   * already left. Call it whenever any of these may have changed.
+   */
+  recheck() {
+    for (const write of this.#inFlight) {
+      if (write.reason !== undefined) continue;
+      const reason = this.#disposed ? "Session unavailable" : write.invalid();
+      if (reason === undefined) continue;
+      write.reason = reason;
+      write.withdraw();
+    }
+  }
+
   dispose() {
     this.#disposed = true;
+    this.recheck();
     this.#pending.clear();
     this.#publish([]);
     this.#listeners.clear();
@@ -136,6 +165,8 @@ export class AutomaticInput {
     valid = () => true,
   ): Promise<boolean> {
     this.#epochs.set(controller, (this.#epochs.get(controller) ?? 0) + 1);
+    // Earlier keys still held by the native writer must not follow it.
+    this.recheck();
     const session = controller.sessionId;
     if (session !== undefined) this.#tails.delete(session);
     return this.send(controller, action, deliver, valid, false, false, true);
@@ -156,15 +187,18 @@ export class AutomaticInput {
     const epoch = this.#epochs.get(controller);
     const skip = (reason: string, retry?: () => Promise<boolean>) =>
       this.#record(session, target, action, reason, retry);
+    // A sign-in prompt is named before the caller's own checks, which also
+    // fail there: the report says why the pane took nothing.
     const invalid = () =>
       this.#epochs.get(controller) !== epoch ||
       controller.sessionId !== session ||
-      controller.getStatus().kind !== "running" ||
-      !valid()
+      controller.getStatus().kind !== "running"
         ? "Session unavailable"
         : controller.atSecretPrompt
           ? "Authentication prompt"
-          : undefined;
+          : valid()
+            ? undefined
+            : "Session unavailable";
     const blocked = invalid();
     if (this.#disposed || session === undefined || blocked)
       return Promise.resolve(skip(blocked ?? "Session unavailable"));
@@ -213,14 +247,25 @@ export class AutomaticInput {
               reported = true;
               return skip(changed ?? "Session unavailable");
             }
+            const lease = `automatic-${++leases}`;
+            const write: InFlight = {
+              invalid,
+              withdraw: () => {
+                stream.withdrawAutomatic?.(lease).catch(() => {});
+              },
+            };
+            this.#inFlight.add(write);
             try {
-              const verdict = await stream.writeAutomatic(data, confirmed);
+              const verdict = await stream.writeAutomatic(data, confirmed, lease);
               if (verdict.kind === "allowed") return true;
               reported = true;
-              return refuse(verdict);
+              // A withdrawal names its own cause; the native reason is generic.
+              return write.reason === undefined ? refuse(verdict) : skip(write.reason);
             } catch {
               reported = true;
               return skip("Automatic write could not be verified");
+            } finally {
+              this.#inFlight.delete(write);
             }
           },
           finish: (sent) => {

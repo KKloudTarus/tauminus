@@ -104,8 +104,22 @@ function cursorQueries(data: Uint8Array): number {
 
 interface PendingCompletion {
   result?: Promise<boolean>;
+  /** Whether the keys typed while it waited were sent after it. */
+  released?: Promise<boolean>;
   follow: (() => void)[];
 }
+
+/**
+ * Sends an accepted completion. `validated` settles with whether the suffix
+ * reached this pane's shell at the prompt it was accepted for: the result
+ * peers wait on.
+ */
+export type AcceptListener = (
+  data: string,
+  valid: () => boolean,
+  deliver: () => void,
+  validated: Promise<boolean>,
+) => Promise<boolean> | undefined;
 
 /** The completion list a pane shows, at the cursor's cell. */
 export interface CompletionState {
@@ -294,9 +308,7 @@ export class TerminalController {
   readonly #mac: boolean;
   #integratedShell: string | undefined;
   #accepting: PendingCompletion | undefined;
-  #onAccept:
-    | ((data: string, valid: () => boolean, deliver: () => void) => Promise<boolean> | undefined)
-    | undefined;
+  #onAccept: AcceptListener | undefined;
   #onInput: ((data: string) => void) | undefined;
   /** Whether the pane is on screen; what happens then is seen. */
   #watched = true;
@@ -973,14 +985,7 @@ export class TerminalController {
   }
 
   /** Hears what the user types here, for broadcast input. */
-  setInputListener(
-    listener: ((data: string) => void) | undefined,
-    accept?: (
-      data: string,
-      valid: () => boolean,
-      deliver: () => void,
-    ) => Promise<boolean> | undefined,
-  ): void {
+  setInputListener(listener: ((data: string) => void) | undefined, accept?: AcceptListener): void {
     this.#onAccept = accept;
     this.#onInput = listener;
   }
@@ -1161,9 +1166,12 @@ export class TerminalController {
     event.preventDefault();
     return true;
   }
-  /** Later broadcast keys retain their original targets and depend on this suffix. */
+  /**
+   * Later broadcast keys retain their original targets and wait for this
+   * suffix: they go to peers when this pane sent them after it.
+   */
   get pendingCompletion(): Promise<boolean> | undefined {
-    return this.#accepting?.result;
+    return this.#accepting?.released;
   }
 
   #acceptText(text: string, valid: () => boolean, close: () => void): void {
@@ -1175,21 +1183,47 @@ export class TerminalController {
       // line remain observable until the suffix reaches the original writer.
       const pending: PendingCompletion = { follow: [] };
       this.#accepting = pending;
-      const probe = this.#onAccept(text, () => this.#accepting === pending && valid(), deliver);
+      let settle!: (sent: boolean) => void;
+      const validated = new Promise<boolean>((resolve) => {
+        settle = resolve;
+      });
+      let release!: (sent: boolean) => void;
+      pending.released = new Promise<boolean>((resolve) => {
+        release = resolve;
+      });
+      const session = this.#session;
+      const prompt = this.#marks.promptMarker;
+      const probe = this.#onAccept(
+        text,
+        () => this.#accepting === pending && valid(),
+        deliver,
+        validated,
+      );
       if (!probe) {
         this.#accepting = undefined;
+        settle(false);
+        release(false);
         return;
       }
-      const prompt = this.#marks.promptMarker;
       pending.result = probe.then(
         (sent) => sent && this.#accepting === pending && this.#marks.promptMarker === prompt,
         () => false,
       );
       void pending.result.then((sent) => {
-        if (this.#accepting !== pending) return;
+        settle(sent);
+        if (this.#accepting !== pending) {
+          release(false);
+          return;
+        }
         this.#accepting = undefined;
         if (sent || pending.follow.length) close();
-        if (sent) for (const send of pending.follow) send();
+        // A refused suffix is dropped; keys typed after it still belong to
+        // this prompt when the stream and the prompt are the same.
+        const keep =
+          sent ||
+          (!this.#disposed && this.#session === session && this.#marks.promptMarker === prompt);
+        release(keep);
+        if (keep) for (const send of pending.follow) send();
       });
     } else if (valid()) {
       this.#onInput?.(text);

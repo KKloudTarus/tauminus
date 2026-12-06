@@ -789,10 +789,13 @@ export class AppShell {
           if (this.broadcast.has(paneId) && controller.atSecretPrompt) {
             this.#authRevision.set(controller, (this.#authRevision.get(controller) ?? 0) + 1);
           }
+          // A sign-in prompt or a new line here withdraws automatic writes
+          // the native side still holds for this pane or its peers.
+          this.automaticInput.recheck();
         });
         controller.setInputListener(
           (data) => this.#broadcastFrom(paneId, data),
-          (data, valid, deliver) => {
+          (data, valid, deliver, validated) => {
             if (!this.#acceptTarget(paneId, true)) return undefined;
             const { reached, paused } = this.#reachOf(paneId);
             const route = this.#inputRoute(paneId, paused ? [] : reached, true);
@@ -802,7 +805,9 @@ export class AppShell {
               deliver,
               () => valid() && this.#acceptTarget(paneId, true),
             );
-            this.#route(paneId, data, { ...route, sourceAdmission });
+            // Peers type the suffix only once it reached this pane's shell
+            // at the prompt it was accepted for.
+            this.#route(paneId, data, { ...route, sourceAdmission: validated });
             return sourceAdmission;
           },
         );
@@ -810,6 +815,7 @@ export class AppShell {
         // session starts at its own prompt.
         controller.subscribe(() => {
           if (controller.getStatus().kind !== "running") this.#forget(paneId);
+          this.automaticInput.recheck();
           this.#surface(paneId);
           if (spec?.kind === "runtime") this.#alreadyOpen(paneId, spec, controller);
         });
@@ -848,6 +854,9 @@ export class AppShell {
     void this.migration?.load();
     this.tabNames = new TabNames(this.workspace);
     this.workspace.subscribe(() => this.#syncWatched());
+    // Membership, layout and focus decide where a held write may still go.
+    this.workspace.subscribe(() => this.automaticInput.recheck());
+    this.broadcast.subscribe(() => this.automaticInput.recheck());
     // A closed pane leaves the broadcast. Read from the layout, which
     // changes before the pane is disposed. O(P), P ≤ 64.
     this.workspace.subscribe(() => {

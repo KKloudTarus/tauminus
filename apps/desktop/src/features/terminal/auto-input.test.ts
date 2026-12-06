@@ -69,7 +69,11 @@ describe("Automatic input", () => {
       false,
     ]);
     expect(check).toHaveBeenCalledExactlyOnceWith(42, null);
-    expect(write).toHaveBeenCalledExactlyOnceWith("text", token);
+    expect(write).toHaveBeenCalledExactlyOnceWith(
+      "text",
+      token,
+      expect.stringMatching(/^automatic-\d+$/),
+    );
     expect(deliver).toHaveBeenCalledOnce();
   });
 
@@ -110,5 +114,51 @@ describe("Automatic input", () => {
     pending.resolve(allowed);
     await Promise.all([first, second]);
     expect(delivered).toEqual(["interrupt"]);
+  });
+
+  it("withdraws a held native write once its target is no longer valid", async () => {
+    const native = deferred<InputDecision<AgentInputConfirmationView>>();
+    const leases: (string | undefined)[] = [];
+    const withdrawn: string[] = [];
+    const pane = target(async (_data, _confirmed, lease) => {
+      leases.push(lease);
+      return native.promise;
+    });
+    const withdraw = (lease: string) => {
+      withdrawn.push(lease);
+      return Promise.resolve();
+    };
+    const store = new AutomaticInput(async () => allowed);
+    const deliver = vi.fn<() => void>();
+    const result = store.send(
+      {
+        ...pane,
+        withAutomaticInput: (admission: AutomaticAdmission, run: () => void) =>
+          pane.withAutomaticInput(
+            {
+              write: (stream, data) =>
+                admission.write({ ...stream, withdrawAutomatic: withdraw }, data),
+              finish: (sent) => admission.finish(sent),
+            },
+            run,
+          ),
+        get atSecretPrompt() {
+          return pane.atSecretPrompt;
+        },
+      },
+      "Broadcast keys",
+      deliver,
+    );
+    await vi.waitFor(() => expect(leases).toHaveLength(1));
+    store.recheck();
+    expect(withdrawn).toEqual([]);
+    pane.atSecretPrompt = true;
+    store.recheck();
+    store.recheck();
+    expect(withdrawn).toEqual([leases[0]]);
+    native.resolve({ kind: "skipped", reason: "the target changed", confirmation: null });
+    expect(await result).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(store.getSnapshot()).toMatchObject([{ reason: "Authentication prompt" }]);
   });
 });
