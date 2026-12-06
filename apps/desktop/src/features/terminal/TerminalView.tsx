@@ -145,6 +145,20 @@ export function TerminalView({
               Retry
             </button>
           </div>
+        ) : status.agentLost === true ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
+          >
+            <span className="min-w-0 flex-1">{status.message}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => controller.startNewAgent()}
+            >
+              Start new agent
+            </button>
+          </div>
         ) : controller.spec.kind === "unavailable" && controller.openFresh ? (
           <div className="flex items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs">
             <output className="min-w-0 flex-1">{status.message}</output>

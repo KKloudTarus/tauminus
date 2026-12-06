@@ -6,6 +6,7 @@ import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import {
+  type AgentStartView,
   type GridSize,
   type HostLinkClient,
   type LinkView,
@@ -665,6 +666,56 @@ describe("TerminalController with TerminalView", () => {
         expect(controller.status).toMatchObject({ kind: "failed", afterLoss: true }),
       );
       expect(await wholeScreen(controller)).toContain("[connection lost]");
+    });
+
+    it("tells a plain agent's loss apart and starts a new agent only when asked", async () => {
+      const request: AgentStartView = {
+        hostId: "web",
+        cli: "codex",
+        args: ["--model", "fast"],
+        projectId: null,
+        folder: "/srv/app",
+        executable: null,
+      };
+      const take = vi.fn<() => AgentStartView | undefined>(() => request);
+      const { sessions, controller } = setup({
+        spec: {
+          kind: "plain-agent",
+          label: "Codex",
+          hostId: "web",
+          hostLabel: "web",
+          takeRequest: take,
+        },
+      });
+      const view = await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      sessions.events.onOutput(new TextEncoder().encode("agent output\r\n"));
+      sessions.events.onExit(null, true);
+
+      expect(controller.status).toMatchObject({
+        kind: "failed",
+        afterLoss: true,
+        agentLost: true,
+        message: expect.stringContaining("The agent may still be running there"),
+      });
+      const screen = await wholeScreen(controller);
+      expect(screen).toContain("agent output");
+      expect(screen).toContain("[connection lost]");
+      globalThis.dispatchEvent(new Event("focus"));
+      globalThis.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(sessions.opened).toHaveLength(1);
+      expect(take).toHaveBeenCalledTimes(1);
+
+      await view.getByRole("button", { name: "Start new agent" }).click();
+      expect(sessions.opened).toHaveLength(2);
+      const again = sessions.opened[1]?.spec;
+      expect(again).toMatchObject({ kind: "plain-agent", hostId: "web", hostLabel: "web" });
+      if (again?.kind !== "plain-agent") throw new Error("not a plain agent");
+      expect(again.takeRequest?.()).toEqual(request);
+      expect(again.takeRequest?.()).toBeUndefined();
+      expect(take).toHaveBeenCalledTimes(1);
     });
 
     it("retries a create that made its session by attaching its key, never by creating again", async () => {
