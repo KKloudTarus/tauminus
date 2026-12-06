@@ -916,27 +916,42 @@ Amended 2026-12-06 for issue #166. Where this ADR and
 [ADR 0043](0043-host-installs.md) name a mechanism that the code reaches
 another way, the code's way is recorded here.
 
-- The install is one request, not a plan and a claim. The view sends the offer
-  it showed (host, version, SHA-256, account, path and policy revision, and the
-  typed host name on a guarded host). The backend reads the host again and
-  installs only if every field is what it would install now, or answers with a
-  rejection and nothing written. Two installs of one host never run together.
-  A plan id and its 5 minute expiry add nothing here: the recompute is the
-  check the ADR asks for.
+- The install is one request, not a plan and a claim. The view sends the digest
+  of the offer it showed (host, version, bundled SHA-256, size, account, path,
+  folders and policy revision) and, on a guarded host, the typed host name. The
+  offer says that a name is wanted and does not carry it. The backend reads the
+  host again, recomputes the digest and installs only if it is the same, or
+  answers with a rejection and nothing written. Two installs of one host never
+  run together. A plan id and its 5 minute expiry add nothing here: the
+  recompute is the check the ADR asks for.
+- Install consent is trusted to the webview. The IPC call is the gesture: the
+  backend binds it to the offer by the digest and asks for the typed name, but a
+  compromised webview can send both, since it reads the host list. A native
+  confirmation before the first write is a follow-up for `M6-06` and `M6-07` if
+  the owner wants one.
+- An Allow of a held call on a `prod` host needs the typed host name, checked
+  on the reply in the backend (every finding there is high impact, ADR 0006). A
+  Deny never needs it. The approval says an Allow needs the name and does not
+  carry it. The same trust limit holds: the webview can read the host list.
 - The install record is a row of the device settings keyed
   `guard-helper.install.<host id>`, with the fields of the `install_runs` row
   this ADR names. `install_runs` belongs to the tmux install machine, which
   locks every install when it reads a row it cannot parse, so a helper row left
   by a stop mid-upload would lock them. The record is written before the first
   folder is made and closed with the outcome.
-- The version is run once on the verified partial file before the rename. A home
-  folder mounted `noexec` ends the install there with nothing left on the host,
-  and the host shows agents as unavailable with that reason. The run of
-  `<path> version` after the rename stays.
-- A folder this install creates gets the host's default mode: the filesystem
-  port has no `chmod` for a folder. Every folder from the home down must be a
-  real directory of the account with no group or other write bit, the rule
-  `HelperLocator` applies, and the install is refused otherwise. The file is 0700.
+- The partial file is created private (an SFTP stage is 0600) and gets its 0700
+  mode before it is run, through the stage, not by a command. The version is
+  then run once on the verified partial before the rename. A home folder mounted
+  `noexec` ends the install there with nothing left on the host, and the host
+  shows agents as unavailable with that reason. The run of `<path> version`
+  after the rename stays.
+- A folder this install creates is made with mode 0700. Every folder from the
+  home down must be a real directory of the account with no group or other write
+  bit, the rule `HelperLocator` applies, and the install is refused otherwise.
+- After the consent and before the upload, the install removes the
+  `tauminus-guard.partial-*` files in the version folder that are over an hour
+  old, regular files of the account only, each looked at with `lstat` first. A
+  partial that could not be removed is named in the result, with its path.
 - `<device>` in the socket name is the first 16 hex digits of the SHA-256 of an
   id this desktop makes at first use and keeps in `state.db` (`guard.device`).
   The sync device id has no accessor in the code.
