@@ -5587,6 +5587,107 @@ exec git "$@"
     }
 
     #[tokio::test]
+    async fn diff_old_side_of_staged_rename_into_its_former_path() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffLineKind, DiffScope},
+        };
+
+        let repo = GitTestRepo::new("diff-nested-rename").await;
+        let root = &repo.0;
+        std::fs::write(root.join("target"), b"original content\n").unwrap();
+        repo.git(&["add", "target"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::rename(root.join("target"), root.join("moved")).unwrap();
+        std::fs::create_dir_all(root.join("target/other")).unwrap();
+        std::fs::rename(root.join("moved"), root.join("target/child")).unwrap();
+        std::fs::write(root.join("target/other/sibling"), b"separately staged\n").unwrap();
+        repo.git(&["add", "-A"]).await;
+        std::fs::write(root.join("target/child"), b"original content\nnew edit\n").unwrap();
+        std::fs::write(root.join("target/loose"), b"untracked\n").unwrap();
+        let head = repo.git(&["rev-parse", "HEAD"]).await;
+        let index = std::fs::read(root.join(".git/index")).unwrap();
+
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let project = repo.scope();
+        let id = ProjectId::home();
+        let diff = |path, scope| git.diff(&id, &project, path, scope);
+        for (scope, added_at_dest) in [(DiffScope::Staged, 0), (DiffScope::Head, 1)] {
+            let old = diff("target", scope).await.unwrap();
+            assert_eq!(old.path, "target");
+            assert_eq!(old.orig_path, None);
+            let DiffContent::Patch { hunks, stats } = old.content else {
+                panic!("expected deletion of the old file in {scope:?}");
+            };
+            assert_eq!((stats.additions, stats.deletions), (0, 1));
+            assert_eq!(hunks[0].lines[0].kind, DiffLineKind::Deletion);
+            assert_eq!(hunks[0].lines[0].text, "original content");
+            let dest = diff("target/child", scope).await.unwrap();
+            assert_eq!(dest.path, "target/child");
+            assert_eq!(dest.orig_path.as_deref(), Some("target"));
+            let DiffContent::Patch { stats, .. } = dest.content else {
+                panic!("expected the rename at the destination in {scope:?}");
+            };
+            assert_eq!((stats.additions, stats.deletions), (added_at_dest, 0));
+        }
+        assert_eq!(
+            diff("target", DiffScope::Unstaged).await.unwrap().content,
+            DiffContent::Empty
+        );
+        for (path, scope, added) in [
+            ("target/child", DiffScope::Unstaged, "new edit"),
+            (
+                "target/other/sibling",
+                DiffScope::Staged,
+                "separately staged",
+            ),
+            ("target/loose", DiffScope::Unstaged, "untracked"),
+        ] {
+            let result = diff(path, scope).await.unwrap();
+            assert_eq!(result.path, path);
+            assert_eq!(result.orig_path, None);
+            let DiffContent::Patch { hunks, stats } = result.content else {
+                panic!("expected an addition for {path}");
+            };
+            assert_eq!((stats.additions, stats.deletions), (1, 0));
+            assert!(
+                hunks[0]
+                    .lines
+                    .iter()
+                    .any(|line| line.kind == DiffLineKind::Addition && line.text == added)
+            );
+        }
+        for path in ["target/other", "target/", "target/../target"] {
+            assert!(
+                matches!(
+                    diff(path, DiffScope::Head).await,
+                    Err(GitError::InvalidPath(_))
+                ),
+                "{path}"
+            );
+        }
+        assert!(matches!(
+            git.stage(&id, &project, &["target".into()]).await,
+            Err(GitError::InvalidPath(_))
+        ));
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head);
+        assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+        assert_eq!(
+            std::fs::read(root.join("target/child")).unwrap(),
+            b"original content\nnew edit\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("target/other/sibling")).unwrap(),
+            b"separately staged\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("target/loose")).unwrap(),
+            b"untracked\n"
+        );
+    }
+
+    #[tokio::test]
     async fn unstage_nested_rename_from_parent_to_child() {
         assert_nested_rename_unstages("target", "target/child").await;
     }
@@ -6893,6 +6994,65 @@ exec git "$@"
             git.commit(&id, &repo.scope(), "should refuse").await,
             Err(tauminus_app::GitError::OperationInProgress("bisect"))
         );
+    }
+
+    #[tokio::test]
+    async fn local_diff_classifies_both_snapshot_headers_even_outside_changed_hunks() {
+        use tauminus_domain::git_status::{DiffContent, DiffScope};
+
+        let repo = GitTestRepo::new("diff-header-classification").await;
+        let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
+        let id = tauminus_domain::ProjectId::home();
+        let scope = repo.scope();
+        let ordinary = format!("notes\n{}old\n", "context\n".repeat(90));
+        let protected = ordinary.replacen("notes", "# fixture\n-----BEGIN PRIVATE KEY-----", 1);
+        for (name, data) in [
+            ("old.txt", &protected),
+            ("work.txt", &protected),
+            ("plain.txt", &ordinary),
+        ] {
+            std::fs::write(repo.0.join(name), data).unwrap();
+        }
+        repo.git(&["add", "--all"]).await;
+        repo.git(&["commit", "-qm", "baseline"]).await;
+        for name in ["old.txt", "work.txt", "plain.txt", "added.txt"] {
+            let body = if name == "plain.txt" {
+                &ordinary
+            } else {
+                &protected
+            };
+            std::fs::write(repo.0.join(name), body.replace("old\n", "new\n")).unwrap();
+        }
+        repo.git(&["add", "--", "old.txt", "added.txt"]).await;
+        for (name, comparison) in [
+            ("old.txt", DiffScope::Staged),
+            ("added.txt", DiffScope::Staged),
+            ("work.txt", DiffScope::Unstaged),
+            ("work.txt", DiffScope::Head),
+        ] {
+            let result = git.diff(&id, &scope, name, comparison).await;
+            assert!(
+                matches!(result, Err(tauminus_app::GitError::Unavailable(ref reason)) if reason == "This file cannot be previewed.")
+            );
+        }
+        let diff = git
+            .diff(&id, &scope, "plain.txt", DiffScope::Unstaged)
+            .await
+            .unwrap();
+        assert!(
+            matches!(diff.content, DiffContent::Patch { ref hunks, .. } if hunks.len() == 1 && hunks[0].old_start > 1)
+        );
+        repo.git(&["rm", "-f", "--", "old.txt"]).await;
+        repo.git(&["commit", "-qm", "remove file"]).await;
+        assert_eq!(
+            git.diff(&id, &scope, "old.txt", DiffScope::Staged).await,
+            Err(tauminus_app::GitError::FileNotFound)
+        );
+        std::fs::create_dir(repo.0.join("old.txt")).unwrap();
+        assert!(matches!(
+            git.diff(&id, &scope, "old.txt", DiffScope::Staged).await,
+            Err(tauminus_app::GitError::InvalidPath(_))
+        ));
     }
 
     #[tokio::test]
