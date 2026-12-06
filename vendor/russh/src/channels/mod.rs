@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, Notify};
 
@@ -347,6 +348,53 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         data: impl Into<Bytes>,
     ) -> Result<(), Error> {
         self.send_bytes(Some(ext), data.into()).await
+    }
+
+    /// The largest data packet this channel sends.
+    pub fn max_packet_size(&self) -> usize {
+        self.max_packet_size as usize
+    }
+
+    /// Queue `data` as one data packet now, or queue nothing and spend no
+    /// window. The session queue slot is reserved first and the window is
+    /// spent only with it in hand, with no await between them, so a caller
+    /// can make a decision that holds at the moment the data is queued.
+    ///
+    /// Fails with [`std::io::ErrorKind::WouldBlock`] when the session queue
+    /// is full, the window is short, or another task holds the window
+    /// lock, and with [`std::io::ErrorKind::InvalidInput`] when `data` is
+    /// longer than [`Self::max_packet_size`]. Empty data queues nothing.
+    pub fn try_data_bytes(&self, data: impl Into<Bytes>) -> Result<(), Error> {
+        let data = data.into();
+        if data.is_empty() {
+            return Ok(());
+        }
+        let Ok(len) = u32::try_from(data.len()) else {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        };
+        if len > self.max_packet_size {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        let would_block = || Error::from(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        let permit = self.sender.try_reserve().map_err(|e| match e {
+            TrySendError::Full(()) => would_block(),
+            TrySendError::Closed(()) => Error::SendError,
+        })?;
+        let mut window_size = self
+            .window_size
+            .value
+            .try_lock()
+            .map_err(|_| would_block())?;
+        if *window_size < len {
+            return Err(would_block());
+        }
+        *window_size -= len;
+        if *window_size > 0 {
+            self.window_size.notifier.notify_one();
+        }
+        drop(window_size);
+        permit.send((self.id, ChannelMsg::Data { data }).into());
+        Ok(())
     }
 
     async fn send_data<R: tokio::io::AsyncRead + Unpin>(
@@ -825,6 +873,88 @@ mod tests {
 
         assert!(matches!(result, Err(Error::Inconsistent)));
         assert!(receiver.try_recv().is_err());
+    }
+
+    fn would_block(result: Result<(), Error>) -> bool {
+        matches!(result, Err(Error::IO(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    #[tokio::test]
+    async fn try_data_bytes_queues_one_packet_and_spends_its_window() {
+        let window_size = WindowSizeRef::new(1024);
+        let (write_half, mut receiver) = test_write_half(window_size.clone(), 1024);
+
+        write_half.try_data_bytes(&b"ls\r"[..]).unwrap();
+
+        assert_eq!(*window_size.value.lock().await, 1021);
+        match receiver.try_recv().unwrap() {
+            (ChannelId(7), ChannelMsg::Data { data }) => assert_eq!(data.as_ref(), b"ls\r"),
+            msg => panic!("unexpected message: {msg:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn try_data_bytes_on_a_full_queue_spends_no_window_and_queues_nothing() {
+        let window_size = WindowSizeRef::new(1024);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let write_half = ChannelWriteHalf::<(ChannelId, ChannelMsg)> {
+            id: ChannelId(7),
+            sender,
+            max_packet_size: 1024,
+            window_size: window_size.clone(),
+        };
+        write_half.send_msg(ChannelMsg::Eof).await.unwrap();
+
+        assert!(would_block(write_half.try_data_bytes(&b"\x03"[..])));
+        assert_eq!(*window_size.value.lock().await, 1024);
+
+        assert!(matches!(receiver.recv().await, Some((_, ChannelMsg::Eof))));
+        assert!(receiver.try_recv().is_err(), "nothing queued late");
+        write_half.data_bytes(&b"q"[..]).await.unwrap();
+        assert_eq!(*window_size.value.lock().await, 1023);
+    }
+
+    #[tokio::test]
+    async fn try_data_bytes_on_a_short_window_releases_the_queue_slot() {
+        let window_size = WindowSizeRef::new(2);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let write_half = ChannelWriteHalf::<(ChannelId, ChannelMsg)> {
+            id: ChannelId(7),
+            sender,
+            max_packet_size: 1024,
+            window_size: window_size.clone(),
+        };
+
+        assert!(would_block(write_half.try_data_bytes(&b"ls\r"[..])));
+        assert_eq!(*window_size.value.lock().await, 2);
+        assert_eq!(write_half.sender.capacity(), 1);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn try_data_bytes_refuses_more_than_one_packet() {
+        let window_size = WindowSizeRef::new(1024);
+        let (write_half, mut receiver) = test_write_half(window_size.clone(), 4);
+
+        let result = write_half.try_data_bytes(&b"abcde"[..]);
+
+        assert!(
+            matches!(result, Err(Error::IO(e)) if e.kind() == std::io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(*window_size.value.lock().await, 1024);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn try_data_bytes_on_a_closed_session_spends_no_window() {
+        let window_size = WindowSizeRef::new(1024);
+        let (write_half, receiver) = test_write_half(window_size.clone(), 1024);
+        drop(receiver);
+
+        let result = write_half.try_data_bytes(&b"ls\r"[..]);
+
+        assert!(matches!(result, Err(Error::SendError)));
+        assert_eq!(*window_size.value.lock().await, 1024);
     }
 
     #[tokio::test]
