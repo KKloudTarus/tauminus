@@ -691,16 +691,17 @@ fn windows_project_shell(folder: &HostPath, selected: Option<&(String, Vec<Strin
         "function Decode($v) {{ [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($v)) }}\n$dir = {}\n",
         literal(folder.as_str())
     );
-    script.push_str(include_str!("connection/windows_folder.ps1"));
     if let Some((shell, args)) = selected {
-        let _ = writeln!(script, "\n$selected = {}", literal(shell));
-        script.push_str("if ([IO.File]::Exists($selected)) { & $selected");
+        let _ = writeln!(script, "$selected = {}", literal(shell));
+        script.push_str("$shellArgs = @(\n");
         for arg in args {
-            let _ = write!(script, " {}", literal(arg));
+            let _ = writeln!(script, "{}", literal(arg));
         }
-        script.push_str("; exit $LASTEXITCODE }\n");
+        script.push_str(")\n");
+    } else {
+        script.push_str("$selected = $null\n$shellArgs = @()\n");
     }
-    script.push_str("\n& $loginShell\nexit $LASTEXITCODE\n");
+    script.push_str(include_str!("connection/windows_folder.ps1"));
     let utf16: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     format!(
         "powershell.exe -NoLogo -NoProfile -EncodedCommand {}",
@@ -718,6 +719,7 @@ async fn windows_shell_enters_the_saved_folder_before_starting_the_selected_prog
     for (dir, status) in [
         (root.clone(), "0"),
         (cmd, "2"),
+        (r"\\localhost\C$\Windows".into(), "3"),
         (
             format!(r"{root}\tauminus-missing-folder-{}", std::process::id()),
             "1",
