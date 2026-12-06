@@ -57,7 +57,7 @@ export const commands = {
 	/**
 	 *  Whether session `id`'s saved host has a login password to type, and
 	 *  whose; `null` when it has none, the session is not a saved host's, or
-	 *  it runs an agent.
+	 *  it runs an agent or is tmux's own client on a PTY.
 	 */
 	sessionFillOffer: (id: SessionHandle) => typedError<{
 	/**  The identity's name; `null` while the vault is locked. */
@@ -131,6 +131,12 @@ export const commands = {
 	 *  `unconfirmed`: the call is not repeated, and a scan decides.
 	 */
 	runtimeEnd: (id: string, key: SessionKeyView, witness: number | null, onPrompt: Channel<PromptRequest>) => typedError<EndView, CommandError>(__TAURI_INVOKE("runtime_end", { id, key, witness, onPrompt })),
+	/**
+	 *  Start core: runs `hc server start` on saved host `id` (ADR 0044). A core
+	 *  that runs already stays as it is. Only the person's click sends it: Herdr
+	 *  tabs restored on launch, reconnect or wake run no Herdr command.
+	 */
+	runtimeHerdrStart: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_herdr_start", { id, onPrompt })),
 	/**  Where transfer events go from now on. */
 	zmodemListen: (onEvent: Channel<ZmodemView>) => __TAURI_INVOKE<void>("zmodem_listen", { onEvent }),
 	/**
@@ -1678,6 +1684,12 @@ export type GuardVerdict = {
 	class: GuardClass,
 };
 
+/**  A Herdr terminal's name, and the space its label names. */
+export type HerdrOriginView = {
+	session: string,
+	space: string | null,
+};
+
 export type HistoryHitSpec = {
 	/**  Pass to `history_output` for the full output. */
 	id: number,
@@ -2494,7 +2506,9 @@ export type RuntimeAttachedView =
 /**  How many windows the session has: `windows` lists the first 256. */
 total: number } | 
 /**  tmux's own client on a PTY: one session streams to the channels given. */
-{ path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle };
+{ path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle; 
+/**  A Herdr terminal's name and space, from the record its check read. */
+herdr: HerdrOriginView | null };
 
 /**
  *  A failed create. When the host had made the session already, `created`

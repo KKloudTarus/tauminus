@@ -2619,10 +2619,11 @@ impl Terminator for PaneTerminator {
 }
 
 mod attach;
+pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;
 
-pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome};
+pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome, HerdrOrigin};
 
 #[cfg(test)]
 mod key_tests;

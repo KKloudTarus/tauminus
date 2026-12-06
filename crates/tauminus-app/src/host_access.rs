@@ -1196,6 +1196,15 @@ async fn snapshot_env(
     let sftp = open_sftp(&channels.opens, OpenClass::Regular, connection)
         .await
         .map_err(ExecError::Unreachable)?;
+    sftp_env(channels, connection, sftp).await
+}
+
+/// [`snapshot_env`] on an SFTP session already open.
+async fn sftp_env(
+    channels: &ExecChannels,
+    connection: &Arc<dyn SshConnection>,
+    sftp: Arc<dyn SftpPort>,
+) -> Result<(Arc<dyn SftpPort>, SnapshotEnv), ExecError> {
     let home = sftp
         .canonicalize(".")
         .await
@@ -1205,6 +1214,14 @@ async fn snapshot_env(
             "Herdr and journal snapshots are unavailable on Windows hosts".into(),
         ));
     }
+    Ok((sftp, login_env(channels, connection).await?))
+}
+
+/// The state paths of the login on `connection`, read over exec.
+async fn login_env(
+    channels: &ExecChannels,
+    connection: &Arc<dyn SshConnection>,
+) -> Result<SnapshotEnv, ExecError> {
     let request = ExecRequest::new(vec![
         "sh".into(),
         "-c".into(),
@@ -1225,7 +1242,7 @@ async fn snapshot_env(
             "Could not determine the saved host's state paths".into(),
         ));
     }
-    Ok((sftp, SnapshotEnv::parse(&output.stdout)?))
+    SnapshotEnv::parse(&output.stdout)
 }
 
 async fn open_sftp(
@@ -2884,9 +2901,13 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
 mod tests;
 
 mod helper;
+mod herdr_cli;
 mod herdr_scan;
 mod journal_scan;
 mod tmux_scan;
+pub(crate) use herdr_cli::{
+    GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command, read_gate,
+};
 pub(crate) use tmux_scan::AgentLink;
 pub(crate) use tmux_scan::{
     Attach, Guarded, attach_acknowledgement, attach_refusal, check_create_request,
