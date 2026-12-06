@@ -913,6 +913,32 @@ impl SftpStage {
             .expect("unpublished stage owns the open handle")
     }
 
+    /// Gives the staged file the permissions it was asked for, unless it has
+    /// them. The rollback state records the change, so a removal after it still
+    /// finds the file private.
+    async fn apply_desired_mode(&mut self, from: &str) -> Result<(), FsError> {
+        let Some(mode) = self.desired_mode else {
+            return Ok(());
+        };
+        if self.stat().entry.mode == Some(mode) {
+            return Ok(());
+        }
+        self.pending.alternate_mode = Some(mode);
+        self.fs.set_handle_mode(from, self.handle(), mode).await?;
+        let stat = self.fs.file_stat(from, self.handle()).await?;
+        let mut expected = self.stat().clone();
+        expected.entry.mode = Some(mode);
+        if !same_stage_identity(&expected, &stat) {
+            return Err(cannot_replace(
+                from,
+                "could not verify the staged file after setting its permissions",
+            ));
+        }
+        self.pending.stat = Some(stat);
+        self.fs.verify_stage(from, self.stat()).await?;
+        Ok(())
+    }
+
     async fn verify_private_handle(&mut self, size: u64) -> Result<(), FsError> {
         let stat = self
             .fs
@@ -1121,23 +1147,7 @@ impl SftpStage {
                 let to = self.fs.checked_entry(&to).await?;
                 let replace = expected.is_some();
                 self.check_publish(&from, &to, expected).await?;
-                if let Some(mode) = self.desired_mode
-                    && self.stat().entry.mode != Some(mode)
-                {
-                    self.pending.alternate_mode = Some(mode);
-                    self.fs.set_handle_mode(&from, self.handle(), mode).await?;
-                    let stat = self.fs.file_stat(&from, self.handle()).await?;
-                    let mut expected = self.stat().clone();
-                    expected.entry.mode = Some(mode);
-                    if !same_stage_identity(&expected, &stat) {
-                        return Err(cannot_replace(
-                            &from,
-                            "could not verify the staged file after setting its permissions",
-                        ));
-                    }
-                    self.pending.stat = Some(stat);
-                    self.fs.verify_stage(&from, self.stat()).await?;
-                }
+                self.apply_desired_mode(&from).await?;
                 // CLOSE can report deferred write failures. Once publication
                 // begins, cleanup must only address the unpublished pathname.
                 let handle = self
@@ -1211,6 +1221,13 @@ impl ProjectStage for SftpStage {
 
     fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
         self.publish(to, None, None)
+    }
+
+    fn apply_permissions(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
+        Box::pin(async move {
+            let from = self.fs.checked_entry(&self.path).await?;
+            self.apply_desired_mode(&from).await
+        })
     }
 
     fn discard(mut self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
@@ -1485,6 +1502,26 @@ impl ProjectFs for SftpProjectFs {
             let path = &self.checked_entry(path).await?;
             self.ensure_absent(path).await?;
             match self.sftp.raw.mkdir(path, FileAttributes::default()).await {
+                Ok(_) => Ok(()),
+                Err(error) => Err(self.create_error(path, error).await),
+            }
+        })
+    }
+
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        path: &'a str,
+        mode: u32,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            self.ensure_supported()?;
+            let path = &self.checked_entry(path).await?;
+            self.ensure_absent(path).await?;
+            let attrs = FileAttributes {
+                permissions: Some(mode & 0o777),
+                ..FileAttributes::default()
+            };
+            match self.sftp.raw.mkdir(path, attrs).await {
                 Ok(_) => Ok(()),
                 Err(error) => Err(self.create_error(path, error).await),
             }

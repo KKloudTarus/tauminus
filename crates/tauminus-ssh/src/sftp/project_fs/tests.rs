@@ -2990,13 +2990,16 @@ impl Handler for Peer {
         &mut self,
         id: u32,
         path: String,
-        _: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         self.record("mkdir");
         if self.files.contains_key(&path) {
             return Err(StatusCode::Failure.into());
         }
-        self.files.insert(path, Node::new(0o040_755));
+        self.files.insert(
+            path,
+            Node::new(0o040_000 | attrs.permissions.unwrap_or(0o755)),
+        );
         Ok(ok(id))
     }
 
@@ -3124,4 +3127,69 @@ async fn copy_data_without_source_size_cleans_up_after_destination_stat_failure(
     let original = fs.open_read("/project/original").await.unwrap();
     assert_eq!(original.read_at(0, 64).await.unwrap(), b"original bytes");
     original.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn permissions_applied_before_publication_make_the_staged_file_runnable_and_publish_still_works()
+ {
+    let peer = Peer::new(true, false);
+    let fs = connect(peer).await;
+    let mut stage = fs
+        .write_staged("/project/staged", b"program", Some(0o700))
+        .await
+        .unwrap();
+    // Until they are applied the stage is private and not runnable.
+    assert_eq!(stage.stat().entry.mode, Some(0o600));
+    assert_eq!(
+        fs.lstat("/project/staged").await.unwrap().entry.mode,
+        Some(0o600)
+    );
+    stage.apply_permissions().await.unwrap();
+    assert_eq!(stage.stat().entry.mode, Some(0o700));
+    assert_eq!(
+        fs.lstat("/project/staged").await.unwrap().entry.mode,
+        Some(0o700)
+    );
+    // Twice is once, and publication keeps the mode.
+    stage.apply_permissions().await.unwrap();
+    stage.publish_no_replace("/project/program").await.unwrap();
+    assert_eq!(
+        fs.lstat("/project/program").await.unwrap().entry.mode,
+        Some(0o700)
+    );
+    assert!(fs.lstat("/project/staged").await.is_err());
+}
+
+#[tokio::test]
+async fn a_stage_whose_permissions_were_applied_is_still_removed_by_a_discard() {
+    let peer = Peer::new(true, false);
+    let fs = connect(peer).await;
+    let mut stage = fs
+        .write_staged("/project/staged", b"program", Some(0o700))
+        .await
+        .unwrap();
+    stage.apply_permissions().await.unwrap();
+    stage.discard().await.unwrap();
+    assert!(fs.lstat("/project/staged").await.is_err());
+}
+
+#[tokio::test]
+async fn a_folder_made_with_a_mode_is_created_with_it_and_a_plain_one_keeps_the_default() {
+    let peer = Peer::new(true, false);
+    let fs = connect(peer).await;
+    fs.mkdir_with_mode("/project/private", 0o700).await.unwrap();
+    assert_eq!(
+        fs.lstat("/project/private").await.unwrap().entry.mode,
+        Some(0o700)
+    );
+    fs.mkdir("/project/plain").await.unwrap();
+    assert_eq!(
+        fs.lstat("/project/plain").await.unwrap().entry.mode,
+        Some(0o755)
+    );
+    // Never over what is there.
+    assert!(matches!(
+        fs.mkdir_with_mode("/project/private", 0o700).await,
+        Err(FsError::AlreadyExists(_))
+    ));
 }

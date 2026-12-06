@@ -2451,6 +2451,21 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// Creates a single new directory, failing with [`FsError::AlreadyExists`]
     /// if it already exists.
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    /// As [`Self::mkdir`], with permissions: the folder is created with `mode`
+    /// (the server's umask may remove bits, never add them). A filesystem that
+    /// cannot say so, so the caller does not get a folder of the host's default
+    /// mode by surprise.
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        _path: &'a str,
+        _mode: u32,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async {
+            Err(FsError::Unsupported(
+                "this filesystem cannot create a folder with a mode".into(),
+            ))
+        })
+    }
     /// Creates a single new empty regular file with `O_CREAT | O_EXCL`,
     /// failing with [`FsError::AlreadyExists`] if it already exists.
     fn create_empty_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
@@ -2479,6 +2494,17 @@ pub trait ProjectStage: Send + Sync + 'static {
     ) -> BoxFuture<'static, Result<(), FsError>>;
     /// Publish only if the destination is absent.
     fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>>;
+    /// Gives the staged file the permissions `write_staged` was asked for now,
+    /// rather than at publication, so the file can be run before it is
+    /// published. A stage that cannot says so and stays private. Applying them
+    /// twice is the same as once, and a discard afterwards still removes the file.
+    fn apply_permissions(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
+        Box::pin(async {
+            Err(FsError::Unsupported(
+                "this stage applies its permissions at publication".into(),
+            ))
+        })
+    }
     fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>>;
 }
 
