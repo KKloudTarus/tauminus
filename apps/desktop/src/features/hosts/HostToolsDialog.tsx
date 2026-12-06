@@ -1,15 +1,64 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useId, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useState, useSyncExternalStore } from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { Dialog } from "@/design/Dialog.tsx";
+import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
+
 import { HostForm } from "./HostEditor.tsx";
 import { describeLink } from "./HostLinkStatus.tsx";
 import { isProd } from "./hosts-store.ts";
+import { rescanReason } from "./inventory-store.ts";
 
 const noSubscribe = () => () => {};
+
+function HostEnvironment({
+  client,
+  host,
+}: {
+  client: PreflightClient | undefined;
+  host: string | null;
+}) {
+  const [inventory, setInventory] = useState<InventoryView>();
+  const [failure, setFailure] = useState<string>();
+  useEffect(() => {
+    let current = true;
+    void client?.get(host).then(
+      (view) => {
+        if (current) setInventory(view);
+      },
+      (error: unknown) => {
+        if (current) setFailure(error instanceof Error ? error.message : String(error));
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [client, host]);
+  return (
+    <dl>
+      {(["shells", "runtimes"] as const).map((group) => {
+        const probe = inventory?.probes.find((item) => item.group === group);
+        const facts = probe?.data.map((fact) => fact.version || fact.name).join(", ");
+        return (
+          <div key={group}>
+            <dt>{group === "shells" ? "Shells" : "Runtimes"}</dt>
+            <dd>
+              {facts ||
+                probe?.reason ||
+                failure ||
+                (probe?.status === "found" || probe?.status === "notFound"
+                  ? "None found"
+                  : "Not checked")}
+            </dd>
+          </div>
+        );
+      })}
+    </dl>
+  );
+}
 
 const sections = ["Hosts", "SFTP", "Keys & vaults", "Tunnels", "Terminal tools"] as const;
 type Section = (typeof sections)[number];
@@ -62,6 +111,13 @@ export function HostToolsDialog({
   const listed = view.hosts.filter((item) => !tag || item.tags.includes(tag));
   const tags = [...new Set(view.hosts.flatMap((item) => item.tags))].toSorted();
   const link = host ? hostLinks.get(host.id) : undefined;
+  const scanning = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
+    host ? (shell.inventory?.state(host.id).scanning ?? false) : false,
+  );
+  const scanReason =
+    shell.inventory && host?.protocol === "ssh"
+      ? rescanReason(link, scanning)
+      : "Available for saved SSH hosts";
   const connection = host ? describeLink(link) : missing ? "Saved host unavailable" : "Local";
   const changeTarget = (id: string) => {
     setTarget(id);
@@ -175,10 +231,16 @@ export function HostToolsDialog({
                   <dd>{host.address}</dd>
                   <dt>Protocol</dt>
                   <dd>{host.protocol.toUpperCase()}</dd>
+                  <dt>Identity</dt>
+                  <dd>
+                    {vault.identities.find((identity) => identity.id === host.settings.identity)
+                      ?.name ?? (host.settings.identity ? "Saved identity" : "Host defaults")}
+                  </dd>
                 </dl>
               )}
               {!missing && (
                 <>
+                  <HostEnvironment key={target} client={shell.preflight} host={host?.id ?? null} />
                   <h4>Projects</h4>
                   <ul>
                     {projects
@@ -195,6 +257,17 @@ export function HostToolsDialog({
                   >
                     Open terminal
                   </button>
+                  {host && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={scanReason !== undefined}
+                      title={scanReason}
+                      onClick={() => void shell.inventory?.scan(host.id, { label: host.label })}
+                    >
+                      Rescan sessions
+                    </button>
+                  )}
                 </>
               )}
             </>
