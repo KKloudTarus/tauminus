@@ -136,7 +136,15 @@ fn a_long_skipped_list_is_cut_and_its_text_cleaned() {
             .map(|i| (format!("h{i}\u{202e}"), "x".repeat(200)))
             .collect(),
     };
-    let result = import_result(report, &tauminus_domain::Inventory::default());
+    let result = import_result(
+        report,
+        crate::hosts::HostsView {
+            groups: Vec::new(),
+            hosts: Vec::new(),
+            order: Vec::new(),
+            revision: 0,
+        },
+    );
     assert_eq!(result.skipped.len(), 50);
     assert_eq!(result.skipped_count, 60);
     assert_eq!(result.skipped[0].alias, "h0", "the bidi override is gone");

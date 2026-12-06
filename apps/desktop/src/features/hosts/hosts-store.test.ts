@@ -114,12 +114,79 @@ describe("HostsStore", () => {
     await importing;
     await expect.poll(async () => store.getSnapshot().view).toEqual(await client.list());
     const labels = store.getSnapshot().view.hosts.map((h) => h.label);
-    if (mutation === "save") expect(labels).toContain("later");
-    else expect(labels).not.toContain("existing");
+    // The mutation's change is kept: the host saved, or the host deleted gone.
+    expect(mutation === "save" ? labels.includes("later") : !labels.includes("existing")).toBe(
+      true,
+    );
     expect(labels).toContain(source === "file" ? "moba-web" : "web-1");
     expect(store.getSnapshot().backgroundImport?.kind).toBe("report");
     expect(store.getSnapshot().notice).toContain("Imported");
   });
+
+  it.each([
+    ["file", "save"],
+    ["file", "delete"],
+    ["cloud", "save"],
+    ["cloud", "delete"],
+  ] as const)(
+    "keeps a later %s import whose reply comes before an earlier %s's",
+    async (source, mutation) => {
+      const client = fakeHosts();
+      const existing = (await client.saveHost({ label: "existing", address: "existing.test" }))
+        .hosts[0]!;
+      let committed!: () => void;
+      const written = new Promise<void>((done) => {
+        committed = done;
+      });
+      let release!: () => void;
+      const held = new Promise<void>((done) => {
+        release = done;
+      });
+      // The mutation is saved first; its reply is held past the import's.
+      const store = new HostsStore({
+        ...client,
+        async saveHost(host) {
+          const stale = await client.saveHost(host);
+          committed();
+          await held;
+          return stale;
+        },
+        async deleteHost(id) {
+          const stale = await client.deleteHost(id);
+          committed();
+          await held;
+          return stale;
+        },
+      });
+      await store.load();
+      const changing =
+        mutation === "save"
+          ? store.saveHost({ label: "earlier", address: "earlier.test" })
+          : store.deleteHost(existing.id);
+      await written;
+      if (source === "file") await store.importFrom("mobaXterm", true);
+      else {
+        const preview = await store.cloudPreview({
+          provider: "digitalOcean",
+          scope: null,
+          address: "public",
+        });
+        await store.cloudImport(preview.token, "DigitalOcean", true);
+      }
+      const imported = store.getSnapshot().view;
+      release();
+      await changing;
+      expect(store.getSnapshot().view).toEqual(imported);
+      expect(store.getSnapshot().view).toEqual(await client.list());
+      const labels = store.getSnapshot().view.hosts.map((h) => h.label);
+      // The mutation's change is kept: the host saved, or the host deleted gone.
+      expect(mutation === "save" ? labels.includes("earlier") : !labels.includes("existing")).toBe(
+        true,
+      );
+      expect(labels).toContain(source === "file" ? "moba-web" : "web-1");
+      expect(store.getSnapshot().backgroundImport?.kind).toBe("report");
+    },
+  );
 
   it("publishes a settled import while an alias count from an earlier load is still pending", async () => {
     const client = fakeHosts();
@@ -173,7 +240,7 @@ describe("HostsStore", () => {
     expect(store.getSnapshot().configAliases).toBe(8);
   });
 
-  it("preserves a host saved while the finalization refresh is waiting to reply", async () => {
+  it("preserves a host saved while a refresh is waiting to reply", async () => {
     const client = fakeHosts();
     let captured!: () => void;
     const reading = new Promise<void>((resolve) => {
@@ -183,12 +250,15 @@ describe("HostsStore", () => {
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
+    let hold = false;
     const store = new HostsStore({
       ...client,
       async list() {
         const snapshot = await client.list();
-        captured();
-        await held;
+        if (hold) {
+          captured();
+          await held;
+        }
         return snapshot;
       },
       async importSshConfig(token, chosen, finalizing) {
@@ -196,18 +266,20 @@ describe("HostsStore", () => {
         return client.importSshConfig(token, chosen);
       },
     });
+    await store.load();
     const preview = await store.sshConfigPreview();
-    const settling = store.importSshConfig(preview.token, [
+    await store.importSshConfig(preview.token, [
       preview.hosts.findIndex((h) => h.state.kind === "new"),
     ]);
-    await reading;
-    await settling;
     expect(store.getSnapshot().sshImport?.kind).toBe("complete");
+    expect(store.getSnapshot().view).toEqual(await client.list());
+    hold = true;
+    const refreshing = store.load();
+    await reading;
     await store.saveHost({ label: "concurrent", address: "concurrent.test" });
     const current = await client.list();
     release();
-    // Let the stale reply reach the epoch check before inspecting the view.
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await refreshing;
     expect(store.getSnapshot()).toMatchObject({
       view: current,
       status: "ready",

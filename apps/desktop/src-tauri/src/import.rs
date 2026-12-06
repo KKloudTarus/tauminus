@@ -19,7 +19,7 @@ use tauminus_import::{Parsed, csv, decode, mobaxterm, putty, securecrt};
 use tauri::State;
 
 use crate::files::Home;
-use crate::hosts::{Hosts, ImportResult, import_result};
+use crate::hosts::{Hosts, ImportResult, import_result, listed};
 use crate::ipc::{CommandError, ErrorCode};
 use crate::zmodem::Choosing;
 
@@ -95,14 +95,14 @@ async fn import_read(
     let parsed = tokio::time::timeout_at(deadline, blocking(reading))
         .await
         .map_err(|_| timed_out())???;
-    let (report, inventory) =
-        book.import_by(&parsed, deadline)
-            .await
-            .map_err(|error| match error {
-                HostBookError::TimedOut => timed_out(),
-                other => other.into(),
-            })?;
-    Ok(import_result(report, &inventory))
+    let (report, _) = book
+        .import_by(&parsed, deadline)
+        .await
+        .map_err(|error| match error {
+            HostBookError::TimedOut => timed_out(),
+            other => other.into(),
+        })?;
+    Ok(import_result(report, listed(book)))
 }
 
 pub(crate) fn timed_out() -> CommandError {

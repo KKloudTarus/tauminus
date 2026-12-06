@@ -49,6 +49,14 @@ pub struct ImportReport {
     pub durability_warning: Option<String>,
 }
 
+/// A list in force and the revision it was held at: each list the book
+/// holds gets a higher one.
+#[derive(Debug, Clone)]
+pub struct Revised {
+    pub inventory: Arc<Inventory>,
+    pub revision: u64,
+}
+
 struct HostEdit {
     before: Inventory,
     after: Inventory,
@@ -323,6 +331,10 @@ pub struct HostBook {
     /// `inventory`'s lock is held.
     version: StdMutex<StoreVersion>,
     revision: watch::Sender<u64>,
+    /// The list in force and its revision, set in the same step that
+    /// moves `revision`: replies read it without waiting for the list's
+    /// lock, which a slow save can hold.
+    shown: StdMutex<Revised>,
     /// Held while a change becomes the list in force and the revision moves,
     /// and by an agent start from its check of the revision to the queueing
     /// of its command ([`crate::ports::AdmissionFence`]).
@@ -345,12 +357,17 @@ impl HostBook {
         let (inventory, version) = store.load().await?;
         let marks = PolicyMarks::default();
         marks.set(&inventory);
+        let shown = StdMutex::new(Revised {
+            inventory: Arc::new(inventory.clone()),
+            revision: 0,
+        });
         Ok(Self {
             store,
             marks,
             inventory: Mutex::new(inventory),
             version: StdMutex::new(version),
             revision: watch::Sender::new(0),
+            shown,
             order: Arc::default(),
             login_revisions: StdMutex::default(),
             observer: OnceLock::new(),
@@ -381,6 +398,10 @@ impl HostBook {
             // O(H): a list is copied whole to change, so this costs no more.
             self.marks.set(current);
             self.revision.send_modify(|revision| *revision += 1);
+            *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = Revised {
+                inventory: Arc::new(current.clone()),
+                revision: *self.revision.borrow(),
+            };
             before
         };
         self.publish(&before, current);
@@ -462,6 +483,16 @@ impl HostBook {
 
     pub async fn snapshot(&self) -> Inventory {
         self.inventory.lock().await.clone()
+    }
+
+    /// The list in force and its revision, without waiting for the list's
+    /// lock. A later revision is a later list, so a view built from it can
+    /// be ordered against another reply's. O(1).
+    pub fn revised(&self) -> Revised {
+        self.shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The list as it is now, without a copy, read-only. Holds the list's

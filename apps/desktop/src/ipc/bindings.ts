@@ -1938,6 +1938,11 @@ export type HostsView = {
 	groups: GroupView[],
 	hosts: HostView[],
 	order: string[],
+	/**
+	 *  The revision of the list shown: a later list has a higher one, so a
+	 *  reply that arrives late never replaces a newer view. Saturates.
+	 */
+	revision: number,
 };
 
 /**

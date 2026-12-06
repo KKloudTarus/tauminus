@@ -155,7 +155,20 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
 
   const fallbackHosts = () => hosts.toSorted(fallbackCompareHosts);
 
-  const view = (): HostsView => ({
+  // Each list that differs from the one last shown gets the next revision,
+  // as the backend's does when it holds a new list.
+  let revision = 0;
+  let shown = "";
+  const view = (): HostsView => {
+    const listed = list();
+    const content = JSON.stringify(listed);
+    if (content !== shown) {
+      shown = content;
+      revision += 1;
+    }
+    return { ...listed, revision };
+  };
+  const list = (): Omit<HostsView, "revision"> => ({
     groups: structuredClone(groups),
     hosts: fallbackHosts().map((h) =>
       Object.assign(structuredClone(h), {

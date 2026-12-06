@@ -19,7 +19,9 @@ use tauminus_app::{ConfigState, HostBook, HostBookError, config_states_in};
 use tauminus_domain::MAX_HOSTS;
 use tauri::{Manager as _, State};
 
-use crate::hosts::{Hosts, ImportResult, SshConfig, import_result_listing, is_bidi_control};
+use crate::hosts::{
+    Hosts, ImportResult, SshConfig, import_result_listing, is_bidi_control, listed,
+};
 use crate::ipc::{CommandError, ErrorCode};
 
 /// The longest alias, user or address shown, and the longest path or reason.
@@ -345,7 +347,7 @@ async fn import_chosen_by(
     Ok(SshConfigImported {
         durability_warning: report.durability_warning.take(),
         // Every skip, as at most 10 000 aliases are chosen.
-        result: import_result_listing(report, &inventory, MAX_HOSTS),
+        result: import_result_listing(report, listed(book), MAX_HOSTS),
         preview: self::shown(token, &entries, states, total),
     })
 }

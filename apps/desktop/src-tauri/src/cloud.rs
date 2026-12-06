@@ -16,7 +16,7 @@ use tauminus_app::{HostBookError, ImportReport};
 use tauminus_cloud::Clis;
 use tauri::State;
 
-use crate::hosts::{Hosts, ImportResult, import_result};
+use crate::hosts::{Hosts, ImportResult, import_result, listed};
 use crate::ipc::{CommandError, ErrorCode};
 
 /// Entries each list of a preview shows; the rest are counted.
@@ -323,7 +323,7 @@ async fn import(
     // The save is bounded as a file import is: past the limit nothing is
     // saved, and a rename admitted before it ends with its real result.
     let deadline = tokio::time::Instant::now() + crate::import::IMPORT_LIMIT;
-    let (report, inventory) = book
+    let (report, _) = book
         .import_cloud_by(&listing, address, deadline)
         .await
         .map_err(|e: HostBookError| match e {
@@ -340,7 +340,7 @@ async fn import(
                 skipped: report.skipped,
                 durability_warning: report.durability_warning,
             },
-            &inventory,
+            listed(book),
         ),
     })
 }

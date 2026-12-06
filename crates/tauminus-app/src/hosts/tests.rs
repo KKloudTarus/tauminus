@@ -2275,3 +2275,41 @@ async fn a_file_import_with_a_lost_reply_reports_only_the_hosts_that_held() {
     assert_eq!(report.skipped, [("cache".into(), UNCONFIRMED.into())]);
     assert!(report.durability_warning.is_some());
 }
+
+/// The list a reply shows moves with each list held, never with a save
+/// that failed, and is read while a slow save holds the list's lock.
+#[tokio::test]
+async fn the_revised_list_follows_each_held_list() {
+    let (store, book) = book().await;
+    let start = book.revised();
+    let host = sample(&book, "web");
+    let id = host.id.clone();
+    book.edit(|list| list.put_host(host)).await.unwrap();
+    let saved = book.revised();
+    assert!(saved.revision > start.revision);
+    assert!(saved.inventory.host(&id).is_some());
+
+    store.fail.store(true, Ordering::Relaxed);
+    book.edit(|list| list.remove_host(&id).map(drop))
+        .await
+        .unwrap_err();
+    assert_eq!(book.revised().revision, saved.revision);
+    store.fail.store(false, Ordering::Relaxed);
+
+    store.slow.store(300, Ordering::Relaxed);
+    let book = Arc::new(book);
+    let slow = tokio::spawn({
+        let book = Arc::clone(&book);
+        async move {
+            book.edit(|list| list.remove_host(&id).map(drop))
+                .await
+                .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(book.revised().revision, saved.revision);
+    slow.await.unwrap();
+    let deleted = book.revised();
+    assert!(deleted.revision > saved.revision);
+    assert_eq!(*deleted.inventory, book.snapshot().await);
+}

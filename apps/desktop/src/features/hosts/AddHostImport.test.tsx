@@ -413,7 +413,8 @@ describe("An import under way", () => {
       expect(made.app.hosts.getSnapshot().notice).toContain(warning);
       expect(made.toasts).toEqual([]);
       expect(made.closed).toEqual([]);
-      expect(refreshStarted).toBe(finalizing);
+      // The reply carries the list at its revision: no refresh is needed.
+      expect(refreshStarted).toBe(false);
       await expect.element(page.getByRole("button", { name: "Cancel" })).toBeEnabled();
       await userEvent.keyboard("{Escape}");
       expect(made.closed).toEqual(["closed"]);

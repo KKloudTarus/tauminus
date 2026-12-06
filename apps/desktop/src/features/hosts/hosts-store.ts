@@ -49,7 +49,7 @@ export interface HostsState {
   readonly notice: string | undefined;
 }
 
-const EMPTY: HostsView = { groups: [], hosts: [], order: [] };
+const EMPTY: HostsView = { groups: [], hosts: [], order: [], revision: 0 };
 
 /** The tag that marks a production host, as the domain's `PROD_TAG` names it. */
 export const PROD_TAG = "prod";
@@ -139,8 +139,7 @@ export class HostsStore {
   async #loadView(): Promise<void> {
     const epoch = ++this.#epoch;
     try {
-      const view = await this.#client.list();
-      if (epoch === this.#epoch) this.#setView(view, {}, false);
+      this.#setView(await this.#client.list());
     } catch (error) {
       if (epoch !== this.#epoch) return;
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
@@ -300,18 +299,13 @@ export class HostsStore {
         onFinalizing?.();
       });
       if (finalizing) {
-        // The committed snapshot can precede another mutation already shown
-        // in this window. Keep the complete report and read today's list.
-        this.#set({
-          ...this.#state,
+        // Its list is shown only if no newer one is: see `#setView`.
+        this.#setView(done.result.view, {
           sshImport: { kind: "complete", done, count: chosen.length },
           notice: [done.durabilityWarning, importNotice(done.result, "~/.ssh/config")]
             .filter(Boolean)
             .join(" "),
         });
-        // Another host writer can hold the list lock indefinitely. Its refresh
-        // has its own epoch and error handling; the import can settle now.
-        void this.#loadView();
       } else {
         this.#setView(
           done.result.view,
@@ -383,11 +377,9 @@ export class HostsStore {
   }
 
   /**
-   * Runs one import and shows its result. The view it returns is shown only
-   * when no other view landed while it ran: a host saved or deleted in the
-   * meantime, whose reply came first, would be undone by the import's older
-   * snapshot. Otherwise the list is read again, as after an SSH import that
-   * finalized.
+   * Runs one import and shows its result. Its list is shown only if no newer
+   * one is (see `#setView`): a host saved or deleted while it ran keeps its
+   * change in whichever order the replies arrive.
    */
   async #importOther(
     from: string,
@@ -396,7 +388,6 @@ export class HostsStore {
   ): Promise<ImportResult | null> {
     if (this.#state.backgroundImport?.kind === "pending")
       throw new Error("Another import is still running");
-    const epoch = this.#epoch;
     const finalizing = this.#state.sshImport?.kind === "finalizing";
     const background = finalizing || detached;
     if (background || this.#state.backgroundImport) {
@@ -418,13 +409,7 @@ export class HostsStore {
       const shown: Partial<HostsState> = background
         ? { notice, backgroundImport: report }
         : { notice };
-      if (!finalizing && epoch === this.#epoch) {
-        this.#setView(result.view, shown);
-      } else {
-        this.#set({ ...this.#state, ...shown });
-        // The refresh has its own epoch: a later write still wins over it.
-        void this.#loadView();
-      }
+      this.#setView(result.view, shown);
       return result;
     } catch (error) {
       if (background) {
@@ -444,8 +429,19 @@ export class HostsStore {
     if (this.#state.notice !== undefined) this.#set({ ...this.#state, notice: undefined });
   }
 
-  #setView(view: HostsView, extra: Partial<HostsState> = {}, bumpEpoch = true): void {
-    if (bumpEpoch) this.#epoch += 1;
+  /**
+   * Shows `view` with `extra`, unless the list shown has a later revision:
+   * replies can arrive in another order than their changes were saved, and
+   * an older list would undo a newer change. `extra` applies either way. A
+   * shown list ends the wait of an earlier refresh, so its failure is not
+   * reported.
+   */
+  #setView(view: HostsView, extra: Partial<HostsState> = {}): void {
+    if (view.revision < this.#state.view.revision) {
+      this.#set({ ...this.#state, ...extra });
+      return;
+    }
+    this.#epoch += 1;
     this.#groupNames = new Map(view.groups.map((g) => [g.id, g.name]));
     this.#guarded = new Map(view.hosts.map((h) => [h.id, h.guarded]));
     this.#hosts = new Map(view.hosts.map((h) => [h.id, h]));
