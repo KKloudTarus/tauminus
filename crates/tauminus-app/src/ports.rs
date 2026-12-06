@@ -2707,7 +2707,7 @@ pub struct Reconciled {
 /// A saved host link for an agent launch. Reconnects keep the channel;
 /// removing and restoring the host creates a different one, even for the same ID.
 #[derive(Debug, Clone)]
-pub struct AgentLink(pub watch::Receiver<crate::host_links::LinkStatus>);
+pub struct AgentLink(pub watch::Receiver<()>);
 
 impl AgentLink {
     #[must_use]
@@ -2966,6 +2966,7 @@ pub trait AgentTmux: Send + Sync + 'static {
     fn start<'a>(
         &'a self,
         host: &'a HostRef,
+        link: Option<&'a AgentLink>,
         start: &'a AgentTmuxStart,
     ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>>;
 
@@ -2993,6 +2994,7 @@ pub trait AgentTmux: Send + Sync + 'static {
     fn find<'a>(
         &'a self,
         host: &'a HostRef,
+        link: Option<&'a AgentLink>,
         session: &'a tauminus_domain::agent_launch::LaunchToken,
         agent: &'a tauminus_domain::agent_launch::LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>>;

@@ -322,7 +322,12 @@ impl TmuxAgentRuntime {
         while let Some((attempt, held)) = self.claim(key) {
             match self
                 .tmux
-                .find(&key.host, &attempt.tokens.session, &attempt.tokens.agent)
+                .find(
+                    &key.host,
+                    attempt.key.link.as_ref(),
+                    &attempt.tokens.session,
+                    &attempt.tokens.agent,
+                )
                 .await
             {
                 Ok(Some(created)) if created.key.host == key.host => {
@@ -386,7 +391,12 @@ impl TmuxAgentRuntime {
             };
             match self
                 .tmux
-                .find(host, &attempt.tokens.session, &attempt.tokens.agent)
+                .find(
+                    host,
+                    attempt.key.link.as_ref(),
+                    &attempt.tokens.session,
+                    &attempt.tokens.agent,
+                )
                 .await
             {
                 Ok(Some(created)) if &created.key.host == host => {
@@ -584,6 +594,7 @@ impl TmuxAgentRuntime {
             .tmux
             .start(
                 &start.host,
+                start.link.as_ref(),
                 &AgentTmuxStart {
                     name,
                     folder: start.folder.clone(),

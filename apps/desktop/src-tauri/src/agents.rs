@@ -1500,8 +1500,7 @@ async fn launch_link(
     };
     let link = crate::host_links::with_ssh_host(hosts, id.as_str(), |id| {
         links
-            .status_with_incarnation(&id)
-            .map(|(status, _)| tauminus_app::ports::AgentLink(status))
+            .agent_link(&id)
             .ok_or_else(|| AgentError::Runtime(guarded_start()).into())
     })
     .await

@@ -83,6 +83,7 @@ impl AgentTmux for Tmux {
     fn start<'a>(
         &'a self,
         host: &'a HostRef,
+        _link: Option<&'a tauminus_app::ports::AgentLink>,
         start: &'a AgentTmuxStart,
     ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>> {
         self.starts
@@ -127,6 +128,7 @@ impl AgentTmux for Tmux {
     fn find<'a>(
         &'a self,
         _host: &'a HostRef,
+        _link: Option<&'a tauminus_app::ports::AgentLink>,
         session: &'a LaunchToken,
         _agent: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
@@ -1133,7 +1135,8 @@ async fn old_watcher_cleanup_during_a_restored_start_preserves_its_lost_reply_fo
     let (old_sender, old_status) = tokio::sync::watch::channel(LinkStatus::Idle);
     let old = sessions.watch_link(id.clone(), old_status);
     let (_restored_sender, restored_status) = tokio::sync::watch::channel(LinkStatus::Idle);
-    let restored = AgentLink(restored_status.clone());
+    let (_lifetime, restored_lifetime) = tokio::sync::watch::channel(());
+    let restored = AgentLink(restored_lifetime);
     *tmux.hold_starts.lock().unwrap() = true;
     *tmux.lose_reply.lock().unwrap() = true;
     *tmux.lookup_fails.lock().unwrap() = true;
@@ -1165,12 +1168,11 @@ async fn old_watcher_cleanup_during_a_restored_start_preserves_its_lost_reply_fo
 
 #[tokio::test]
 async fn a_restored_link_cannot_adopt_a_previous_incarnations_attempt() {
-    use tauminus_app::host_links::LinkStatus;
     use tauminus_app::ports::AgentLink;
 
     let world = world();
-    let (old, old_status) = tokio::sync::watch::channel(LinkStatus::Idle);
-    let (_new, new_status) = tokio::sync::watch::channel(LinkStatus::Idle);
+    let (old, old_status) = tokio::sync::watch::channel(());
+    let (_new, new_status) = tokio::sync::watch::channel(());
     let mut request = start(AgentCli::Codex, &[]);
     request.link = Some(AgentLink(old_status));
     *world.tmux.lose_reply.lock().unwrap() = true;
