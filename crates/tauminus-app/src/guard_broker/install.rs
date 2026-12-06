@@ -868,12 +868,13 @@ impl HelperInstaller {
     /// so both say the same: the verified helper's path, or why there is none
     /// and whether an older version is there. Read-only.
     ///
-    /// What the host shows now comes first: an unsafe folder or a file the
-    /// check cannot place is said even when an earlier install found the home
-    /// noexec, and so is a look that failed ([`Unavailable::Unchecked`]): only a
-    /// file the server says is not there counts as absent. The noexec mark is
-    /// honoured only for the login, account, version and path it was observed
-    /// with.
+    /// What the host shows now comes first: an unsafe folder, a file that is
+    /// not a private one of the account, and a look that failed
+    /// ([`Unavailable::Unchecked`]) are said even when an earlier install found
+    /// the home noexec. Only a file the server says is not there counts as
+    /// absent. The noexec mark is honoured, for a missing helper and for a
+    /// trusted file that did not verify, only for the login, account, version
+    /// and path it was observed with.
     async fn diagnose(&self, seen: &Seen) -> Result<String, (Unavailable, bool)> {
         let plan = &seen.plan;
         if let Some(path) = self.locator.path(&HostRef::Saved(plan.host.clone())).await
@@ -881,13 +882,11 @@ impl HelperInstaller {
         {
             return Ok(path);
         }
-        let (why, update) = self.why_not(seen).await;
-        if matches!(
-            why,
-            Unavailable::UnsafeFolder | Unavailable::CheckFailed | Unavailable::Unchecked
-        ) {
-            return Err((why, update));
-        }
+        let (why, update) = match self.why_not(seen).await {
+            Look::Shown(why) => return Err((why, false)),
+            Look::Unverified => (Unavailable::CheckFailed, false),
+            Look::Missing(why, update) => (why, update),
+        };
         if let Some(mark) = self.records.unsupported(&plan.host).await
             && mark == noexec_mark(plan)
         {
@@ -908,25 +907,30 @@ impl HelperInstaller {
     /// Why no verified helper is there, read-only. Only "no such file" from
     /// the server is absence: any other error of a look is
     /// [`Unavailable::Unchecked`], never "not installed" or "cannot be used".
-    async fn why_not(&self, seen: &Seen) -> (Unavailable, bool) {
+    async fn why_not(&self, seen: &Seen) -> Look {
         let plan = &seen.plan;
         let mut parent_exists = true;
         for folder in std::iter::once(&plan.home).chain(&plan.folders) {
             match seen.fs.lstat(folder).await {
                 Ok(stat) if folder_trusted(&stat, &plan.account) => {}
-                Ok(_) => return (Unavailable::UnsafeFolder, false),
+                Ok(_) => return Look::Shown(Unavailable::UnsafeFolder),
                 Err(FsError::NotFound(_)) => {
                     parent_exists = false;
                     break;
                 }
-                Err(_) => return (Unavailable::Unchecked, false),
+                Err(_) => return Look::Shown(Unavailable::Unchecked),
             }
         }
         if parent_exists {
             match seen.fs.lstat(&plan.path).await {
-                Ok(_) => return (Unavailable::CheckFailed, false),
+                Ok(stat)
+                    if stat.entry.kind == EntryKind::File && file_trusted(&stat, &plan.account) =>
+                {
+                    return Look::Unverified;
+                }
+                Ok(_) => return Look::Shown(Unavailable::CheckFailed),
                 Err(FsError::NotFound(_)) => {}
-                Err(_) => return (Unavailable::Unchecked, false),
+                Err(_) => return Look::Shown(Unavailable::Unchecked),
             }
         }
         let guard = plan
@@ -943,17 +947,17 @@ impl HelperInstaller {
                 .map(|entry| entry.name)
                 .collect::<Vec<_>>(),
             Err(FsError::NotFound(_)) => Vec::new(),
-            Err(_) => return (Unavailable::Unchecked, false),
+            Err(_) => return Look::Shown(Unavailable::Unchecked),
         };
         match classify_versions(listed.iter().map(String::as_str), current) {
-            Versions::Older(have) => (
+            Versions::Older(have) => Look::Missing(
                 Unavailable::TooOld {
                     have: show(have),
                     need: show(current),
                 },
                 true,
             ),
-            Versions::None | Versions::Newer => (Unavailable::NotInstalled, false),
+            Versions::None | Versions::Newer => Look::Missing(Unavailable::NotInstalled, false),
         }
     }
 
@@ -1347,6 +1351,17 @@ fn map_open(error: &FsError) -> Unavailable {
         FsError::Unsupported(_) => Unavailable::WindowsHost,
         _ => Unavailable::NoLink,
     }
+}
+
+/// What a read-only look at the host found where no verified helper is.
+enum Look {
+    /// What the host shows now, said before any kept mark: an unsafe folder,
+    /// a file that is not a private one of the account, a look that failed.
+    Shown(Unavailable),
+    /// A private file of the account stands at the path and did not verify.
+    Unverified,
+    /// No file: why, and whether an older version is there.
+    Missing(Unavailable, bool),
 }
 
 /// A real directory of the account with no group or other write bit. `lstat`

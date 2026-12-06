@@ -1512,3 +1512,57 @@ async fn a_look_at_the_host_that_failed_is_unchecked_and_offers_nothing() {
         assert!(offer.is_some(), "{at}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_launch() {
+    let rig = rig();
+    assert!(install(&rig).await.installed());
+    // The helper file stays where the install put it, a private file of the
+    // account. The home is remounted noexec: the file no longer verifies, and
+    // the user's retry finds the home noexec.
+    rig.fs.set(
+        &helper_path(),
+        Node::File {
+            mode: 0o700,
+            uid: UID,
+            bytes: rig.bytes.clone(),
+        },
+    );
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::CheckFailed);
+    let offer = offer.expect("an install is offered");
+    assert_eq!(
+        rig.installer.install(request(&offer), Origin::User).await,
+        InstallOutcome::NoExec
+    );
+    // Status and the launch say why, not "cannot be used".
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::NoExec);
+    assert!(offer.is_some(), "the retry stays offered");
+    assert_eq!(
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::NoExec
+    );
+    let (admitted, opens) = launch_gate(&rig).await;
+    assert_eq!(admitted, Err(Unavailable::NoExec.message()));
+    assert_eq!(opens, 0);
+    // A file the account does not keep private is said first: the mark does
+    // not hide it.
+    rig.fs.set(
+        &helper_path(),
+        Node::File {
+            mode: 0o722,
+            uid: UID,
+            bytes: rig.bytes.clone(),
+        },
+    );
+    assert_eq!(
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::CheckFailed
+    );
+}
