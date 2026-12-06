@@ -35,7 +35,7 @@
 //! | user consent | the record is written, then the upload may start |
 //! | upload done | read back and compared with the bundled SHA-256 |
 //! | checksum mismatch | the partial file is removed, nothing is renamed, the user is told |
-//! | helper replaced on the host | the broker's `hello` digest differs from the bundled one: the run closes |
+//! | helper replaced on the host | the helper reports its own SHA-256 in `hello`; one that differs from the bundled digest closes the run. The helper vouches for itself, so this catches a stale or wrong file and not a hostile one: the trust root is the account |
 //! | link up | `start(host, incarnation)` opens a channel |
 //! | link down | the channel ends; every held call is withdrawn, the table is empty |
 //! | host removed, restored under the same id | the older incarnation is a no-op; the newer one replaces the run |
@@ -77,7 +77,10 @@
 //!   and the spool path the hook is written with (`--socket`, `--spool`).
 //!   Anything else denies the launch with its reason.
 //! - [`GuardBroker::start`] opens the channel for a link incarnation;
-//!   [`GuardBroker::stop`] ends it when the last agent ended.
+//!   [`GuardBroker::stop`] ends it when the last agent ended or the host was
+//!   deleted (`None` as the incarnation ends whatever is there). A host that
+//!   is deleted also ends its own task at the next change of the saved hosts,
+//!   but a caller that knows it should stop it.
 //! - [`GuardBroker::register`] and [`GuardBroker::unregister`] put an agent
 //!   key with the broker before its launch and after its end.
 //! - [`GuardBroker::subscribe`] is the stream of approvals;
@@ -105,9 +108,12 @@ pub use self::install::{
 };
 pub use self::ports::{
     BrokerTransport, Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource,
-    MAX_HELPER_BYTES, OpenError, PolicyError, PolicySource, RecordError, RunOutcome, Target,
+    MAX_HELPER_BYTES, OpenError, Opened, PolicyError, PolicySource, RecordError, RunOutcome,
+    Target,
 };
-pub use self::run::{GuardBroker, GuardDeps, RegisterError, ReplyError, StartResult, backoff};
+pub use self::run::{
+    GuardBroker, GuardDeps, RegisterError, ReplyError, STABLE_RUN, StartResult, backoff,
+};
 
 /// Why agents are unavailable on a guarded host, with the action that cures it.
 /// Every message is fixed text: nothing the host said is in it.

@@ -5,7 +5,7 @@
 
 use super::support::{
     AGENT, OTHER, SHA, SOCKET, SPOOL, applied, approvals, bound, cancelled, expected, frame,
-    heartbeat, held, hello, hello_json, key, live_core, registered, snapshot, writes,
+    heartbeat, held, held_json, hello, hello_json, key, live_core, registered, snapshot, writes,
 };
 use crate::guard_broker::core::{
     APPLIED, ApprovalId, Close, Core, HEARTBEAT_EVERY, HOLD, In, LOSS, Out, READY, REGISTER,
@@ -33,6 +33,7 @@ fn reply(id: u64, revision: u64, choice: Choice) -> In {
         id,
         revision,
         choice,
+        confirm: None,
     }
 }
 
@@ -590,4 +591,160 @@ fn a_snapshot_carries_the_revision_the_flag_and_at_most_401_patterns() {
     assert_eq!((big.allow.len(), big.deny.len()), (300, 101));
     let huge = crate::guard_broker::Snapshot::from_policy(&policy(500, 10, true));
     assert_eq!((huge.allow.len(), huge.deny.len()), (401, 0));
+}
+
+#[test]
+fn text_from_the_host_is_made_visible_before_a_view_sees_it() {
+    use crate::guard_broker::core::visible;
+    // Plain text, tabs aside, is untouched, backslashes and quotes included.
+    assert_eq!(
+        visible("git log --format=\"%h\\n\""),
+        "git log --format=\"%h\\n\""
+    );
+    // A control character shows as its picture, one for one.
+    assert_eq!(visible("a\nb\tc\x1b[2J"), "a\u{240a}b\u{2409}c\u{241b}[2J");
+    assert_eq!(visible("\x7f"), "\u{2421}");
+    // A character that reorders or hides text shows as its code point.
+    assert_eq!(visible("ls \u{202e}gpj.txt"), "ls ⟨U+202E⟩gpj.txt");
+    assert_eq!(visible("a\u{200b}b\u{feff}"), "a⟨U+200B⟩b⟨U+FEFF⟩");
+    assert_eq!(visible("x\u{85}y\u{2028}z"), "x⟨U+0085⟩y⟨U+2028⟩z");
+    // Two different commands never look alike: the escape of one is not the
+    // text of the other.
+    assert_ne!(visible("rm\n-rf"), visible("rm -rf"));
+    // The approval a view receives carries the visible text.
+    let (mut core, _) = live_core(1);
+    let json = held_json(1, 1, AGENT).replace("rm -rf build", "rm \\u001b[31m x \u{202e}");
+    let outs = core.step(frame(&json), 10);
+    let shown = approvals(&outs);
+    assert_eq!(shown[0].command, "rm \u{241b}[31m x ⟨U+202E⟩");
+    assert!(!shown[0].command.chars().any(char::is_control));
+}
+
+#[test]
+fn an_allow_needs_the_typed_name_when_the_policy_asks_and_a_deny_never_does() {
+    let mut named = snapshot(1);
+    named.confirm_name = Some("prod-1".to_owned());
+    let (mut core, _) = Core::start(1, expected(), named, 0);
+    for input in [hello(), bound(), applied(1)] {
+        core.step(input, 1);
+    }
+    core.step(
+        In::Register {
+            agent: key(AGENT),
+            session: None,
+            name: "a".into(),
+        },
+        2,
+    );
+    core.step(registered(AGENT), 3);
+    let shown = approvals(&core.step(held(1, 1, AGENT), 4));
+    assert!(shown[0].confirm_required);
+    let ask = |confirm: Option<&str>, choice| In::Reply {
+        id: 1,
+        revision: 1,
+        choice,
+        confirm: confirm.map(str::to_owned),
+    };
+    for typed in [None, Some("prod-2"), Some("Prod-1"), Some("")] {
+        let outs = core.step(ask(typed, Choice::Allow), 5);
+        assert_eq!(
+            replied(&outs),
+            Some(Err(ReplyRefusal::Confirm)),
+            "{typed:?}"
+        );
+        assert!(writes(&outs).is_empty(), "expected nothing");
+    }
+    assert_eq!(core.held(), 1);
+    let outs = core.step(ask(Some("prod-1"), Choice::Allow), 6);
+    assert_eq!(replied(&outs), Some(Ok(())));
+    // A Deny with no name at all.
+    core.step(held(2, 1, AGENT), 7);
+    let outs = core.step(
+        In::Reply {
+            id: 2,
+            revision: 1,
+            choice: Choice::Deny,
+            confirm: None,
+        },
+        8,
+    );
+    assert_eq!(replied(&outs), Some(Ok(())));
+    // The name follows the policy: a newer one that asks for none, or another name.
+    let mut other = snapshot(2);
+    other.confirm_name = Some("prod-9".to_owned());
+    core.step(In::Policy(other), 9);
+    core.step(applied(2), 10);
+    core.step(held(3, 2, AGENT), 11);
+    let outs = core.step(
+        In::Reply {
+            id: 3,
+            revision: 2,
+            choice: Choice::Allow,
+            confirm: Some("prod-1".to_owned()),
+        },
+        12,
+    );
+    assert_eq!(replied(&outs), Some(Err(ReplyRefusal::Confirm)));
+}
+
+#[test]
+fn unregistering_while_a_registration_waits_ends_the_wait() {
+    let (mut core, _) = live_core(1);
+    core.step(
+        In::Register {
+            agent: key(OTHER),
+            session: None,
+            name: "b".into(),
+        },
+        4,
+    );
+    let outs = core.step(In::Unregister { agent: key(OTHER) }, 5);
+    assert!(outs.contains(&Out::RegisterRefused(key(OTHER))));
+    // The answer that comes late registers nobody, and the agent can ask again.
+    assert!(
+        core.step(registered(OTHER), 6).is_empty(),
+        "expected nothing"
+    );
+    assert!(!core.is_registered(&key(OTHER)));
+    let outs = core.step(
+        In::Register {
+            agent: key(OTHER),
+            session: None,
+            name: "b".into(),
+        },
+        7,
+    );
+    assert_eq!(writes(&outs).len(), 1);
+}
+
+#[test]
+fn a_run_is_live_on_the_last_policy_only_and_a_bound_names_the_socket_asked_for() {
+    // A newer policy written before the first applied: not ready on the older.
+    let (mut core, _) = Core::start(1, expected(), snapshot(1), 0);
+    core.step(hello(), 1);
+    core.step(bound(), 1);
+    core.step(In::Policy(snapshot(2)), 2);
+    assert!(core.step(applied(1), 3).is_empty(), "expected nothing");
+    assert!(!core.live() && !core.current());
+    let outs = core.step(applied(2), 4);
+    assert!(matches!(outs[..], [Out::Ready(_)]));
+    assert!(core.current());
+    // A newer policy while live: live, not current, until applied.
+    core.step(In::Policy(snapshot(3)), 5);
+    assert!(core.live() && !core.current());
+    core.step(applied(3), 6);
+    assert!(core.current());
+    // Another socket, or one a hook cannot take.
+    for socket in ["/tmp/other.sock", "/tmp/has space.sock"] {
+        let (mut core, _) = Core::start(1, expected(), snapshot(1), 0);
+        core.step(hello(), 1);
+        let outs = core.step(
+            frame(&format!(r#"{{"type":"bound","socket":"{socket}"}}"#)),
+            2,
+        );
+        assert!(
+            matches!(closes(&outs), Some(Close::Protocol(_))),
+            "{socket}"
+        );
+    }
 }

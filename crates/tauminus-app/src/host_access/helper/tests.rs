@@ -499,7 +499,7 @@ async fn the_broker_runs_the_verified_helper_with_a_socket_named_by_digests() {
         .await
         .unwrap();
     assert!(matches!(
-        stream.events.recv().await,
+        stream.stream.events.recv().await,
         Some(TerminalEvent::Output(_))
     ));
     // Another device gets another socket on the same host.
@@ -541,9 +541,15 @@ async fn no_broker_channel_opens_without_a_verified_helper() {
     );
     hosts.host.change_file(|m| m.mode = Some(0o775));
     let _feed = hosts.host.next_journal();
+    // Not run, and not a host with no helper: the check is tried again, and then
+    // finds a file that cannot be used.
+    assert!(matches!(
+        broker.open(&hosts.id).await.err(),
+        Some(OpenError::Failed(_))
+    ));
     assert_eq!(
         broker.open(&hosts.id).await.err(),
-        Some(OpenError::NoHelper)
+        Some(OpenError::Unusable)
     );
     assert!(
         hosts.host.record(|s| s.journals.is_empty()),
@@ -571,4 +577,38 @@ async fn the_broker_channel_is_ended_when_the_host_is_disabled() {
         tokio::task::yield_now().await;
     }
     panic!("the channel was not ended");
+}
+
+/// What stands behind "no verified helper" decides what the broker does: a
+/// host that has no file is parked as having none, a file that cannot be used is
+/// said so, and a look that failed is tried again.
+#[tokio::test]
+async fn a_failed_look_at_the_helper_is_a_retried_failure_and_only_no_file_means_none() {
+    use crate::guard_broker::{BrokerTransport, OpenError};
+    // No file at all.
+    let hosts = helper_hosts("web").await;
+    let broker = SshBroker::new(Arc::clone(&hosts.hosts), "device-a");
+    assert_eq!(
+        broker.open(&hosts.id).await.err(),
+        Some(OpenError::NoHelper)
+    );
+    // A file that is there and says another version.
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.say_version("tauminus-guard 9.9.9 protocol 1\n");
+    let broker = SshBroker::new(Arc::clone(&hosts.hosts), "device-a");
+    assert_eq!(
+        broker.open(&hosts.id).await.err(),
+        Some(OpenError::Unusable)
+    );
+    // The channel to the host drops while it is looked at: not a missing file.
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.record(|_| ());
+    hosts.host.set_fail_metadata(true);
+    let broker = SshBroker::new(Arc::clone(&hosts.hosts), "device-a");
+    assert!(matches!(
+        broker.open(&hosts.id).await.err(),
+        Some(OpenError::Failed(_))
+    ));
 }

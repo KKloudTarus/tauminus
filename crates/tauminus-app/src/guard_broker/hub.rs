@@ -25,7 +25,7 @@ use super::wire::{Choice, Key};
 /// Hosts with a slot at once.
 pub(super) const MAX_HOSTS: usize = 256;
 /// Subscribers to the approval stream at once.
-pub(super) const MAX_SUBSCRIBERS: usize = 16;
+pub(crate) const MAX_SUBSCRIBERS: usize = 16;
 /// Events one subscriber may fall behind before it is dropped and must
 /// subscribe again, which gives it the pending approvals once more.
 pub(super) const SUBSCRIBER_QUEUE: usize = 64;
@@ -54,6 +54,12 @@ pub struct ApprovalStream {
 }
 
 impl ApprovalStream {
+    /// The next event if one is ready, without waiting.
+    #[cfg(test)]
+    pub(super) fn try_next(&mut self) -> Option<ApprovalEvent> {
+        self.first.pop_front().or_else(|| self.rx.try_recv().ok())
+    }
+
     /// The next event; `None` when the hub dropped this subscriber (it fell
     /// behind) or is gone. A caller that gets `None` subscribes again.
     pub async fn next(&mut self) -> Option<ApprovalEvent> {
@@ -101,6 +107,7 @@ pub(super) enum Cmd {
         id: u64,
         revision: u64,
         choice: Choice,
+        confirm: Option<String>,
         respond: oneshot::Sender<Result<(), ReplyRefusal>>,
     },
     Register {
@@ -380,11 +387,14 @@ impl Hub {
 
     /// The pending approvals and a stream of every later event, made under one
     /// lock so none is delivered twice or missed.
-    pub(super) fn subscribe(&self) -> Option<ApprovalStream> {
+    pub(super) fn subscribe(&self) -> ApprovalStream {
         let mut state = self.lock();
         state.subs.retain(|sub| !sub.tx.is_closed());
-        if state.subs.len() >= MAX_SUBSCRIBERS {
-            return None;
+        // A view that reloads leaves its old subscription behind, and nothing
+        // on this side learns it is gone until the next event. At the limit the
+        // oldest goes, so the newest viewer is always the one served.
+        while state.subs.len() >= MAX_SUBSCRIBERS {
+            state.subs.remove(0);
         }
         let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE);
         let first = state
@@ -396,12 +406,17 @@ impl Hub {
             })
             .collect();
         state.subs.push(Sub { tx });
-        Some(ApprovalStream { first, rx })
+        ApprovalStream { first, rx }
     }
 
     #[cfg(test)]
     pub(super) fn pending_count(&self) -> usize {
         self.lock().pending.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn subscriber_count(&self) -> usize {
+        self.lock().subs.len()
     }
 
     #[cfg(test)]

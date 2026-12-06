@@ -75,7 +75,22 @@ impl PolicySource for BookPolicy {
     fn snapshot<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Snapshot, PolicyError>> {
         Box::pin(async move {
             match self.0.guard_policy(host).await {
-                Ok(policy) => Ok(Snapshot::from_policy(&policy)),
+                Ok(policy) => {
+                    let mut snapshot = Snapshot::from_policy(&policy);
+                    // On a `prod` host every finding is high impact (ADR 0006),
+                    // and an Allow needs the typed host name, checked on the reply.
+                    if policy.prod {
+                        let hosts = self.0.snapshot().await;
+                        snapshot.confirm_name = hosts
+                            .host(host)
+                            .map(|saved| saved.label.as_str().to_owned());
+                        // A prod host whose name cannot be read allows nothing.
+                        if snapshot.confirm_name.is_none() {
+                            return Err(PolicyError::Unavailable);
+                        }
+                    }
+                    Ok(snapshot)
+                }
                 Err(HostsError::NoSuchHost(_)) => Err(PolicyError::NoSuchHost),
                 Err(_) => Err(PolicyError::Unavailable),
             }
@@ -87,9 +102,22 @@ impl PolicySource for BookPolicy {
 /// `tauminus-guard-<target triple>`, as `cargo xtask guard-helper` writes them.
 /// A build that bundled none has none, and the guard says so: agents stay
 /// unavailable on its guarded hosts.
+///
+/// A file is read once, off the async workers. "No such file" is kept, since
+/// it is a fact about the build; a read that failed is not, so a transient
+/// error is not remembered until the next start.
 pub(crate) struct BundledHelpers {
     dir: Option<PathBuf>,
     read: Mutex<HashMap<&'static str, Option<Bundled>>>,
+}
+
+/// What reading one bundled file came to.
+enum Loaded {
+    Found(Option<Bundled>),
+    /// The folder or the file is not there: a fact about this build.
+    Missing,
+    /// An error that may not come again.
+    Failed,
 }
 
 impl BundledHelpers {
@@ -100,30 +128,54 @@ impl BundledHelpers {
         }
     }
 
-    fn load(&self, target: Target) -> Option<Bundled> {
+    fn load(dir: &std::path::Path, target: Target) -> Loaded {
         use std::io::Read as _;
-        let path = self
-            .dir
-            .as_ref()?
-            .join(format!("tauminus-guard-{}", target.triple()));
-        let file = std::fs::File::open(path).ok()?;
+        let file =
+            match std::fs::File::open(dir.join(format!("tauminus-guard-{}", target.triple()))) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Loaded::Missing;
+                }
+                Err(_) => return Loaded::Failed,
+            };
         // One byte past the cap tells a file that is too large.
         let mut bytes = Vec::new();
-        file.take(MAX_HELPER_BYTES as u64 + 1)
+        match file
+            .take(MAX_HELPER_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
-            .ok()?;
-        Bundled::new(HELPER_VERSION, bytes).ok()
+        {
+            Ok(_) => Loaded::Found(Bundled::new(HELPER_VERSION, bytes).ok()),
+            Err(_) => Loaded::Failed,
+        }
     }
 }
 
 impl HelperSource for BundledHelpers {
-    fn helper(&self, target: Target) -> Option<Bundled> {
-        self.read
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(target.triple())
-            .or_insert_with(|| self.load(target))
-            .clone()
+    fn helper(&self, target: Target) -> BoxFuture<'_, Option<Bundled>> {
+        Box::pin(async move {
+            let dir = self.dir.clone()?;
+            if let Some(known) = self
+                .read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(target.triple())
+            {
+                return known.clone();
+            }
+            let loaded = tauri::async_runtime::spawn_blocking(move || Self::load(&dir, target))
+                .await
+                .unwrap_or(Loaded::Failed);
+            let found = match loaded {
+                Loaded::Found(found) => found,
+                Loaded::Missing => None,
+                Loaded::Failed => return None,
+            };
+            self.read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(target.triple(), found.clone());
+            found
+        })
     }
 }
 
@@ -215,11 +267,15 @@ pub(crate) struct InstallOfferView {
     account: String,
     path: String,
     steps: Vec<String>,
-    /// The host name to type, when the guard is on for the host.
-    confirm_name: Option<String>,
-    /// Decimal digits: a revision may pass what a JSON number holds exactly in
-    /// every reader, and a view never does arithmetic on it.
-    policy_revision: String,
+    /// The guard is on for the host: the install asks for its typed name. The
+    /// name is not here, so a caller has nothing to echo: the backend compares
+    /// what was typed with the host's own name.
+    confirm_required: bool,
+    /// The digest of this offer (host, version, bundled digest, size, account,
+    /// path, folders and the host's policy revision). The install must carry it
+    /// back and the backend recomputes it, so an install is bound to the offer
+    /// the user was shown.
+    digest: String,
     update: bool,
 }
 
@@ -237,8 +293,8 @@ impl From<InstallOffer> for InstallOfferView {
             account: offer.account,
             path: offer.path,
             steps: offer.steps,
-            confirm_name: offer.confirm_name,
-            policy_revision: digits(offer.policy_revision),
+            confirm_required: offer.confirm_required,
+            digest: offer.digest,
             update: offer.update,
         }
     }
@@ -320,16 +376,13 @@ fn helper_view(status: HelperStatus) -> HelperStateView {
     }
 }
 
-/// What the user confirmed in the dialog: the offer as it was shown.
+/// What the user confirmed in the dialog: the digest of the offer as it was
+/// shown, and the host name typed when the offer asks for it.
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InstallRequestView {
     host_id: String,
-    version: String,
-    sha256: String,
-    account: String,
-    path: String,
-    policy_revision: String,
+    digest: String,
     confirm_name: Option<String>,
 }
 
@@ -360,11 +413,7 @@ impl TryFrom<InstallRequestView> for InstallRequest {
     fn try_from(view: InstallRequestView) -> Result<Self, CommandError> {
         Ok(Self {
             host: host_id(&view.host_id)?,
-            version: view.version,
-            sha256: view.sha256,
-            account: view.account,
-            path: view.path,
-            policy_revision: whole(&view.policy_revision)?,
+            digest: view.digest,
             confirm_name: view.confirm_name,
         })
     }
@@ -384,6 +433,7 @@ fn install_view(outcome: &InstallOutcome) -> GuardInstallResultView {
     let kind = match outcome {
         InstallOutcome::Installed { .. } => "installed",
         InstallOutcome::Rejected(_) => "rejected",
+        InstallOutcome::Left { .. } => "left",
         InstallOutcome::Corrupted => "corrupted",
         InstallOutcome::NoExec => "noExec",
         InstallOutcome::CheckFailed => "checkFailed",
@@ -415,6 +465,10 @@ pub(crate) struct GuardReplyView {
     /// The policy revision the approval named.
     revision: String,
     decision: GuardDecisionView,
+    /// The host name the user typed. An Allow on a host that asks for it
+    /// (`ApprovalView::confirm_required`) is refused without the right one; a
+    /// Deny never needs it.
+    confirm_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
@@ -435,6 +489,8 @@ pub(crate) struct ApprovalView {
     id: String,
     /// The policy revision the call was held under.
     revision: String,
+    /// An Allow needs the typed host name; the name is not here.
+    confirm_required: bool,
     agent: String,
     session: Option<String>,
     cwd: String,
@@ -448,6 +504,7 @@ fn approval_view(host: &HostId, approval: Approval) -> ApprovalView {
         run: digits(approval.id.run),
         id: digits(approval.id.id),
         revision: digits(approval.revision),
+        confirm_required: approval.confirm_required,
         agent: approval.agent.as_str().to_owned(),
         session: approval.session.map(|key| key.as_str().to_owned()),
         cwd: approval.cwd,
@@ -478,8 +535,12 @@ pub(crate) enum GuardApprovalEventView {
         reason: String,
     },
     /// The subscription ended: the backend dropped it because the view fell
-    /// behind. Subscribing again gives the calls that wait, once more.
+    /// behind, or a newer subscription took its place. Subscribing again gives
+    /// the calls that wait, once more.
     Closed,
+    /// Nothing happened: sent now and then so a channel whose window is gone is
+    /// noticed and its subscription released.
+    Alive,
 }
 
 fn event_view(event: ApprovalEvent) -> GuardApprovalEventView {
@@ -513,6 +574,10 @@ fn reply_error(error: ReplyError) -> CommandError {
         ReplyError::NotLive => CommandError::new(
             ErrorCode::Unavailable,
             "The guard on this host is not running.",
+        ),
+        ReplyError::Confirm => CommandError::new(
+            ErrorCode::NeedsConfirmation,
+            "Type the host name to allow this call.",
         ),
         ReplyError::Busy => CommandError::new(ErrorCode::Busy, "The guard did not answer in time."),
     }
@@ -584,14 +649,34 @@ pub(crate) async fn guard_reply(
     };
     guard
         .broker
-        .reply(&host, id, whole(&reply.revision)?, choice)
+        .reply(
+            &host,
+            id,
+            whole(&reply.revision)?,
+            choice,
+            reply.confirm_name.as_deref(),
+        )
         .await
         .map_err(reply_error)
 }
 
+/// How often a subscription with nothing to say sends [`GuardApprovalEventView::Alive`],
+/// so a channel whose window is gone is noticed and its slot released.
+const ALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Makes room for one more subscription: finished ones go, and at the limit the
+/// oldest is ended, since a view that reloads leaves its old subscription behind
+/// and the new one is the viewer. O(`MAX_STREAMS`).
+fn make_room(streams: &mut Vec<tauri::async_runtime::JoinHandle<()>>) {
+    streams.retain(|task| !task.inner().is_finished());
+    while streams.len() >= MAX_STREAMS {
+        streams.remove(0).abort();
+    }
+}
+
 /// Streams the calls that wait for the user: those waiting now, then each new
-/// one once, and the end of each. A window that falls behind is dropped and
-/// subscribes again.
+/// one once, and the end of each. A subscription that falls behind, or is
+/// replaced by a newer one, gets a `closed` event and the view subscribes again.
 #[tauri::command]
 #[specta::specta]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
@@ -601,23 +686,27 @@ pub(crate) fn guard_approvals(
 ) -> Result<(), CommandError> {
     let guard = state.ready()?;
     let mut streams = guard.streams.lock().unwrap_or_else(PoisonError::into_inner);
-    streams.retain(|task| !task.inner().is_finished());
-    if streams.len() >= MAX_STREAMS {
-        return Err(CommandError::new(
-            ErrorCode::LimitReached,
-            "Too many approval subscriptions",
-        ));
-    }
-    let Some(mut stream) = guard.broker.subscribe() else {
-        return Err(CommandError::new(
-            ErrorCode::LimitReached,
-            "Too many approval subscriptions",
-        ));
-    };
+    make_room(&mut streams);
+    // The hub makes room too: its own limit drops its oldest subscriber.
+    let mut stream = guard.broker.subscribe();
     streams.push(tauri::async_runtime::spawn(async move {
-        while let Some(event) = stream.next().await {
-            if on_event.send(event_view(event)).is_err() {
-                return;
+        let mut alive = tokio::time::interval(ALIVE_EVERY);
+        alive.tick().await;
+        loop {
+            tokio::select! {
+                event = stream.next() => {
+                    let Some(event) = event else { break };
+                    if on_event.send(event_view(event)).is_err() {
+                        return;
+                    }
+                }
+                _ = alive.tick() => {
+                    // A window that is gone makes this fail, and the task ends
+                    // with its subscription.
+                    if on_event.send(GuardApprovalEventView::Alive).is_err() {
+                        return;
+                    }
+                }
             }
         }
         // The hub dropped this subscriber: say so, so the view subscribes again.

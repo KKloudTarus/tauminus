@@ -53,6 +53,8 @@ pub struct HelperState {
     pub env_reads: usize,
     /// The connection is open.
     pub open: bool,
+    /// Asking SFTP for a path's attributes fails, as a dropped channel does.
+    pub fail_metadata: bool,
 }
 
 /// The connection to a host, and the controls of the test.
@@ -162,6 +164,11 @@ impl HelperHost {
     }
 
     /// Makes `version` exit with this status.
+    /// Makes asking SFTP for a path's attributes fail, or work again.
+    pub fn set_fail_metadata(&self, fail: bool) {
+        self.state().fail_metadata = fail;
+    }
+
     pub fn set_version_status(&self, code: u32) {
         self.state().version_code = code;
     }
@@ -274,6 +281,7 @@ pub async fn helper_hosts(id: &str) -> HelperHosts {
             terminated: 0,
             env_reads: 0,
             open: true,
+            fail_metadata: false,
         }),
         closed: Notify::new(),
     });
@@ -389,7 +397,13 @@ impl SftpPort for Files {
         &'a self,
         path: &'a str,
     ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, SftpError>> {
-        Box::pin(async move { Ok(self.host.state().files.get(path).copied()) })
+        Box::pin(async move {
+            let state = self.host.state();
+            if state.fail_metadata {
+                return Err(SftpError::Server("the channel dropped".into()));
+            }
+            Ok(state.files.get(path).copied())
+        })
     }
 
     fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, SftpError>> {

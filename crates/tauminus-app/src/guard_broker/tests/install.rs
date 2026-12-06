@@ -29,12 +29,8 @@ async fn offer(rig: &Rig) -> InstallOffer {
 fn request(offer: &InstallOffer) -> InstallRequest {
     InstallRequest {
         host: offer.host.clone(),
-        version: offer.version.clone(),
-        sha256: offer.sha256.clone(),
-        account: offer.account.clone(),
-        path: offer.path.clone(),
-        policy_revision: offer.policy_revision,
-        confirm_name: offer.confirm_name.clone(),
+        digest: offer.digest.clone(),
+        confirm_name: None,
     }
 }
 
@@ -68,7 +64,8 @@ async fn the_helper_is_installed_after_the_consent_record_and_checked() {
         outcome,
         InstallOutcome::Installed {
             path: helper_path(),
-            version: VERSION.to_owned()
+            version: VERSION.to_owned(),
+            recorded: true,
         }
     );
     // The file is the bundled one, mode 0700, in the version folder, and no
@@ -148,26 +145,45 @@ async fn no_helper_file_is_written_without_a_consent_record() {
         "expected nothing"
     );
 
-    // What the user confirmed is not what would be installed: the digest, the
-    // version, the account, the path or the policy revision differ.
-    for change in [
-        |r: &mut InstallRequest| r.sha256 = "0".repeat(64),
-        |r: &mut InstallRequest| r.version = "1.2.2".into(),
-        |r: &mut InstallRequest| r.account = "0".into(),
-        |r: &mut InstallRequest| r.path = "/tmp/x".into(),
-        |r: &mut InstallRequest| r.policy_revision += 1,
-    ] {
+    // What the user confirmed is not what would be installed: the digest
+    // differs, or the host, the helper or the policy changed after the offer.
+    type Change = fn(&Rig);
+    let changes: [(&str, Change); 4] = [
+        ("digest", |_| {}),
+        ("policy", |rig| rig.guard.0.lock().unwrap().revision += 1),
+        ("bytes", |rig| {
+            rig.source.0.lock().unwrap().insert(
+                Target::LinuxX86_64.triple().to_owned(),
+                Bundled::new(VERSION, vec![9, 9, 9]).unwrap(),
+            );
+        }),
+        ("account", |rig| {
+            rig.fs.set(
+                HOME,
+                Node::Dir {
+                    mode: 0o755,
+                    uid: UID,
+                },
+            );
+            *rig.commands.uid.lock().unwrap() = 1001;
+        }),
+    ];
+    for (name, change) in changes {
         let rig = self::rig();
         let mut asked = request(&self::offer(&rig).await);
-        change(&mut asked);
+        if name == "digest" {
+            asked.digest = "0".repeat(64);
+        }
+        change(&rig);
         assert_eq!(
             rig.installer.install(asked, Origin::User).await,
-            InstallOutcome::Rejected(Rejected::Differs)
+            InstallOutcome::Rejected(Rejected::Differs),
+            "{name}"
         );
-        assert!(rig.fs.writes().is_empty(), "expected nothing");
+        assert!(rig.fs.writes().is_empty(), "{name}: expected nothing");
         assert!(
             rig.records.begun.lock().unwrap().is_empty(),
-            "expected nothing"
+            "{name}: expected nothing"
         );
     }
 }
@@ -175,10 +191,16 @@ async fn no_helper_file_is_written_without_a_consent_record() {
 #[tokio::test]
 async fn a_guarded_host_asks_for_its_typed_name_before_anything_is_written() {
     let rig = rig();
-    rig.guard.0.lock().unwrap().confirm_name = Some("web".to_owned());
-    let mut asked = request(&offer(&rig).await);
-    assert_eq!(asked.confirm_name.as_deref(), Some("web"));
-    for typed in [None, Some("db".to_owned()), Some("WEB".to_owned())] {
+    rig.guard.0.lock().unwrap().confirm_name = Some("prod-name-7".to_owned());
+    let shown = offer(&rig).await;
+    // The offer says a name is wanted and does not carry it.
+    assert!(shown.confirm_required);
+    assert!(
+        !format!("{shown:?}").contains("prod-name-7"),
+        "the offer holds the name"
+    );
+    let mut asked = request(&shown);
+    for typed in [None, Some("db".to_owned()), Some("PROD-NAME-7".to_owned())] {
         asked.confirm_name = typed;
         assert_eq!(
             rig.installer.install(asked.clone(), Origin::User).await,
@@ -189,7 +211,7 @@ async fn a_guarded_host_asks_for_its_typed_name_before_anything_is_written() {
         rig.fs.writes().is_empty() && rig.records.begun.lock().unwrap().is_empty(),
         "expected nothing"
     );
-    asked.confirm_name = Some("web".to_owned());
+    asked.confirm_name = Some("prod-name-7".to_owned());
     assert!(rig.installer.install(asked, Origin::User).await.installed());
 }
 
@@ -423,13 +445,11 @@ async fn a_folder_that_is_a_link_or_open_to_others_refuses_the_install() {
         };
         assert_eq!(why, Unavailable::UnsafeFolder, "{path}");
         // An install asked for by hand is refused at the same folder.
+        // The digest of the same offer on a clean host: the facts are the same.
+        let clean = self::rig();
         let asked = InstallRequest {
             host: host(),
-            version: VERSION.to_owned(),
-            sha256: hex(&Sha256::digest(&rig.bytes)),
-            account: UID.to_string(),
-            path: helper_path(),
-            policy_revision: 4,
+            digest: offer(&clean).await.digest,
             confirm_name: None,
         };
         let outcome = rig.installer.install(asked, Origin::User).await;
@@ -494,11 +514,7 @@ async fn on_a_windows_host_the_launcher_says_agents_are_unavailable_and_why() {
     );
     let asked = InstallRequest {
         host: host(),
-        version: VERSION.to_owned(),
-        sha256: "0".repeat(64),
-        account: "1".into(),
-        path: "/x".into(),
-        policy_revision: 1,
+        digest: "0".repeat(64),
         confirm_name: None,
     };
     assert_eq!(
@@ -751,4 +767,187 @@ fn targets_come_from_uname_and_a_bundle_is_capped_at_3_mib() {
         bundled.sha256(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+#[tokio::test]
+async fn the_partial_is_owner_executable_before_it_is_run_and_its_folders_are_private() {
+    let rig = rig();
+    assert!(install(&rig).await.installed());
+    let log = rig.log.lock().unwrap().clone();
+    let partial = rig
+        .commands
+        .ran
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|argv| argv[0].contains(".partial-"))
+        .unwrap()[0]
+        .clone();
+    let chmod = log.iter().position(|e| e == &format!("fs:chmod {partial}"));
+    let exec = log.iter().position(|e| e == &format!("fs:exec {partial}"));
+    assert!(chmod.unwrap() < exec.unwrap(), "{log:?}");
+    // The folders the install made are 0700, not the host's default.
+    for folder in [
+        dir(".local"),
+        dir(".local/share"),
+        dir(".local/share/tauminus"),
+        dir(".local/share/tauminus/guard"),
+        helper_dir(),
+    ] {
+        assert!(
+            matches!(rig.fs.node(&folder), Some(Node::Dir { mode: 0o700, .. })),
+            "{folder}"
+        );
+    }
+    // The file ends 0700 too.
+    assert!(matches!(
+        rig.fs.node(&helper_path()),
+        Some(Node::File { mode: 0o700, .. })
+    ));
+}
+
+#[tokio::test]
+async fn partial_files_of_earlier_installs_are_swept_after_the_consent_and_only_the_old_ones() {
+    use super::fake_host::NOW;
+    let rig = rig();
+    trusted_dirs(&rig);
+    let version = helper_dir();
+    rig.fs.set(
+        &version,
+        Node::Dir {
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+    let file = |uid: u32| Node::File {
+        bytes: b"x".to_vec(),
+        mode: 0o700,
+        uid,
+    };
+    let old = format!("{version}/tauminus-guard.partial-aaaaaaaaaaaaaaaa");
+    let fresh = format!("{version}/tauminus-guard.partial-bbbbbbbbbbbbbbbb");
+    let theirs = format!("{version}/tauminus-guard.partial-cccccccccccccccc");
+    let link = format!("{version}/tauminus-guard.partial-dddddddddddddddd");
+    let other = format!("{version}/other-file");
+    rig.fs.set(&old, file(UID));
+    rig.fs.set(&fresh, file(UID));
+    rig.fs.set(&theirs, file(0));
+    rig.fs.set(&link, Node::Link);
+    rig.fs.set(&other, file(UID));
+    for path in [&old, &theirs, &link, &other] {
+        rig.fs.set_mtime(path, NOW - 7200);
+    }
+    rig.fs.set_mtime(&fresh, NOW - 100);
+    assert!(install(&rig).await.installed());
+    assert!(
+        rig.fs.node(&old).is_none(),
+        "an old partial of the account stays"
+    );
+    assert!(rig.fs.node(&fresh).is_some(), "a young partial was removed");
+    assert!(
+        rig.fs.node(&theirs).is_some(),
+        "another account's file was removed"
+    );
+    assert!(rig.fs.node(&link).is_some(), "a link was removed");
+    assert!(
+        rig.fs.node(&other).is_some(),
+        "a file with another name was removed"
+    );
+    // After the record, never before.
+    let log = rig.log.lock().unwrap().clone();
+    let begin = log.iter().position(|e| e == "record:begin").unwrap();
+    let sweep = log
+        .iter()
+        .position(|e| e == &format!("fs:sweep {old}"))
+        .unwrap();
+    assert!(begin < sweep, "{log:?}");
+}
+
+#[tokio::test]
+async fn nothing_is_swept_without_a_consent_record() {
+    use super::fake_host::NOW;
+    let rig = rig();
+    trusted_dirs(&rig);
+    rig.fs.set(
+        &helper_dir(),
+        Node::Dir {
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+    let old = format!("{}/tauminus-guard.partial-aaaaaaaaaaaaaaaa", helper_dir());
+    rig.fs.set(
+        &old,
+        Node::File {
+            bytes: b"x".to_vec(),
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+    rig.fs.set_mtime(&old, NOW - 7200);
+    let asked = request(&offer(&rig).await);
+    *rig.records.fail.lock().unwrap() = true;
+    assert_eq!(
+        rig.installer.install(asked, Origin::User).await,
+        InstallOutcome::Failed(FailedAt::Record)
+    );
+    assert!(rig.fs.node(&old).is_some(), "swept before the consent");
+    // A status read sweeps nothing either.
+    *rig.records.fail.lock().unwrap() = false;
+    let _ = rig.installer.status(&host()).await;
+    assert!(rig.fs.node(&old).is_some());
+}
+
+#[tokio::test]
+async fn a_corrupt_upload_whose_removal_failed_is_reported_with_where_it_may_remain() {
+    let rig = rig();
+    rig.fs.state().corrupt_read = true;
+    rig.fs.state().fail_discard = true;
+    let outcome = install(&rig).await;
+    let InstallOutcome::Left { path, cause } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(**cause, InstallOutcome::Corrupted);
+    assert!(path.contains(".partial-"));
+    let message = outcome.message();
+    assert!(message.contains("may remain"), "{message}");
+    assert!(message.contains(path.as_str()), "{message}");
+    assert!(!message.contains("It was removed"), "{message}");
+    assert_eq!(rig.fs.partials().len(), 1);
+    // When the removal works the report says it was removed.
+    assert!(
+        InstallOutcome::Corrupted
+            .message()
+            .contains("It was removed")
+    );
+    // The same for a failed check, and a failure the final guard meets.
+    let rig = self::rig();
+    *rig.commands.says.lock().unwrap() = Some("tauminus-guard 9.9.9 protocol 1\n".to_owned());
+    rig.fs.state().fail_discard = true;
+    assert!(matches!(
+        install(&rig).await,
+        InstallOutcome::Left {
+            cause,
+            ..
+        } if *cause == InstallOutcome::CheckFailed
+    ));
+}
+
+#[tokio::test]
+async fn an_install_whose_record_could_not_be_closed_says_so() {
+    let rig = rig();
+    *rig.records.fail_finish.lock().unwrap() = true;
+    let outcome = install(&rig).await;
+    assert!(matches!(
+        outcome,
+        InstallOutcome::Installed {
+            recorded: false,
+            ..
+        }
+    ));
+    assert!(outcome.installed());
+    assert!(outcome.message().contains("record could not be closed"));
+    // The helper is there and the row is open, never marked as ended.
+    assert!(rig.fs.node(&helper_path()).is_some());
+    assert!(rig.records.finished.lock().unwrap().is_empty());
 }

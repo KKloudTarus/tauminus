@@ -32,10 +32,12 @@
 //!    unknown agent ends the run or is dropped, and never widens an approval.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use super::held::{Entry, Found, HeldTable, Refused};
 use super::wire::{Choice, FromBroker, Key, Line, ToBroker, hello};
 use tauminus_domain::agent_journal::HELPER_PROTOCOL;
+use tauminus_domain::agent_launch::is_plain_path;
 
 /// From the exec to `bound`, `applied` and the first answer (ADR 0045, "Deadlines").
 pub const READY: u64 = 20_000;
@@ -63,6 +65,9 @@ pub struct Expected {
     /// `std::env::consts::OS` and `ARCH` of the helper's target.
     pub os: String,
     pub arch: String,
+    /// The socket path the desktop asked the broker to bind: `bound` must name
+    /// this one.
+    pub socket: String,
 }
 
 /// The policy as one `policy` frame carries it.
@@ -72,6 +77,10 @@ pub struct Snapshot {
     pub active: bool,
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    /// The host name to type to allow a held call, when the host is tagged
+    /// `prod` (ADR 0006: every finding there is high impact). Not on the wire:
+    /// the desktop checks it on the reply.
+    pub confirm_name: Option<String>,
 }
 
 impl Snapshot {
@@ -99,6 +108,7 @@ impl Snapshot {
             active: policy.active,
             allow,
             deny,
+            confirm_name: None,
         }
     }
 }
@@ -113,6 +123,15 @@ pub struct ApprovalId {
 }
 
 /// A call that waits for the user, once.
+///
+/// What a view must do with it: the text fields come from a host the agent
+/// controls, so they are shown as [`visible`] makes them (control characters as
+/// their pictures, bidirectional and zero-width marks as `⟨U+XXXX⟩`), which is
+/// all the core does to them: render each as plain text, never as markup, keep
+/// every line break out of a one-line label, and show the whole command. A view
+/// that shows a command another way shows something the user did not approve.
+/// `confirm_required` says an Allow needs the typed host name, which a reply
+/// carries and the backend checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
     pub id: ApprovalId,
@@ -123,6 +142,30 @@ pub struct Approval {
     pub cwd: String,
     pub command: String,
     pub findings: Vec<(String, String)>,
+    pub confirm_required: bool,
+}
+
+/// `text` with every character that could hide or fake what a command says made
+/// visible: a control character becomes its control picture (`U+2400` block),
+/// a C1 control, a bidirectional control, a zero-width mark or a line or
+/// paragraph separator becomes `⟨U+XXXX⟩`. Nothing else changes, so the text a
+/// user reads is the text the shell would read, and two different commands never
+/// look alike. O(n).
+#[must_use]
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let code = u32::from(c);
+        match code {
+            0..=0x1f => out.push(char::from_u32(0x2400 + code).unwrap_or('?')),
+            0x7f => out.push('\u{2421}'),
+            0x80..=0x9f | 0x061c | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff => {
+                let _ = write!(out, "⟨U+{code:04X}⟩");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Why a held call left the table.
@@ -173,6 +216,8 @@ pub enum ReplyRefusal {
     Revision,
     /// The run is not live.
     NotLive,
+    /// An Allow on this host needs its typed name, and it was absent or wrong.
+    Confirm,
 }
 
 /// Why a run ended.
@@ -245,6 +290,8 @@ pub enum In {
         id: u64,
         revision: u64,
         choice: Choice,
+        /// The host name the user typed, for an Allow where one is required.
+        confirm: Option<String>,
     },
     Register {
         agent: Key,
@@ -316,6 +363,8 @@ pub struct Core {
     next_beat: u64,
     beat_seq: u64,
     held: HeldTable,
+    /// The typed name an Allow needs under the policy last written.
+    confirm: Option<String>,
     registered: BTreeSet<Key>,
     /// Agents asked for and not answered, with the time of the ask.
     registering: Vec<(Key, u64)>,
@@ -342,6 +391,7 @@ impl Core {
             next_beat: now + HEARTBEAT_EVERY,
             beat_seq: 0,
             held: HeldTable::new(),
+            confirm: first.confirm_name.clone(),
             registered: BTreeSet::new(),
             registering: Vec::new(),
         };
@@ -373,6 +423,19 @@ impl Core {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.sent
+    }
+
+    /// The last revision the broker applied, 0 before the first.
+    #[must_use]
+    pub const fn applied_revision(&self) -> u64 {
+        self.applied
+    }
+
+    /// Whether the run is live and the broker holds the policy last written:
+    /// what a launch may rely on.
+    #[must_use]
+    pub const fn current(&self) -> bool {
+        self.live() && self.applied == self.sent
     }
 
     #[must_use]
@@ -435,7 +498,8 @@ impl Core {
                 id,
                 revision,
                 choice,
-            } => self.reply(id, revision, choice, &mut out),
+                confirm,
+            } => self.reply(id, revision, choice, confirm.as_deref(), &mut out),
             In::Register {
                 agent,
                 session,
@@ -519,6 +583,7 @@ impl Core {
             out.push(self.withdrawn(id, Why::PolicyChanged));
         }
         self.sent = snapshot.revision;
+        self.confirm.clone_from(&snapshot.confirm_name);
         self.pending_since.get_or_insert(now);
         out.push(Out::Write(ToBroker::Policy {
             revision: snapshot.revision,
@@ -528,7 +593,14 @@ impl Core {
         }));
     }
 
-    fn reply(&mut self, id: u64, revision: u64, choice: Choice, out: &mut Vec<Out>) {
+    fn reply(
+        &mut self,
+        id: u64,
+        revision: u64,
+        choice: Choice,
+        confirm: Option<&str>,
+        out: &mut Vec<Out>,
+    ) {
         if !self.live() || self.sent != self.applied {
             out.push(Out::Replied(Err(ReplyRefusal::NotLive)));
             return;
@@ -541,6 +613,16 @@ impl Core {
         // the last one written and the last one applied, which are one.
         if entry.revision != revision || revision != self.sent {
             out.push(Out::Replied(Err(ReplyRefusal::Revision)));
+            return;
+        }
+        // An Allow on a host that asks for its typed name needs it; a Deny never
+        // does. The call stays held when the name is wrong, so the user can try
+        // again.
+        if choice == Choice::Allow
+            && let Some(name) = &self.confirm
+            && confirm != Some(name.as_str())
+        {
+            out.push(Out::Replied(Err(ReplyRefusal::Confirm)));
             return;
         }
         self.held.remove(id);
@@ -588,6 +670,11 @@ impl Core {
         if !known && !waiting {
             return;
         }
+        if waiting {
+            // Whoever waits for the answer is told it will not come, so the
+            // same agent can be registered again.
+            out.push(Out::RegisterRefused(agent.clone()));
+        }
         for id in self.held.remove_agent(&agent) {
             out.push(self.withdrawn(id, Why::AgentEnded));
         }
@@ -619,6 +706,9 @@ impl Core {
             }
             if helper.sha256.as_str() != self.expected.sha256 {
                 return self.close(Close::HelperMismatch("helper binary differs"), out);
+            }
+            if !is_plain_path(spool.as_str()) {
+                return self.close(Close::Protocol("a spool path a hook cannot take"), out);
             }
             self.phase = Phase::Starting {
                 hello: Some(spool.as_str().to_owned()),
@@ -662,6 +752,14 @@ impl Core {
     }
 
     fn bound(&mut self, socket: &str, out: &mut Vec<Out>) {
+        // The broker binds the socket it was asked to bind, and a hook can take
+        // the path as one word.
+        if socket != self.expected.socket || !is_plain_path(socket) {
+            return self.close(
+                Close::Protocol("bound names a socket nobody asked for"),
+                out,
+            );
+        }
         let Phase::Starting { bound, .. } = &mut self.phase else {
             return self.close(Close::Protocol("bound after the run was live"), out);
         };
@@ -694,7 +792,8 @@ impl Core {
         else {
             return;
         };
-        if self.applied == 0 {
+        // Live on the policy the desktop wrote last, never on an older one.
+        if self.applied == 0 || self.applied < self.sent {
             return;
         }
         let ready = Ready {
@@ -751,13 +850,14 @@ impl Core {
             revision,
             agent: call.agent,
             session: call.session,
-            cwd: call.cwd.into_string(),
-            command: call.command.into_string(),
+            cwd: visible(call.cwd.as_str()),
+            command: visible(call.command.as_str()),
             findings: call
                 .findings
                 .into_iter()
-                .map(|f| (f.rule.into_string(), f.command.into_string()))
+                .map(|f| (visible(f.rule.as_str()), visible(f.command.as_str())))
                 .collect(),
+            confirm_required: self.confirm.is_some(),
         }));
     }
 

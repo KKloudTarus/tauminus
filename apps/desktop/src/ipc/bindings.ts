@@ -350,8 +350,8 @@ export const commands = {
 	guardReply: (reply: GuardReplyView) => typedError<null, CommandError>(__TAURI_INVOKE("guard_reply", { reply })),
 	/**
 	 *  Streams the calls that wait for the user: those waiting now, then each new
-	 *  one once, and the end of each. A window that falls behind is dropped and
-	 *  subscribes again.
+	 *  one once, and the end of each. A subscription that falls behind, or is
+	 *  replaced by a newer one, gets a `closed` event and the view subscribes again.
 	 */
 	guardApprovals: (onEvent: Channel<GuardApprovalEventView>) => typedError<null, CommandError>(__TAURI_INVOKE("guard_approvals", { onEvent })),
 	/**  The current workspace; empty when none was saved. */
@@ -1043,6 +1043,8 @@ export type ApprovalView = {
 	id: string,
 	/**  The policy revision the call was held under. */
 	revision: string,
+	/**  An Allow needs the typed host name; the name is not here. */
+	confirmRequired: boolean,
 	agent: string,
 	session: string | null,
 	cwd: string,
@@ -1765,9 +1767,15 @@ export type GuardApprovalEventView = { kind: "request"; approval: ApprovalView }
 { kind: "withdrawn"; hostId: string; run: string; id: string; reason: string } | 
 /**
  *  The subscription ended: the backend dropped it because the view fell
- *  behind. Subscribing again gives the calls that wait, once more.
+ *  behind, or a newer subscription took its place. Subscribing again gives
+ *  the calls that wait, once more.
  */
-{ kind: "closed" };
+{ kind: "closed" } | 
+/**
+ *  Nothing happened: sent now and then so a channel whose window is gone is
+ *  noticed and its subscription released.
+ */
+{ kind: "alive" };
 
 /**
  *  What a verdict asks of the user, from least to most. On a host tagged
@@ -1811,6 +1819,12 @@ export type GuardReplyView = {
 	/**  The policy revision the approval named. */
 	revision: string,
 	decision: GuardDecisionView,
+	/**
+	 *  The host name the user typed. An Allow on a host that asks for it
+	 *  (`ApprovalView::confirm_required`) is refused without the right one; a
+	 *  Deny never needs it.
+	 */
+	confirmName: string | null,
 };
 
 /**  The prod guard's settings on a host or group. */
@@ -2137,13 +2151,19 @@ export type InstallOfferView = {
 	account: string,
 	path: string,
 	steps: string[],
-	/**  The host name to type, when the guard is on for the host. */
-	confirmName: string | null,
 	/**
-	 *  Decimal digits: a revision may pass what a JSON number holds exactly in
-	 *  every reader, and a view never does arithmetic on it.
+	 *  The guard is on for the host: the install asks for its typed name. The
+	 *  name is not here, so a caller has nothing to echo: the backend compares
+	 *  what was typed with the host's own name.
 	 */
-	policyRevision: string,
+	confirmRequired: boolean,
+	/**
+	 *  The digest of this offer (host, version, bundled digest, size, account,
+	 *  path, folders and the host's policy revision). The install must carry it
+	 *  back and the backend recomputes it, so an install is bound to the offer
+	 *  the user was shown.
+	 */
+	digest: string,
 	update: boolean,
 };
 
@@ -2162,14 +2182,13 @@ export type InstallPlanView = {
 	expiresMs: number | null,
 };
 
-/**  What the user confirmed in the dialog: the offer as it was shown. */
+/**
+ *  What the user confirmed in the dialog: the digest of the offer as it was
+ *  shown, and the host name typed when the offer asks for it.
+ */
 export type InstallRequestView = {
 	hostId: string,
-	version: string,
-	sha256: string,
-	account: string,
-	path: string,
-	policyRevision: string,
+	digest: string,
 	confirmName: string | null,
 };
 

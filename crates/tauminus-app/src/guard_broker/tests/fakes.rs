@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use crate::guard_broker::Unavailable;
 use crate::guard_broker::core::{Expected, Snapshot};
 use crate::guard_broker::ports::{
-    BrokerTransport, ExpectedHelper, OpenError, PolicyError, PolicySource,
+    BrokerTransport, ExpectedHelper, OpenError, Opened, PolicyError, PolicySource,
 };
 use crate::ports::{BoxFuture, TerminalEvent, TerminalInput, TerminalStream, Terminator};
 
@@ -65,6 +65,13 @@ impl Peer {
             .expect("the desktop dropped the channel");
     }
 
+    /// As [`Self::send`], for a frame sent to a desktop that may have ended the run.
+    pub(super) async fn send_lossy(&self, json: &str) {
+        let mut bytes = u32::try_from(json.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend_from_slice(json.as_bytes());
+        let _ = self.events.send(TerminalEvent::Output(bytes)).await;
+    }
+
     pub(super) fn terminated(&self) -> bool {
         self.terminated.load(Ordering::SeqCst)
     }
@@ -76,6 +83,11 @@ impl Peer {
         let policy = self.recv().await;
         assert_eq!(policy["type"], "policy");
         assert_eq!(policy["revision"], revision);
+        self.handshake_frames(revision).await;
+    }
+
+    /// The helper's answers to `hello` and the first policy.
+    pub(super) async fn handshake_frames(&mut self, revision: u64) {
         self.send(&support::hello_json(support::SHA)).await;
         self.send(&format!(
             r#"{{"type":"bound","socket":"{}"}}"#,
@@ -130,7 +142,7 @@ impl Channels {
 }
 
 impl BrokerTransport for Channels {
-    fn open<'a>(&'a self, _host: &'a HostId) -> BoxFuture<'a, Result<TerminalStream, OpenError>> {
+    fn open<'a>(&'a self, _host: &'a HostId) -> BoxFuture<'a, Result<Opened, OpenError>> {
         Box::pin(async move {
             self.opens.fetch_add(1, Ordering::SeqCst);
             self.queue
@@ -138,6 +150,10 @@ impl BrokerTransport for Channels {
                 .unwrap_or_else(PoisonError::into_inner)
                 .pop_front()
                 .unwrap_or(Err(OpenError::NoLink))
+                .map(|stream| Opened {
+                    stream,
+                    socket: support::SOCKET.to_owned(),
+                })
         })
     }
 }
@@ -182,6 +198,32 @@ impl ExpectedHelper for Helper {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+        })
+    }
+}
+
+/// An expected helper that waits for the test to let it answer, so the policy
+/// can change while the helper is being looked at.
+pub(super) struct GatedHelper {
+    pub(super) entered: AtomicBool,
+    pub(super) go: tokio::sync::Notify,
+}
+
+impl GatedHelper {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: AtomicBool::new(false),
+            go: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+impl ExpectedHelper for GatedHelper {
+    fn expected<'a>(&'a self, _host: &'a HostId) -> BoxFuture<'a, Result<Expected, Unavailable>> {
+        Box::pin(async move {
+            self.entered.store(true, Ordering::SeqCst);
+            self.go.notified().await;
+            Ok(support::expected())
         })
     }
 }

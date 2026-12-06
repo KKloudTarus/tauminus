@@ -24,6 +24,7 @@ pub(super) fn expected() -> Expected {
         sha256: SHA.to_owned(),
         os: "linux".to_owned(),
         arch: "x86_64".to_owned(),
+        socket: SOCKET.to_owned(),
     }
 }
 
@@ -33,6 +34,7 @@ pub(super) fn snapshot(revision: u64) -> Snapshot {
         active: true,
         allow: vec!["ls *".to_owned()],
         deny: Vec::new(),
+        confirm_name: None,
     }
 }
 

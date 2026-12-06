@@ -23,8 +23,10 @@ enum Sym {
     Held,
     HeldStale,
     PolicyUp,
-    PolicyDown,
+    PolicyUpNamed,
+    Unregister,
     Reply,
+    ReplyNamed,
     ReplyBadRevision,
     Cancel,
     Tick,
@@ -32,7 +34,7 @@ enum Sym {
     Stop,
 }
 
-const SYMS: [Sym; 15] = [
+const SYMS: [Sym; 17] = [
     Sym::Hello,
     Sym::Bound,
     Sym::Applied,
@@ -41,8 +43,10 @@ const SYMS: [Sym; 15] = [
     Sym::Held,
     Sym::HeldStale,
     Sym::PolicyUp,
-    Sym::PolicyDown,
+    Sym::PolicyUpNamed,
+    Sym::Unregister,
     Sym::Reply,
+    Sym::ReplyNamed,
     Sym::ReplyBadRevision,
     Sym::Cancel,
     Sym::Tick,
@@ -67,10 +71,15 @@ struct Shadow {
     bound: bool,
     applied: bool,
     now: u64,
+    /// The policy last written asks for the typed name before an Allow.
+    name_required: bool,
+    /// The name the reply of this step typed.
+    given: Option<String>,
 }
 
 fn input(sym: Sym, core: &Core, shadow: &mut Shadow) -> In {
     let revision = core.revision();
+    shadow.given = None;
     let last = shadow.last_delivered.max(1);
     let last_revision = shadow.held.get(&last).copied().unwrap_or(revision);
     match sym {
@@ -100,17 +109,37 @@ fn input(sym: Sym, core: &Core, shadow: &mut Shadow) -> In {
             shadow.next_id += 1;
             held(shadow.next_id, revision.saturating_sub(1).max(1), AGENT)
         }
-        Sym::PolicyUp => In::Policy(snapshot(revision + 1)),
-        Sym::PolicyDown => In::Policy(snapshot(revision.saturating_sub(1).max(1))),
+        Sym::PolicyUp => {
+            shadow.name_required = false;
+            In::Policy(snapshot(revision + 1))
+        }
+        Sym::PolicyUpNamed => {
+            shadow.name_required = true;
+            let mut named = snapshot(revision + 1);
+            named.confirm_name = Some("n".to_owned());
+            In::Policy(named)
+        }
+        Sym::Unregister => In::Unregister { agent: key(AGENT) },
         Sym::Reply => In::Reply {
             id: last,
             revision: last_revision,
             choice: Choice::Allow,
+            confirm: None,
         },
+        Sym::ReplyNamed => {
+            shadow.given = Some("n".to_owned());
+            In::Reply {
+                id: last,
+                revision: last_revision,
+                choice: Choice::Allow,
+                confirm: Some("n".to_owned()),
+            }
+        }
         Sym::ReplyBadRevision => In::Reply {
             id: last,
             revision: last_revision + 1,
             choice: Choice::Allow,
+            confirm: None,
         },
         Sym::Cancel => cancelled(last, "policy-changed"),
         Sym::Tick => {
@@ -136,6 +165,7 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
                 assert!(approval.id.id > shadow.last_delivered, "id reused {path:?}");
                 assert!(shadow.delivered.insert(approval.id.id), "twice {path:?}");
                 assert_eq!(approval.revision, core.revision(), "old policy {path:?}");
+                assert_eq!(approval.confirm_required, shadow.name_required, "{path:?}");
                 shadow.last_delivered = approval.id.id;
                 shadow.held.insert(approval.id.id, approval.revision);
             }
@@ -154,7 +184,11 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
                 assert!(*revision > shadow.written, "revision went back {path:?}");
                 shadow.written = *revision;
             }
-            Out::Write(ToBroker::Answer { id, revision, .. }) => {
+            Out::Write(ToBroker::Answer {
+                id,
+                revision,
+                decision,
+            }) => {
                 assert!(!was_closed && !shadow.closed, "answer after close {path:?}");
                 assert!(core.live(), "answer while not live {path:?}");
                 assert_eq!(
@@ -167,6 +201,10 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
                     core.revision(),
                     "answer under an old policy {path:?}"
                 );
+                // An Allow where the host asks for its name carries the name.
+                if shadow.name_required && *decision == Choice::Allow {
+                    assert_eq!(shadow.given.as_deref(), Some("n"), "unnamed Allow {path:?}");
+                }
                 answers += 1;
             }
             Out::Write(_) => assert!(!was_closed && !shadow.closed, "write after close {path:?}"),
@@ -177,6 +215,8 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
                     shadow.hello && shadow.bound && shadow.applied,
                     "live before hello, bound and applied {path:?}"
                 );
+                // Live on the policy last written, never an older one.
+                assert_eq!(core.applied_revision(), core.revision(), "{path:?}");
             }
             Out::Close(_) => shadow.closed = true,
             Out::Registered(_) | Out::RegisterRefused(_) | Out::Probe(_) => {}
@@ -203,6 +243,12 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
     if core.live() {
         assert!(!core.closed());
     }
+    if core.current() {
+        assert!(
+            core.live() && core.applied_revision() == core.revision(),
+            "{path:?}"
+        );
+    }
 }
 
 fn walk(core: &Core, shadow: &Shadow, path: &mut Vec<Sym>, depth: usize, count: &mut u64) {
@@ -224,6 +270,11 @@ fn walk(core: &Core, shadow: &Shadow, path: &mut Vec<Sym>, depth: usize, count: 
     }
 }
 
+/// 17^0 + ... + 17^5 sequences.
+fn expected_count() -> u64 {
+    (0..=5).map(|k| (SYMS.len() as u64).pow(k)).sum()
+}
+
 #[test]
 fn every_ordering_of_a_run_up_to_depth_5_keeps_its_invariants() {
     let (core, _) = Core::start(1, super::support::expected(), snapshot(1), 0);
@@ -234,7 +285,7 @@ fn every_ordering_of_a_run_up_to_depth_5_keeps_its_invariants() {
     let mut count = 0;
     walk(&core, &shadow, &mut Vec::new(), 5, &mut count);
     // 15^0 + ... + 15^5.
-    assert_eq!(count, 813_616);
+    assert_eq!(count, expected_count());
 }
 
 /// The same walk from a live run, where calls, replies and policy changes are
@@ -252,7 +303,7 @@ fn every_ordering_from_a_live_run_up_to_depth_5_keeps_its_invariants() {
     };
     let mut count = 0;
     walk(&core, &shadow, &mut Vec::new(), 5, &mut count);
-    assert_eq!(count, 813_616);
+    assert_eq!(count, expected_count());
 }
 
 /// A reply is refused whenever no call of the table matches it, in every
@@ -266,6 +317,7 @@ fn a_reply_for_an_id_never_shown_is_refused_in_every_state() {
                 id: 4_000_000,
                 revision: core.revision(),
                 choice: Choice::Allow,
+                confirm: None,
             },
             shadow.now + 1,
         );

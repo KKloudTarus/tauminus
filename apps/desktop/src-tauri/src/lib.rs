@@ -696,6 +696,7 @@ fn manage_guard<R: tauri::Runtime>(
                 policy: Arc::new(guard::BookPolicy(Arc::clone(hosts))),
                 helper: Arc::clone(&helpers) as Arc<dyn tauminus_app::guard_broker::ExpectedHelper>,
                 jitter: Arc::new(guard::jitter),
+                stable: tauminus_app::guard_broker::STABLE_RUN,
             },
             guard::run_seed(),
         );

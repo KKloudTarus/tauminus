@@ -27,6 +27,8 @@ pub(super) const HOME: &str = "/home/a";
 /// The helper version these tests install: above the ones they call older.
 pub(super) const VERSION: &str = "1.2.3";
 pub(super) const UID: u32 = 1000;
+/// The clock of the tests, in seconds.
+pub(super) const NOW: u64 = 1_700_000_000;
 
 pub(super) fn host() -> HostId {
     HostId::parse("web").unwrap()
@@ -61,6 +63,10 @@ pub(super) struct FsState {
     /// The read-back has this many bytes more than were written.
     pub(super) extra_read: usize,
     pub(super) fail_publish: bool,
+    /// Removing a staged file fails.
+    pub(super) fail_discard: bool,
+    /// The seconds since the epoch each path was last changed; `NOW` when absent.
+    pub(super) mtimes: BTreeMap<String, u64>,
     /// The commands that ran: the path of each `<path> version`.
     pub(super) log: Option<Arc<Mutex<Vec<String>>>>,
 }
@@ -98,6 +104,10 @@ impl FakeFs {
             .cloned()
     }
 
+    pub(super) fn set_mtime(&self, path: &str, seconds: u64) {
+        self.state().mtimes.insert(path.to_owned(), seconds);
+    }
+
     pub(super) fn writes(&self) -> Vec<String> {
         self.state().writes.clone()
     }
@@ -116,6 +126,15 @@ impl FakeFs {
             .collect()
     }
 
+    /// Records an event in the shared log and not among the writes.
+    pub(super) fn log_only(&self, what: &str) {
+        if let Some(log) = &self.state().log {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!("fs:{what}"));
+        }
+    }
+
     fn note(&self, what: String) {
         let mut state = self.state();
         if let Some(log) = &state.log {
@@ -126,7 +145,14 @@ impl FakeFs {
         state.writes.push(what);
     }
 
-    fn stat_of(path: &str, node: &Node) -> FsStat {
+    fn stat_of(&self, path: &str, node: &Node) -> FsStat {
+        let modified = self.state().mtimes.get(path).copied().unwrap_or(NOW);
+        let mut stat = Self::stat_with(path, node);
+        stat.entry.modified = Some(modified);
+        stat
+    }
+
+    fn stat_with(path: &str, node: &Node) -> FsStat {
         let (kind, mode, uid, size) = match node {
             Node::Dir { mode, uid } => (EntryKind::Dir, *mode, *uid, 0),
             Node::File { bytes, mode, uid } => (EntryKind::File, *mode, *uid, bytes.len() as u64),
@@ -172,6 +198,9 @@ struct Stage {
     fs: FakeFs,
     path: String,
     stat: FsStat,
+    /// The mode asked for, applied by `apply_permissions` and not before: a
+    /// staged file is private until then, as on a real host.
+    desired: Option<u32>,
 }
 
 impl Stage {
@@ -223,8 +252,24 @@ impl ProjectStage for Stage {
         Box::pin(async move { (*self).finish(&to, false) })
     }
 
+    fn apply_permissions(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
+        Box::pin(async move {
+            if let Some(mode) = self.desired
+                && let Some(Node::File { mode: current, .. }) =
+                    self.fs.state().nodes.get_mut(&self.path)
+            {
+                *current = mode;
+            }
+            self.fs.log_only(&format!("chmod {}", self.path));
+            Ok(())
+        })
+    }
+
     fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
         Box::pin(async move {
+            if self.fs.state().fail_discard {
+                return Err(FsError::Unsupported("link dropped".into()));
+            }
             self.fs.state().nodes.remove(&self.path);
             self.fs.note(format!("discard {}", self.path));
             Ok(())
@@ -255,7 +300,7 @@ impl ProjectFs for FakeFs {
     fn lstat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             self.node(path)
-                .map(|node| Self::stat_of(path, &node))
+                .map(|node| self.stat_of(path, &node))
                 .ok_or_else(|| FsError::NotFound(path.to_owned()))
         })
     }
@@ -274,7 +319,11 @@ impl ProjectFs for FakeFs {
                         .and_then(|rest| rest.strip_prefix('/'))
                         .is_some_and(|rest| !rest.contains('/'))
                 })
-                .map(|(path, node)| Self::stat_of(path, node).entry)
+                .map(|(path, node)| {
+                    let mut entry = Self::stat_with(path, node).entry;
+                    entry.modified = Some(state.mtimes.get(path).copied().unwrap_or(NOW));
+                    entry
+                })
                 .collect())
         })
     }
@@ -317,7 +366,7 @@ impl ProjectFs for FakeFs {
                 staged_path,
                 Node::File {
                     bytes: data.to_vec(),
-                    mode: mode.unwrap_or(0o600),
+                    mode: 0o600,
                     uid: UID,
                 },
             );
@@ -326,7 +375,8 @@ impl ProjectFs for FakeFs {
             Ok(Box::new(Stage {
                 fs: self.clone(),
                 path: staged_path.to_owned(),
-                stat: Self::stat_of(staged_path, &node),
+                stat: self.stat_of(staged_path, &node),
+                desired: mode,
             }) as Box<dyn ProjectStage>)
         })
     }
@@ -361,13 +411,29 @@ impl ProjectFs for FakeFs {
             if self.node(path).is_some() {
                 return Err(FsError::AlreadyExists(path.to_owned()));
             }
+            // The host's default: group-writable, as under a umask of 002.
             self.set(
                 path,
                 Node::Dir {
-                    mode: 0o755,
+                    mode: 0o775,
                     uid: UID,
                 },
             );
+            self.note(format!("mkdir {path}"));
+            Ok(())
+        })
+    }
+
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        path: &'a str,
+        mode: u32,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            if self.node(path).is_some() {
+                return Err(FsError::AlreadyExists(path.to_owned()));
+            }
+            self.set(path, Node::Dir { mode, uid: UID });
             self.note(format!("mkdir {path}"));
             Ok(())
         })
@@ -445,6 +511,8 @@ impl HostFolders for Hosts {
 pub(super) struct Commands {
     pub(super) fs: FakeFs,
     pub(super) uname: Mutex<String>,
+    /// What `id -u` says.
+    pub(super) uid: Mutex<u32>,
     /// `<path> version` ends with this status and message when set.
     pub(super) refuse: Mutex<Option<(i32, String)>>,
     /// What `<path> version` prints in place of the right line.
@@ -480,10 +548,25 @@ impl HostExec for Commands {
                         .clone();
                     Ok(out(0, &uname, ""))
                 }
-                ["id", "-u"] => Ok(out(0, &format!("{UID}\n"), "")),
+                ["id", "-u"] => {
+                    let uid = *self.uid.lock().unwrap_or_else(PoisonError::into_inner);
+                    Ok(out(0, &format!("{uid}\n"), ""))
+                }
+                ["rm", "-f", "--", path] => {
+                    if self.fs.state().nodes.remove(path).is_some() {
+                        self.fs.note(format!("sweep {path}"));
+                    }
+                    Ok(out(0, "", ""))
+                }
                 [path, "version"] => {
-                    if self.fs.node(path).is_none() {
-                        return Ok(out(127, "", "not found"));
+                    self.fs.log_only(&format!("exec {path}"));
+                    // A real host refuses to run a file without its execute bit.
+                    match self.fs.node(path) {
+                        None => return Ok(out(127, "", "not found")),
+                        Some(Node::File { mode, .. }) if mode & 0o100 == 0 => {
+                            return Ok(out(126, "", "sh: Permission denied"));
+                        }
+                        Some(_) => {}
                     }
                     if let Some((code, text)) = self
                         .refuse
@@ -515,6 +598,8 @@ pub(super) struct Records {
     pub(super) begun: Mutex<Vec<ConsentRecord>>,
     pub(super) finished: Mutex<Vec<(String, RunOutcome)>>,
     pub(super) fail: Mutex<bool>,
+    /// Closing a record fails.
+    pub(super) fail_finish: Mutex<bool>,
     /// Holds `begin` until released, to keep an install in flight.
     pub(super) gate: Mutex<Option<Arc<Notify>>>,
     pub(super) reached: Notify,
@@ -561,6 +646,13 @@ impl GuardRecords for Records {
         outcome: RunOutcome,
     ) -> BoxFuture<'a, Result<(), RecordError>> {
         Box::pin(async move {
+            if *self
+                .fail_finish
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+            {
+                return Err(RecordError);
+            }
             self.finished
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -587,12 +679,14 @@ impl InstallGuard for Guard {
 pub(super) struct Source(pub(super) Mutex<BTreeMap<String, Bundled>>);
 
 impl HelperSource for Source {
-    fn helper(&self, target: Target) -> Option<Bundled> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(target.triple())
-            .cloned()
+    fn helper(&self, target: Target) -> BoxFuture<'_, Option<Bundled>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(target.triple())
+                .cloned()
+        })
     }
 }
 
@@ -621,7 +715,7 @@ struct FixedClock;
 
 impl Clock for FixedClock {
     fn unix_ms(&self) -> u64 {
-        1_700_000_000_000
+        NOW * 1000
     }
 }
 
@@ -657,6 +751,7 @@ pub(super) fn rig() -> Rig {
     let commands = Arc::new(Commands {
         fs: fs.clone(),
         uname: Mutex::new("Linux x86_64\n".to_owned()),
+        uid: Mutex::new(UID),
         refuse: Mutex::default(),
         says: Mutex::default(),
         ran: Mutex::default(),

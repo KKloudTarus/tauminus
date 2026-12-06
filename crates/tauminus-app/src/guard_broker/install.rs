@@ -61,6 +61,12 @@ use crate::ports::{
 
 /// The mode of the helper file.
 const FILE_MODE: u32 = 0o700;
+/// The mode of a folder this install makes.
+const DIR_MODE: u32 = 0o700;
+/// A partial file this old is the leftover of an install that did not end.
+const PARTIAL_AGE_SECS: u64 = 3600;
+/// Most entries of the version folder looked at by the sweep.
+const SWEEP_LOOK: usize = 256;
 /// Read-back chunk.
 const CHUNK: u64 = 256 << 10;
 /// A command on the host: `uname`, `id`, `<path> version`.
@@ -100,6 +106,8 @@ pub enum Step {
     Consent,
     /// Check this folder with `lstat`, create it when missing.
     Folder(String),
+    /// Remove the partial files an earlier install left, when they are old.
+    Sweep,
     /// Write the partial file and read it back.
     Upload,
     /// Look at the target file with `lstat`.
@@ -125,13 +133,16 @@ pub enum Event {
     FolderOk,
     FolderUnsafe,
     FolderFailed,
+    /// The sweep of old partial files is over, whatever it found.
+    Swept,
     /// The partial was written and read back: its SHA-256.
     Uploaded(String),
     UploadFailed,
     Target(TargetFile),
     Exec(ExecVerdict),
     Published(bool),
-    Discarded,
+    /// The partial was removed (`true`) or could not be.
+    Discarded(bool),
     Final(ExecVerdict),
 }
 
@@ -184,8 +195,17 @@ pub enum InstallOutcome {
     Installed {
         path: String,
         version: String,
+        /// The install's record was closed. A record left open reads as an
+        /// install that did not end.
+        recorded: bool,
     },
     Rejected(Rejected),
+    /// The partial file could not be removed and may remain at `path`. `cause`
+    /// is why the install ended.
+    Left {
+        path: String,
+        cause: Box<InstallOutcome>,
+    },
     /// The read-back differs from the bundled bytes: the partial was removed.
     Corrupted,
     /// The home folder does not allow running programs.
@@ -202,31 +222,56 @@ impl InstallOutcome {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            Self::Installed { version, .. } => format!("Guard helper {version} is installed."),
+            Self::Installed {
+                version, recorded, ..
+            } => {
+                let mut text = format!("Guard helper {version} is installed.");
+                if !recorded {
+                    text.push_str(" The install record could not be closed.");
+                }
+                text
+            }
+            Self::Left { path, cause } => format!(
+                "{} The partial file could not be removed and may remain at {path}.",
+                cause.reason()
+            ),
             Self::Rejected(Rejected::Differs) => {
                 "What you confirmed no longer matches. Review the install again.".to_owned()
             }
             Self::Rejected(Rejected::Name) => "The host name you typed does not match.".to_owned(),
-            Self::Rejected(Rejected::Busy) => "An install is already running on this host.".to_owned(),
+            Self::Rejected(Rejected::Busy) => {
+                "An install is already running on this host.".to_owned()
+            }
             Self::Rejected(Rejected::NotAsked) => {
                 "The helper is installed only when you ask for it.".to_owned()
             }
             Self::Rejected(Rejected::Unavailable(why)) => why.message(),
-            Self::Corrupted => {
-                "The upload was corrupted: the file on the host differs from the helper in this app. It was removed."
-                    .to_owned()
-            }
+            Self::Corrupted => format!("{} It was removed.", self.reason()),
             Self::NoExec => Unavailable::NoExec.message(),
             Self::CheckFailed => Unavailable::CheckFailed.message(),
             Self::Unsafe => Unavailable::UnsafeFolder.message(),
             Self::Failed(FailedAt::Record) => {
                 "The install was not recorded, so nothing was written to the host.".to_owned()
             }
-            Self::Failed(FailedAt::Folder) => "A folder for the helper could not be made.".to_owned(),
+            Self::Failed(FailedAt::Folder) => {
+                "A folder for the helper could not be made.".to_owned()
+            }
             Self::Failed(FailedAt::Upload) => "The upload failed.".to_owned(),
             Self::Failed(FailedAt::Rename) => {
-                "The helper could not be put in place. The partial file was removed.".to_owned()
+                format!("{} The partial file was removed.", self.reason())
             }
+        }
+    }
+
+    /// Why the install ended, without a word about the partial file.
+    fn reason(&self) -> String {
+        match self {
+            Self::Corrupted => {
+                "The upload was corrupted: the file on the host differs from the helper in this app."
+                    .to_owned()
+            }
+            Self::Failed(FailedAt::Rename) => "The helper could not be put in place.".to_owned(),
+            other => other.message(),
         }
     }
 
@@ -241,6 +286,7 @@ enum Stage {
     New,
     Consenting,
     Folders(usize),
+    Sweeping,
     Uploading,
     Inspecting,
     Running,
@@ -285,8 +331,8 @@ impl Install {
             self.stage = Stage::Folders(index);
             Step::Folder(folder.clone())
         } else {
-            self.stage = Stage::Uploading;
-            Step::Upload
+            self.stage = Stage::Sweeping;
+            Step::Sweep
         }
     }
 
@@ -311,6 +357,10 @@ impl Install {
             (Stage::Folders(_), Event::FolderUnsafe) => self.end(InstallOutcome::Unsafe),
             (Stage::Folders(_), Event::FolderFailed) => {
                 self.end(InstallOutcome::Failed(FailedAt::Folder))
+            }
+            (Stage::Sweeping, Event::Swept) => {
+                self.stage = Stage::Uploading;
+                Step::Upload
             }
             (Stage::Uploading, Event::Uploaded(digest)) => {
                 if digest == self.plan.sha256 {
@@ -357,11 +407,18 @@ impl Install {
                 // the target untouched (`ProjectStage::publish_*`).
                 self.end(InstallOutcome::Failed(FailedAt::Rename))
             }
-            (Stage::Discarding(outcome), Event::Discarded) => self.end(*outcome),
+            (Stage::Discarding(outcome), Event::Discarded(true)) => self.end(*outcome),
+            (Stage::Discarding(outcome), Event::Discarded(false)) => {
+                self.end(InstallOutcome::Left {
+                    path: self.plan.partial.clone(),
+                    cause: outcome,
+                })
+            }
             (Stage::Finishing, Event::Final(ExecVerdict::Ok)) => {
                 self.end(InstallOutcome::Installed {
                     path: self.plan.path.clone(),
                     version: self.plan.version.clone(),
+                    recorded: true,
                 })
             }
             (Stage::Finishing, Event::Final(_)) => self.end(InstallOutcome::CheckFailed),
@@ -459,23 +516,49 @@ pub struct InstallOffer {
     pub account: String,
     pub path: String,
     pub steps: Vec<String>,
-    /// The host name to type, when the guard is on for the host.
-    pub confirm_name: Option<String>,
-    pub policy_revision: u64,
+    /// The guard is on for the host: the install asks for its typed name. The
+    /// name is not in the offer, so a caller has nothing to echo back; the
+    /// backend compares what was typed with the host's own name.
+    pub confirm_required: bool,
+    /// SHA-256 of the offer's facts (host, version, bundled digest, size,
+    /// account, path, folders and the host's policy revision), which the
+    /// install recomputes and compares before it writes anything.
+    pub digest: String,
     /// An older version is on the host: the action is **Update helper**.
     pub update: bool,
 }
 
-/// What the user confirmed.
+/// What the user confirmed: the digest of the offer as it was shown, and the
+/// host name typed when the offer asks for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallRequest {
     pub host: HostId,
-    pub version: String,
-    pub sha256: String,
-    pub account: String,
-    pub path: String,
-    pub policy_revision: u64,
+    pub digest: String,
     pub confirm_name: Option<String>,
+}
+
+/// The digest of what an install would do on `plan.host` under policy
+/// `revision`. The random name of the partial file is not in it, so two reads
+/// of the same host give the same digest. O(folders).
+#[must_use]
+pub fn offer_digest(plan: &Plan, revision: u64) -> String {
+    let mut text = String::from("tauminus-guard-install-offer-1");
+    for part in [
+        plan.host.as_str(),
+        &plan.version,
+        &plan.sha256,
+        &plan.size.to_string(),
+        &plan.account,
+        &plan.path,
+        &revision.to_string(),
+    ]
+    .into_iter()
+    .chain(plan.folders.iter().map(String::as_str))
+    {
+        text.push('\n');
+        text.push_str(part);
+    }
+    hex(&Sha256::digest(text.as_bytes()))
 }
 
 /// What a host has of the helper.
@@ -607,6 +690,7 @@ impl HelperInstaller {
         let bundled = self
             .source
             .helper(target)
+            .await
             .filter(|bundled| bundled.version() == self.version)
             .ok_or(Unavailable::NoBundledHelper)?;
         let id = self
@@ -754,8 +838,8 @@ impl HelperInstaller {
             account: plan.account.clone(),
             path: plan.path.clone(),
             steps: steps(plan),
-            confirm_name: read.confirm_name,
-            policy_revision: read.revision,
+            confirm_required: read.confirm_name.is_some(),
+            digest: offer_digest(plan, read.revision),
             update,
         })
     }
@@ -772,12 +856,7 @@ impl HelperInstaller {
             return InstallOutcome::Rejected(Rejected::Unavailable(Unavailable::NoPolicy));
         };
         let plan = seen.plan.clone();
-        if request.version != plan.version
-            || request.sha256 != plan.sha256
-            || request.account != plan.account
-            || request.path != plan.path
-            || request.policy_revision != read.revision
-        {
+        if request.digest != offer_digest(&plan, read.revision) {
             return InstallOutcome::Rejected(Rejected::Differs);
         }
         if let Some(name) = &read.confirm_name
@@ -800,11 +879,15 @@ impl HelperInstaller {
         let mut stage: Option<Box<dyn ProjectStage>> = None;
         let mut record: Option<String> = None;
         let mut step = machine.next(Event::Start);
-        let outcome = loop {
+        let mut outcome = loop {
             let event = match step {
                 Step::Done(outcome) => break outcome,
                 Step::Consent => Event::Consented(self.consent(&plan, &mut record).await),
                 Step::Folder(folder) => self.folder(&seen, &folder).await,
+                Step::Sweep => {
+                    self.sweep(&seen).await;
+                    Event::Swept
+                }
                 Step::Upload => self.upload(&seen, &mut stage).await,
                 Step::Inspect => Event::Target(self.inspect(&seen).await),
                 Step::Exec => Event::Exec(self.verdict(&request.host, &plan.partial).await),
@@ -812,18 +895,27 @@ impl HelperInstaller {
                     Event::Published(self.publish(&seen, &mut stage, replace).await)
                 }
                 Step::Discard => {
-                    if let Some(stage) = stage.take() {
-                        let _ = stage.discard().await;
-                    }
-                    Event::Discarded
+                    let removed = match stage.take() {
+                        Some(stage) => stage.discard().await.is_ok(),
+                        None => true,
+                    };
+                    Event::Discarded(removed)
                 }
                 Step::Final => Event::Final(self.verdict(&request.host, &plan.path).await),
             };
             step = machine.next(event);
         };
-        // Whatever ended the install, a partial still held is removed.
-        if let Some(stage) = stage.take() {
-            let _ = stage.discard().await;
+        // Whatever ended the install, a partial still held is removed, and a
+        // removal that fails is said.
+        if let Some(stage) = stage.take()
+            && stage.discard().await.is_err()
+            && !outcome.installed()
+            && !matches!(outcome, InstallOutcome::Left { .. })
+        {
+            outcome = InstallOutcome::Left {
+                path: plan.partial.clone(),
+                cause: Box::new(outcome),
+            };
         }
         if let Some(id) = record {
             let run = if outcome.installed() {
@@ -831,7 +923,13 @@ impl HelperInstaller {
             } else {
                 RunOutcome::Failed
             };
-            let _ = self.records.finish(&request.host, &id, run).await;
+            if self.records.finish(&request.host, &id, run).await.is_err() {
+                // The row stays open and reads as an install that did not end.
+                tracing::warn!("a guard helper install record could not be closed");
+                if let InstallOutcome::Installed { recorded, .. } = &mut outcome {
+                    *recorded = false;
+                }
+            }
         }
         if outcome.installed() {
             // A verdict of "no helper" kept for the host is stale now.
@@ -875,7 +973,7 @@ impl HelperInstaller {
         match seen.fs.lstat(folder).await {
             Ok(stat) if folder_trusted(&stat, &plan.account) => Event::FolderOk,
             Ok(_) => Event::FolderUnsafe,
-            Err(FsError::NotFound(_)) => match seen.fs.mkdir(folder).await {
+            Err(FsError::NotFound(_)) => match seen.fs.mkdir_with_mode(folder, DIR_MODE).await {
                 // Made, or another install made it first: look at what is there.
                 Ok(()) | Err(FsError::AlreadyExists(_)) => match seen.fs.lstat(folder).await {
                     Ok(stat) if folder_trusted(&stat, &plan.account) => Event::FolderOk,
@@ -904,6 +1002,13 @@ impl HelperInstaller {
             return Event::UploadFailed;
         };
         *stage = Some(written);
+        // The stage is private until its permissions are applied, and a file
+        // without an execute bit cannot be run to ask its version.
+        if let Some(held) = stage.as_mut()
+            && held.apply_permissions().await.is_err()
+        {
+            return Event::UploadFailed;
+        }
         let Ok(handle) = seen.fs.open_read(&seen.plan.partial).await else {
             return Event::UploadFailed;
         };
@@ -936,6 +1041,41 @@ impl HelperInstaller {
             format!("length {offset}")
         };
         Event::Uploaded(digest)
+    }
+
+    /// Removes the partial files of earlier installs that are over an hour
+    /// old, in the version folder: regular files of the account that carry the
+    /// partial name, each looked at with `lstat` first and never followed. A
+    /// failure leaves the file for the next install. Best effort.
+    async fn sweep(&self, seen: &Seen) {
+        let plan = &seen.plan;
+        let Some(version_dir) = plan.folders.last() else {
+            return;
+        };
+        let Ok(entries) = seen.fs.list(version_dir).await else {
+            return;
+        };
+        let now = self.clock.unix_ms() / 1000;
+        let prefix = format!("{HELPER_FILE}.partial-");
+        for entry in entries.into_iter().take(SWEEP_LOOK) {
+            if !entry.name.starts_with(&prefix) || entry.name.contains('/') {
+                continue;
+            }
+            let path = format!("{version_dir}/{}", entry.name);
+            if !is_plain_path(&path) || path == plan.partial {
+                continue;
+            }
+            let Ok(stat) = seen.fs.lstat(&path).await else {
+                continue;
+            };
+            let old = stat
+                .entry
+                .modified
+                .is_some_and(|modified| now.saturating_sub(modified) >= PARTIAL_AGE_SECS);
+            if stat.entry.kind == EntryKind::File && file_owned(&stat, &plan.account) && old {
+                let _ = self.run(&plan.host, &["rm", "-f", "--", &path]).await;
+            }
+        }
     }
 
     async fn inspect(&self, seen: &Seen) -> TargetFile {
@@ -1017,6 +1157,11 @@ fn folder_trusted(stat: &FsStat, account: &str) -> bool {
     stat.entry.kind == EntryKind::Dir
         && stat.entry.uid.is_some_and(|uid| uid.to_string() == account)
         && stat.entry.mode.is_some_and(|mode| mode & 0o022 == 0)
+}
+
+/// A file of the account. O(1).
+fn file_owned(stat: &FsStat, account: &str) -> bool {
+    stat.entry.uid.is_some_and(|uid| uid.to_string() == account)
 }
 
 /// A file of the account with no group or other write bit. O(1).

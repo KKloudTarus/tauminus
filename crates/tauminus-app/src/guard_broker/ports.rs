@@ -146,8 +146,9 @@ pub fn hex(bytes: &[u8]) -> String {
 /// set in tests. Reading it never touches a host.
 pub trait HelperSource: Send + Sync + 'static {
     /// The helper for `target`, `None` when this build has none (no cross
-    /// build was bundled).
-    fn helper(&self, target: Target) -> Option<Bundled>;
+    /// build was bundled) or it could not be read. Async because the bytes are
+    /// read from disk, and that must not hold a worker.
+    fn helper(&self, target: Target) -> BoxFuture<'_, Option<Bundled>>;
 }
 
 /// Why a broker channel could not be opened.
@@ -157,8 +158,20 @@ pub enum OpenError {
     NoLink,
     /// No verified helper of this app's version and protocol is on the host.
     NoHelper,
-    /// The channel could not be opened, with a fixed reason.
+    /// A helper file is there and cannot be used: it is not this app's version
+    /// or protocol, or it is not one the account may run.
+    Unusable,
+    /// The channel, or the look at the helper, failed now and may not later,
+    /// with a fixed reason: the caller tries again after a wait.
     Failed(&'static str),
+}
+
+/// An open broker channel and the socket path it was asked to bind.
+#[derive(Debug)]
+pub struct Opened {
+    pub stream: TerminalStream,
+    /// The absolute path passed as `--socket`: `bound` must name it.
+    pub socket: String,
 }
 
 /// Opens the exec channel of a broker: the verified helper's
@@ -166,7 +179,7 @@ pub enum OpenError {
 /// adapter checks the helper again right before it runs it (ADR 0045,
 /// "Installing and checking the version") and computes the socket path.
 pub trait BrokerTransport: Send + Sync + 'static {
-    fn open<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<TerminalStream, OpenError>>;
+    fn open<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Opened, OpenError>>;
 }
 
 /// Why a policy could not be read.
@@ -201,6 +214,8 @@ pub fn expected(target: Target, bundled: &Bundled) -> Expected {
         sha256: bundled.sha256().to_owned(),
         os: target.os().to_owned(),
         arch: target.arch().to_owned(),
+        // The transport knows the socket it asks for, and fills this in.
+        socket: String::new(),
     }
 }
 

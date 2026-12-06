@@ -43,8 +43,8 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
         account: "1000".into(),
         path: "/home/a/.local/share/tauminus/guard/1.2.3/tauminus-guard".into(),
         steps: vec!["mkdir /home/a/.local (when missing)".into()],
-        confirm_name: Some("web".into()),
-        policy_revision: 4,
+        confirm_required: true,
+        digest: "cd".repeat(32),
         update: true,
     };
     for (why, code, action) in [
@@ -84,8 +84,8 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
         assert!(!reason.is_empty(), "a reason");
         let got_offer = got_offer.unwrap();
         assert_eq!(got_offer.size, 2048);
-        assert_eq!(got_offer.policy_revision, "4");
-        assert_eq!(got_offer.confirm_name.as_deref(), Some("web"));
+        assert_eq!(got_offer.digest, "cd".repeat(32));
+        assert!(got_offer.confirm_required);
         assert!(got_offer.update);
     }
 }
@@ -129,6 +129,7 @@ fn an_install_result_has_a_fixed_kind_and_a_message() {
     let done = install_view(&InstallOutcome::Installed {
         path: "/x".into(),
         version: "1.2.3".into(),
+        recorded: true,
     });
     assert!(done.installed);
     assert_eq!(done.kind, "installed");
@@ -189,6 +190,7 @@ fn an_approval_and_its_end_reach_the_view_with_their_ids() {
         cwd: "/srv".into(),
         command: "rm -rf build".into(),
         findings: vec![("recursive-delete".into(), "rm -rf build".into())],
+        confirm_required: true,
     };
     let GuardApprovalEventView::Request { approval: shown } = event_view(ApprovalEvent::Request {
         host: host.clone(),
@@ -205,6 +207,7 @@ fn an_approval_and_its_end_reach_the_view_with_their_ids() {
         ("9", "3", "5")
     );
     assert_eq!(shown.host_id, "web");
+    assert!(shown.confirm_required);
     assert_eq!(shown.findings[0].rule, "recursive-delete");
     let GuardApprovalEventView::Withdrawn {
         reason, run, id, ..
@@ -220,29 +223,31 @@ fn an_approval_and_its_end_reach_the_view_with_their_ids() {
     assert_eq!(reason, "policy changed, ask again");
 }
 
-#[test]
-fn the_bundled_helpers_are_read_once_per_target_and_capped_at_3_mib() {
+#[tokio::test]
+async fn the_bundled_helpers_are_read_once_per_target_and_capped_at_3_mib() {
     // No folder: no helper, and the guard says so.
     assert!(
         BundledHelpers::new(None)
             .helper(Target::LinuxX86_64)
+            .await
             .is_none()
     );
     let dir = temp_dir("bundle");
     let helpers = BundledHelpers::new(Some(dir.clone()));
-    assert!(helpers.helper(Target::LinuxX86_64).is_none());
+    assert!(helpers.helper(Target::LinuxX86_64).await.is_none());
     std::fs::write(dir.join("tauminus-guard-x86_64-unknown-linux-musl"), b"abc").unwrap();
-    // The first answer was kept: a file that appears later is not read.
-    assert!(helpers.helper(Target::LinuxX86_64).is_none());
+    // "No such file" is a fact about the build and was kept: a file that
+    // appears later is not read.
+    assert!(helpers.helper(Target::LinuxX86_64).await.is_none());
     let fresh = BundledHelpers::new(Some(dir.clone()));
-    let bundled = fresh.helper(Target::LinuxX86_64).unwrap();
+    let bundled = fresh.helper(Target::LinuxX86_64).await.unwrap();
     assert_eq!(bundled.version(), HELPER_VERSION);
     assert_eq!(
         bundled.sha256(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     // Another target has no file.
-    assert!(fresh.helper(Target::MacAarch64).is_none());
+    assert!(fresh.helper(Target::MacAarch64).await.is_none());
     // Over 3 MiB, and empty: none.
     std::fs::write(
         dir.join("tauminus-guard-aarch64-unknown-linux-musl"),
@@ -250,9 +255,120 @@ fn the_bundled_helpers_are_read_once_per_target_and_capped_at_3_mib() {
     )
     .unwrap();
     std::fs::write(dir.join("tauminus-guard-aarch64-apple-darwin"), b"").unwrap();
-    assert!(fresh.helper(Target::LinuxAarch64).is_none());
-    assert!(fresh.helper(Target::MacAarch64).is_none());
+    assert!(fresh.helper(Target::LinuxAarch64).await.is_none());
+    assert!(fresh.helper(Target::MacAarch64).await.is_none());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_read_that_failed_is_not_remembered() {
+    let dir = temp_dir("failed-read");
+    let file = dir.join("tauminus-guard-x86_64-unknown-linux-musl");
+    // A folder where the file belongs: it opens and cannot be read.
+    std::fs::create_dir(&file).unwrap();
+    let helpers = BundledHelpers::new(Some(dir.clone()));
+    assert!(helpers.helper(Target::LinuxX86_64).await.is_none());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, b"abc").unwrap();
+    // The failure was not kept: the next ask reads the file.
+    assert!(helpers.helper(Target::LinuxX86_64).await.is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_view_that_reloads_replaces_its_oldest_subscription_instead_of_being_refused() {
+    let mut streams = Vec::new();
+    for _ in 0..(MAX_STREAMS * 3) {
+        make_room(&mut streams);
+        streams.push(tauri::async_runtime::spawn(std::future::pending::<()>()));
+        assert!(streams.len() <= MAX_STREAMS);
+    }
+    assert_eq!(streams.len(), MAX_STREAMS);
+    for task in streams {
+        task.abort();
+    }
+}
+
+mod book {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tauminus_app::ports::{BoxFuture, HostStore, StoreError, StoreVersion};
+    use tauminus_domain::{Host, HostName, Inventory, Label, Tag};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemoryStore {
+        saved: Mutex<Inventory>,
+        next: AtomicUsize,
+    }
+
+    impl HostStore for MemoryStore {
+        fn load(&self) -> BoxFuture<'_, Result<(Inventory, StoreVersion), StoreError>> {
+            let inventory = self.saved.lock().unwrap().clone();
+            Box::pin(async move { Ok((inventory, StoreVersion(None))) })
+        }
+
+        fn save<'a>(
+            &'a self,
+            inventory: &'a Inventory,
+            _read: StoreVersion,
+        ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
+            *self.saved.lock().unwrap() = inventory.clone();
+            Box::pin(async { Ok(StoreVersion(None)) })
+        }
+
+        fn new_id(&self) -> String {
+            format!("id{}", self.next.fetch_add(1, Ordering::Relaxed))
+        }
+    }
+
+    async fn book_with(label: &str, tags: &[&str]) -> (Arc<HostBook>, HostId) {
+        let book = Arc::new(
+            HostBook::open(Arc::new(MemoryStore::default()))
+                .await
+                .unwrap(),
+        );
+        let mut host = Host::new(
+            book.new_host_id().unwrap(),
+            Label::parse(label).unwrap(),
+            HostName::parse("db.example.com").unwrap(),
+        );
+        host.set_tags(tags.iter().map(|t| Tag::parse(t).unwrap()).collect())
+            .unwrap();
+        let id = host.id.clone();
+        book.edit(|inventory| inventory.put_host(host))
+            .await
+            .unwrap();
+        (book, id)
+    }
+
+    #[tokio::test]
+    async fn a_prod_host_asks_for_its_name_on_an_allow_and_another_host_does_not() {
+        let (book, prod) = book_with("prod-db", &["prod"]).await;
+        let snapshot = BookPolicy(Arc::clone(&book)).snapshot(&prod).await.unwrap();
+        assert_eq!(snapshot.confirm_name.as_deref(), Some("prod-db"));
+        let (book, plain) = book_with("scratch", &[]).await;
+        let snapshot = BookPolicy(book).snapshot(&plain).await.unwrap();
+        assert_eq!(snapshot.confirm_name, None);
+        // A host that is not saved is gone, not unavailable.
+        let (book, _) = book_with("x", &[]).await;
+        let nobody = HostId::parse("nobody").unwrap();
+        assert_eq!(
+            BookPolicy(book).snapshot(&nobody).await.err(),
+            Some(PolicyError::NoSuchHost)
+        );
+    }
+}
+
+#[test]
+fn a_missing_typed_name_maps_to_a_confirmation_the_view_can_ask_for() {
+    let error = reply_error(ReplyError::Confirm);
+    assert_eq!(
+        serde_json::to_value(&error).unwrap()["code"],
+        serde_json::to_value(ErrorCode::NeedsConfirmation).unwrap()
+    );
 }
 
 #[tokio::test]

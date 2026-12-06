@@ -364,6 +364,29 @@ impl SshHosts {
         .then_some(found)
     }
 
+    /// Whether a file stands where the helper belongs, by one `lstat` over SFTP,
+    /// for a caller that found no verified helper and must tell a host that has
+    /// none from a probe that failed.
+    async fn helper_presence(&self, link: &AgentLink) -> Presence {
+        let channels = self.exec_channels(&link.host, &link.connection);
+        let look = async {
+            let sftp = super::open_sftp(&channels.opens, OpenClass::Regular, &link.connection)
+                .await
+                .ok()?;
+            let home = sftp.canonicalize(".").await.ok()?;
+            // A home that is no plain path has no helper: none is run from it.
+            let Some(path) = helper_path(&home) else {
+                return Some(Ok(None));
+            };
+            Some(sftp.snapshot_metadata(&path).await)
+        };
+        match tokio::time::timeout(PROBE_TIMEOUT, look).await {
+            Ok(Some(Ok(None))) => Presence::Absent,
+            Ok(Some(Ok(Some(_)))) => Presence::Present,
+            _ => Presence::Unknown,
+        }
+    }
+
     /// Checks again, right before it is run, that the file is the one that was
     /// verified: the same owner, mode and size. The host may have changed it
     /// since the version was read. A difference forgets the verdict.
@@ -438,6 +461,16 @@ impl SshHosts {
             _slot: slot,
         }))
     }
+}
+
+/// What one `lstat` of the helper's place found.
+enum Presence {
+    /// The server said the file is not there.
+    Absent,
+    /// Something is there and was not verified.
+    Present,
+    /// The look failed or timed out: nothing is known.
+    Unknown,
 }
 
 /// The helper's absolute path under `home`, or `None` when it is not plain: a
@@ -633,7 +666,7 @@ impl crate::guard_broker::BrokerTransport for SshBroker {
     fn open<'a>(
         &'a self,
         host: &'a HostId,
-    ) -> BoxFuture<'a, Result<TerminalStream, crate::guard_broker::OpenError>> {
+    ) -> BoxFuture<'a, Result<crate::guard_broker::Opened, crate::guard_broker::OpenError>> {
         use crate::guard_broker::OpenError;
         Box::pin(async move {
             let at = HostRef::Saved(host.clone());
@@ -642,14 +675,19 @@ impl crate::guard_broker::BrokerTransport for SshBroker {
                 .agent_link(&at)
                 .await
                 .map_err(|_| OpenError::NoLink)?;
-            let found = self
-                .hosts
-                .verified_helper(&link)
-                .await
-                .ok_or(OpenError::NoHelper)?;
+            let Some(found) = self.hosts.verified_helper(&link).await else {
+                // No verified helper says nothing about why: a probe that failed
+                // is tried again, and only a host that has no file is parked as
+                // having no helper.
+                return Err(match self.hosts.helper_presence(&link).await {
+                    Presence::Absent => OpenError::NoHelper,
+                    Presence::Present => OpenError::Unusable,
+                    Presence::Unknown => OpenError::Failed("the helper could not be checked"),
+                });
+            };
             // The file is looked at again right before it is run.
             if !self.hosts.still_the_same(&link, &found).await {
-                return Err(OpenError::NoHelper);
+                return Err(OpenError::Failed("the helper changed while it was checked"));
             }
             let channels = self.hosts.exec_channels(&link.host, &link.connection);
             let (_sftp, env) =
@@ -664,11 +702,12 @@ impl crate::guard_broker::BrokerTransport for SshBroker {
             let socket = self
                 .socket(&base, host)
                 .ok_or(OpenError::Failed("the socket path is not a plain path"))?;
+            let asked = socket.clone();
             let command = super::remote_command(&ExecRequest::new(vec![
                 found.path,
                 "broker".to_owned(),
                 "--socket".to_owned(),
-                socket,
+                asked,
             ]))
             .map_err(|_| OpenError::Failed("the command could not be built"))?;
             let mut stream =
@@ -698,7 +737,7 @@ impl crate::guard_broker::BrokerTransport for SshBroker {
                 inner,
                 watcher: watcher.abort_handle(),
             });
-            Ok(stream)
+            Ok(crate::guard_broker::Opened { stream, socket })
         })
     }
 }

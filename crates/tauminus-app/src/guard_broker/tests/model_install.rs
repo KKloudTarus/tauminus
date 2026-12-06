@@ -53,7 +53,9 @@ fn events() -> Vec<Event> {
         Event::Exec(ExecVerdict::Bad),
         Event::Published(true),
         Event::Published(false),
-        Event::Discarded,
+        Event::Swept,
+        Event::Discarded(true),
+        Event::Discarded(false),
         Event::Final(ExecVerdict::Ok),
         Event::Final(ExecVerdict::Bad),
     ]
@@ -80,6 +82,7 @@ fn observe(step: &Step, event_before: &Event, trace: &mut Trace, origin: Origin)
     match step {
         Step::Consent => assert_eq!(origin, Origin::User),
         Step::Folder(_) => assert!(trace.consented, "a folder before the consent"),
+        Step::Sweep => assert!(trace.consented, "a removal before the consent"),
         Step::Upload => {
             assert!(trace.consented, "an upload before the consent");
             trace.partial_exists = true;
@@ -113,7 +116,9 @@ fn observe(step: &Step, event_before: &Event, trace: &mut Trace, origin: Origin)
         Step::Final => assert!(trace.publishing),
         Step::Done(outcome) => {
             assert!(
-                !trace.partial_exists || matches!(event_before, Event::UploadFailed),
+                !trace.partial_exists
+                    || matches!(event_before, Event::UploadFailed)
+                    || matches!(outcome, InstallOutcome::Left { .. }),
                 "ended with the partial file left: {outcome:?}"
             );
             if matches!(outcome, InstallOutcome::Installed { .. }) {
@@ -205,7 +210,8 @@ fn every_complete_install_ends_with_a_known_outcome_and_no_partial_file() {
                 Event::Exec(ExecVerdict::Bad),
             ],
             Step::Publish { .. } => vec![Event::Published(true), Event::Published(false)],
-            Step::Discard => vec![Event::Discarded],
+            Step::Sweep => vec![Event::Swept],
+            Step::Discard => vec![Event::Discarded(true), Event::Discarded(false)],
             Step::Final => vec![
                 Event::Final(ExecVerdict::Ok),
                 Event::Final(ExecVerdict::Bad),
@@ -242,6 +248,7 @@ fn every_complete_install_ends_with_a_known_outcome_and_no_partial_file() {
     go(&machine, &step, &trace, &Event::Start, &mut ends);
     for outcome in [
         "Installed",
+        "Left",
         "Corrupted",
         "NoExec",
         "CheckFailed",

@@ -42,6 +42,7 @@ fn rig() -> Rig {
             policy: Arc::clone(&policy) as _,
             helper: Arc::clone(&helper) as _,
             jitter: Arc::new(|| 0.5),
+            stable: Duration::from_secs(10),
         },
         0,
     );
@@ -180,7 +181,7 @@ async fn one_exec_channel_per_host_and_a_smaller_incarnation_is_a_no_op() {
 #[tokio::test(start_paused = true)]
 async fn a_replaced_run_ends_its_channel_and_withdraws_what_it_showed() {
     let rig = rig();
-    let mut stream = rig.broker.subscribe().unwrap();
+    let mut stream = rig.broker.subscribe();
     let mut old = live(&rig).await;
     register(&rig, &mut old, AGENT).await;
     old.send(&held_json(1, 1, AGENT)).await;
@@ -204,7 +205,7 @@ async fn a_replaced_run_ends_its_channel_and_withdraws_what_it_showed() {
     until(|| matches!(rig.broker.availability(&host()), Availability::Live(_))).await;
     assert_eq!(
         rig.broker
-            .reply(&host(), old_id, 1, Choice::Allow)
+            .reply(&host(), old_id, 1, Choice::Allow, None)
             .await
             .unwrap_err(),
         ReplyError::Unknown
@@ -214,7 +215,7 @@ async fn a_replaced_run_ends_its_channel_and_withdraws_what_it_showed() {
 #[tokio::test(start_paused = true)]
 async fn closing_the_channel_denies_everything_and_nothing_replays_on_reconnect() {
     let rig = rig();
-    let mut stream = rig.broker.subscribe().unwrap();
+    let mut stream = rig.broker.subscribe();
     let mut first = live(&rig).await;
     register(&rig, &mut first, AGENT).await;
     first.send(&held_json(1, 1, AGENT)).await;
@@ -241,7 +242,7 @@ async fn closing_the_channel_denies_everything_and_nothing_replays_on_reconnect(
     ));
     assert_eq!(
         rig.broker
-            .reply(&host(), old_id, 1, Choice::Allow)
+            .reply(&host(), old_id, 1, Choice::Allow, None)
             .await
             .unwrap_err(),
         ReplyError::Unknown
@@ -269,7 +270,7 @@ async fn closing_the_channel_denies_everything_and_nothing_replays_on_reconnect(
     );
     assert_eq!(
         rig.broker
-            .reply(&host(), old_id, 1, Choice::Allow)
+            .reply(&host(), old_id, 1, Choice::Allow, None)
             .await
             .unwrap_err(),
         ReplyError::Unknown
@@ -280,7 +281,7 @@ async fn closing_the_channel_denies_everything_and_nothing_replays_on_reconnect(
 #[tokio::test(start_paused = true)]
 async fn a_policy_change_while_a_call_is_held_denies_it_and_the_agent_is_told_to_ask_again() {
     let rig = rig();
-    let mut stream = rig.broker.subscribe().unwrap();
+    let mut stream = rig.broker.subscribe();
     let mut peer = live(&rig).await;
     register(&rig, &mut peer, AGENT).await;
     peer.send(&held_json(1, 1, AGENT)).await;
@@ -305,7 +306,7 @@ async fn a_policy_change_while_a_call_is_held_denies_it_and_the_agent_is_told_to
     // answered.
     assert_eq!(
         rig.broker
-            .reply(&host(), id, 1, Choice::Allow)
+            .reply(&host(), id, 1, Choice::Allow, None)
             .await
             .unwrap_err(),
         ReplyError::NotLive
@@ -316,7 +317,7 @@ async fn a_policy_change_while_a_call_is_held_denies_it_and_the_agent_is_told_to
     let refusal = loop {
         let refusal = rig
             .broker
-            .reply(&host(), id, 1, Choice::Allow)
+            .reply(&host(), id, 1, Choice::Allow, None)
             .await
             .unwrap_err();
         if refusal != ReplyError::NotLive {
@@ -333,7 +334,7 @@ async fn a_policy_change_while_a_call_is_held_denies_it_and_the_agent_is_told_to
     assert_eq!(id_of(&fresh).id, 3);
     // The answer to the new call carries the new revision.
     rig.broker
-        .reply(&host(), id_of(&fresh), 2, Choice::Allow)
+        .reply(&host(), id_of(&fresh), 2, Choice::Allow, None)
         .await
         .unwrap();
     let answer = peer.recv().await;
@@ -345,7 +346,7 @@ async fn a_policy_change_while_a_call_is_held_denies_it_and_the_agent_is_told_to
 #[tokio::test(start_paused = true)]
 async fn the_approval_stream_delivers_a_request_once_and_a_reply_for_an_unknown_id_is_refused() {
     let rig = rig();
-    let mut first = rig.broker.subscribe().unwrap();
+    let mut first = rig.broker.subscribe();
     let mut peer = live(&rig).await;
     register(&rig, &mut peer, AGENT).await;
     peer.send(&held_json(1, 1, AGENT)).await;
@@ -353,7 +354,7 @@ async fn the_approval_stream_delivers_a_request_once_and_a_reply_for_an_unknown_
     let id = id_of(&event);
     assert!(matches!(event, ApprovalEvent::Request { .. }));
     // A window that opens later is told what waits, once, then the news.
-    let mut second = rig.broker.subscribe().unwrap();
+    let mut second = rig.broker.subscribe();
     assert_eq!(next(&mut second).await, event);
     peer.send(&held_json(2, 1, AGENT)).await;
     let later = next(&mut first).await;
@@ -381,7 +382,7 @@ async fn the_approval_stream_delivers_a_request_once_and_a_reply_for_an_unknown_
     ] {
         assert_eq!(
             rig.broker
-                .reply(&host(), unknown, 1, Choice::Allow)
+                .reply(&host(), unknown, 1, Choice::Allow, None)
                 .await
                 .unwrap_err(),
             ReplyError::Unknown
@@ -390,7 +391,7 @@ async fn the_approval_stream_delivers_a_request_once_and_a_reply_for_an_unknown_
     let other = HostId::parse("db").unwrap();
     assert_eq!(
         rig.broker
-            .reply(&other, id, 1, Choice::Allow)
+            .reply(&other, id, 1, Choice::Allow, None)
             .await
             .unwrap_err(),
         ReplyError::Unknown
@@ -399,7 +400,7 @@ async fn the_approval_stream_delivers_a_request_once_and_a_reply_for_an_unknown_
     // A wrong revision is refused and the call stays.
     assert_eq!(
         rig.broker
-            .reply(&host(), id, 2, Choice::Allow)
+            .reply(&host(), id, 2, Choice::Allow, None)
             .await
             .unwrap_err(),
         ReplyError::Revision
@@ -407,7 +408,7 @@ async fn the_approval_stream_delivers_a_request_once_and_a_reply_for_an_unknown_
     assert!(peer.try_recv().is_none());
     // The right one is written once; a second is refused.
     rig.broker
-        .reply(&host(), id, 1, Choice::Deny)
+        .reply(&host(), id, 1, Choice::Deny, None)
         .await
         .unwrap();
     let frame = peer.recv().await;
@@ -415,7 +416,7 @@ async fn the_approval_stream_delivers_a_request_once_and_a_reply_for_an_unknown_
     assert_eq!(frame["decision"], "deny");
     assert_eq!(
         rig.broker
-            .reply(&host(), id, 1, Choice::Allow)
+            .reply(&host(), id, 1, Choice::Allow, None)
             .await
             .unwrap_err(),
         ReplyError::Unknown
@@ -483,7 +484,7 @@ async fn a_helper_that_is_not_the_bundled_one_is_refused_and_parked() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failing_start_waits_longer_each_time_and_a_live_run_resets_it() {
+async fn a_failing_start_waits_longer_each_time_and_a_run_that_stayed_live_resets_it() {
     let rig = rig();
     rig.channels
         .add_error(crate::guard_broker::OpenError::Failed("down"));
@@ -502,7 +503,9 @@ async fn a_failing_start_waits_longer_each_time_and_a_live_run_resets_it() {
     until(|| rig.channels.opens.load(Ordering::SeqCst) == 3).await;
     peer.handshake(1).await;
     until(|| matches!(rig.broker.availability(&host()), Availability::Live(_))).await;
-    // It ends, and the wait starts from 1 s again.
+    // It stayed live long enough to count as a working run (10 s in this
+    // rig), then it ends, and the wait starts from 1 s again.
+    tokio::time::advance(Duration::from_secs(11)).await;
     peer.events.send(TerminalEvent::Lost).await.unwrap();
     until(|| {
         matches!(
@@ -556,7 +559,7 @@ async fn a_channel_that_cannot_take_a_write_ends_the_run() {
 #[tokio::test(start_paused = true)]
 async fn stopping_closes_the_channel_and_withdraws_the_calls() {
     let rig = rig();
-    let mut stream = rig.broker.subscribe().unwrap();
+    let mut stream = rig.broker.subscribe();
     let mut peer = live(&rig).await;
     register(&rig, &mut peer, AGENT).await;
     peer.send(&held_json(1, 1, AGENT)).await;
@@ -633,4 +636,448 @@ async fn a_host_that_cannot_run_a_helper_is_blocked_and_says_why() {
     })
     .await;
     assert_eq!(rig.channels.opens.load(Ordering::SeqCst), 0);
+}
+
+// -- reply, registration and policy ordering --
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_whose_answer_could_not_be_written_is_refused_and_the_call_ends_with_the_link() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    // The helper's side of the channel goes away: the answer cannot be written.
+    let Peer {
+        written,
+        events: _events,
+        terminated: _,
+    } = peer;
+    drop(written);
+    let result = rig.broker.reply(&host(), id, 1, Choice::Allow, None).await;
+    assert_eq!(
+        result,
+        Err(ReplyError::NotLive),
+        "said Ok for an answer nobody got"
+    );
+    // The dialog is told the link was lost, never that the call was answered.
+    let ended = next(&mut stream).await;
+    assert!(
+        matches!(
+            ended,
+            ApprovalEvent::Withdrawn {
+                why: Why::GuardLinkLost,
+                ..
+            }
+        ),
+        "{ended:?}"
+    );
+    assert_ne!(
+        rig.broker.availability(&host()),
+        Availability::Unavailable(Unavailable::Starting)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_the_caller_gave_up_on_is_never_written_and_a_later_deny_wins() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    // The task cannot take a command now: block it by holding its channel with a
+    // reply whose caller already left.
+    let tx = rig.broker.hub_route_for_test(&host(), id.run).unwrap();
+    let (respond, answer) = tokio::sync::oneshot::channel();
+    drop(answer);
+    tx.try_send(crate::guard_broker::hub::Cmd::Reply {
+        run: id.run,
+        id: id.id,
+        revision: 1,
+        choice: Choice::Allow,
+        confirm: None,
+        respond,
+    })
+    .unwrap();
+    // The user, told "busy", denies.
+    rig.broker
+        .reply(&host(), id, 1, Choice::Deny, None)
+        .await
+        .unwrap();
+    let frame = peer.recv().await;
+    assert_eq!(frame["type"], "answer");
+    assert_eq!(
+        frame["decision"], "deny",
+        "the stale Allow was written first"
+    );
+    assert!(peer.try_recv().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broker_that_goes_live_and_dies_at_once_is_retried_with_a_growing_wait() {
+    let rig = rig();
+    let mut peer = rig.channels.add(16);
+    rig.broker.start(&host(), 1);
+    let t0 = tokio::time::Instant::now();
+    let mut gaps = Vec::new();
+    for round in 0..7_usize {
+        peer.handshake(1).await;
+        until(|| matches!(rig.broker.availability(&host()), Availability::Live(_))).await;
+        let next = rig.channels.add(16);
+        let lost = tokio::time::Instant::now();
+        peer.events.send(TerminalEvent::Lost).await.unwrap();
+        until(|| {
+            matches!(
+                rig.broker.availability(&host()),
+                Availability::Unavailable(Unavailable::BrokerLost(_))
+            )
+        })
+        .await;
+        while rig.channels.opens.load(Ordering::SeqCst) != round + 2 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        gaps.push(lost.elapsed());
+        peer = next;
+    }
+    // 1, 2, 4, 8, 16, 32, 60 seconds, within the step of the loop.
+    for (gap, want) in gaps.iter().zip([1, 2, 4, 8, 16, 32, 60]) {
+        let want = Duration::from_secs(want);
+        assert!(
+            *gap >= want && *gap < want + Duration::from_millis(300),
+            "{gaps:?}"
+        );
+    }
+    assert!(t0.elapsed() > Duration::from_secs(120));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_asked_for_during_a_run_does_not_cut_the_next_wait_short() {
+    let rig = rig();
+    let peer = live(&rig).await;
+    // The user clicks Retry guard while the run is up.
+    rig.broker.retry(&host());
+    let _next = rig.channels.add(16);
+    peer.events.send(TerminalEvent::Lost).await.unwrap();
+    until(|| {
+        matches!(
+            rig.broker.availability(&host()),
+            Availability::Unavailable(Unavailable::BrokerLost(_))
+        )
+    })
+    .await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        rig.channels.opens.load(Ordering::SeqCst),
+        1,
+        "the stored permit skipped the wait"
+    );
+    tokio::time::advance(Duration::from_millis(1_001)).await;
+    until(|| rig.channels.opens.load(Ordering::SeqCst) == 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unregistering_while_a_registration_waits_lets_the_same_agent_register_again() {
+    let rig = rig();
+    let mut peer = live(&rig).await;
+    let broker = Arc::clone(&rig.broker);
+    let first = tokio::spawn(async move { broker.register(&host(), AGENT, None, "Claude").await });
+    assert_eq!(peer.recv().await["type"], "register");
+    rig.broker.unregister(&host(), AGENT);
+    assert_eq!(peer.recv().await["type"], "unregister");
+    // The first caller is told at once, not at its deadline.
+    assert_eq!(first.await.unwrap(), Err(RegisterError::Refused));
+    // The same launch tries again against a healthy broker.
+    let broker = Arc::clone(&rig.broker);
+    let second = tokio::spawn(async move { broker.register(&host(), AGENT, None, "Claude").await });
+    let frame = peer.recv().await;
+    assert_eq!(frame["type"], "register");
+    peer.send(&format!(r#"{{"type":"registered","agent":"{AGENT}"}}"#))
+        .await;
+    assert_eq!(second.await.unwrap(), Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_policy_is_read_after_the_open_so_an_edit_during_it_is_written_first() {
+    let channels = Channels::new();
+    let policy = Policy::at(1);
+    let gate = super::fakes::GatedHelper::new();
+    let broker = GuardBroker::new(
+        GuardDeps {
+            transport: Arc::clone(&channels) as _,
+            policy: Arc::clone(&policy) as _,
+            helper: Arc::clone(&gate) as _,
+            jitter: Arc::new(|| 0.5),
+            stable: Duration::from_secs(10),
+        },
+        0,
+    );
+    let mut peer = channels.add(16);
+    broker.start(&host(), 1);
+    until(|| gate.entered.load(Ordering::SeqCst)).await;
+    // The user edits the policy while the helper is being looked at.
+    policy.set(Ok(snapshot(2)));
+    broker.policy_changed(&host());
+    gate.go.notify_one();
+    assert_eq!(peer.recv().await["type"], "hello");
+    let first = peer.recv().await;
+    assert_eq!(first["revision"], 2, "the stale revision went first");
+    peer.handshake_frames(2).await;
+    until(|| matches!(broker.availability(&host()), Availability::Live(_))).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_is_live_only_on_the_policy_last_written() {
+    let rig = rig();
+    let mut peer = live(&rig).await;
+    // A newer policy is written: until the broker applies it the host is not
+    // shown as live, and once it does, it is.
+    rig.policy.set(Ok(snapshot(2)));
+    rig.broker.policy_changed(&host());
+    assert_eq!(peer.recv().await["revision"], 2);
+    until(|| {
+        matches!(
+            rig.broker.availability(&host()),
+            Availability::Unavailable(Unavailable::Starting)
+        )
+    })
+    .await;
+    peer.send(r#"{"type":"applied","revision":2}"#).await;
+    until(|| matches!(rig.broker.availability(&host()), Availability::Live(_))).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parked_host_that_was_removed_gives_up_its_slot_and_task() {
+    let rig = rig();
+    let mut peer = rig.channels.add(16);
+    rig.broker.start(&host(), 1);
+    peer.recv().await;
+    peer.recv().await;
+    peer.send(&super::support::hello_json(SHA)).await;
+    peer.send(r#"{"type":"error","code":"folder-unsafe"}"#)
+        .await;
+    until(|| {
+        matches!(
+            rig.broker.availability(&host()),
+            Availability::Unavailable(Unavailable::NeedsAttention(_))
+        )
+    })
+    .await;
+    assert_eq!(rig.broker.hosts().len(), 1);
+    // The host is removed from the saved hosts; the list changed.
+    rig.policy.set(Err(PolicyError::NoSuchHost));
+    rig.broker.policy_changed(&host());
+    until(|| rig.broker.hosts().is_empty()).await;
+    // The same for a host waiting out a backoff.
+    let rig = self::rig();
+    rig.channels
+        .add_error(crate::guard_broker::OpenError::Failed("down"));
+    rig.broker.start(&host(), 1);
+    until(|| rig.channels.opens.load(Ordering::SeqCst) == 1).await;
+    rig.policy.set(Err(PolicyError::NoSuchHost));
+    rig.broker.policy_changed(&host());
+    until(|| rig.broker.hosts().is_empty()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_that_failed_is_retried_and_only_a_missing_file_parks_the_host() {
+    use crate::guard_broker::OpenError;
+    // A probe that failed: tried again after a wait.
+    let rig = rig();
+    rig.channels
+        .add_error(OpenError::Failed("the helper could not be checked"));
+    let mut peer = rig.channels.add(16);
+    rig.broker.start(&host(), 1);
+    until(|| rig.channels.opens.load(Ordering::SeqCst) == 1).await;
+    until(|| {
+        matches!(
+            rig.broker.availability(&host()),
+            Availability::Unavailable(Unavailable::BrokerLost(_))
+        )
+    })
+    .await;
+    tokio::time::advance(Duration::from_millis(1_001)).await;
+    until(|| rig.channels.opens.load(Ordering::SeqCst) == 2).await;
+    peer.handshake(1).await;
+    until(|| matches!(rig.broker.availability(&host()), Availability::Live(_))).await;
+    // No file: parked as not installed. A file that cannot be used: parked as
+    // such. Neither is retried by itself.
+    for (error, want) in [
+        (OpenError::NoHelper, Unavailable::NotInstalled),
+        (OpenError::Unusable, Unavailable::CheckFailed),
+    ] {
+        let rig = self::rig();
+        rig.channels.add_error(error);
+        rig.broker.start(&host(), 1);
+        until(|| rig.broker.availability(&host()) == Availability::Unavailable(want.clone())).await;
+        tokio::time::advance(Duration::from_secs(600)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rig.channels.opens.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_nobody_asked_for_or_a_path_a_hook_cannot_take_ends_the_run() {
+    for (hello, bound, why) in [
+        (
+            super::support::hello_json(SHA),
+            r#"{"type":"bound","socket":"/tmp/other.sock"}"#.to_owned(),
+            "bound",
+        ),
+        (
+            super::support::hello_json(SHA).replace(SPOOL, "/home/a b/spool"),
+            format!(r#"{{"type":"bound","socket":"{SOCKET}"}}"#),
+            "spool",
+        ),
+    ] {
+        let rig = rig();
+        let mut peer = rig.channels.add(16);
+        rig.broker.start(&host(), 1);
+        peer.recv().await;
+        peer.recv().await;
+        peer.send_lossy(&hello).await;
+        peer.send_lossy(&bound).await;
+        peer.send_lossy(r#"{"type":"applied","revision":1}"#).await;
+        until(|| {
+            matches!(
+                rig.broker.availability(&host()),
+                Availability::Unavailable(Unavailable::BrokerLost("protocol error"))
+            )
+        })
+        .await;
+        assert!(
+            !matches!(rig.broker.availability(&host()), Availability::Live(_)),
+            "{why}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_a_windows_host_availability_gives_the_reason_the_launcher_shows() {
+    let rig = rig();
+    *rig.helper.0.lock().unwrap() = Err(Unavailable::WindowsHost);
+    rig.broker.start(&host(), 1);
+    until(|| {
+        matches!(
+            rig.broker.availability(&host()),
+            Availability::Unavailable(Unavailable::WindowsHost)
+        )
+    })
+    .await;
+    let Availability::Unavailable(why) = rig.broker.availability(&host()) else {
+        unreachable!()
+    };
+    let text = why.message();
+    assert!(
+        text.contains("unavailable") && text.contains("guarded Windows host"),
+        "{text}"
+    );
+    assert!(text.contains("no Windows build"), "{text}");
+    // Nothing for the user to click: no install exists for Windows.
+    assert_eq!(why.action(), None);
+    assert_eq!(rig.channels.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_allow_on_a_prod_host_needs_the_typed_name_and_a_deny_never_does() {
+    let rig = rig();
+    let mut prod = snapshot(1);
+    prod.confirm_name = Some("prod-db-1".to_owned());
+    rig.policy.set(Ok(prod));
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let ApprovalEvent::Request { approval, .. } = next(&mut stream).await else {
+        panic!("not a request");
+    };
+    assert!(approval.confirm_required);
+    let id = approval.id;
+    for typed in [
+        None,
+        Some(""),
+        Some("prod-db-2"),
+        Some("PROD-DB-1"),
+        Some(" prod-db-1"),
+    ] {
+        assert_eq!(
+            rig.broker.reply(&host(), id, 1, Choice::Allow, typed).await,
+            Err(ReplyError::Confirm),
+            "{typed:?}"
+        );
+    }
+    assert!(
+        peer.try_recv().is_none(),
+        "an Allow without the name was written"
+    );
+    // The call is still held: the right name allows it.
+    rig.broker
+        .reply(&host(), id, 1, Choice::Allow, Some("prod-db-1"))
+        .await
+        .unwrap();
+    assert_eq!(peer.recv().await["decision"], "allow");
+    // A Deny needs no name.
+    peer.send(&held_json(2, 1, AGENT)).await;
+    let approval = loop {
+        if let ApprovalEvent::Request { approval, .. } = next(&mut stream).await {
+            break approval;
+        }
+    };
+    rig.broker
+        .reply(&host(), approval.id, 1, Choice::Deny, None)
+        .await
+        .unwrap();
+    assert_eq!(peer.recv().await["decision"], "deny");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_that_is_not_prod_asks_for_no_name() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let ApprovalEvent::Request { approval, .. } = next(&mut stream).await else {
+        panic!("not a request");
+    };
+    assert!(!approval.confirm_required);
+    rig.broker
+        .reply(&host(), approval.id, 1, Choice::Allow, None)
+        .await
+        .unwrap();
+    assert_eq!(peer.recv().await["decision"], "allow");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_view_that_reloads_replaces_its_old_subscription_and_the_newest_gets_what_waits() {
+    let rig = rig();
+    let mut first = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let held = next(&mut first).await;
+    // Reloads that leave their subscriptions behind: more than the limit,
+    // with no event between them.
+    let mut streams = Vec::new();
+    for _ in 0..40 {
+        streams.push(rig.broker.subscribe());
+    }
+    // The newest gets the call that waits, once.
+    let newest = streams.last_mut().unwrap();
+    assert_eq!(next(newest).await, held);
+    // The oldest was dropped to make room: its stream ends.
+    assert!(
+        first.next().await.is_none(),
+        "the oldest subscription was kept"
+    );
+    let mut last = streams.pop().unwrap();
+    peer.send(&held_json(2, 1, AGENT)).await;
+    let later = next(&mut last).await;
+    assert_eq!(id_of(&later).id, 2);
 }

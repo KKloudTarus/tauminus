@@ -20,6 +20,7 @@ enum Op {
     EndNewestTask,
     DeliverNewest,
     DeliverOldest,
+    Subscribe,
 }
 
 const OPS: [Op; 9] = [
@@ -43,6 +44,7 @@ fn approval(run: u64, id: u64) -> crate::guard_broker::core::Approval {
         cwd: "/".to_owned(),
         command: "rm -rf x".to_owned(),
         findings: Vec::new(),
+        confirm_required: false,
     }
 }
 
@@ -54,6 +56,8 @@ struct World {
     /// The incarnation the slot should have, `None` for no slot.
     slot: Option<(u64, u64)>,
     next_task: u64,
+    /// The streams subscribed, oldest first.
+    streams: Vec<crate::guard_broker::ApprovalStream>,
 }
 
 impl World {
@@ -118,6 +122,21 @@ impl World {
                     self.slot = None;
                 }
             }
+            Op::Subscribe => {
+                // Never refused: at the limit the oldest makes room, and the
+                // newest is told what waits now, whatever came before.
+                let mut stream = self.hub.subscribe();
+                assert!(self.hub.subscriber_count() <= super::super::hub::MAX_SUBSCRIBERS);
+                let waiting = self.hub.pending_count();
+                for _ in 0..waiting {
+                    assert!(
+                        stream.try_next().is_some(),
+                        "the newest subscription missed a pending approval"
+                    );
+                }
+                assert!(stream.try_next().is_none());
+                self.streams.push(stream);
+            }
             Op::DeliverNewest | Op::DeliverOldest => {
                 let Some((task, _, run)) = (if matches!(op, Op::DeliverOldest) {
                     self.tasks.first()
@@ -157,6 +176,7 @@ fn walk_hub(ops: &[Op], depth: usize, path: &mut Vec<Op>, count: &mut u64) {
         tasks: Vec::new(),
         slot: None,
         next_task: 0,
+        streams: Vec::new(),
     };
     for op in path.iter() {
         world.apply(*op);
@@ -177,7 +197,24 @@ fn every_ordering_of_the_slots_up_to_depth_5_keeps_the_newest_incarnation() {
     let mut count = 0;
     let mut ops = OPS.to_vec();
     ops.push(Op::DeliverOldest);
+    ops.push(Op::Subscribe);
     walk_hub(&ops, 5, &mut Vec::new(), &mut count);
-    // 10^0 + ... + 10^5.
-    assert_eq!(count, 111_111);
+    // 11^0 + ... + 11^5.
+    assert_eq!(count, 177_156);
+}
+
+/// A reservation that was replaced cannot attach its task to the newer slot:
+/// the identity of the task, not the host, decides.
+#[tokio::test]
+async fn a_replaced_reservation_cannot_attach_its_task_to_the_newer_slot() {
+    let hub = Hub::default();
+    let host = HostId::parse("web").unwrap();
+    let abort = || tokio::spawn(std::future::pending::<()>()).abort_handle();
+    assert!(matches!(hub.reserve(&host, 1, 1), Reservation::Made(_)));
+    assert!(matches!(hub.reserve(&host, 2, 2), Reservation::Made(_)));
+    assert!(!hub.attach(&host, 1, abort()), "the old task attached");
+    assert!(hub.attach(&host, 2, abort()));
+    // A host with no slot has nothing to attach to.
+    let other = HostId::parse("db").unwrap();
+    assert!(!hub.attach(&other, 1, abort()));
 }

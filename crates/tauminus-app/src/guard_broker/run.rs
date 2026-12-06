@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::Unavailable;
-use super::core::{ApprovalId, Close, Core, Expected, In, Out, ReplyRefusal, Snapshot, Why};
+use super::core::{ApprovalId, Close, Core, Expected, In, Out, Ready, ReplyRefusal, Snapshot, Why};
 use super::hub::{
     ApprovalStream, Availability, BrokerState, Cmd, Hub, LiveInfo, Reservation, TaskEnd,
 };
@@ -37,6 +37,10 @@ const OPEN: Duration = Duration::from_secs(20);
 const ANSWER: Duration = Duration::from_secs(5);
 /// The longest wait between two runs.
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
+/// A run that stayed live this long was a working one: the wait before the next
+/// starts from 1 s again. One that dies sooner keeps doubling, so a broker that
+/// goes live and falls over at once is not retried every second.
+pub const STABLE_RUN: Duration = Duration::from_secs(60);
 
 /// What the broker is built from.
 pub struct GuardDeps {
@@ -45,6 +49,8 @@ pub struct GuardDeps {
     pub helper: Arc<dyn ExpectedHelper>,
     /// A number in `[0, 1)` for the retry jitter.
     pub jitter: Arc<dyn Fn() -> f64 + Send + Sync>,
+    /// How long a run must stay live to reset the retry wait ([`STABLE_RUN`]).
+    pub stable: Duration,
 }
 
 impl std::fmt::Debug for GuardDeps {
@@ -73,6 +79,8 @@ pub enum ReplyError {
     Revision,
     /// The broker is not live.
     NotLive,
+    /// An Allow on this host needs the typed host name, absent or wrong.
+    Confirm,
     /// The host's task did not take or answer it.
     Busy,
 }
@@ -83,6 +91,7 @@ impl From<ReplyRefusal> for ReplyError {
             ReplyRefusal::Unknown => Self::Unknown,
             ReplyRefusal::Revision => Self::Revision,
             ReplyRefusal::NotLive => Self::NotLive,
+            ReplyRefusal::Confirm => Self::Confirm,
         }
     }
 }
@@ -123,7 +132,7 @@ impl std::fmt::Debug for GuardBroker {
 /// How a task's run ended.
 enum Ended {
     /// The channel ran and ended.
-    Run { live: bool, close: Close },
+    Run { stable: bool, close: Close },
     /// No channel could be opened, for a reason that waits for the user.
     Blocked(Unavailable),
     /// No channel could be opened now.
@@ -224,6 +233,16 @@ impl GuardBroker {
         self.hub.state_of(host)
     }
 
+    /// The sender of a host's commands, for a test that queues one by hand.
+    #[cfg(test)]
+    pub(super) fn hub_route_for_test(
+        &self,
+        host: &HostId,
+        run: u64,
+    ) -> Option<tokio::sync::mpsc::Sender<Cmd>> {
+        self.hub.route(host, run)
+    }
+
     /// The hosts that have a broker, live or not.
     #[must_use]
     pub fn hosts(&self) -> Vec<HostId> {
@@ -251,16 +270,20 @@ impl GuardBroker {
         }
     }
 
-    /// The approvals waiting now, then every later one once. `None` past 16
-    /// subscribers.
+    /// The approvals waiting now, then every later one once. Past 16
+    /// subscribers the oldest is dropped: a view that reloads replaces its old
+    /// subscription, so the newest is always served.
     #[must_use]
-    pub fn subscribe(&self) -> Option<ApprovalStream> {
+    pub fn subscribe(&self) -> ApprovalStream {
         self.hub.subscribe()
     }
 
     /// Answers a held call: written to the broker only if `id` names a call of
     /// the run that is live now and `revision` is the one the call was held
-    /// under, the last written and the last applied.
+    /// under, the last written and the last applied. An Allow on a host that
+    /// asks for its typed name (`Snapshot::confirm_name`) needs `confirm` to be
+    /// that name; a Deny never does. A reply this call gave up on (`Busy`) is
+    /// never written later.
     ///
     /// # Errors
     /// [`ReplyError`], with nothing written.
@@ -270,6 +293,7 @@ impl GuardBroker {
         id: ApprovalId,
         revision: u64,
         choice: Choice,
+        confirm: Option<&str>,
     ) -> Result<(), ReplyError> {
         if id.run == 0 {
             return Err(ReplyError::Unknown);
@@ -281,6 +305,7 @@ impl GuardBroker {
             id: id.id,
             revision,
             choice,
+            confirm: confirm.map(str::to_owned),
             respond,
         })
         .map_err(|_| ReplyError::Busy)?;
@@ -362,8 +387,8 @@ impl GuardBroker {
             let ended = self.one_run(&host, task, &mut commands).await;
             let wait = match ended {
                 Ended::Gone => return,
-                Ended::Run { live, close } => {
-                    if live {
+                Ended::Run { stable, close } => {
+                    if stable {
                         attempt = 0;
                     }
                     self.hub.run_ended(&host, task);
@@ -407,6 +432,9 @@ impl GuardBroker {
                 }
             };
             attempt = attempt.saturating_add(1);
+            // A retry asked for during the run left a permit: it must not cut
+            // this wait short.
+            let _ = timeout(Duration::ZERO, retry.notified()).await;
             // Parked or waiting: commands are refused meanwhile, and a retry
             // or the end of the wait starts the next run.
             let mut sleeper: Pin<Box<dyn Future<Output = ()> + Send>> = match wait {
@@ -422,6 +450,16 @@ impl GuardBroker {
                         break;
                     }
                     cmd = commands.recv() => match cmd {
+                        // The saved hosts changed: a host that is gone ends
+                        // its task and frees its slot.
+                        Some(Cmd::PolicyChanged) => {
+                            if matches!(
+                                self.deps.policy.snapshot(&host).await,
+                                Err(PolicyError::NoSuchHost)
+                            ) {
+                                return;
+                            }
+                        }
                         Some(cmd) => refuse(cmd),
                         None => return,
                     },
@@ -438,24 +476,24 @@ impl GuardBroker {
     ) -> Ended {
         let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
         self.hub.set_state(host, task, run, BrokerState::Starting);
-        let first = match self.deps.policy.snapshot(host).await {
-            Ok(snapshot) => snapshot,
-            Err(PolicyError::NoSuchHost) => return Ended::Gone,
-            Err(PolicyError::Unavailable) => return Ended::Blocked(Unavailable::NoPolicy),
-        };
-        let expected = match self.deps.helper.expected(host).await {
+        let mut expected = match self.deps.helper.expected(host).await {
             Ok(expected) => expected,
             Err(why) => return Ended::Blocked(why),
         };
-        let stream = match timeout(OPEN, self.deps.transport.open(host)).await {
-            Ok(Ok(stream)) => stream,
+        let opened = match timeout(OPEN, self.deps.transport.open(host)).await {
+            Ok(Ok(opened)) => opened,
             Ok(Err(OpenError::NoLink)) => return Ended::Blocked(Unavailable::NoLink),
             Ok(Err(OpenError::NoHelper)) => return Ended::Blocked(Unavailable::NotInstalled),
+            Ok(Err(OpenError::Unusable)) => return Ended::Blocked(Unavailable::CheckFailed),
             Ok(Err(OpenError::Failed(why))) => return Ended::Failed(why),
             Err(_) => return Ended::Failed("the channel did not open in time"),
         };
-        Driver::new(self, host, task, run, stream)
-            .drive(expected, first, commands)
+        expected.socket = opened.socket;
+        // The channel is the driver's from here: it is ended however this
+        // returns. The policy is read after the open, so one edited while the
+        // helper was being looked at is the one written first.
+        Driver::new(self, host, task, run, opened.stream)
+            .drive(expected, commands)
             .await
     }
 }
@@ -496,7 +534,11 @@ struct Driver<'a> {
     started: Instant,
     decoder: Decoder,
     waiters: HashMap<Key, oneshot::Sender<bool>>,
-    live: bool,
+    /// What the run learned when it went live, and since when.
+    ready: Option<Ready>,
+    live_since: Option<Instant>,
+    /// Whether the slot shows the run as live on the policy last written.
+    published: bool,
     closed: Option<Close>,
     gone: bool,
 }
@@ -520,7 +562,9 @@ impl<'a> Driver<'a> {
             started: Instant::now(),
             decoder: Decoder::new(),
             waiters: HashMap::new(),
-            live: false,
+            ready: None,
+            live_since: None,
+            published: false,
             closed: None,
             gone: false,
         }
@@ -539,9 +583,13 @@ impl<'a> Driver<'a> {
     async fn drive(
         mut self,
         expected: Expected,
-        first: Snapshot,
         commands: &mut tokio::sync::mpsc::Receiver<Cmd>,
     ) -> Ended {
+        let first = match self.broker.deps.policy.snapshot(self.host).await {
+            Ok(snapshot) => snapshot,
+            Err(PolicyError::NoSuchHost) => return Ended::Gone,
+            Err(PolicyError::Unavailable) => return Ended::Blocked(Unavailable::NoPolicy),
+        };
         let (mut core, start) = Core::start(self.run, expected, first, 0);
         self.apply(&mut core, start, None);
         let mut reading: Option<PolicyRead> = None;
@@ -604,8 +652,11 @@ impl<'a> Driver<'a> {
         if self.gone {
             return Ended::Gone;
         }
+        let stable = self
+            .live_since
+            .is_some_and(|since| since.elapsed() >= self.broker.deps.stable);
         Ended::Run {
-            live: self.live,
+            stable,
             close: self.closed.take().unwrap_or(Close::ChannelLost),
         }
     }
@@ -649,8 +700,15 @@ impl<'a> Driver<'a> {
                 id,
                 revision,
                 choice,
+                confirm,
                 respond,
             } => {
+                // The caller gave up (it told the user `Busy`): a reply the user
+                // no longer stands behind is never written, so a later Deny is
+                // not overtaken by the Allow that waited in the queue.
+                if respond.is_closed() {
+                    return;
+                }
                 if run != self.run {
                     let _ = respond.send(Err(ReplyRefusal::Unknown));
                     return;
@@ -660,6 +718,7 @@ impl<'a> Driver<'a> {
                         id,
                         revision,
                         choice,
+                        confirm,
                     },
                     now,
                 );
@@ -678,7 +737,7 @@ impl<'a> Driver<'a> {
                 name,
                 respond,
             } => {
-                if run != self.run || self.waiters.contains_key(&agent) {
+                if respond.is_closed() || run != self.run || self.waiters.contains_key(&agent) {
                     let _ = respond.send(false);
                     return;
                 }
@@ -739,24 +798,12 @@ impl<'a> Driver<'a> {
                 Out::Withdrawn { id, why } => {
                     self.broker.hub.withdraw(self.host, self.task, id, why);
                 }
-                Out::Replied(result) => {
-                    replied = Some(result.is_ok());
-                    if let Some(tx) = reply.take() {
-                        let _ = tx.send(result);
-                    }
-                }
+                // Held until the whole batch is applied: the answer is a write,
+                // and a write that failed closed the run.
+                Out::Replied(result) => replied = Some(result),
                 Out::Ready(ready) => {
-                    self.live = true;
-                    self.broker.hub.set_state(
-                        self.host,
-                        self.task,
-                        self.run,
-                        BrokerState::Live(LiveInfo {
-                            run: self.run,
-                            socket: ready.socket,
-                            spool: ready.spool,
-                        }),
-                    );
+                    self.live_since = Some(Instant::now());
+                    self.ready = Some(ready);
                 }
                 Out::Registered(agent) => {
                     if let Some(waiter) = self.waiters.remove(&agent) {
@@ -774,6 +821,40 @@ impl<'a> Driver<'a> {
                 }
             }
         }
-        replied
+        // Nothing reached the broker if the run closed in this batch: the
+        // reply is refused and the call goes with the link, never as answered.
+        let result = replied.map(|result| {
+            if result.is_ok() && core.closed() {
+                Err(ReplyRefusal::NotLive)
+            } else {
+                result
+            }
+        });
+        if let (Some(result), Some(tx)) = (result, reply.take()) {
+            let _ = tx.send(result);
+        }
+        self.publish(core);
+        result.map(|result| result.is_ok())
+    }
+
+    /// Shows the run to the launcher as live only while the broker holds the
+    /// policy last written, and as starting while a newer one waits to be applied.
+    fn publish(&mut self, core: &Core) {
+        let current = core.current();
+        if current == self.published {
+            return;
+        }
+        self.published = current;
+        let state = match (&self.ready, current) {
+            (Some(ready), true) => BrokerState::Live(LiveInfo {
+                run: self.run,
+                socket: ready.socket.clone(),
+                spool: ready.spool.clone(),
+            }),
+            _ => BrokerState::Starting,
+        };
+        self.broker
+            .hub
+            .set_state(self.host, self.task, self.run, state);
     }
 }
