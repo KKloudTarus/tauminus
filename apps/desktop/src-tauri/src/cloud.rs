@@ -284,8 +284,9 @@ async fn list(
         .list(&request)
         .await
         .map_err(|e| CommandError::new(ErrorCode::ConnectFailed, e))?;
-    // The plan and the labels it shows from one reading of the hosts.
-    let inventory = book.snapshot().await;
+    // The plan and the labels it shows from one reading of the hosts, as
+    // saved now: another window may have changed them since this one loaded.
+    let inventory = book.refreshed().await?.clone();
     let plan = tauminus_app::cloud::plan(&inventory, &listing, address);
     let token = cloud.next.fetch_add(1, Ordering::Relaxed);
     let shown = preview(

@@ -236,7 +236,9 @@ pub(crate) async fn preview(
         let entries = Arc::new(listing.hosts);
         let token = import.next.fetch_add(1, Ordering::Relaxed);
         let listed = &entries[..entries.len().min(MAX_HOSTS)];
-        let states = book.config_states(listed).await;
+        // Against the list as saved now: another window may have added or
+        // removed a host since this one loaded it.
+        let states = book.config_states(listed).await?;
         let shown = shown(token, &entries, states, listing.total);
         *import
             .pending

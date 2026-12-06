@@ -1749,7 +1749,7 @@ async fn a_config_preview_marks_what_an_import_would_skip_and_saves_nothing() {
         entry("bad", "bad host"),
     ];
 
-    let states = book.config_states(&entries).await;
+    let states = book.config_states(&entries).await.unwrap();
 
     assert_eq!(
         [
@@ -1775,6 +1775,76 @@ async fn a_config_preview_marks_what_an_import_would_skip_and_saves_nothing() {
     let saved = store.saved.lock().unwrap().clone().unwrap();
     assert_eq!(saved.hosts().count(), 1, "a preview saves nothing");
     assert_eq!(store.next.load(Ordering::Relaxed), ids, "nor makes an id");
+}
+
+#[tokio::test]
+async fn a_config_preview_marks_against_what_another_window_saved_since() {
+    let (file, [(_, first), (_, other)]) = two_windows().await;
+    let db = saved(&first, "db", "db.internal", "vinh", None);
+    let db_id = db.id.clone();
+    first.edit(|i| i.put_host(db)).await.unwrap();
+    other.refreshed().await.unwrap();
+    // The other window removes db and adds web; the first still holds db.
+    other
+        .edit(|i| i.remove_host(&db_id).map(|_| ()))
+        .await
+        .unwrap();
+    let web = saved(&other, "web", "web.internal", "vinh", None);
+    other.edit(|i| i.put_host(web)).await.unwrap();
+    let entries = vec![
+        reached("db", "vinh", "db.internal", 22),
+        reached("web-alias", "vinh", "web.internal", 22),
+    ];
+
+    let states = first.config_states(&entries).await.unwrap();
+
+    assert_eq!(
+        states,
+        [ConfigState::New, ConfigState::Added("web".into())],
+        "marked against the file, not the list this window loaded"
+    );
+    assert_eq!(
+        first.snapshot().await,
+        file.saved(),
+        "and the list taken in"
+    );
+    // The alias freed by the other window imports.
+    let (report, _) = first
+        .import_entries(IMPORT_GROUP, entries[..1].to_vec())
+        .await
+        .unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.skipped, Vec::<(String, String)>::new());
+}
+
+#[tokio::test]
+async fn a_config_preview_that_cannot_read_the_hosts_fails_and_keeps_the_list() {
+    let (_, [(window, first), (_, other)]) = two_windows().await;
+    let db = saved(&first, "db", "db.internal", "vinh", None);
+    first.edit(|i| i.put_host(db)).await.unwrap();
+    let before = first.snapshot().await;
+    other.refreshed().await.unwrap();
+    let web = saved(&other, "web", "web.internal", "vinh", None);
+    other.edit(|i| i.put_host(web)).await.unwrap();
+    window.fail_load_after(0);
+
+    let result = first
+        .config_states(&[reached("web-alias", "vinh", "web.internal", 22)])
+        .await;
+
+    assert!(
+        matches!(result, Err(HostBookError::Store(StoreError::Corrupt(_)))),
+        "never marks against a list it could not check: {result:?}"
+    );
+    assert_eq!(first.snapshot().await, before);
+    // The next reading takes the other window's host in.
+    assert_eq!(
+        first
+            .config_states(&[reached("web-alias", "vinh", "web.internal", 22)])
+            .await
+            .unwrap(),
+        [ConfigState::Added("web".into())]
+    );
 }
 
 #[tokio::test]
@@ -1809,7 +1879,7 @@ async fn a_config_import_skips_an_alias_at_an_address_saved_before() {
         ]
     );
     // What the import skipped, a preview now marks; the rest is saved.
-    let states = book.config_states(&entries).await;
+    let states = book.config_states(&entries).await.unwrap();
     assert_eq!(
         states,
         [

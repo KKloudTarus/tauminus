@@ -148,3 +148,29 @@ async fn a_second_listing_is_refused_until_the_first_ends() {
     answer.notify_one();
     assert!(list(&cloud, &book, ask(None)).await.is_ok());
 }
+
+#[tokio::test]
+async fn a_preview_plans_against_what_another_window_saved_since() {
+    let dir = std::env::temp_dir().join(format!("tauminus-cloud-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("hosts.json");
+    let first = HostBook::open(Arc::new(tauminus_store::JsonHostStore::new(file.clone())))
+        .await
+        .unwrap();
+    // Another window imports the instance after the first loaded the list.
+    let other = HostBook::open(Arc::new(tauminus_store::JsonHostStore::new(file)))
+        .await
+        .unwrap();
+    let theirs = Cloud::with(Box::new(One), Box::new(|_| String::new()));
+    let shown = list(&theirs, &other, ask(None)).await.unwrap();
+    import(&theirs, &other, shown.token).await.unwrap();
+    let cloud = Cloud::with(Box::new(One), Box::new(|_| String::new()));
+
+    let shown = list(&cloud, &first, ask(None)).await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let shown = shown.unwrap();
+    assert_eq!(shown.counts.add, 0, "web is saved already");
+    assert_eq!(first.snapshot().await.hosts().count(), 1);
+}

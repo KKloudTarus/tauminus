@@ -883,9 +883,35 @@ impl HostBook {
 
     /// What importing each of `entries` would do, in their order (spec
     /// 4.4-R2): the checks [`HostBook::import_entries`] makes, against the
-    /// hosts as saved now. Nothing is saved. O(H + n).
-    pub async fn config_states(&self, entries: &[ConfigHost]) -> Vec<ConfigState> {
-        config_states_in(&*self.inventory.lock().await, entries)
+    /// hosts as the store holds them now. Nothing is imported. O(H + G + n),
+    /// the load included.
+    ///
+    /// # Errors
+    /// The store cannot be read, or another window's list cannot be taken
+    /// in (see [`HostBook::refreshed`]).
+    pub async fn config_states(
+        &self,
+        entries: &[ConfigHost],
+    ) -> Result<Vec<ConfigState>, HostBookError> {
+        Ok(config_states_in(&*self.refreshed().await?, entries))
+    }
+
+    /// The list as the store holds it now, read-only, with the list's lock
+    /// held until dropped. The file is loaded again; when another window
+    /// saved since, its list is taken in as a save that lost to it would
+    /// take it, policy revisions reconciled. A preview marked against it
+    /// shows what that window added or removed. O(H + G) for the load.
+    ///
+    /// # Errors
+    /// The load, or the save of reconciled policy revisions, fails; the
+    /// list and its version then stay as they were.
+    pub async fn refreshed(&self) -> Result<Reading<'_, Inventory>, HostBookError> {
+        let mut current = self.inventory.lock().await;
+        let (loaded, version) = self.store.load().await?;
+        if version != self.version() {
+            self.adopt_loaded(&mut current, loaded, version).await?;
+        }
+        Ok(Reading::new(current))
     }
 
     /// Adds `entries`, aliases of `~/.ssh/config`, to the group named

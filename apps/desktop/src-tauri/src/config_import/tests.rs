@@ -573,3 +573,75 @@ async fn an_admitted_import_returns_early_keeps_ownership_and_delivers_its_repor
         assert!(!saving.load(Ordering::Acquire));
     }
 }
+
+/// A directory of its own under the temp dir, removed when dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tauminus-config-import-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn a_preview_marks_what_another_window_added_or_removed_since() {
+    let dir = Scratch::new("two-windows");
+    let file = dir.0.join("hosts.json");
+    let first = HostBook::open(Arc::new(tauminus_store::JsonHostStore::new(file.clone())))
+        .await
+        .unwrap();
+    save(&first, "database", "db.internal", "deploy").await;
+    // Another window opens the list after that save, removes database and
+    // adds a host at nas's address. The first window still holds database.
+    let other = HostBook::open(Arc::new(tauminus_store::JsonHostStore::new(file)))
+        .await
+        .unwrap();
+    let database = other
+        .snapshot()
+        .await
+        .hosts()
+        .find(|h| h.label.as_str() == "database")
+        .unwrap()
+        .id
+        .clone();
+    other
+        .edit(|i| i.remove_host(&database).map(|_| ()))
+        .await
+        .unwrap();
+    save(&other, "storage", "192.168.1.20", "admin").await;
+    let source = config();
+    let import = ConfigImport::default();
+
+    let shown = preview(&import, &first, &source).await.unwrap();
+
+    assert_eq!(
+        states(&shown)[1..3],
+        [
+            (
+                "nas",
+                &SshConfigState::Added {
+                    label: "storage".into()
+                }
+            ),
+            ("db", &SshConfigState::New),
+        ]
+    );
+    // The alias the other window freed can be chosen, and imports.
+    let done = import_chosen(&import, &first, shown.token, vec![2])
+        .await
+        .unwrap();
+    assert_eq!(done.result.added, 1);
+    assert_eq!(done.result.skipped_count, 0);
+}
