@@ -207,6 +207,11 @@ impl LaunchGuard {
                 return Err(TOO_MANY.to_owned());
             }
             *ledger.pending.entry(host.clone()).or_insert(0) += 1;
+            // A keep made under an older link now holds the broker this
+            // launch starts: when it is the last user, it stops that one.
+            if let Some((kept, _)) = ledger.kept.get_mut(host) {
+                *kept = (*kept).max(incarnation);
+            }
         }
         // From here the place is held: a refusal below gives it back.
         let mut admission = Admission {
@@ -272,14 +277,15 @@ impl LaunchGuard {
         admission.open = false;
         if let Some(ticket) = ticket {
             let guard = Arc::clone(self);
-            tokio::spawn(async move { guard.kept(host, incarnation, ticket).await });
+            tokio::spawn(async move { guard.kept(host, ticket).await });
         }
     }
 
     /// Holds the keep of `host` while its broker starts, or while it is live,
     /// until [`KEEP_STARTING`] has passed; then gives it back, which stops the
-    /// broker when nothing else uses it. O(1) per poll of [`POLL`].
-    async fn kept(self: Arc<Self>, host: HostId, incarnation: u64, ticket: u64) {
+    /// broker of the keep's newest incarnation when nothing else uses it. O(1)
+    /// per poll of [`POLL`].
+    async fn kept(self: Arc<Self>, host: HostId, ticket: u64) {
         let deadline = tokio::time::Instant::now() + KEEP_STARTING - START_WAIT;
         while tokio::time::Instant::now() < deadline
             && matches!(
@@ -291,7 +297,10 @@ impl LaunchGuard {
         }
         let mut ledger = self.ledger();
         // The host was removed meanwhile, or this keep was replaced.
-        if ledger.kept.get(&host).map(|(_, t)| *t) != Some(ticket) {
+        let Some(&(incarnation, kept)) = ledger.kept.get(&host) else {
+            return;
+        };
+        if kept != ticket {
             return;
         }
         ledger.kept.remove(&host);

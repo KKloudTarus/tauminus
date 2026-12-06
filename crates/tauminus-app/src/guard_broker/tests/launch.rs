@@ -37,6 +37,7 @@ struct Rig {
     broker: Arc<GuardBroker>,
     channels: Arc<Channels>,
     helper: Arc<Helper>,
+    links: Arc<Links>,
     guard: Arc<LaunchGuard>,
 }
 
@@ -53,15 +54,13 @@ fn rig(hook_in_plan: bool) -> Rig {
         },
         0,
     );
-    let guard = LaunchGuard::new(
-        Arc::clone(&broker),
-        Arc::new(Links(AtomicU64::new(1))),
-        hook_in_plan,
-    );
+    let links = Arc::new(Links(AtomicU64::new(1)));
+    let guard = LaunchGuard::new(Arc::clone(&broker), Arc::clone(&links) as _, hook_in_plan);
     Rig {
         broker,
         channels,
         helper,
+        links,
         guard,
     }
 }
@@ -452,4 +451,31 @@ async fn a_keep_ended_by_a_host_removal_never_ends_the_next_keep() {
         stopped_at.is_some_and(|at| at >= keep),
         "the second broker was stopped {stopped_at:?} s after its refusal"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_keep_of_an_older_link_stops_the_newer_broker_after_its_last_session() {
+    let rig = rig(true);
+    // A launch on link 1 keeps a broker slower than the wait.
+    let first = rig.channels.add(16);
+    let refused = rig.guard.admit(&host()).await.expect_err("still starting");
+    assert_eq!(refused, Unavailable::Starting.message());
+
+    // The link reconnects, and a launch on link 2 replaces that broker,
+    // runs, and ends.
+    rig.links.0.store(2, Ordering::SeqCst);
+    let mut second = rig.channels.add(16);
+    launch(&rig, &mut second, 7).await;
+    assert!(first.terminated(), "the broker of link 1 was replaced");
+    rig.guard.session_ended(&session(7));
+    tokio::task::yield_now().await;
+    assert!(
+        rig.broker.state(&host()).is_some(),
+        "the keep still holds it"
+    );
+
+    // The keep ends with no other user: the broker of link 2 stops.
+    let stopped_at = stay_live(&rig, &mut second, KEEP_STARTING.as_secs() + 5).await;
+    assert!(stopped_at.is_some(), "a broker with no user kept running");
+    assert!(second.terminated());
 }
