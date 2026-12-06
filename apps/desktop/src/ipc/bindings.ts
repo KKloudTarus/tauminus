@@ -3005,11 +3005,13 @@ export type UpdateCheckView = {
 
 /**
  *  Initial status returned by `update_version`: always includes the running
- *  version, plus any staged update waiting for explicit offline retry.
+ *  version, plus any staged update waiting for explicit offline retry or any
+ *  startup rejection error from a corrupted/missing postponed update.
  */
 export type UpdateStatusView = {
 	current: string,
 	ready: ReadyUpdateView | null,
+	startupError: string | null,
 };
 
 /**  A newer version, as the user sees it. */

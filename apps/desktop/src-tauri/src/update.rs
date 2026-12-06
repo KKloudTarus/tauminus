@@ -109,6 +109,9 @@ pub(crate) struct UpdateState {
     pub(crate) pending: Option<Update>,
     /// The update waiting in Ready to restart.
     pub(crate) ready: Option<ReadyUpdate>,
+    /// Error from a postponed update rejected on startup (e.g., corrupt or
+    /// missing staged bundle), surfaced in Settings with Retry to check again.
+    pub(crate) startup_error: Option<String>,
 }
 
 /// Update workflow state shared between `update_version`, `update_check`,
@@ -147,12 +150,14 @@ pub(crate) struct ReadyUpdateView {
 }
 
 /// Initial status returned by `update_version`: always includes the running
-/// version, plus any staged update waiting for explicit offline retry.
+/// version, plus any staged update waiting for explicit offline retry or any
+/// startup rejection error from a corrupted/missing postponed update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateStatusView {
     pub(crate) current: String,
     pub(crate) ready: Option<ReadyUpdateView>,
+    pub(crate) startup_error: Option<String>,
 }
 
 /// Answer to `update_check`: always carries the running app's version, plus the
@@ -370,12 +375,22 @@ where
 {
     let manifest_path = staging_dir.join(STAGED_MANIFEST_FILE);
     let bundle_path = staging_dir.join(STAGED_BUNDLE_FILE);
+    let record_rejection = |reason: String| -> PostponedOutcome {
+        if let Some(store) = updates {
+            store
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .startup_error = Some(reason.clone());
+        }
+        PostponedOutcome::Rejected(reason)
+    };
     let Ok(manifest_raw) = std::fs::read(&manifest_path) else {
         return PostponedOutcome::None;
     };
     let Ok(mut manifest) = serde_json::from_slice::<StagedManifest>(&manifest_raw) else {
         clear_staged_files(staging_dir);
-        return PostponedOutcome::Rejected("staged update manifest is corrupt".to_owned());
+        return record_rejection("staged update manifest is corrupt".to_owned());
     };
     if !is_newer_version(&manifest.version, running_version) {
         clear_staged_files(staging_dir);
@@ -383,12 +398,12 @@ where
     }
     let Ok(bytes) = std::fs::read(&bundle_path) else {
         clear_staged_files(staging_dir);
-        return PostponedOutcome::Rejected("staged update bundle is missing".to_owned());
+        return record_rejection("staged update bundle is missing".to_owned());
     };
     if let Err(reason) = verify_fn(&bytes, &manifest) {
         tracing::warn!(%reason, version = %manifest.version, "refusing tampered staged update");
         clear_staged_files(staging_dir);
-        return PostponedOutcome::Rejected(reason);
+        return record_rejection(reason);
     }
     if !manifest.postponed {
         // Keep the verified package recoverable for explicit offline Restart/Later,
@@ -532,12 +547,12 @@ pub(crate) fn update_version<R: tauri::Runtime>(
     updates: State<'_, Updates>,
 ) -> UpdateStatusView {
     let current = shown(&app.package_info().version.to_string(), MAX_FIELD);
-    let ready = {
+    let (ready, startup_error) = {
         let state = updates
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &state.ready {
+        let ready = match &state.ready {
             Some(ReadyUpdate::Recovered {
                 manifest, error, ..
             }) => Some(ReadyUpdateView {
@@ -547,9 +562,14 @@ pub(crate) fn update_version<R: tauri::Runtime>(
                 error: error.clone(),
             }),
             _ => None,
-        }
+        };
+        (ready, state.startup_error.clone())
     };
-    UpdateStatusView { current, ready }
+    UpdateStatusView {
+        current,
+        ready,
+        startup_error,
+    }
 }
 
 /// Asks the release for a newer version. `update` is `None` when this one is
@@ -586,6 +606,7 @@ pub(crate) async fn update_check<R: tauri::Runtime>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.pending = found;
+    state.startup_error = None;
     Ok(UpdateCheckView {
         current,
         update: shown_update,
@@ -723,20 +744,24 @@ pub(crate) fn postpone_ready(updates: &Updates) -> Result<(), CommandError> {
         )),
         Some(ReadyUpdate::Installed { .. }) => Ok(()),
         Some(ReadyUpdate::Staged { manifest, .. }) => {
-            manifest.postponed = true;
+            let mut next = manifest.clone();
+            next.postponed = true;
             if let Some(dir) = &staging_dir {
-                persist_manifest_only(dir, manifest)?;
+                persist_manifest_only(dir, &next)?;
             }
+            manifest.postponed = true;
             Ok(())
         }
         Some(ReadyUpdate::Recovered {
             manifest, error, ..
         }) => {
+            let mut next = manifest.clone();
+            next.postponed = true;
+            if let Some(dir) = &staging_dir {
+                persist_manifest_only(dir, &next)?;
+            }
             manifest.postponed = true;
             *error = None;
-            if let Some(dir) = &staging_dir {
-                persist_manifest_only(dir, manifest)?;
-            }
             Ok(())
         }
     }

@@ -888,18 +888,76 @@ mod signed {
         tampered[0] ^= 1;
         std::fs::write(staging_dir.join("staged.bin"), &tampered).unwrap();
 
-        let outcome =
-            apply_postponed_from_dir(&staging_dir, "0.14.0", pubkey.trim(), None, |_, _| {
-                panic!("tampered staged bundle must never run")
-            });
+        let updates_relaunch = Updates::default();
+        updates_relaunch.set_staging_dir(staging_dir.clone());
+        let outcome = apply_postponed_from_dir(
+            &staging_dir,
+            "0.14.0",
+            pubkey.trim(),
+            Some(&updates_relaunch),
+            |_, _| panic!("tampered staged bundle must never run"),
+        );
         match outcome {
             PostponedOutcome::Rejected(reason) => {
                 assert!(reason.contains("signature verification failed"), "{reason}");
             }
             other => panic!("expected rejection, got {other:?}"),
         }
+        assert!(
+            updates_relaunch
+                .0
+                .lock()
+                .unwrap()
+                .startup_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("signature verification failed")),
+            "startup rejection must be surfaced to Settings"
+        );
         assert!(!staging_dir.join("staged.json").exists());
         assert!(!staging_dir.join("staged.bin").exists());
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[test]
+    fn failed_postpone_write_retains_in_memory_flag_and_error() {
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-postpone-fail-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::create_dir(staging_dir.join("staged.tmp")).unwrap();
+
+        let manifest = StagedManifest {
+            version: "99.0.0".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: "test-sig".to_owned(),
+            download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus_99.0.0_x64-setup.exe".to_owned(),
+            postponed: false,
+        };
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        updates.0.lock().unwrap().ready = Some(ReadyUpdate::Recovered {
+            manifest,
+            bytes: b"verified-installer".to_vec(),
+            error: Some("previous launch failed".to_owned()),
+        });
+
+        let err = postpone_ready(&updates).expect_err("failed write must fail postpone");
+        assert_eq!(err.code, ErrorCode::StoreFailed);
+        let state = updates.0.lock().unwrap();
+        match &state.ready {
+            Some(ReadyUpdate::Recovered {
+                manifest, error, ..
+            }) => {
+                assert!(!manifest.postponed, "postponed flag must remain false");
+                assert_eq!(error.as_deref(), Some("previous launch failed"));
+            }
+            _ => panic!("expected Recovered update"),
+        }
+        drop(state);
         let _ = std::fs::remove_dir_all(&staging_dir);
     }
 

@@ -110,6 +110,15 @@ export class UpdatesStore {
             postponed: status.ready.postponed,
             error: status.ready.error ?? undefined,
           });
+        } else if (status.startupError && this.#state.phase === "idle") {
+          this.#set({
+            ...this.#state,
+            phase: "failed",
+            current,
+            failed: "check",
+            asked: true,
+            error: status.startupError,
+          });
         } else if (current && !this.#state.current) {
           this.#set({ ...this.#state, current });
         }

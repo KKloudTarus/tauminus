@@ -22,7 +22,7 @@ describe("AppUpdateSection", () => {
   it("loads the running app version and shows it for Installed and Latest when up to date", async () => {
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "1.2.3", ready: null }),
+        version: async () => ({ current: "1.2.3", ready: null, startupError: null }),
         check: async () => ({ current: "1.2.3", update: null }),
         install: async () => {},
         postpone: async () => {},
@@ -46,7 +46,7 @@ describe("AppUpdateSection", () => {
     const restarted = vi.fn<() => Promise<void>>(async () => {});
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.14.0", ready: null }),
+        version: async () => ({ current: "0.14.0", ready: null, startupError: null }),
         check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async (progress) => {
           progress(50);
@@ -77,7 +77,7 @@ describe("AppUpdateSection", () => {
     const watched = vi.fn<() => () => void>(() => () => {});
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.14.0", ready: null }),
+        version: async () => ({ current: "0.14.0", ready: null, startupError: null }),
         check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async (progress) => progress(100),
         postpone: async () => {},
@@ -156,7 +156,7 @@ describe("AppUpdateSection", () => {
     const notified: string[] = [];
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.14.0", ready: null }),
+        version: async () => ({ current: "0.14.0", ready: null, startupError: null }),
         check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async (progress) => progress(100),
         postpone: async () => {},
@@ -188,7 +188,7 @@ describe("AppUpdateSection", () => {
     let mode: "offline" | "failed" | "ok" = "offline";
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.14.0", ready: null }),
+        version: async () => ({ current: "0.14.0", ready: null, startupError: null }),
         check: async () => {
           if (mode === "offline") {
             throw new SessionCommandError({
@@ -234,7 +234,7 @@ describe("AppUpdateSection", () => {
     let failOffline = true;
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.14.0", ready: null }),
+        version: async () => ({ current: "0.14.0", ready: null, startupError: null }),
         check: async () => {
           checks += 1;
           return { current: "0.14.0", update: RELEASE };
@@ -274,7 +274,7 @@ describe("AppUpdateSection", () => {
   it("has no control that updates the app and a host together", async () => {
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.14.0", ready: null }),
+        version: async () => ({ current: "0.14.0", ready: null, startupError: null }),
         check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async () => {},
         postpone: async () => {},
@@ -298,7 +298,7 @@ describe("UpdateStatusMark", () => {
     const onOpen = vi.fn<() => void>();
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.14.0", ready: null }),
+        version: async () => ({ current: "0.14.0", ready: null, startupError: null }),
         check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async (progress) => progress(100),
         postpone: async () => {},

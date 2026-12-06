@@ -31,7 +31,7 @@ function client(
 ): { updates: UpdatesClient; checks: () => number } {
   let checks = 0;
   const updates: UpdatesClient = {
-    version: async () => ({ current, ready: null }),
+    version: async () => ({ current, ready: null, startupError: null }),
     check: async () => {
       checks += 1;
       if (found instanceof Error) throw found;
@@ -107,6 +107,7 @@ describe("UpdatesStore", () => {
             postponed: true,
             error: "temp dir unavailable",
           },
+          startupError: null,
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},
@@ -140,6 +141,7 @@ describe("UpdatesStore", () => {
             postponed: boolean;
             error: string | null;
           } | null;
+          startupError: string | null;
         }) => void)
       | undefined;
     let checkCalls = 0;
@@ -172,6 +174,7 @@ describe("UpdatesStore", () => {
         postponed: false,
         error: "temp dir unavailable",
       },
+      startupError: null,
     });
     await Promise.all([boot, manual]);
 
@@ -233,7 +236,7 @@ describe("UpdatesStore", () => {
     let shouldFail = true;
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.5.0", ready: null }),
+        version: async () => ({ current: "0.5.0", ready: null, startupError: null }),
         check: async () => ({ current: "0.5.0", update: NEW }),
         install: async (progress) => {
           events.push("install");
@@ -275,7 +278,7 @@ describe("UpdatesStore", () => {
     let failOffline = true;
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.5.0", ready: null }),
+        version: async () => ({ current: "0.5.0", ready: null, startupError: null }),
         check: async () => {
           checks += 1;
           return { current: "0.5.0", update: NEW };
@@ -321,6 +324,7 @@ describe("UpdatesStore", () => {
         version: async () => ({
           current: "0.14.0",
           ready: { version: "0.15.0", current: "0.14.0", postponed: false, error: null },
+          startupError: null,
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},
@@ -362,7 +366,7 @@ describe("UpdatesStore", () => {
     try {
       const store = new UpdatesStore(
         {
-          version: async () => ({ current: "0.5.0", ready: null }),
+          version: async () => ({ current: "0.5.0", ready: null, startupError: null }),
           check: async () => ({ current: "0.5.0", update: NEW }),
           install: async () => {
             throw new SessionCommandError({
@@ -397,6 +401,7 @@ describe("UpdatesStore", () => {
         version: async () => ({
           current: "0.14.0",
           ready: { version: "0.15.0", current: "0.14.0", postponed: false, error: null },
+          startupError: null,
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},
@@ -432,12 +437,39 @@ describe("UpdatesStore", () => {
     expect(store.getSnapshot().error).toBe("could not disarm postponed update");
   });
 
+  it("surfaces a startup rejection error in Settings with Retry to check for a fresh package", async () => {
+    const store = new UpdatesStore(
+      {
+        version: async () => ({
+          current: "0.14.0",
+          ready: null,
+          startupError: "staged bundle signature verification failed",
+        }),
+        check: async () => ({ current: "0.14.0", update: NEW }),
+        install: async () => {},
+        postpone: async () => {},
+        restart: async () => {},
+      },
+      memory(),
+    );
+
+    await store.loadVersion();
+    expect(store.getSnapshot().phase).toBe("failed");
+    expect(store.getSnapshot().failed).toBe("check");
+    expect(store.getSnapshot().error).toBe("staged bundle signature verification failed");
+
+    // Retry checks for and offers a fresh package.
+    await store.check(true);
+    expect(store.getSnapshot().phase).toBe("available");
+    expect(store.getSnapshot().update).toEqual(NEW);
+  });
+
   it("reports download progress and stops in Ready to restart when finished", async () => {
     let step: ((percent: number) => void) | undefined;
     let finish: (() => void) | undefined;
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.5.0", ready: null }),
+        version: async () => ({ current: "0.5.0", ready: null, startupError: null }),
         check: async () => ({ current: "0.5.0", update: NEW }),
         install: (progress) =>
           new Promise<void>((resolve) => {
