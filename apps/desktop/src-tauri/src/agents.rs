@@ -380,8 +380,12 @@ impl AgentsState {
         lost: bool,
         verified: &Verified,
     ) {
+        // A row made while the link is down is stale at once. The host's own loss
+        // is the link watcher's to set (it is the one writer of it, so the order of
+        // a read here and a pass of the watcher cannot leave a loss behind a link that
+        // is up), and its first pass does it from the link as it is.
         if self.discover(key, marker, launches, cli) && lost {
-            self.sessions.link_lost(&key.host);
+            self.sessions.mark_stale(key);
         }
         self.sessions
             .replay(&key.host, &verified.token, verified.early.clone());

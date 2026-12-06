@@ -2782,12 +2782,36 @@ mod discovered_then_started {
     }
 }
 
-/// The loss that a restore marks from the link's state, when the link is back
+/// The loss that something marked (a restore did, before it left the host's loss to the watcher), when the link is back
 /// before the link watcher has run its first pass: the watcher sets the host's
 /// state from the link as it is, so the loss ends and the next hook line makes
 /// the row fresh.
 mod restore_and_link {
     use super::*;
+
+    /// A restore marks the row it made while the link is down, and nothing else:
+    /// the host's own loss is the watcher's, so a row made after it is fresh and
+    /// the order of a read and a pass of the watcher cannot leave a loss behind.
+    #[test]
+    fn marking_one_row_stale_leaves_the_hosts_loss_to_the_watcher() {
+        let world = world();
+        let web = host("web");
+        let (first, second) = (key_on(&web, 1), key_on(&web, 2));
+        world
+            .agents
+            .restored(first.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        world.agents.mark_stale(&first);
+        assert!(row(&world.agents, &first).state.is_stale());
+        world
+            .agents
+            .restored(second.clone(), token(2), launch_pane(20), None)
+            .unwrap();
+        assert!(
+            !row(&world.agents, &second).state.is_stale(),
+            "the host is not marked lost by it"
+        );
+    }
 
     #[tokio::test]
     async fn a_loss_the_restore_marks_is_ended_when_the_link_is_back_before_the_watcher_runs() {

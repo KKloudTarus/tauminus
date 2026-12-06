@@ -1287,6 +1287,30 @@ mod runtime {
         }
     }
 
+    /// Waits for the row of `sessions` that `wanted` accepts, by the use case's own
+    /// change stream: the rows now, then each change. No wait on the clock: the
+    /// limit is only a guard that turns a hang into a failure.
+    async fn row_where(sessions: &AgentSessions, wanted: impl Fn(&AgentRow) -> bool) -> AgentRow {
+        let mut list = sessions.subscribe();
+        loop {
+            if let Some(row) = sessions.rows().into_iter().find(|row| wanted(row)) {
+                return row;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(120), list.next())
+                .await
+                .expect("the row never became what the test waits for")
+                .expect("the use case is gone");
+        }
+    }
+
+    /// Waits for `signal`, which the code under test gives when it reaches the point
+    /// the test needs. The limit is only a guard.
+    async fn reached(signal: &tokio::sync::Notify) {
+        tokio::time::timeout(std::time::Duration::from_secs(120), signal.notified())
+            .await
+            .expect("the code under test never got there");
+    }
+
     /// Lets the tasks of a paused clock run, then moves it by `by`.
     async fn pass(by: std::time::Duration) {
         for _ in 0..20 {
@@ -2784,7 +2808,6 @@ mod runtime {
             .send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(sessions.rows()[0].state.activity(), Activity::Unknown);
 
         // The start's retry finds the same launch and supplies the CLI. The
@@ -2802,13 +2825,10 @@ mod runtime {
             .await
             .unwrap();
         assert_eq!(started, key);
-        for _ in 0..200 {
-            if sessions.rows()[0].state.activity() == Activity::NeedsInput {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        let row = sessions.rows().remove(0);
+        let row = row_where(&sessions, |row| {
+            row.state.activity() == Activity::NeedsInput
+        })
+        .await;
         assert_eq!(row.cli, Some(AgentCli::ClaudeCode));
         assert_eq!(row.state.activity(), Activity::NeedsInput);
         assert_eq!(
@@ -2824,6 +2844,8 @@ mod runtime {
     /// connection's probe finds nothing, the second one's finds the helper.
     struct SlowHelper {
         release: tokio::sync::Notify,
+        /// Given each time a probe begins.
+        probed: tokio::sync::Notify,
         up: std::sync::atomic::AtomicBool,
         probes: std::sync::atomic::AtomicUsize,
     }
@@ -2831,6 +2853,7 @@ mod runtime {
     impl HelperLocator for SlowHelper {
         fn path<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Option<String>> {
             let n = self.probes.fetch_add(1, Ordering::SeqCst);
+            self.probed.notify_one();
             Box::pin(async move {
                 if n == 1 {
                     // The probe of the first usable connection: that connection
@@ -2859,6 +2882,7 @@ mod runtime {
         let web = HostRef::Saved(HostId::parse("web").unwrap());
         let helper = Arc::new(SlowHelper {
             release: tokio::sync::Notify::new(),
+            probed: tokio::sync::Notify::new(),
             up: std::sync::atomic::AtomicBool::new(false),
             probes: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -2909,7 +2933,11 @@ mod runtime {
         link.send(usable()).unwrap();
         helper.up.store(true, Ordering::SeqCst);
         helper.release.notify_one();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // The third probe begins: the second connection is probed (the helper is
+        // there now). The signal is the probe's own start.
+        while helper.probes.load(Ordering::SeqCst) < 3 {
+            reached(&helper.probed).await;
+        }
         assert_eq!(
             helper.probes.load(Ordering::SeqCst),
             3,
@@ -3028,12 +3056,34 @@ mod runtime {
     /// A locator that does not answer until it is told to.
     struct Held {
         release: tokio::sync::Notify,
+        /// Given when the probe begins.
+        started: tokio::sync::Notify,
         probes: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A source that says when it was asked to open a stream, and has none.
+    struct Asked {
+        opens: std::sync::atomic::AtomicUsize,
+        opened: tokio::sync::Notify,
+    }
+
+    impl AgentEventSource for Asked {
+        fn open<'a>(
+            &'a self,
+            _: &'a HostRef,
+            _: Option<tauminus_domain::agent_journal::Position>,
+        ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>>
+        {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            self.opened.notify_one();
+            Box::pin(async { Err(EventSourceError::NotConnected) })
+        }
     }
 
     impl HelperLocator for Held {
         fn path<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Option<String>> {
             self.probes.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
             Box::pin(async move {
                 self.release.notified().await;
                 Some("/home/me/guard".to_owned())
@@ -3052,9 +3102,13 @@ mod runtime {
         let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
         let helper = Arc::new(Held {
             release: tokio::sync::Notify::new(),
+            started: tokio::sync::Notify::new(),
             probes: std::sync::atomic::AtomicUsize::new(0),
         });
-        let source = Arc::new(Scripted::default());
+        let source = Arc::new(Asked {
+            opens: std::sync::atomic::AtomicUsize::new(0),
+            opened: tokio::sync::Notify::new(),
+        });
         let watched = Watched::default();
         let sessions = Arc::new(AgentSessions::new(
             Arc::new(Offline("hosts are not readable".into())),
@@ -3089,8 +3143,10 @@ mod runtime {
             pane: launch_pane(510),
         };
         tauri::async_runtime::block_on(async {
+            // A restore that waits for the locator never returns: the limit is
+            // only the guard that says so.
             tokio::time::timeout(
-                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(120),
                 state.restore(
                     &hosts,
                     &links,
@@ -3105,23 +3161,16 @@ mod runtime {
         });
         assert_eq!(sessions.rows().len(), 1, "the row exists");
         assert!(watched.contains(&agent), "and its key is watched");
-        // The locator is asked, and has not answered: no reader yet.
-        for _ in 0..80 {
-            if helper.probes.load(Ordering::SeqCst) > 0 {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(25));
-        }
-        assert_eq!(helper.probes.load(Ordering::SeqCst), 1);
-        assert_eq!(source.froms.lock().unwrap().len(), 0);
-        helper.release.notify_one();
-        for _ in 0..80 {
-            if !source.froms.lock().unwrap().is_empty() {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(25));
-        }
-        assert_eq!(source.froms.lock().unwrap().len(), 1, "the feed started");
+        tauri::async_runtime::block_on(async {
+            // The locator is asked, and has not answered: no reader can exist yet.
+            reached(&helper.started).await;
+            assert_eq!(helper.probes.load(Ordering::SeqCst), 1);
+            assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+            helper.release.notify_one();
+            // The feed starts when the locator answers: its reader asks to open.
+            reached(&source.opened).await;
+        });
+        assert_eq!(source.opens.load(Ordering::SeqCst), 1, "the feed started");
     }
 
     /// A host the book does not hold gets no link entry, watcher, relink task or
@@ -3259,7 +3308,7 @@ mod runtime {
         let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
         hosts.host.install_helper();
         let feed = hosts.host.next_journal();
-        let (app, _scratch, _tmux, events) = app_over("agent-restored-kept-break", &hosts);
+        let (app, _scratch, _tmux, _events) = app_over("agent-restored-kept-break", &hosts);
         let _inside = tauri::async_runtime::handle().inner().enter();
         let state = tauri::Manager::state::<AgentsState>(&app);
         let hosts_state = tauri::Manager::state::<crate::hosts::Hosts>(&app);
@@ -3289,13 +3338,10 @@ mod runtime {
             ));
             key
         };
-        let activity = |key: &SessionKey| {
-            state
-                .sessions
-                .rows()
-                .into_iter()
-                .find(|row| &row.key == key)
-                .map(|row| row.state.activity())
+        let wait = |key: &SessionKey, activity: Activity| {
+            tauri::async_runtime::block_on(row_where(&state.sessions, |row| {
+                &row.key == key && row.state.activity() == activity
+            }))
         };
         let line = |agent: u8, seq: u64, event: &str| {
             format!(
@@ -3308,14 +3354,8 @@ mod runtime {
                 .unwrap();
         };
         let a = restore("$71", 71);
-        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
-        wait_for(&events, |seen| !seen.is_empty());
-        for _ in 0..200 {
-            if state.sessions.rows().iter().any(|row| row.tracking.hooks) {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(25));
-        }
+        // The reader's stream is open: the rows say hooks are read.
+        tauri::async_runtime::block_on(row_where(&state.sessions, |row| row.tracking.hooks));
         // B (unwatched): working at seq 3000, then a verified break (lost lines),
         // then a permission prompt at seq 9000. A's line after, to know it was read.
         send(format!(
@@ -3326,25 +3366,11 @@ mod runtime {
             line(71, 1, "SessionStart"),
             String::from_utf8_lossy(tauminus_domain::agent_journal::CAUGHT_UP),
         ));
-        for _ in 0..200 {
-            if activity(&a) == Some(Activity::Idle) {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(25));
-        }
-        assert_eq!(activity(&a), Some(Activity::Idle));
+        // A's line was read: the reader has passed B's events by then.
+        wait(&a, Activity::Idle);
+        // B's prompt (seq 9000, after the break) shows as it is restored.
         let b = restore("$72", 72);
-        for _ in 0..80 {
-            if activity(&b) == Some(Activity::NeedsInput) {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(25));
-        }
-        assert_eq!(
-            activity(&b),
-            Some(Activity::NeedsInput),
-            "B's prompt (seq 9000, after the break) must show"
-        );
+        wait(&b, Activity::NeedsInput);
     }
 
     /// The restored session of a start of this version carries its CLI in the
@@ -3360,8 +3386,6 @@ mod runtime {
         let _inside = tauri::async_runtime::handle().inner().enter();
         let state = tauri::Manager::state::<AgentsState>(&app);
         let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
-        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
-        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
         let web = HostRef::Saved(HostId::parse("web").unwrap());
         let key = SessionKey::new(
             web.clone(),
@@ -3374,30 +3398,24 @@ mod runtime {
             agent: agent.clone(),
             pane: launch_pane(610),
         };
-        tauri::async_runtime::block_on(state.restore(
-            &hosts,
-            &links,
+        // The restore of the session, as `restore` does it but for the host's
+        // link, which is not under test here: with no watcher and no host monitor
+        // nothing marks the host lost or ends a loss while the test runs.
+        let verified = state
+            .verify(&key, Some(&agent), std::slice::from_ref(&launch))
+            .unwrap();
+        state.adopt(
             &key,
             Some(&agent),
             std::slice::from_ref(&launch),
             Some(AgentCli::ClaudeCode),
-        ));
+            false,
+            &verified,
+        );
         let row = state.sessions.rows().remove(0);
         assert_eq!(row.cli, Some(AgentCli::ClaudeCode));
         assert!(!row.tracking.cli_unknown);
         assert!(!row.tracking.describe().contains("view only"));
-        // The host monitor of the test has no real link: its watcher marks the
-        // loss on its first pass, which is given time to run, and then the link is
-        // said to be back, so the pane's reports are taken.
-        for _ in 0..200 {
-            if state.sessions.rows().iter().any(|row| row.state.is_stale()) {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(25));
-        }
-        std::thread::park_timeout(std::time::Duration::from_millis(400));
-        state.sessions.link_regained(&web);
-
         // The cancel is the CLI's key, to the pane the row was verified by.
         let key_json =
             json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$61" });
@@ -3422,14 +3440,9 @@ mod runtime {
             TerminalSize::new(100, 30).unwrap(),
             &held,
         );
-        for _ in 0..200 {
-            if state.sessions.rows()[0].state.activity() == Activity::NeedsInput {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(25));
-        }
-        let row = state.sessions.rows().remove(0);
-        assert_eq!(row.state.activity(), Activity::NeedsInput);
+        let row = tauri::async_runtime::block_on(row_where(&state.sessions, |row| {
+            row.state.activity() == Activity::NeedsInput
+        }));
         assert_eq!(row.attached, Some(pane));
     }
 

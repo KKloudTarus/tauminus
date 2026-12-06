@@ -365,8 +365,8 @@ impl Run {
                 if !reference.restored {
                     reference.restored = true;
                     reference.cli = cli;
+                    // The row is stale at once; the host is marked by the watcher.
                     if down {
-                        reference.lost = true;
                         reference.stale_evidence = true;
                     }
                     for token in std::mem::take(&mut reference.pending) {

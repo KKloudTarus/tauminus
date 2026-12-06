@@ -1661,6 +1661,24 @@ impl AgentSessions {
         self.set_process_in(&mut book, host, false);
     }
 
+    /// Marks one row stale, as a loss of the link does for every row of a host,
+    /// without touching the host's own loss: the link watcher is the only writer of
+    /// that, so what the host is marked as follows the link's order and not the
+    /// order of whoever read it last. A restore uses it for a row made while the
+    /// link is down; the watcher's first pass sets the host from the link as it is.
+    pub fn mark_stale(&self, key: &SessionKey) {
+        let mut book = self.book();
+        let Some(record) = book.records.get_mut(key) else {
+            return;
+        };
+        let state = record.state.mark_stale();
+        let changed = state.shows_differently(&record.state);
+        record.state = state;
+        if changed {
+            self.publish(&book, key);
+        }
+    }
+
     /// The link to `host` is usable again. The records stay stale: staleness
     /// ends by evidence, not by a connection. A row made from now on is fresh.
     pub fn link_regained(&self, host: &HostRef) {
