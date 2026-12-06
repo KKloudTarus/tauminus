@@ -570,7 +570,7 @@ export function AddHostDialog({
             mode={mode}
             onMode={setMode}
             // An import that is saving ends on the mode that started it.
-            disabled={busy !== undefined || savingImport}
+            disabled={busy !== undefined || savingImport || fileOrCloud.holdsMode === true}
           />
         )}
         {/* Always there, so the first step change is read out too (4.4-R5). */}

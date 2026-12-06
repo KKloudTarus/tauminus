@@ -47,8 +47,9 @@ const MAX_TREE: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 20_000;
 const MAX_DEPTH: usize = 16;
 /// The whole import once the source is picked, the read and the save
-/// (ADR 0005, ADR 0029): past it nothing is saved.
-const IMPORT_LIMIT: Duration = Duration::from_secs(30);
+/// (ADR 0005, ADR 0029): past it nothing is saved. A cloud import's save,
+/// after its preview is accepted, takes the same limit.
+pub(crate) const IMPORT_LIMIT: Duration = Duration::from_secs(30);
 
 /// Imports hosts from `kind`: from the file or folder the user picks, or
 /// for [`ImportKind::Putty`] from PuTTY's own store. `None` when the user
@@ -104,7 +105,7 @@ async fn import_read(
     Ok(import_result(report, &inventory))
 }
 
-fn timed_out() -> CommandError {
+pub(crate) fn timed_out() -> CommandError {
     CommandError::new(
         ErrorCode::TimedOut,
         format!(

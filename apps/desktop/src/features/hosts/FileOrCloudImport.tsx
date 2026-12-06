@@ -140,16 +140,26 @@ export function useFileOrCloudImport({
     if (!preview || !chosen || busy !== undefined) return;
     const background = store.getSnapshot().sshImport?.kind === "finalizing";
     setBusy("Importing…");
+    setCloudError(undefined);
     store
-      .cloudImport(preview.token, chosen.label)
+      // Detached, as a file import is: Done, Close and Escape work while the
+      // save runs, and its result reaches the notice (#130).
+      .cloudImport(preview.token, chosen.label, true)
       .then(() => {
         if (!alive.current) return;
         // Its token is spent: a dialog kept open for a draft lists again.
         changed();
         if (!background) onImported();
       })
-      .catch((failure: unknown) => setCloudError(messageOf(failure)))
-      .finally(() => setBusy(undefined));
+      .catch((failure: unknown) => {
+        // A failed save is shown with the file results, from the store; an
+        // import refused before it started is shown here.
+        if (alive.current && store.getSnapshot().backgroundImport?.kind !== "failed")
+          setCloudError(messageOf(failure));
+      })
+      .finally(() => {
+        if (alive.current) setBusy(undefined);
+      });
   };
 
   const changes = preview
@@ -335,8 +345,13 @@ export function useFileOrCloudImport({
       Done
     </Button>
   );
-  // Listing only reads; a file or cloud import saves.
-  return { body, footer, saving: busy !== undefined && busy !== "Listing…" && !pending };
+  // Listing only reads; a file or cloud import saves, detached.
+  return {
+    body,
+    footer,
+    saving: busy !== undefined && busy !== "Listing…" && !pending,
+    holdsMode: localBusy !== undefined && localBusy !== "Listing…",
+  };
 }
 
 function Listed({ title, items, more }: { title: string; items: string[]; more: number }) {

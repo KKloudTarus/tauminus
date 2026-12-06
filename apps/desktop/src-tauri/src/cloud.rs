@@ -320,10 +320,16 @@ async fn import(
             "that list is gone: list the account again",
         ));
     };
+    // The save is bounded as a file import is: past the limit nothing is
+    // saved, and a rename admitted before it ends with its real result.
+    let deadline = tokio::time::Instant::now() + crate::import::IMPORT_LIMIT;
     let (report, inventory) = book
-        .import_cloud(&listing, address)
+        .import_cloud_by(&listing, address, deadline)
         .await
-        .map_err(|e: HostBookError| CommandError::from(e))?;
+        .map_err(|e: HostBookError| match e {
+            HostBookError::TimedOut => crate::import::timed_out(),
+            other => CommandError::from(other),
+        })?;
     Ok(CloudResult {
         moved: count(report.moved),
         back: count(report.back),
@@ -332,7 +338,7 @@ async fn import(
             ImportReport {
                 added: report.added,
                 skipped: report.skipped,
-                durability_warning: None,
+                durability_warning: report.durability_warning,
             },
             &inventory,
         ),

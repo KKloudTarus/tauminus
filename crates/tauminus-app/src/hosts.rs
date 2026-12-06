@@ -1171,6 +1171,29 @@ impl HostBook {
         listing: &crate::cloud::Listing,
         choice: crate::cloud::Address,
     ) -> Result<(crate::cloud::CloudReport, Inventory), HostBookError> {
+        self.cloud_edit(listing, choice, None).await
+    }
+
+    /// As [`HostBook::import_cloud`], with the whole save by `deadline`:
+    /// past it nothing is saved and the import fails with
+    /// [`HostBookError::TimedOut`]. A rename admitted before the deadline
+    /// ends with its real result.
+    pub async fn import_cloud_by(
+        &self,
+        listing: &crate::cloud::Listing,
+        choice: crate::cloud::Address,
+        deadline: impl Into<ImportDeadline>,
+    ) -> Result<(crate::cloud::CloudReport, Inventory), HostBookError> {
+        self.cloud_edit(listing, choice, Some(deadline.into()))
+            .await
+    }
+
+    async fn cloud_edit(
+        &self,
+        listing: &crate::cloud::Listing,
+        choice: crate::cloud::Address,
+        deadline: Option<ImportDeadline>,
+    ) -> Result<(crate::cloud::CloudReport, Inventory), HostBookError> {
         let room = MAX_HOSTS.min(listing.instances.len());
         let mut host_ids = Vec::with_capacity(room);
         for _ in 0..room {
@@ -1186,8 +1209,8 @@ impl HostBook {
             group_ids.push(self.new_group_id()?);
         }
         let mut report = None;
-        let inventory = self
-            .edit(|inventory| {
+        let edit = self
+            .edit_when_by(deadline, false, |inventory| {
                 let plan = crate::cloud::plan(inventory, listing, choice);
                 report = Some(crate::cloud::apply(
                     inventory,
@@ -1196,10 +1219,12 @@ impl HostBook {
                     host_ids.into_iter(),
                     group_ids.into_iter(),
                 )?);
-                Ok(())
+                Ok(true)
             })
             .await?;
-        Ok((report.unwrap_or_default(), inventory))
+        let mut report = report.unwrap_or_default();
+        report.durability_warning = edit.durability_warning;
+        Ok((report, edit.after))
     }
 }
 

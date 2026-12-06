@@ -31,8 +31,13 @@ const LISTED_SKIPS = 10;
 export interface ModeView {
   body: ReactNode;
   footer: ReactNode;
-  /** An import is saving: the dialog stays on this mode until it ends. */
+  /** An import is saving: the dialog stays open, on this mode, until it ends. */
   saving: boolean;
+  /**
+   * An import this dialog started runs detached: the dialog can close, but
+   * while it stays open it stays on this mode until the import ends.
+   */
+  holdsMode?: boolean;
 }
 
 /** Absent until the user asks for the config to be read. */

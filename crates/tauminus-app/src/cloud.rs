@@ -328,6 +328,8 @@ pub struct CloudReport {
     pub back: usize,
     pub gone: usize,
     pub skipped: Vec<(String, String)>,
+    /// Set when a timed import's write could not be confirmed durable.
+    pub durability_warning: Option<String>,
 }
 
 /// Applies `plan` to `inventory`: new hosts under `Provider / account /

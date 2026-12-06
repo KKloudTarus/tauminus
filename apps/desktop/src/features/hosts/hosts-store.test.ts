@@ -67,6 +67,60 @@ describe("HostsStore", () => {
     },
   );
 
+  it.each([
+    ["file", "save"],
+    ["file", "delete"],
+    ["cloud", "save"],
+    ["cloud", "delete"],
+  ] as const)("keeps a later %s import's %s whose reply comes first", async (source, mutation) => {
+    const client = fakeHosts();
+    const existing = (await client.saveHost({ label: "existing", address: "existing.test" }))
+      .hosts[0]!;
+    let committed!: () => void;
+    const written = new Promise<void>((done) => {
+      committed = done;
+    });
+    let release!: () => void;
+    const held = new Promise<void>((done) => {
+      release = done;
+    });
+    // The import's snapshot is taken when it saves; its reply is held.
+    const store = new HostsStore({
+      ...client,
+      async importFrom(kind) {
+        const stale = await client.importFrom(kind);
+        committed();
+        await held;
+        return stale;
+      },
+      async cloudImport(token) {
+        const stale = await client.cloudImport(token);
+        committed();
+        await held;
+        return stale;
+      },
+    });
+    await store.load();
+    const importing =
+      source === "file"
+        ? store.importFrom("mobaXterm", true)
+        : store
+            .cloudPreview({ provider: "digitalOcean", scope: null, address: "public" })
+            .then((preview) => store.cloudImport(preview.token, "DigitalOcean", true));
+    await written;
+    if (mutation === "save") await store.saveHost({ label: "later", address: "later.test" });
+    else await store.deleteHost(existing.id);
+    release();
+    await importing;
+    await expect.poll(async () => store.getSnapshot().view).toEqual(await client.list());
+    const labels = store.getSnapshot().view.hosts.map((h) => h.label);
+    if (mutation === "save") expect(labels).toContain("later");
+    else expect(labels).not.toContain("existing");
+    expect(labels).toContain(source === "file" ? "moba-web" : "web-1");
+    expect(store.getSnapshot().backgroundImport?.kind).toBe("report");
+    expect(store.getSnapshot().notice).toContain("Imported");
+  });
+
   it("publishes a settled import while an alias count from an earlier load is still pending", async () => {
     const client = fakeHosts();
     let release!: (count: number) => void;

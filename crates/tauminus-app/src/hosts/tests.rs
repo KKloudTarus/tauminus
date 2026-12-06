@@ -1421,6 +1421,64 @@ async fn a_timed_import_never_renames_a_repair_after_its_deadline() {
     }
 }
 
+/// A cloud import's save is bounded as a file import's: one that stalls
+/// past its deadline fails with nothing saved, and its stalled save never
+/// lands after. Within the deadline the same import saves its hosts.
+#[tokio::test(start_paused = true)]
+async fn a_timed_cloud_import_saves_nothing_after_its_deadline() {
+    let file = Arc::new(SharedFile::default());
+    let window = Arc::new(Window::new(&file));
+    let book = HostBook::open(Arc::clone(&window) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    let listing = crate::cloud::Listing {
+        provider: "AWS EC2".into(),
+        account: "111122223333".into(),
+        instances: vec![crate::cloud::Instance {
+            origin: tauminus_domain::Origin::parse("aws-ec2:111122223333:eu-west-1:i-1").unwrap(),
+            name: "web".into(),
+            public: Some("203.0.113.7".into()),
+            private: None,
+            user: None,
+            tags: Vec::new(),
+            region: "eu-west-1".into(),
+        }],
+        whole: vec!["aws-ec2:111122223333".into()],
+        unreadable: 0,
+        failed: Vec::new(),
+    };
+    let saves = file.file.lock().unwrap().0;
+    let wait = std::time::Duration::from_secs(5);
+    window.stall_saves(wait);
+    let limit = std::time::Duration::from_secs(1);
+
+    let result = book
+        .import_cloud_by(
+            &listing,
+            crate::cloud::Address::Public,
+            tokio::time::Instant::now() + limit,
+        )
+        .await;
+
+    assert!(matches!(result, Err(HostBookError::TimedOut)), "{result:?}");
+    tokio::time::sleep(wait * 2).await;
+    assert_eq!(file.file.lock().unwrap().0, saves);
+    assert_eq!(book.snapshot().await.hosts().count(), 0);
+
+    *window.stall.lock().unwrap() = None;
+    let (report, inventory) = book
+        .import_cloud_by(
+            &listing,
+            crate::cloud::Address::Public,
+            tokio::time::Instant::now() + limit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.durability_warning, None);
+    assert_eq!(file.saved(), inventory);
+}
+
 /// A repair save that fails after a conflict leaves the book on its old
 /// list: the next edit must reload and repair again before it saves, or
 /// it would put the old guard settings back over the newer ones.

@@ -31,7 +31,10 @@ export interface HostsState {
     | { kind: "complete"; done: SshConfigImported; count: number }
     | { kind: "failed"; message: string }
     | undefined;
-  /** A file or cloud import started while an SSH write was finalizing. */
+  /**
+   * A file or cloud import that runs without holding Add host open: one
+   * started detached, or while an SSH write was finalizing.
+   */
   readonly backgroundImport?:
     | { kind: "pending"; text: string }
     | { kind: "report"; text: string; partial: boolean }
@@ -354,23 +357,38 @@ export class HostsStore {
     return this.#client.cloudPreview(ask);
   }
 
-  /** Imports what the preview with `token` showed. */
-  async cloudImport(token: number, from: string): Promise<void> {
-    await this.#importOther(from, async () => {
-      const done = await this.#client.cloudImport(token);
-      const changes = [
-        done.moved > 0 ? `${done.moved} moved` : "",
-        done.back > 0 ? `${done.back} back` : "",
-        done.gone > 0 ? `${done.gone} gone from the account` : "",
-      ].filter(Boolean);
-      return {
-        result: done.result,
-        notice:
-          importNotice(done.result, from) + (changes.length > 0 ? `; ${changes.join(", ")}` : ""),
-      };
-    });
+  /**
+   * Imports what the preview with `token` showed. A `detached` import keeps
+   * its progress and result in `backgroundImport`, as a file import does, so
+   * Add host can close while the save runs.
+   */
+  async cloudImport(token: number, from: string, detached = false): Promise<void> {
+    await this.#importOther(
+      from,
+      async () => {
+        const done = await this.#client.cloudImport(token);
+        const changes = [
+          done.moved > 0 ? `${done.moved} moved` : "",
+          done.back > 0 ? `${done.back} back` : "",
+          done.gone > 0 ? `${done.gone} gone from the account` : "",
+        ].filter(Boolean);
+        return {
+          result: done.result,
+          notice:
+            importNotice(done.result, from) + (changes.length > 0 ? `; ${changes.join(", ")}` : ""),
+        };
+      },
+      detached,
+    );
   }
 
+  /**
+   * Runs one import and shows its result. The view it returns is shown only
+   * when no other view landed while it ran: a host saved or deleted in the
+   * meantime, whose reply came first, would be undone by the import's older
+   * snapshot. Otherwise the list is read again, as after an SSH import that
+   * finalized.
+   */
   async #importOther(
     from: string,
     write: () => Promise<{ result: ImportResult; notice: string } | null>,
@@ -378,6 +396,7 @@ export class HostsStore {
   ): Promise<ImportResult | null> {
     if (this.#state.backgroundImport?.kind === "pending")
       throw new Error("Another import is still running");
+    const epoch = this.#epoch;
     const finalizing = this.#state.sshImport?.kind === "finalizing";
     const background = finalizing || detached;
     if (background || this.#state.backgroundImport) {
@@ -396,13 +415,15 @@ export class HostsStore {
       }
       const { result, notice } = done;
       const report = { kind: "report", text: notice, partial: result.skippedCount > 0 } as const;
-      if (finalizing) {
-        this.#set({ ...this.#state, notice, backgroundImport: report });
-        void this.#loadView();
-      } else if (detached) {
-        this.#setView(result.view, { notice, backgroundImport: report });
+      const shown: Partial<HostsState> = background
+        ? { notice, backgroundImport: report }
+        : { notice };
+      if (!finalizing && epoch === this.#epoch) {
+        this.#setView(result.view, shown);
       } else {
-        this.#setView(result.view, { notice });
+        this.#set({ ...this.#state, ...shown });
+        // The refresh has its own epoch: a later write still wins over it.
+        void this.#loadView();
       }
       return result;
     } catch (error) {

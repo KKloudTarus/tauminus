@@ -852,6 +852,51 @@ describe("File or cloud", () => {
     expect(reads).toBe(1);
   });
 
+  it("closes while an accepted cloud import saves, and keeps its report after", async () => {
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let saves = 0;
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        // The host store is held: the save does not answer until released.
+        cloudImport: async (token) => {
+          saves += 1;
+          await finished;
+          return client.cloudImport(token);
+        },
+      }),
+    });
+    const first = await open(made, { mode: "fileOrCloud" });
+    await page.getByRole("button", { name: "List" }).click();
+    await page.getByRole("button", { name: "Import", exact: true }).click();
+    await expect.poll(() => saves).toBe(1);
+    await expect.element(page.getByText(/You can close this dialog/)).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Done", exact: true }))
+      .not.toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Escape}");
+    expect(made.closed).toEqual(["closed"]);
+    await first.unmount();
+    // Reopened while it saves: no second import starts, and Done closes.
+    const reopened = await open(made, { mode: "fileOrCloud" });
+    await expect
+      .element(page.getByRole("button", { name: "A CSV file…" }))
+      .toHaveAttribute("aria-disabled", "true");
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    expect(made.closed).toEqual(["closed", "closed"]);
+    await reopened.unmount();
+    finish();
+    await expect.poll(() => made.app.hosts.getSnapshot().backgroundImport?.kind).toBe("report");
+    expect(made.app.hosts.getSnapshot().notice).toMatch(/Imported 2 hosts from AWS EC2/);
+    expect(savedHosts(made).map((h) => h.label)).toEqual(expect.arrayContaining(["web-1", "db-1"]));
+    await open(made, { mode: "fileOrCloud" });
+    await expect.element(page.getByText(/Imported 2 hosts from AWS EC2/)).toBeVisible();
+    expect(saves).toBe(1);
+  });
+
   it("shows every list a cloud preview has, saves nothing until accepted, and sets no prod tag", async () => {
     const made = await setup({
       saved: [{ label: "old-web", address: "198.51.100.1", tags: ["cloud-gone"], settings: {} }],
