@@ -662,6 +662,14 @@ fn manage_guard<R: tauri::Runtime>(
     saved: &Arc<tauminus_app::SshHosts>,
     hosts: &Arc<HostBook>,
 ) {
+    // A test's saved hosts, when it manages them, carry the guard too: the
+    // helper status, the install and the broker read them as the agents do.
+    #[cfg(test)]
+    let test_hosts = app
+        .try_state::<TestHosts>()
+        .map(|hosts| Arc::clone(&hosts.0));
+    #[cfg(test)]
+    let saved = test_hosts.as_ref().unwrap_or(saved);
     let state = app.state::<settings::StateDb>().store.clone().ok();
     let parts = state.and_then(|state| {
         let device = tauri::async_runtime::block_on(guard::device_id(&state))?;

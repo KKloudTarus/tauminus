@@ -675,6 +675,46 @@ mod runtime {
         assert!(!watching.contains(&HostId::parse("prod").unwrap()));
     }
 
+    /// A guarded Windows host, through `agent_start` as the app composes it:
+    /// the host gate, the launch guard, the broker and the helper installer,
+    /// over the production saved hosts on a connection whose SFTP home is a
+    /// drive path. The refusal says the helper has no Windows build, the host
+    /// is sent no command, no session or row is made, and the broker the
+    /// launch asked for is gone again.
+    #[test]
+    fn a_guarded_windows_host_is_refused_for_its_missing_helper_and_sent_nothing() {
+        use tauminus_app::guard_broker::Unavailable;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("prod"));
+        hosts.host.set_home("/C:/Users/dev");
+        let (app, _scratch, tmux, _events) = app_over("agent-guarded-windows", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let mut request = start_request("claude-code", "web-app");
+        request["request"]["hostId"] = json!("prod");
+        let error = call(&app, "agent_start", request).unwrap_err();
+        assert_eq!(error["code"], "unsupported");
+        assert_eq!(
+            error["message"],
+            format!(
+                "agent sessions cannot be started here: {}",
+                Unavailable::WindowsHost.message()
+            )
+        );
+        assert!(
+            hosts
+                .host
+                .record(|host| host.execs.is_empty() && host.journals.is_empty()),
+            "a command reached the host: {:?}",
+            hosts.host.record(|host| host.execs.clone())
+        );
+        assert!(tmux.starts.lock().unwrap().is_empty());
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        assert_eq!(state.sessions.rows(), []);
+        assert!(!state.watching.contains(&hosts.id));
+        let guard = tauri::Manager::state::<crate::guard::GuardState>(&app);
+        let broker = &guard.0.as_ref().expect("the guard is composed").broker;
+        assert!(broker.state(&hosts.id).is_none());
+    }
+
     /// Through the production wrapper: 16 unconfirmed starts on a host fill
     /// that host's own share and no other's, and when the host is removed
     /// (the link watcher tells the use case, which tells the wrapper, which
