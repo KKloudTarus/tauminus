@@ -260,12 +260,20 @@ export function keyFirst(
   identities: readonly IdentityView[],
   login?: HostLoginView,
 ): SignsAs | undefined {
-  const agentOrFile =
-    form.auth === "agent" ||
-    ((form.auth === "key" || form.auth === "fido2") && form.identity === KEY_FILE);
-  if (!agentOrFile) return undefined;
+  if (!agentOrKeyFile(form)) return undefined;
   const signs = signsAs(draft, identities, login);
   return signs?.inherited && signs.key !== false ? signs : undefined;
+}
+
+/**
+ * Whether the form signs in with the SSH agent or a key file on this
+ * computer, which a vault key the host inherits goes before.
+ */
+export function agentOrKeyFile(form: HostForm): boolean {
+  return (
+    form.auth === "agent" ||
+    ((form.auth === "key" || form.auth === "fido2") && form.identity === KEY_FILE)
+  );
 }
 
 /** Fills an empty User name with the user of the chosen identity. */

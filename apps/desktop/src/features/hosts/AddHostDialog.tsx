@@ -53,6 +53,7 @@ import {
   savedMessage,
   type SignsAs,
   keyFirst,
+  agentOrKeyFile,
   inheritedPassword,
   savedForm,
   signsAs,
@@ -714,7 +715,11 @@ function ConnectionStep({
       ? otherIdentities(triedIdentity(draft, login, identities), identities)
       : [];
   const signs = signsAs(draft, identities, login);
+  // Until the backend reads the form as it shows, what it inherits is not
+  // known: a vault key may still come before the agent or key file.
   const first = keyFirst(form, draft, identities, login);
+  const order =
+    first || (!loginKnown && agentOrKeyFile(form)) ? keyFirstHint(first, form) : undefined;
   // Read-only while a try or a save runs: what it sends is what shows.
   const locked = busy !== undefined;
   const lock = locked
@@ -900,7 +905,7 @@ function ConnectionStep({
             className="mt-3"
             label="Key file"
             error={shown("keyFile")}
-            {...(first && !shown("identity") && { hint: keyFirstHint(first, form) })}
+            {...(order && !shown("identity") && { hint: order })}
           >
             {(control) => (
               <TextInput
@@ -931,9 +936,7 @@ function ConnectionStep({
         )}
         {form.auth === "agent" && !shown("auth") && (
           <p className="mt-2 mb-0 text-xs text-muted">
-            {first
-              ? keyFirstHint(first, form)
-              : "Uses keys loaded in the SSH agent on This computer."}
+            {order ?? "Uses keys loaded in the SSH agent on This computer."}
           </p>
         )}
       </Fieldset>
@@ -1046,9 +1049,15 @@ function ConnectionStep({
 }
 
 /** What the User name field says of the identity that signs in, if any. */
-/** Says the identity the host inherits signs in before the agent or key file chosen. */
-function keyFirstHint(first: SignsAs, form: HostForm): string {
+/**
+ * Says the identity the host inherits signs in before the agent or key file
+ * chosen, or, with `first` not known yet, that one it may inherit does.
+ */
+function keyFirstHint(first: SignsAs | undefined, form: HostForm): string {
   const then = form.auth === "agent" ? "then the SSH agent" : "then the key file";
+  if (!first) {
+    return `A vault key this host inherits from its group or the Connections settings, if it has one, is tried first, ${then}`;
+  }
   return first.key === undefined
     ? `${first.name}, which this host inherits, is in the locked vault: a key it holds is tried first, ${then}`
     : `${first.name}'s vault key, which this host inherits, is tried first, ${then}`;

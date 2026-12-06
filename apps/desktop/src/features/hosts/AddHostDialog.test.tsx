@@ -903,6 +903,68 @@ describe("Add host, Connection", () => {
     await expect.element(page.getByText(/did not answer within 40 s/)).toBeVisible();
   });
 
+  it("says an inherited vault key may go before the agent until the retry's form is read", async () => {
+    const deploy: IdentityView = { ...WORK, id: "deploy", name: "Deploy" };
+    const ops: IdentityView = { ...WORK, id: "ops", name: "Ops", hasPassword: true, hasKey: false };
+    let holding = false;
+    const waiting: (() => void)[] = [];
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        // Deploy comes from the Connections settings, unless the host sets one.
+        login: async (host) => {
+          if (holding) await new Promise<void>((resolve) => waiting.push(resolve));
+          return {
+            user: host.settings?.user ?? "me",
+            port: 22,
+            methods: DEFAULT_LOGIN_METHODS,
+            identity: {
+              id: host.settings?.identity ?? "deploy",
+              inherited: !host.settings?.identity,
+              name: null,
+              user: null,
+              locked: false,
+            },
+          };
+        },
+      }),
+    });
+    await open(made, { identities: [WORK, deploy, ops] });
+    await quick("vinh@auth.test");
+    // Ops's password, chosen outright, which auth.test refuses.
+    await page.getByRole("button", { name: "Method" }).click();
+    await page.getByRole("option", { name: "Password" }).click();
+    await page.getByRole("button", { name: "Identity" }).click();
+    await page.getByRole("option", { name: "Ops" }).click();
+    await connectButton().click();
+    await button("Trust and continue").click();
+    await expect.element(page.getByText("Authentication failed")).toBeVisible();
+    // The agent form is not read yet: what it inherits is not known.
+    holding = true;
+    await button("SSH agent").click();
+    await expect
+      .element(
+        page.getByText(
+          "A vault key this host inherits from its group or the Connections settings, if it has one, is tried first, then the SSH agent",
+          { exact: true },
+        ),
+      )
+      .toBeVisible();
+    await expect
+      .element(page.getByText(/Uses keys loaded in the SSH agent/))
+      .not.toBeInTheDocument();
+    holding = false;
+    for (const go of waiting.splice(0)) go();
+    await expect
+      .element(
+        page.getByText(
+          "Deploy's vault key, which this host inherits, is tried first, then the SSH agent",
+          { exact: true },
+        ),
+      )
+      .toBeVisible();
+  });
+
   it("offers another identity or the agent after a refused key, and never switches by itself", async () => {
     const made = await setup();
     await open(made, { identities: [WORK] });
