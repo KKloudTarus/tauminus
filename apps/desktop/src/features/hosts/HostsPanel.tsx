@@ -827,8 +827,9 @@ export function HostsPanel({
         }
       />
       <div className="flex shrink-0 items-center gap-0.5 border-t border-line p-1.5">
-        {footer}
-        <span className="flex-1" />
+        {/* The footer takes the room left and gives way first, so the sidebar's own
+            actions stay inside it. Its content can size itself by that room. */}
+        <div className="@container flex min-w-0 flex-1 items-center gap-0.5">{footer}</div>
         <div className="flex shrink-0 items-center gap-0.5">
           <IconButton size="sm" label="Add host" icon={<Plus />} onClick={() => setAdding(true)} />
           <ImportMenu

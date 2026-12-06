@@ -551,12 +551,15 @@ function HostSidebar({ shell }: { shell: AppShell }) {
           <IconButton
             size="sm"
             label="Host tools"
+            className="shrink-0"
             icon={<Layers />}
             onClick={() => shell.openHostTools(shell.focusedHost()?.id ?? null)}
           />
           <Button
             size="sm"
             variant="ghost"
+            // The shortcut shows only when the label fits beside it; the palette lists it too.
+            className="min-w-0 [&>kbd]:hidden @min-[10rem]:[&>kbd]:inline"
             icon={<Settings />}
             {...(reason ? { disabled: true, reason } : {})}
             {...(settingsChord ? { kbd: displayChord(settingsChord, shell.platform) } : {})}
