@@ -163,6 +163,10 @@ export class HostsStore {
     this.#setView(await this.#client.duplicateHost(id));
   }
 
+  async setFavourite(id: string, favourite: boolean): Promise<void> {
+    this.#setView(await this.#client.setFavourite(id, favourite));
+  }
+
   async deleteHost(id: string): Promise<void> {
     this.#setView(await this.#client.deleteHost(id));
   }

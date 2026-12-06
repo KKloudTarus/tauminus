@@ -139,6 +139,8 @@ export function fakeHosts(storage?: Storage): HostsClient {
       id: input.id ?? id(),
       label: input.label.trim(),
       address: input.address.trim(),
+      notes: input.notes ?? existing?.notes ?? "",
+      favourite: input.favourite ?? existing?.favourite ?? false,
       group: input.group ?? null,
       tags: [...new Set((input.tags ?? []).map((t) => t.toLowerCase()))].toSorted(),
       settings: input.settings ?? {},
@@ -201,6 +203,12 @@ export function fakeHosts(storage?: Storage): HostsClient {
         },
         false,
       );
+      return view();
+    },
+    setFavourite: async (hostId, favourite) => {
+      const host = hosts.find((item) => item.id === hostId);
+      if (!host) throw new Error("the saved host was deleted");
+      host.favourite = favourite;
       return view();
     },
     deleteHost: async (hostId) => {

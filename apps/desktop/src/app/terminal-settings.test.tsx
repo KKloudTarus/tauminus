@@ -13,12 +13,14 @@ import { Root } from "@/app/Root.tsx";
 import { AppShell } from "@/app/shell.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
+import { fakeFiles } from "@/ipc/fake-files.ts";
+import { fakeForwards } from "@/ipc/fake-forwards.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeInventory, fakePreflight } from "@/ipc/fake-preflight.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { SettingsClient } from "@/ipc/index.ts";
+import type { HostLinkClient, SettingsClient } from "@/ipc/index.ts";
 
 const apps: AppShell[] = [];
 beforeEach(() => fakeInventory.reset());
@@ -36,6 +38,7 @@ interface Started {
 /** Two saved hosts, web and db, and the settings the test seeded. */
 async function start(
   seed: (settings: SettingsClient, hosts: Record<string, string>) => Promise<void>,
+  clients: Pick<ConstructorParameters<typeof AppShell>[0], "files" | "forwards" | "hostLinks"> = {},
 ) {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
@@ -50,6 +53,7 @@ async function start(
     windowsHosts: [],
   });
   const app = new AppShell({
+    ...clients,
     sessions: fakeSessionsOver(projects),
     projects,
     hosts,
@@ -205,8 +209,18 @@ describe("Terminal settings in the dialog", () => {
   });
 
   it("keeps the active pane when changing targets or editing inside Host tools", async () => {
-    const { app, web } = await start(async () => {});
+    const files = fakeFiles();
+    const forwards = fakeForwards((_host, rule) => rule);
+    const stopTunnel = vi.spyOn(forwards, "stop");
+    const stopTransfer = vi.spyOn(files, "cancel");
+    const { app, web } = await start(async () => {}, { files, forwards });
+    expect((await app.newLocalTerminal()).ok).toBe(true);
     const active = app.workspace.activeTab;
+    const pane = active?.focused;
+    const terminal = terminals(app)[0]!.controller.terminal;
+    await new Promise<void>((done) => terminal.write("line\r\n".repeat(150), done));
+    terminal.scrollToLine(3);
+    expect(terminal.buffer.active.viewportY).toBe(3);
     app.openHostTools(null);
     const tools = page.getByRole("dialog", { name: "Host tools" });
     const target = tools.getByRole("combobox", { name: "Target host" });
@@ -224,6 +238,10 @@ describe("Terminal settings in the dialog", () => {
     await tools.getByRole("button", { name: "Cancel" }).click();
     await tools.getByRole("button", { name: "Close", exact: true }).click();
     expect(app.workspace.activeTab).toBe(active);
+    expect(app.workspace.activeTab?.focused).toBe(pane);
+    expect(terminal.buffer.active.viewportY).toBe(3);
+    expect(stopTransfer).not.toHaveBeenCalled();
+    expect(stopTunnel).not.toHaveBeenCalled();
   });
 
   it("shows the nearest inherited connection values and keeps overrides when moving a host", async () => {
@@ -254,6 +272,116 @@ describe("Terminal settings in the dialog", () => {
       group: parent.id,
       settings: { port: 3022 },
     });
+  });
+
+  it("filters target hosts, keeps a favourite across edits, and round-trips multiline notes", async () => {
+    const { app, web, db } = await start(async () => {});
+    await app.hosts.saveHost({ id: web, label: "web", address: "web.test", tags: ["prod"] });
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const target = dialog.getByRole("combobox", { name: "Target host" });
+    const favourite = dialog.getByRole("button", { name: "Favourite", exact: true });
+    await favourite.click();
+    await expect.element(favourite).toHaveAttribute("aria-pressed", "true");
+    await dialog.getByRole("button", { name: "Edit host" }).click();
+    await dialog.getByRole("textbox", { name: "Notes" }).fill("Bastion\nChange window");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.element(favourite).toHaveAttribute("aria-pressed", "true");
+    expect(app.hosts.getSnapshot().view.hosts.find((h) => h.id === web)?.notes).toBe(
+      "Bastion\nChange window",
+    );
+    const only = dialog.getByRole("checkbox", { name: "Favourites only" });
+    await only.click();
+    expect([...target.element().querySelectorAll("option")].map((o) => o.value)).toEqual(["", web]);
+    await only.click();
+    await target.selectOptions(db);
+    await dialog.getByRole("combobox", { name: "Filter by tag" }).selectOptions("prod");
+    await expect.element(target).toHaveValue("");
+    await target.selectOptions(web);
+    await only.click();
+    await favourite.click();
+    await expect.element(target).toHaveValue("");
+    expect(app.hosts.getSnapshot().view.hosts.find((h) => h.id === web)).toMatchObject({
+      favourite: false,
+      notes: "Bastion\nChange window",
+    });
+  });
+
+  it("reconnects only on request and confirms deletion of the selected host", async () => {
+    const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
+    const { app, web } = await start(async () => {}, {
+      hostLinks: {
+        subscribe: (_id, emit) => {
+          emit({ kind: "idle" });
+          return () => {};
+        },
+        reconnect,
+        cancel: async () => {},
+        disable: async () => {},
+      },
+    });
+    app.openHostTools(null);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    for (const action of ["Edit host", "Delete host", "Rescan sessions", "Reconnect"]) {
+      expect(dialog.getByRole("button", { name: action }).elements()).toHaveLength(0);
+    }
+    await dialog.getByRole("combobox", { name: "Target host" }).selectOptions(web);
+    expect(reconnect).not.toHaveBeenCalled();
+    await dialog.getByRole("button", { name: "Reconnect" }).click();
+    expect(reconnect).toHaveBeenCalledWith(web, expect.any(Function));
+    await dialog.getByRole("button", { name: "Delete host" }).click();
+    expect(app.hosts.getSnapshot().view.hosts.some((h) => h.id === web)).toBe(true);
+    await dialog.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.element(dialog.getByRole("combobox", { name: "Target host" })).toHaveValue("");
+    expect(app.hosts.getSnapshot().view.hosts.some((h) => h.id === web)).toBe(false);
+  });
+
+  it("creates and edits a group from the host draft and restores its pending fields", async () => {
+    const { app, web } = await start(async () => {});
+    app.openHostTools(web, true);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    await dialog.getByRole("textbox", { name: "Notes" }).fill("unchanged draft");
+    await dialog.getByRole("button", { name: "New group" }).click();
+    await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Support");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    const group = dialog.getByRole("combobox", { name: "Group", exact: true });
+    await expect.element(group).toHaveValue(app.hosts.getSnapshot().view.groups[0]!.id);
+    await dialog.getByRole("button", { name: "Edit group" }).click();
+    await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Support team");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect
+      .element(dialog.getByRole("textbox", { name: "Notes" }))
+      .toHaveValue("unchanged draft");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    expect(app.hosts.getSnapshot().view.groups[0]?.name).toBe("Support team");
+    expect(app.hosts.getSnapshot().view.hosts.find((h) => h.id === web)?.group).toBe(
+      app.hosts.getSnapshot().view.groups[0]?.id,
+    );
+  });
+
+  it("navigates the section stack on a narrow or short screen", async () => {
+    const { app } = await start(async () => {});
+    app.openHostTools(null);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const nav = dialog.getByRole("navigation", { name: "Host tools sections" });
+    try {
+      for (const [width, height] of [
+        [639, 800],
+        [900, 559],
+      ] as const) {
+        await page.viewport(width, height);
+        await dialog.getByRole("button", { name: "Back to sections" }).click();
+        await expect.element(nav).toBeVisible();
+        await nav.getByRole("button", { name: "Tunnels" }).click();
+        await expect.element(dialog.getByRole("region", { name: "Tunnels" })).toBeVisible();
+        expect(dialog.element().getBoundingClientRect().width).toBe(width);
+      }
+      await page.viewport(640, 560);
+      await expect.element(nav).toBeVisible();
+      await expect.element(dialog.getByRole("region", { name: "Tunnels" })).toBeVisible();
+    } finally {
+      await page.viewport(1280, 900);
+    }
   });
 
   it("opens no editor for a host that is not saved", async () => {

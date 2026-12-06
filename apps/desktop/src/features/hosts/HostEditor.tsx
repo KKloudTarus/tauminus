@@ -321,8 +321,11 @@ export function HostForm({
   const [user, setUser] = useState(host?.settings.user ?? "");
   const [portText, setPortText] = useState(host?.settings.port?.toString() ?? "");
   const [group, setGroup] = useState(host?.group ?? "");
+  const [groupEditor, setGroupEditor] = useState<"new" | "edit">();
   const inherited = inheritedConnection(view.groups, group);
   const [tags, setTags] = useState(host?.tags.join(", ") ?? "");
+  const [initialNotes] = useState(host?.notes ?? "");
+  const [notes, setNotes] = useState(initialNotes);
   const [jumps, setJumps] = useState(host?.settings.jumps?.join(", ") ?? "");
   const [direct, setDirect] = useState(host?.settings.jumps?.length === 0);
   const [identityFiles, setIdentityFiles] = useState(
@@ -364,6 +367,7 @@ export function HostForm({
         protocol,
         group: group || null,
         tags: list(tags) ?? [],
+        ...(notes !== initialNotes ? { notes } : {}),
         settings: withTriggers(
           withGuard(
             withEdits(withOptions, {
@@ -388,6 +392,25 @@ export function HostForm({
       setSaving(false);
     }
   };
+
+  if (groupEditor) {
+    return (
+      <GroupForm
+        store={store}
+        group={groupEditor === "edit" ? view.groups.find((item) => item.id === group) : undefined}
+        identities={identities}
+        highlightSets={highlightSets}
+        titleId={titleId}
+        onSavedGroup={setGroup}
+        onDone={() => {
+          setGroupEditor(undefined);
+          setGroup((selected) =>
+            store.getSnapshot().view.groups.some((item) => item.id === selected) ? selected : "",
+          );
+        }}
+      />
+    );
+  }
 
   return (
     <Form
@@ -493,11 +516,30 @@ export function HostForm({
           ))}
         </select>
       </Field>
+      <div className="flex gap-2">
+        <button type="button" className="btn" onClick={() => setGroupEditor("new")}>
+          New group
+        </button>
+        {group && (
+          <button type="button" className="btn" onClick={() => setGroupEditor("edit")}>
+            Edit group
+          </button>
+        )}
+      </div>
+
       <Field label="Tags (comma-separated)">
         <input
           value={tags}
           onChange={(e) => setTags(e.target.value)}
           spellCheck={false}
+          className={FIELD}
+        />
+      </Field>
+      <Field label="Notes">
+        <textarea
+          value={notes}
+          onChange={(event) => setNotes(event.target.value)}
+          rows={3}
           className={FIELD}
         />
       </Field>
@@ -575,6 +617,7 @@ function GroupForm({
   highlightSets,
   titleId,
   onDone,
+  onSavedGroup,
 }: {
   store: HostsStore;
   group: GroupView | undefined;
@@ -582,6 +625,7 @@ function GroupForm({
   highlightSets: readonly TriggerSetView[] | undefined;
   titleId: string;
   onDone: () => void;
+  onSavedGroup?: (id: string) => void;
 }) {
   const [identity, setIdentity] = useState(group?.settings.identity ?? "");
   const [triggers, setTriggers] = useState<readonly string[]>(() => group?.settings.triggers ?? []);
@@ -610,8 +654,9 @@ function GroupForm({
     }
     setSaving(true);
     try {
+      const id = group?.id ?? crypto.randomUUID();
       await store.saveGroup({
-        id: group?.id ?? null,
+        id,
         name,
         parent: parent || null,
         settings: withTriggers(
@@ -620,6 +665,7 @@ function GroupForm({
         ),
       });
       onDone();
+      onSavedGroup?.(id);
     } catch (failure) {
       setError(messageOf(failure));
       setSaving(false);
