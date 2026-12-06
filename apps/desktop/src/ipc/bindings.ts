@@ -2744,6 +2744,8 @@ export type RuntimeView_Deserialize = {
 	 *  scan time.
 	 */
 	observedMs?: number | null,
+	/**  Whether all session identities were read, independently of child details. */
+	sessionListComplete?: boolean | null,
 };
 
 export type RuntimeView_Serialize = {
@@ -2763,6 +2765,8 @@ export type RuntimeView_Serialize = {
 	 *  scan time.
 	 */
 	observedMs?: number | null,
+	/**  Whether all session identities were read, independently of child details. */
+	sessionListComplete?: boolean | null,
 };
 
 /**
