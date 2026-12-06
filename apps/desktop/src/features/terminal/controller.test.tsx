@@ -7,8 +7,11 @@ import { render } from "vitest-browser-react";
 
 import {
   type GridSize,
+  type ConnectionView,
+  type FreshnessView,
   type HostLinkClient,
   type LinkView,
+  type HostRuntimeView,
   type SessionClient,
   SessionCommandError,
   type SessionEvents,
@@ -1114,6 +1117,32 @@ describe("TerminalController with TerminalView", () => {
     expect(screen.getByRole("button", { name: "Try again" }).query()).toBeNull();
   });
 
+  it("names a refused jump host from the class the backend gives", async () => {
+    const sessions = new FakeSessions();
+    const controller = new TerminalController(sessions, {
+      spec: {
+        kind: "host",
+        hostId: "h1",
+        label: "db",
+        target: { destination: { user: "a", host: "db", port: 22 }, route: { kind: "direct" } },
+      },
+    });
+    controllers.push(controller);
+    const screen = await mount(controller);
+    sessions.rejectOpen(
+      new SessionCommandError({
+        code: "connect_failed",
+        message: "jump host bastion refused the forward",
+        class: "proxyOrJump",
+      }),
+    );
+    await expect
+      .element(screen.getByRole("heading", { name: "Could not reach db through its jump host" }))
+      .toBeVisible();
+    await expect.element(screen.getByRole("alert")).toHaveAttribute("data-class", "proxyOrJump");
+    await expect.element(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+
   it("closes the session on dispose, not on unmount", async () => {
     const { sessions, controller } = setup();
     const screen = await mount(controller);
@@ -1836,6 +1865,23 @@ describe("TerminalController completing the command being typed", () => {
   });
 });
 
+/** A host link status as the backend streams it. */
+function linkStatus(
+  connection: ConnectionView,
+  runtime: HostRuntimeView = { kind: "unchecked" },
+  freshness: FreshnessView = { kind: "cached", atMs: Date.now() },
+): LinkView {
+  return {
+    kind: "status",
+    connection,
+    runtime,
+    freshness,
+    runtimes: [],
+    survivesLogout: "unknown",
+    survivesReboot: "unknown",
+  };
+}
+
 describe("saved panes with a host link", () => {
   const SSH: SessionSpec = {
     kind: "host",
@@ -1883,16 +1929,38 @@ describe("saved panes with a host link", () => {
       } finally {
         vi.useRealTimers();
       }
-      publish?.({ kind: "reconnecting", attempt: 1, retryAtMs: Date.now() + 1000 });
+      publish?.(
+        linkStatus({
+          kind: "reconnecting",
+          attempt: 1,
+          retryAtMs: Date.now() + 1000,
+          reason: "The SSH link stopped answering",
+          class: "timeout",
+        }),
+      );
       await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+      await expect
+        .element(view.getByText("Input is locked until the host reconnects", { exact: false }))
+        .toBeVisible();
       controller.type("while lost\r");
       controller.stopReconnecting();
       expect(cancel).toHaveBeenCalledWith("db");
       controller.reconnectNow();
       expect(reconnect).toHaveBeenCalledWith("db", expect.any(Function));
-      publish?.({ kind: "stateUnavailable", reason: "Remote sessions could not be verified." });
-      await expect.element(view.getByText("SSH is available.", { exact: false })).toBeVisible();
-      publish?.({ kind: "connected" });
+      // Connected, but the host's state is unreadable: the connection stays
+      // and the runtime axis says why.
+      publish?.(
+        linkStatus(
+          { kind: "connected" },
+          { kind: "checkFailed", reason: "Remote sessions could not be verified." },
+        ),
+      );
+      await expect
+        .element(
+          view.getByText("Check failed: Remote sessions could not be verified.", { exact: false }),
+        )
+        .toBeVisible();
+      publish?.(linkStatus({ kind: "connected" }));
       globalThis.dispatchEvent(new Event("online"));
       expect(sessions.opened).toHaveLength(1);
       expect(sessions.session.write.mock.calls).toEqual([["before\r"]]);
@@ -1901,6 +1969,482 @@ describe("saved panes with a host link", () => {
       expect(unsubscribe).toHaveBeenCalledOnce();
     },
   );
+});
+
+/** A host link client whose status the test publishes. */
+function linked() {
+  let publish: ((value: LinkView) => void) | undefined;
+  const hostLinks: HostLinkClient = {
+    subscribe(_id, status) {
+      publish = status;
+      return () => {};
+    },
+    reconnect: async () => {},
+    cancel: async () => {},
+    async disable() {},
+  };
+  return { hostLinks, publish: (view: LinkView) => publish?.(view) };
+}
+
+/** What the session was sent, joined. */
+function sent(sessions: FakeSessions): string {
+  return sessions.session.write.mock.calls.map(([data]) => data).join("");
+}
+
+function bytesOf(value: string): Uint8Array {
+  return new TextEncoder().encode(value);
+}
+/** The backend's mark that the session's first screen is complete. */
+const DRAWN = new Uint8Array(0);
+/** The rows on screen, as text. */
+function viewportText(controller: TerminalController): string {
+  const buffer = controller.terminal.buffer.active;
+  return Array.from(
+    { length: controller.terminal.rows },
+    (_, row) => buffer.getLine(buffer.baseY + row)?.translateToString(true) ?? "",
+  ).join("\n");
+}
+
+/** The rows above the screen, as text. */
+function scrollbackText(controller: TerminalController): string {
+  const buffer = controller.terminal.buffer.active;
+  return Array.from(
+    { length: buffer.baseY },
+    (_, row) => buffer.getLine(row)?.translateToString(true) ?? "",
+  ).join("\n");
+}
+
+/** A few turns of the event loop and a frame, for output to be parsed. */
+function parsed(): Promise<unknown> {
+  return new Promise((resolve) => setTimeout(resolve, 100));
+}
+
+describe("a cached runtime pane on a host link", () => {
+  const VERIFIED: SessionSpec = {
+    kind: "runtime",
+    hostId: "db",
+    label: "Database",
+    key: { instance: "tmux:1:2", runtimeId: "$0" },
+    witness: 3,
+  };
+  const FRESH = linkStatus(
+    { kind: "connected" },
+    { kind: "running", version: null },
+    { kind: "live", atMs: 1 },
+  );
+
+  async function cachedPane(screen?: string) {
+    const links = linked();
+    const { sessions, controller } = setup({ spec: VERIFIED, hostLinks: links.hostLinks });
+    const view = await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    if (screen !== undefined) {
+      sessions.events.onOutput(bytesOf(screen));
+      await parsed();
+    }
+    sessions.events.onExit(null, true);
+    await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+    await view.getByTestId("terminal-host").click();
+    return { links, sessions, controller, view };
+  }
+
+  it("keeps the Cached bar and the lock through a greeting, and opens on the first screen's mark", async () => {
+    const { links, sessions, controller, view } = await cachedPane();
+    await userEvent.keyboard("a");
+
+    // The link is back, its host state not read yet: the same verified
+    // session attaches again by its key; the bar and the lock stay.
+    links.publish(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "neverRead" }));
+    expect(sessions.opened).toHaveLength(2);
+    expect(sessions.opened[1]?.spec).toEqual(VERIFIED);
+    sessions.resolveOpen();
+    // A greeting, then quiet: no screen is marked, so nothing opens, even
+    // once the host's state is fresh.
+    sessions.events.onOutput(bytesOf("Welcome to db\r\n"));
+    links.publish(FRESH);
+    await parsed();
+    await userEvent.keyboard("b");
+    expect(controller.status.kind).toBe("cached");
+    await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+
+    // The redraw and its mark: keys open once xterm applied it.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ "));
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.terminal.options.disableStdin).toBe(false);
+    await expect.element(view.getByTestId("cached-terminal")).not.toBeInTheDocument();
+    await userEvent.keyboard("c");
+    await expect.poll(() => sent(sessions)).toBe("c");
+  });
+
+  it("opens on the mark however busy the output after it, with the host's inventory not read", async () => {
+    const { links, sessions, controller } = await cachedPane();
+    // Connected, and the host's state not read: the pane's own session is
+    // what its screen waits for.
+    links.publish(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "neverRead" }));
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ top"));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
+    sessions.events.onOutput(DRAWN);
+    // A program that prints all the time, as top does.
+    const busy = setInterval(() => sessions.events.onOutput(bytesOf("\u001b[Hload 0.42")), 10);
+    try {
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      expect(controller.terminal.options.disableStdin).toBe(false);
+      await userEvent.keyboard("{Control>}c{/Control}");
+      await expect.poll(() => sent(sessions)).toBe("\u0003");
+    } finally {
+      clearInterval(busy);
+    }
+  });
+
+  it("keeps an attach that marks no first screen read only, its own screen included", async () => {
+    const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
+    links.publish(FRESH);
+    expect(sessions.opened).toHaveLength(2);
+    // What comes before the attach answers is held: the cached screen
+    // shows as it was, and nothing is drawn over it.
+    sessions.events.onOutput(bytesOf("\u001b[?25l"));
+    await parsed();
+    // tmux before 3.2 on a PTY: there is no end of its redraw to wait for.
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    sessions.resolveOpen();
+    await parsed();
+    // The cached screen went to the scrollback; a mode switch draws
+    // nothing, so the screen is empty and input stays locked.
+    expect(scrollbackText(controller)).toContain("cached top");
+    expect(viewportText(controller).trim()).toBe("");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.liveReadOnly).toBe("unmarked");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    // The client draws: the screen is the session's own, but nothing says
+    // it is complete, so it stays read only.
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[H$ "));
+    await parsed();
+    expect(viewportText(controller)).toContain("$");
+    expect(controller.status.kind).toBe("cached");
+    await expect.element(view.getByText(/never says when its screen is complete/u)).toBeVisible();
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    await userEvent.keyboard("b");
+    expect(sent(sessions)).toBe("");
+  });
+
+  it("keeps a markerless attach locked through its screen clear and the redraw that comes after it", async () => {
+    const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
+    links.publish(FRESH);
+    // tmux 3.1c clears the screen before it sends the pane's redraw.
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[?25l\u001b[?1h\u001b="));
+    await parsed();
+    // The clear alone: an empty screen that is not complete.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J\u001b[K"));
+    await parsed();
+    expect(viewportText(controller).trim()).toBe("");
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    // The redraw, in a later batch.
+    sessions.events.onOutput(bytesOf("\u001b[Hvim: press a key"));
+    await parsed();
+    expect(viewportText(controller)).toContain("press a key");
+    expect(controller.status.kind).toBe("cached");
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await userEvent.keyboard("b");
+    expect(sent(sessions)).toBe("");
+  });
+
+  it("sets the cached screen aside only after the old stream's queued output", async () => {
+    // A lane whose turns run only when the test lets them.
+    const tasks: (() => void)[] = [];
+    const output = new OutputScheduler({
+      slice: 1024,
+      direct: 1,
+      turnMs: 1000,
+      stallMs: 60_000,
+      post: (task) => tasks.push(task),
+      hidden: () => false,
+    });
+    const drain = async () => {
+      for (let turn = 0; turn < 6; turn += 1) {
+        while (tasks.length > 0) tasks.shift()?.();
+        // oxlint-disable-next-line no-await-in-loop -- each turn waits for xterm
+        await parsed();
+      }
+    };
+    const links = linked();
+    const { sessions, controller } = setup({ spec: VERIFIED, hostLinks: links.hostLinks, output });
+    const view = await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    // The old stream's last output still waits in the lane when it is lost.
+    sessions.events.onOutput(bytesOf("old text\r\n"));
+    sessions.events.onExit(null, true);
+    await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+    await view.getByTestId("terminal-host").click();
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    sessions.resolveOpen();
+    // The attach answers while the old output still waits in the lane.
+    await parsed();
+    // The new attach's acknowledgement only switches a mode.
+    sessions.events.onOutput(bytesOf("\u001b[?25l"));
+    await drain();
+    // The old output went with the cached screen, after it was parsed.
+    expect(scrollbackText(controller)).toContain("old text");
+    expect(viewportText(controller)).not.toContain("old text");
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+  });
+
+  it.each([
+    ["on the normal screen", "old text\r\n\u001b[1;5r"],
+    ["on the alternate screen", "\u001b[?1049h\u001b[Hold text\r\n\u001b[1;5r"],
+  ])(
+    "sets the cached screen aside after old output that set scroll margins %s",
+    async (_where, old) => {
+      // A lane whose turns run only when the test lets them.
+      const tasks: (() => void)[] = [];
+      const output = new OutputScheduler({
+        slice: 1024,
+        direct: 1,
+        turnMs: 1000,
+        stallMs: 60_000,
+        post: (task) => tasks.push(task),
+        hidden: () => false,
+      });
+      const drain = async () => {
+        for (let turn = 0; turn < 6; turn += 1) {
+          while (tasks.length > 0) tasks.shift()?.();
+          // oxlint-disable-next-line no-await-in-loop -- each turn waits for xterm
+          await parsed();
+        }
+      };
+      const links = linked();
+      const { sessions, controller } = setup({
+        spec: VERIFIED,
+        hostLinks: links.hostLinks,
+        output,
+      });
+      const view = await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      // The old stream's last output, still in the lane at the loss, sets
+      // a scroll region after the loss reset the modes.
+      sessions.events.onOutput(bytesOf(old));
+      sessions.events.onExit(null, true);
+      await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+      links.publish(FRESH);
+      sessions.opened[1]?.events.runtime?.attached({
+        key: VERIFIED.key,
+        witness: VERIFIED.witness,
+        path: "pty",
+        firstScreenMark: false,
+      });
+      sessions.resolveOpen();
+      await parsed();
+      // An acknowledgement alone.
+      sessions.events.onOutput(bytesOf("\u001b[?25l"));
+      await drain();
+      expect(controller.terminal.buffer.active.type).toBe("normal");
+      expect(viewportText(controller)).not.toContain("old text");
+      expect(viewportText(controller)).not.toContain("connection lost");
+      expect(controller.status.kind).toBe("cached");
+      await view.getByTestId("terminal-host").click();
+      await userEvent.keyboard("a");
+      expect(sent(sessions)).toBe("");
+    },
+  );
+
+  it("keeps the lock through a scrollback clear and a bare screen clear, until the redraw's mark", async () => {
+    const { links, sessions, controller } = await cachedPane("cached top\r\n");
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.canShowLive).toBe(true));
+    // A login message with a scrollback clear, then a batch that only
+    // clears the screen: neither is the redraw's end.
+    sessions.events.onOutput(bytesOf("Last login: today\r\n\u001b[3J"));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[H\u001b[2J"));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    // The redraw comes later, and its mark opens input.
+    sessions.events.onOutput(bytesOf("$ "));
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await userEvent.keyboard("b");
+    await expect.poll(() => sent(sessions)).toBe("b");
+  });
+
+  it("attaches again with the cached screen aside, and opens on the new attach's mark", async () => {
+    const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    // tmux set not to write synchronized output: the redraw comes without
+    // its end, and nothing opens by itself. What came so far is drawn
+    // over the cached screen, which still shows.
+    sessions.events.onOutput(bytesOf("partial "));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    await expect
+      .element(view.getByText(/If that does not come, show the live screen/u))
+      .toBeVisible();
+    await view.getByRole("button", { name: "Show live screen" }).click();
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(3));
+    expect(sessions.session.close).toHaveBeenCalled();
+    expect(sessions.opened[2]?.spec).toEqual(VERIFIED);
+    sessions.opened[2]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    await parsed();
+    // The cached screen is in the scrollback; the acknowledgement alone
+    // opens nothing.
+    expect(scrollbackText(controller)).toContain("cached top");
+    expect(viewportText(controller)).not.toContain("cached top");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.liveReadOnly).toBe("marked");
+    await expect
+      .element(view.getByText(/read only until the session says it is complete/u))
+      .toBeVisible();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    sessions.events.onOutput(bytesOf("live$ "));
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(viewportText(controller)).toContain("live$");
+    await userEvent.keyboard("b");
+    await expect.poll(() => sent(sessions)).toBe("b");
+  });
+
+  it("keeps the live screen read only after Show live screen when its mark never comes", async () => {
+    const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    await view.getByRole("button", { name: "Show live screen" }).click();
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(3));
+    sessions.opened[2]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    await parsed();
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hlive$ "));
+    await parsed();
+    expect(viewportText(controller)).toContain("live$");
+    expect(viewportText(controller)).not.toContain("cached top");
+    expect(controller.status.kind).toBe("cached");
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+  });
+
+  it("takes keys only after the attach resolves, when the screen came first", async () => {
+    const { links, sessions, controller } = await cachedPane();
+    links.publish(FRESH);
+    expect(sessions.opened).toHaveLength(2);
+    // The redraw and its mark arrive before the attach returns.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ "));
+    sessions.events.onOutput(DRAWN);
+    await parsed();
+    await userEvent.keyboard("x");
+    expect(controller.status.kind).toBe("cached");
+
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.terminal.options.disableStdin).toBe(false);
+    await userEvent.keyboard("y");
+    await expect.poll(() => sent(sessions)).toBe("y");
+  });
+
+  it("keeps a pane that took a cached one's place locked until its first screen's mark", async () => {
+    const links = linked();
+    const { sessions, controller } = setup({ spec: VERIFIED, hostLinks: links.hostLinks });
+    controller.lockUntilFreshScreen();
+    expect(controller.awaitingFreshScreen).toBe(true);
+    const view = await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await view.getByTestId("terminal-host").click();
+    links.publish(FRESH);
+    sessions.events.onOutput(bytesOf("$ "));
+    await parsed();
+    await userEvent.keyboard("k");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.terminal.options.disableStdin).toBe(false));
+    expect(controller.awaitingFreshScreen).toBe(false);
+    await userEvent.keyboard("m");
+    await expect.poll(() => sent(sessions)).toBe("m");
+  });
+
+  it("never reopens a plain shell in place", async () => {
+    const links = linked();
+    const spec: SessionSpec = {
+      kind: "host",
+      hostId: "db",
+      label: "Database",
+      target: { destination: { user: "ops", host: "db", port: 22 }, route: { kind: "direct" } },
+    };
+    const { sessions, controller } = setup({ spec, hostLinks: links.hostLinks });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    sessions.events.onExit(null, true);
+    links.publish(FRESH);
+    expect(sessions.opened).toHaveLength(1);
+    expect(controller.status.kind).toBe("cached");
+  });
 });
 
 describe("a Herdr session whose link comes back", () => {
@@ -1935,9 +2479,21 @@ describe("a Herdr session whose link comes back", () => {
     } finally {
       vi.useRealTimers();
     }
-    publish?.({ kind: "reconnecting", attempt: 1, retryAtMs: Date.now() + 1000 });
+    publish?.(
+      linkStatus(
+        {
+          kind: "reconnecting",
+          attempt: 1,
+          retryAtMs: Date.now() + 1000,
+          reason: "The SSH link stopped answering",
+          class: "timeout",
+        },
+        { kind: "unchecked" },
+        { kind: "neverRead" },
+      ),
+    );
     await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
-    publish?.({ kind: "connected" });
+    publish?.(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "live", atMs: 1 }));
     await vi.waitFor(() =>
       expect(controller.status).toMatchObject({
         kind: "failed",
@@ -1954,6 +2510,30 @@ describe("a Herdr session whose link comes back", () => {
     controller.rescanHerdr();
     await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
     expect(sessions.opened[1]?.spec).toMatchObject({ key: { runtimeId: "t1" }, waiting: false });
+    // Herdr's acknowledgement comes before the attach answers: it is held.
+    sessions.events.onOutput(bytesOf("\u001b[?1004h"));
+    await parsed();
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    // A Herdr client marks no first screen: the cached screen goes to the
+    // scrollback, and input stays locked through the acknowledgement.
+    sessions.opened[1]?.events.runtime?.attached({
+      key: { instance: "herdr:core", runtimeId: "t1" },
+      witness: HERDR.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
+    await parsed();
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    expect(controller.liveReadOnly).toBe("unmarked");
+    // Its client draws, and nothing says the screen is complete: it stays
+    // read only.
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hherdr> "));
+    await parsed();
+    expect(viewportText(controller)).toContain("herdr>");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.options.disableStdin).toBe(true);
     controller.dispose();
   });
 
@@ -1968,6 +2548,7 @@ describe("a Herdr session whose link comes back", () => {
         witness: HERDR.witness,
         path: "pty",
         herdr,
+        firstScreenMark: false,
       });
     attached({ session: "train", space: "s1" });
     expect(controller.spec).toMatchObject({ session: "train", space: "s1" });

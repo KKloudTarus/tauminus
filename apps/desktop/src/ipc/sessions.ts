@@ -8,6 +8,7 @@ import {
   type CommandError,
   type EndpointSpec,
   type EndView,
+  type ErrorClassView,
   type ErrorCode,
   type GridSize,
   type HostOpenKind,
@@ -149,6 +150,11 @@ export type RuntimeAttached = {
       path: "pty";
       /** A Herdr terminal's name and space, from the record its check read. */
       herdr?: { session: string; space?: string };
+      /**
+       * The stream marks where its first screen is complete. Not for tmux
+       * before 3.2 or a Herdr client, which say nowhere where it ends.
+       */
+      firstScreenMark: boolean;
     }
   | {
       path: "control";
@@ -212,11 +218,14 @@ export function promptChannel(ask: PromptHandler | undefined): Channel<PromptReq
 /** A failed session command, carrying the stable code from the backend. */
 export class SessionCommandError extends Error {
   readonly code: ErrorCode;
+  /** For a failed connect, its class of spec 4.3, which the code alone does not tell. */
+  readonly errorClass: ErrorClassView | undefined;
 
   constructor(error: CommandError) {
     super(error.message);
     this.name = "SessionCommandError";
     this.code = error.code;
+    this.errorClass = error.class ?? undefined;
   }
 }
 
@@ -471,7 +480,8 @@ async function openRuntime(
             if (result.status === "ok") return result;
             // The host made the session before this failed: the tab keeps
             // its key, so a retry attaches it and never creates another.
-            const { created, ...error } = result.error;
+            const { created, ...rest } = result.error;
+            const error: CommandError = rest;
             if (created && created.witness !== null) {
               runtime?.created({ key: created.key, witness: created.witness });
             }
@@ -495,6 +505,7 @@ async function openRuntime(
       path: "pty",
       key: view.key,
       witness: view.witness ?? 0,
+      firstScreenMark: view.firstScreenMark,
       ...(herdr
         ? {
             herdr: {

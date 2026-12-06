@@ -26,6 +26,7 @@ use tauminus_domain::{
 use tauri::State;
 use tauri::ipc::Channel;
 
+use crate::host_links::ErrorClassView;
 use crate::host_opens::{HostOpenKind, PendingOpens, check_saved_host, parse_host};
 use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
@@ -67,11 +68,17 @@ impl From<TmuxError> for CommandError {
             }
             TmuxError::CheckFailed(_) => ErrorCode::CheckFailed,
             TmuxError::Unconfirmed => ErrorCode::Unconfirmed,
-            TmuxError::NotInstalled
-            | TmuxError::TooOld(_)
-            | TmuxError::Version(_)
-            | TmuxError::Split
-            | TmuxError::NotStarted => ErrorCode::Unsupported,
+            // An old tmux core is fixed by updating it, not a platform limit.
+            TmuxError::TooOld(_) | TmuxError::Version(_) => {
+                return Self::new(ErrorCode::Unsupported, message)
+                    .with_class(ErrorClassView::RuntimeNeedsUpdate);
+            }
+            // A missing tmux is installed on the host; the platform is fine.
+            TmuxError::NotInstalled => ErrorCode::RuntimeMissing,
+            // tmux ran and its client ended during the setup: no install
+            // fixes that, and a create says apart whether it made the session.
+            TmuxError::NotStarted => ErrorCode::RuntimeFailed,
+            TmuxError::Split => ErrorCode::Unsupported,
             TmuxError::Refused(_) => ErrorCode::ProtocolError,
             TmuxError::WindowGone => ErrorCode::WindowGone,
             TmuxError::WindowChanged => ErrorCode::WindowChanged,
@@ -132,6 +139,9 @@ impl From<HerdrError> for CommandError {
 pub(crate) struct RuntimeCreateError {
     pub(crate) code: ErrorCode,
     pub(crate) message: String,
+    /// The failure's class of spec 4.3, as a [`CommandError`] carries it.
+    #[specta(optional)]
+    pub(crate) class: Option<ErrorClassView>,
     pub(crate) created: Option<CreatedSessionView>,
 }
 
@@ -140,6 +150,7 @@ impl From<CommandError> for RuntimeCreateError {
         Self {
             code: error.code,
             message: error.message,
+            class: error.class,
             created: None,
         }
     }
@@ -310,6 +321,13 @@ pub(crate) enum RuntimeAttachedView {
         session: SessionHandle,
         /// A Herdr terminal's name and space, from the record its check read.
         herdr: Option<HerdrOriginView>,
+        /// The stream may send an empty chunk where its first screen is
+        /// complete. Without it (tmux before 3.2, a Herdr client) nothing
+        /// says so. With it the chunk may still never come (tmux set not to
+        /// write synchronized output). A pane waiting for a fresh screen opens
+        /// input only on the chunk, or when the person takes it over the
+        /// client's own screen, its cached screen moved to the scrollback.
+        first_screen_mark: bool,
     },
 }
 
@@ -427,6 +445,7 @@ fn attached_view(attached: tauminus_app::Attached) -> Result<RuntimeAttachedView
                 session: origin.session,
                 space: origin.space,
             }),
+            first_screen_mark: attached.first_screen_mark,
         },
     })
 }
@@ -640,48 +659,48 @@ pub(crate) async fn runtime_create<R: tauri::Runtime>(
     let monitor = crate::host_links::start_after_open(&hosts, &links, &host).await;
     let created = std::sync::Mutex::new(None);
     let progress = tauminus_app::CreateProgress::default();
-    let attached = opening
-        .run(
-            async {
-                check_saved_host(&hosts, &host).await?;
-                let dial = connections
-                    .reserve_dial(&host)
-                    .await
-                    .map_err(SshOpenError::from)?;
-                let mut login = login(&hosts, &vault, &gate, &id).await?;
-                login.target.session.shell = app
-                    .state::<crate::preflight::PreflightState>()
-                    .saved_shell(&login)
-                    .await;
-                let access = ssh_hosts(&app)?;
-                let sink = ChannelSink {
-                    output: on_output,
-                    exit: on_exit,
-                };
-                tmux.create(
-                    dial,
-                    &login,
-                    &name,
-                    folder.as_deref(),
-                    &token,
-                    size,
-                    prompter(&broker, on_prompt),
-                    ChannelTopology(on_topology),
-                    sink,
-                    &access,
-                    &progress,
-                )
+    // Boxed: the attach's future is too large to keep on the stack.
+    let attached = Box::pin(opening.run(
+        async {
+            check_saved_host(&hosts, &host).await?;
+            let dial = connections
+                .reserve_dial(&host)
                 .await
-                .map_err(|error| {
-                    if let Some(view) = created_of(&error) {
-                        *created.lock().unwrap_or_else(PoisonError::into_inner) = Some(view);
-                    }
-                    CommandError::from(error)
-                })
-            },
-            |attached| close_attached(&tmux, &sessions, attached),
-        )
-        .await;
+                .map_err(SshOpenError::from)?;
+            let mut login = login(&hosts, &vault, &gate, &id).await?;
+            login.target.session.shell = app
+                .state::<crate::preflight::PreflightState>()
+                .saved_shell(&login)
+                .await;
+            let access = ssh_hosts(&app)?;
+            let sink = ChannelSink {
+                output: on_output,
+                exit: on_exit,
+            };
+            tmux.create(
+                dial,
+                &login,
+                &name,
+                folder.as_deref(),
+                &token,
+                size,
+                prompter(&broker, on_prompt),
+                ChannelTopology(on_topology),
+                sink,
+                &access,
+                &progress,
+            )
+            .await
+            .map_err(|error| {
+                if let Some(view) = created_of(&error) {
+                    *created.lock().unwrap_or_else(PoisonError::into_inner) = Some(view);
+                }
+                CommandError::from(error)
+            })
+        },
+        |attached| close_attached(&tmux, &sessions, attached),
+    ))
+    .await;
     if let Some(monitor) = monitor {
         let _ = monitor.await;
     }

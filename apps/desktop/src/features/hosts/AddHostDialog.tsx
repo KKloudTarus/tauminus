@@ -103,10 +103,25 @@ export interface AddHostDialogProps {
    * fields start filled, and an imported ProxyCommand shows read-only.
    */
   host?: HostView;
+  /**
+   * Connects the saved host as the dialog opens, for its Verify identity
+   * step: a changed host key shows the saved and presented keys to compare,
+   * and is replaced only on the person's decision.
+   */
+  verifyNow?: boolean;
+  /** The host connected and was saved: a changed key the person accepted is in place. */
+  onVerified?: () => void;
   onClose: () => void;
 }
 
-export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialogProps) {
+export function AddHostDialog({
+  shell,
+  identities,
+  host,
+  verifyNow = false,
+  onVerified,
+  onClose,
+}: AddHostDialogProps) {
   // A saved host's form as it opened: a save writes only what changed from it.
   const [saved] = useState(() => (host ? savedForm(host, identities) : undefined));
   // A new host's empty User name takes the chosen identity's user, which
@@ -283,7 +298,12 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
    * instead. A save under way when the dialog closed still finishes, and
    * says so.
    */
-  const save = async (input: HostInput, mine: number, checkAs?: string): Promise<void> => {
+  const save = async (
+    input: HostInput,
+    mine: number,
+    connected: boolean,
+    checkAs?: string,
+  ): Promise<void> => {
     const id = await shell.hosts.saveHost(input);
     const continuing = checkAs !== undefined && id !== undefined && mine === attempt.current;
     const name = input.label;
@@ -304,6 +324,9 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
         `Saved ${name}, but its keepalive and timeout could not be set: ${messageOf(error)}`,
       );
     }
+    // A try connected with this host: a changed key the person accepted is
+    // in place, and the caller may reconnect the host's own link.
+    if (connected) onVerified?.();
     if (continuing && id !== undefined && mine === attempt.current) {
       setSavedId(id);
       setVerify(undefined);
@@ -314,10 +337,15 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   };
 
   /** {@link save}, or back on Connection saying why the save failed. */
-  const persist = async (input: HostInput, mine: number, checkAs?: string): Promise<void> => {
+  const persist = async (
+    input: HostInput,
+    mine: number,
+    connected: boolean,
+    checkAs?: string,
+  ): Promise<void> => {
     setBusy(`Saving ${input.label}…`);
     try {
-      await save(input, mine, checkAs);
+      await save(input, mine, connected, checkAs);
     } catch (error) {
       if (mine !== attempt.current) return;
       setBusy(undefined);
@@ -346,7 +374,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
       }
       // The form was read-only throughout, so what was tried is what it shows.
       // With preflight in this build, the host goes on to its environment.
-      await persist(hostInput, mine, shell.preflight ? targetOf(checked.login) : undefined);
+      await persist(hostInput, mine, true, shell.preflight ? targetOf(checked.login) : undefined);
     } catch (error) {
       if (mine !== attempt.current) return;
       // Offline, a refused credential or a cancel: back on Connection with
@@ -362,11 +390,19 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     }
   };
 
+  // Verify identity from a host's review: the try starts as the dialog
+  // opens. A try left behind by a remount is not the latest, and stops.
+  const verifyOnOpen = useRef(verifyNow);
+  useEffect(() => {
+    if (verifyOnOpen.current) void connect();
+    // oxlint-disable-next-line react-hooks-js/exhaustive-deps, react/exhaustive-effect-dependencies -- once, as it opens
+  }, []);
+
   const saveOnly = async (): Promise<void> => {
     if (busy !== undefined) return;
     const mine = ++attempt.current;
     if (!(await ready()) || mine !== attempt.current) return;
-    await persist(hostInput, mine);
+    await persist(hostInput, mine, false);
   };
 
   const back = () => {

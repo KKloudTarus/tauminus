@@ -8,14 +8,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::host_links::{
-    CheckedSnapshot, HerdrScan, HostLinks, HostSnapshot, IncompleteState, JournalCursor,
+    CheckedSnapshot, Fresh, HerdrScan, HostLinks, HostSnapshot, IncompleteState, JournalCursor,
     LinkFailure, LinkSource, LinkStatus, TmuxSessionScan,
 };
 use tauminus_app::ports::{BoxFuture, ExecError, SshConnection};
 use tauminus_app::vault::{Vault, VaultError};
 use tauminus_app::{Connections, HostBook, Login, LoginError, SshHosts};
 use tauminus_domain::reconnect::Failure;
-use tauminus_domain::{HostId, Inventory, Protocol, UserName};
+use tauminus_domain::{
+    ConnectionErrorClass, Freshness, HostConnection, HostId, HostRuntime, HostStatus, Inventory,
+    Known, Protocol, UserName,
+};
 use tauri::{Manager, State, ipc::Channel};
 
 use crate::hosts::Hosts;
@@ -131,11 +134,13 @@ impl SavedSource {
             let inventory = self.hosts.reading().await;
             check_ssh(&inventory, host).map_err(|error| LinkFailure {
                 kind: Failure::UnsupportedPlatform,
+                class: ConnectionErrorClass::UnsupportedPlatform,
                 reason: error.message,
             })?;
         }
         let user = self.user.as_ref().ok_or_else(|| LinkFailure {
             kind: Failure::MissingPermission,
+            class: ConnectionErrorClass::MissingPermission,
             reason: "The local SSH user name is unavailable".into(),
         })?;
         let login =
@@ -144,14 +149,17 @@ impl SavedSource {
                 .map_err(|error| match error {
                     LoginError::Refused(reason) => LinkFailure {
                         kind: Failure::MissingPermission,
+                        class: ConnectionErrorClass::MissingPermission,
                         reason,
                     },
                     LoginError::Vault(VaultError::Locked) => LinkFailure {
                         kind: Failure::SignInRequired,
+                        class: ConnectionErrorClass::Authentication,
                         reason: "Sign-in needs you".into(),
                     },
                     error => LinkFailure {
                         kind: Failure::MissingPermission,
+                        class: ConnectionErrorClass::MissingPermission,
                         reason: error.to_string(),
                     },
                 })?;
@@ -162,6 +170,7 @@ impl SavedSource {
             .await
             .map_err(|error| LinkFailure {
                 kind: Failure::MissingPermission,
+                class: ConnectionErrorClass::MissingPermission,
                 reason: error.message,
             })?;
         Ok(login)
@@ -346,49 +355,130 @@ async fn control_link<F: Future<Output = bool>>(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Type)]
+/// A saved host's status on its three axes (spec 2.4), as the view reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum LinkView {
-    Idle,
-    Connecting,
-    Syncing,
-    Connected {
-        /// Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
-        /// connection's host snapshot.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[specta(optional)]
+    Status {
+        connection: ConnectionView,
+        runtime: HostRuntimeView,
+        freshness: FreshnessView,
+        /// Persistent runtimes (`"tmux"`, `"herdr"`) the live host snapshot
+        /// confirmed running; empty unless freshness is live.
         runtimes: Vec<String>,
-        /// Unix millisecond timestamp when this connection snapshot was observed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[specta(optional)]
-        observed_ms: Option<f64>,
-        /// Why the host's Herdr core cannot be used: it runs a protocol or
-        /// version outside the supported range (ADR 0044). Absent otherwise.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[specta(optional)]
-        herdr_needs_update: Option<String>,
+        survives_logout: KnownView,
+        survives_reboot: KnownView,
     },
-    StateUnavailable {
-        reason: String,
+    /// The saved host was deleted; the stream ends.
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum ConnectionView {
+    Connecting {
+        /// The link is up and the host's current state is being read.
+        syncing: bool,
     },
+    Connected,
     Reconnecting {
         attempt: u32,
         retry_at_ms: f64,
+        reason: String,
+        class: ErrorClassView,
     },
     NeedsAttention {
         reason: String,
         retry_at_ms: Option<f64>,
+        class: ErrorClassView,
     },
     Unreachable {
         since_ms: f64,
         reason: String,
+        class: ErrorClassView,
     },
     Disabled,
-    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum HostRuntimeView {
+    Unchecked,
+    Running {
+        version: Option<String>,
+    },
+    NotRunning,
+    /// tmux is not on the host and Herdr does not run: why, for the row.
+    NotInstalled {
+        reason: String,
+    },
+    NeedsUpdate {
+        version: Option<String>,
+        /// Which runtime, and the range Tauminus supports, when known.
+        reason: Option<String>,
+    },
+    CheckFailed {
+        reason: String,
+    },
+}
+
+/// The eight connection error classes of spec 4.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ErrorClassView {
+    NetworkOrDns,
+    Timeout,
+    Authentication,
+    HostKey,
+    ProxyOrJump,
+    MissingPermission,
+    RuntimeNeedsUpdate,
+    UnsupportedPlatform,
+}
+
+impl From<ConnectionErrorClass> for ErrorClassView {
+    fn from(class: ConnectionErrorClass) -> Self {
+        match class {
+            ConnectionErrorClass::NetworkOrDns => Self::NetworkOrDns,
+            ConnectionErrorClass::Timeout => Self::Timeout,
+            ConnectionErrorClass::Authentication => Self::Authentication,
+            ConnectionErrorClass::HostKey => Self::HostKey,
+            ConnectionErrorClass::ProxyOrJump => Self::ProxyOrJump,
+            ConnectionErrorClass::MissingPermission => Self::MissingPermission,
+            ConnectionErrorClass::RuntimeNeedsUpdate => Self::RuntimeNeedsUpdate,
+            ConnectionErrorClass::UnsupportedPlatform => Self::UnsupportedPlatform,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum KnownView {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl From<Known> for KnownView {
+    fn from(known: Known) -> Self {
+        match known {
+            Known::Yes => Self::Yes,
+            Known::No => Self::No,
+            Known::Unknown => Self::Unknown,
+        }
+    }
 }
 
 #[expect(
@@ -399,61 +489,231 @@ fn milliseconds(value: u64) -> f64 {
     value as f64
 }
 
-impl From<LinkStatus> for LinkView {
-    fn from(status: LinkStatus) -> Self {
-        match status {
-            LinkStatus::Idle => Self::Idle,
-            LinkStatus::Connecting => Self::Connecting,
-            LinkStatus::Syncing => Self::Syncing,
-            LinkStatus::Connected(snapshot) => {
-                let mut runtimes = Vec::new();
-                if matches!(snapshot.herdr, HerdrScan::Running { .. }) {
-                    runtimes.push("herdr".into());
-                }
-                if matches!(snapshot.tmux, TmuxSessionScan::Sessions(_)) {
-                    runtimes.push("tmux".into());
-                }
-                let observed_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .and_then(|d| u64::try_from(d.as_millis()).ok())
-                    .map(milliseconds);
-                let herdr_needs_update = match &snapshot.herdr {
-                    HerdrScan::NeedsUpdate { version } => Some(format!(
-                        "Herdr {version} needs an update. {}",
-                        crate::inventory::HERDR_RANGE
-                    )),
-                    _ => None,
-                };
-                Self::Connected {
-                    runtimes,
-                    observed_ms,
-                    herdr_needs_update,
+/// Folds link statuses into a [`HostStatus`]: connection and runtime come
+/// from each status, freshness from the order they arrive in.
+pub(crate) struct StatusTracker {
+    status: HostStatus,
+}
+
+impl StatusTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            status: HostStatus::connecting(),
+        }
+    }
+
+    /// The view of `link`, with `fresh` the shared record of the host's last
+    /// full state, so a late subscriber reads the same freshness and runtime.
+    pub(crate) fn update(&mut self, link: &LinkStatus, fresh: &Fresh) -> LinkView {
+        let (connection, view) = connection_of(link);
+        self.status.connection = connection;
+        match link {
+            LinkStatus::Connected(snapshot) => self.status.set_runtime(runtime_of(snapshot)),
+            // Connected, but the host's state could not be read: the
+            // connection stays and the runtime axis shows why (spec 2.4-R3).
+            LinkStatus::StateUnavailable(state) => {
+                self.status.set_runtime(HostRuntime::CheckFailed {
+                    reason: state.reason.clone(),
+                });
+            }
+            // Down: the runtime is the last one the host reported.
+            _ => {
+                if let Some(snapshot) = &fresh.snapshot {
+                    self.status.set_runtime(runtime_of(snapshot));
                 }
             }
-            LinkStatus::StateUnavailable(state) => Self::StateUnavailable {
-                reason: state.reason,
-            },
-            LinkStatus::Reconnecting {
-                attempt,
-                retry_at_ms,
-            } => Self::Reconnecting {
-                attempt,
-                retry_at_ms: milliseconds(retry_at_ms),
-            },
-            LinkStatus::NeedsAttention {
-                reason,
-                retry_at_ms,
-            } => Self::NeedsAttention {
-                reason,
-                retry_at_ms: retry_at_ms.map(milliseconds),
-            },
-            LinkStatus::Unreachable { since_ms, reason } => Self::Unreachable {
-                since_ms: milliseconds(since_ms),
-                reason,
-            },
-            LinkStatus::Disabled => Self::Disabled,
         }
+        // Live only while the link holds a fresh full state; otherwise the
+        // time that state was last fresh, the same for every subscriber.
+        self.status.freshness = if matches!(link, LinkStatus::Connected(_)) {
+            Freshness::Live
+        } else {
+            fresh
+                .at_ms
+                .map_or(Freshness::NeverRead, |at_ms| Freshness::Cached { at_ms })
+        };
+        LinkView::Status {
+            connection: view,
+            runtime: runtime_view(
+                &self.status.runtime,
+                match link {
+                    LinkStatus::Connected(snapshot) => Some(snapshot),
+                    LinkStatus::StateUnavailable(_) => None,
+                    _ => fresh.snapshot.as_ref(),
+                },
+            ),
+            freshness: match self.status.freshness {
+                // The link records the read before it publishes it; the clock
+                // stands in only if it has not.
+                Freshness::Live => FreshnessView::Live {
+                    at_ms: milliseconds(fresh.at_ms.unwrap_or_else(now_ms)),
+                },
+                Freshness::Cached { at_ms } => FreshnessView::Cached {
+                    at_ms: milliseconds(at_ms),
+                },
+                Freshness::NeverRead => FreshnessView::NeverRead,
+            },
+            runtimes: match link {
+                LinkStatus::Connected(snapshot) => persistent_runtimes(snapshot),
+                _ => Vec::new(),
+            },
+            survives_logout: self.status.survival.logout.into(),
+            survives_reboot: self.status.survival.reboot.into(),
+        }
+    }
+}
+
+/// The connection axis of a link status, for the domain and for the view.
+fn connection_of(link: &LinkStatus) -> (HostConnection, ConnectionView) {
+    match link {
+        LinkStatus::Idle | LinkStatus::Connecting => (
+            HostConnection::Connecting,
+            ConnectionView::Connecting { syncing: false },
+        ),
+        LinkStatus::Syncing => (
+            HostConnection::Connecting,
+            ConnectionView::Connecting { syncing: true },
+        ),
+        LinkStatus::Connected(_) | LinkStatus::StateUnavailable(_) => {
+            (HostConnection::Connected, ConnectionView::Connected)
+        }
+        LinkStatus::Reconnecting {
+            attempt,
+            retry_at_ms,
+            reason,
+            class,
+        } => (
+            HostConnection::Reconnecting {
+                attempt: *attempt,
+                next_try_ms: *retry_at_ms,
+                reason: *class,
+            },
+            ConnectionView::Reconnecting {
+                attempt: *attempt,
+                retry_at_ms: milliseconds(*retry_at_ms),
+                reason: reason.clone(),
+                class: (*class).into(),
+            },
+        ),
+        LinkStatus::NeedsAttention {
+            reason,
+            retry_at_ms,
+            class,
+        } => (
+            HostConnection::NeedsAttention { reason: *class },
+            ConnectionView::NeedsAttention {
+                reason: reason.clone(),
+                retry_at_ms: retry_at_ms.map(milliseconds),
+                class: (*class).into(),
+            },
+        ),
+        LinkStatus::Unreachable {
+            since_ms,
+            reason,
+            class,
+        } => (
+            HostConnection::Unreachable {
+                since_ms: *since_ms,
+                reason: *class,
+            },
+            ConnectionView::Unreachable {
+                since_ms: milliseconds(*since_ms),
+                reason: reason.clone(),
+                class: (*class).into(),
+            },
+        ),
+        LinkStatus::Disabled => (HostConnection::Disabled, ConnectionView::Disabled),
+    }
+}
+
+/// The runtime axis as the view reads it; `source` is the snapshot it came
+/// from, which names the runtime that needs an update.
+fn runtime_view(runtime: &HostRuntime, source: Option<&Arc<HostSnapshot>>) -> HostRuntimeView {
+    match runtime {
+        HostRuntime::Unchecked => HostRuntimeView::Unchecked,
+        HostRuntime::Running { version } => HostRuntimeView::Running {
+            version: version.clone(),
+        },
+        HostRuntime::NotRunning => HostRuntimeView::NotRunning,
+        HostRuntime::NotInstalled => HostRuntimeView::NotInstalled {
+            reason: "tmux is not installed, or not on the login shell's PATH".to_owned(),
+        },
+        HostRuntime::NeedsUpdate { version } => HostRuntimeView::NeedsUpdate {
+            version: version.clone(),
+            reason: source.and_then(|snapshot| match &snapshot.herdr {
+                HerdrScan::NeedsUpdate { version } => Some(format!(
+                    "Herdr {version} needs an update. {}",
+                    crate::inventory::HERDR_RANGE
+                )),
+                _ => None,
+            }),
+        },
+        HostRuntime::CheckFailed { reason } => HostRuntimeView::CheckFailed {
+            reason: reason.clone(),
+        },
+    }
+}
+
+/// The persistent runtimes a host snapshot shows running.
+fn persistent_runtimes(snapshot: &HostSnapshot) -> Vec<String> {
+    let mut runtimes = Vec::new();
+    if matches!(snapshot.herdr, HerdrScan::Running { .. }) {
+        runtimes.push("herdr".into());
+    }
+    if matches!(snapshot.tmux, TmuxSessionScan::Sessions(_)) {
+        runtimes.push("tmux".into());
+    }
+    runtimes
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// The freshness axis: live, cached at the time the host's state was last
+/// fresh, or never read (spec 2.4-R1, 4.6-R6).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum FreshnessView {
+    /// Read at `at_ms`, and the link still holds that state.
+    Live {
+        at_ms: f64,
+    },
+    Cached {
+        at_ms: f64,
+    },
+    NeverRead,
+}
+
+/// The runtime axis from a full host snapshot.
+fn runtime_of(snapshot: &HostSnapshot) -> HostRuntime {
+    match &snapshot.herdr {
+        HerdrScan::Running { version, .. } => {
+            return HostRuntime::Running {
+                version: Some(version.clone()),
+            };
+        }
+        // A core outside the supported range is told apart from an empty one.
+        HerdrScan::NeedsUpdate { version } => {
+            return HostRuntime::NeedsUpdate {
+                version: Some(version.clone()),
+            };
+        }
+        HerdrScan::Absent => {}
+    }
+    match snapshot.tmux {
+        TmuxSessionScan::Sessions(_) => HostRuntime::Running { version: None },
+        TmuxSessionScan::NotRunning => HostRuntime::NotRunning,
+        // A stopped server is no issue; a missing tmux is one.
+        TmuxSessionScan::NotInstalled => HostRuntime::NotInstalled,
     }
 }
 
@@ -488,12 +748,15 @@ pub(crate) async fn link_status(
         streams.next_id = subscription.checked_add(1).ok_or_else(|| {
             CommandError::new(ErrorCode::Internal, "Link status id space exhausted")
         })?;
-        let mut status = links.links()?.status(&id);
+        let mut link = links.links()?.watch(&id);
         let channel = on_status.clone();
         let task = tauri::async_runtime::spawn(async move {
+            let mut tracker = StatusTracker::new();
             loop {
-                let current = status.borrow_and_update().clone();
-                if on_status.send(current.into()).is_err() || status.changed().await.is_err() {
+                // The status and the fresh state published with it.
+                let (current, fresh) = link.current();
+                let view = tracker.update(&current, &fresh);
+                if on_status.send(view).is_err() || link.changed().await.is_err() {
                     break;
                 }
             }

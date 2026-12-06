@@ -59,7 +59,8 @@ import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
 import type { HostNode } from "./host-tree.ts";
 import { HostTree } from "./HostTree.tsx";
-import { HostLinkStatus, useHostLink } from "./HostLinkStatus.tsx";
+import { HostFixDialog, HostLinkStatus, useHostLink, useHostReconnect } from "./HostLinkStatus.tsx";
+import { type HostStatusView, connectionOf } from "./host-status.ts";
 import {
   type InventorySnapshot,
   discoveryOf,
@@ -193,6 +194,22 @@ export function HostsPanel({
     });
   };
   const [projectDialog, setProjectDialog] = useState<ProjectDialogMode>();
+  const [fixing, setFixing] = useState<{ host: HostView; status: HostStatusView }>();
+  // The dialog follows the host's status while it is open.
+  const fixingLink = useHostLink(shell.hostLinks, fixing?.host.id);
+  const fixingStatus = fixingLink?.kind === "status" ? fixingLink : fixing?.status;
+  // Open in Host tools shows the host's live status above its settings.
+  const editingLink = useHostLink(
+    shell.hostLinks,
+    editing?.kind === "host" ? editing.host?.id : undefined,
+  );
+  const hostReconnect = useHostReconnect(shell.hostLinks);
+  const reconnectHost = (host: HostView) =>
+    hostReconnect
+      .reconnect(host.id)
+      .catch((error: unknown) =>
+        store.notify(`Could not reconnect ${host.label}: ${messageOf(error)}`),
+      );
   const [herdrAttach, setHerdrAttach] = useState<{
     session: SessionRef;
     project: ProjectView | undefined;
@@ -252,6 +269,8 @@ export function HostsPanel({
   const [adding, setAdding] = useState(false);
   // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
   const [checking, setChecking] = useState<HostView>();
+  // A host whose changed key is verified: its Check dialog connects at once.
+  const [verifying, setVerifying] = useState<HostView>();
   useEffect(() => {
     if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
     addFromRail.current = true;
@@ -537,6 +556,12 @@ export function HostsPanel({
     const address = user ? `${user}@${view.address}` : view.address;
     entries.push(
       { label: "Reconnect", icon: <RemoteMark />, reason: NEEDS_HOST_LINK },
+      {
+        label: "Connection details…",
+        ...(link?.kind === "status"
+          ? { run: () => setFixing({ host: view, status: link }) }
+          : { reason: "The connection status is not known yet" }),
+      },
       rescanEntry(view, link),
       { label: "Copy address", icon: <Copy />, run: () => shell.copyText(address) },
       "sep",
@@ -553,13 +578,13 @@ export function HostsPanel({
         },
       },
       {
-        label: link?.kind === "disabled" ? "Enable host" : "Disable host",
+        label: connectionOf(link)?.kind === "disabled" ? "Enable host" : "Disable host",
         icon: <Power />,
         ...(shell.hostLinks && view.protocol === "ssh"
           ? {
               run: () => {
                 void shell.hostLinks
-                  ?.disable(view.id, link?.kind !== "disabled")
+                  ?.disable(view.id, connectionOf(link)?.kind !== "disabled")
                   .catch((error: unknown) =>
                     store.notify(`Could not change ${view.label}: ${messageOf(error)}`),
                   );
@@ -576,7 +601,7 @@ export function HostsPanel({
       "sep",
       {
         label: "Connect",
-        ...(link?.kind === "disabled"
+        ...(connectionOf(link)?.kind === "disabled"
           ? { reason: "This host is disabled" }
           : { run: () => onConnect(view) }),
       },
@@ -587,7 +612,7 @@ export function HostsPanel({
     if (view.protocol !== "telnet") {
       entries.push({
         label: "Check environment…",
-        ...(link?.kind === "disabled"
+        ...(connectionOf(link)?.kind === "disabled"
           ? { reason: "This host is disabled" }
           : { run: () => setChecking(view) }),
       });
@@ -782,7 +807,14 @@ export function HostsPanel({
             <HostLinkStatus
               client={shell.hostLinks}
               id={host.saved.id}
+              name={host.label}
               descriptionId={descriptionId}
+              onReconnect={() => {
+                if (host.saved) void reconnectHost(host.saved);
+              }}
+              onNeedsAttention={(status) => {
+                if (host.saved) setFixing({ host: host.saved, status });
+              }}
             />
           ) : undefined
         }
@@ -890,6 +922,17 @@ export function HostsPanel({
           )}
         </div>
       </div>
+      {fixing && fixingStatus && (
+        <HostFixDialog
+          name={fixing.host.label}
+          status={fixingStatus}
+          onReconnect={() => hostReconnect.reconnect(fixing.host.id)}
+          onVerifyIdentity={() => setVerifying(fixing.host)}
+          onEditHost={() => setEditing({ kind: "host", host: fixing.host })}
+          onClose={() => setFixing(undefined)}
+        />
+      )}
+      {hostReconnect.prompt}
       {removing && (
         <RemoveProjectDialog
           shell={shell}
@@ -962,6 +1005,7 @@ export function HostsPanel({
           identities={identities}
           {...(snippets ? { snippets } : {})}
           {...(highlightSets ? { highlightSets } : {})}
+          status={editingLink?.kind === "status" ? editingLink : undefined}
           onClose={() => setEditing(undefined)}
         />
       )}
@@ -972,6 +1016,21 @@ export function HostsPanel({
           identities={identities}
           host={checking}
           onClose={() => setChecking(undefined)}
+        />
+      )}
+      {verifying && (
+        <AddHostDialog
+          shell={shell}
+          identities={identities}
+          host={verifying}
+          verifyNow
+          // The host-key failure is not retried by itself: once the person
+          // accepted the key and the check passed, the host's own link
+          // connects again, and its panes with it. Cancel leaves it waiting.
+          onVerified={() => {
+            hostReconnect.reconnect(verifying.id).catch(() => {});
+          }}
+          onClose={() => setVerifying(undefined)}
         />
       )}
     </aside>

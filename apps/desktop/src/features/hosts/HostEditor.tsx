@@ -19,6 +19,8 @@ import type {
 import { ForwardFields } from "@/features/forwards/ForwardFields.tsx";
 import { ruleRow, rulesToSave } from "@/features/forwards/rules.ts";
 
+import { HostStatusDetails } from "./HostLinkStatus.tsx";
+import type { HostStatusView } from "./host-status.ts";
 import { type HostsStore, messageOf } from "./hosts-store.ts";
 
 /** A saved host to edit, or a group, new or saved. Hosts are added by Add host. */
@@ -228,6 +230,7 @@ export function EditorDialog({
   identities = NO_IDENTITIES,
   snippets,
   highlightSets,
+  status,
   onClose,
 }: {
   store: HostsStore;
@@ -237,6 +240,8 @@ export function EditorDialog({
   snippets?: readonly SnippetView[];
   /** Highlight sets to attach; without them the choice is not shown or saved. */
   highlightSets?: readonly TriggerSetView[];
+  /** The saved host's live status, shown above its settings. */
+  status?: HostStatusView | undefined;
   onClose: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -259,6 +264,7 @@ export function EditorDialog({
           identities={identities}
           snippets={snippets}
           highlightSets={highlightSets}
+          status={status}
           titleId={titleId}
           onDone={onClose}
         />
@@ -282,6 +288,7 @@ function HostForm({
   identities,
   snippets,
   highlightSets,
+  status,
   titleId,
   onDone,
 }: {
@@ -290,6 +297,7 @@ function HostForm({
   identities: readonly IdentityView[];
   snippets: readonly SnippetView[] | undefined;
   highlightSets: readonly TriggerSetView[] | undefined;
+  status: HostStatusView | undefined;
   titleId: string;
   onDone: () => void;
 }) {
@@ -376,6 +384,11 @@ function HostForm({
       onCancel={onDone}
       onDelete={() => store.deleteHost(host.id).then(onDone)}
     >
+      {host && status && (
+        <div className="mb-3 rounded border border-line p-2">
+          <HostStatusDetails status={status} />
+        </div>
+      )}
       <Field label="Name">
         <input
           required

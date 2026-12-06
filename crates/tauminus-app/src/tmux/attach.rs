@@ -85,6 +85,17 @@ pub struct Attached {
     /// For a Herdr terminal: its name and space, from the record the check
     /// verified. None for a tmux session.
     pub origin: Option<HerdrOrigin>,
+    /// The session may mark where its first screen is complete
+    /// ([`TerminalEvent::Drawn`]). A client that cannot say it (tmux before
+    /// 3.2 on a PTY, a Herdr client) marks nothing. Even when true the mark
+    /// may never come: tmux writes no synchronized-output marks to a client
+    /// whose terminal-overrides take `Sync` away, and nothing on the stream
+    /// tells that apart from a slow redraw. A pane waiting for a fresh screen
+    /// keeps its cached screen and its lock until the mark. Without a mark to
+    /// wait for, the cached screen goes to the scrollback before the attach's
+    /// output, which holds only the client's own (the login's is dropped),
+    /// and input stays locked until the person takes it over that screen.
+    pub first_screen_mark: bool,
 }
 
 /// A Herdr terminal's name and the space its label names, as its verified
@@ -556,7 +567,7 @@ impl TmuxSessions {
             created_seconds: probe.created,
         };
         let utf8 = login.target.session.encoding == Encoding::Utf8;
-        let attached = |how| Attached {
+        let attached = |how, first_screen_mark| Attached {
             key: request.key.clone(),
             witness: probe.created,
             how,
@@ -578,6 +589,7 @@ impl TmuxSessions {
                 })
                 .collect(),
             origin: None,
+            first_screen_mark,
         };
         // Control mode when the session allows it, an agent's session too: each pane
         // a control client shows is a stream of its own, bound to that pane, so
@@ -605,7 +617,7 @@ impl TmuxSessions {
             {
                 Ok(opened) => {
                     self.set_server(opened.control, request.key.clone());
-                    return Ok(attached(AttachedHow::Control(opened)));
+                    return Ok(attached(AttachedHow::Control(opened), true));
                 }
                 // A window was split, or tmux changed its mind about the
                 // version, between the probe and the attach: the session
@@ -615,11 +627,14 @@ impl TmuxSessions {
             }
         }
         let nonce = attach_nonce();
+        // tmux 3.2 and later mark where the client's redraw ends.
+        let sync = probe.version.is_some_and(|v| v >= TmuxVersion::MIN);
         let command = verified_tmux_attach(
             &identity,
             Attach::Pty {
                 utf8,
                 nonce: &nonce,
+                sync,
                 agent: request.agent,
             },
         )
@@ -634,10 +649,12 @@ impl TmuxSessions {
         let stream = tokio::time::timeout(ANSWER, connection.open_shell(request.size, &options))
             .await
             .map_err(|_| TmuxError::CheckFailed("The host did not answer.".into()))??;
-        let stream = confirm_client(
+        let (stream, marked) = confirm_client(
             stream,
             &attach_acknowledgement(&nonce),
             &attach_refusal(&nonce),
+            Some(&attach_start(&nonce)),
+            sync,
         )
         .await?;
         let session = self.sessions.attach(
@@ -654,7 +671,7 @@ impl TmuxSessions {
                 tmux_client: true,
             },
         );
-        Ok(attached(AttachedHow::Pty(session)))
+        Ok(attached(AttachedHow::Pty(session), marked))
     }
 }
 
@@ -716,6 +733,18 @@ impl Drop for Unconfirmed {
 /// is found. Confirmed, everything but the marker goes on to the view in
 /// order; refused, or failed, none of it is shown.
 ///
+/// `start` is the marker the outer shell writes right before it runs tmux.
+/// Once it came, only tmux's own output goes on to the view: what the login
+/// printed before it (a banner, a shell's startup output) is not the
+/// session, and is dropped, as a Herdr client's is. The start marker is not
+/// shown. With `sync`, a client that has the `sync` feature, the stream also
+/// marks its first screen ([`TerminalEvent::Drawn`]) right where tmux ends
+/// its redraw ([`RedrawEnd`]), which may be before or after the
+/// acknowledgement; only what follows the start is searched, so a banner's
+/// own synchronized pair is nothing. Gives whether the stream marks its
+/// first screen: not without `sync` (an older tmux says nowhere where its
+/// redraw ends), nor when no start came before the acknowledgement.
+///
 /// # Errors
 /// [`Change::Mismatch`] for the refusal, [`TmuxError::AttachUnavailable`] for
 /// a stream that ends, stays silent, runs out of time or bytes, or floods.
@@ -723,7 +752,9 @@ pub(super) async fn confirm_client(
     stream: TerminalStream,
     acknowledgement: &[u8],
     refusal: &[u8],
-) -> Result<TerminalStream, TmuxError> {
+    start: Option<&[u8]>,
+    sync: bool,
+) -> Result<(TerminalStream, bool), TmuxError> {
     let TerminalStream {
         input,
         mut events,
@@ -767,6 +798,8 @@ pub(super) async fn confirm_client(
                     ));
                 }
             }
+            // Not sent before the acknowledgement; the client's own is below.
+            Some(TerminalEvent::Drawn) => {}
             // The link dropped, which is not the person cancelling.
             Some(TerminalEvent::Lost) => {
                 return Err(TmuxError::CheckFailed(
@@ -782,33 +815,126 @@ pub(super) async fn confirm_client(
         }
     }
     // Decided: what came before the acknowledgement and what followed it go
-    // on to the view, the acknowledgement itself not.
+    // on to the view, the acknowledgement itself not. tmux's output begins
+    // at the start marker: what the login printed before it is not shown,
+    // nor the marker, and only from there on is a redraw's end looked for.
     let after = greeting_end + marker.len();
-    let mut shown = held[..greeting_end].to_vec();
+    let started =
+        start.and_then(|start| find(&held[..greeting_end], start).map(|at| at + start.len()));
+    let mut shown = match started {
+        Some(end) => held[end..greeting_end].to_vec(),
+        None => held[..greeting_end].to_vec(),
+    };
     shown.extend_from_slice(&held[after..]);
+    let scoped = sync && started.is_some();
     let mut guard = guard;
     let terminator = guard.0.take();
     let (forward, relayed) = mpsc::channel(64);
     tokio::spawn(async move {
-        if !shown.is_empty() && forward.send(TerminalEvent::Output(shown)).await.is_err() {
+        let mut redraw = scoped.then(RedrawEnd::default);
+        if !shown.is_empty() && !relay(&forward, &mut redraw, shown).await {
             return;
         }
         while let Some(event) = events.recv().await {
-            if forward.send(event).await.is_err() {
+            let sent = match event {
+                TerminalEvent::Output(bytes) => relay(&forward, &mut redraw, bytes).await,
+                other => forward.send(other).await.is_ok(),
+            };
+            if !sent {
                 return;
             }
         }
     });
-    Ok(TerminalStream {
-        input,
-        events: relayed,
-        terminator: terminator.unwrap_or_else(|| Box::new(NoTerminator)),
-    })
+    Ok((
+        TerminalStream {
+            input,
+            events: relayed,
+            terminator: terminator.unwrap_or_else(|| Box::new(NoTerminator)),
+        },
+        scoped,
+    ))
 }
 
 /// Where `needle` first occurs in `haystack`. O(n m).
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Synchronized-output starts and ends, in both forms tmux has written: a
+/// DCS (`ESC P = 1 s ESC \`, tmux 3.2 and 3.3) and mode 2026.
+const SYNC_STARTS: [&[u8]; 2] = [b"\x1bP=1s\x1b\\", b"\x1b[?2026h"];
+const SYNC_ENDS: [&[u8]; 2] = [b"\x1bP=2s\x1b\\", b"\x1b[?2026l"];
+const SYNC_LONGEST: usize = 8;
+
+/// Finds where tmux's own client ends the redraw it draws on attach: the
+/// first synchronized-output end after a start. tmux brackets a client's
+/// full redraw with them once the client has the `sync` feature, starts that
+/// redraw only once what it queued before has gone out, and writes no pane
+/// update to a client whose redraw is pending. So the first end is that of
+/// the first screen, in the terminal's own byte order, wherever the
+/// acknowledgement falls. Each chunk is searched with the tail of the last,
+/// so a mark split across chunks is found. O(n) per chunk.
+#[derive(Default)]
+pub(super) struct RedrawEnd {
+    started: bool,
+    tail: Vec<u8>,
+}
+
+impl RedrawEnd {
+    /// Feeds the next chunk: the offset in it right after the redraw's end,
+    /// once it is there.
+    pub(super) fn feed(&mut self, chunk: &[u8]) -> Option<usize> {
+        let mut seen = std::mem::take(&mut self.tail);
+        let skip = seen.len();
+        seen.extend_from_slice(chunk);
+        let mut from = 0;
+        if !self.started
+            && let Some((at, len)) = first_of(&seen, &SYNC_STARTS)
+        {
+            self.started = true;
+            from = at + len;
+        }
+        if self.started
+            && let Some((at, len)) = first_of(&seen[from..], &SYNC_ENDS)
+        {
+            return Some((from + at + len).saturating_sub(skip));
+        }
+        let keep = seen.len().saturating_sub(SYNC_LONGEST - 1);
+        self.tail = seen.split_off(keep);
+        None
+    }
+}
+
+/// The first of `needles` in `haystack`: where, and its length.
+fn first_of(haystack: &[u8], needles: &[&[u8]]) -> Option<(usize, usize)> {
+    needles
+        .iter()
+        .filter_map(|needle| find(haystack, needle).map(|at| (at, needle.len())))
+        .min()
+}
+
+/// Sends `bytes` on, and the first screen's mark right after the redraw's
+/// end when it is in them. `false` once the view is gone.
+async fn relay(
+    forward: &mpsc::Sender<TerminalEvent>,
+    redraw: &mut Option<RedrawEnd>,
+    bytes: Vec<u8>,
+) -> bool {
+    let Some(end) = redraw.as_mut().and_then(|r| r.feed(&bytes)) else {
+        return forward.send(TerminalEvent::Output(bytes)).await.is_ok();
+    };
+    *redraw = None;
+    let (screen, rest) = bytes.split_at(end);
+    forward
+        .send(TerminalEvent::Output(screen.to_vec()))
+        .await
+        .is_ok()
+        && forward.send(TerminalEvent::Drawn).await.is_ok()
+        && (rest.is_empty()
+            || forward
+                .send(TerminalEvent::Output(rest.to_vec()))
+                .await
+                .is_ok())
 }
 
 /// A nonce for one attach: 128 bits from the process's randomly keyed

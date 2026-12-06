@@ -298,6 +298,8 @@ impl TmuxSessions {
             session_cli: None,
             launches: Vec::new(),
             origin: Some(origin),
+            // A Herdr client says nowhere where its first screen ends.
+            first_screen_mark: false,
         })
     }
 }
@@ -411,6 +413,8 @@ where
             biased;
             event = events.recv() => match event {
                 Some(TerminalEvent::Output(bytes)) => hold(&mut held, &bytes)?,
+                // A raw PTY writes no first-screen mark.
+                Some(TerminalEvent::Drawn) => {}
                 Some(TerminalEvent::Lost) => return Err(lost()),
                 Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => {
                     return Err(step2(&client_error(&held)));
@@ -428,6 +432,8 @@ where
             biased;
             event = events.recv() => match event {
                 Some(TerminalEvent::Output(bytes)) => hold(&mut held, &bytes)?,
+                // A raw PTY writes no first-screen mark.
+                Some(TerminalEvent::Drawn) => {}
                 Some(TerminalEvent::Lost) => return Err(lost()),
                 Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => {
                     return Err(ended_after_attach());
@@ -443,6 +449,7 @@ where
     loop {
         match events.try_recv() {
             Ok(TerminalEvent::Output(bytes)) => hold(&mut held, &bytes)?,
+            Ok(TerminalEvent::Drawn) => {}
             Ok(TerminalEvent::Lost) => return Err(lost()),
             Ok(TerminalEvent::Exited { .. } | TerminalEvent::Closed)
             | Err(TryRecvError::Disconnected) => return Err(ended_after_attach()),
@@ -495,6 +502,7 @@ async fn pass_gate(
             biased;
             event = events.recv() => match event {
                 Some(TerminalEvent::Output(bytes)) => hold(held, &bytes)?,
+                Some(TerminalEvent::Drawn) => {}
                 Some(TerminalEvent::Lost) => return Err(lost()),
                 Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => {
                     return Err(step2(&client_error(held)));

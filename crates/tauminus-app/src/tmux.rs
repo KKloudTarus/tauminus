@@ -44,7 +44,8 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::connections::{DialPermit, Login};
 use crate::host_access::{
-    Attach, Guarded, SshHosts, attach_acknowledgement, attach_refusal, verified_tmux_attach,
+    Attach, Guarded, SshHosts, attach_acknowledgement, attach_refusal, attach_start,
+    verified_tmux_attach,
 };
 use crate::host_links::TmuxSessionIdentity;
 #[cfg(test)]
@@ -138,7 +139,7 @@ pub enum TmuxError {
     Refused(String),
     #[error("the tmux session ended")]
     Ended,
-    #[error("tmux did not start on the host: is it installed, and on the login shell's PATH?")]
+    #[error("the tmux client ended while the session was set up")]
     NotStarted,
     #[error("no such tmux pane")]
     NoSuchPane,
@@ -1050,6 +1051,10 @@ impl TmuxSessions {
         state.phase = Phase::Capturing;
         state.confirmed = false;
         state.behind = false;
+        // Output before the capture is in the screen it reads: the showing's
+        // first chunk is that screen.
+        state.queue.clear();
+        state.bytes = 0;
         state.epoch += 1;
         Ok((state.epoch, state.life.generation))
     }
@@ -1888,6 +1893,8 @@ impl Reader {
                         }
                     }
                     Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => break (None, false),
+                    // A control channel draws no screen of its own.
+                    Some(TerminalEvent::Drawn) => {}
                     Some(TerminalEvent::Lost) => break (None, true),
                 },
                 request = requests.recv() => match request {
@@ -2421,6 +2428,9 @@ async fn forward(
     window: WindowId,
     epoch: u64,
 ) {
+    // The showing's first chunk is the screen its capture read: the view is
+    // told right after it, once.
+    let mut drawn = false;
     loop {
         let (chunk, resume, ended) = {
             let mut state = lock(&pane.state);
@@ -2471,6 +2481,12 @@ async fn forward(
         if let Some(chunk) = chunk {
             if events.send(TerminalEvent::Output(chunk)).await.is_err() {
                 return;
+            }
+            if !drawn {
+                drawn = true;
+                if events.send(TerminalEvent::Drawn).await.is_err() {
+                    return;
+                }
             }
             continue;
         }

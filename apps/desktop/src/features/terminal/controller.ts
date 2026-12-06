@@ -14,11 +14,13 @@ import { SerializeAddon } from "@xterm/addon-serialize";
 import { snapshot } from "@/features/recording/snapshot.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
+import { connectionOf } from "@/features/hosts/host-status.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AnswerSpec,
   type ClipboardAccess,
   type ClipboardGateClient,
+  type ErrorClassView,
   type ErrorCode,
   type GridSize,
   type HostLinkClient,
@@ -159,6 +161,8 @@ export type TerminalStatus =
       kind: "failed";
       message: string;
       code: ErrorCode | undefined;
+      /** For a failed connect, its class of spec 4.3 as the backend named it. */
+      errorClass?: ErrorClassView;
       /** The screen holds the lost session's work. */
       afterLoss?: boolean;
       /**
@@ -215,7 +219,7 @@ function withOrigin<T extends { session?: string; space?: string }>(
 
 /** A link on which a session can attach: SSH is up, with or without the host state. */
 function linkIsUp(link: LinkView | undefined): boolean {
-  return link?.kind === "connected" || link?.kind === "stateUnavailable";
+  return connectionOf(link)?.kind === "connected";
 }
 
 /**
@@ -229,6 +233,18 @@ function linkIsUp(link: LinkView | undefined): boolean {
  * Output bytes go from the session channel straight into xterm.js. Only the
  * coarse status is observable state.
  */
+/**
+ * Ends a stream's escape and link, leaves the alternate screen, and turns
+ * off the modes a session sets: soft reset (margins, origin, insert mode),
+ * mouse reports, application cursor keys and bracketed paste.
+ */
+function plainModes(terminal: Terminal): string {
+  // Leaving the alternate screen also restores the cursor saved on
+  // entering it; on the normal screen that would jump to the top.
+  const alternate = terminal.buffer.active.type === "alternate" ? "\u001b[?1049l" : "";
+  return `\u0018\u001b]8;;\u0007${alternate}\u001b[!p\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1l\u001b[?2004l`;
+}
+
 export class TerminalController {
   readonly terminal: Terminal;
   /** What the session opens: the runtime spec of a created session once it is attached. */
@@ -298,6 +314,53 @@ export class TerminalController {
   #openingAbort: AbortController | undefined;
   /** The open in progress follows a lost session, whose screen stays. */
   #afterLoss = false;
+  /**
+   * The screen is a cached one: input stays locked until a session sends a
+   * fresh screen, even once it is attached again (spec 4.6-R7).
+   */
+  #staleScreen = false;
+  /** Bytes of the current session given to xterm, and those it parsed. */
+  #sessionWritten = 0;
+  #sessionParsed = 0;
+  /**
+   * Where the current session's first screen ends: the bytes written before
+   * the backend's mark that it was complete. `undefined` before the mark.
+   */
+  #drawnAt: number | undefined;
+  /** xterm has applied the current session's first screen. */
+  #screenDrawn = false;
+  /**
+   * The current attach is a client on a PTY (tmux's own, or Herdr's). One
+   * that cannot mark its first screen (`#unmarked`: tmux before 3.2, a Herdr
+   * client) gives no boundary to wait for, so the cached screen is not kept
+   * on show for it: it goes to the scrollback before the attach's output,
+   * and the pane opens on the live screen alone.
+   */
+  #ptyAttach = false;
+  #unmarked = false;
+  /**
+   * The output of an attach that opens over a cached screen, held until the
+   * attach resolves and says whether it marks its first screen: only then is
+   * it known whether the cached screen stays on show or goes first.
+   */
+  #held: Uint8Array[] | undefined;
+  /** The next attach sets the cached screen aside, as the person asked. */
+  #setAsideCache = false;
+  /**
+   * This attach moved the cached screen to the scrollback before its own
+   * output: the screen holds only what the attach drew (the backend drops
+   * what a login printed before the client ran).
+   */
+  #cacheAside = false;
+  /**
+   * Moves the cached screen aside once xterm has parsed every byte of the
+   * streams before this attach. Old output may still wait in the output
+   * lane: a reset written before it would leave that output on the screen
+   * the person takes input over.
+   */
+  #asidePending: (() => void) | undefined;
+  /** When the screen was cached, for the Cached bar. */
+  #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
@@ -545,10 +608,15 @@ export class TerminalController {
       },
       (bytes) => {
         const first = this.#outputEpochs[0];
+        if (first?.epoch === this.#openEpoch) {
+          this.#sessionParsed += bytes;
+          this.#checkDrawn();
+        }
         if (first) {
           first.bytes -= bytes;
           if (!first.bytes) this.#outputEpochs.shift();
         }
+        if (this.#asidePending && this.#onlyCurrentOutput()) this.#asidePending();
         this.#parsedBytes += bytes;
         const ready = this.#acks.add(bytes);
         if (ready > 0) {
@@ -791,7 +859,8 @@ export class TerminalController {
    * and never `new-session`. The host is asked first, so a server that
    * restarted shows its error, with New session, and not a stale screen.
    * Only a link seen down since the pane was cached counts, or a reconnect
-   * the user asked for.
+   * the user asked for. Input stays locked until the session sends a fresh
+   * screen (spec 4.6-R7).
    */
   #linkChanged(link: LinkView): void {
     const spec = this.#spec;
@@ -805,12 +874,145 @@ export class TerminalController {
       this.#reattach?.();
       return;
     }
-    // The screen is the user's work: it stays, as after any lost connection.
+    // The screen is the user's work: it stays, as after any lost connection,
+    // and so do the Cached bar and the lock until the fresh screen is in.
     this.#afterLoss = true;
     // A Herdr session runs no Herdr command by itself: it waits.
     if (isHerdr(spec)) this.#setSpec({ ...spec, waiting: true });
-    this.#setStatus({ kind: "starting" });
     this.#open();
+  }
+
+  /**
+   * Keeps input locked until this pane's session has sent a fresh screen:
+   * for a pane that takes the place of a cached one, whose keys must not
+   * reach the session before it shows what is there (spec 4.6-R7).
+   */
+  lockUntilFreshScreen(): void {
+    this.#staleScreen = true;
+    this.terminal.options.disableStdin = this.#inputLocked();
+  }
+
+  /** Input waits for this pane's session to send a fresh screen. */
+  get awaitingFreshScreen(): boolean {
+    return this.#staleScreen;
+  }
+
+  /** The current session's first screen is in once xterm parsed up to its mark. */
+  #checkDrawn(): void {
+    if (this.#screenDrawn || this.#drawnAt === undefined) return;
+    if (this.#sessionParsed < this.#drawnAt) return;
+    this.#screenDrawn = true;
+    this.#maybeFresh();
+  }
+
+  /**
+   * A stale screen counts as fresh once the open after it resolved and xterm
+   * applied that session's first screen up to the backend's mark. The pane's
+   * own session is the authority for its screen: the host's inventory may
+   * still be cached or unreadable, which its row says, and that keeps no
+   * keys from a pane that shows what is there. What the session prints after
+   * the mark does not matter.
+   */
+  #maybeFresh(): void {
+    if (!this.#staleScreen || !this.#session || !this.#screenDrawn) return;
+    this.#screenFresh();
+  }
+
+  /**
+   * The attach is live on a PTY and its first screen's mark has not come:
+   * the person may set the cached screen aside and attach again, to the live
+   * screen alone. Input never opens over the cached screen without the mark.
+   */
+  get canShowLive(): boolean {
+    return (
+      !this.#disposed &&
+      this.#staleScreen &&
+      this.#ptyAttach &&
+      !this.#cacheAside &&
+      this.#session !== undefined &&
+      !this.#opening
+    );
+  }
+
+  /**
+   * The cached screen is in the scrollback and the screen shows this
+   * attach's output, read only: input opens on its first screen's mark and
+   * on nothing else. `"unmarked"` for a client that has no mark (tmux before
+   * 3.2 on a PTY, a Herdr client), whose screen is never known complete, so
+   * input stays locked; `"marked"` while a marked attach's mark is awaited.
+   */
+  get liveReadOnly(): "marked" | "unmarked" | undefined {
+    if (
+      this.#disposed ||
+      !this.#staleScreen ||
+      !this.#cacheAside ||
+      this.#session === undefined ||
+      this.#opening
+    )
+      return undefined;
+    return this.#unmarked ? "unmarked" : "marked";
+  }
+
+  /** Every byte xterm still has to parse is the current attach's. */
+  #onlyCurrentOutput(): boolean {
+    return this.#outputEpochs.every((queued) => queued.epoch === this.#openEpoch);
+  }
+
+  /**
+   * Attaches the session again with the cached screen moved to the
+   * scrollback first, so all the pane shows is what the new attach draws.
+   */
+  showLive(): void {
+    if (!this.canShowLive) return;
+    const session = this.#session;
+    this.#session = undefined;
+    // The new attach waits for this one's close, as a replacement does.
+    this.#openGate = session?.close().catch(ignoreEndedSession);
+    this.#setAsideCache = true;
+    this.#open();
+    // The bar's button goes; keys wait here, locked, for the new attach.
+    this.focus();
+  }
+
+  /**
+   * Moves the cached screen into the scrollback, where it stays readable,
+   * and leaves an empty screen for the live one. Old output parsed after
+   * the loss may have entered the alternate screen, set scroll margins or
+   * turned modes on again: the normal screen with its full height is
+   * restored first, or line feeds would scroll only a region of it and
+   * leave old rows on the screen.
+   */
+  #setCacheAside(): void {
+    const rows = this.terminal.rows;
+    this.terminal.write(
+      `${plainModes(this.terminal)}\u001b[r\u001b[${rows};1H${"\n".repeat(rows)}\u001b[H`,
+    );
+  }
+
+  /** Shows the Cached bar again over the stale screen, or brings it up to date. */
+  #showCached(): void {
+    if (this.#status.kind === "cached") {
+      // A new status, so the view draws the bar again with Show live screen.
+      this.#setStatus({ ...this.#status });
+      return;
+    }
+    this.#setStatus({
+      kind: "cached",
+      since: this.#cachedSince ?? Date.now(),
+      link: this.#link,
+      error: this.#linkError,
+    });
+  }
+
+  #screenFresh(): void {
+    if (this.#disposed || !this.#staleScreen || !this.#session) return;
+    this.#staleScreen = false;
+    if (this.#status.kind === "cached") {
+      this.#setStatus({ kind: "running" });
+    } else {
+      this.terminal.options.disableStdin = this.#inputLocked();
+      this.#notify();
+    }
   }
 
   /**
@@ -824,6 +1026,8 @@ export class TerminalController {
     if (this.#status.kind !== "failed" || this.#status.waiting !== true) return;
     if (spec.kind !== "runtime") return;
     this.#setSpec({ ...(origin ? withOrigin(spec, origin) : spec), waiting: false });
+    // The cached screen stays locked: a Herdr client marks no first screen,
+    // so once attached the Cached bar asks the person to take input.
     this.retry();
   }
 
@@ -888,6 +1092,8 @@ export class TerminalController {
   #attached(info: RuntimeAttached): void {
     if (this.#disposed) return;
     this.#controlPane = info.path === "control";
+    this.#ptyAttach = info.path === "pty";
+    this.#unmarked = info.path === "pty" && !info.firstScreenMark;
     const spec = this.#spec;
     if (spec.kind === "runtime-new") {
       this.#setSpec({
@@ -948,7 +1154,7 @@ export class TerminalController {
   }
 
   #inputLocked(): boolean {
-    return this.#afterLoss || this.#status.kind === "cached";
+    return this.#afterLoss || this.#staleScreen || this.#status.kind === "cached";
   }
 
   /** Hears what the user types here, for broadcast input. */
@@ -1564,6 +1770,11 @@ export class TerminalController {
 
   get status(): TerminalStatus {
     return this.#status;
+  }
+
+  /** The saved host's link status once this pane watches it: the source of host state. */
+  get hostLink(): LinkView | undefined {
+    return this.#link;
   }
 
   /** The backend's id for the session running now, if one is. */
@@ -2203,6 +2414,17 @@ export class TerminalController {
     // The backend counts output per session, from its first byte, which
     // may be parsed before `open` returns.
     this.#parsedBytes = 0;
+    // The new session's first screen is its own to mark.
+    this.#sessionWritten = 0;
+    this.#sessionParsed = 0;
+    this.#drawnAt = undefined;
+    this.#screenDrawn = false;
+    this.#ptyAttach = false;
+    this.#unmarked = false;
+    this.#cacheAside = false;
+    this.#asidePending = undefined;
+    // Over a cached screen, this attach's output waits for its answer.
+    this.#held = this.#staleScreen ? [] : undefined;
     // A pane that took the place of another waits for that one's session to
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
@@ -2262,6 +2484,10 @@ export class TerminalController {
           return opened.close().catch(ignoreEndedSession);
         }
         this.#opening = false;
+        const held = this.#held ?? [];
+        this.#held = undefined;
+        const setAside = this.#setAsideCache;
+        this.#setAsideCache = false;
         if (ended) {
           this.#startupClipboard = [];
           this.#startupClipboardBytes = 0;
@@ -2286,7 +2512,36 @@ export class TerminalController {
           this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
           this.#afterLoss = false;
         }
-        this.#setStatus({ kind: "running" });
+        if (this.#staleScreen && this.#ptyAttach && (this.#unmarked || setAside)) {
+          // Attached again by a client with no first screen to wait for, or
+          // the person set the cached screen aside: it goes to the
+          // scrollback, and the screen shows the session's own output alone.
+          // Input stays locked until the mark, which a client with none
+          // never sends. The output stays held until the streams before this
+          // one are parsed, so none of theirs lands after the cached screen
+          // went.
+          this.#cacheAside = true;
+          this.#held = held;
+          this.#asidePending = () => {
+            this.#asidePending = undefined;
+            if (!current()) return;
+            const waiting = this.#held ?? [];
+            this.#held = undefined;
+            this.#setCacheAside();
+            for (const data of waiting) this.#write(data);
+          };
+          this.#showCached();
+          if (this.#onlyCurrentOutput()) this.#asidePending();
+        } else if (this.#staleScreen) {
+          // Attached again: the Cached bar and the lock stay until the
+          // session's own screen is in.
+          for (const data of held) this.#write(data);
+          if (this.#status.kind !== "cached") this.#setStatus({ kind: "running" });
+          else this.#showCached();
+          this.#maybeFresh();
+        } else {
+          this.#setStatus({ kind: "running" });
+        }
         this.#flushAcknowledgements();
         // The grid may have changed while the session was opening.
         this.#resizeSession();
@@ -2296,6 +2551,8 @@ export class TerminalController {
         release();
         if (!current()) return undefined;
         this.#opening = false;
+        this.#held = undefined;
+        this.#setAsideCache = false;
         this.#startupClipboard = [];
         this.#startupClipboardBytes = 0;
         this.#coalescedClipboard = 0;
@@ -2303,11 +2560,13 @@ export class TerminalController {
         // Questions the connect left unanswered no longer matter.
         for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);
         const code = error instanceof SessionCommandError ? error.code : undefined;
+        const errorClass = error instanceof SessionCommandError ? error.errorClass : undefined;
         const message = errorMessage(error);
         this.#setStatus({
           kind: "failed",
           message,
           code,
+          ...(errorClass ? { errorClass } : {}),
           ...(error instanceof RestoreFolderError || code === "folder_unavailable"
             ? { projectFolder: true }
             : {}),
@@ -2319,13 +2578,7 @@ export class TerminalController {
 
   /** Keep the screen and close terminal modes and pending work from the old stream. */
   #lost(): void {
-    // Leaving the alternate screen also restores the cursor saved on
-    // entering it; on the normal screen that would jump to the top.
-    const alternate = this.terminal.buffer.active.type === "alternate" ? "\u001b[?1049l" : "";
-    this.terminal.write(
-      `\u0018\u001b]8;;\u0007${alternate}\u001b[!p\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1l\u001b[?2004l` +
-        "\r\n\u001b[2m[connection lost]\u001b[0m\r\n",
-    );
+    this.terminal.write(`${plainModes(this.terminal)}\r\n\u001b[2m[connection lost]\u001b[0m\r\n`);
     this.#guardRequest?.resolve(false);
     this.#guardRequest = undefined;
     this.#pasteQueue = [];
@@ -2337,6 +2590,8 @@ export class TerminalController {
     if (this.#savedLinkHost) {
       this.#watchLink();
       if (!linkIsUp(this.#link)) this.#linkWasDown = true;
+      this.lockUntilFreshScreen();
+      this.#cachedSince = now;
       this.#setStatus({ kind: "cached", since: now, link: this.#link, error: this.#linkError });
       // The link may have gone down and come back before this loss arrived.
       if (this.#link) this.#linkChanged(this.#link);
@@ -2398,6 +2653,18 @@ export class TerminalController {
     if (this.#disposed) {
       return;
     }
+    if (this.#held) {
+      this.#held.push(data);
+      return;
+    }
+    // An empty chunk is the backend's mark that the session's first screen
+    // is complete in what came before it (a tmux pane's redraw).
+    if (data.byteLength === 0) {
+      this.#drawnAt ??= this.#sessionWritten;
+      this.#checkDrawn();
+      return;
+    }
+    this.#sessionWritten += data.byteLength;
     if (this.#controlPane) {
       // A query may straddle two chunks: the end of the last goes first.
       const seen = new Uint8Array(this.#queryTail.length + data.length);
