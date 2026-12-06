@@ -114,6 +114,8 @@ pub(super) struct State {
     pub(super) windows: Vec<String>,
     pub(super) screens: HashMap<u32, Vec<String>>,
     pub(super) keys: HashMap<u32, Vec<u8>>,
+    /// Hold a managed write at the transport, after all control queues.
+    hold_write: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     pub(super) commands: Vec<String>,
     /// Printed just before a capture's reply: output the capture holds.
     pub(super) before_capture: Vec<u8>,
@@ -204,6 +206,16 @@ impl FakeTmux {
         }
         let mut number = 1;
         while let Some(input) = inputs.recv().await {
+            if matches!(input, TerminalInput::Pending(..)) {
+                let held = self.state().hold_write.take();
+                if let Some((ready, release)) = held {
+                    let _ = ready.send(());
+                    let _ = release.await;
+                }
+            }
+            let Some((input, _delivery)) = input.at_writer() else {
+                continue;
+            };
             let text = match input {
                 TerminalInput::Data(bytes) => String::from_utf8(bytes).unwrap(),
                 TerminalInput::Secret(secret) => secret.as_str().to_owned(),
@@ -644,6 +656,71 @@ async fn a_shown_pane_draws_its_screen_then_streams_and_takes_keys() {
     // The meta is the saved host's, so the guard applies as on SSH.
     assert_eq!(world.sessions.meta(id).unwrap().kind, SessionKind::Ssh);
     assert!(world.sessions.meta(id).unwrap().host.is_some());
+}
+
+#[tokio::test]
+async fn a_refused_write_at_the_tmux_transport_preserves_the_next_reply() {
+    let world = world("3.4", &["@1 %1 1 shell"]);
+    let opened = world.open().await.unwrap();
+    let sink = Sink::default();
+    let id = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(1),
+            TerminalSize::new(100, 30).unwrap(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    until("pane confirmed", || !sink.text().is_empty()).await;
+    let (ready, held) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    world.tmux.state().hold_write = Some((ready, gate));
+    let current = Arc::new(AtomicBool::new(true));
+    let prompt = Arc::clone(&current);
+    let permit = world.sessions.try_reserve_input(id).unwrap().unwrap();
+    let (refused, verdict) = oneshot::channel();
+    let mut refused = Some(refused);
+    assert!(
+        world
+            .sessions
+            .admit_text(
+                id,
+                permit,
+                "old answer".repeat(200),
+                Box::new(move |start| {
+                    let allowed = prompt.load(Ordering::Acquire);
+                    if allowed && !start() {
+                        return None;
+                    }
+                    refused.take().unwrap().send(!allowed).unwrap();
+                    Some(allowed)
+                })
+            )
+            .unwrap()
+    );
+    held.await.unwrap();
+    current.store(false, Ordering::Release);
+    world
+        .sessions
+        .write_text(id, "manual".into())
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(verdict.await.unwrap());
+    until("manual keys", || {
+        world
+            .tmux
+            .state()
+            .keys
+            .get(&1)
+            .is_some_and(|v| v == b"manual")
+    })
+    .await;
+    let control = world.tmuxes.control(opened.control).unwrap();
+    assert_eq!(control.ask(TmuxCommand::Version).await.unwrap(), ["3.4"]);
+    assert_eq!(world.tmux.state().keys[&1], b"manual");
 }
 
 #[tokio::test]
@@ -3150,6 +3227,9 @@ mod real {
             });
             tokio::spawn(async move {
                 while let Some(input) = inputs.recv().await {
+                    let Some((input, _delivery)) = input.at_writer() else {
+                        continue;
+                    };
                     let bytes = match input {
                         TerminalInput::Data(bytes) => bytes,
                         TerminalInput::Secret(secret) => secret.as_bytes().to_vec(),

@@ -344,15 +344,16 @@ async fn write_and_resize_reach_stream_in_order() {
     h.sessions.resize(id, size).await.unwrap();
     h.sessions.write(id, b"\x03".to_vec()).await.unwrap();
 
-    assert_eq!(
-        remote.input.recv().await,
-        Some(TerminalInput::Data(b"ls\r".to_vec()))
-    );
-    assert_eq!(remote.input.recv().await, Some(TerminalInput::Resize(size)));
-    assert_eq!(
-        remote.input.recv().await,
-        Some(TerminalInput::Data(b"\x03".to_vec()))
-    );
+    for expected in [
+        TerminalInput::Data(b"ls\r".to_vec()),
+        TerminalInput::Resize(size),
+        TerminalInput::Data(b"\x03".to_vec()),
+    ] {
+        assert_eq!(
+            remote.input.recv().await.unwrap().at_writer().unwrap().0,
+            expected
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

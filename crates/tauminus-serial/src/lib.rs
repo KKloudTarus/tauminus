@@ -211,7 +211,11 @@ fn write_loop(
     codec: &Transcoder,
 ) {
     while let Some(message) = input.blocking_recv() {
+        let Some((message, _delivery)) = message.at_writer() else {
+            continue;
+        };
         let bytes = match message {
+            TerminalInput::Pending(..) => unreachable!("delivery unwrapped at writer"),
             TerminalInput::Text(text) => codec.encode(&text),
             TerminalInput::Secret(secret) => {
                 let bytes = zeroize::Zeroizing::new(codec.encode(&secret));

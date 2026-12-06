@@ -1092,6 +1092,41 @@ async fn an_agent_pane_with_no_record_is_refused_as_unknown() {
 async fn an_automatic_interrupt_never_waits_for_queue_space() {
     let world = world();
     let (id, _keep, mut receiver) = gate_stream_with_input(&world, false);
+    world
+        .sessions
+        .write_text(id, "in flight".into())
+        .await
+        .unwrap();
+    let active = receiver.recv().await.unwrap().at_writer().unwrap();
+    assert_eq!(
+        world
+            .agents
+            .write_input(id, "\u{3}".into(), None)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .skip
+            .refusal,
+        Refusal::Busy
+    );
+    world
+        .sessions
+        .write_text(id, "queued".into())
+        .await
+        .unwrap();
+    drop(active);
+    assert_eq!(
+        world
+            .agents
+            .write_input(id, "\u{3}".into(), None)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .skip
+            .refusal,
+        Refusal::Busy
+    );
+    drop(receiver.recv().await.unwrap().at_writer().unwrap());
     for _ in 0..receiver.capacity() {
         world
             .sessions
@@ -1102,20 +1137,20 @@ async fn an_automatic_interrupt_never_waits_for_queue_space() {
     let skipped = world
         .agents
         .write_input(id, "\u{3}".into(), None)
+        .await
         .unwrap()
         .unwrap_err();
     assert_eq!(skipped.skip.refusal, Refusal::Busy);
     while let Ok(input) = receiver.try_recv() {
-        assert!(matches!(input, crate::ports::TerminalInput::Text(s) if s == "manual"));
+        assert!(
+            matches!(input.at_writer().unwrap().0, crate::ports::TerminalInput::Text(s) if s == "manual")
+        );
     }
-    assert!(
-        world
-            .agents
-            .write_input(id, "now".into(), None)
-            .unwrap()
-            .is_ok()
-    );
-    assert!(matches!(receiver.try_recv(), Ok(crate::ports::TerminalInput::Text(s)) if s == "now"));
+    let (result, input) = tokio::join!(world.agents.write_input(id, "\u{3}".into(), None), async {
+        receiver.recv().await.unwrap().at_writer().unwrap().0
+    });
+    assert_eq!(result.unwrap(), Ok(()));
+    assert!(matches!(input, crate::ports::TerminalInput::Text(s) if s == "\u{3}"));
 }
 
 #[tokio::test]
@@ -1144,6 +1179,57 @@ async fn a_fresh_same_kind_prompt_after_a_gap_refuses_the_old_confirmation() {
     let refused = world.agents.gate_input(id, Some(&old)).unwrap_err();
     assert_eq!(refused.skip.refusal, Refusal::Changed);
     assert_ne!(refused.confirmation.unwrap(), old);
+    assert!(input.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_confirmed_answer_refuses_a_new_prompt_at_the_held_writer() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut input) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, 1).await;
+    let prompt = HookReport::NeedsInput(Some(InputKind::Permission));
+    world.agents.journal(&web, hook(1, 2, prompt));
+    let offer = world
+        .agents
+        .gate_input(id, None)
+        .unwrap_err()
+        .confirmation
+        .unwrap();
+    world
+        .sessions
+        .write_text(id, "manual".into())
+        .await
+        .unwrap();
+    let prior = input.recv().await.unwrap().at_writer().unwrap();
+    let writing = world
+        .agents
+        .write_input(id, "old answer".into(), Some(&offer));
+    tokio::pin!(writing);
+    let answer = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = input.recv() => message.unwrap(),
+    };
+    let (_, delivery) = answer.split_delivery();
+    let delivery = delivery.unwrap();
+    drop(prior);
+    // SSH can have dequeued the answer while its channel still has no window.
+    assert!(
+        delivery
+            .poll_start(|| std::task::Poll::<()>::Pending)
+            .is_pending()
+    );
+    world.agents.journal(&web, hook(1, 3, HookReport::Working));
+    world.agents.journal(&web, hook(1, 4, prompt));
+    assert_eq!(
+        delivery.poll_start::<()>(|| panic!("old answer reached the writer")),
+        std::task::Poll::Ready(None)
+    );
+    assert_eq!(
+        writing.await.unwrap().unwrap_err().skip.refusal,
+        Refusal::Changed
+    );
     assert!(input.try_recv().is_err());
 }
 
@@ -1177,6 +1263,7 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     let blocked = world
         .agents
         .write_input(first, "unexpected".into(), None)
+        .await
         .unwrap()
         .unwrap_err();
     assert_eq!(blocked.skip.refusal, Refusal::NeedsInput);
@@ -1192,16 +1279,13 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     );
     assert_eq!(world.agents.gate_input(first, Some(&offer)), Ok(()));
     // Concurrent callers race the same offer; only one may enqueue.
-    let (left, right) = std::thread::scope(|scope| {
-        let left = scope.spawn(|| world.agents.write_input(first, "one".into(), Some(&offer)));
-        let right = world.agents.write_input(first, "two".into(), Some(&offer));
-        (left.join().unwrap(), right)
-    });
+    let (left, right, input) = tokio::join!(
+        world.agents.write_input(first, "one".into(), Some(&offer)),
+        world.agents.write_input(first, "two".into(), Some(&offer)),
+        async { receiver.recv().await.unwrap().at_writer().unwrap().0 }
+    );
     assert_ne!(left.unwrap().is_ok(), right.unwrap().is_ok());
-    assert!(matches!(
-        receiver.try_recv(),
-        Ok(crate::ports::TerminalInput::Text(_))
-    ));
+    assert!(matches!(input, crate::ports::TerminalInput::Text(_)));
     assert!(receiver.try_recv().is_err());
     assert_eq!(
         world
@@ -1238,6 +1322,7 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     let changed = world
         .agents
         .write_input(first, "outdated".into(), Some(&question))
+        .await
         .unwrap()
         .unwrap_err();
     assert!(receiver.try_recv().is_err());

@@ -1603,18 +1603,19 @@ pub(crate) fn agent_gate_input(
 /// Admits one automatic write to the live session.
 #[tauri::command]
 #[specta::specta]
-pub(crate) fn agent_write_input(
+pub(crate) async fn agent_write_input(
     agents: State<'_, AgentsState>,
     session: SessionHandle,
     data: String,
     confirmed: Option<AgentInputConfirmationView>,
 ) -> Result<AgentInputGateView, CommandError> {
     let confirmed = input_confirmation(confirmed)?;
-    Ok(input_verdict(agents.sessions.write_input(
-        session.into(),
-        data,
-        confirmed.as_ref(),
-    )?))
+    Ok(input_verdict(
+        agents
+            .sessions
+            .write_input(session.into(), data, confirmed.as_ref())
+            .await?,
+    ))
 }
 
 fn input_confirmation(

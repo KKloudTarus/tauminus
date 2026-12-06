@@ -17,8 +17,8 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::ports::{
-    LaunchError, OutputSink, OutputTap, Secret, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator, TransferAnswer, TransferHost,
+    InputDelivery, LaunchError, OutputSink, OutputTap, Secret, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -116,6 +116,8 @@ struct SessionEntry {
 /// Signals from the manager to one session's pump.
 #[derive(Debug, Default)]
 struct SessionControl {
+    /// Managed input queued or in flight at the physical writer.
+    pending_writes: Arc<AtomicUsize>,
     /// The pump has ended and the session's permit is back.
     released: AtomicBool,
     released_wake: Notify,
@@ -468,7 +470,8 @@ impl SessionManager {
         id: SessionId,
         permit: mpsc::OwnedPermit<TerminalInput>,
         text: String,
-    ) -> Result<(), SessionError> {
+        check: crate::ports::BeginWrite,
+    ) -> Result<bool, SessionError> {
         let interrupt = text.contains(char::from(3));
         if self.gate(id, false)? {
             let sessions = lock(&self.sessions);
@@ -476,12 +479,17 @@ impl SessionManager {
             if entry.input.is_closed() {
                 return Err(SessionError::NotFound(id));
             }
+            let Some(delivery) =
+                InputDelivery::reserve(&entry.control.pending_writes, interrupt, Some(check))
+            else {
+                return Ok(false);
+            };
             if !interrupt {
                 entry.control.inputs.fetch_add(1, Ordering::Relaxed);
             }
-            permit.send(TerminalInput::Text(text));
+            permit.send(TerminalInput::Text(text).with_delivery(Some(delivery)));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Nothing may reach a session while a transfer runs: keys would go
@@ -670,6 +678,7 @@ impl SessionManager {
             TerminalInput::Data(bytes) => bytes.contains(&0x03),
             TerminalInput::Text(text) => text.contains('\u{3}'),
             TerminalInput::Secret(_) | TerminalInput::Resize(_) => false,
+            TerminalInput::Pending(..) => unreachable!("tracking is attached below"),
         };
         if !matches!(message, TerminalInput::Resize(_)) {
             if !self.gate(id, interrupt)? {
@@ -681,12 +690,16 @@ impl SessionManager {
                 self.control(id)?.inputs.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let input = lock(&self.sessions)
-            .get(&id)
-            .map(|entry| entry.input.clone())
-            .ok_or(SessionError::NotFound(id))?;
+        let (input, delivery) = {
+            let sessions = lock(&self.sessions);
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+            (
+                entry.input.clone(),
+                InputDelivery::reserve(&entry.control.pending_writes, false, None),
+            )
+        };
         input
-            .send(message)
+            .send(message.with_delivery(delivery))
             .await
             .map_err(|_| SessionError::NotFound(id))
     }

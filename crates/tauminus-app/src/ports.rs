@@ -37,6 +37,8 @@ pub enum TerminalInput {
     /// A password from the vault, typed as text is; wiped once sent.
     Secret(Secret),
     Resize(TerminalSize),
+    /// Kept through every adapter queue until the transport starts this write.
+    Pending(Box<TerminalInput>, InputDelivery),
 }
 
 /// Shows a secret as `Secret(..)`, so no log or panic prints it.
@@ -47,7 +49,162 @@ impl fmt::Debug for TerminalInput {
             Self::Data(bytes) => f.debug_tuple("Data").field(bytes).finish(),
             Self::Secret(_) => f.write_str("Secret(..)"),
             Self::Resize(size) => f.debug_tuple("Resize").field(size).finish(),
+            Self::Pending(_, _) => f.write_str("Pending(..)"),
         }
+    }
+}
+
+/// Counts a managed write until its last byte leaves the native writer. A
+/// conditional write additionally makes a single prompt decision at handoff.
+#[derive(Clone)]
+pub struct InputDelivery(Arc<DeliveryState>);
+
+/// The check runs with the agent record locked. Return None while the
+/// transport is waiting for capacity, so the next poll checks fresh evidence.
+pub(crate) type BeginWrite = Box<dyn FnMut(&mut dyn FnMut() -> bool) -> Option<bool> + Send>;
+
+pub(crate) struct WriteDecision {
+    check: std::sync::Mutex<Option<BeginWrite>>,
+    allowed: std::sync::OnceLock<bool>,
+}
+
+impl WriteDecision {
+    pub(crate) fn refused(&self) -> bool {
+        self.allowed.get() == Some(&false)
+    }
+}
+
+struct DeliveryState {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    decision: Option<Arc<WriteDecision>>,
+}
+
+impl Drop for DeliveryState {
+    fn drop(&mut self) {
+        self.pending
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl fmt::Debug for InputDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputDelivery")
+            .field("conditional", &self.is_conditional())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for InputDelivery {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for InputDelivery {}
+
+impl InputDelivery {
+    pub(crate) fn reserve(
+        pending: &Arc<std::sync::atomic::AtomicUsize>,
+        idle_only: bool,
+        check: Option<BeginWrite>,
+    ) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        if idle_only {
+            pending
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .ok()?;
+        } else {
+            pending.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(Self(Arc::new(DeliveryState {
+            pending: Arc::clone(pending),
+            decision: check.map(|check| {
+                Arc::new(WriteDecision {
+                    check: std::sync::Mutex::new(Some(check)),
+                    allowed: Default::default(),
+                })
+            }),
+        })))
+    }
+
+    /// Whether the first transport handoff needs a fresh prompt decision.
+    pub fn is_conditional(&self) -> bool {
+        self.0.decision.is_some()
+    }
+
+    pub(crate) fn decision(&self) -> Option<Arc<WriteDecision>> {
+        self.0.decision.clone()
+    }
+
+    /// Try the real writer once. A pending first write releases the record
+    /// lock and keeps the prompt check live. After the first handoff, all
+    /// chunks share its decision.
+    pub fn poll_start<T>(
+        &self,
+        write: impl FnOnce() -> std::task::Poll<T>,
+    ) -> std::task::Poll<Option<T>> {
+        use std::task::Poll;
+        let Some(decision) = &self.0.decision else {
+            return write().map(Some);
+        };
+        let mut check = decision
+            .check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(allowed) = decision.allowed.get() {
+            return if *allowed {
+                write().map(Some)
+            } else {
+                Poll::Ready(None)
+            };
+        }
+        let mut write = Some(write);
+        let mut result = Poll::Pending;
+        let verdict = check.as_mut().expect("pending write check")(&mut || {
+            result = write.take().expect("one writer poll")().map(Some);
+            result.is_ready()
+        });
+        if let Some(allowed) = verdict {
+            let _ = decision.allowed.set(allowed);
+            check.take();
+            if !allowed {
+                return Poll::Ready(None);
+            }
+        }
+        result
+    }
+
+    /// A blocking writer has reached its first write call.
+    pub fn begin(&self) -> bool {
+        matches!(
+            self.poll_start(|| std::task::Poll::Ready(())),
+            std::task::Poll::Ready(Some(()))
+        )
+    }
+}
+
+impl TerminalInput {
+    /// Forward through another queue without making the writer's decision.
+    pub fn split_delivery(self) -> (Self, Option<InputDelivery>) {
+        match self {
+            Self::Pending(input, delivery) => (*input, Some(delivery)),
+            input => (input, None),
+        }
+    }
+
+    pub(crate) fn with_delivery(self, delivery: Option<InputDelivery>) -> Self {
+        match delivery {
+            Some(delivery) => Self::Pending(Box::new(self), delivery),
+            None => self,
+        }
+    }
+
+    /// Keep the returned lease until the native write completes.
+    pub fn at_writer(self) -> Option<(Self, Option<InputDelivery>)> {
+        let (input, delivery) = self.split_delivery();
+        if delivery.as_ref().is_some_and(|d| !d.begin()) {
+            return None;
+        }
+        Some((input, delivery))
     }
 }
 

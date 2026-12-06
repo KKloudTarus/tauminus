@@ -325,7 +325,11 @@ fn write_loop(
     mut input: mpsc::Receiver<TerminalInput>,
 ) {
     while let Some(message) = input.blocking_recv() {
+        let Some((message, _delivery)) = message.at_writer() else {
+            continue;
+        };
         match message {
+            TerminalInput::Pending(..) => unreachable!("delivery unwrapped at writer"),
             TerminalInput::Data(bytes) => {
                 if let Err(e) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
                     debug!(error = %e, "pty write failed; shell has exited");

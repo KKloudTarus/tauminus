@@ -348,6 +348,8 @@ struct Reply {
 /// was asked before it, and a pane keeps it only in the phase that waits for it.
 /// A stale reply is dropped and noted in `Control::dropped`.
 enum Pending {
+    /// This reply exists only if the transport sent the guarded line.
+    Conditional(Arc<crate::ports::WriteDecision>, Box<Pending>),
     Ignore,
     Reply(oneshot::Sender<Reply>),
     /// The windows, again: after one was added (`targeted` false), or after a
@@ -387,6 +389,7 @@ enum Pending {
 }
 
 enum Outgoing {
+    Keys(TmuxCommand, crate::ports::InputDelivery),
     Command(TmuxCommand, Option<oneshot::Sender<Reply>>),
     /// A command on a pane, carrying the generation of the pane it was decided
     /// for. The reader writes it only while that is still the pane's: one
@@ -741,12 +744,12 @@ impl TmuxSessions {
         });
         let mut cancellation = StartingControl(Some(control.terminator.as_ref()));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (lines, mut to_write) = mpsc::unbounded_channel::<Zeroizing<String>>();
+        let (lines, mut to_write) = mpsc::unbounded_channel::<TerminalInput>();
         let channel = stream.input;
         tokio::spawn(async move {
             // As a secret: the transport wipes it once sent.
             while let Some(line) = to_write.recv().await {
-                if channel.send(TerminalInput::Secret(line)).await.is_err() {
+                if channel.send(line).await.is_err() {
                     return;
                 }
             }
@@ -1842,7 +1845,7 @@ struct Reader {
     /// To the writer task, in order: the reader never waits on a write,
     /// which would wait on the reader. Bounded with the replies awaited, at
     /// [`MAX_PENDING`]. Lines are wiped once written: one may carry keys.
-    input: mpsc::UnboundedSender<Zeroizing<String>>,
+    input: mpsc::UnboundedSender<TerminalInput>,
     /// Why the client must end, once it must.
     broken: Option<&'static str>,
     parser: ControlParser,
@@ -1905,17 +1908,48 @@ impl Reader {
     }
 
     fn line(&mut self, line: String, pending: Pending) {
-        let line = Zeroizing::new(line);
+        self.line_for(line, pending, None);
+    }
+
+    fn discard_refused(&mut self) {
+        while matches!(self.fifo.front(), Some(Pending::Conditional(refused, _)) if refused.refused())
+        {
+            self.fifo.pop_front();
+        }
+    }
+
+    fn pending_for(&mut self, pending: Pending, delivery: Option<&crate::ports::InputDelivery>) {
+        self.fifo.push_back(
+            match delivery.and_then(crate::ports::InputDelivery::decision) {
+                Some(decision) => Pending::Conditional(decision, Box::new(pending)),
+                None => pending,
+            },
+        );
+    }
+
+    fn line_for(
+        &mut self,
+        line: String,
+        pending: Pending,
+        delivery: Option<&crate::ports::InputDelivery>,
+    ) {
+        self.discard_refused();
+        let line = TerminalInput::Secret(Zeroizing::new(line)).with_delivery(delivery.cloned());
         if self.fifo.len() >= MAX_PENDING {
             self.broken = Some("tmux stopped answering");
             return;
         }
-        self.fifo.push_back(pending);
+        self.pending_for(pending, delivery);
         let _ = self.input.send(line);
     }
 
     fn write(&mut self, request: Outgoing) {
+        let (request, delivery) = match request {
+            Outgoing::Keys(command, delivery) => (Outgoing::Command(command, None), Some(delivery)),
+            other => (other, None),
+        };
         match request {
+            Outgoing::Keys(..) => unreachable!("normalized above"),
             Outgoing::Command(mut command, mut reply) => {
                 let encoded = command.encode();
                 // Guarded keys: each line has the reply of the check, then the
@@ -1935,7 +1969,7 @@ impl Reader {
                 let mut lines = encoded.into_iter().peekable();
                 while let Some(line) = lines.next() {
                     if let Some((pane, generation, window)) = guarded {
-                        self.line(
+                        self.line_for(
                             line,
                             Pending::Guard {
                                 pane,
@@ -1943,9 +1977,13 @@ impl Reader {
                                 window,
                                 branches: 1,
                             },
+                            delivery.as_ref(),
                         );
                         if self.broken.is_none() {
-                            self.fifo.push_back(Pending::Keys(pane, generation, window));
+                            self.pending_for(
+                                Pending::Keys(pane, generation, window),
+                                delivery.as_ref(),
+                            );
                         }
                         continue;
                     }
@@ -2020,7 +2058,11 @@ impl Reader {
         let control = self.control.upgrade()?;
         match event {
             ControlEvent::Reply { ok, lines, .. } => {
-                let popped = self.fifo.pop_front();
+                self.discard_refused();
+                let popped = self.fifo.pop_front().map(|pending| match pending {
+                    Pending::Conditional(_, pending) => *pending,
+                    other => other,
+                });
                 let relist = matches!(popped, Some(Pending::Windows { targeted: false }))
                     && std::mem::take(&mut self.list_again);
                 if matches!(popped, Some(Pending::Windows { targeted: false })) {
@@ -2051,6 +2093,9 @@ impl Reader {
                                 "acknowledgement for {pane} of generation {generation}"
                             ));
                         }
+                    }
+                    Some(Pending::Conditional(..)) => {
+                        unreachable!("conditional reply unwrapped above")
                     }
                     Some(Pending::Ignore | Pending::Windows { .. } | Pending::Panes { .. })
                     | None => {}
@@ -2239,6 +2284,7 @@ impl Reader {
                 }
             }
             Pending::Ignore
+            | Pending::Conditional(..)
             | Pending::Reply(_)
             | Pending::Windows { .. }
             | Pending::Panes { .. }
@@ -2526,7 +2572,9 @@ async fn keys(
     bound: Binding,
 ) {
     while let Some(input) = inputs.recv().await {
+        let (input, delivery) = input.split_delivery();
         let mut bytes = match input {
+            TerminalInput::Pending(..) => unreachable!("delivery split above"),
             TerminalInput::Text(text) => text.into_bytes(),
             TerminalInput::Data(bytes) => bytes,
             // Hex on a command line, like any key: the bytes are wiped once
@@ -2569,10 +2617,11 @@ async fn keys(
                 bytes,
             }),
         };
-        let _ = control
-            .outgoing
-            .send(Outgoing::Command(command, None))
-            .await;
+        let outgoing = match delivery {
+            Some(delivery) => Outgoing::Keys(command, delivery),
+            None => Outgoing::Command(command, None),
+        };
+        let _ = control.outgoing.send(outgoing).await;
     }
 }
 

@@ -382,17 +382,45 @@ async fn forward_input(
     codec: Transcoder,
 ) {
     while let Some(message) = input.recv().await {
-        let sent = match message {
-            TerminalInput::Text(text) => writer.data_bytes(codec.encode(&text)).await,
-            TerminalInput::Secret(secret) => writer.data_bytes(codec.encode(&secret)).await,
-            TerminalInput::Data(bytes) => writer.data_bytes(bytes).await,
+        let (message, delivery) = message.split_delivery();
+        let bytes = match message {
+            TerminalInput::Text(text) => codec.encode(&text),
+            TerminalInput::Secret(secret) => codec.encode(&secret),
+            TerminalInput::Data(bytes) => bytes,
             TerminalInput::Resize(size) => {
-                writer
+                if writer
                     .window_change(u32::from(size.cols()), u32::from(size.rows()), 0, 0)
                     .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
             }
+            TerminalInput::Pending(..) => unreachable!("delivery split above"),
         };
-        if sent.is_err() {
+        if let Some(delivery) = delivery.as_ref().filter(|d| d.is_conditional()) {
+            // russh may wait on the remote window or channel capacity. A
+            // single-byte first send is ready only after that byte is handed
+            // off. Recheck on every wake; then send the rest normally.
+            if let Some((&first, rest)) = bytes.split_first() {
+                let first = writer.data_bytes(vec![first]);
+                tokio::pin!(first);
+                let sent =
+                    std::future::poll_fn(|cx| delivery.poll_start(|| first.as_mut().poll(cx)))
+                        .await;
+                match sent {
+                    None => continue,
+                    Some(Err(_)) => break,
+                    Some(Ok(())) => {}
+                }
+                if !rest.is_empty() && writer.data_bytes(rest.to_vec()).await.is_err() {
+                    break;
+                }
+            } else {
+                delivery.begin();
+            }
+        } else if writer.data_bytes(bytes).await.is_err() {
             break;
         }
     }

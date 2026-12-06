@@ -467,7 +467,7 @@ pub struct InputConfirmation {
     pub stamp: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PromptTicket {
     offer: InputConfirmation,
     revision: u64,
@@ -1967,8 +1967,8 @@ impl AgentSessions {
 
     /// Reserves capacity without holding the record lock, then validates and
     /// enqueues before any other evidence or confirmation can intervene.
-    pub fn write_input(
-        &self,
+    pub async fn write_input(
+        self: &Arc<Self>,
         id: SessionId,
         text: String,
         confirmed: Option<&InputConfirmation>,
@@ -1983,15 +1983,69 @@ impl AgentSessions {
                 confirmation: None,
             }));
         };
-        let mut book = self.book();
-        if let Err(refused) = self.check_locked(&mut book, id, confirmed) {
-            return Ok(Err(refused));
+        let (reply, written) = tokio::sync::oneshot::channel();
+        {
+            let mut book = self.book();
+            if let Err(refused) = self.check_locked(&mut book, id, confirmed) {
+                return Ok(Err(refused));
+            }
+            let ticket = confirmed.and_then(|_| book.prompt_tickets.get(&id).cloned());
+            let agents = Arc::downgrade(self);
+            let mut reply = Some(reply);
+            let check = Box::new(move |start: &mut dyn FnMut() -> bool| {
+                let Some(agents) = agents.upgrade() else {
+                    return Some(false);
+                };
+                let mut book = agents.book();
+                let result = if let Some(ticket) = &ticket {
+                    let same = book.current_stream_key(id).as_ref() == Some(&ticket.offer.key)
+                        && agents.sessions.meta(id).is_ok()
+                        && book.records.get(&ticket.offer.key).is_some_and(|record| {
+                            let state = record.state;
+                            agent_gate::check(&state) == Err(Refusal::NeedsInput)
+                                && ticket.revision == state.prompt_revision()
+                                && ticket.changed_at == state.changed_at()
+                                && ticket.kind == state.input_kind()
+                                && Some(ticket.source) == state.source()
+                        });
+                    same.then_some(()).ok_or(InputRefused {
+                        skip: GateSkip {
+                            id,
+                            key: Some(ticket.offer.key.clone()),
+                            refusal: Refusal::Changed,
+                        },
+                        confirmation: None,
+                    })
+                } else {
+                    agents.check_locked(&mut book, id, None)
+                };
+                let allowed = result.is_ok();
+                if reply.as_ref().is_none_or(|tx| tx.is_closed()) {
+                    return Some(false);
+                }
+                if allowed && !start() {
+                    return None;
+                }
+                let _ = reply.take().expect("one write verdict").send(result);
+                Some(allowed)
+            });
+            if !self.sessions.admit_text(id, permit, text, check)? {
+                return Ok(Err(InputRefused {
+                    skip: GateSkip {
+                        id,
+                        key: None,
+                        refusal: Refusal::Busy,
+                    },
+                    confirmation: None,
+                }));
+            }
+            if confirmed.is_some() {
+                book.prompt_tickets.remove(&id);
+            }
         }
-        self.sessions.admit_text(id, permit, text)?;
-        if confirmed.is_some() {
-            book.prompt_tickets.remove(&id);
-        }
-        Ok(Ok(()))
+        written
+            .await
+            .map_err(|_| crate::session::SessionError::NotFound(id))
     }
 
     fn check_locked(

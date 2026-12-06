@@ -158,9 +158,9 @@ async fn run(
     close: Arc<Notify>,
 ) {
     let (mut reader, writer) = socket.into_split();
-    let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>(WIRE_QUEUE);
+    let (wire_tx, wire_rx) = mpsc::channel(WIRE_QUEUE);
     let first = lock(&telnet).start();
-    let _ = wire_tx.send(first).await;
+    let _ = wire_tx.send((first, None)).await;
     let writing = tokio::spawn(write_wire(writer, wire_rx));
     let typing = tokio::spawn(forward_input(
         Arc::clone(&telnet),
@@ -196,7 +196,7 @@ async fn run(
             tokio::select! {
                 biased;
                 () = close.notified() => break,
-                sent = wire_tx.send(received.reply) => {
+                sent = wire_tx.send((received.reply, None)) => {
                     if sent.is_err() {
                         break;
                     }
@@ -237,10 +237,29 @@ async fn run(
 
 async fn write_wire(
     mut writer: tokio::net::tcp::OwnedWriteHalf,
-    mut wire: mpsc::Receiver<Vec<u8>>,
+    mut wire: mpsc::Receiver<(Vec<u8>, Option<tauminus_app::ports::InputDelivery>)>,
 ) {
-    while let Some(bytes) = wire.recv().await {
-        if writer.write_all(&bytes).await.is_err() {
+    while let Some((bytes, delivery)) = wire.recv().await {
+        let mut rest = bytes.as_slice();
+        if let Some(delivery) = delivery.as_ref().filter(|d| d.is_conditional()) {
+            if rest.is_empty() {
+                delivery.begin();
+                continue;
+            }
+            let first = std::future::poll_fn(|cx| {
+                delivery.poll_start(|| {
+                    use tokio::io::AsyncWrite;
+                    std::pin::Pin::new(&mut writer).poll_write(cx, rest)
+                })
+            })
+            .await;
+            match first {
+                None => continue,
+                Some(Ok(0) | Err(_)) => return,
+                Some(Ok(written)) => rest = &rest[written..],
+            }
+        }
+        if writer.write_all(rest).await.is_err() {
             return;
         }
     }
@@ -250,11 +269,13 @@ async fn write_wire(
 async fn forward_input(
     telnet: Arc<Mutex<Telnet>>,
     mut input: mpsc::Receiver<TerminalInput>,
-    wire: mpsc::Sender<Vec<u8>>,
+    wire: mpsc::Sender<(Vec<u8>, Option<tauminus_app::ports::InputDelivery>)>,
     codec: Transcoder,
 ) {
     while let Some(message) = input.recv().await {
+        let (message, delivery) = message.split_delivery();
         let bytes = match message {
+            TerminalInput::Pending(..) => unreachable!("delivery split above"),
             TerminalInput::Text(text) => lock(&telnet).send(&codec.encode(&text)),
             // The first copy is wiped; what the link sends is its own.
             TerminalInput::Secret(secret) => {
@@ -263,7 +284,8 @@ async fn forward_input(
             TerminalInput::Data(bytes) => lock(&telnet).send(&bytes),
             TerminalInput::Resize(size) => lock(&telnet).resize(size),
         };
-        if !bytes.is_empty() && wire.send(bytes).await.is_err() {
+        if (!bytes.is_empty() || delivery.is_some()) && wire.send((bytes, delivery)).await.is_err()
+        {
             return;
         }
     }
