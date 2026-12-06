@@ -718,6 +718,60 @@ describe("TerminalController with TerminalView", () => {
       expect(take).toHaveBeenCalledTimes(1);
     });
 
+    it("keeps Start new agent after a rejected attempt and opens once per click", async () => {
+      const request: AgentStartView = {
+        hostId: "web",
+        cli: "codex",
+        args: [],
+        projectId: null,
+        folder: "/srv/app",
+        executable: null,
+      };
+      const { sessions, controller } = setup({
+        spec: {
+          kind: "plain-agent",
+          label: "Codex",
+          hostId: "web",
+          hostLabel: "web",
+          takeRequest: () => request,
+        },
+      });
+      const view = await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      sessions.events.onExit(null, true);
+      const start = view.getByRole("button", { name: "Start new agent" });
+
+      // The host is reconnecting: the backend refuses the new agent.
+      await start.click();
+      expect(sessions.opened).toHaveLength(2);
+      sessions.rejectOpen(offline());
+      await vi.waitFor(() =>
+        expect(controller.status).toMatchObject({
+          kind: "failed",
+          afterLoss: true,
+          agentLost: true,
+        }),
+      );
+      // Nothing starts an agent on its own, and Retry replays nothing.
+      controller.retry();
+      globalThis.dispatchEvent(new Event("focus"));
+      globalThis.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(sessions.opened).toHaveLength(2);
+
+      // Reconnected, the person asks again and gets a new request.
+      await start.click();
+      expect(sessions.opened).toHaveLength(3);
+      const third = sessions.opened[2]?.spec;
+      if (third?.kind !== "plain-agent") throw new Error("not a plain agent");
+      expect(third.takeRequest?.()).toEqual(request);
+      expect(third.takeRequest?.()).toBeUndefined();
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      expect(sessions.opened).toHaveLength(3);
+    });
+
     it("retries a create that made its session by attaching its key, never by creating again", async () => {
       const key = { instance: "tmux:4242:1700000000", runtimeId: "$3" };
       const { sessions, controller } = setup({

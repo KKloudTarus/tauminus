@@ -1911,6 +1911,12 @@ export class TerminalController {
 
   /** Opens the session again after it failed to start. */
   retry(): void {
+    // A lost agent starts again only through [`startNewAgent`].
+    if (this.#status.kind === "failed" && this.#status.agentLost === true) return;
+    this.#reopen();
+  }
+
+  #reopen(): void {
     if (this.#disposed || this.#status.kind !== "failed" || this.#opening) return;
     // A window of a client that ended is never opened again with its control.
     if (this.#spec.kind === "runtime" && this.#spec.control !== undefined && this.#retryByKey?.()) {
@@ -2349,6 +2355,11 @@ export class TerminalController {
             ? { projectFolder: true }
             : {}),
           ...(this.#afterLoss ? { afterLoss: true } : {}),
+          // A new agent after a lost one failed: the person may start
+          // another, with a new request, when they choose.
+          ...(this.#afterLoss && this.#spec.kind === "plain-agent" && this.#agentRequest
+            ? { agentLost: true }
+            : {}),
         });
         return undefined;
       });
@@ -2413,7 +2424,8 @@ export class TerminalController {
   /**
    * Starts a new agent from the same request after the connection to the
    * last one was lost. The person asks for it: the earlier process may
-   * still run, and nothing replays the request on its own.
+   * still run, and nothing replays the request on its own. Each call hands
+   * the open one new request; a failed attempt leaves this action offered.
    */
   startNewAgent(): void {
     const request = this.#agentRequest;
@@ -2433,7 +2445,7 @@ export class TerminalController {
       hostLabel: this.#spec.hostLabel,
       takeRequest: once(request),
     });
-    this.retry();
+    this.#reopen();
   }
 
   /** Output is whatever a remote program printed: open only what passes. */
