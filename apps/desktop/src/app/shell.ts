@@ -754,7 +754,7 @@ export class AppShell {
         });
         // Not over Telnet: it reports running once TCP connects, and the text
         // would go to the device's login prompt.
-        if (spec?.kind === "host" || spec?.kind === "mosh")
+        if (!this.#openingSaved && (spec?.kind === "host" || spec?.kind === "mosh"))
           this.#startupOn(controller, spec.hostId);
         return controller;
       },

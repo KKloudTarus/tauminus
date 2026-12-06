@@ -716,7 +716,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#resumePane(paneId);
     this.#add(entry.tab, pane(paneId), paneId, {
       name: entry.tab.name,
-      ...(entry.tab.folder !== undefined ? { folder: entry.tab.folder } : {}),
     });
   }
 

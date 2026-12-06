@@ -40,8 +40,7 @@ function RetainedTerminals({ shell }: { shell: AppShell }) {
           }}
         >
           {tab.name || terminal.title || "Terminal"} ?{" "}
-          {terminal.spec.kind === "serial" ? terminal.spec.port.path : (tab.folder ?? tab.project)}{" "}
-          ? {paneId}
+          {terminal.spec.kind === "serial" ? terminal.spec.port.path : tab.project} ? {paneId}
         </Button>
       ))}
     </Dialog>

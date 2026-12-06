@@ -269,7 +269,8 @@ describe("named workspaces", () => {
       if (spec.kind !== "runtime") return fakeSessions.open(spec, size, events);
       await opening;
       const session = await fakeSessions.open({ kind: "local", project: "home" }, size, events);
-      return { ...session, close };
+      vi.spyOn(session, "close").mockImplementation(close);
+      return session;
     });
     const app = shell(hosts, { ...fakeSessions, open });
     await app.restoreWorkspace(store);
