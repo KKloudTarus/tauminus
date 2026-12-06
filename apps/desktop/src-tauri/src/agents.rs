@@ -34,6 +34,8 @@ use tauri::ipc::Channel;
 use crate::ipc::{CommandError, ErrorCode};
 
 #[cfg(test)]
+mod model_tests;
+#[cfg(test)]
 mod tests;
 
 /// Whether a capability can be used, and why not.
@@ -238,6 +240,12 @@ impl HelperLocator for NoHelperKnown {
     }
 }
 
+/// A launch key a restore verified, and the events the journal reader kept for it.
+pub(crate) struct Verified {
+    token: LaunchToken,
+    early: Vec<tauminus_app::ports::Replay>,
+}
+
 /// The tasks one host has: its process check and its journal reader.
 #[derive(Default)]
 pub(crate) struct Feeds {
@@ -315,29 +323,14 @@ impl AgentsState {
         launches: &[tauminus_app::PaneLaunch],
         cli: Option<AgentCli>,
     ) {
-        let Some((token, _pane)) = self.discovery_identity(key, marker, launches) else {
+        let Some(verified) = self.verify(key, marker, launches) else {
             return;
         };
-        // The key the session's own marker and a pane's tag agree on is verified,
-        // and only such a key is watched: after a restart the journal reader's set
-        // is empty, and a hook line of a key that is not in it is dropped. It goes in
-        // before the host's feeds start, so no line of this agent is read first.
-        //
-        // A reader that already runs for another agent passed this one's events
-        // before it was watched, and its cursor is on: the reader kept them
-        // (bounded), and they are given to the row here, in order, so an agent that
-        // is still waiting at a prompt is not Unknown until another event comes.
-        // The numbers of a restored row start from its first report.
-        let early = self.sources.watched.watch_and_take(&key.host, &token);
         let status = self.track_host(hosts, links, &key.host).await;
-        if self.discover(key, marker, launches, cli)
-            && status
-                .as_ref()
-                .is_some_and(|status| status.borrow().is_lost())
-        {
-            self.sessions.link_lost(&key.host);
-        }
-        self.sessions.replay(&key.host, &token, early);
+        let lost = status
+            .as_ref()
+            .is_some_and(|status| status.borrow().is_lost());
+        self.adopt(key, marker, launches, cli, lost, &verified);
         // The host's helper is looked for, which can take as long as the host
         // takes to answer, after the row and its key exist: the terminal that is
         // being attached does not wait for it.
@@ -349,9 +342,49 @@ impl AgentsState {
             );
             let host = key.host.clone();
             tokio::spawn(async move {
-                start_feeds(&sessions, &sources, &feeds, &host, status).await;
+                drive_feeds(&sessions, &sources, &feeds, &host, status).await;
             });
         }
+    }
+
+    /// The first step of a restore: the launch key the session's own marker and a
+    /// pane's tag agree on is verified, and only such a key is watched. After a
+    /// restart the journal reader's set is empty, and a hook line of a key that is not
+    /// in it is dropped. The key goes in before the host's feeds start, so no line of
+    /// this agent is read first.
+    ///
+    /// A reader that already runs for another agent passed this one's events before
+    /// it was watched, and its cursor is on: the reader kept them (bounded, per host),
+    /// and they are given back here, to go to the row in order, so an agent that is
+    /// still waiting at a prompt is not Unknown until another event comes. The
+    /// numbers of a restored row start from its first report.
+    pub(crate) fn verify(
+        &self,
+        key: &SessionKey,
+        marker: Option<&LaunchToken>,
+        launches: &[tauminus_app::PaneLaunch],
+    ) -> Option<Verified> {
+        let (token, _pane) = self.discovery_identity(key, marker, launches)?;
+        let early = self.sources.watched.watch_and_take(&key.host, &token);
+        Some(Verified { token, early })
+    }
+
+    /// The second step: the row, from the link state as it was read (`lost`), and
+    /// what the reader kept for the key.
+    pub(crate) fn adopt(
+        &self,
+        key: &SessionKey,
+        marker: Option<&LaunchToken>,
+        launches: &[tauminus_app::PaneLaunch],
+        cli: Option<AgentCli>,
+        lost: bool,
+        verified: &Verified,
+    ) {
+        if self.discover(key, marker, launches, cli) && lost {
+            self.sessions.link_lost(&key.host);
+        }
+        self.sessions
+            .replay(&key.host, &verified.token, verified.early.clone());
     }
 
     /// Makes the bare row of the restart discovery, if it applies: see
@@ -741,25 +774,38 @@ pub(crate) fn spawn_relink(
     tokio::spawn(async move {
         let mut was_usable = link_usable(&status.borrow_and_update());
         while status.changed().await.is_ok() {
-            // Judged again until the link is stable under the probe: a link
-            // that dropped and came back while the probe ran is a connection
-            // the probe did not see, and the watch has coalesced the two
-            // changes into one.
-            loop {
-                let usable = link_usable(&status.borrow_and_update());
-                let rose = usable && !was_usable;
+            let usable = link_usable(&status.borrow_and_update());
+            if usable && !was_usable {
+                drive_feeds(&sessions, &sources, &feeds, &host, status.clone()).await;
+                // What the link is now, after the probe: a loss during it is a
+                // rise to come, and a change this task has not looked at is
+                // still pending.
+                was_usable = link_usable(&status.borrow());
+            } else {
                 was_usable = usable;
-                if !rose {
-                    break;
-                }
-                start_feeds(&sessions, &sources, &feeds, &host, status.clone()).await;
-                if !status.has_changed().unwrap_or(false) {
-                    break;
-                }
-                was_usable = false;
             }
         }
     })
+}
+
+/// [`start_feeds`], again for as long as the link changes under it: a probe takes
+/// up to 15 s, and a link that dropped and came back during it is a connection the
+/// probe did not see, which the watch reports as one change. The one place the
+/// feeds are driven from, so a restore and a rise are judged the same way.
+pub(crate) async fn drive_feeds(
+    sessions: &Arc<AgentSessions>,
+    sources: &Sources,
+    feeds: &Mutex<std::collections::HashMap<HostId, Feeds>>,
+    host: &HostRef,
+    mut status: tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
+) {
+    loop {
+        status.borrow_and_update();
+        start_feeds(sessions, sources, feeds, host, status.clone()).await;
+        if !status.has_changed().unwrap_or(false) {
+            return;
+        }
+    }
 }
 
 /// The host's own record of each agent CLI, from the host check, as the

@@ -1,0 +1,921 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The lifecycle of a restored row as models: every ordering of up to five
+//! events (four where a real session is made), run against the real parts (the
+//! use case, the decoder and its watched set, the link edge rule, the feeds and
+//! the relink task) with fakes only for the host, and each result checked
+//! against a reference that is written from the rules and shares no code with
+//! them.
+//!
+//! The row model has the events of a restart: the restore of the session, the
+//! link going down and coming up, the link watcher's first pass, a hook line of
+//! the restored agent, a verified break of the journal, the retry of the start,
+//! a pane stream that enrols, and a PTY that registers. The invariants:
+//!
+//! - (a) the row is stale exactly while the link is down or evidence was lost
+//!   since its last good event;
+//! - (b) a hook line of a verified key is never dropped without a trace: it is
+//!   applied, or kept for the row that will exist;
+//! - (d) the CLI, once known, is in the row and in its screen worker;
+//! - (e) the row's stream is only ever the pane-bound stream that enrolled.
+//!
+//! The feed model has the host's side: the link, the helper, the journal stream
+//! and the restore, and checks (c): one reader at most for the host.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tauminus_agents::journal::{Decoder, Watched};
+use tauminus_app::agents::{AgentSessions, LinkEdge, link_edge};
+use tauminus_app::ports::{
+    AgentEventSource, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, BoxFuture,
+    EventSourceError, JournalItem, JournalStream, OutputSink, OutputTap, PaneSignal, Reconciled,
+    ScreenModel, SinkClosed, TerminalStream,
+};
+use tauminus_app::{SessionConfig, SessionManager};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_status::{Activity, HostTime};
+use tauminus_domain::{
+    HostId, HostRef, LaunchPane, PaneId, RuntimeId, RuntimeInstance, SessionId, SessionKey,
+    SessionMeta, TerminalSize,
+};
+
+use super::*;
+
+fn web() -> HostRef {
+    HostRef::Saved(HostId::parse("web").unwrap())
+}
+
+fn key_b() -> SessionKey {
+    SessionKey::new(
+        web(),
+        RuntimeInstance::tmux(4242, 1_700_000_000),
+        RuntimeId::parse("$91").unwrap(),
+    )
+}
+
+fn token_b() -> LaunchToken {
+    LaunchToken::from_bytes([91; 16])
+}
+
+fn pane_b() -> LaunchPane {
+    LaunchPane {
+        id: PaneId(910),
+        pid: 5910,
+    }
+}
+
+/// The start of agent B, which a retry finds again.
+struct Fixed;
+
+impl AgentRuntime for Fixed {
+    fn start<'a>(
+        &'a self,
+        _: &'a AgentStart,
+    ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
+        Box::pin(async {
+            Ok(AgentStarted {
+                key: key_b(),
+                agent: token_b(),
+                conversation: None,
+                pane: Some(pane_b()),
+            })
+        })
+    }
+    fn cancel<'a>(
+        &'a self,
+        _: &'a SessionKey,
+        _: Option<AgentCli>,
+        _: Option<LaunchPane>,
+        _: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn reconcile_one<'a>(
+        &'a self,
+        _: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn host_removed(&self, _: &HostRef) {}
+    fn locate_pane<'a>(
+        &'a self,
+        _: &'a SessionKey,
+        _: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// A screen model that remembers the agent each tap was last told.
+#[derive(Default)]
+struct Screens {
+    taps: Mutex<Vec<Arc<Tap>>>,
+}
+
+struct Tap {
+    agent: Mutex<String>,
+}
+
+impl OutputTap for Tap {
+    fn output(&self, _: &[u8]) {}
+    fn resize(&self, _: TerminalSize) {}
+    fn end(&self) {}
+    fn set_agent(&self, agent: &str) {
+        agent.clone_into(&mut self.agent.lock().unwrap());
+    }
+}
+
+impl ScreenModel for Screens {
+    fn watch(
+        &self,
+        _: &HostRef,
+        agent: &str,
+        _: TerminalSize,
+        _: tokio::sync::mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap> {
+        let tap = Arc::new(Tap {
+            agent: Mutex::new(agent.to_owned()),
+        });
+        self.taps.lock().unwrap().push(Arc::clone(&tap));
+        tap
+    }
+}
+
+struct Quiet;
+
+impl OutputSink for Quiet {
+    fn send_output(&self, _: Vec<u8>) -> Result<(), SinkClosed> {
+        Ok(())
+    }
+    fn send_exit(&self, _: Option<u32>) {}
+}
+
+struct Nothing;
+
+impl tauminus_app::ports::Terminator for Nothing {
+    fn terminate(&self) {}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ev {
+    Restore,
+    LinkDown,
+    LinkUp,
+    WatcherRuns,
+    BLine,
+    Break,
+    StartRetry,
+    PaneEnrols,
+    PtyRegisters,
+}
+
+const CORE: [Ev; 6] = [
+    Ev::Restore,
+    Ev::LinkDown,
+    Ev::LinkUp,
+    Ev::WatcherRuns,
+    Ev::BLine,
+    Ev::Break,
+];
+
+const WITH_SESSIONS: [Ev; 9] = [
+    Ev::Restore,
+    Ev::LinkDown,
+    Ev::LinkUp,
+    Ev::WatcherRuns,
+    Ev::BLine,
+    Ev::Break,
+    Ev::StartRetry,
+    Ev::PaneEnrols,
+    Ev::PtyRegisters,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tok {
+    Line,
+    Break,
+}
+
+/// What the rules say the row is, written from the rules and not from the code.
+#[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag for each fact the rules keep about the link and the evidence"
+)]
+struct Reference {
+    down: bool,
+    /// The book's idea of the link: set by a restore and by the watcher.
+    lost: bool,
+    /// The watcher is registered, and what its last pass saw.
+    #[expect(
+        clippy::option_option,
+        reason = "not registered, registered and not run, or what its last pass saw"
+    )]
+    watcher: Option<Option<bool>>,
+    restored: bool,
+    cli: Option<AgentCli>,
+    applied: bool,
+    stale_evidence: bool,
+    gap: bool,
+    pending: Vec<Tok>,
+    enrolled: Option<SessionId>,
+    taps: usize,
+}
+
+impl Reference {
+    fn lines_after_restore_clear(&mut self) {
+        if !self.lost {
+            self.stale_evidence = false;
+            self.gap = false;
+        }
+    }
+
+    fn edge(&mut self, edge: LinkEdge) {
+        match edge {
+            LinkEdge::Lost => {
+                self.lost = true;
+                if self.restored {
+                    self.stale_evidence = true;
+                }
+            }
+            LinkEdge::Regained => self.lost = false,
+            LinkEdge::None => {}
+        }
+    }
+}
+
+struct Run {
+    manager: Arc<SessionManager>,
+    sessions: Arc<AgentSessions>,
+    state: AgentsState,
+    screens: Arc<Screens>,
+    decoder: Decoder,
+    seq: u64,
+    generation: u64,
+    open: Vec<SessionId>,
+    reference: Reference,
+}
+
+fn feed(decoder: &mut Decoder, text: &str) -> Vec<JournalItem> {
+    let mut out = Vec::new();
+    decoder.feed(text.as_bytes(), &mut out);
+    out
+}
+
+impl Run {
+    fn new(manager: &Arc<SessionManager>) -> Self {
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Fixed),
+            Arc::clone(manager),
+            || HostTime(1_700_000_000_000),
+        ));
+        let screens = Arc::new(Screens::default());
+        let watched = Watched::default();
+        let state = AgentsState::new(
+            Arc::clone(&sessions),
+            Arc::clone(&screens) as Arc<dyn ScreenModel>,
+            Sources {
+                process: None,
+                process_every: PROCESS_EVERY,
+                helper: Arc::new(NoHelperKnown),
+                journal: None,
+                journal_retry: JOURNAL_RETRY,
+                watched: watched.clone(),
+            },
+        );
+        let mut decoder = Decoder::new(web(), watched, None);
+        feed(&mut decoder, "{\"start\":\"continue\"}\n");
+        feed(&mut decoder, "{\"generation\":1,\"created_ms\":1}\n");
+        Self {
+            manager: Arc::clone(manager),
+            sessions,
+            state,
+            screens,
+            decoder,
+            seq: 0,
+            generation: 1,
+            open: Vec::new(),
+            reference: Reference::default(),
+        }
+    }
+
+    fn pass_items(&self, items: Vec<JournalItem>) {
+        for item in items {
+            self.sessions.journal(&web(), item);
+        }
+    }
+
+    fn launch() -> tauminus_app::PaneLaunch {
+        tauminus_app::PaneLaunch {
+            server: key_b(),
+            agent: token_b(),
+            pane: pane_b(),
+        }
+    }
+
+    /// A session of the manager flagged as an agent's, not yet anyone's.
+    fn session(
+        &mut self,
+        handle: Option<&tauminus_app::agents::StreamHandle>,
+        sink: impl OutputSink,
+    ) -> SessionId {
+        let _ = handle;
+        let (_to_app, from_host) = tokio::sync::mpsc::channel(8);
+        let (input, _input) = tokio::sync::mpsc::channel(8);
+        let session = self.manager.attach(
+            self.manager.reserve().unwrap(),
+            TerminalStream {
+                input,
+                events: from_host,
+                terminator: Box::new(Nothing),
+            },
+            sink,
+            SessionMeta {
+                agent: true,
+                ..SessionMeta::local()
+            },
+        );
+        self.open.push(session);
+        session
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm for each event of the model, each with its reference"
+    )]
+    async fn apply(&mut self, event: Ev, cli: Option<AgentCli>) {
+        let launch = Self::launch();
+        match event {
+            Ev::Restore => {
+                let Some(verified) =
+                    self.state
+                        .verify(&key_b(), Some(&token_b()), std::slice::from_ref(&launch))
+                else {
+                    panic!("the identity of B is verified");
+                };
+                let down = self.reference.down;
+                self.state
+                    .adopt(&key_b(), Some(&token_b()), &[launch], cli, down, &verified);
+                let reference = &mut self.reference;
+                if reference.watcher.is_none() {
+                    reference.watcher = Some(None);
+                }
+                if !reference.restored {
+                    reference.restored = true;
+                    reference.cli = cli;
+                    if down {
+                        reference.lost = true;
+                        reference.stale_evidence = true;
+                    }
+                    for token in std::mem::take(&mut reference.pending) {
+                        match token {
+                            Tok::Line => {
+                                reference.applied = true;
+                                reference.lines_after_restore_clear();
+                            }
+                            Tok::Break => reference.gap = true,
+                        }
+                    }
+                }
+            }
+            Ev::LinkDown | Ev::LinkUp => {
+                let lost = event == Ev::LinkDown;
+                self.reference.down = lost;
+                self.watcher_pass();
+            }
+            Ev::WatcherRuns => {
+                if let Some(None) = self.reference.watcher {
+                    self.watcher_pass();
+                }
+            }
+            Ev::BLine => {
+                self.seq += 1;
+                let line = format!(
+                    "{{\"agent\":\"{}\",\"seq\":{},\"ms\":5,\"event\":\"PermissionRequest\"}}\n",
+                    token_b(),
+                    self.seq
+                );
+                let items = feed(&mut self.decoder, &line);
+                self.pass_items(items);
+                let reference = &mut self.reference;
+                if reference.restored {
+                    reference.applied = true;
+                    reference.lines_after_restore_clear();
+                } else {
+                    reference.pending.push(Tok::Line);
+                }
+            }
+            Ev::Break => {
+                self.generation += 1;
+                let text = format!(
+                    "{{\"start\":\"restart\"}}\n{{\"generation\":{},\"created_ms\":2}}\n",
+                    self.generation
+                );
+                let items = feed(&mut self.decoder, &text);
+                self.pass_items(items);
+                let reference = &mut self.reference;
+                if reference.restored {
+                    reference.gap = true;
+                } else if reference.pending.last() == Some(&Tok::Line) {
+                    reference.pending.push(Tok::Break);
+                }
+            }
+            Ev::StartRetry => {
+                if !self.reference.restored {
+                    return;
+                }
+                let started = self
+                    .sessions
+                    .start(StartRequest {
+                        host: web(),
+                        cli: AgentCli::ClaudeCode,
+                        args: Vec::new(),
+                        project: None,
+                        folder: None,
+                        executable: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(started, key_b());
+                self.reference.cli = self.reference.cli.or(Some(AgentCli::ClaudeCode));
+            }
+            Ev::PaneEnrols => {
+                if !self.reference.restored {
+                    return;
+                }
+                let (sink, handle) = self.sessions.sink(Quiet);
+                let session = self.session(Some(&handle), sink);
+                handle.set(session).unwrap();
+                let slot = self.sessions.reserve(&key_b()).unwrap();
+                self.sessions
+                    .stream_started_replaying(
+                        slot,
+                        session,
+                        &handle,
+                        &*self.screens,
+                        TerminalSize::new(100, 30).unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                self.reference.enrolled = Some(session);
+                self.reference.taps += 1;
+            }
+            Ev::PtyRegisters => {
+                let session = self.session(None, Quiet);
+                release_pty(&self.manager, session);
+            }
+        }
+    }
+
+    /// One pass of the link watcher, as the real task decides it.
+    fn watcher_pass(&mut self) {
+        let Some(known) = self.reference.watcher else {
+            return;
+        };
+        let lost = self.reference.down;
+        let edge = link_edge(known, lost);
+        match edge {
+            LinkEdge::Lost => self.sessions.link_lost(&web()),
+            LinkEdge::Regained => self.sessions.link_regained(&web()),
+            LinkEdge::None => {}
+        }
+        self.reference.watcher = Some(Some(lost));
+        // The reference's own reading of the same rule: a pass acts on a change,
+        // and the first pass sets the state from the level.
+        let reference_edge = match (known, lost) {
+            (Some(was), now) if was == now => LinkEdge::None,
+            (_, true) => LinkEdge::Lost,
+            (_, false) => LinkEdge::Regained,
+        };
+        assert_eq!(edge, reference_edge, "the link edge rule");
+        self.reference.edge(reference_edge);
+    }
+
+    fn check(&self, cli: Option<AgentCli>) -> Result<(), String> {
+        let reference = &self.reference;
+        let rows = self.sessions.rows();
+        if !reference.restored {
+            return if rows.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("rows without a restore: {rows:?}"))
+            };
+        }
+        let [row] = rows.as_slice() else {
+            return Err(format!("one row expected: {rows:?}"));
+        };
+        // (a) stale exactly while the link is down or evidence was lost.
+        let stale = reference.lost || reference.stale_evidence || reference.gap;
+        if row.state.is_stale() != stale {
+            return Err(format!(
+                "(a) stale is {} and the rules say {stale}",
+                row.state.is_stale()
+            ));
+        }
+        if reference.down && !row.state.is_stale() {
+            return Err("(a) fresh while the link is down".into());
+        }
+        // (b) every line of the verified key reached the row.
+        let expected = if reference.applied {
+            Activity::NeedsInput
+        } else {
+            Activity::Unknown
+        };
+        if row.state.activity() != expected {
+            return Err(format!(
+                "(b) activity is {:?} and the rules say {expected:?}",
+                row.state.activity()
+            ));
+        }
+        // (d) the CLI, once known, in the row and in the worker.
+        if row.cli != reference.cli {
+            return Err(format!(
+                "(d) cli {:?}, expected {:?}",
+                row.cli, reference.cli
+            ));
+        }
+        let _ = cli;
+        let taps = self.screens.taps.lock().unwrap();
+        if taps.len() != reference.taps {
+            return Err(format!(
+                "(e) {} taps for {} enrolments",
+                taps.len(),
+                reference.taps
+            ));
+        }
+        if let Some(tap) = taps.last() {
+            let agent = tap.agent.lock().unwrap();
+            let want = reference.cli.map_or("unknown", AgentCli::id);
+            if *agent != want {
+                return Err(format!("(d) the worker has {agent:?}, the row {want:?}"));
+            }
+        }
+        // (e) the stream is the one that enrolled, and no PTY ever is.
+        if row.attached != reference.enrolled {
+            return Err(format!(
+                "(e) attached {:?}, enrolled {:?}",
+                row.attached, reference.enrolled
+            ));
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) {
+        for session in self.open.drain(..) {
+            let _ = self.manager.close_and_wait(session).await;
+        }
+    }
+}
+
+/// Every sequence of `events` of length 1 to `depth`, run and checked.
+fn explore(events: &[Ev], depth: usize, cli: Option<AgentCli>) -> usize {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let manager = Arc::new(SessionManager::new(SessionConfig::default()));
+    let mut count = 0;
+    runtime.block_on(async {
+        for length in 1..=depth {
+            let total = events.len().pow(u32::try_from(length).unwrap());
+            for n in 0..total {
+                let mut rest = n;
+                let sequence: Vec<Ev> = (0..length)
+                    .map(|_| {
+                        let event = events[rest % events.len()];
+                        rest /= events.len();
+                        event
+                    })
+                    .collect();
+                let mut run = Run::new(&manager);
+                for event in &sequence {
+                    run.apply(*event, cli).await;
+                }
+                // The watcher's first pass is a task that runs soon after the
+                // restore: the checks are of the state after it has.
+                if run.reference.watcher == Some(None) {
+                    run.apply(Ev::WatcherRuns, cli).await;
+                }
+                let verdict = run.check(cli);
+                run.finish().await;
+                if let Err(why) = verdict {
+                    panic!("{sequence:?} with cli {cli:?}: {why}");
+                }
+                count += 1;
+            }
+        }
+    });
+    count
+}
+
+#[test]
+fn every_ordering_of_the_restore_the_link_and_the_journal_keeps_the_rules() {
+    let mut count = 0;
+    for cli in [None, Some(AgentCli::Codex)] {
+        count += explore(&CORE, 5, cli);
+    }
+    assert!(count > 15_000, "{count}");
+}
+
+#[test]
+fn every_ordering_with_a_start_retry_a_pane_stream_and_a_pty_keeps_the_rules() {
+    let mut count = 0;
+    for cli in [None, Some(AgentCli::Codex)] {
+        count += explore(&WITH_SESSIONS, 4, cli);
+    }
+    assert!(count > 10_000, "{count}");
+}
+
+// The feeds of a host: one reader at most, started when the link is usable and a
+// helper is verified, and found again after every rise.
+
+/// A journal source that counts the streams that are open at once, which die with
+/// the link.
+struct Streams {
+    link_up: AtomicBool,
+    live: AtomicUsize,
+    peak: AtomicUsize,
+    opens: AtomicUsize,
+    close: tokio::sync::Notify,
+}
+
+struct Stream {
+    streams: Arc<Streams>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.streams.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl JournalStream for Stream {
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, EventSourceError>> {
+        Box::pin(async move {
+            self.streams.close.notified().await;
+            Ok(None)
+        })
+    }
+}
+
+struct Source(Arc<Streams>);
+
+impl AgentEventSource for Source {
+    fn open<'a>(
+        &'a self,
+        _: &'a HostRef,
+        _: Option<tauminus_domain::agent_journal::Position>,
+    ) -> BoxFuture<'a, Result<Box<dyn JournalStream>, EventSourceError>> {
+        let streams = &self.0;
+        if !streams.link_up.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(EventSourceError::NotConnected) });
+        }
+        streams.opens.fetch_add(1, Ordering::SeqCst);
+        let live = streams.live.fetch_add(1, Ordering::SeqCst) + 1;
+        streams.peak.fetch_max(live, Ordering::SeqCst);
+        let stream = Stream {
+            streams: Arc::clone(streams),
+        };
+        Box::pin(async move { Ok(Box::new(stream) as Box<dyn JournalStream>) })
+    }
+}
+
+/// A locator whose probe takes 100 ms and whose answer is the helper being there
+/// on the connection the probe began on: a connection that dies under the probe
+/// finds nothing.
+struct Locator {
+    helper: AtomicBool,
+    link_up: Arc<AtomicBool>,
+    /// Counts the connections that came up.
+    epoch: AtomicUsize,
+    last_probe_epoch: AtomicUsize,
+    last_saw_helper: AtomicBool,
+}
+
+impl HelperLocator for Locator {
+    fn path<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+        let began = self.epoch.load(Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let found = self.helper.load(Ordering::SeqCst)
+                && self.link_up.load(Ordering::SeqCst)
+                && self.epoch.load(Ordering::SeqCst) == began;
+            self.last_probe_epoch.store(began, Ordering::SeqCst);
+            self.last_saw_helper.store(found, Ordering::SeqCst);
+            found.then(|| "/home/me/guard".to_owned())
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fe {
+    LinkUp,
+    LinkDown,
+    /// The link drops and comes back at once: the watch sees one change.
+    Flap,
+    HelperAppears,
+    StreamEnds,
+    Restore,
+}
+
+const FEEDS: [Fe; 6] = [
+    Fe::LinkUp,
+    Fe::LinkDown,
+    Fe::Flap,
+    Fe::HelperAppears,
+    Fe::StreamEnds,
+    Fe::Restore,
+];
+
+async fn settle(by: std::time::Duration) {
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(by).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one run: the host's parts, the events, and the checks"
+)]
+async fn feeds_run(sequence: &[Fe]) -> Result<(), String> {
+    use tauminus_app::host_links::{IncompleteState, LinkStatus};
+    let sessions = Arc::new(AgentSessions::new(
+        Arc::new(Fixed),
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    ));
+    let streams = Arc::new(Streams {
+        link_up: AtomicBool::new(false),
+        live: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        opens: AtomicUsize::new(0),
+        close: tokio::sync::Notify::new(),
+    });
+    let locator = Arc::new(Locator {
+        helper: AtomicBool::new(false),
+        link_up: Arc::new(AtomicBool::new(false)),
+        epoch: AtomicUsize::new(0),
+        last_probe_epoch: AtomicUsize::new(usize::MAX),
+        last_saw_helper: AtomicBool::new(false),
+    });
+    let sources = Arc::new(Sources {
+        process: None,
+        process_every: PROCESS_EVERY,
+        helper: Arc::clone(&locator) as Arc<dyn HelperLocator>,
+        journal: Some(Arc::new(Source(Arc::clone(&streams)))),
+        journal_retry: JOURNAL_RETRY,
+        watched: Watched::default(),
+    });
+    let feeds: Arc<Mutex<std::collections::HashMap<HostId, Feeds>>> = Arc::default();
+    let (link, status) = tokio::sync::watch::channel(LinkStatus::Connecting);
+    let mut relink = None;
+    let mut restored = false;
+    let mut tasks = Vec::new();
+    for event in sequence {
+        match event {
+            Fe::Flap => {
+                // Down, then up on a new connection, with nothing between.
+                streams.close.notify_waiters();
+                locator.epoch.fetch_add(1, Ordering::SeqCst);
+                streams.link_up.store(true, Ordering::SeqCst);
+                locator.link_up.store(true, Ordering::SeqCst);
+                link.send_replace(LinkStatus::Reconnecting {
+                    attempt: 1,
+                    retry_at_ms: 0,
+                });
+                link.send_replace(LinkStatus::StateUnavailable(IncompleteState {
+                    reason: "state is being read".into(),
+                    tmux: None,
+                }));
+            }
+            Fe::LinkUp | Fe::LinkDown => {
+                let up = *event == Fe::LinkUp;
+                if up && !streams.link_up.load(Ordering::SeqCst) {
+                    locator.epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                streams.link_up.store(up, Ordering::SeqCst);
+                locator.link_up.store(up, Ordering::SeqCst);
+                link.send_replace(if up {
+                    LinkStatus::StateUnavailable(IncompleteState {
+                        reason: "state is being read".into(),
+                        tmux: None,
+                    })
+                } else {
+                    LinkStatus::Reconnecting {
+                        attempt: 1,
+                        retry_at_ms: 0,
+                    }
+                });
+                if !up {
+                    // A stream dies with its link.
+                    streams.close.notify_waiters();
+                }
+            }
+            Fe::HelperAppears => locator.helper.store(true, Ordering::SeqCst),
+            Fe::StreamEnds => streams.close.notify_waiters(),
+            Fe::Restore => {
+                if relink.is_none() {
+                    relink = Some(spawn_relink(
+                        Arc::clone(&sessions),
+                        Arc::clone(&sources),
+                        Arc::clone(&feeds),
+                        web(),
+                        status.clone(),
+                    ));
+                }
+                restored = true;
+                let (sessions, sources, feeds, status) = (
+                    Arc::clone(&sessions),
+                    Arc::clone(&sources),
+                    Arc::clone(&feeds),
+                    status.clone(),
+                );
+                tasks.push(tokio::spawn(async move {
+                    drive_feeds(&sessions, &sources, &feeds, &web(), status).await;
+                }));
+            }
+        }
+        settle(std::time::Duration::from_millis(10)).await;
+    }
+    // Chained probes (each 100 ms) and the waits between streams (5 s) all run.
+    for _ in 0..16 {
+        settle(std::time::Duration::from_secs(5)).await;
+    }
+    let usable = streams.link_up.load(Ordering::SeqCst);
+    let live = streams.live.load(Ordering::SeqCst);
+    let result = (|| {
+        // (c) at most one reader at any time, one feed entry for the host.
+        let peak = streams.peak.load(Ordering::SeqCst);
+        if peak > 1 {
+            return Err(format!("(c) {peak} streams were open at once"));
+        }
+        if feeds.lock().unwrap().len() > 1 {
+            return Err("(c) more than one feed entry".into());
+        }
+        // A reader is running when the link is usable and the last probe found the
+        // helper; with the link down no stream is open.
+        if !usable && live != 0 {
+            return Err(format!("{live} streams are open with the link down"));
+        }
+        // Every connection that came up while the feeds were followed was probed.
+        if restored
+            && usable
+            && locator.last_probe_epoch.load(Ordering::SeqCst)
+                != locator.epoch.load(Ordering::SeqCst)
+        {
+            return Err("(c) the connection that is up was never probed".into());
+        }
+        let probed_helper = locator.last_saw_helper.load(Ordering::SeqCst);
+        if restored && usable && probed_helper && live != 1 {
+            return Err(format!(
+                "no reader though the link is up and the last probe found the helper (live {live})"
+            ));
+        }
+        Ok(())
+    })();
+    for task in tasks {
+        task.abort();
+    }
+    if let Some(relink) = relink {
+        relink.abort();
+    }
+    for feed in feeds.lock().unwrap().values() {
+        for task in [&feed.process, &feed.journal].into_iter().flatten() {
+            task.abort();
+        }
+    }
+    result
+}
+
+#[test]
+fn every_ordering_of_the_link_the_helper_and_the_stream_keeps_one_reader() {
+    let mut count = 0;
+    for length in 1..=5_u32 {
+        for n in 0..FEEDS.len().pow(length) {
+            let mut rest = n;
+            let sequence: Vec<Fe> = (0..length)
+                .map(|_| {
+                    let event = FEEDS[rest % FEEDS.len()];
+                    rest /= FEEDS.len();
+                    event
+                })
+                .collect();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            if let Err(why) = runtime.block_on(feeds_run(&sequence)) {
+                panic!("{sequence:?}: {why}");
+            }
+            count += 1;
+        }
+    }
+    assert_eq!(count, 6 + 36 + 216 + 1296 + 7776);
+}

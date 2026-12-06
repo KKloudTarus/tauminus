@@ -156,6 +156,30 @@ pub enum AgentError {
     Runtime(#[from] AgentRuntimeError),
 }
 
+/// What the link watcher does about the link's state in one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEdge {
+    /// The host is marked lost: its rows go stale.
+    Lost,
+    /// The host's loss is ended.
+    Regained,
+    /// Nothing changed.
+    None,
+}
+
+/// The decision of one pass of [`AgentSessions::watch_link`]. `was_lost` is what
+/// the last pass saw (`None` before the first) and `lost` what the link is now.
+/// The first pass is level-triggered, so a loss that something else marked before
+/// the watcher ran is ended when the link is up; later passes act on a change only.
+#[must_use]
+pub fn link_edge(was_lost: Option<bool>, lost: bool) -> LinkEdge {
+    match (lost, was_lost) {
+        (true, Some(true)) | (false, Some(false)) => LinkEdge::None,
+        (true, _) => LinkEdge::Lost,
+        (false, _) => LinkEdge::Regained,
+    }
+}
+
 /// What reports agent status for a session, as the list says it (9.2-R12).
 /// Only a source that reads now is tracked, and each of the three says so on
 /// its own: the host's hook journal where a reader of it runs, the screen of
@@ -2016,10 +2040,10 @@ impl AgentSessions {
                 let Some(sessions) = weak.upgrade() else {
                     return;
                 };
-                if lost && was_lost != Some(true) {
-                    sessions.link_lost(&HostRef::Saved(host.clone()));
-                } else if !lost && was_lost != Some(false) {
-                    sessions.link_regained(&HostRef::Saved(host.clone()));
+                match link_edge(was_lost, lost) {
+                    LinkEdge::Lost => sessions.link_lost(&HostRef::Saved(host.clone())),
+                    LinkEdge::Regained => sessions.link_regained(&HostRef::Saved(host.clone())),
+                    LinkEdge::None => {}
                 }
                 was_lost = Some(lost);
                 drop(sessions);
