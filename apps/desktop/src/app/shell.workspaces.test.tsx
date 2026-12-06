@@ -341,6 +341,86 @@ describe("AppShell restore outcome", () => {
     expect(open.mock.lastCall?.[0]).toMatchObject({ kind: "host", hostId, folder: "/correct" });
   });
 
+  it.each([false, true])(
+    "uses the confirmed project folder after an inline SSH repair failed (explicit folder: %s)",
+    async (explicit) => {
+      const hosts = fakeHosts();
+      const hostId = (await hosts.saveHost({ label: "Build", address: "reconnect.test" })).hosts[0]!
+        .id;
+      const projects = fakeProjects({
+        hosts: () => [hostId],
+        folders: ["/old", "/fixed", "/moved"].map((path) => ({ host: hostId, path })),
+      });
+      const { added: project } = await projects.add({ host: hostId, path: "/old", name: "Work" });
+      const store = fakeWorkspace();
+      const launch = { kind: "host", hostId, transport: "plainSsh" } as const;
+      await store.save({
+        activeTab: "work",
+        tabs: [
+          {
+            id: "work",
+            title: "Work",
+            projectId: project.id,
+            hostId,
+            kind: "terminal",
+            tree: { kind: "pane", launch: { ...launch, ...(explicit ? { folder: "/old" } : {}) } },
+          },
+        ],
+      });
+      const attempts: string[] = [];
+      const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+        if (spec.kind === "host") {
+          const folder =
+            spec.folder ?? (await projects.list()).find((p) => p.id === spec.project)!.path;
+          attempts.push(folder);
+          if (folder !== "/fixed" && folder !== "/moved") {
+            throw new SessionCommandError({
+              code: "folder_unavailable",
+              message: "Missing " + folder,
+            });
+          }
+        }
+        return fakeSessions.open(spec, size, events);
+      });
+      const make = () => shell(hosts, { ...fakeSessions, open }, undefined, projects);
+      const first = make();
+      await first.projects.load();
+      await first.restoreWorkspace(store);
+      const view = await render(<Root shell={first} />);
+      await view.getByRole("textbox", { name: "New folder" }).fill("/typo");
+      await view.getByRole("button", { name: "Open in this folder" }).click();
+      await expect.element(view.getByText("Missing /typo")).toBeVisible();
+      const choose = view.getByRole("button", { name: "Choose another folder" });
+      await choose.click();
+      await view.getByRole("button", { name: "Cancel", exact: true }).click();
+      await view.getByRole("button", { name: "Retry", exact: true }).click();
+      await vi.waitFor(() => expect(attempts).toEqual(["/old", "/typo", "/typo"]));
+      await choose.click();
+      await view.getByRole("textbox", { name: "Folder", exact: true }).fill("/fixed");
+      await view.getByRole("button", { name: "Save", exact: true }).click();
+      await vi.waitFor(() => expect(attempts).toEqual(["/old", "/typo", "/typo", "/fixed"]));
+      await vi.waitFor(() =>
+        expect(
+          first.workspace.terminal(first.workspace.activeTab!.focused)?.getStatus(),
+        ).toMatchObject({ kind: "running" }),
+      );
+      await vi.waitFor(() =>
+        expect(store.saved?.tabs[0]?.tree).toEqual({
+          kind: "pane",
+          launch: { ...launch, ...(explicit ? { folder: "/fixed" } : {}) },
+        }),
+      );
+      first.dispose();
+      await view.unmount();
+      await projects.setPath(project.id, "/moved");
+      const second = make();
+      await second.projects.load();
+      await second.restoreWorkspace(store);
+      await render(<Root shell={second} />);
+      await vi.waitFor(() => expect(attempts[4]).toBe(explicit ? "/fixed" : "/moved"));
+    },
+  );
+
   it("opens two cold SSH panes on their own channels and skips startup on folder repair", async () => {
     const hosts = fakeHosts();
     const snippets = fakeSnippets(() => ["snippet-1"]);

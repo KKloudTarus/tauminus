@@ -1905,6 +1905,12 @@ export class TerminalController {
     this.focus();
   }
 
+  /** The project picker confirmed a new path. Let the opener resolve it from the project. */
+  retryInProjectFolder(): void {
+    this.#folderTrial = undefined;
+    this.retry();
+  }
+
   /** What to call this terminal before a program sets a title. */
   get defaultTitle(): string {
     switch (this.spec.kind) {

@@ -2238,7 +2238,7 @@ export class AppShell {
     const spec = terminal?.spec;
     if ((spec?.kind === "local" || spec?.kind === "host") && spec.folder !== undefined) {
       this.#repairFolder(repair.pane, saved.path);
-    } else terminal?.retry();
+    } else terminal?.retryInProjectFolder();
   }
 
   /**
