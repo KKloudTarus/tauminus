@@ -763,6 +763,107 @@ describe("Host tools edit form", () => {
     expect(saved.notes).toBe("moved");
   });
 
+  it("keeps the guard a deleted group gave an untagged host beside a pattern typed here", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({
+      name: "ops",
+      settings: { guard: { enabled: true, allow: ["ls *"], deny: ["reboot"] } },
+    });
+    const group = (await client.list()).groups[0]!.id;
+    await client.saveHost({ label: "db", address: "db.lan", group });
+    const { screen, hosts, groups, left } = await open(client, { host: "db" });
+    expect(hosts()[0]!.guarded).toBe(true);
+    await screen.getByText("Prod guard").click();
+    await screen.getByLabelText(/Always ask before/u).fill("rm *");
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.poll(groups).toEqual([]);
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    const saved = hosts()[0]!;
+    expect(saved.settings.guard?.enabled).toBe(true);
+    expect(saved.settings.guard?.allow).toEqual(["ls *"]);
+    expect(saved.settings.guard?.deny?.toSorted()).toEqual(["reboot", "rm *"]);
+    expect(saved.guarded).toBe(true);
+  });
+
+  it("keeps the variables a deleted group gave when only the history choice changed", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({ name: "ops", settings: { env: [{ name: "LANG", value: "C" }] } });
+    const group = (await client.list()).groups[0]!.id;
+    await client.saveHost({ label: "db", address: "db.lan", group });
+    const { screen, hosts, groups, left } = await open(client, { host: "db" });
+    await screen.getByText("Session").click();
+    await screen
+      .getByRole("combobox", { name: "Record commands in the history" })
+      .selectOptions("off");
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.poll(groups).toEqual([]);
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.settings).toMatchObject({
+      history: false,
+      env: [{ name: "LANG", value: "C" }],
+    });
+  });
+
+  it("keeps the port a group delete copied after its form closed and No group was chosen", async () => {
+    const base = fakeHosts();
+    await base.saveGroup({ name: "ops", settings: { port: 2222 } });
+    const group = (await base.list()).groups[0]!.id;
+    await base.saveHost({ label: "db", address: "db.lan", group });
+    const gate = held();
+    const client: HostsClient = {
+      ...base,
+      deleteGroup: async (id) => {
+        await gate.promise;
+        return base.deleteGroup(id);
+      },
+    };
+    const { screen, hosts, groups, left } = await open(client, { host: "db" });
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await screen.getByRole("button", { name: "Cancel" }).click();
+    await screen.getByRole("combobox", { name: "Group" }).selectOptions("");
+    gate.release();
+    await expect.poll(groups).toEqual([]);
+    await expect.element(screen.getByLabelText("Port", { exact: true })).toHaveValue("2222");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.settings.port).toBe(2222);
+    expect(hosts()[0]!.group).toBeNull();
+  });
+
+  it("saves a field typed here over the value a group delete copied", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({
+      name: "ops",
+      settings: { port: 2222, guard: { enabled: true, allow: [], deny: [] } },
+    });
+    const group = (await client.list()).groups[0]!.id;
+    await client.saveHost({ label: "db", address: "db.lan", group });
+    const { screen, hosts, groups, left } = await open(client, { host: "db" });
+    await screen.getByRole("textbox", { name: /^Port/u }).fill("2200");
+    await screen.getByText("Prod guard").click();
+    await screen
+      .getByRole("combobox", { name: "Check commands before they run" })
+      .selectOptions("off");
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.poll(groups).toEqual([]);
+    await expect.element(screen.getByRole("textbox", { name: /^Port/u })).toHaveValue("2200");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.settings.port).toBe(2200);
+    expect(hosts()[0]!.settings.guard?.enabled).toBe(false);
+    expect(hosts()[0]!.guarded).toBe(false);
+  });
+
   it("shows no group jump host for a host with its own ProxyCommand", async () => {
     const client = fakeHosts();
     await client.saveGroup({ name: "ops", settings: { jumps: ["bastion"] } });

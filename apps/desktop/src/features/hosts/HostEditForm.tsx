@@ -40,7 +40,7 @@ import {
   inheritedGuard,
   inheritedGuardText,
   ownsPath,
-  rebased,
+  merged,
   list,
   mergedEnvProblem,
   ownEnvNames,
@@ -122,10 +122,9 @@ export function HostForm({
   onCancel?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
-  // The host as the draft started from it; deleting a group saves it again
-  // behind the form, and the draft then moves onto the new copy.
+  // The host as the draft last met it. Deleting a group saves the host
+  // again behind the form; the draft then merges onto the new copy.
   const [base, setBase] = useState(() => hostFields(host));
-  const [saved, setSaved] = useState(() => hostDraft(host));
   const [identity, setIdentity] = useState(base.identity);
   const [triggers, setTriggers] = useState(base.triggers);
   const { view } = store.getSnapshot();
@@ -201,47 +200,63 @@ export function HostForm({
   };
 
   /**
-   * Back from the group form, with the group it saved if any. A group delete
-   * copies what the host inherited onto it, so the draft moves onto the host
-   * as saved now: each field left alone takes the saved value, each changed
-   * field keeps the change, and a chosen group that is gone falls back to
+   * The draft merged onto `now`, the host as saved now, field by field and
+   * entry by entry (`merged`). A chosen group that is gone falls back to
    * "No group".
    */
+  const onto = (now: HostFields): HostFields => {
+    const next = merged(base, current, now);
+    const kept = store.getSnapshot().view.groups.some((item) => item.id === next.group);
+    return kept ? next : { ...next, group: "" };
+  };
+
+  // The host saved again while the form is open, by a group delete inside
+  // it or one still running after its group form closed: the draft moves
+  // onto it, so a save never writes back what the host held before.
+  const [met, setMet] = useState(host);
+  if (host !== met) {
+    setMet(host);
+    const now = hostFields(host);
+    if (changedFields(now, base).length > 0) {
+      show(onto(now));
+      setBase(now);
+    }
+  }
+
+  /** Back from the group form, with the group it saved if any. */
   const backFromGroup = (savedGroup?: string) => {
     groupRun.next();
     setGroupEditor(undefined);
     setGroupDirty(false);
-    const { view: now } = store.getSnapshot();
-    const persisted = now.hosts.find((item) => item.id === host.id);
-    const next = persisted ? rebased(current, base, hostFields(persisted)) : current;
-    const kept = now.groups.some((item) => item.id === next.group) ? next.group : "";
-    show({ ...next, group: savedGroup ?? kept });
-    if (persisted) {
-      setBase(hostFields(persisted));
-      setSaved(hostDraft(persisted));
-    }
+    if (savedGroup !== undefined) setGroup(savedGroup);
+    else if (!store.getSnapshot().view.groups.some((item) => item.id === group)) setGroup("");
   };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    // The host as saved now; the draft merges onto it if it changed.
+    const latest = store.getSnapshot().view.hosts.find((item) => item.id === host.id) ?? host;
+    const now = hostFields(latest);
+    const draft = changedFields(now, base).length > 0 ? onto(now) : current;
+    if (draft !== current) {
+      show(draft);
+      setBase(now);
+    }
     // Only what the protocol shows is checked; hidden fields go back to their
     // saved values, so every error below names a field on screen.
-    const fields = withHiddenSaved(
-      { user, jumps, direct, identityFiles, identityAgent, identity, session, startup },
-      saved,
-      shown,
-    );
+    const visible = hostFieldsFor(draft.protocol);
+    const fields = withHiddenSaved(draft, hostDraft(latest), visible);
     const withOptions = withSession(
-      { ...host.settings, identity: fields.identity || null },
+      { ...latest.settings, identity: fields.identity || null },
       fields.session,
     );
     const found = problemsOf({
-      label,
+      label: draft.label,
       emptyLabel: "Enter a name for this host",
-      address,
-      tags,
-      port: portText,
-      ...(shown.signIn
+      address: draft.address,
+      tags: draft.tags,
+      port: draft.port,
+      ...(visible.signIn
         ? {
             user: fields.user,
             jumps: fields.direct ? "" : fields.jumps,
@@ -249,18 +264,21 @@ export function HostForm({
             identityAgent: fields.identityAgent,
           }
         : {}),
-      guard,
-      proxyCommand: host.settings.route?.kind === "proxyCommand",
+      guard: draft.guard,
+      proxyCommand: latest.settings.route?.kind === "proxyCommand",
     });
     if (typeof withOptions === "string") found.env = withOptions;
-    else if (shown.session.env) {
-      const merged = mergedEnvProblem(withOptions.env ?? [], inherited.env);
-      if (merged !== undefined) found.env = merged;
+    else if (visible.session.env) {
+      const env = mergedEnvProblem(
+        withOptions.env ?? [],
+        inheritedConnection(store.getSnapshot().view.groups, draft.group, identities).env,
+      );
+      if (env !== undefined) found.env = env;
     }
     if (check.fail(found) || typeof withOptions === "string") return;
-    const forwards = shown.forwards
-      ? rulesToSave(rules)
-      : savedForwards(rules, host.forwards ?? []);
+    const forwards = visible.forwards
+      ? rulesToSave(draft.rules)
+      : savedForwards(draft.rules, latest.forwards ?? []);
     if (!Array.isArray(forwards)) {
       setForwardError(forwards);
       return;
@@ -269,25 +287,25 @@ export function HostForm({
     try {
       await store.saveHost({
         id: host.id,
-        label,
-        address: hostOf(address),
-        protocol,
-        group: group || null,
-        tags: list(tags) ?? [],
-        ...(notes !== base.notes ? { notes } : {}),
+        label: draft.label,
+        address: hostOf(draft.address),
+        protocol: draft.protocol,
+        group: draft.group || null,
+        tags: list(draft.tags) ?? [],
+        ...(draft.notes !== now.notes ? { notes: draft.notes } : {}),
         settings: withTriggers(
           withGuard(
             withEdits(withOptions, {
               user: fields.user,
-              port: portText,
+              port: draft.port,
               jumps: fields.jumps,
               direct: fields.direct,
               identityFiles: fields.identityFiles,
               identityAgent: fields.identityAgent,
             }),
-            guard,
+            draft.guard,
           ),
-          highlightSets ? triggers : undefined,
+          highlightSets ? draft.triggers : undefined,
         ),
         forwards,
         // Without the library this window cannot show them; keep them as saved.

@@ -719,42 +719,145 @@ const HOST_FIELDS = [
   "triggers",
 ] as const satisfies readonly (keyof HostFields)[];
 
-const sameField = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/**
+ * Whether two field values hold the same thing. A forward row's `uid` only
+ * keys it on screen, so two reads of one saved rule compare equal.
+ */
+const sameField = (a: unknown, b: unknown) =>
+  JSON.stringify(a, uidless) === JSON.stringify(b, uidless);
+
+function uidless(key: string, value: unknown): unknown {
+  return key === "uid" ? undefined : value;
+}
 
 /** The fields `draft` changed from `base`. O(n) in the size of the fields. */
 export function changedFields(draft: HostFields, base: HostFields): (keyof HostFields)[] {
   return HOST_FIELDS.filter((key) => !sameField(draft[key], base[key]));
 }
 
+/** One value three ways: the person's unless they left it as it was. */
+function leaf<T>(base: T, ours: T, theirs: T): T {
+  return sameField(ours, base) ? theirs : ours;
+}
+
 /**
- * The draft over the host as saved again behind it, as deleting its group
- * does when it copies what the host inherited onto it: a field the draft
- * left as `before` takes the saved value, and a field the person changed
- * keeps the change. O(n) in the size of the fields.
+ * A list three ways, entry by entry under `key`: the person's adds, removes
+ * and edits against `base` go onto `theirs`, and every other entry is as
+ * `theirs` has it. The person's order comes first, then what `theirs` added,
+ * as `inherit` puts a host's own sets before its group's. O(n) over the
+ * three lists.
  */
-export function rebased(draft: HostFields, before: HostFields, after: HostFields): HostFields {
-  const changed = new Set(changedFields(draft, before));
-  const pick = <K extends keyof HostFields>(key: K): HostFields[K] =>
-    changed.has(key) ? draft[key] : after[key];
+export function mergedEntries<T>(
+  base: readonly T[],
+  ours: readonly T[],
+  theirs: readonly T[],
+  key: (entry: T) => string,
+): T[] {
+  if (sameField(ours, base)) return [...theirs];
+  if (sameField(theirs, base)) return [...ours];
+  const before = new Map(base.map((entry) => [key(entry), entry]));
+  const mine = new Set(ours.map(key));
+  const now = new Map(theirs.map((entry) => [key(entry), entry]));
+  const out: T[] = [];
+  for (const entry of ours) {
+    const id = key(entry);
+    const was = before.get(id);
+    const is = now.get(id);
+    // An entry the person left alone follows `theirs`: kept, edited or gone.
+    if (was !== undefined && sameField(entry, was)) {
+      if (is !== undefined) out.push(is);
+    } else out.push(entry);
+  }
+  for (const entry of theirs) {
+    const id = key(entry);
+    if (!mine.has(id) && !before.has(id)) out.push(entry);
+  }
+  return out;
+}
+
+/** A text of `separator`-joined entries three ways, as `mergedEntries`. */
+function mergedText(
+  base: string,
+  ours: string,
+  theirs: string,
+  split: (text: string) => string[],
+  key: (entry: string) => string,
+  separator: string,
+): string {
+  if (ours === base) return theirs;
+  if (theirs === base) return ours;
+  return mergedEntries(split(base), split(ours), split(theirs), key).join(separator);
+}
+
+const same = (entry: string) => entry;
+
+/** An environment line's name, or the line when it has none. */
+function envKey(line: string): string {
+  const entry = envEntry(line);
+  return typeof entry === "string" ? line : entry.name;
+}
+
+const tagList = (text: string) => list(text) ?? [];
+
+/**
+ * The draft (`ours`) over the host as saved now (`theirs`), both from the
+ * host the form loaded (`base`), a field at a time: deleting a group saves
+ * what the host inherited onto it behind the form. A value the person left
+ * as it was takes the saved one, and a value they changed keeps the change.
+ * Lists merge entry by entry, so a pattern, variable, tag, forward rule,
+ * snippet or highlight set the deletion copied stays beside the person's
+ * own. O(n) in the size of the fields.
+ */
+export function merged(base: HostFields, ours: HostFields, theirs: HostFields): HostFields {
+  const scalar = <K extends keyof HostFields>(name: K): HostFields[K] =>
+    leaf(base[name], ours[name], theirs[name]);
+  // Jump hosts and "connect directly" are one choice, as `resolve_route` reads them.
+  const path = leaf(
+    { jumps: base.jumps, direct: base.direct },
+    { jumps: ours.jumps, direct: ours.direct },
+    { jumps: theirs.jumps, direct: theirs.direct },
+  );
   return {
-    label: pick("label"),
-    address: pick("address"),
-    protocol: pick("protocol"),
-    user: pick("user"),
-    port: pick("port"),
-    group: pick("group"),
-    tags: pick("tags"),
-    notes: pick("notes"),
-    jumps: pick("jumps"),
-    direct: pick("direct"),
-    identityFiles: pick("identityFiles"),
-    identityAgent: pick("identityAgent"),
-    identity: pick("identity"),
-    guard: pick("guard"),
-    session: pick("session"),
-    rules: pick("rules"),
-    startup: pick("startup"),
-    triggers: pick("triggers"),
+    label: scalar("label"),
+    address: scalar("address"),
+    protocol: scalar("protocol"),
+    user: scalar("user"),
+    port: scalar("port"),
+    group: scalar("group"),
+    tags: mergedText(base.tags, ours.tags, theirs.tags, tagList, (tag) => tag.toLowerCase(), ", "),
+    notes: scalar("notes"),
+    jumps: path.jumps,
+    direct: path.direct,
+    identityFiles: scalar("identityFiles"),
+    identityAgent: scalar("identityAgent"),
+    identity: scalar("identity"),
+    guard: {
+      enabled: leaf(base.guard.enabled, ours.guard.enabled, theirs.guard.enabled),
+      allow: mergedText(base.guard.allow, ours.guard.allow, theirs.guard.allow, lines, same, "\n"),
+      deny: mergedText(base.guard.deny, ours.guard.deny, theirs.guard.deny, lines, same, "\n"),
+    },
+    session: {
+      forwardAgent: leaf(
+        base.session.forwardAgent,
+        ours.session.forwardAgent,
+        theirs.session.forwardAgent,
+      ),
+      history: leaf(base.session.history, ours.session.history, theirs.session.history),
+      encoding: leaf(base.session.encoding, ours.session.encoding, theirs.session.encoding),
+      env: mergedText(
+        base.session.env,
+        ours.session.env,
+        theirs.session.env,
+        envLines,
+        envKey,
+        "\n",
+      ),
+    },
+    rules: mergedEntries(base.rules, ours.rules, theirs.rules, (row) =>
+      row.id === null ? `new ${row.uid}` : row.id,
+    ),
+    startup: mergedEntries(base.startup, ours.startup, theirs.startup, same),
+    triggers: mergedEntries(base.triggers, ours.triggers, theirs.triggers, same),
   };
 }
 

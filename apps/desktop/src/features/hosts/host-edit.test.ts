@@ -25,7 +25,8 @@ import {
   ownsPath,
   patternsProblem,
   problemsOf,
-  rebased,
+  merged,
+  mergedEntries,
   savedForwards,
   sessionFields,
   sessionSettingsFor,
@@ -580,7 +581,7 @@ const savedHost = (settings: HostView["settings"], extra: Partial<HostView> = {}
   ...extra,
 });
 
-describe("rebased", () => {
+describe("merged", () => {
   it("moves untouched fields onto the saved host and keeps the changed ones", () => {
     const before = hostFields(savedHost({}));
     const after = hostFields(
@@ -590,7 +591,7 @@ describe("rebased", () => {
       ),
     );
     const draft = { ...before, user: "me", notes: "typed" };
-    const next = rebased(draft, before, after);
+    const next = merged(before, draft, after);
     expect(next.port).toBe("2222");
     expect(next.guard).toEqual({ enabled: "on", allow: "", deny: "reboot" });
     expect(next.group).toBe("");
@@ -599,14 +600,125 @@ describe("rebased", () => {
     expect(changedFields(next, after)).toEqual(["user", "notes"]);
   });
 
+  it("keeps the guard a delete copied when the person only added a pattern", () => {
+    const before = hostFields(savedHost({}));
+    const after = hostFields(
+      savedHost({ guard: { enabled: true, allow: ["ls *"], deny: ["reboot"] } }, { group: null }),
+    );
+    const draft = { ...before, guard: { ...before.guard, deny: "rm *" } };
+    expect(merged(before, draft, after).guard).toEqual({
+      enabled: "on",
+      allow: "ls *",
+      deny: "rm *\nreboot",
+    });
+    // A choice the person made wins over the copied one.
+    const off = { ...draft, guard: { ...draft.guard, enabled: "off" as const } };
+    expect(merged(before, off, after).guard.enabled).toBe("off");
+  });
+
+  it("keeps the variables a delete copied when the person changed another session field", () => {
+    const before = hostFields(savedHost({}));
+    const after = hostFields(savedHost({ env: [{ name: "LANG", value: "C" }] }));
+    const draft = { ...before, session: { ...before.session, history: "off" as const } };
+    expect(merged(before, draft, after).session).toEqual({
+      ...before.session,
+      history: "off",
+      env: "LANG=C",
+    });
+  });
+
+  it("merges variables by name: the person's edits and removes win, the rest follow the save", () => {
+    const before = hostFields(
+      savedHost({
+        env: [
+          { name: "A", value: "1" },
+          { name: "B", value: "2" },
+          { name: "C", value: "3" },
+        ],
+      }),
+    );
+    const after = hostFields(
+      savedHost({
+        env: [
+          { name: "A", value: "1" },
+          { name: "B", value: "2" },
+          { name: "C", value: "4" },
+          { name: "D", value: "5" },
+        ],
+      }),
+    );
+    const draft = { ...before, session: { ...before.session, env: "A=9\nC=3\nE=6" } };
+    expect(merged(before, draft, after).session.env).toBe("A=9\nC=4\nE=6\nD=5");
+  });
+
+  it("merges tags, ignoring case as Tag::parse stores them", () => {
+    const before = hostFields(savedHost({}, { tags: ["web"] }));
+    const after = hostFields(savedHost({}, { tags: ["web", "prod"] }));
+    expect(merged(before, { ...before, tags: "web, eu" }, after).tags).toBe("web, eu, prod");
+    expect(merged(before, { ...before, tags: "Web, PROD" }, after).tags).toBe("Web, PROD");
+  });
+
   it("keeps forward rules as they are when the person left them alone", () => {
     const forwards: ForwardSpec[] = [
       { id: "f1", label: "web", kind: "local", bind: "loopback", port: 8080, autoStart: false },
     ];
     const before = hostFields(savedHost({}, { forwards }));
     const after = hostFields(savedHost({ port: 2222 }, { forwards }));
-    const next = rebased(before, before, after);
-    expect(next.rules).toBe(after.rules);
+    const next = merged(before, before, after);
+    expect(next.rules).toEqual(after.rules);
     expect(changedFields(next, after)).toEqual([]);
+  });
+
+  it("keeps a forward rule the person added or edited beside the saved ones", () => {
+    const rule: ForwardSpec = {
+      id: "f1",
+      label: "web",
+      kind: "local",
+      bind: "loopback",
+      port: 8080,
+      autoStart: false,
+    };
+    const before = hostFields(savedHost({}, { forwards: [rule] }));
+    const after = hostFields(
+      savedHost({}, { forwards: [rule, { ...rule, id: "f2", label: "db", port: 5432 }] }),
+    );
+    const added = newRow("local");
+    const draft = {
+      ...before,
+      rules: [{ ...before.rules[0]!, label: "web2" }, added],
+    };
+    expect(merged(before, draft, after).rules.map((row) => row.label)).toEqual([
+      "web2",
+      added.label,
+      "db",
+    ]);
+  });
+
+  it("treats jump hosts and connect directly as one choice", () => {
+    const before = hostFields(savedHost({}));
+    const after = hostFields(savedHost({ jumps: ["bastion"] }));
+    const direct = merged(before, { ...before, direct: true }, after);
+    expect([direct.jumps, direct.direct]).toEqual(["", true]);
+    const left = merged(before, before, after);
+    expect([left.jumps, left.direct]).toEqual(["bastion", false]);
+  });
+});
+
+/** An entry that is its own key. */
+const key = (entry: string) => entry;
+
+describe("mergedEntries", () => {
+  it("takes the other side whole when one side left the list alone", () => {
+    expect(mergedEntries(["a"], ["a"], ["b", "a"], key)).toEqual(["b", "a"]);
+    expect(mergedEntries(["a", "b"], ["b", "a"], ["a", "b"], key)).toEqual(["b", "a"]);
+  });
+
+  it("applies the person's adds and removes onto the saved list, their order first", () => {
+    // Removed `b`, added `x`; the save dropped `c` and added `d`.
+    expect(mergedEntries(["a", "b", "c"], ["x", "a", "c"], ["a", "b", "d"], key)).toEqual([
+      "x",
+      "a",
+      "d",
+    ]);
   });
 });
