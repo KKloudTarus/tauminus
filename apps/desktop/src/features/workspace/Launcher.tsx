@@ -247,7 +247,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
         !row &&
         confirmed &&
         listed &&
-        view.skipped === 0 &&
+        (tmux.sessionListComplete ?? view.skipped === 0) &&
         !joined &&
         pending.get(identity) === start
       ) {

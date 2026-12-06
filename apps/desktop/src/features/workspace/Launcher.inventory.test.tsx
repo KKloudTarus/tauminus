@@ -162,12 +162,20 @@ it("retries attachment after a stale shared scan and a full workspace without st
     await retryAfter({ ...empty, skipped: 1 });
     await retryAfter({
       ...empty,
+      runtimes: [{ ...empty.runtimes[0]!, sessionListComplete: false }],
+    });
+    await retryAfter({
+      ...empty,
       runtimes: [{ kind: "tmux", state: "unconfirmed", reason: "timeout", version: null }],
     });
     await view.getByRole("menuitem", { name: "Codex", exact: true }).click();
     await vi.waitFor(() => expect(attachRuntimeSession).toHaveBeenCalledTimes(2));
     expect(start).toHaveBeenCalledOnce();
-    scan.mockResolvedValueOnce(empty);
+    scan.mockResolvedValueOnce({
+      ...empty,
+      skipped: 1,
+      runtimes: [{ ...empty.runtimes[0]!, sessionListComplete: true }],
+    });
     await view.getByRole("menuitem", { name: "Codex", exact: true }).click();
     await vi.waitFor(() =>
       expect(notify).toHaveBeenCalledWith(expect.stringContaining("session has ended")),
