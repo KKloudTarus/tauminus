@@ -21,10 +21,12 @@
 //! Every limit is checked before anything starts, and a refusal names sizes
 //! only, never argument contents.
 //!
-//! cmd.exe cannot start in a network folder. There a batch launcher gives
-//! way to the `PowerShell` launcher of the same name beside it, which npm
-//! installs with every `.cmd` shim, and the launch is refused only when
-//! the host has none.
+//! cmd.exe cannot start in a network folder. There a batch launcher runs
+//! without it only when it is an npm launcher: the script reads the file,
+//! and when its text is the template npm's cmd-shim writes for a `node`
+//! script, starts the `node.exe` beside it, or else the first one on
+//! `PATH`, with that script and the quoted words, in the folder. Any other
+//! batch launcher is refused there with a sentence that says why.
 //!
 //! A staged file the agent never read, because the connection dropped
 //! between the two requests, lives until the next launch on that host
@@ -62,9 +64,25 @@ const PLAN_ROOM: usize = 8 * 1024;
 /// its file within seconds of the staging; one older than this was left by
 /// a connection that dropped in between.
 pub(super) const STAGED_LIFETIME_MINUTES: u32 = 5;
-/// The refusal of a batch launcher in a network folder with no `PowerShell`
-/// launcher beside it. A `PowerShell` string: it holds no `'`.
-const NO_SIBLING: &str = "The agent launcher is a .cmd or .bat file, which cmd.exe cannot start in a network folder, and no .ps1 launcher of the same name is beside it. Open the project from a drive letter.";
+/// What npm's cmd-shim (6.0 to 8.0, npm 10 and 11) writes before the
+/// path of a `node` script, relative to the launcher's folder. The
+/// `node.exe` beside the launcher and the one on `PATH` share this text:
+/// the launcher chooses between them when it runs. The template travels
+/// with the launch fields, where the commands' size limit does not apply.
+const SHIM_HEAD: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\";
+/// What cmd-shim writes after the script's path.
+const SHIM_TAIL: &str = "\" %*\r\n";
+/// The characters a script path may hold: none that cmd.exe would expand,
+/// and none that would end the quoted path or name another drive.
+const SHIM_PATH: &str = r"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\._-@+~ ";
+/// The longest launcher read: the template and a long script path.
+const SHIM_BYTES: usize = 4096;
+/// The refusal of a batch launcher in a network folder that is not an npm
+/// launcher. A `PowerShell` string: it holds no `'`.
+const NO_SHIM: &str = "The agent launcher is a .cmd or .bat file. cmd.exe cannot run in a network folder, and this launcher is not an npm launcher that Tauminus can start without cmd.exe. Open the project from a drive letter.";
+/// The refusal of an npm launcher in a network folder with no `node.exe`
+/// beside it or on `PATH`.
+const NO_NODE: &str = "The agent launcher is an npm launcher, and Tauminus could not find node.exe beside it or on PATH.";
 
 // The arguments Settings accepts always fit a native executable: quoting
 // at most doubles a word and adds two quotes and a space, and a UTF-8 text
@@ -73,33 +91,61 @@ const _: () = assert!(2 * MAX_ARG_BYTES + 3 * MAX_ARGS + PLAN_ROOM <= PROCESS_LI
 
 /// The `PowerShell` that starts the launch fields in `$p`. Errors print a
 /// fixed sentence and the exception's message, never the fields.
-const SCRIPT: &str = r"try {
-    if ($p.mode -eq 'sibling' -and -not (Test-Path -LiteralPath $p.program -PathType Leaf)) {
-        [Console]::Error.WriteLine('NO_SIBLING')
-        exit 1
-    }
+const SCRIPT: &str = r#"try {
     if ($null -ne $p.folder) {
         Set-Location -LiteralPath $p.folder
         [Environment]::CurrentDirectory = (Get-Location).ProviderPath
     }
     foreach ($pair in $p.env) { [Environment]::SetEnvironmentVariable($pair[0], $pair[1], 'Process') }
-    if ($p.mode -eq 'script' -or $p.mode -eq 'sibling') {
+    if ($p.mode -eq 'script') {
         $words = @($p.args)
         & $p.program @words
         exit $LASTEXITCODE
     }
+    $program = $p.program
+    $line = $p.line
+    if ($p.mode -eq 'batch') { $program = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe') }
+    if ($p.mode -eq 'shim') {
+        $file = New-Object IO.FileInfo([IO.Path]::GetFullPath($program))
+        $text = ''
+        if ($file.Exists -and $file.Length -le SHIM_BYTES) { $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file.FullName)) }
+        $rest = $text.Length - $p.head.Length - $p.tail.Length
+        $target = ''
+        if ($rest -gt 0 -and $text.StartsWith($p.head, 'Ordinal') -and $text.EndsWith($p.tail, 'Ordinal')) { $target = $text.Substring($p.head.Length, $rest) }
+        if (-not $target -or $target.Trim($p.safe.ToCharArray()) -or $target.StartsWith('\') -or $target.EndsWith('\')) {
+            [Console]::Error.WriteLine('NO_SHIM')
+            exit 1
+        }
+        $dp0 = $file.DirectoryName.TrimEnd('\') + '\'
+        $program = $dp0 + '\node.exe'
+        if (-not [IO.File]::Exists($program)) {
+            $program = ''
+            $pathext = if ($env:PATHEXT) { $env:PATHEXT } else { '.COM;.EXE;.BAT;.CMD' }
+            $extensions = @($pathext -split ';' | Where-Object { $_ -and $_ -ne '.js' })
+            foreach ($dir in $env:PATH -split ';') {
+                $dir = $dir.Trim('"').TrimEnd('\')
+                foreach ($e in $extensions) { if (-not $program -and $dir -and [IO.File]::Exists("$dir\node$e")) { $program = "$dir\node$e" } }
+            }
+            if ([IO.Path]::GetExtension($program) -notin '.exe', '.com') {
+                [Console]::Error.WriteLine('NO_NODE')
+                exit 1
+            }
+        }
+        $line = '"' + $dp0 + '\' + $target + '"'
+        if ($p.line) { $line += ' ' + $p.line }
+    }
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.UseShellExecute = $false
     $start.WorkingDirectory = [Environment]::CurrentDirectory
-    $start.FileName = if ($p.mode -eq 'batch') { [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe') } else { $p.program }
-    $start.Arguments = $p.line
+    $start.FileName = $program
+    $start.Arguments = $line
     $process = [Diagnostics.Process]::Start($start)
     $process.WaitForExit()
     exit $process.ExitCode
 } catch {
     [Console]::Error.WriteLine('Tauminus could not start the agent: ' + $_.Exception.Message)
     exit 1
-}";
+}"#;
 
 /// Reads the fields of a local launch from the environment and clears them
 /// before anything starts.
@@ -115,6 +161,9 @@ $p = [pscustomobject]@{
     mode = Take 'MODE'
     program = Take 'PROGRAM'
     line = Take 'LINE'
+    head = Take 'HEAD'
+    tail = Take 'TAIL'
+    safe = Take 'SAFE'
     args = @(for ($i = 0; $i -lt $count; $i++) { Take ('ARG_' + $i) })
 }
 ";
@@ -216,26 +265,29 @@ fn network_folder(folder: &str) -> bool {
     folder.starts_with(['\\', '/'])
 }
 
-/// The `PowerShell` launcher beside the batch launcher `program`, whose
-/// extension is the `extension` bytes at its end: `codex.cmd` gives
-/// `codex.ps1`. O(n).
-fn sibling_script(program: &str, extension: usize) -> String {
-    format!("{}ps1", &program[..program.len() - extension])
+/// The quoted words of a native command line. O(n).
+fn native_line(args: &[String]) -> String {
+    args.iter()
+        .map(|word| windows_word(word))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What runs the plan's program: `PowerShell` itself for a script, cmd.exe
-/// with its whole command for a batch file, the script beside a batch file
-/// in a network folder, or the program with its quoted words.
+/// with its whole command for a batch file, `node.exe` with the script of
+/// an npm launcher in a network folder, or the program with its quoted
+/// words.
 #[derive(Debug, PartialEq, Eq)]
 enum Target<'a> {
     Script {
         program: &'a str,
         args: &'a [String],
     },
-    /// Runs as a script when the host has it, and is refused otherwise.
-    Sibling {
-        program: String,
-        args: &'a [String],
+    /// Runs when the host finds the launcher an npm one, and is refused
+    /// otherwise. `line` holds the words after the script's path.
+    Shim {
+        program: &'a str,
+        line: String,
     },
     Batch {
         line: String,
@@ -264,10 +316,14 @@ fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, 
         Some("ps1") => Ok(Target::Script { program, args }),
         Some("cmd" | "bat") => {
             if folder.is_some_and(network_folder) {
-                return Ok(Target::Sibling {
-                    program: sibling_script(program, 3),
-                    args,
-                });
+                // `node.exe` sees its path, the script's and the words;
+                // both paths fit in the room the plan keeps.
+                let line = native_line(args);
+                let length = units(&windows_word(program)) + 1 + units(&line);
+                if length > PROCESS_LINE {
+                    return Err(too_long("Windows command line", length, PROCESS_LINE));
+                }
+                return Ok(Target::Shim { program, line });
             }
             let line = batch_line(program, args)?;
             let length = units(&line);
@@ -277,11 +333,7 @@ fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, 
             Ok(Target::Batch { line })
         }
         _ => {
-            let line = args
-                .iter()
-                .map(|word| windows_word(word))
-                .collect::<Vec<_>>()
-                .join(" ");
+            let line = native_line(args);
             // The process sees the quoted program, a space and the words.
             let length = units(&windows_word(program)) + 1 + units(&line);
             if length > PROCESS_LINE {
@@ -292,7 +344,15 @@ fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, 
     }
 }
 
+/// The `-EncodedCommand` of `script`, each line without its indentation,
+/// which the commands' size limit cannot spare. No script here holds a
+/// string that spans lines. O(n).
 fn encode(script: &str) -> String {
+    let script = script
+        .lines()
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n");
     STANDARD.encode(
         script
             .encode_utf16()
@@ -314,9 +374,12 @@ pub(super) fn local_command() -> String {
     encode(&format!("{LOCAL_FIELDS}{}", script()))
 }
 
-/// [`SCRIPT`] with its refusal filled in.
+/// [`SCRIPT`] with its limit and refusals filled in.
 fn script() -> String {
-    SCRIPT.replace("NO_SIBLING", NO_SIBLING)
+    SCRIPT
+        .replace("SHIM_BYTES", &SHIM_BYTES.to_string())
+        .replace("NO_SHIM", NO_SHIM)
+        .replace("NO_NODE", NO_NODE)
 }
 
 /// Removes this account's launch files older than
@@ -357,13 +420,13 @@ pub(super) fn local_env(
                 put(&format!("ARG_{index}"), arg);
             }
         }
-        Target::Sibling { program, args } => {
-            put("MODE", "sibling");
-            put("PROGRAM", &program);
-            put("COUNT", &args.len().to_string());
-            for (index, arg) in args.iter().enumerate() {
-                put(&format!("ARG_{index}"), arg);
-            }
+        Target::Shim { program, line } => {
+            put("MODE", "shim");
+            put("PROGRAM", program);
+            put("LINE", &line);
+            put("HEAD", SHIM_HEAD);
+            put("TAIL", SHIM_TAIL);
+            put("SAFE", SHIM_PATH);
         }
         Target::Batch { line } => {
             put("MODE", "batch");
@@ -391,9 +454,14 @@ fn remote_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Vec<u8>, Comma
         Target::Script { program, args } => {
             serde_json::json!({ "mode": "script", "program": program, "args": args })
         }
-        Target::Sibling { program, args } => {
-            serde_json::json!({ "mode": "sibling", "program": program, "args": args })
-        }
+        Target::Shim { program, line } => serde_json::json!({
+            "mode": "shim",
+            "program": program,
+            "line": line,
+            "head": SHIM_HEAD,
+            "tail": SHIM_TAIL,
+            "safe": SHIM_PATH,
+        }),
         Target::Batch { line } => serde_json::json!({ "mode": "batch", "line": line }),
         Target::Process { program, line } => {
             serde_json::json!({ "mode": "process", "program": program, "line": line })
@@ -507,6 +575,18 @@ mod tests {
 
     const NAME: &str = "tauminus-launch-0123456789abcdef0123456789abcdef.json";
 
+    /// The script path of an npm launcher whose text is `text`, relative to
+    /// the launcher's folder, or `None` for any other text. The script in
+    /// [`SCRIPT`] makes the same check on the host. O(n).
+    fn shim_script(text: &str) -> Option<&str> {
+        let target = text.strip_prefix(SHIM_HEAD)?.strip_suffix(SHIM_TAIL)?;
+        let safe = !target.is_empty()
+            && target.chars().all(|c| SHIM_PATH.contains(c))
+            && !target.starts_with('\\')
+            && !target.ends_with('\\');
+        safe.then_some(target)
+    }
+
     fn plan(program: &str, args: &[&str]) -> LaunchPlan {
         LaunchPlan {
             cli: AgentCli::Custom,
@@ -596,27 +676,117 @@ mod tests {
         assert!(!error.message.contains("two"));
     }
 
+    /// What cmd-shim 6.0.3 (npm 10) writes for a global install of a
+    /// package whose bin is `bin/codex.js` with `#!/usr/bin/env node`:
+    /// `<prefix>\codex.cmd`. cmd-shim 8.0.0 (npm 11) writes the same bytes.
+    const GLOBAL_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+
     #[test]
-    fn a_batch_launcher_in_a_network_folder_gives_way_to_its_powershell_sibling() {
-        let args = ["--model", "o4"];
-        for (program, sibling) in [
-            (r"C:\npm\codex.cmd", r"C:\npm\codex.ps1"),
-            (r"C:\Tools\Agent.BAT", r"C:\Tools\Agent.ps1"),
+    fn npm_launchers_parse_only_in_their_exact_form() {
+        // A global install and a project's `node_modules\.bin`.
+        assert_eq!(
+            shim_script(GLOBAL_SHIM),
+            Some(r"node_modules\@openai\codex\bin\codex.js")
+        );
+        let local = GLOBAL_SHIM.replace(
+            r"node_modules\@openai\codex\bin\codex.js",
+            r"..\@google\gemini-cli\dist\index.js",
+        );
+        assert_eq!(
+            shim_script(&local),
+            Some(r"..\@google\gemini-cli\dist\index.js")
+        );
+        let target = r#""%dp0%\node_modules\@openai\codex\bin\codex.js" %*"#;
+        // What cmd-shim writes for other shebangs, which runs more than
+        // node and the script.
+        let shebang_args = GLOBAL_SHIM.replace(r#""%_prog%"  "#, r#""%_prog%" --no-warnings "#);
+        let shebang_vars = GLOBAL_SHIM.replace(
+            "CALL :find_dp0\r\n",
+            "CALL :find_dp0\r\n@SET NODE_ENV=production\r\n",
+        );
+        let shell = GLOBAL_SHIM
+            .replace(r"%dp0%\node.exe", r"%dp0%\/bin/sh.exe")
+            .replace(r#""_prog=node""#, r#""_prog=/bin/sh""#);
+        let native = format!(
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n{}\r\n",
+            target.replace(r#"codex.js" %*"#, r#"codex.exe"   %*"#)
+        );
+        for (case, text) in [
+            ("shebang arguments", shebang_args),
+            ("shebang variables", shebang_vars),
+            ("a shell script", shell),
+            ("a native target", native),
+            ("line feeds only", GLOBAL_SHIM.replace("\r\n", "\n")),
+            ("a line after it", format!("{GLOBAL_SHIM}echo more\r\n")),
+            ("a byte order mark", format!("\u{feff}{GLOBAL_SHIM}")),
+            (
+                "a hand-written launcher",
+                "@echo off\r\nnode \"%~dp0cli.js\" %*\r\n".into(),
+            ),
+            (
+                "no script",
+                GLOBAL_SHIM.replace(r"node_modules\@openai\codex\bin\codex.js", ""),
+            ),
+            (
+                "an expanded name",
+                GLOBAL_SHIM.replace("codex.js", "%PATH%.js"),
+            ),
+            ("a delayed name", GLOBAL_SHIM.replace("codex.js", "!x!.js")),
+            (
+                "a quote",
+                GLOBAL_SHIM.replace("codex.js", r#"codex.js" & calc & ""#),
+            ),
+            (
+                "another drive",
+                GLOBAL_SHIM.replace(r"node_modules\@openai", r"C:\x"),
+            ),
+            (
+                "a trailing backslash",
+                GLOBAL_SHIM.replace("codex.js", "codex\\"),
+            ),
+            (
+                "a leading backslash",
+                GLOBAL_SHIM.replace(r"node_modules\@openai", r"\x"),
+            ),
+            (
+                "a non-ASCII name",
+                GLOBAL_SHIM.replace("codex.js", "c\u{f3}dex.js"),
+            ),
         ] {
+            assert_eq!(shim_script(&text), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_batch_launcher_in_a_network_folder_starts_as_an_npm_launcher() {
+        let args = [
+            "",
+            "say \"hi\"",
+            "trailing\\",
+            "100% %PATH% ^&|<>!",
+            "two words",
+        ];
+        let line = args
+            .iter()
+            .map(|w| windows_word(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            line,
+            r#""" "say \"hi\"" "trailing\\" "100% %PATH% ^&|<>!" "two words""#
+        );
+        for program in [r"C:\npm\codex.cmd", r"C:\Tools\Agent.BAT"] {
             let launch = plan(program, &args);
             for folder in [r"\\files\projects\app", "//files/projects/app"] {
                 let local = fields(&local_env(&launch, Some(folder)).unwrap());
-                assert_eq!(local["MODE"], "sibling");
-                assert_eq!(local["PROGRAM"], sibling);
-                assert_eq!(local["COUNT"], "2");
-                assert_eq!(
-                    (local["ARG_0"].as_str(), local["ARG_1"].as_str()),
-                    ("--model", "o4")
-                );
+                assert_eq!(local["MODE"], "shim");
+                assert_eq!(local["PROGRAM"], program);
+                assert_eq!(local["LINE"], line);
+                assert!(!local.contains_key("COUNT"));
                 let (_, _, data) = remote(&launch, Some(folder));
-                assert_eq!(data["mode"], "sibling");
-                assert_eq!(data["program"], sibling);
-                assert_eq!(data["args"], serde_json::json!(args));
+                assert_eq!(data["mode"], "shim");
+                assert_eq!(data["program"], program);
+                assert_eq!(data["line"], line.as_str());
                 assert_eq!(data["folder"], folder);
             }
             // On a drive letter cmd.exe starts the batch launcher itself.
@@ -634,24 +804,71 @@ mod tests {
             assert_eq!(data["mode"], mode);
             assert_eq!(data["program"], program);
         }
-        // The sibling runs only when the host has it; otherwise the launch is
-        // refused with a fixed sentence, before the folder or any variable
-        // is touched.
+        // A line break, which cmd.exe cannot take, is a word like any other.
+        let (_, _, data) = remote(&plan(r"C:\npm\codex.cmd", &["two\nlines"]), Some(r"\\f\a"));
+        assert_eq!(data["line"], "\"two\nlines\"");
+    }
+
+    #[test]
+    fn the_host_checks_npm_launchers_as_the_parser_does() {
+        // The template travels with the fields, exactly, on both transports.
+        let launch = plan(r"C:\npm\codex.cmd", &["--model", "o4"]);
+        let local = fields(&local_env(&launch, Some(r"\\files\app")).unwrap());
+        let (_, _, remote) = remote(&launch, Some(r"\\files\app"));
+        for (name, key, value) in [
+            ("HEAD", "head", SHIM_HEAD),
+            ("TAIL", "tail", SHIM_TAIL),
+            ("SAFE", "safe", SHIM_PATH),
+        ] {
+            assert_eq!(local[name], value);
+            assert_eq!(remote[key], value);
+        }
+        assert_eq!(
+            format!(
+                "{SHIM_HEAD}{}{SHIM_TAIL}",
+                r"node_modules\@openai\codex\bin\codex.js"
+            ),
+            GLOBAL_SHIM
+        );
+        assert!(SHIM_BYTES > GLOBAL_SHIM.len());
         let script = script();
-        let check = script
-            .find("if ($p.mode -eq 'sibling' -and -not (Test-Path -LiteralPath $p.program -PathType Leaf))")
-            .unwrap();
-        let refusal = script.find(NO_SIBLING).unwrap();
-        assert!(check < refusal && refusal < script.find("Set-Location").unwrap());
-        assert!(script.contains("if ($p.mode -eq 'script' -or $p.mode -eq 'sibling')"));
-        assert!(!NO_SIBLING.contains('\''));
-        assert!(script_of(&local_command()).contains(NO_SIBLING));
+        assert!(script.contains(&format!("$file.Length -le {SHIM_BYTES}")));
+        // The same tests as `shim_script`, ordinal, before anything starts.
+        for check in [
+            "$rest = $text.Length - $p.head.Length - $p.tail.Length",
+            "$rest -gt 0 -and $text.StartsWith($p.head, 'Ordinal') -and $text.EndsWith($p.tail, 'Ordinal')",
+            "$target = $text.Substring($p.head.Length, $rest)",
+            r"if (-not $target -or $target.Trim($p.safe.ToCharArray()) -or $target.StartsWith('\') -or $target.EndsWith('\'))",
+        ] {
+            assert!(script.contains(check), "{check}");
+        }
+        // node.exe beside the launcher, else the first on PATH that is a
+        // native executable; never a .js file, never the current folder.
+        assert!(script.contains(r"$program = $dp0 + '\node.exe'"));
+        assert!(script.contains("$_ -ne '.js'"));
+        assert!(script.contains("-notin '.exe', '.com'"));
+        // Node sees the script as the launcher passes it, then the words.
+        assert!(script.contains(r#"$line = '"' + $dp0 + '\' + $target + '"'"#));
+        assert!(script.contains("if ($p.line) { $line += ' ' + $p.line }"));
+        assert!(script.contains("$start.FileName = $program"));
+        assert!(script.contains("$start.Arguments = $line"));
+        let start = script.find("[Diagnostics.Process]::Start").unwrap();
+        for refusal in [NO_SHIM, NO_NODE] {
+            assert!(!refusal.contains('\''));
+            assert!(script.find(refusal).unwrap() < start);
+            assert!(script_of(&local_command()).contains(refusal));
+        }
     }
 
     #[test]
     fn every_staging_sweeps_launch_files_left_past_their_lifetime() {
         let (command, staging, _) = remote(&plan(r"C:\a.exe", &[]), None);
-        let sweep = sweep();
+        // As the commands carry it, without indentation.
+        let sweep = sweep()
+            .lines()
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(sweep.contains(&format!("AddMinutes(-{STAGED_LIFETIME_MINUTES})")));
         // Only the names `file_name` makes, under this account's temp folder.
         assert!(sweep.contains("[IO.Path]::GetTempPath()"));
@@ -759,7 +976,7 @@ mod tests {
         assert!(write.contains("[IO.FileMode]::CreateNew"));
         assert!(write.contains("SetAccessRuleProtection($true, $false)"));
         let read = script_of(&large.0);
-        assert!(read.contains("} finally {\n    Remove-Item -LiteralPath $path"));
+        assert!(read.contains("} finally {\nRemove-Item -LiteralPath $path"));
     }
 
     #[test]
@@ -829,11 +1046,17 @@ mod tests {
         }
     }
 
+    /// The execution policy of every launch here: one that runs no script
+    /// file, as on a Windows client that was never changed.
+    #[cfg(windows)]
+    const NO_SCRIPTS: (&str, &str) = ("PSExecutionPolicyPreference", "Restricted");
+
     #[cfg(windows)]
     fn run_local(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::ExitStatus {
         std::process::Command::new("powershell.exe")
             .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &local_command()])
             .envs(local_env(launch, folder.to_str()).unwrap())
+            .env(NO_SCRIPTS.0, NO_SCRIPTS.1)
             .current_dir(folder)
             .status()
             .unwrap()
@@ -847,7 +1070,10 @@ mod tests {
         use std::os::windows::process::CommandExt as _;
         let shell = |command: &str| {
             let mut shell = std::process::Command::new("cmd.exe");
-            shell.raw_arg("/c").raw_arg(command);
+            shell
+                .raw_arg("/c")
+                .raw_arg(command)
+                .env(NO_SCRIPTS.0, NO_SCRIPTS.1);
             shell
         };
         let name = file_name();
@@ -952,46 +1178,91 @@ mod tests {
         std::path::PathBuf::from(format!(r"\\localhost\{drive}${rest}"))
     }
 
+    /// The `node.exe` on this runner's `PATH`.
+    #[cfg(windows)]
+    fn node_on_path() -> std::path::PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|node| node.is_file())
+            .expect("node.exe on PATH")
+    }
+
     #[cfg(windows)]
     #[test]
-    fn a_batch_launcher_in_a_network_folder_runs_its_sibling_there() {
-        let dir = scratch("share");
+    fn an_npm_launcher_in_a_network_folder_runs_node_there_with_exact_words() {
+        let dir = scratch("shim");
         let share = unc(&dir.join("work"));
         assert!(share.is_dir(), "{}", share.display());
-        // The batch launcher would record cmd.exe's fallback folder. The
-        // sibling records its own folder and that of a native child, as an
-        // npm .ps1 shim starts node.exe.
+        // A batch-only install: the launcher and its script, no .ps1.
+        let npm = dir.join("npm");
+        let bin = npm.join(r"node_modules\@openai\codex\bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(npm.join("codex.cmd"), GLOBAL_SHIM).unwrap();
         std::fs::write(
-            dir.join("cd.cmd"),
+            bin.join("codex.js"),
+            "require('fs').appendFileSync(require('path').join(__dirname, 'seen.txt'), \
+             JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), node: process.execPath }) + '\\n');\n\
+             process.exitCode = 7;\n",
+        )
+        .unwrap();
+        let args = [
+            "",
+            "say \"hi\"",
+            "trailing\\",
+            "100% %PATH% ^&|<>!",
+            "two words",
+        ];
+        let launch = plan(npm.join("codex.cmd").to_str().unwrap(), &args);
+        // The node.exe on PATH, then one beside the launcher, which wins.
+        let path_node = node_on_path();
+        let beside = npm.join("node.exe");
+        for node in [&path_node, &beside] {
+            if node == &beside {
+                std::fs::copy(&path_node, &beside).unwrap();
+            }
+            assert_eq!(run_local(&launch, &share).code(), Some(7));
+            assert_eq!(run_remote(&launch, &share).code(), Some(7));
+        }
+        // Any other batch launcher is refused there, and never runs.
+        std::fs::write(
+            npm.join("cd.cmd"),
             "@echo off\r\n>>\"%~dp0cmd.txt\" echo(%CD%\r\n",
         )
         .unwrap();
+        let other = plan(npm.join("cd.cmd").to_str().unwrap(), &[]);
+        assert_eq!(run_local(&other, &share).code(), Some(1));
+        assert_eq!(run_remote(&other, &share).code(), Some(1));
+        // The policy holds: a script file is not run.
         std::fs::write(
-            dir.join("cd.ps1"),
-            "Add-Content -LiteralPath (Join-Path $PSScriptRoot 'ps.txt') -Value ((Get-Location).ProviderPath)\r\n\
-             & powershell.exe -NoProfile -Command \"Add-Content -LiteralPath '$PSScriptRoot\\child.txt' -Value ([Environment]::CurrentDirectory)\"\r\n\
-             exit 7\r\n",
+            npm.join("codex.ps1"),
+            "Set-Content -LiteralPath \"$PSScriptRoot\\ps.txt\" -Value ran\r\n",
         )
         .unwrap();
-        let launch = plan(dir.join("cd.cmd").to_str().unwrap(), &[]);
-        assert_eq!(run_local(&launch, &share).code(), Some(7));
-        assert_eq!(run_remote(&launch, &share).code(), Some(7));
-        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-        let (ps, child, cmd) = (read("ps.txt"), read("child.txt"), read("cmd.txt"));
-        // Without the sibling the launch is refused, and cmd.exe never runs.
-        std::fs::remove_file(dir.join("cd.ps1")).unwrap();
-        assert_eq!(run_local(&launch, &share).code(), Some(1));
-        assert_eq!(run_remote(&launch, &share).code(), Some(1));
-        let refused_cmd = read("cmd.txt");
+        let script = plan(npm.join("codex.ps1").to_str().unwrap(), &[]);
+        assert!(!run_local(&script, &share).success());
+        let seen = std::fs::read_to_string(bin.join("seen.txt")).unwrap_or_default();
+        let refused = (npm.join("cmd.txt").exists(), npm.join("ps.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
-        for seen in [ps, child] {
-            let seen = seen.lines().collect::<Vec<_>>();
-            assert_eq!(seen.len(), 2);
-            for line in seen {
-                assert!(line.eq_ignore_ascii_case(share.to_str().unwrap()), "{line}");
-            }
+        assert_eq!(refused, (false, false));
+        let seen = seen
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(seen.len(), 4);
+        for (index, run) in seen.iter().enumerate() {
+            assert_eq!(run["argv"], serde_json::json!(args), "{index}");
+            let cwd = run["cwd"].as_str().unwrap();
+            assert!(cwd.eq_ignore_ascii_case(share.to_str().unwrap()), "{cwd}");
+            let node = std::path::Path::new(run["node"].as_str().unwrap());
+            let expected = if index < 2 { &path_node } else { &beside };
+            assert!(
+                node.to_str()
+                    .unwrap()
+                    .eq_ignore_ascii_case(expected.to_str().unwrap()),
+                "{}",
+                node.display()
+            );
         }
-        assert!(cmd.is_empty() && refused_cmd.is_empty());
     }
 
     #[cfg(windows)]
