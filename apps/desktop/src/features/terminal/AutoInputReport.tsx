@@ -16,9 +16,9 @@ export function AutoInputReport<Key>({ store }: { store: AutomaticInput<Key> }) 
       {reports.map((report) => (
         <div key={report.id} className="flex flex-wrap items-center gap-2">
           <output>
-            {report.target} ? {report.action} {report.outcome}
+            {report.target} {"\u00b7"} {report.action} {report.outcome}
             {report.count > 1 && " (" + report.count + ")"}
-            {report.reason && " ? " + report.reason}
+            {report.reason && " \u00b7 " + report.reason}
           </output>
           {report.confirmable && (
             <button className="btn" onClick={() => void store.confirm(report.id)}>
