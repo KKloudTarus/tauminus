@@ -215,6 +215,10 @@ impl HostBook {
         Reading::new(self.inventory.lock().await)
     }
 
+    pub(crate) fn try_reading(&self) -> Option<Reading<'_, Inventory>> {
+        self.inventory.try_lock().ok().map(Reading::new)
+    }
+
     /// Bumped on every change to the list, a sync's included.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()

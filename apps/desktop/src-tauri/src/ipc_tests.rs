@@ -1100,6 +1100,35 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     .unwrap();
     let startup = call(&b, "host_startup", json!({"host": host})).unwrap();
     assert_eq!(startup["text"], "echo hello\r");
+    // The note is still present and its fingerprint is approved. Other
+    // hosts and unassigned snippets do not change this save's eligibility.
+    let accepted = crate::inspector::AutoSaveGate::new(
+        b.handle().clone(),
+        tauminus_domain::HostRef::Saved(tauminus_domain::HostId::parse(&host).unwrap()),
+    );
+    tauri::async_runtime::block_on(tauminus_app::SaveGate::check(&accepted)).unwrap();
+    let publish = tauminus_app::SaveGate::admission(&accepted);
+    call(
+        &b,
+        "snippet_save",
+        json!({"snippet": {"name": "unassigned", "body": "echo elsewhere"}}),
+    )
+    .unwrap();
+    let other = call(
+        &b,
+        "host_save",
+        json!({"host": {"label": "other", "address": "elsewhere.test"}}),
+    )
+    .unwrap();
+    let other = other["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["label"] == "other")
+        .unwrap()["id"]
+        .clone();
+    assert_eq!(publish(), Ok(()));
+    call(&b, "host_delete", json!({"id": other})).unwrap();
     // Accepted, the note stays until a sync leaves the host as it was.
     assert_eq!(
         call(&b, "sync_reviews", json!({})).unwrap(),
@@ -1109,6 +1138,40 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     assert_eq!(
         call(&b, "sync_reviews", json!({})).unwrap(),
         json!({"reviews": [], "noted": 0})
+    );
+
+    // Both eligibility checks have passed. A snippet-only sync now lands
+    // while the save is waiting for the final file hash.
+    let id = tauminus_domain::HostId::parse(&host).unwrap();
+    let pending = crate::inspector::AutoSaveGate::new(
+        b.handle().clone(),
+        tauminus_domain::HostRef::Saved(id.clone()),
+    );
+    let check = || tauri::async_runtime::block_on(tauminus_app::SaveGate::check(&pending));
+    check().unwrap();
+    check().unwrap();
+    let publish = tauminus_app::SaveGate::admission(&pending);
+    let marks = b
+        .state::<crate::hosts::Hosts>()
+        .book()
+        .unwrap()
+        .policy_marks();
+    let guard_before = marks.revision(&id);
+    let snippet = call(&a, "snippets_list", json!({})).unwrap()[0]["id"].clone();
+    call(
+        &a,
+        "snippet_save",
+        json!({"snippet": {"id": snippet, "name": "hello", "body": "echo updated"}}),
+    )
+    .unwrap();
+    sync_now(&a);
+    sync_now(&b);
+    let page = call(&b, "sync_reviews", json!({})).unwrap();
+    assert_eq!(page["reviews"][0]["startup"], "echo updated\r");
+    assert_eq!(marks.revision(&id), guard_before);
+    assert!(
+        publish().is_err(),
+        "a pending save must honour the new review"
     );
 
     // Leaving stops sync here and keeps the hosts.
@@ -1200,6 +1263,38 @@ fn a_shared_identity_syncs_and_its_change_waits_for_review() {
             .clone()
     };
     assert_eq!(install(&b), "needs_review", "its key waits too");
+    // A host with no identity currently passes. Select a pending identity
+    // through Connections settings while its save is awaiting publication.
+    let other = call(
+        &b,
+        "host_save",
+        json!({"host":{"label":"other","address":"other.test"}}),
+    )
+    .unwrap();
+    let other = other["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["label"] == "other")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let pending = crate::inspector::AutoSaveGate::new(
+        b.handle().clone(),
+        tauminus_domain::HostRef::Saved(tauminus_domain::HostId::parse(other).unwrap()),
+    );
+    let check = || tauri::async_runtime::block_on(tauminus_app::SaveGate::check(&pending));
+    check().unwrap();
+    check().unwrap();
+    let publish = tauminus_app::SaveGate::admission(&pending);
+    call(
+        &b,
+        "settings_set",
+        json!({"id":"connections.identity","value":{"text":id}}),
+    )
+    .unwrap();
+    assert!(publish().is_err());
+    assert!(check().is_err());
     let seen: Vec<_> = reviews
         .iter()
         .map(|r| json!({"host": r["host"], "fingerprint": r["fingerprint"]}))

@@ -381,6 +381,34 @@ it("Save as validates the name and writes a sibling file, the only save a read-o
   await expect.element(pill("Saved")).toBeVisible();
 });
 
+it("keeps the submitted name and shows a delayed Save as failure after a dismissal attempt", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  let refuse!: (error: Error) => void;
+  vi.mocked(f.client.write).mockImplementationOnce(
+    () =>
+      new Promise((_resolve, reject) => {
+        refuse = reject;
+      }),
+  );
+  f.store.open(f.request("locked.txt"));
+  const editor = page.getByRole("region", { name: "Editor: locked.txt" });
+  await editor.getByRole("button", { name: /^Save as/u }).click();
+  const name = editor.getByRole("textbox", { name: "Save as name" });
+  await name.fill("copy.txt");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(() => vi.mocked(f.client.write).mock.calls.length).toBe(1);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(name).toHaveValue("copy.txt");
+  await expect.element(editor.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  refuse(new Error("Storage is full"));
+  await expect.element(editor.getByRole("alert")).toMatchTextContent("Storage is full");
+  await expect.element(name).toHaveValue("copy.txt");
+  await expect.element(editor.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(name).not.toBeInTheDocument();
+});
+
 it("Escape leaves Save as and goes back to the text", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);

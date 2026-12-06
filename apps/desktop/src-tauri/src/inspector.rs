@@ -387,7 +387,12 @@ const POLICY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) struct AutoSaveGate<R: tauri::Runtime> {
     app: tauri::AppHandle<R>,
     host: tauminus_domain::HostRef,
-    first: std::sync::Mutex<Option<tauminus_domain::PolicyRevision>>,
+    first: std::sync::Mutex<Option<Arc<SaveEligibility>>>,
+}
+
+struct SaveEligibility {
+    policy: tauminus_domain::PolicyRevision,
+    review: crate::sync::SaveReview,
 }
 
 impl<R: tauri::Runtime> AutoSaveGate<R> {
@@ -402,33 +407,36 @@ impl<R: tauri::Runtime> AutoSaveGate<R> {
     async fn decide(&self, id: &tauminus_domain::HostId) -> Result<(), &'static str> {
         let hosts = self.app.state::<crate::hosts::Hosts>();
         let book = hosts.book().map_err(|_| AUTO_UNREADABLE)?;
-        let policy = tokio::time::timeout(POLICY_WAIT, book.guard_policy(id))
-            .await
-            .map_err(|_| AUTO_UNREADABLE)?
-            .map_err(|_| AUTO_UNREADABLE)?;
+        let policy = book.guard_policy(id).await.map_err(|_| AUTO_UNREADABLE)?;
         if policy.prod {
             return Err(AUTO_PRODUCTION);
         }
         if policy.active {
             return Err(AUTO_GUARDED);
         }
-        if !self
+        let review = self
             .app
             .state::<crate::sync::Gate>()
-            .passes(&hosts, id)
+            .save_review(book, id)
             .await
-        {
-            return Err(AUTO_HELD);
+            .map_err(|_| AUTO_HELD)?;
+        if !review.current(book, id) {
+            return Err(AUTO_CHANGED);
         }
         let mut first = self
             .first
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *first {
-            None => *first = Some(policy.revision),
-            Some(revision) if revision != policy.revision => return Err(AUTO_CHANGED),
-            Some(_) => {}
+        if first
+            .as_ref()
+            .is_some_and(|seen| seen.policy != policy.revision)
+        {
+            return Err(AUTO_CHANGED);
         }
+        *first = Some(Arc::new(SaveEligibility {
+            policy: policy.revision,
+            review,
+        }));
         Ok(())
     }
 }
@@ -438,20 +446,24 @@ impl<R: tauri::Runtime> tauminus_app::SaveGate for AutoSaveGate<R> {
         let tauminus_domain::HostRef::Saved(id) = &self.host else {
             return Box::new(|| Ok(()));
         };
-        let seen = *self
+        let seen = self
             .first
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let marks = self
-            .app
-            .state::<crate::hosts::Hosts>()
-            .book()
-            .map(tauminus_app::HostBook::policy_marks);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let app = self.app.clone();
         let id = id.clone();
-        Box::new(move || match (&marks, seen) {
-            (Ok(marks), Some(seen)) if marks.revision(&id) == Some(seen) => Ok(()),
-            (Ok(_), Some(_)) => Err(AUTO_CHANGED.to_owned()),
-            _ => Err(AUTO_UNREADABLE.to_owned()),
+        Box::new(move || {
+            let hosts = app.state::<crate::hosts::Hosts>();
+            let book = hosts.book().map_err(|_| AUTO_UNREADABLE.to_owned())?;
+            let seen = seen.ok_or_else(|| AUTO_UNREADABLE.to_owned())?;
+            if book.policy_marks().revision(&id) == Some(seen.policy)
+                && seen.review.current(book, &id)
+            {
+                Ok(())
+            } else {
+                Err(AUTO_CHANGED.to_owned())
+            }
         })
     }
 
@@ -459,7 +471,12 @@ impl<R: tauri::Runtime> tauminus_app::SaveGate for AutoSaveGate<R> {
         Box::pin(async move {
             match &self.host {
                 tauminus_domain::HostRef::Local => Ok(()),
-                tauminus_domain::HostRef::Saved(id) => self.decide(id).await.map_err(str::to_owned),
+                tauminus_domain::HostRef::Saved(id) => {
+                    tokio::time::timeout(POLICY_WAIT, self.decide(id))
+                        .await
+                        .unwrap_or(Err(AUTO_UNREADABLE))
+                        .map_err(str::to_owned)
+                }
             }
         })
     }

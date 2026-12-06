@@ -498,7 +498,7 @@ function SaveAsField({
   const [value, setValue] = useState(name);
   const [error, setError] = useState<string>();
   const submit = () => {
-    void save(value).then(setError);
+    if (!busy) void save(value).then(setError);
   };
   return (
     <form
@@ -516,6 +516,7 @@ function SaveAsField({
             // oxlint-disable-next-line jsx-a11y/no-autofocus -- the field opens on the user's own Save as
             autoFocus
             value={value}
+            readOnly={busy}
             spellCheck={false}
             onChange={(event) => {
               setValue(event.target.value);
@@ -525,7 +526,7 @@ function SaveAsField({
               if (event.key !== "Escape") return;
               event.preventDefault();
               event.stopPropagation();
-              cancel();
+              if (!busy) cancel();
             }}
           />
         )}
@@ -533,7 +534,7 @@ function SaveAsField({
       <Button size="sm" variant="primary" type="submit" busy={busy}>
         Save
       </Button>
-      <Button size="sm" onClick={cancel}>
+      <Button size="sm" disabled={busy} onClick={cancel}>
         Cancel
       </Button>
     </form>
