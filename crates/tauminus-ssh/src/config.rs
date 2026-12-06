@@ -32,6 +32,9 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// no deadline of its own: past it, aliases not resolved yet are reported.
 /// 10 000 aliases at 8 in parallel could otherwise take hours.
 const IMPORT_DEADLINE: Duration = Duration::from_secs(30);
+/// An alias not resolved by the deadline: `ssh -G` did not answer for it,
+/// or the built-in resolver did not reach it.
+const UNRESOLVED: &str = "ssh -G did not answer in the time the import allows";
 /// `IdentityFile` values OpenSSH uses, and `ssh -G` prints, when none is
 /// configured.
 pub(crate) const DEFAULT_IDENTITIES: &[&str] = &[
@@ -117,10 +120,26 @@ impl OpenSshConfig {
             .map_err(std::io::Error::other)?;
         let (aliases, total) = parse::named(&lines);
         let Some(ssh) = &self.ssh else {
-            let hosts = aliases
-                .iter()
-                .map(|alias| self.tidy(parse::resolve(&lines, alias)))
-                .collect();
+            // Each alias is resolved over every line: off the runtime, and
+            // only until the deadline, as `ssh -G` is.
+            let this = self.clone();
+            let until = deadline.into_std();
+            let resolving = tokio::task::spawn_blocking(move || {
+                aliases
+                    .into_iter()
+                    .map(|alias| {
+                        if std::time::Instant::now() >= until {
+                            return ConfigHost {
+                                alias,
+                                problem: Some(UNRESOLVED.to_owned()),
+                                ..ConfigHost::default()
+                            };
+                        }
+                        this.tidy(parse::resolve(&lines, &alias))
+                    })
+                    .collect()
+            });
+            let hosts = resolving.await.map_err(std::io::Error::other)?;
             return Ok(ConfigListing { hosts, total });
         };
         let permits = Arc::new(Semaphore::new(PARALLEL));
@@ -164,14 +183,15 @@ impl OpenSshConfig {
         if tokio::time::timeout_at(deadline, collect).await.is_err() {
             tracing::warn!("ssh -G took longer than the import allows");
         }
-        // Dropping the set kills what still runs.
-        drop(tasks);
+        // Ends what still runs, process groups included, before the
+        // reading returns.
+        tasks.shutdown().await;
         // OpenSSH's answer is the reference: an alias it could not resolve
         // is reported, never guessed by the built-in resolver.
         let hosts = hosts.into_iter().zip(&aliases).map(|(host, alias)| {
             host.unwrap_or_else(|| ConfigHost {
                 alias: alias.clone(),
-                problem: Some("ssh -G did not answer in the time the import allows".to_owned()),
+                problem: Some(UNRESOLVED.to_owned()),
                 ..ConfigHost::default()
             })
         });
@@ -284,20 +304,22 @@ fn parse_ssh_g(alias: &str, output: &str) -> ConfigHost {
 }
 
 /// Runs one `ssh -G` in its own process group, so a timeout also ends what
-/// a `Match exec` line started. The error is OpenSSH's first line of
-/// complaint, shortened.
+/// a `Match exec` line started, and so does the reading's deadline, which
+/// drops this run. The error is OpenSSH's first line of complaint,
+/// shortened.
 async fn run_ssh_g(mut command: Command) -> Result<String, String> {
     #[cfg(unix)]
     command.process_group(0);
     let child = command
         .spawn()
         .map_err(|e| format!("could not run ssh -G: {e}"))?;
-    let pid = child.id();
+    let group = Group(child.id());
     match tokio::time::timeout(RESOLVE_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(output)) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
         Ok(Ok(output)) => {
+            group.exited();
+            if output.status.success() {
+                return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+            }
             let stderr = String::from_utf8_lossy(&output.stderr);
             let first = stderr
                 .lines()
@@ -307,13 +329,29 @@ async fn run_ssh_g(mut command: Command) -> Result<String, String> {
             Err(first.chars().take(200).collect())
         }
         Ok(Err(e)) => Err(format!("could not run ssh -G: {e}")),
-        Err(_) => {
-            kill_group(pid);
-            Err(format!(
-                "ssh -G did not answer within {} s",
-                RESOLVE_TIMEOUT.as_secs()
-            ))
-        }
+        Err(_) => Err(format!(
+            "ssh -G did not answer within {} s",
+            RESOLVE_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// The process group of one `ssh -G`, ended when this is dropped while
+/// `ssh` may still run: after its own timeout, or when the reading's
+/// deadline drops the run. `kill_on_drop` ends `ssh` alone, not what a
+/// `Match exec` line started in its group.
+struct Group(Option<u32>);
+
+impl Group {
+    /// `ssh` ended by itself: its group is left alone.
+    fn exited(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        kill_group(self.0.take());
     }
 }
 

@@ -284,6 +284,121 @@ async fn an_ssh_that_hangs_is_cut_off_at_the_callers_deadline() {
     }
 }
 
+/// Whether the process `pid` still runs: a zombie, killed and waiting to
+/// be reaped, counts as gone after a moment.
+#[cfg(unix)]
+async fn alive(pid: i32) -> bool {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if kill(Pid::from_raw(pid), None).is_err() {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_probe_cut_off_at_the_deadline_ends_what_it_started() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new();
+    // The aliases come through an Include, as a config read from a slow
+    // mount has them, and the deadline lands while ssh -G runs. It is long
+    // enough for both fake `ssh` scripts to start and write their pid on a
+    // loaded machine, and shorter than ssh -G's own 5 s.
+    let file = dir.write("config", "Include hosts\n");
+    dir.write(".ssh/hosts", "Host a\nHost b\n");
+    // As a `Match exec` line does: a command in ssh's process group that
+    // outlives ssh unless the group ends.
+    let pids = dir.0.join("pids");
+    let ssh = dir.write(
+        "ssh",
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! >> '{}'\nwait\n",
+            pids.display()
+        ),
+    );
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = OpenSshConfig::file(file, dir.0.clone(), "me".into(), Some(ssh));
+    let started = std::time::Instant::now();
+
+    let listing = config
+        .listing(started + Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    // Cut off at the deadline, before ssh -G's own 5 s.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(listing.hosts.len(), 2);
+    assert!(
+        listing
+            .hosts
+            .iter()
+            .all(|h| h.problem.as_deref() == Some(UNRESOLVED))
+    );
+    let started: Vec<i32> = std::fs::read_to_string(&pids)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().parse().unwrap())
+        .collect();
+    assert_eq!(started.len(), 2);
+    for pid in started {
+        let running = alive(pid).await;
+        if running {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        assert!(!running, "{pid} outlived the deadline");
+    }
+}
+
+#[tokio::test]
+async fn the_built_in_resolver_stops_at_the_deadline_and_reports_the_rest() {
+    let dir = Dir::new();
+    // Each alias is resolved over every line: 10 000 of them take seconds.
+    let text: String = (0..MAX_ALIASES).fold(String::new(), |mut text, n| {
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!("Host h{n}\n  HostName h{n}.internal\n  User u{n}\n"),
+        );
+        text
+    });
+    let file = dir.write("config", &text);
+    let config = OpenSshConfig::file(file, dir.0.clone(), "me".into(), None);
+    let started = std::time::Instant::now();
+
+    let listing = config
+        .listing(started + Duration::from_millis(300))
+        .await
+        .unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(listing.hosts.len(), MAX_ALIASES);
+    let first = &listing.hosts[0];
+    assert_eq!(
+        (first.problem.as_deref(), first.hostname.as_str()),
+        (None, "h0.internal")
+    );
+    let last = listing.hosts.last().unwrap();
+    assert_eq!(
+        (last.alias.as_str(), last.problem.as_deref()),
+        ("h9999", Some(UNRESOLVED))
+    );
+}
+
 #[test]
 fn the_defaults_of_a_newer_openssh_are_dropped_too() {
     // OpenSSH with ML-DSA keys lists `id_mldsa44_ed25519` among the
