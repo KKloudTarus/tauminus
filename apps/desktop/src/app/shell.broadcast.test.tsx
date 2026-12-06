@@ -22,6 +22,7 @@ afterEach(() => {
 
 function shell(hosts = fakeHosts(), sessions: SessionClient = fakeSessions): AppShell {
   const made = new AppShell({
+    gateInput: () => ({ kind: "allowed" }),
     sessions,
     hosts,
     vault: fakeVault(),

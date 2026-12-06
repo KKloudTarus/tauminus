@@ -36,6 +36,12 @@ pub enum Refusal {
     Starting,
     /// Not enough reliable data, also after the agent exited.
     Unknown,
+    /// The terminal stream no longer exists.
+    Gone,
+    /// The stream no longer shows the confirmed session.
+    Changed,
+    /// Only the agent or its pane reported the status.
+    Advisory,
     /// Only screen rules gave the status.
     Inferred,
 }
@@ -48,6 +54,9 @@ impl Refusal {
             Self::Stale => "the agent's status may be out of date",
             Self::Starting => "the agent has not confirmed it is ready",
             Self::Unknown => "the agent's status is unknown",
+            Self::Gone => "the terminal session is no longer open",
+            Self::Changed => "status changed since confirmation",
+            Self::Advisory => "the agent reports its own status; type in this pane",
             Self::Inferred => "the agent's status is read from its screen only",
         }
     }
@@ -55,12 +64,9 @@ impl Refusal {
 
 /// Whether input may go into an agent whose status is `state` now.
 ///
-/// A Hook status is advisory: it comes from the hook journal, which is written by
-/// the same user as the agent and by every program that holds the launch key, and
-/// OSC 7501 comes through the pane's tty (ADR 0038). `Ok` here is what those
-/// sources say, not proof that the agent is ready, and it must not by itself
-/// unlock an unattended send once a send path calls this: that needs a source the
-/// agent cannot write.
+/// Hook and OSC 7501 can report a status for display but cannot establish
+/// readiness for unattended input. The caller may offer a separate confirmation
+/// only for an identified, current Needs input prompt.
 ///
 /// # Errors
 /// The [`Refusal`] the module's order gives first.
@@ -76,7 +82,7 @@ pub const fn check(state: &AgentState) -> Result<(), Refusal> {
         // Both are written by the agent's own channels (the launch key in its
         // environment, the pane's tty): advisory, and no proof against a
         // program that runs as the same user (ADR 0038).
-        Some(Source::Hook | Source::Osc7501) => Ok(()),
+        Some(Source::Hook | Source::Osc7501) => Err(Refusal::Advisory),
         Some(Source::Screen | Source::Weak | Source::Process) | None => Err(Refusal::Inferred),
     }
 }

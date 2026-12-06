@@ -12,6 +12,7 @@ import { Button } from "@/design/Button.tsx";
 import { type MenuEntry } from "@/design/Menu.tsx";
 import { Power, Settings, StartScreen, TerminalMark } from "@/design/icons.tsx";
 import { layerOpen } from "@/design/focus.ts";
+import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
@@ -330,6 +331,7 @@ export function Root({
           )}
           <TabStrip shell={shell} />
           <FirstLaunchHint shell={shell} />
+          <AutoInputReport store={shell.automaticInput} />
           {project && <MissingSpaceBanner shell={shell} project={project} />}
           <div data-work-area className="relative min-h-0 min-w-0 flex-1 overflow-hidden p-2">
             {/* Under an open file the sessions keep running, out of reach of focus. */}

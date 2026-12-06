@@ -31,7 +31,7 @@ use tauminus_domain::{
 use tauri::State;
 use tauri::ipc::Channel;
 
-use crate::ipc::{CommandError, ErrorCode};
+use crate::ipc::{CommandError, ErrorCode, SessionHandle};
 
 #[cfg(test)]
 mod model_tests;
@@ -1564,6 +1564,59 @@ pub(crate) async fn agent_resume(
         .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
     followed(&agents, &hosts, &links, &host, &started).await;
     Ok((&started?).into())
+}
+
+#[derive(Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentInputConfirmationView {
+    key: AgentKeyView,
+    stamp: String,
+}
+
+#[derive(Debug, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum AgentInputGateView {
+    Allowed,
+    Skipped {
+        reason: String,
+        confirmation: Option<AgentInputConfirmationView>,
+    },
+}
+
+/// Checks one automatic input operation immediately before it types.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_gate_input(
+    agents: State<'_, AgentsState>,
+    session: SessionHandle,
+    confirmed: Option<AgentInputConfirmationView>,
+) -> Result<AgentInputGateView, CommandError> {
+    let confirmed = confirmed
+        .map(|view| {
+            Ok::<_, CommandError>(tauminus_app::agents::InputConfirmation {
+                key: view.key.try_into()?,
+                stamp: view.stamp,
+            })
+        })
+        .transpose()?;
+    Ok(
+        match agents
+            .sessions
+            .gate_input(session.into(), confirmed.as_ref())
+        {
+            Ok(()) => AgentInputGateView::Allowed,
+            Err(refused) => AgentInputGateView::Skipped {
+                reason: refused.skip.refusal.reason().into(),
+                confirmation: refused
+                    .confirmation
+                    .map(|offer| AgentInputConfirmationView {
+                        key: (&offer.key).into(),
+                        stamp: offer.stamp,
+                    }),
+            },
+        },
+    )
 }
 
 /// This device showed the session's result to the user.

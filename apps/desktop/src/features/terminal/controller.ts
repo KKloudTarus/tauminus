@@ -286,7 +286,7 @@ export class TerminalController {
   #queryTail = new Uint8Array(0);
   readonly #mac: boolean;
   #integratedShell: string | undefined;
-  #onAccept: ((data: string) => boolean) | undefined;
+  #onAccept: ((data: string, valid: () => boolean, deliver: () => void) => void) | undefined;
   #onInput: ((data: string) => void) | undefined;
   /** Whether the pane is on screen; what happens then is seen. */
   #watched = true;
@@ -316,6 +316,7 @@ export class TerminalController {
     | { host: string; prompt: object; line: string; rest: string; dispose: () => void }
     | undefined;
   #completion: CompletionState | undefined;
+  #completionPrompt: ShellMarks["promptMarker"];
   #status: TerminalStatus = { kind: "starting" };
   #title = "";
   #session: TerminalSession | undefined;
@@ -954,7 +955,7 @@ export class TerminalController {
   /** Hears what the user types here, for broadcast input. */
   setInputListener(
     listener: ((data: string) => void) | undefined,
-    accept?: (data: string) => boolean,
+    accept?: (data: string, valid: () => boolean, deliver: () => void) => void,
   ): void {
     this.#onAccept = accept;
     this.#onInput = listener;
@@ -993,6 +994,7 @@ export class TerminalController {
    */
   async complete(): Promise<boolean> {
     this.#clearGhost();
+    const prompt = this.#marks.promptMarker;
     let line = this.#typedLine();
     let typed = tokenize(line ?? "");
     let items: Suggestion[] = [];
@@ -1007,12 +1009,18 @@ export class TerminalController {
       line = now;
       items = [];
     }
-    if (this.#disposed || line === undefined || items.length === 0) {
+    if (
+      this.#disposed ||
+      this.#marks.promptMarker !== prompt ||
+      line === undefined ||
+      items.length === 0
+    ) {
       this.#closeCompletion();
       return false;
     }
     const buffer = this.terminal.buffer.active;
     this.#clearGhost();
+    this.#completionPrompt = prompt;
     this.#completion = {
       items,
       line,
@@ -1118,20 +1126,28 @@ export class TerminalController {
     )
       return false;
     const text = word ? suggestionWord(ghost.rest) : ghost.rest;
-    if (this.#acceptText(text)) this.#clearGhost();
+    this.#acceptText(
+      text,
+      () =>
+        this.#ghost === ghost &&
+        this.#marks.promptMarker === ghost.prompt &&
+        this.#typedLine() === ghost.line,
+      () => this.#clearGhost(),
+    );
     event.preventDefault();
     return true;
   }
-  #acceptText(text: string): boolean {
-    if (this.#onAccept) {
-      if (!this.#onAccept(text)) return false;
-    } else {
-      if (this.#status.kind !== "running" || this.#inputLocked() || this.atSecretPrompt)
-        return false;
+  #acceptText(text: string, valid: () => boolean, close: () => void): void {
+    if (this.#status.kind !== "running" || this.#inputLocked() || this.atSecretPrompt) return;
+    const deliver = () => {
+      this.type(text);
+      close();
+    };
+    if (this.#onAccept) this.#onAccept(text, valid, deliver);
+    else if (valid()) {
       this.#onInput?.(text);
+      deliver();
     }
-    this.type(text);
-    return true;
   }
 
   /** The completion list showing, if any. For `useSyncExternalStore`. */
@@ -1144,7 +1160,7 @@ export class TerminalController {
     const item = open?.items[index ?? open.selected];
     if (!open || !item || !item.name.startsWith(open.current)) return;
     // The host may have redrawn the line, or asked something else, since.
-    if (this.#typedLine() !== open.line) {
+    if (this.#marks.promptMarker !== this.#completionPrompt || this.#typedLine() !== open.line) {
       this.#closeCompletion();
       return;
     }
@@ -1153,7 +1169,15 @@ export class TerminalController {
     if (/[\u0000-\u001f\u007f-\u009f]/u.test(rest)) return;
     // As if typed: panes typing together get it too, as they got the rest
     // of the word.
-    if (this.#acceptText(rest)) this.#closeCompletion();
+    const prompt = this.#marks.promptMarker;
+    this.#acceptText(
+      rest,
+      () =>
+        this.#completion === open &&
+        this.#marks.promptMarker === prompt &&
+        this.#typedLine() === open.line,
+      () => this.#closeCompletion(),
+    );
   }
 
   /** A cell's size on screen, in CSS pixels, to place the list at the cursor. */
@@ -1208,7 +1232,7 @@ export class TerminalController {
     }
     if (plain && (event.key === "Enter" || event.key === "Tab")) {
       // The line moved on since the list opened: the key is the shell's.
-      if (this.#typedLine() !== open.line) {
+      if (this.#marks.promptMarker !== this.#completionPrompt || this.#typedLine() !== open.line) {
         this.#closeCompletion();
         return false;
       }

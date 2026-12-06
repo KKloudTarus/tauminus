@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::SessionConfig;
-use crate::ports::{BoxFuture, OutputSink, SinkClosed, TerminalStream, Terminator};
+use crate::ports::{BoxFuture, OutputSink, SinkClosed, TerminalEvent, TerminalStream, Terminator};
 
 /// The pane an agent was launched in, with a pid that follows its id.
 fn launch_pane(id: u32) -> LaunchPane {
@@ -944,10 +944,41 @@ async fn a_host_without_any_status_source_lists_its_sessions_as_unknown_and_says
     }
 }
 
+fn open_gate_stream(world: &World, agent: bool) -> (SessionId, mpsc::Sender<TerminalEvent>) {
+    struct Quiet;
+    impl OutputSink for Quiet {
+        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+    struct Nothing;
+    impl Terminator for Nothing {
+        fn terminate(&self) {}
+    }
+    let (input, _drain) = mpsc::channel(8);
+    let (keep, events) = mpsc::channel(8);
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(Nothing),
+    };
+    let meta = SessionMeta {
+        agent,
+        ..SessionMeta::of(SessionKind::Ssh)
+    };
+    let id = world
+        .sessions
+        .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta);
+    (id, keep)
+}
+
 #[tokio::test]
 async fn the_gate_refuses_a_needs_input_target_and_returns_it_in_the_skipped_list() {
     let world = world();
     let web = host("web");
+    let (_id1, _one) = open_gate_stream(&world, true);
+    let (_id2, _two) = open_gate_stream(&world, true);
     let idle = idle_agent(&world, &web, 1).await;
     let waiting = idle_agent(&world, &web, 2).await;
     world.agents.journal(
@@ -955,20 +986,27 @@ async fn the_gate_refuses_a_needs_input_target_and_returns_it_in_the_skipped_lis
         hook(2, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
     );
     // A stream that shows no agent is no business of the gate.
-    let plain = SessionId::new(99);
+    let (plain, _keep) = open_gate_stream(&world, false);
 
     let gated = world
         .agents
         .gate(&[SessionId::new(1), SessionId::new(2), plain]);
 
-    assert_eq!(gated.allowed, [SessionId::new(1), plain]);
+    assert_eq!(gated.allowed, [plain]);
     assert_eq!(
         gated.skipped,
-        [GateSkip {
-            id: SessionId::new(2),
-            key: Some(waiting),
-            refusal: Refusal::NeedsInput,
-        }]
+        [
+            GateSkip {
+                id: SessionId::new(1),
+                key: Some(idle.clone()),
+                refusal: Refusal::Advisory
+            },
+            GateSkip {
+                id: SessionId::new(2),
+                key: Some(waiting),
+                refusal: Refusal::NeedsInput,
+            }
+        ]
     );
     assert_eq!(row(&world.agents, &idle).state.activity(), Activity::Idle);
 }
@@ -977,7 +1015,10 @@ async fn the_gate_refuses_a_needs_input_target_and_returns_it_in_the_skipped_lis
 async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
     let world = world();
     let (web, bare) = (host("web"), host("bare"));
-    let _fresh = idle_agent(&world, &web, 1).await;
+    let (_id1, _one) = open_gate_stream(&world, true);
+    let (_id2, _two) = open_gate_stream(&world, true);
+    let (_id3, _three) = open_gate_stream(&world, true);
+    let fresh = idle_agent(&world, &web, 1).await;
     let stale = idle_agent(&world, &web, 2).await;
     world.agents.journal(
         &web,
@@ -994,7 +1035,7 @@ async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
         .agents
         .gate(&[SessionId::new(1), SessionId::new(2), SessionId::new(3)]);
 
-    assert_eq!(gated.allowed, [SessionId::new(1)]);
+    assert!(gated.allowed.is_empty());
     let reasons: Vec<_> = gated
         .skipped
         .iter()
@@ -1002,7 +1043,11 @@ async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
         .collect();
     assert_eq!(
         reasons,
-        [(stale, Refusal::Stale), (unknown, Refusal::Unknown)]
+        [
+            (fresh, Refusal::Advisory),
+            (stale, Refusal::Stale),
+            (unknown, Refusal::Unknown)
+        ]
     );
     assert_ne!(Refusal::Stale.reason(), Refusal::Unknown.reason());
 
@@ -1014,36 +1059,9 @@ async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
 
 #[tokio::test]
 async fn an_agent_pane_with_no_record_is_refused_as_unknown() {
-    struct Quiet;
-    impl OutputSink for Quiet {
-        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
-            Ok(())
-        }
-        fn send_exit(&self, _code: Option<u32>) {}
-    }
-    struct Nothing;
-    impl Terminator for Nothing {
-        fn terminate(&self) {}
-    }
     let world = world();
-    let open = |agent| {
-        let (input, _drain) = mpsc::channel(8);
-        let (_keep, events) = mpsc::channel(8);
-        let stream = TerminalStream {
-            input,
-            events,
-            terminator: Box::new(Nothing),
-        };
-        let meta = SessionMeta {
-            agent,
-            ..SessionMeta::of(SessionKind::Ssh)
-        };
-        world
-            .sessions
-            .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta)
-    };
-    let agent_pane = open(true);
-    let plain = open(false);
+    let (agent_pane, _keep_agent) = open_gate_stream(&world, true);
+    let (plain, _keep_plain) = open_gate_stream(&world, false);
 
     let gated = world.agents.gate(&[agent_pane, plain]);
 
@@ -1062,35 +1080,87 @@ async fn an_agent_pane_with_no_record_is_refused_as_unknown() {
 async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     let world = world();
     let web = host("web");
+    let (first, _one) = open_gate_stream(&world, true);
+    let (second, _two) = open_gate_stream(&world, true);
     let waiting = idle_agent(&world, &web, 1).await;
-    let other = idle_agent(&world, &web, 2).await;
-    for n in [1, 2] {
+    let _other = idle_agent(&world, &web, 2).await;
+    assert!(
         world
             .agents
-            .journal(&web, hook(n, 2, HookReport::NeedsInput(None)));
-    }
-    let both = [SessionId::new(1), SessionId::new(2)];
-
-    world.agents.confirm(&waiting).unwrap();
-    let first = world.agents.gate(&both);
-    let second = world.agents.gate(&both);
-
-    assert_eq!(first.allowed, [SessionId::new(1)]);
-    assert_eq!(first.skipped.len(), 1);
-    assert_eq!(first.skipped[0].key, Some(other));
-    assert_eq!(second.allowed, Vec::<SessionId>::new());
-    assert_eq!(second.skipped.len(), 2);
-
-    // A confirmation is for the next send, also when that one needed none.
+            .gate_input(first, None)
+            .unwrap_err()
+            .confirmation
+            .is_none()
+    );
+    world.agents.journal(
+        &web,
+        hook(1, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    let offer = world
+        .agents
+        .gate_input(first, None)
+        .unwrap_err()
+        .confirmation
+        .unwrap();
+    assert_eq!(offer.key, waiting);
+    assert_eq!(
+        world
+            .agents
+            .gate_input(second, Some(&offer))
+            .unwrap_err()
+            .skip
+            .refusal,
+        Refusal::Changed
+    );
+    assert_eq!(world.agents.gate_input(first, Some(&offer)), Ok(()));
+    assert_eq!(
+        world
+            .agents
+            .gate_input(first, Some(&offer))
+            .unwrap_err()
+            .skip
+            .refusal,
+        Refusal::Changed
+    );
+    let next = world
+        .agents
+        .gate_input(first, None)
+        .unwrap_err()
+        .confirmation
+        .unwrap();
     world.agents.journal(&web, hook(1, 3, HookReport::Working));
-    world.agents.confirm(&waiting).unwrap();
-    assert_eq!(world.agents.gate(&both[..1]).allowed, both[..1]);
+    let changed = world.agents.gate_input(first, Some(&next)).unwrap_err();
+    assert_eq!(changed.skip.refusal, Refusal::Changed);
+    assert!(changed.confirmation.is_none());
     world
         .agents
         .journal(&web, hook(1, 4, HookReport::NeedsInput(None)));
+    let question = world
+        .agents
+        .gate_input(first, None)
+        .unwrap_err()
+        .confirmation
+        .unwrap();
+    world.agents.journal(
+        &web,
+        hook(1, 5, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    let changed = world.agents.gate_input(first, Some(&question)).unwrap_err();
+    assert_eq!(changed.skip.refusal, Refusal::Changed);
+    let latest = changed.confirmation.unwrap();
+    world.agents.mark_stale(&waiting);
+    let stale = world.agents.gate_input(first, Some(&latest)).unwrap_err();
+    assert_eq!(stale.skip.refusal, Refusal::Changed);
+    assert!(stale.confirmation.is_none());
+    world.sessions.close(first).unwrap();
     assert_eq!(
-        world.agents.gate(&both[..1]).allowed,
-        Vec::<SessionId>::new()
+        world
+            .agents
+            .gate_input(first, Some(&latest))
+            .unwrap_err()
+            .skip
+            .refusal,
+        Refusal::Gone
     );
 }
 
@@ -2190,6 +2260,7 @@ mod pending {
         assert_eq!(world.agents.rows().len(), 0);
         assert_eq!(held_lines(&world, &web), 2);
 
+        let (_stream, _keep) = open_gate_stream(&world, true);
         let key = world.agents.start(request(&web)).await.unwrap();
 
         let shown = row(&world.agents, &key);

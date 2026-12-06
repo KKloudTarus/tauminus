@@ -330,6 +330,11 @@ export const commands = {
 	 *  stays.
 	 */
 	agentResume: (key: AgentKeyView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_resume", { key })),
+	/**  Checks one automatic input operation immediately before it types. */
+	agentGateInput: (session: SessionHandle, confirmed: {
+	key: AgentKeyView,
+	stamp: string,
+} | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_input", { session, confirmed })),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
 	/**  The current workspace; empty when none was saved. */
@@ -948,6 +953,13 @@ export type AgentCapabilitiesView = {
 	resume: SupportView,
 	preToolHook: SupportView,
 };
+
+export type AgentInputConfirmationView = {
+	key: AgentKeyView,
+	stamp: string,
+};
+
+export type AgentInputGateView = { kind: "allowed" } | { kind: "skipped"; reason: string; confirmation: AgentInputConfirmationView | null };
 
 /**
  *  A session key over IPC: the host, the runtime instance and the id the
