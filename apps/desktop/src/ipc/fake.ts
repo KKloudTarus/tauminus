@@ -465,7 +465,9 @@ export const fakeSessions: SessionClient = {
       const session = new FakeShell(id, size, {
         ...events,
         onExit(code, lost) {
-          fakeAgents.remove(key);
+          // A lost link leaves the agent's state unknown: its row stays, stale.
+          if (lost) fakeAgents.detach(key);
+          else fakeAgents.remove(key);
           events.onExit(code, lost);
         },
       });

@@ -1703,6 +1703,78 @@ mod streams {
         assert_eq!(world.agents.rows().len(), 0);
     }
 
+    /// A saved host's connection drops under a plain agent: the process may
+    /// still run there, so its row stays with its last activity, marked
+    /// stale. Only the end of the process removes the row.
+    #[tokio::test]
+    async fn a_plain_agent_whose_connection_is_lost_keeps_its_row_stale() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let (token, key, slot) = world.agents.reserve_plain(&web).unwrap();
+        world
+            .agents
+            .record_plain(request(&web), key.clone(), token)
+            .unwrap();
+        let session = open(&world);
+        let (sink, id) = world.agents.sink(Quiet);
+        id.set(session).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &id, &screens, size())
+            .unwrap();
+        let signals = screens.signals.lock().unwrap()[0].clone();
+        signals
+            .send(PaneSignal::Evidence {
+                evidence: Evidence::Screen(
+                    Stamp {
+                        seq: 1,
+                        at: HostTime(100),
+                    },
+                    ScreenReport::Working,
+                ),
+                rule: None,
+            })
+            .await
+            .unwrap();
+        until("the status", || {
+            row(&world.agents, &key).state.activity() == Activity::Working
+        })
+        .await;
+
+        sink.send_lost();
+
+        let lost = row(&world.agents, &key);
+        assert_eq!(lost.attached, None);
+        assert!(lost.state.is_stale());
+        assert_eq!(lost.state.activity(), Activity::Working);
+        assert_eq!(world.agents.rows().len(), 1, "the row is retained");
+
+        // A plain agent whose process exits leaves the list.
+        let (token, ended, slot) = world.agents.reserve_plain(&web).unwrap();
+        world
+            .agents
+            .record_plain(request(&web), ended.clone(), token)
+            .unwrap();
+        let session = open(&world);
+        let (sink, id) = world.agents.sink(Quiet);
+        id.set(session).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &id, &screens, size())
+            .unwrap();
+        sink.send_exit(Some(0));
+        assert_eq!(
+            world
+                .agents
+                .rows()
+                .into_iter()
+                .map(|row| row.key)
+                .collect::<Vec<_>>(),
+            [key]
+        );
+    }
+
     #[tokio::test]
     async fn an_attached_agent_shows_attached_and_its_screen_sets_its_status() {
         let world = world();

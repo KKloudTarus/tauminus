@@ -339,6 +339,30 @@ describe("TabStrip", () => {
     await vi.waitFor(() => expect(row()).toBeUndefined());
   });
 
+  it("keeps a lost plain agent's row and last activity on a saved host", async () => {
+    const { app } = await setup();
+    const web = app.hosts.getSnapshot().view.hosts.find((h) => h.label === "web")!;
+    const request = { ...codexHere, hostId: web.id, folder: "/srv/app" };
+    expect(app.openPlainAgent(request, "Codex", "web").ok).toBe(true);
+    const id = app.workspace.activeTab!.id;
+    await show(app);
+    await running(app, id);
+    const tab = app.workspace.getSnapshot().tabs.find((t) => t.id === id)!;
+    const terminal = app.workspace.terminal(tab.focused)!;
+    const spec = terminal.spec;
+    if (spec?.kind !== "plain-agent" || !spec.key) throw new Error("no agent key");
+    const key = spec.key;
+    const row = () => fakeAgents.rows().find((item) => agentKeyId(item.key) === agentKeyId(key));
+    const status = () => document.getElementById(`tab-agent-status-${id}`);
+    fakeAgents.report(key, { activity: "working" });
+    await vi.waitFor(() => expect(status()?.textContent).toBe("Working"));
+
+    terminal.type("drop\r");
+    await vi.waitFor(() => expect(row()?.stale).toBe(true));
+    expect(row()).toMatchObject({ attached: false, activity: "working" });
+    await vi.waitFor(() => expect(status()?.textContent).toBe("Working (cached)"));
+  });
+
   it("shows a plain agent tab as Starting while its open is pending", async () => {
     let release!: () => void;
     const holdOpen = new Promise<void>((done) => {

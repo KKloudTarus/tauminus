@@ -2380,7 +2380,7 @@ impl AgentSessions {
         // read after the stream was registered, so one of the two sees the
         // other.
         if stream.has_ended() {
-            self.stream_ended(session);
+            self.stream_closed(session, stream.was_lost());
             return Err(AgentError::NotFound);
         }
         let agent = self
@@ -2432,14 +2432,26 @@ impl AgentSessions {
         Ok(())
     }
 
-    /// The stream `session` ended or the connection of it was lost: its
-    /// record stays, detached and stale, since its pane no longer reports
-    /// (9.2-R13). A stream that is not the record's current one, replaced by
-    /// a later attach, changes nothing.
+    /// The stream `session` ended: its record stays, detached and stale,
+    /// since its pane no longer reports (9.2-R13). A plain agent's process
+    /// ended with its stream, so its record goes. A stream that is not the
+    /// record's current one, replaced by a later attach, changes nothing.
     pub fn stream_ended(&self, session: SessionId) {
+        self.stream_closed(session, false);
+    }
+
+    /// The connection of stream `session` was lost. Every record stays,
+    /// detached and stale with its last known state, a plain agent's too:
+    /// its process may still run on the host, and a lost connection never
+    /// makes a session disappear or look finished (9.4).
+    pub fn stream_lost(&self, session: SessionId) {
+        self.stream_closed(session, true);
+    }
+
+    fn stream_closed(&self, session: SessionId, lost: bool) {
         let mut book = self.book();
         if let Some(key) = book.detach_current(session) {
-            if key.instance.kind() == tauminus_domain::RuntimeKind::Plain {
+            if !lost && key.instance.kind() == tauminus_domain::RuntimeKind::Plain {
                 drop(book);
                 let _ = self.remove(&key);
                 return;
@@ -2497,6 +2509,8 @@ pub struct StreamSink<S> {
 pub struct StreamHandle {
     session: std::sync::OnceLock<SessionId>,
     ended: std::sync::atomic::AtomicBool,
+    /// The end was a lost connection.
+    lost: std::sync::atomic::AtomicBool,
 }
 
 impl StreamHandle {
@@ -2512,19 +2526,27 @@ impl StreamHandle {
     pub fn has_ended(&self) -> bool {
         self.ended.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Whether the stream ended by losing its connection.
+    fn was_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl<S> StreamSink<S> {
-    fn ended(&self) {
-        // The flag first: a stream that is registered after this point reads
-        // it, and one registered before is found below.
+    fn ended(&self, lost: bool) {
+        // The flags first: a stream that is registered after this point
+        // reads them, and one registered before is found below.
+        self.handle
+            .lost
+            .store(lost, std::sync::atomic::Ordering::SeqCst);
         self.handle
             .ended
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let (Some(sessions), Some(session)) =
             (self.sessions.upgrade(), self.handle.session.get())
         {
-            sessions.stream_ended(*session);
+            sessions.stream_closed(*session, lost);
         }
     }
 }
@@ -2536,19 +2558,19 @@ impl<S: OutputSink> OutputSink for StreamSink<S> {
             // The view closed: the session ends its stream without a word to
             // the sink (`Pump::deliver`), so this is the only place the end
             // is certain.
-            self.ended();
+            self.ended(false);
         }
         sent
     }
 
     fn send_exit(&self, code: Option<u32>) {
         self.inner.send_exit(code);
-        self.ended();
+        self.ended(false);
     }
 
     fn send_lost(&self) {
         self.inner.send_lost();
-        self.ended();
+        self.ended(true);
     }
 }
 
