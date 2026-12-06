@@ -503,11 +503,17 @@ shows no kind when no source gives one.
     gets none of the host's saved environment variables. A shell can still
     export another `XDG_CONFIG_HOME` or `XDG_STATE_HOME` when it has a
     terminal, and those choose the socket, so the PTY runs a gate before the
-    client: `hc server status --json` in the PTY's own environment, printed
-    framed, then it waits for one line. The app sends `attach` only when that
-    answer names the Rescan's core id and process, with an uptime that grew
-    with the time between. Another core id fails step 2 and runs no client. The
-    gate's status can start a stopped core, as any Herdr command can. Step 3
+    client. In the PTY's own environment it works out the socket once, as
+    herdr-core's `paths.rs` does (the config's `socket`, else `default.sock`
+    in the runtime or state folder), and pins it in `HC_SOCKET`, which comes
+    before the config. It runs `hc server status --json` on that socket,
+    prints the answer framed on a fresh line, then waits for one line. The
+    app sends `attach` only when that answer names the Rescan's core id and
+    process, with an uptime that grew with the time between, and the client
+    then runs on the same pinned socket, so a config that changes meanwhile
+    cannot move it. Another core id fails step 2 and runs no client. A config
+    `socket` the gate cannot read plainly, or no socket file there, refuses at
+    once and starts no core. Step 3
     finds a restart by the core's process id, and by an uptime that grew less
     than the time surely passed between the Rescan's answer and step 3's
     question. An answer slow to arrive is not taken for a restart. A client

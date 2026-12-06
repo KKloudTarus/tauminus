@@ -382,6 +382,47 @@ esac"#,
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The host's folders for an attach, all under `dir`.
+    fn homes(dir: &std::path::Path) -> [(&'static str, String); 4] {
+        let at = |p: &str| dir.join(p).display().to_string();
+        [
+            ("HOME", at("home")),
+            ("XDG_RUNTIME_DIR", at("run")),
+            ("XDG_CONFIG_HOME", at("config")),
+            ("XDG_STATE_HOME", at("state")),
+        ]
+    }
+
+    /// A core's socket at `path`, listening while the result lives.
+    fn listen(path: &std::path::Path) -> std::os::unix::net::UnixListener {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::net::UnixListener::bind(path).unwrap()
+    }
+
+    fn write_config(dir: &std::path::Path, text: &str) {
+        let folder = dir.join("config/herdr-core");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("config.toml"), text).unwrap();
+    }
+
+    /// A fake `herdr-core` that logs each call with the socket it was
+    /// pinned to, and runs `on_status` as it answers `server status`.
+    fn gate_core(dir: &std::path::Path, log: &std::path::Path, on_status: &str) {
+        fake(
+            dir,
+            "herdr-core",
+            &format!(
+                r#"echo "$* $HC_SOCKET" >> {log}
+case "$*" in
+  "--json server status") {on_status} printf '%s\n' '{STATUS}' ;;
+  "attach t1") echo attached ;;
+  *) exit 3 ;;
+esac"#,
+                log = log.display()
+            ),
+        );
+    }
+
     /// Runs the attach's PTY command with `line` as its input, without a
     /// terminal, as the inner `sh -c` would.
     async fn run_attach(dir: &std::path::Path, line: &[u8]) -> Vec<u8> {
@@ -389,6 +430,9 @@ esac"#,
         let mut child = tokio::process::Command::new("sh")
             .args(["-c", ATTACH_SCRIPT, "sh", "t1"])
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .envs(homes(dir))
+            .env_remove("HC_SOCKET")
+            .env_remove("HC_SESSION")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -400,42 +444,144 @@ esac"#,
         child.wait_with_output().await.unwrap().stdout
     }
 
+    fn logged(log: &std::path::Path) -> String {
+        std::fs::read_to_string(log).unwrap_or_default()
+    }
+
     #[tokio::test]
     async fn the_attach_runs_the_client_only_once_the_gate_is_let_through() {
         let dir = folder("gate");
         let log = dir.join("log");
-        fake(
-            &dir,
-            "herdr-core",
-            &format!(
-                r#"echo "$@" >> {log}
-case "$*" in
-  "--json server status") printf '%s\n' '{STATUS}' ;;
-  "attach t1") echo attached ;;
-  *) exit 3 ;;
-esac"#,
-                log = log.display()
-            ),
-        );
+        gate_core(&dir, &log, "");
+        let socket = dir.join("run/herdr-core/default.sock");
+        let _core = listen(&socket);
         let out = run_attach(&dir, GATE_GO).await;
         let Some(Ok((status, end))) = read_gate(&out) else {
             panic!("a gate in {:?}", String::from_utf8_lossy(&out));
         };
         assert_eq!(status.pid, 4242);
         assert_eq!(&out[end..], b"attached\n");
+        // Both on the socket herdr-core would pick.
+        let socket = socket.display();
         assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            "--json server status\nattach t1\n"
+            logged(&log),
+            format!("--json server status {socket}\nattach t1 {socket}\n")
         );
+        // The frame starts on a line of its own, after a banner the login
+        // printed without a newline.
+        let shown = [b"Welcome to db".as_slice(), &out].concat();
+        assert!(matches!(read_gate(&shown), Some(Ok((s, _))) if s.pid == 4242));
         // Any other line, or none, runs no client.
         for line in [b"no\n".as_slice(), b""] {
             std::fs::write(&log, "").unwrap();
             let out = run_attach(&dir, line).await;
             assert!(matches!(read_gate(&out), Some(Ok((_, end))) if end == out.len()));
+            assert_eq!(logged(&log), format!("--json server status {socket}\n"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_client_keeps_the_socket_the_gate_read_when_the_config_changes_between() {
+        let dir = folder("pin");
+        let log = dir.join("log");
+        let (a, b) = (dir.join("a.sock"), dir.join("b.sock"));
+        let (_a, _b) = (listen(&a), listen(&b));
+        let config = dir.join("config/herdr-core/config.toml");
+        // The config moves to core B right after the gate read core A.
+        gate_core(
+            &dir,
+            &log,
+            &format!(
+                r#"printf 'socket = "%s"\n' '{}' > '{}';"#,
+                b.display(),
+                config.display()
+            ),
+        );
+        write_config(&dir, &format!("socket = \"{}\"\n", a.display()));
+        let out = run_attach(&dir, GATE_GO).await;
+        assert!(
+            out.ends_with(b"attached\n"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        let a = a.display();
+        assert_eq!(
+            logged(&log),
+            format!("--json server status {a}\nattach t1 {a}\n"),
+            "the client went where the gate looked"
+        );
+        // The next attach reads the config as it is now, for both.
+        std::fs::write(&log, "").unwrap();
+        run_attach(&dir, GATE_GO).await;
+        let b = b.display();
+        assert_eq!(
+            logged(&log),
+            format!("--json server status {b}\nattach t1 {b}\n")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_socket_in_the_config_is_read_as_herdr_core_reads_it() {
+        let dir = folder("config");
+        let log = dir.join("log");
+        gate_core(&dir, &log, "");
+        let mine = dir.join("mine.sock");
+        let default = dir.join("run/herdr-core/default.sock");
+        let (_mine, _default) = (listen(&mine), listen(&default));
+        let cases = [
+            (format!("socket = '{}' # mine\n", mine.display()), &mine),
+            (format!("  socket=\"{}\"\r\n", mine.display()), &mine),
+            // A key of a table is not the top-level socket.
+            (
+                format!("[machine]\nsocket = \"{}\"\n", mine.display()),
+                &default,
+            ),
+            ("timeout = 30\n".to_owned(), &default),
+        ];
+        for (text, socket) in cases {
+            write_config(&dir, &text);
+            std::fs::write(&log, "").unwrap();
+            let out = run_attach(&dir, GATE_GO).await;
+            assert!(out.ends_with(b"attached\n"), "{text:?}");
+            let socket = socket.display();
             assert_eq!(
-                std::fs::read_to_string(&log).unwrap(),
-                "--json server status\n"
+                logged(&log),
+                format!("--json server status {socket}\nattach t1 {socket}\n"),
+                "{text:?}"
             );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_socket_the_gate_cannot_read_or_find_refuses_and_runs_no_herdr_command() {
+        let dir = folder("refuse");
+        let log = dir.join("log");
+        gate_core(&dir, &log, "");
+        let unplain = "the socket in the Herdr config is not a plain string";
+        let absent = "no Herdr core listens at its socket";
+        let cases = [
+            (r#"socket = "a\"b""#.to_owned(), unplain),
+            (r#"socket = """/x.sock""""#.to_owned(), unplain),
+            ("\"socket\" = \"/x.sock\"".to_owned(), unplain),
+            (
+                format!("socket = \"{}\"", dir.join("none.sock").display()),
+                absent,
+            ),
+            // No config, and no core at the default socket.
+            (String::new(), absent),
+        ];
+        for (text, message) in cases {
+            write_config(&dir, &text);
+            let out = run_attach(&dir, GATE_GO).await;
+            assert!(
+                matches!(read_gate(&out), Some(Err(HerdrError::Refused(m))) if m == message),
+                "{text:?}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert_eq!(logged(&log), "", "{text:?}: no Herdr command ran");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

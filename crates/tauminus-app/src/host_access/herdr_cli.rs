@@ -60,20 +60,39 @@ pub(crate) const SCRIPT: &str = concat!(
 /// then `attach tN` in place of the shell. A host with neither binary says
 /// so and exits 127.
 ///
-/// The gate binds the attach to the core the Rescan read. In the PTY's own
-/// environment, which selects the socket the attach will use, it runs
-/// `server status` and prints the answer framed as `#gate <exit status>
-/// <bytes>`, with echo and newline translation off. It then waits for one
-/// line: only `attach` runs the client, which the app sends once that answer
-/// names the Rescan's core and process. Anything else, or the PTY closing,
-/// attaches nothing.
+/// The gate binds the attach to the core the Rescan read. With echo and
+/// newline translation off, in the PTY's own environment, it works out once
+/// the socket herdr-core v0.1.22 would use (`paths.rs`): the `socket` of
+/// `$XDG_CONFIG_HOME/herdr-core/config.toml`, else `default.sock` in
+/// `$XDG_RUNTIME_DIR/herdr-core`, `/run/user/<uid>/herdr-core` or the state
+/// folder (`HC_SESSION` and `HC_SOCKET` are removed). It pins that socket
+/// in `HC_SOCKET`, which comes before the config, so `server status` and
+/// the client read the same endpoint however the config changes between
+/// them. A `socket` it cannot read plainly, or no socket file there, refuses
+/// at once and starts no core. It prints the status framed as `#gate <exit
+/// status> <bytes>` on a fresh line, after whatever the login printed, then
+/// waits for one line: only `attach` runs the client, which the app sends
+/// once that answer names the Rescan's core and process. Anything else, or
+/// the PTY closing, attaches nothing.
 const ATTACH_SCRIPT: &str = concat!(
     r#"c=; if command -v herdr-core >/dev/null 2>&1; then c=herdr-core; "#,
     r#"elif command -v hc >/dev/null 2>&1; then case $(hc --version 2>/dev/null) in "hc "[0-9]*.[0-9]*.[0-9]*) c=hc;; esac; fi; "#,
     r#"if [ -z "$c" ]; then printf 'error: Herdr is not installed on this host.\r\n'; exit 127; fi; "#,
     r#"t=$(stty -g 2>/dev/null); stty -echo -onlcr 2>/dev/null; "#,
+    r#"no() { m="error: $1"; printf '\n#gate 1 %s\n%s\n' "$(( $(printf %s "$m" | LC_ALL=C wc -c) ))" "$m"; exit 3; }; "#,
+    r#"h=${HOME:-/}; h=${h%/}; st=${XDG_STATE_HOME:-$h/.local/state}/herdr-core/default; "#,
+    r#"cf=${XDG_CONFIG_HOME:-$h/.config}/herdr-core/config.toml; k=; "#,
+    r##"if [ -f "$cf" ]; then k=$(awk '/^[ \t]*\[/ { exit } { l = $0; sub(/^[ \t]+/, "", l) } "##,
+    r##"l ~ /^["\047]?socket["\047]?[ \t]*[=.]/ { "##,
+    r##"if (l ~ /^socket[ \t]*=[ \t]*"[^"\\]*"[ \t\r]*(#.*)?$/) { sub(/^socket[ \t]*=[ \t]*"/, "", l); sub(/".*$/, "", l) } "##,
+    r##"else if (l ~ /^socket[ \t]*=[ \t]*\047[^\047]*\047[ \t\r]*(#.*)?$/) { sub(/^socket[ \t]*=[ \t]*\047/, "", l); sub(/\047.*$/, "", l) } "##,
+    r##"else l = ""; print "socket " l; exit }' "$cf") || no "the Herdr config could not be read"; fi; "##,
+    r#"case $k in "") if [ -n "$XDG_RUNTIME_DIR" ]; then r=$XDG_RUNTIME_DIR/herdr-core; "#,
+    r#"elif [ -d "/run/user/$(id -u)" ]; then r=/run/user/$(id -u)/herdr-core; else r=$st; fi; k=$r/default.sock;; "#,
+    r#""socket "?*) k=${k#socket };; *) no "the socket in the Herdr config is not a plain string";; esac; "#,
+    r#"[ -S "$k" ] || no "no Herdr core listens at its socket"; HC_SOCKET=$k; export HC_SOCKET; "#,
     r#"o=$(LC_ALL=C "$c" --json server status 2>&1); s=$?; n=$(printf %s "$o" | LC_ALL=C wc -c); "#,
-    r#"printf '#gate %s %s\n%s\n' "$s" "$((n))" "$o"; "#,
+    r#"printf '\n#gate %s %s\n%s\n' "$s" "$((n))" "$o"; "#,
     r#"IFS= read -r go; if [ -n "$t" ]; then stty "$t" 2>/dev/null; fi; "#,
     r#"[ "$go" = attach ] || exit 3; "#,
     r#"exec "$c" attach "$1" 2>&1"#,

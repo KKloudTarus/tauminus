@@ -239,11 +239,11 @@ impl SshConnection for Host {
                 if let Some(hook) = state.after_gate.take() {
                     hook(&mut state.core);
                 }
-                format!("#gate 0 {}\n{body}\n", body.len())
+                format!("\n#gate 0 {}\n{body}\n", body.len())
             };
-            // What a login prints comes first.
+            // What a login prints comes first, here with no newline.
             to_app
-                .try_send(TerminalEvent::Output(b"Last login: today\r\n".to_vec()))
+                .try_send(TerminalEvent::Output(b"Last login: today".to_vec()))
                 .unwrap();
             to_app
                 .try_send(TerminalEvent::Output(gate.into_bytes()))

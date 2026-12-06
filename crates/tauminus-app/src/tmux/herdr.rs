@@ -10,13 +10,15 @@
 //! 1. Rescan: `server status` and `get tN` in one call. The key is judged
 //!    against that answer: the core id first, then the address, `state:
 //!    live` and `created_ms`.
-//! 2. In a PTY, first the gate: `server status` in the PTY's own
-//!    environment, which selects the socket the client will use. Only when
-//!    that answer names the Rescan's core id and process, and an uptime that
-//!    grew with the time between, does the app send the line that runs
-//!    `hc attach tN` in place of the gate ([`herdr_attach_command`]). So the
-//!    client reaches the very core the checks read, whatever its shell
-//!    exports when it has a terminal. The client writes [`ATTACHED`] once the
+//! 2. In a PTY, first the gate ([`herdr_attach_command`]): in the PTY's own
+//!    environment it works out the socket once, pins it in `HC_SOCKET`, and
+//!    runs `server status` on it. Only when that answer names the Rescan's
+//!    core id and process, and an uptime that grew with the time between,
+//!    does the app send the line that runs `hc attach tN` in place of the
+//!    gate, on the same pinned socket. So the client reaches the very core
+//!    the checks read, whatever its shell exports when it has a terminal and
+//!    however its config changes meanwhile. A restart of that core after the
+//!    gate is step 3's to find. The client writes [`ATTACHED`] once the
 //!    core accepted the attach (herdr-core `attach.rs`): that is the proof it
 //!    attached. A client that exits before has failed, and the `error:` line
 //!    it wrote is the cause: nothing of the terminal's screen comes before.
