@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
@@ -447,4 +447,36 @@ describe("keyboard and screen reader", () => {
     await userEvent.keyboard("{Escape}");
     expect(closed).toBe(1);
   });
+});
+
+it("reads the host agent inventory and rescans only when requested", async () => {
+  const inventory = {
+    probes: [],
+    defaultShell: null,
+    tmuxControl: { enabled: false, needsUpdate: false, reason: "none" },
+    herdrBackgroundSessions: { enabled: false, needsUpdate: false, reason: "none" },
+  };
+  const preflight = {
+    get: vi.fn(async () => inventory),
+    run: vi.fn(async () => inventory),
+    setDefaultShell: vi.fn(async () => inventory),
+  };
+  const screen = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      group="agents"
+      host="h1"
+      onClose={() => {}}
+      preflight={preflight}
+    />,
+  );
+  await expect
+    .element(screen.getByText("Tauminus starts an agent only from New tab."))
+    .toBeVisible();
+  await expect.element(screen.getByText("Agent CLIs have not been checked yet.")).toBeVisible();
+  expect(preflight.get).toHaveBeenCalledWith("h1");
+  expect(preflight.run).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: "Rescan" }).click();
+  expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
 });

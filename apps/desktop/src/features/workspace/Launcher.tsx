@@ -8,15 +8,16 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
+import { tauriLinks } from "@/ipc/links.ts";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { type AppShell, type LaunchPlace, type TabLauncher, sessionHost } from "@/app/shell.ts";
 import { AgentMark, Settings, TerminalMark, WebPage } from "@/design/icons.tsx";
 import { Menu, type MenuEntry } from "@/design/Menu.tsx";
-import type { LocalShellView } from "@/ipc/index.ts";
+import type { InventoryView, LocalShellView } from "@/ipc/index.ts";
 
 /** Why the Coding agents rows wait: agents start from New tab with M5-07 (#154). */
-export const NO_AGENTS = "Coding agents need agent launch, which this build does not have yet";
+export const NO_AGENTS = "Agent inventory has not been checked";
 /** Why Web preview waits: the preview tab arrives with M8-11 (#196). */
 export const NO_PREVIEW = "Web preview needs the preview tab, which this build does not have yet";
 /** Why Host settings waits in a window without the settings store. */
@@ -42,6 +43,7 @@ export function launcherEntries(
   place: LaunchPlace,
   shells: readonly LocalShellView[],
   actions: LaunchActions,
+  agents?: MenuEntry[],
 ): MenuEntry[] {
   const why = place.unavailable;
   const runs = (run: () => void) => (why === undefined ? { run } : { reason: why });
@@ -71,10 +73,55 @@ export function launcherEntries(
     { heading: "Terminal" },
     ...terminals,
     { heading: "Coding agents" },
-    { label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS },
+    ...(agents ?? [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
     { heading: "Preview & settings" },
     { label: "Web preview", icon: <WebPage />, reason: NO_PREVIEW },
     { label: "Host settings", icon: <Settings />, hint: place.host, ...settings },
+  ];
+}
+
+const agentTools = [
+  ["claude", "Claude Code", "https://code.claude.com/docs/en/setup"],
+  ["codex", "Codex", "https://developers.openai.com/codex/cli/"],
+  ["opencode", "OpenCode", "https://opencode.ai/docs/"],
+  ["gemini", "Gemini CLI", "https://geminicli.com/docs/get-started/installation/"],
+] as const;
+
+export function agentRows(
+  inventory: InventoryView,
+  expanded: boolean,
+  toggle: () => void,
+  setup: (url: string) => void,
+  unavailable?: string,
+): MenuEntry[] {
+  const installed: MenuEntry[] = [];
+  const missing: MenuEntry[] = [];
+  for (const [group, label, url] of agentTools) {
+    const probe = inventory.probes.find((p) => p.group === group);
+    if (probe?.status === "notFound") {
+      missing.push(
+        { label, reason: "Not installed" },
+        { label: "Setup " + label, run: () => setup(url) },
+      );
+    } else {
+      installed.push({
+        label,
+        icon: <AgentMark />,
+        ...(probe?.data[0] ? { hint: probe.data[0].path } : {}),
+        reason:
+          unavailable ??
+          (probe?.data.length ? "Agent launch is unavailable" : (probe?.reason ?? NO_AGENTS)),
+      });
+    }
+  }
+  return [
+    ...installed,
+    ...(missing.length
+      ? [
+          { label: missing.length / 2 + " more agents not installed", expanded, run: toggle },
+          ...(expanded ? missing : []),
+        ]
+      : []),
   ];
 }
 
@@ -101,6 +148,20 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     hostId === null ? undefined : shell.disconnectedReason(hostId),
   );
 
+  const [expanded, setExpanded] = useState(false);
+  const [inventory, setInventory] = useState<{ host: string | null; value: InventoryView }>();
+  useEffect(() => {
+    let active = true;
+    void shell.preflight?.get(hostId).then(
+      (value) => {
+        if (active) setInventory({ host: hostId, value });
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [shell, hostId]);
   const [shells, setShells] = useState<LocalShellView[]>([]);
   useEffect(() => {
     if (hostId !== null) return undefined;
@@ -132,7 +193,22 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
           {windowsProject && <span>Terminals start in the host's default folder</span>}
         </>
       }
-      items={launcherEntries(place, shells, actions)}
+      items={launcherEntries(
+        place,
+        shells,
+        actions,
+        inventory?.host === hostId
+          ? agentRows(
+              inventory.value,
+              expanded,
+              () => setExpanded(!expanded),
+              (url) => {
+                void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
+              },
+              place.unavailable,
+            )
+          : undefined,
+      )}
       focusDisabled
       refocusOnOutside
       onClose={(refocus) => shell.closeTabLauncher(refocus)}
