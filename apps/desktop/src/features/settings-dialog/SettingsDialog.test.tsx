@@ -56,6 +56,33 @@ function dialogs(): number {
 }
 
 describe("SettingsDialog structure", () => {
+  it("saves literal agent arguments for just the selected host after a valid edit", async () => {
+    const client = fakeSettings();
+    const screen = await render(
+      <SettingsDialog
+        client={client}
+        hosts={HOSTS}
+        host="h1"
+        group="agents"
+        onClose={() => undefined}
+      />,
+    );
+    const label = "Codex launch arguments";
+    const field = screen.getByRole("textbox", { name: label });
+    await expect.element(field).toBeDisabled();
+    await userEvent.click(rowButton(label, "Override"));
+    await expect.element(field).toBeEnabled();
+    await field.fill("[1]");
+    await expect.element(field).toHaveAttribute("aria-invalid", "true");
+    expect(await value(client, "agents.codexArgs", "h1")).toBe("");
+    const args = '["--model","my model",""]';
+    await field.fill(args);
+    await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect.poll(() => value(client, "agents.codexArgs", "h1")).toBe(args);
+    expect(await value(client, "agents.codexArgs", "h2")).toBe("");
+    expect(await value(client, "agents.codexArgs")).toBe("");
+  });
+
   it("lists the twelve groups in the fixed order and names the milestone of an empty one", async () => {
     const screen = await render(
       <SettingsDialog client={fakeSettings()} hosts={HOSTS} onClose={() => undefined} />,

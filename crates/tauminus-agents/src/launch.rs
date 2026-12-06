@@ -49,10 +49,7 @@ use thiserror::Error;
 
 use crate::capability::capabilities;
 
-/// User arguments in one launch.
-pub const MAX_ARGS: usize = 64;
-/// Bytes in all user arguments together.
-pub const MAX_ARG_BYTES: usize = 8 * 1024;
+pub use tauminus_domain::agent_launch::{MAX_ARG_BYTES, MAX_ARGS};
 /// Bytes in a hook command, program and arguments together.
 pub const MAX_HOOK_BYTES: usize = 1024;
 

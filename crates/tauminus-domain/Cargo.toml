@@ -22,6 +22,7 @@ memchr.workspace = true
 png = "0.18.1"
 regex.workspace = true
 regex-syntax.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 zmodem2.workspace = true
 # No SIMD paths: an avatar is a few KiB.

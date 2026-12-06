@@ -94,6 +94,8 @@ pub enum TextCheck {
     ProxyJump,
     /// Empty, or the id of a vault identity.
     IdentityRef,
+    /// A JSON array of literal CLI arguments. An empty editor means no arguments.
+    AgentArgs,
 }
 
 impl TextCheck {
@@ -102,6 +104,21 @@ impl TextCheck {
     fn run(self, text: &str) -> Result<(), &'static str> {
         match self {
             Self::Any => Ok(()),
+            Self::AgentArgs if text.is_empty() => Ok(()),
+            Self::AgentArgs => {
+                use crate::agent_launch::{MAX_ARG_BYTES, MAX_ARGS};
+                let args: Vec<String> = serde_json::from_str(text)
+                    .map_err(|_| "must be a JSON array of string arguments")?;
+                if args.len() > MAX_ARGS
+                    || args.iter().map(String::len).sum::<usize>() > MAX_ARG_BYTES
+                {
+                    return Err("exceeds the launch argument limit");
+                }
+                if args.iter().any(|arg| arg.contains('\0')) {
+                    return Err("contains a NUL argument");
+                }
+                Ok(())
+            }
             Self::ProxyJump | Self::IdentityRef if text.is_empty() => Ok(()),
             Self::ProxyJump => match Hop::parse_list(text) {
                 Ok(hops) if (1..=SshTarget::MAX_JUMPS).contains(&hops.len()) => Ok(()),
@@ -385,6 +402,10 @@ impl SettingsDoc {
 
 /// Ids that have a reader in the app.
 pub const READERS: &[&str] = &[
+    "agents.claudeArgs",
+    "agents.codexArgs",
+    "agents.opencodeArgs",
+    "agents.geminiArgs",
     "appearance.theme",
     "appearance.uiFont",
     "appearance.uiSize",
@@ -429,9 +450,28 @@ pub const READERS: &[&str] = &[
 /// Largest whole number a JavaScript number holds exactly.
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 
+const fn agent_args(id: &'static str) -> Definition {
+    Definition {
+        id,
+        group: "agents",
+        kind: Kind::Text {
+            max: MAX_VALUE_BYTES,
+            check: TextCheck::AgentArgs,
+        },
+        default: DefaultValue::Text(""),
+        apply: ApplyMode::NewSessions,
+        host: true,
+        device: false,
+    }
+}
+
 /// The first settings (M1-10). Later issues add definitions with their
 /// readers.
 pub const BUILTIN: &[Definition] = &[
+    agent_args("agents.claudeArgs"),
+    agent_args("agents.codexArgs"),
+    agent_args("agents.opencodeArgs"),
+    agent_args("agents.geminiArgs"),
     Definition {
         id: "appearance.theme",
         group: "appearance",
@@ -1378,6 +1418,28 @@ mod tests {
                     .is_err(),
                 "{text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn launch_arguments_preserve_literal_values_and_reject_invalid_settings() {
+        let registry = Registry::builtin();
+        for id in [
+            "agents.claudeArgs",
+            "agents.codexArgs",
+            "agents.opencodeArgs",
+            "agents.geminiArgs",
+        ] {
+            let def = registry.get(id).unwrap();
+            assert!(def.host);
+            for valid in ["", "[]", r#"["--model","a b",""]"#] {
+                def.kind.check(id, &Value::Text(valid.into())).unwrap();
+            }
+            for invalid in [r#"["--model",3]"#, r#"["\u0000"]"#, "{}", "unfinished"] {
+                assert!(def.kind.check(id, &Value::Text(invalid.into())).is_err());
+            }
+            let many = serde_json::to_string(&vec![""; 65]).unwrap();
+            assert!(def.kind.check(id, &Value::Text(many)).is_err());
         }
     }
 

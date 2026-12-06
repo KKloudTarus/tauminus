@@ -4,6 +4,7 @@
 import { expect, it, vi } from "vitest";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { FAKE_SESSIONS } from "@/ipc/fake-inventory.ts";
 import type { SessionInventoryView } from "@/ipc/index.ts";
@@ -66,7 +67,11 @@ it("retries attachment after a stale shared scan and a full workspace without st
         { ...FAKE_SESSIONS[0]!, instance: "tmux", id: "1", witness: 17 },
       ],
     });
+  const settings = fakeSettings();
+  await settings.set("agents.codexArgs", '["--model","default"]');
+  await settings.override("build-id", "agents.codexArgs", '["--model","my model"]');
   const shell = new AppShell({
+    settings,
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
@@ -119,7 +124,7 @@ it("retries attachment after a stale shared scan and a full workspace without st
     expect(start).toHaveBeenCalledExactlyOnceWith({
       hostId: "build-id",
       cli: "codex",
-      args: [],
+      args: ["--model", "my model"],
       projectId: "proj",
       folder: "/work",
       executable: null,
@@ -177,6 +182,10 @@ it("retries attachment after a stale shared scan and a full workspace without st
     await vi.waitFor(() => expect(attachRuntimeSession).toHaveBeenCalledTimes(4));
     expect(start).toHaveBeenCalledTimes(3);
     expect(start.mock.calls.at(-1)?.[0].folder).toBe("/moved");
+    await settings.clearOverride("build-id", "agents.codexArgs");
+    await view.getByRole("menuitem", { name: "Codex", exact: true }).click();
+    await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(4));
+    expect(start.mock.calls.at(-1)?.[0].args).toEqual(["--model", "default"]);
   } finally {
     start.mockRestore();
     shell.dispose();

@@ -9,6 +9,7 @@
 // reasons are read (24-R4).
 
 import { tauriAgents } from "@/ipc/agents.ts";
+import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
 import { HOME_PROJECT } from "./workspace.ts";
 import { tauriLinks } from "@/ipc/links.ts";
 import { useEffect, useState, useSyncExternalStore } from "react";
@@ -192,7 +193,14 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     if (!hostId || !store || current.hostId !== hostId || current.unavailable) return;
     const project = target.kind === "project" ? target.project.id : null;
     try {
-      const identity = JSON.stringify([hostId, project, current.path ?? null, group]);
+      const settings = await shell.settings.client?.list(hostId);
+      const saved = settings?.find((item) => item.id === `agents.${group}Args`)?.value;
+      const args = parseAgentArguments(saved && "text" in saved ? saved.text : "");
+      if (!args) throw new Error("Check the agent's launch arguments in Settings.");
+      const placeNow = shell.launchPlace(target);
+      if (placeNow.hostId !== hostId || placeNow.path !== current.path || placeNow.unavailable)
+        throw new Error("The launch target changed before the agent could start.");
+      const identity = JSON.stringify([hostId, project, current.path ?? null, group, args]);
       let pending = unclaimedStarts.get(shell);
       if (!pending) {
         pending = new Map();
@@ -206,7 +214,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
           folder: current.path ?? null,
           cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
           executable: null,
-          args: [],
+          args,
         });
         pending.set(identity, start);
         const attempts = pending;
