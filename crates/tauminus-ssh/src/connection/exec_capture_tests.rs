@@ -63,6 +63,7 @@ impl Default for Fixture {
 /// A server that keeps its slot occupied for two open attempts after CLOSE.
 #[derive(Default)]
 struct DelayedSlot {
+    reply_delay: Duration,
     remaining: AtomicUsize,
     refused_opens: AtomicUsize,
     commands: AtomicUsize,
@@ -105,6 +106,9 @@ impl server::Handler for TestServer {
                 russh::ChannelOpenFailure::ResourceShortage
             };
             slot.refused_opens.fetch_add(1, Ordering::Relaxed);
+            if !slot.reply_delay.is_zero() {
+                sleep(slot.reply_delay).await;
+            }
             reply.reject(reason).await;
             return Ok(());
         }
@@ -338,6 +342,64 @@ async fn repeated_sftp_refusals_then_exec_share_a_slowly_released_slot() {
 }
 
 #[tokio::test]
+async fn a_late_capacity_reply_still_allows_one_final_open() {
+    use tauminus_app::ports::SshConnection;
+    let fixture = Arc::new(Fixture {
+        delayed_slot: Some(DelayedSlot {
+            reply_delay: SFTP_CLOSE_GRACE + Duration::from_millis(50),
+            ..DelayedSlot::default()
+        }),
+        ..Fixture::default()
+    });
+    let connection = connected_fixture(Arc::clone(&fixture)).await;
+    assert!(connection.open_sftp().await.is_err());
+    fixture.closed.notified().await;
+    let slot = fixture.delayed_slot.as_ref().unwrap();
+    slot.remaining.store(1, Ordering::Relaxed);
+    let output = connection
+        .exec_capture("ok", Duration::from_secs(6), 32)
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, b"abc");
+    assert_eq!(slot.refused_opens.load(Ordering::Relaxed), 1);
+    assert_eq!(slot.commands.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_late_capacity_reply_cannot_restart_an_expired_exec() {
+    use tauminus_app::ports::SshConnection;
+    let fixture = Arc::new(Fixture {
+        delayed_slot: Some(DelayedSlot {
+            reply_delay: Duration::from_millis(400),
+            ..DelayedSlot::default()
+        }),
+        ..Fixture::default()
+    });
+    let connection = connected_fixture(Arc::clone(&fixture)).await;
+    assert!(connection.open_sftp().await.is_err());
+    fixture.closed.notified().await;
+    let slot = fixture.delayed_slot.as_ref().unwrap();
+    slot.remaining.store(usize::MAX, Ordering::Relaxed);
+    let error = connection
+        .exec_capture("ok", Duration::from_millis(150), 32)
+        .await
+        .unwrap_err();
+    assert_eq!(error, EXEC_TIMEOUT);
+    // Wait for the outstanding open to settle before counting the attempts.
+    let _permits = timeout(
+        Duration::from_secs(2),
+        connection
+            .exec_opens
+            .acquire_many(u32::try_from(MAX_EXEC_OPENS).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(slot.refused_opens.load(Ordering::Relaxed), 1);
+    assert_eq!(slot.commands.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn a_permanent_slot_refusal_has_a_bounded_retry_window() {
     use tauminus_app::ports::SshConnection;
     let fixture = Arc::new(Fixture {
@@ -360,7 +422,7 @@ async fn a_permanent_slot_refusal_has_a_bounded_retry_window() {
         .expect("the grace period must end");
     assert!(result.is_err());
     let attempts = slot.refused_opens.load(Ordering::Relaxed) - before;
-    assert!((2..=11).contains(&attempts), "{attempts} session opens");
+    assert!((2..=12).contains(&attempts), "{attempts} session opens");
     assert_eq!(slot.commands.load(Ordering::Relaxed), 0);
 }
 

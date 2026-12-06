@@ -259,6 +259,10 @@ impl Connection {
         let mut delay = SFTP_RETRY_INITIAL;
         loop {
             use russh::ChannelOpenFailure::{ConnectFailed, ResourceShortage};
+            // A peer can free the slot while its refusal is still in flight.
+            // Eligibility belongs to the attempt that sent OPEN, even if its
+            // reply comes after the grace period. The final attempt cannot renew it.
+            let opened_in_window = Instant::now() < until;
             let error = match self.last().channel_open_session().await {
                 // OpenSSH uses CONNECT_FAILED when MaxSessions is full; other servers
                 // report RESOURCE_SHORTAGE. No command was sent on a refused open.
@@ -267,15 +271,15 @@ impl Connection {
                 }
                 result => return result,
             };
-            let retry_at = Instant::now() + delay;
-            if retry_at >= until || !retry_allowed() {
+            if !opened_in_window || !retry_allowed() {
                 return Err(error);
             }
+            let retry_at = (Instant::now() + delay).min(until);
             tokio::select! {
                 () = self.closed() => return Err(error),
                 () = sleep_until(retry_at) => {}
             }
-            if Instant::now() >= until || !retry_allowed() {
+            if !retry_allowed() {
                 return Err(error);
             }
             delay = (delay * 2).min(SFTP_RETRY_MAX);
