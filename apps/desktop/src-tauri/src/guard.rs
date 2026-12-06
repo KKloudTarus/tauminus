@@ -98,6 +98,10 @@ impl PolicySource for BookPolicy {
     }
 }
 
+/// Whether the launch plan writes the pre-tool hook. It does not until `M6-06`,
+/// so a live broker alone starts no agent on a guarded host.
+pub(crate) const HOOK_IN_PLAN: bool = false;
+
 /// The folder of the resource directory the helper binaries are read from.
 /// `tauri.conf.json` bundles the files of the folder of this name
 /// (`bundle.resources`), and a test holds the two together.
@@ -141,14 +145,13 @@ impl BundledHelpers {
 
     fn load(dir: &std::path::Path, target: Target) -> Loaded {
         use std::io::Read as _;
-        let file =
-            match std::fs::File::open(dir.join(format!("tauminus-guard-{}", target.triple()))) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Loaded::Missing;
-                }
-                Err(_) => return Loaded::Failed,
-            };
+        let file = match std::fs::File::open(dir.join(bundled_name(target))) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Loaded::Missing;
+            }
+            Err(_) => return Loaded::Failed,
+        };
         // One byte past the cap tells a file that is too large.
         let mut bytes = Vec::new();
         match file

@@ -5,6 +5,7 @@ mod core;
 mod fake_host;
 mod fakes;
 mod install;
+mod launch;
 mod model;
 mod model_install;
 mod model_slots;

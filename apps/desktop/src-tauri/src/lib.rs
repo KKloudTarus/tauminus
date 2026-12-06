@@ -898,12 +898,20 @@ fn manage_agents<R: tauri::Runtime>(
         ) as Arc<dyn tauminus_app::ports::AgentRuntime>,
         _ => runtime,
     };
-    // A guarded host, or one whose guard state cannot be read, starts nothing.
+    // A guarded host asks the guard broker before it starts, and one whose guard
+    // state cannot be read starts nothing.
+    let launch = launch_guard(app);
     let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match &*app.state::<hosts::Hosts>() {
-        hosts::Hosts::Ready(book) => Arc::new(agents::GuardedHostGate::new(
-            runtime,
-            Arc::clone(book) as Arc<dyn agents::HostGuards>,
-        )),
+        hosts::Hosts::Ready(book) => {
+            let gate = agents::GuardedHostGate::new(
+                runtime,
+                Arc::clone(book) as Arc<dyn agents::HostGuards>,
+            );
+            Arc::new(match &launch {
+                Some(launch) => gate.with_launch(Arc::clone(launch)),
+                None => gate,
+            })
+        }
         hosts::Hosts::Unavailable(_) => runtime,
     };
     // What an agent pane shows becomes its status: the screen rules, over the
@@ -912,15 +920,32 @@ fn manage_agents<R: tauri::Runtime>(
         tauminus_agents::rules::RuleBook::built_in(),
         tauri::async_runtime::handle().inner().clone(),
     ));
-    app.manage(agents::AgentsState::new(
-        Arc::new(tauminus_app::agents::AgentSessions::new(
-            runtime,
-            Arc::clone(sessions),
-            agents::now,
-        )),
-        screens,
-        sources,
+    let agent_sessions = Arc::new(tauminus_app::agents::AgentSessions::new(
+        runtime,
+        Arc::clone(sessions),
+        agents::now,
     ));
+    // The broker of a host stops with the last session that used it.
+    if let Some(launch) = launch {
+        tauri::async_runtime::spawn(launch.follow(agent_sessions.subscribe()));
+    }
+    app.manage(agents::AgentsState::new(agent_sessions, screens, sources));
+}
+
+/// What a launch on a guarded host asks of the guard broker. `None` for a build
+/// without the guard (the state database did not open) or without saved links.
+/// The launch plan carries no hook yet (`M6-06`), so the guard admits nothing
+/// and a guarded host stays refused, with the broker's reason.
+fn launch_guard<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+) -> Option<Arc<tauminus_app::guard_broker::LaunchGuard>> {
+    let broker = Arc::clone(&app.state::<guard::GuardState>().0.as_ref()?.broker);
+    let links = Arc::clone(&*app.try_state::<Arc<host_links::SavedLinks>>()?);
+    Some(tauminus_app::guard_broker::LaunchGuard::new(
+        broker,
+        links,
+        guard::HOOK_IN_PLAN,
+    ))
 }
 
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {
@@ -1036,8 +1061,10 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         home.as_deref(),
         Arc::clone(&connections),
     );
+    // The links come first: a launch on a guarded host keys its broker by the
+    // incarnation of the host's link.
+    host_links::manage(app, connections, Arc::clone(&vault), saved_access.clone());
     manage_agents(app, &sessions, saved_access.as_ref());
-    host_links::manage(app, connections, Arc::clone(&vault), saved_access);
     app.manage(vault);
     let local = ssh::local_user().unwrap_or_default();
     app.manage(hosts::SshConfig(

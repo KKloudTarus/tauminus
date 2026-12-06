@@ -86,13 +86,17 @@
 //! - [`GuardBroker::subscribe`] is the stream of approvals;
 //!   [`GuardBroker::reply`] answers one.
 //!
-//! The launch plan does not call any of this yet: the refusal of agents on
-//! guarded hosts stays until `M6-06` wires it.
+//! [`LaunchGuard`] is what the launch path calls: it asks for the broker
+//! ([`LaunchGuard::admit`]), registers the agent after the start
+//! ([`LaunchGuard::launched`]) and stops the broker with the last session
+//! ([`LaunchGuard::session_ended`]). It admits nothing until the launch plan
+//! carries the hook (`M6-06`), so agents stay refused on a guarded host.
 
 pub mod core;
 pub mod held;
 pub(crate) mod hub;
 pub mod install;
+pub mod launch;
 pub mod ports;
 mod run;
 pub mod wire;
@@ -106,6 +110,7 @@ pub use self::install::{
     HelperInstaller, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, InstallerDeps,
     Origin, classify_versions, parse_version,
 };
+pub use self::launch::{Admission, LaunchGuard, LinkIncarnations};
 pub use self::ports::{
     BrokerTransport, Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource,
     MAX_HELPER_BYTES, OpenError, Opened, PolicyError, PolicySource, RecordError, RunOutcome,

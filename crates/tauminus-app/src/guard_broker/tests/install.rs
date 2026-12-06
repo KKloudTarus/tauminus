@@ -1007,7 +1007,11 @@ async fn a_failed_rename_whose_cleanup_failed_too_names_the_partial() {
     let outcome = install(&rig).await;
     assert_eq!(outcome, InstallOutcome::Failed(FailedAt::Rename));
     assert!(outcome.message().contains("was removed"));
-    assert!(rig.fs.partials().is_empty());
+    assert!(
+        rig.fs.partials().is_empty(),
+        "a partial remained: {:?}",
+        rig.fs.partials()
+    );
 }
 
 #[tokio::test]
