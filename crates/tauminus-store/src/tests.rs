@@ -1423,10 +1423,15 @@ async fn a_timed_import_can_retry_while_the_first_writer_holds_the_migration_not
             .unwrap();
         assert!(matches!(result, Err(StoreError::Io(e)) if ImportExpired::matches(&e)));
     }
+    let sidecar = dir.0.join("hosts.json.tmux-notice.json");
     assert!(!path.exists());
+    assert!(!sidecar.exists());
+    // The first writer resumes past its deadline: it publishes neither the
+    // host file nor the migration notice beside it.
     release.send(()).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     assert!(!path.exists());
+    assert!(!sidecar.exists(), "no notice after \"nothing was saved\"");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1478,7 +1483,7 @@ fn a_directory_flush_error_reports_possible_publication_and_leaves_the_new_file(
         &path,
         b"new list",
         "flush-test",
-        Some((until, &gate, &Pause::default())),
+        &Gate::new(Some((until, &gate, &Pause::default()))),
         |_| Err(std::io::Error::other("directory flush failed")),
     );
     assert!(
