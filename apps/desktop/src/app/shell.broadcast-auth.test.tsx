@@ -235,6 +235,29 @@ describe("broadcast at authentication prompts", () => {
       expect(typed).not.toHaveBeenCalled();
     },
   );
+  it.each(["source", "destination"])(
+    "does not replay an in-flight key when the %s rejoins broadcast",
+    async (where) => {
+      let release!: (value: { kind: "allowed" }) => void;
+      const check = new Promise<{ kind: "allowed" }>((resolve) => {
+        release = resolve;
+      });
+      const { app, one, two } = await twoPanes(() => check);
+      broadcastTab(app);
+      const typed = vi.spyOn(two, "typeShared");
+      one.terminal.input("x");
+      const [left, right] = paneIds(app.workspace.activeTab!.root);
+      const changed = where === "source" ? left! : right!;
+      app.broadcast.toggle(changed);
+      app.broadcast.toggle(changed);
+      release({ kind: "allowed" });
+      await vi.waitFor(() => expect(app.automaticInput.getSnapshot()).toHaveLength(1));
+      expect(typed).not.toHaveBeenCalled();
+      one.terminal.input("y");
+      await vi.waitFor(() => expect(typed).toHaveBeenCalledExactlyOnceWith("y"));
+    },
+  );
+
   it("keeps the completion list open when its source gate refuses", async () => {
     const { app, one, two } = await twoPanes(() => ({
       kind: "skipped",

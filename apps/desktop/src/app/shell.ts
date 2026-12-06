@@ -153,7 +153,11 @@ const ENDS_SECRET = /[\r\n\u0003\u0004]/u;
  */
 interface Route {
   /** The panes the key may reach: none while a maximised tab pauses broadcast. */
-  readonly peers: ReadonlyMap<PaneId, number | undefined>;
+  readonly peers: ReadonlyMap<
+    PaneId,
+    { session: number | undefined; membership: number | undefined }
+  >;
+  readonly sourceMembership: number | undefined;
   readonly acceptance?: boolean;
 }
 
@@ -786,7 +790,7 @@ export class AppShell {
           (data, valid, deliver) => {
             if (!this.#acceptTarget(paneId, true)) return;
             const { reached, paused } = this.#reachOf(paneId);
-            const route = this.#inputRoute(paused ? [] : reached, true);
+            const route = this.#inputRoute(paneId, paused ? [] : reached, true);
             void this.automaticInput.send(
               controller,
               "Completion",
@@ -1747,12 +1751,21 @@ export class AppShell {
     const { reached, paused } = this.#reachOf(from);
     // Panes a maximised tab hides miss this key: the restore says so.
     if (paused) for (const pane of reached) this.#missed.add(pane);
-    this.#route(from, data, this.#inputRoute(paused ? [] : reached));
+    this.#route(from, data, this.#inputRoute(from, paused ? [] : reached));
   }
 
-  #inputRoute(peers: readonly PaneId[], acceptance = false): Route {
+  #inputRoute(from: PaneId, peers: readonly PaneId[], acceptance = false): Route {
     return {
-      peers: new Map(peers.map((pane) => [pane, this.workspace.terminal(pane)?.sessionId])),
+      peers: new Map(
+        peers.map((pane) => [
+          pane,
+          {
+            session: this.workspace.terminal(pane)?.sessionId,
+            membership: this.broadcast.membership(pane),
+          },
+        ]),
+      ),
+      sourceMembership: this.broadcast.membership(from),
       acceptance,
     };
   }
@@ -1862,7 +1875,9 @@ export class AppShell {
           this.#authRevision.get(controller) === targetRevision &&
           this.workspace.terminal(from)?.sessionId === sourceSession &&
           this.#targetsOf(from, route).includes(pane) &&
-          route.peers.get(pane) === controller.sessionId &&
+          route.sourceMembership === this.broadcast.membership(from) &&
+          route.peers.get(pane)?.membership === this.broadcast.membership(pane) &&
+          route.peers.get(pane)?.session === controller.sessionId &&
           !this.#latched(from) &&
           !source?.atSecretPrompt &&
           !this.#latched(pane) &&
