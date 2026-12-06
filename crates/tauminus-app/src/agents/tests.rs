@@ -3284,6 +3284,65 @@ mod follower_identity {
         new.abort();
     }
 
+    /// The removal of a host that a new watcher replaced is told when the new one
+    /// is registered, once, and not again by the old one's end, which would
+    /// otherwise forget what the restored host's own starts hold. The old
+    /// watcher's end, before or after, also leaves the registration alone.
+    #[tokio::test]
+    async fn a_replaced_link_watcher_tells_the_runtime_of_the_removal_at_the_replacement() {
+        use crate::host_links::LinkStatus;
+        let world = world();
+        let web = host("web");
+        let id = HostId::parse("web").unwrap();
+        let (old_link, old_status) = watch::channel(LinkStatus::Idle);
+        let old = world.agents.watch_link(id.clone(), old_status);
+        assert!(world.runtime.removed.lock().unwrap().is_empty());
+        let (_link, status) = watch::channel(LinkStatus::Idle);
+        let new = world.agents.watch_link(id, status);
+        assert_eq!(
+            *world.runtime.removed.lock().unwrap(),
+            std::slice::from_ref(&web)
+        );
+        drop(old_link);
+        old.await.unwrap();
+        assert_eq!(
+            *world.runtime.removed.lock().unwrap(),
+            std::slice::from_ref(&web),
+            "the old watcher's end told it again"
+        );
+        assert_eq!(world.agents.book().watchers.len(), 1);
+        new.abort();
+    }
+
+    /// A watcher that is cancelled (before it ran, or later) takes its
+    /// registration with it when it is the current one, and one that a newer
+    /// watcher replaced takes nothing.
+    #[tokio::test]
+    async fn a_cancelled_link_watcher_ends_its_own_registration_only() {
+        use crate::host_links::LinkStatus;
+        let world = world();
+        let id = HostId::parse("web").unwrap();
+        let (_a, status_a) = watch::channel(LinkStatus::Idle);
+        let never = world.agents.watch_link(id.clone(), status_a);
+        never.abort();
+        let _ = never.await;
+        assert!(world.agents.book().watchers.is_empty());
+        let (_b, status_b) = watch::channel(LinkStatus::Idle);
+        let old = world.agents.watch_link(id.clone(), status_b);
+        let (_c, status_c) = watch::channel(LinkStatus::Idle);
+        let new = world.agents.watch_link(id, status_c);
+        old.abort();
+        let _ = old.await;
+        assert_eq!(
+            world.agents.book().watchers.len(),
+            1,
+            "the new one's is gone"
+        );
+        new.abort();
+        let _ = new.await;
+        assert!(world.agents.book().watchers.is_empty());
+    }
+
     /// The host is removed while its verified reader waits for data: the reader's
     /// task is aborted, and the follower's end runs all the same. The row stays
     /// listed, hooks are not tracked, and it is stale; a row made for the host

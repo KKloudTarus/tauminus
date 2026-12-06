@@ -163,16 +163,122 @@ pub(crate) struct AgentsState {
     /// The screen model of agent panes: what a pane shows becomes status.
     screens: Arc<dyn ScreenModel>,
     streams: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
-    /// The hosts whose link the records follow, one task each.
-    watching: Mutex<std::collections::HashMap<HostId, tokio::task::JoinHandle<()>>>,
+    /// The hosts whose link the records follow, one task each, for the link as it
+    /// is now.
+    watching: LinkTasks,
     /// The other two sources of status: what reads a host's panes, and what
     /// reads its hook journal.
     sources: Arc<Sources>,
     /// Per host, the process check and the journal reader that run for it.
     feeds: Arc<Mutex<std::collections::HashMap<HostId, Feeds>>>,
     /// The hosts whose link is watched to start their feeds when it comes up, one
-    /// task each.
-    relinking: Mutex<std::collections::HashMap<HostId, tokio::task::JoinHandle<()>>>,
+    /// task each, for the link as it is now.
+    relinking: LinkTasks,
+}
+
+/// The tasks that follow the link of a host, one per host, each for one link
+/// incarnation: the status channel the host's `Link` entry made. A host that is
+/// removed and added again with the same id has a new entry and so a new channel,
+/// while a task of the old one can still be running (it ends when it sees its
+/// channel close). The channel is the identity because it is exact: two receivers
+/// are of one channel only if they were cloned from one sender's subscription,
+/// which `HostLinks` makes once per entry, and a reconnect of the same link keeps
+/// it. A registration is reused for the same channel and replaced for another.
+///
+/// The registered task is a wrapper that ends the entry when the task ends or is
+/// cancelled, by a drop guard, and only if the entry is still the one it made: an
+/// old task that ends after its replacement was registered leaves the
+/// replacement alone. The replaced task is not aborted: its channel is closed or
+/// closing, it ends itself, and what it does on the way out is identity-checked in
+/// the use case.
+#[derive(Default)]
+pub(crate) struct LinkTasks {
+    entries: Arc<Mutex<std::collections::HashMap<HostId, LinkTask>>>,
+    made: std::sync::atomic::AtomicU64,
+}
+
+struct LinkTask {
+    link: tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
+    number: u64,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Ends the entry `number` of `host`, if it is still the host's, and the task it
+/// wraps.
+struct LinkTaskEnd {
+    entries: Arc<Mutex<std::collections::HashMap<HostId, LinkTask>>>,
+    host: HostId,
+    number: u64,
+    inner: tokio::task::AbortHandle,
+}
+
+impl Drop for LinkTaskEnd {
+    fn drop(&mut self) {
+        self.inner.abort();
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries
+            .get(&self.host)
+            .is_some_and(|entry| entry.number == self.number)
+        {
+            entries.remove(&self.host);
+        }
+    }
+}
+
+impl LinkTasks {
+    /// Registers the task `spawn` makes for `host` on `link`, unless one is
+    /// registered for this channel and still running. Whether one was started.
+    fn ensure(
+        &self,
+        host: &HostId,
+        link: &tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
+        spawn: impl FnOnce() -> tokio::task::JoinHandle<()>,
+    ) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries
+            .get(host)
+            .is_some_and(|entry| entry.link.same_channel(link) && !entry.task.is_finished())
+        {
+            return false;
+        }
+        let number = self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let inner = spawn();
+        let end = LinkTaskEnd {
+            entries: Arc::clone(&self.entries),
+            host: host.clone(),
+            number,
+            inner: inner.abort_handle(),
+        };
+        let task = tokio::spawn(async move {
+            let _end = end;
+            let _ = inner.await;
+        });
+        entries.insert(
+            host.clone(),
+            LinkTask {
+                link: link.clone(),
+                number,
+                task,
+            },
+        );
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, host: &HostId) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(host)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
 }
 
 /// List subscriptions at once: one per window is the norm.
@@ -243,6 +349,8 @@ impl HelperLocator for NoHelperKnown {
 /// The tasks one host has: its process check and its journal reader.
 #[derive(Default)]
 pub(crate) struct Feeds {
+    /// The link incarnation the tasks below were started for.
+    link: Option<tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>>,
     process: Option<tokio::task::JoinHandle<()>>,
     journal: Option<tokio::task::JoinHandle<()>>,
     /// Wakes the journal reader out of its wait between two streams: the link
@@ -264,10 +372,10 @@ impl AgentsState {
             sessions,
             screens,
             streams: Mutex::default(),
-            watching: Mutex::default(),
+            watching: LinkTasks::default(),
             sources: Arc::new(sources),
             feeds: Arc::default(),
-            relinking: Mutex::default(),
+            relinking: LinkTasks::default(),
         }
     }
 
@@ -492,39 +600,36 @@ impl AgentsState {
         let monitor = crate::host_links::start_after_open(hosts, links, id).await?;
         tauri::async_runtime::spawn(monitor);
         let status = links.status(id)?;
-        {
-            let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
-            watching.retain(|_, task| !task.is_finished());
-            if !watching.contains_key(id) {
-                watching.insert(
-                    id.clone(),
-                    self.sessions.watch_link(id.clone(), status.clone()),
-                );
-            }
-        }
+        self.follow_link(id, host, &status);
+        Some(status)
+    }
+
+    /// Puts the watcher, the relink task and the feeds of `id` on the link `status`
+    /// is of. The registrations are by the link's channel: for the one they are
+    /// made for they stay (a reconnect is a change of the link's state), and for
+    /// another they are replaced, even while a task of the old one still runs.
+    fn follow_link(
+        &self,
+        id: &HostId,
+        host: &HostRef,
+        status: &tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
+    ) {
+        self.watching.ensure(id, status, || {
+            self.sessions.watch_link(id.clone(), status.clone())
+        });
         // Helper discovery and the journal reader depend on the link, which may not
         // be usable yet (a cold restore: the shared connection is still being made),
         // so they are driven again each time it comes up.
-        {
-            let mut relinking = self
-                .relinking
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            relinking.retain(|_, task| !task.is_finished());
-            if !relinking.contains_key(id) {
-                relinking.insert(
-                    id.clone(),
-                    spawn_relink(
-                        Arc::clone(&self.sessions),
-                        Arc::clone(&self.sources),
-                        Arc::clone(&self.feeds),
-                        host.clone(),
-                        status.clone(),
-                    ),
-                );
-            }
-        }
-        Some(status)
+        bind_feeds(&self.feeds, id, status);
+        self.relinking.ensure(id, status, || {
+            spawn_relink(
+                Arc::clone(&self.sessions),
+                Arc::clone(&self.sources),
+                Arc::clone(&self.feeds),
+                host.clone(),
+                status.clone(),
+            )
+        });
     }
 
     /// Ends every list subscription, as when the view reloads.
@@ -699,6 +804,35 @@ async fn read_journal(
     }
 }
 
+/// Binds the feeds of `id` to the link incarnation `status` is of. Feeds of
+/// another incarnation (the host was removed and added again while they ran) are
+/// ended and forgotten: a task that runs is otherwise left alone, and the old
+/// one would be taken for the new link's until its own end took it away. A probe
+/// of the old incarnation that is still under way is dropped by its ticket.
+fn bind_feeds(
+    feeds: &Mutex<std::collections::HashMap<HostId, Feeds>>,
+    id: &HostId,
+    status: &tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
+) {
+    let mut feeds = feeds.lock().unwrap_or_else(PoisonError::into_inner);
+    let feed = feeds.entry(id.clone()).or_default();
+    match &feed.link {
+        Some(bound) if bound.same_channel(status) => return,
+        Some(_) => {
+            for task in [feed.process.take(), feed.journal.take()]
+                .into_iter()
+                .flatten()
+            {
+                task.abort();
+            }
+            feed.nudge = Arc::default();
+            feed.probes += 1;
+        }
+        None => {}
+    }
+    feed.link = Some(status.clone());
+}
+
 /// Starts the process check of `host` and, where a helper was verified on
 /// it, its journal reader, once each: a task that has ended is started
 /// again. A host with no verified helper says so on its rows, and no hook is
@@ -718,6 +852,16 @@ pub(crate) async fn start_feeds(
     let ticket = {
         let mut feeds = feeds.lock().unwrap_or_else(PoisonError::into_inner);
         let feed = feeds.entry(id.clone()).or_default();
+        // The feeds are of one link incarnation. A call for another one than they
+        // are bound to is the old link's, which a removed and added host replaced:
+        // it starts nothing.
+        if !feed
+            .link
+            .get_or_insert_with(|| status.clone())
+            .same_channel(&status)
+        {
+            return;
+        }
         feed.probes += 1;
         feed.probes
     };
