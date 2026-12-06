@@ -117,6 +117,22 @@ describe("readPreflight", () => {
 });
 
 describe("runtimeOptions", () => {
+  it("keeps plain SSH available until a live server can be verified", () => {
+    const reason =
+      "Could not verify the running tmux server. Retry preflight or continue without persistence.";
+    const facts = readPreflight({
+      ...CLEAN,
+      probes: CLEAN.probes.map((p) => (p.group === "runtimes" ? { ...p, reason } : p)),
+      tmuxControl: { enabled: false, needsUpdate: false, reason },
+    });
+    const options = runtimeOptions(facts, true);
+    expect(firstRuntime(facts)).toBeUndefined();
+    expect(options.find((o) => o.value === "reuse")?.unavailable).toBe(reason);
+    expect(options.find((o) => o.value === "none")?.unavailable).toBeUndefined();
+    expect(installedNow(facts, "tmux")).toBeUndefined();
+    expect(runtimeSummary(facts, "none", undefined)).toBe("Plain SSH, no persistence");
+  });
+
   it("offers the four choices, each saying what survives a lost connection", () => {
     const options = runtimeOptions(readPreflight(NO_RUNTIME), true);
     expect(options.map((o) => o.label)).toEqual([

@@ -37,6 +37,7 @@ export interface PreflightFacts {
   runtimes: readonly Fact[];
   /** Backend compatibility verdict for the installed client and running tmux server. */
   tmuxUpdateReason: string | undefined;
+  tmuxCheckReason: string | undefined;
   /** Why tmux and Herdr were not checked; `undefined` when the check ran. */
   runtimesUnchecked: string | undefined;
   unsupported: readonly CheckNote[];
@@ -102,6 +103,7 @@ export function readPreflight(inventory: InventoryView): PreflightFacts {
       })),
     ),
     runtimes: found("runtimes"),
+    tmuxCheckReason: runtimes?.status === "found" ? (runtimes.reason ?? undefined) : undefined,
     tmuxUpdateReason: inventory.tmuxControl.needsUpdate
       ? (inventory.tmuxControl.reason ?? "The installed tmux needs an update")
       : undefined,
@@ -160,6 +162,7 @@ export function runtimeOptions(facts: PreflightFacts, canInstall: boolean): Runt
   const tmux = facts.runtimes.find(isTmux);
   const herdr = facts.runtimes.find(isHerdr);
   const reusable = reusableRuntime(facts);
+  const blockedTmux = facts.tmuxUpdateReason ?? facts.tmuxCheckReason;
   const noInstall = canInstall ? undefined : "Installs are not available in this build";
   return [
     {
@@ -167,15 +170,15 @@ export function runtimeOptions(facts: PreflightFacts, canInstall: boolean): Runt
       label: "Reuse installed",
       detail: reusable
         ? described(reusable)
-        : facts.tmuxUpdateReason
-          ? facts.tmuxUpdateReason
+        : blockedTmux
+          ? blockedTmux
           : facts.runtimesUnchecked
             ? "Not checked"
             : "Nothing installed",
       survives: reusable && isHerdr(reusable) ? HERDR_TERMINAL : KEEPS_SESSIONS,
       unavailable: reusable
         ? undefined
-        : (facts.tmuxUpdateReason ??
+        : (blockedTmux ??
           (facts.runtimesUnchecked
             ? `tmux and Herdr were not checked: ${facts.runtimesUnchecked}`
             : "No tmux or Herdr Core found")),
@@ -227,7 +230,8 @@ export function shellToSave(inventory: InventoryView, shell: string): string | u
 
 /** The runtime a re-check found after its install, or `undefined`: no install is assumed. */
 export function installedNow(facts: PreflightFacts, runtime: RuntimeChoice): Fact | undefined {
-  if (runtime === "tmux" && !facts.tmuxUpdateReason) return facts.runtimes.find(isTmux);
+  if (runtime === "tmux" && !facts.tmuxUpdateReason && !facts.tmuxCheckReason)
+    return facts.runtimes.find(isTmux);
   if (runtime === "herdr-core") return facts.runtimes.find(isHerdr);
   return undefined;
 }
