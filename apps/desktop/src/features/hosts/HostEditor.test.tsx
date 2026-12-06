@@ -4,15 +4,22 @@
 import { describe, expect, it } from "vitest";
 import { render } from "vitest-browser-react";
 
+import type { ForwardSpec } from "@/ipc/index.ts";
+
+import { newRow, ruleRow } from "@/features/forwards/rules.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 
 import {
   EditorDialog,
+  type HostDraft,
   guardFields,
+  hostFieldsFor,
+  savedForwards,
   sessionFields,
   sessionSettingsFor,
   withEdits,
   withGuard,
+  withHiddenSaved,
   withSession,
 } from "./HostEditor.tsx";
 import { HostsStore } from "./hosts-store.ts";
@@ -163,6 +170,97 @@ describe("sessionSettingsFor", () => {
     expect(sessionSettingsFor(undefined)).toEqual(sessionSettingsFor("ssh"));
   });
 });
+
+const web: ForwardSpec = {
+  id: "f1",
+  label: "web",
+  kind: "local",
+  bind: "loopback",
+  port: 8080,
+  toHost: "dev-box",
+  toPort: 3000,
+  autoStart: false,
+};
+
+describe("hostFieldsFor", () => {
+  it("hides sign-in, forwards and startup for Telnet only", () => {
+    expect(hostFieldsFor("telnet")).toMatchObject({
+      signIn: false,
+      forwards: false,
+      startup: false,
+    });
+    for (const protocol of ["ssh", "mosh"] as const) {
+      expect(hostFieldsFor(protocol)).toEqual({
+        signIn: true,
+        forwards: true,
+        startup: true,
+        session: sessionSettingsFor(protocol),
+      });
+    }
+  });
+});
+
+describe("withHiddenSaved", () => {
+  const saved: HostDraft = {
+    user: "alice",
+    jumps: "bastion",
+    direct: false,
+    identityFiles: "~/.ssh/id_work",
+    identityAgent: "",
+    identity: "",
+    session: {
+      forwardAgent: "on",
+      history: "inherit",
+      encoding: "UTF-8",
+      env: "TERM=vt100\nLANG=C",
+    },
+    startup: ["tmux", "env"],
+  };
+
+  it("keeps every field a protocol shows as drafted", () => {
+    const draft: HostDraft = { ...saved, user: "bob", session: { ...saved.session, env: "BAD" } };
+    expect(withHiddenSaved(draft, saved, hostFieldsFor("ssh"))).toEqual(draft);
+  });
+
+  it("puts hidden fields back as saved, keeping only what the draft cleared", () => {
+    const draft: HostDraft = {
+      ...saved,
+      user: "bob",
+      jumps: " ",
+      identityAgent: "~/agent.sock",
+      identity: "vault-key",
+      session: { forwardAgent: "off", history: "on", encoding: "Big5", env: "TERM=xterm\nFOO" },
+      startup: ["env", "new"],
+    };
+    expect(withHiddenSaved(draft, saved, hostFieldsFor("telnet"))).toEqual({
+      ...saved,
+      // Clearing is kept, so a host can leave its jump hosts behind for Telnet.
+      jumps: " ",
+      session: { forwardAgent: "on", history: "on", encoding: "Big5", env: "TERM=vt100" },
+      startup: ["env"],
+    });
+    expect(withHiddenSaved(draft, saved, hostFieldsFor("mosh")).session).toEqual({
+      forwardAgent: "on",
+      history: "on",
+      encoding: "UTF-8",
+      // The incomplete FOO line was never saved and is dropped; LANG was deleted.
+      env: "TERM=vt100",
+    });
+  });
+});
+
+describe("savedForwards", () => {
+  it("keeps the saved rules the draft lists, as saved, and drops new ones", () => {
+    const api: ForwardSpec = { ...web, id: "f2", label: "api" };
+    const rows = [{ ...ruleRow(web), label: "" }, newRow("local")];
+    expect(savedForwards(rows, [web, api])).toEqual([web]);
+  });
+});
+
+/** The summary of the `<details>` section an element sits in. */
+function sectionOf(element: Element): string | null | undefined {
+  return element.closest("details")?.querySelector("summary")?.textContent;
+}
 
 describe("EditorDialog", () => {
   it("turns the prod guard on with a deny pattern", async () => {
@@ -325,6 +423,155 @@ describe("EditorDialog", () => {
     }
     // Forwards still run over SSH for a Mosh host.
     await expect.element(screen.getByText(/^Port forwarding/u)).toBeVisible();
+  });
+
+  it("saves after a switch to Telnet with an empty new forward rule, keeping saved rules", async () => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "dev",
+      address: "dev.lan",
+      settings: { user: "alice" },
+      forwards: [web],
+    });
+    const store = new HostsStore(client);
+    await store.load();
+    let closed = false;
+    const first = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => (closed = true)}
+      />,
+    );
+    await first.getByRole("button", { name: "Add Local (-L)" }).click();
+    await first.getByLabelText("User (blank inherits)").fill("bob");
+    await first.getByRole("combobox", { name: "Protocol" }).selectOptions("telnet");
+    await first.getByRole("button", { name: "Save" }).click();
+    await expect.poll(() => closed).toBe(true);
+    const saved = store.getSnapshot().view.hosts[0]!;
+    expect(saved.protocol).toBe("telnet");
+    expect(saved.forwards).toEqual([web]);
+    expect(saved.settings.user).toBe("alice");
+    await first.unmount();
+
+    const second = await render(
+      <EditorDialog store={store} editing={{ kind: "host", host: saved }} onClose={() => {}} />,
+    );
+    await second.getByRole("combobox", { name: "Protocol" }).selectOptions("ssh");
+    await expect.element(second.getByLabelText("Rule name")).toHaveValue("web");
+    expect(second.getByLabelText("Rule name").elements()).toHaveLength(1);
+    await expect.element(second.getByLabelText("User (blank inherits)")).toHaveValue("alice");
+  });
+
+  it("saves after a switch to Mosh with an incomplete environment line", async () => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "dev",
+      address: "dev.lan",
+      settings: { env: [{ name: "TERM", value: "vt100" }] },
+    });
+    const store = new HostsStore(client);
+    await store.load();
+    let closed = false;
+    const first = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => (closed = true)}
+      />,
+    );
+    await first.getByText("Session", { exact: true }).click();
+    await first
+      .getByRole("textbox", { name: /^Environment variables/u })
+      .fill("TERM=vt100\nBROKEN");
+    await first.getByRole("combobox", { name: "Protocol" }).selectOptions("mosh");
+    await first.getByRole("button", { name: "Save" }).click();
+    await expect.poll(() => closed).toBe(true);
+    const saved = store.getSnapshot().view.hosts[0]!;
+    expect(saved.protocol).toBe("mosh");
+    expect(saved.settings.env).toEqual([{ name: "TERM", value: "vt100" }]);
+    await first.unmount();
+
+    const second = await render(
+      <EditorDialog store={store} editing={{ kind: "host", host: saved }} onClose={() => {}} />,
+    );
+    await second.getByRole("combobox", { name: "Protocol" }).selectOptions("ssh");
+    await second.getByText("Session", { exact: true }).click();
+    await expect
+      .element(second.getByRole("textbox", { name: /^Environment variables/u }))
+      .toHaveValue("TERM=vt100");
+  });
+
+  it("shows a forward rule's error in its section and clears it with the rule", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "dev", address: "dev.lan" });
+    const store = new HostsStore(client);
+    await store.load();
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => {}}
+      />,
+    );
+    await screen.getByText("Port forwarding", { exact: true }).click();
+    await screen.getByRole("button", { name: "Add Local (-L)" }).click();
+    await screen.getByRole("button", { name: "Save" }).click();
+    const rule = screen.getByRole("alert");
+    await expect.element(rule).toHaveTextContent("Give rule 1 a name");
+    expect(sectionOf(rule.element())).toBe("Port forwarding (1)");
+    await screen.getByRole("button", { name: "Remove rule" }).click();
+    expect(screen.getByRole("alert").query()).toBeNull();
+  });
+
+  it("opens the Session section at a bad environment line", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "dev", address: "dev.lan" });
+    const store = new HostsStore(client);
+    await store.load();
+    let closed = false;
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => (closed = true)}
+      />,
+    );
+    const session = screen.getByText("Session", { exact: true });
+    const env = screen.getByRole("textbox", { name: /^Environment variables/u });
+    await session.click();
+    await env.fill("BROKEN");
+    // Closed again before Save: the error opens it and focuses the field.
+    await session.click();
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert).toHaveTextContent('"BROKEN" is not NAME=value');
+    await expect.element(env).toBeVisible();
+    await expect.element(env).toHaveAttribute("aria-invalid", "true");
+    await expect.element(env).toHaveFocus();
+    expect(sectionOf(alert.element())).toBe("Session");
+    expect(closed).toBe(false);
+  });
+
+  it("shows a group's bad port at its field", async () => {
+    const store = new HostsStore(fakeHosts());
+    await store.load();
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "group", group: undefined }}
+        onClose={() => {}}
+      />,
+    );
+    await screen.getByLabelText("Name").fill("Ops");
+    const field = screen.getByRole("textbox", { name: /^Port/u });
+    await field.fill("22a");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert).toHaveTextContent("Port must be 1 to 65535");
+    await expect.element(field).toHaveAttribute("aria-invalid", "true");
+    expect(alert.element().closest("label")?.contains(field.element())).toBe(true);
+    expect(store.getSnapshot().view.groups).toHaveLength(0);
   });
 
   it("saves an edit without dropping the route or methods", async () => {

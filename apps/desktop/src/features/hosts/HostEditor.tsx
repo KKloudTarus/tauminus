@@ -6,6 +6,7 @@ import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } fr
 import type {
   EncodingSpec,
   EnvSpec,
+  ForwardSpec,
   GroupView,
   GuardSpec,
   HostView,
@@ -17,7 +18,7 @@ import type {
 } from "@/ipc/index.ts";
 
 import { ForwardFields } from "@/features/forwards/ForwardFields.tsx";
-import { ruleRow, rulesToSave } from "@/features/forwards/rules.ts";
+import { type RuleRow, ruleRow, rulesToSave } from "@/features/forwards/rules.ts";
 
 import { type HostsStore, messageOf } from "./hosts-store.ts";
 
@@ -365,13 +366,14 @@ export function HostForm({
   onCancel?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
-  const [identity, setIdentity] = useState(host.settings.identity ?? "");
+  const [saved] = useState(() => hostDraft(host));
+  const [identity, setIdentity] = useState(saved.identity);
   const [triggers, setTriggers] = useState<readonly string[]>(() => host.settings.triggers ?? []);
   const { view } = store.getSnapshot();
   const [label, setLabel] = useState(host.label ?? "");
   const [address, setAddress] = useState(host.address ?? "");
   const [protocol, setProtocol] = useState<ProtocolSpec>(host.protocol ?? "ssh");
-  const [user, setUser] = useState(host.settings.user ?? "");
+  const [user, setUser] = useState(saved.user);
   const [portText, setPortText] = useState(host.settings.port?.toString() ?? "");
   const [group, setGroup] = useState(host.group ?? "");
   const [groupEditor, setGroupEditor] = useState<"new" | "edit">();
@@ -379,15 +381,18 @@ export function HostForm({
   const [tags, setTags] = useState(host.tags.join(", ") ?? "");
   const [initialNotes] = useState(host.notes ?? "");
   const [notes, setNotes] = useState(initialNotes);
-  const [jumps, setJumps] = useState(host.settings.jumps?.join(", ") ?? "");
-  const [direct, setDirect] = useState(host.settings.jumps?.length === 0);
-  const [identityFiles, setIdentityFiles] = useState(host.settings.identityFiles?.join(", ") ?? "");
-  const [identityAgent, setIdentityAgent] = useState(host.settings.identityAgent ?? "");
+  const [jumps, setJumps] = useState(saved.jumps);
+  const [direct, setDirect] = useState(saved.direct);
+  const [identityFiles, setIdentityFiles] = useState(saved.identityFiles);
+  const [identityAgent, setIdentityAgent] = useState(saved.identityAgent);
   const [guard, setGuard] = useState(() => guardFields(host.settings.guard));
-  const [session, setSession] = useState(() => sessionFields(host.settings));
+  const [session, setSession] = useState(saved.session);
   const [rules, setRules] = useState(() => (host.forwards ?? []).map(ruleRow));
-  const [startup, setStartup] = useState<readonly string[]>(() => host.startup ?? []);
+  const [startup, setStartup] = useState(saved.startup);
   const [error, setError] = useState<string | undefined>();
+  const [forwardError, setForwardError] = useState<string | undefined>();
+  const [envError, setEnvError] = useState<string | undefined>();
+  const shown = hostFieldsFor(protocol);
   const [saving, setSaving] = useState(false);
   const [groupDirty, setGroupDirty] = useState(false);
   const draft = JSON.stringify([
@@ -425,14 +430,26 @@ export function HostForm({
       setPortError(true);
       return;
     }
-    const forwards = rulesToSave(rules);
+    // Only what the protocol shows is checked; hidden fields go back to their
+    // saved values, so every error below names a field on screen.
+    const fields = withHiddenSaved(
+      { user, jumps, direct, identityFiles, identityAgent, identity, session, startup },
+      saved,
+      shown,
+    );
+    const forwards = shown.forwards
+      ? rulesToSave(rules)
+      : savedForwards(rules, host.forwards ?? []);
     if (typeof forwards === "string") {
-      setError(forwards);
+      setForwardError(forwards);
       return;
     }
-    const withOptions = withSession({ ...host.settings, identity: identity || null }, session);
+    const withOptions = withSession(
+      { ...host.settings, identity: fields.identity || null },
+      fields.session,
+    );
     if (typeof withOptions === "string") {
-      setError(withOptions);
+      setEnvError(withOptions);
       return;
     }
     setSaving(true);
@@ -448,12 +465,12 @@ export function HostForm({
         settings: withTriggers(
           withGuard(
             withEdits(withOptions, {
-              user,
+              user: fields.user,
               port: portText,
-              jumps,
-              direct,
-              identityFiles,
-              identityAgent,
+              jumps: fields.jumps,
+              direct: fields.direct,
+              identityFiles: fields.identityFiles,
+              identityAgent: fields.identityAgent,
             }),
             guard,
           ),
@@ -461,7 +478,7 @@ export function HostForm({
         ),
         forwards,
         // Without the library this window cannot show them; keep them as saved.
-        ...(snippets ? { startup: [...startup] } : {}),
+        ...(snippets ? { startup: [...fields.startup] } : {}),
       });
       onDone();
     } catch (failure) {
@@ -524,11 +541,13 @@ export function HostForm({
       <Field label="Protocol">
         <select
           value={protocol}
-          onChange={(e) =>
+          onChange={(e) => {
             setProtocol(
               e.target.value === "telnet" ? "telnet" : e.target.value === "mosh" ? "mosh" : "ssh",
-            )
-          }
+            );
+            setForwardError(undefined);
+            setEnvError(undefined);
+          }}
           className={FIELD}
         >
           <option value="ssh">SSH</option>
@@ -553,7 +572,7 @@ export function HostForm({
         </p>
       )}
       <div className="grid grid-cols-[1fr_7rem] gap-2">
-        {protocol !== "telnet" && (
+        {shown.signIn && (
           <Field label="User (blank inherits)">
             <input
               value={user}
@@ -624,7 +643,7 @@ export function HostForm({
           className={FIELD}
         />
       </Field>
-      {protocol !== "telnet" && (
+      {shown.signIn && (
         <>
           <Field label="Jump hosts (like ssh -J; blank inherits)">
             <input
@@ -681,17 +700,30 @@ export function HostForm({
       )}
       <SessionFields
         value={session}
-        onChange={setSession}
+        onChange={(next) => {
+          setSession(next);
+          setEnvError(undefined);
+        }}
         inherited={inherited}
         protocol={protocol}
+        envError={envError}
       />
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit (on when tagged prod)" />
       {highlightSets && (
         <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />
       )}
       {/* Forwards run over SSH, which never reaches a Telnet host; its rules stay saved. */}
-      {protocol !== "telnet" && <ForwardFields rows={rules} onChange={setRules} />}
-      {snippets && protocol !== "telnet" && (
+      {shown.forwards && (
+        <ForwardFields
+          rows={rules}
+          onChange={(next) => {
+            setRules(next);
+            setForwardError(undefined);
+          }}
+          error={forwardError}
+        />
+      )}
+      {snippets && shown.startup && (
         <StartupFields value={startup} snippets={snippets} onChange={setStartup} />
       )}
     </Form>
@@ -728,6 +760,9 @@ function GroupForm({
   const [guard, setGuard] = useState(() => guardFields(group?.settings.guard));
   const [session, setSession] = useState(() => sessionFields(group?.settings));
   const [error, setError] = useState<string | undefined>();
+  const [portError, setPortError] = useState(false);
+  const [envError, setEnvError] = useState<string | undefined>();
+  const portId = useId();
   const [saving, setSaving] = useState(false);
   const draft = JSON.stringify([
     name,
@@ -746,13 +781,14 @@ function GroupForm({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (port(portText) === null) {
-      setError("Port must be a whole number");
+    const number = port(portText);
+    if (number === null || (number !== undefined && (number < 1 || number > 65535))) {
+      setPortError(true);
       return;
     }
     const withOptions = withSession({ ...group?.settings, identity: identity || null }, session);
     if (typeof withOptions === "string") {
-      setError(withOptions);
+      setEnvError(withOptions);
       return;
     }
     setSaving(true);
@@ -818,10 +854,20 @@ function GroupForm({
         <Field label="Port">
           <input
             value={portText}
-            onChange={(e) => setPortText(e.target.value)}
+            onChange={(e) => {
+              setPortText(e.target.value);
+              setPortError(false);
+            }}
             inputMode="numeric"
+            aria-invalid={portError || undefined}
+            aria-describedby={portError ? portId : undefined}
             className={FIELD}
           />
+          {portError && (
+            <span id={portId} role="alert" className="block text-error">
+              Port must be 1 to 65535
+            </span>
+          )}
         </Field>
       </div>
       <Field label="Jump hosts (like ssh -J)">
@@ -835,8 +881,12 @@ function GroupForm({
       <IdentityField value={identity} onChange={setIdentity} identities={identities} />
       <SessionFields
         value={session}
-        onChange={setSession}
+        onChange={(next) => {
+          setSession(next);
+          setEnvError(undefined);
+        }}
         inherited={inheritedConnection(view.groups, parent, identities)}
+        envError={envError}
       />
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit from the parent group" />
       {highlightSets && (
@@ -904,11 +954,135 @@ export function sessionSettingsFor(protocol: ProtocolSpec | undefined): {
   };
 }
 
+/**
+ * Which host fields a connect over `protocol` reads. The host form shows
+ * these and checks only these; `withHiddenSaved` puts the rest back as
+ * saved. Telnet signs in with no user, jump host, key or vault identity and
+ * runs no forwards or startup snippets (`Inventory::telnet_target`).
+ */
+export function hostFieldsFor(protocol: ProtocolSpec): {
+  readonly signIn: boolean;
+  readonly forwards: boolean;
+  readonly startup: boolean;
+  readonly session: ReturnType<typeof sessionSettingsFor>;
+} {
+  const ssh = protocol !== "telnet";
+  return { signIn: ssh, forwards: ssh, startup: ssh, session: sessionSettingsFor(protocol) };
+}
+
+/** The host fields a protocol can hide, as the host form holds them. */
+export interface HostDraft {
+  readonly user: string;
+  readonly jumps: string;
+  readonly direct: boolean;
+  readonly identityFiles: string;
+  readonly identityAgent: string;
+  readonly identity: string;
+  readonly session: SessionFieldsState;
+  readonly startup: readonly string[];
+}
+
+export function hostDraft(host: HostView): HostDraft {
+  return {
+    user: host.settings.user ?? "",
+    jumps: host.settings.jumps?.join(", ") ?? "",
+    direct: host.settings.jumps?.length === 0,
+    identityFiles: host.settings.identityFiles?.join(", ") ?? "",
+    identityAgent: host.settings.identityAgent ?? "",
+    identity: host.settings.identity ?? "",
+    session: sessionFields(host.settings),
+    startup: host.startup ?? [],
+  };
+}
+
+function blank(text: string): boolean {
+  return text.trim() === "";
+}
+
+/** A hidden field's value: the draft when it only clears the field, else as saved. */
+function hidden<T>(draft: T, saved: T, cleared: boolean): T {
+  return cleared ? draft : saved;
+}
+
+/** The name a `NAME=value` line sets, or the whole line when it has no `=`. */
+function envName(line: string): string {
+  const at = line.indexOf("=");
+  return (at > 0 ? line.slice(0, at) : line).trim();
+}
+
+/** The saved `NAME=value` lines whose names the draft still has. O(n + m). */
+function keptEnv(draft: string, saved: string): string {
+  const names = new Set(draft.split("\n").map(envName));
+  return saved
+    .split("\n")
+    .filter((line) => !blank(line) && names.has(envName(line)))
+    .join("\n");
+}
+
+/**
+ * The draft with each field `shown` leaves out put back as saved, so a hidden
+ * field saves nothing the form did not check. A field cleared before the
+ * protocol changed stays cleared: a host can drop its jump hosts on its way
+ * to Telnet. Entries added or edited there are dropped. O(n + m) over the
+ * environment lines and startup snippets.
+ */
+export function withHiddenSaved(
+  draft: HostDraft,
+  saved: HostDraft,
+  shown: ReturnType<typeof hostFieldsFor>,
+): HostDraft {
+  const signIn = shown.signIn
+    ? draft
+    : {
+        user: hidden(draft.user, saved.user, blank(draft.user)),
+        jumps: hidden(draft.jumps, saved.jumps, blank(draft.jumps)),
+        direct: hidden(draft.direct, saved.direct, draft.direct),
+        identityFiles: hidden(draft.identityFiles, saved.identityFiles, blank(draft.identityFiles)),
+        identityAgent: hidden(draft.identityAgent, saved.identityAgent, blank(draft.identityAgent)),
+        identity: hidden(draft.identity, saved.identity, draft.identity === ""),
+      };
+  const { session } = draft;
+  const savedStartup = new Set(saved.startup);
+  return {
+    ...signIn,
+    session: {
+      forwardAgent: shown.session.forwardAgent
+        ? session.forwardAgent
+        : hidden(
+            session.forwardAgent,
+            saved.session.forwardAgent,
+            session.forwardAgent === "inherit",
+          ),
+      history: shown.session.history
+        ? session.history
+        : hidden(session.history, saved.session.history, session.history === "inherit"),
+      encoding: shown.session.encoding
+        ? session.encoding
+        : hidden(session.encoding, saved.session.encoding, session.encoding === "inherit"),
+      env: shown.session.env ? session.env : keptEnv(session.env, saved.session.env),
+    },
+    startup: shown.startup ? draft.startup : draft.startup.filter((id) => savedStartup.has(id)),
+  };
+}
+
+/** The saved rules the draft still lists, as saved; rules not saved yet are dropped. O(n + m). */
+export function savedForwards(
+  rows: readonly RuleRow[],
+  saved: readonly ForwardSpec[],
+): ForwardSpec[] {
+  const byId = new Map(saved.map((spec) => [spec.id, spec]));
+  return rows.flatMap((row) => {
+    const spec = row.id === null ? undefined : byId.get(row.id);
+    return spec ? [spec] : [];
+  });
+}
+
 function SessionFields({
   value,
   onChange,
   inherited,
   protocol,
+  envError,
 }: {
   value: SessionFieldsState;
   onChange: (next: SessionFieldsState) => void;
@@ -919,8 +1093,18 @@ function SessionFields({
   >;
   /** The host's protocol; a group leaves it out. */
   protocol?: ProtocolSpec;
+  /** A line `withSession` could not read; it shows under the field, opened and focused. */
+  envError?: string | undefined;
 }) {
   const shown = sessionSettingsFor(protocol);
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const envRef = useRef<HTMLTextAreaElement>(null);
+  const envErrorId = useId();
+  useEffect(() => {
+    if (!envError) return;
+    if (detailsRef.current) detailsRef.current.open = true;
+    envRef.current?.focus();
+  }, [envError]);
   const forwarding = inherited?.forwarding;
   const history = inherited?.history;
   const encoding = inherited?.encoding;
@@ -932,7 +1116,7 @@ function SessionFields({
     (value.forwardAgent === "on" || (value.forwardAgent === "inherit" && forwarding?.enabled));
   const set = (patch: Partial<SessionFieldsState>) => onChange({ ...value, ...patch });
   return (
-    <details className="disclosure mb-3">
+    <details ref={detailsRef} className="disclosure mb-3">
       <summary className="cursor-pointer select-none">Session</summary>
       <div className="mt-2">
         {shown.forwardAgent && (
@@ -1005,15 +1189,26 @@ function SessionFields({
           <>
             <Field label="Environment variables (one per line, as LANG=C.UTF-8)">
               <textarea
+                ref={envRef}
                 value={value.env}
                 onChange={(e) => set({ env: e.target.value })}
                 rows={2}
                 placeholder="LC_ALL=C.UTF-8"
                 spellCheck={false}
-                aria-describedby={inheritedEnv.length > 0 ? envListId : undefined}
+                aria-invalid={envError ? true : undefined}
+                aria-describedby={
+                  [envError ? envErrorId : "", inheritedEnv.length > 0 ? envListId : ""]
+                    .filter(Boolean)
+                    .join(" ") || undefined
+                }
                 className={`${FIELD} font-mono`}
               />
             </Field>
+            {envError && (
+              <p id={envErrorId} role="alert" className="mb-2 text-error">
+                {envError}
+              </p>
+            )}
             {inheritedEnv.length > 0 && (
               <ul
                 id={envListId}

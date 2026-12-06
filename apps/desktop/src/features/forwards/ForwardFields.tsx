@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useEffect, useRef } from "react";
+
 import type { ForwardKindSpec } from "@/ipc/index.ts";
 
 import { type RuleRow, isKind, newRow, opensToNetwork } from "./rules.ts";
@@ -17,18 +19,27 @@ const KINDS: { kind: ForwardKindSpec; name: string; hint: string }[] = [
   },
 ];
 
-/** A host's forwarding rules in the host editor. */
+/**
+ * A host's forwarding rules in the host editor. `error` is the problem
+ * `rulesToSave` found; it shows here, and opens the section to show it.
+ */
 export function ForwardFields({
   rows,
   onChange,
+  error,
 }: {
   rows: readonly RuleRow[];
   onChange: (rows: RuleRow[]) => void;
+  error?: string | undefined;
 }) {
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (error && detailsRef.current) detailsRef.current.open = true;
+  }, [error]);
   const update = (index: number, patch: Partial<RuleRow>) =>
     onChange(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   return (
-    <details className="disclosure mb-3" open={rows.length > 0}>
+    <details ref={detailsRef} className="disclosure mb-3" open={rows.length > 0}>
       <summary className="cursor-pointer select-none">
         Port forwarding{rows.length > 0 ? ` (${rows.length})` : ""}
       </summary>
@@ -41,6 +52,11 @@ export function ForwardFields({
             onRemove={() => onChange(rows.filter((_, i) => i !== index))}
           />
         ))}
+        {error && (
+          <p role="alert" className="text-error">
+            {error}
+          </p>
+        )}
         <div className="flex flex-wrap gap-2">
           {KINDS.map(({ kind, name, hint }) => (
             <button
