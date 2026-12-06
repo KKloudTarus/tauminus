@@ -4,7 +4,7 @@
 import "@/app/styles.css";
 
 import { afterEach, describe, expect, it } from "vitest";
-import { page } from "vitest/browser";
+import { type Locator, page } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
@@ -96,6 +96,29 @@ async function open(client: HostsClient, at: At, snippets?: readonly SnippetView
     /** Whether the form saved, or was left, and Host tools shows its sections again. */
     left: () => screen.getByRole("button", { name: "Add host" }).query() !== null,
   };
+}
+
+/**
+ * `field` is marked invalid, has focus and is described by an alert that
+ * reads `message`, inside the field's label.
+ */
+async function expectFieldError(field: Locator, message: string) {
+  await expect.element(field).toHaveAttribute("aria-invalid", "true");
+  await expect.element(field).toHaveFocus();
+  const id = field.element().getAttribute("aria-describedby") ?? "";
+  const alert = document.getElementById(id);
+  expect(alert?.getAttribute("role")).toBe("alert");
+  expect(alert?.textContent).toBe(message);
+  expect(alert?.closest("label")?.contains(field.element())).toBe(true);
+}
+
+/** One field a save refuses: its label, what is typed, and the message. */
+interface FieldCase {
+  readonly field: RegExp;
+  readonly value: string;
+  readonly message: string;
+  /** The `<details>` section that holds the field, closed again before Save. */
+  readonly section?: string;
 }
 
 /** The summary of the `<details>` section an element sits in. */
@@ -467,6 +490,140 @@ describe("Host tools edit form", () => {
     expect(hosts()[0]!.settings.env).toEqual([{ name: "LANG", value: "C.UTF-8" }]);
   });
 
+  it.each<FieldCase & { readonly route?: boolean }>([
+    { field: /^Name/u, value: "  ", message: "Enter a name for this host" },
+    {
+      field: /^Name/u,
+      value: "x".repeat(129),
+      message: "Use at most 128 characters, with no control characters",
+    },
+    { field: /^Address/u, value: "", message: "Enter a host name or IP address" },
+    {
+      field: /^Address/u,
+      value: "admin@db.lan",
+      message: "Enter the user in User name, and only the host here",
+    },
+    {
+      field: /^Tags/u,
+      value: "prod, web server",
+      message: "web server: a tag is 1 to 32 letters, digits, dot, dash or underscore",
+    },
+    {
+      field: /^Tags/u,
+      value: Array.from({ length: 33 }, (_, i) => `t${i}`).join(","),
+      message: "At most 32 tags",
+    },
+    {
+      field: /^User/u,
+      value: "-root",
+      message: "Use letters, digits, dot, dash, underscore or @, not starting with a dash",
+    },
+    { field: /^Port/u, value: "70000", message: "Port must be 1 to 65535" },
+    {
+      field: /^Jump hosts/u,
+      value: Array.from({ length: 9 }, (_, i) => `j${i}.lan`).join(", "),
+      message: "At most 8 jump hosts",
+    },
+    {
+      field: /^Jump hosts/u,
+      value: "bastion:0",
+      message: "bastion:0: the port must be 1 to 65535",
+    },
+    {
+      field: /^Jump hosts/u,
+      value: "bastion.lan",
+      message:
+        "This host connects through a ProxyCommand from ~/.ssh/config, which takes no jump hosts",
+      route: true,
+    },
+    {
+      field: /^Key files/u,
+      value: `/${"k".repeat(4096)}`,
+      message: "A key file path is at most 4096 bytes",
+    },
+    {
+      field: /^Agent socket/u,
+      value: "agent/socket",
+      message: "agent/socket is not an absolute path",
+    },
+    {
+      field: /^Always ask before/u,
+      value: "rm *".repeat(17),
+      message: `${"rm *".repeat(17)}: a pattern is 1 to 256 characters with no control characters and at most 16 *`,
+      section: "Prod guard",
+    },
+    {
+      field: /^Never ask before/u,
+      value: "* --help",
+      message: "* --help: an allow pattern starts with a command name, such as rm -rf /tmp/*",
+      section: "Prod guard",
+    },
+  ])('shows "$message" at its field and saves nothing', async (test) => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "db",
+      address: "db.lan",
+      ...(test.route && {
+        settings: { route: { kind: "proxyCommand", command: "nc %h %p" } },
+      }),
+    });
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    const before = hosts()[0];
+    const section = test.section ? screen.getByText(test.section, { exact: true }) : undefined;
+    await section?.click();
+    const field = screen.getByRole("textbox", { name: test.field });
+    await field.fill(test.value);
+    await section?.click();
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expectFieldError(field, test.message);
+    expect(sectionOf(field.element())).toBe(test.section);
+    expect(left()).toBe(false);
+    expect(hosts()[0]).toEqual(before);
+  });
+
+  it("shows every refused field, focuses the first, and clears one when it changes", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "db", address: "db.lan" });
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    const user = screen.getByRole("textbox", { name: /^User/u });
+    const port = screen.getByRole("textbox", { name: /^Port/u });
+    await user.fill("-root");
+    await port.fill("0");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.element(user).toHaveFocus();
+    await expect.element(port).toHaveAttribute("aria-invalid", "true");
+    await expect.element(screen.getByText("Port must be 1 to 65535")).toBeVisible();
+
+    await user.fill("root");
+    await expect.element(user).not.toHaveAttribute("aria-invalid");
+    await expect.element(port).toHaveAttribute("aria-invalid", "true");
+    await port.fill("2222");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.settings).toMatchObject({ user: "root", port: 2222 });
+  });
+
+  it("saves an IPv6 address typed in brackets without them", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "db", address: "db.lan" });
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    await screen.getByRole("textbox", { name: /^Address/u }).fill(" [fd00::1] ");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.address).toBe("fd00::1");
+  });
+
+  it("checks no field Telnet hides, and saves it as it was", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "db", address: "db.lan", settings: { user: "root" } });
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    await screen.getByRole("textbox", { name: /^User/u }).fill("-bad");
+    await screen.getByRole("combobox", { name: "Protocol" }).selectOptions("telnet");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]).toMatchObject({ protocol: "telnet", settings: { user: "root" } });
+  });
+
   it("saves an edit without dropping the route or methods", async () => {
     const client = fakeHosts();
     await client.saveHost({
@@ -553,6 +710,46 @@ describe("Host tools group form", () => {
     await collapseAndSave();
     await collapseAndSave();
     expect(groups()).toHaveLength(0);
+  });
+
+  it.each<FieldCase>([
+    { field: /^Name/u, value: " ", message: "Enter a name for this group" },
+    {
+      field: /^User/u,
+      value: "a b",
+      message: "Use letters, digits, dot, dash, underscore or @, not starting with a dash",
+    },
+    {
+      field: /^Jump hosts/u,
+      value: Array.from({ length: 9 }, (_, i) => `j${i}.lan`).join(", "),
+      message: "At most 8 jump hosts",
+    },
+    {
+      field: /^Never ask before/u,
+      value: "rm? -rf",
+      message: "rm? -rf: an allow pattern starts with a command name, such as rm -rf /tmp/*",
+      section: "Prod guard",
+    },
+    {
+      field: /^Always ask before/u,
+      value: Array.from({ length: 101 }, (_, i) => `stop ${i}`).join("\n"),
+      message: "At most 100 patterns",
+      section: "Prod guard",
+    },
+  ])('shows a group\'s "$message" at its field and saves nothing', async (test) => {
+    const client = fakeHosts();
+    await client.saveGroup({ name: "ops", settings: {} });
+    const { screen, groups, left } = await open(client, { group: "ops" });
+    const before = groups();
+    const section = test.section ? screen.getByText(test.section, { exact: true }) : undefined;
+    await section?.click();
+    const field = screen.getByRole("textbox", { name: test.field });
+    await field.fill(test.value);
+    await section?.click();
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expectFieldError(field, test.message);
+    expect(left()).toBe(false);
+    expect(groups()).toEqual(before);
   });
 
   it("shows a group's bad port at its field", async () => {

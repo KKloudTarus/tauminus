@@ -351,7 +351,7 @@ export const USER_RULE =
 /** Most jump hosts one connect takes (`SshTarget::MAX_JUMPS`). */
 export const MAX_JUMPS = 8;
 /** Most entries the backend reads in one list setting (`MAX_LIST`). */
-const MAX_LIST = 32;
+export const MAX_LIST = 32;
 
 /**
  * Why `Hop::parse` refuses one jump host as the form sends it, or

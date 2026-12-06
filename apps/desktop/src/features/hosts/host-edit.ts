@@ -16,6 +16,18 @@ import type {
 } from "@/ipc/index.ts";
 
 import type { RuleRow } from "@/features/forwards/rules.ts";
+import { isUserName } from "@/features/ssh/destination.ts";
+
+import {
+  MAX_LIST,
+  RUST_WORDS,
+  USER_RULE,
+  agentProblem,
+  hostProblem,
+  jumpsProblem,
+  labelProblem,
+  rustTrim,
+} from "./add-host.ts";
 
 /** `a, b ,c` → `["a", "b", "c"]`; blank → `undefined`, meaning inherit. */
 export function list(text: string): string[] | undefined {
@@ -208,6 +220,153 @@ export function withSession(base: SettingsSpec, fields: SessionFieldsState): Set
     encoding: fields.encoding === "inherit" ? null : fields.encoding,
     env: env.length > 0 ? env : null,
   };
+}
+
+/** A form field a failed save names, with the message shown under it. */
+export type ProblemField =
+  | "label"
+  | "address"
+  | "user"
+  | "port"
+  | "tags"
+  | "jumps"
+  | "identityFiles"
+  | "identityAgent"
+  | "env"
+  | "deny"
+  | "allow";
+export type Problems = Partial<Record<ProblemField, string>>;
+
+/** Most tags on a host (`MAX_TAGS`) and bytes in one tag (`MAX_TAG`). */
+const MAX_TAGS = 32;
+const MAX_TAG = 32;
+/** Longest key file path the backend takes, in bytes (`MAX_PATH`). */
+const MAX_PATH = 4096;
+/** Most patterns in one guard list, characters and `*` in one pattern. */
+const MAX_PATTERNS = 100;
+const MAX_PATTERN = 256;
+const MAX_STARS = 16;
+
+export function portProblem(text: string): string | undefined {
+  const number = port(text);
+  return number === null || (number !== undefined && (number < 1 || number > 65_535))
+    ? "Port must be 1 to 65535"
+    : undefined;
+}
+
+/** Why `UserName::parse` refuses the user the form sends (`trim() || null`), or undefined. */
+export function userProblem(text: string): string | undefined {
+  const sent = text.trim();
+  return sent === "" || isUserName(sent) ? undefined : USER_RULE;
+}
+
+/**
+ * Why the backend refuses the tags the form sends for `text`, or undefined:
+ * at most 32, then each as `Tag::parse` reads it (Rust trim, ASCII lower
+ * case, 1 to 32 of `a-z 0-9 - _ .`). O(n).
+ */
+export function tagsProblem(text: string): string | undefined {
+  const tags = list(text) ?? [];
+  if (tags.length > MAX_TAGS) return `At most ${MAX_TAGS} tags`;
+  const bad = tags.find((tag) => {
+    const parsed = rustTrim(tag).replace(/[A-Z]/gu, (c) => c.toLowerCase());
+    return !new RegExp(`^[a-z0-9._-]{1,${MAX_TAG}}$`, "u").test(parsed);
+  });
+  return bad === undefined
+    ? undefined
+    : `${bad}: a tag is 1 to ${MAX_TAG} letters, digits, dot, dash or underscore`;
+}
+
+/** Why the backend's `settings` refuses the key files sent for `text`, or undefined. O(n). */
+export function keyFilesProblem(text: string): string | undefined {
+  const files = list(text) ?? [];
+  if (files.length > MAX_LIST) return `At most ${MAX_LIST} key files`;
+  const encoder = new TextEncoder();
+  const long = files.find((file) => encoder.encode(file).length > MAX_PATH);
+  return long === undefined ? undefined : `A key file path is at most ${MAX_PATH} bytes`;
+}
+
+/**
+ * Why the backend refuses the agent socket the form sends (`trim() || null`),
+ * or undefined. One that Rust's trim leaves blank is dropped, as `settings`
+ * does. O(n).
+ */
+export function identityAgentProblem(text: string): string | undefined {
+  const sent = text.trim();
+  return rustTrim(sent) === "" ? undefined : agentProblem(sent);
+}
+
+/**
+ * Why the backend refuses one guard list's lines, or undefined: at most 100
+ * patterns, each as `Pattern::parse` takes it, and for `allow` a first word
+ * with no wildcard (`GuardSettings::new`). O(n).
+ */
+export function patternsProblem(text: string, allow: boolean): string | undefined {
+  const patterns = lines(text);
+  if (patterns.length > MAX_PATTERNS) return `At most ${MAX_PATTERNS} patterns`;
+  for (const line of patterns) {
+    const pattern = rustTrim(line);
+    if (
+      pattern === "" ||
+      Array.from(pattern).length > MAX_PATTERN ||
+      /\p{Cc}/u.test(pattern) ||
+      pattern.split("*").length - 1 > MAX_STARS
+    ) {
+      return `${line}: a pattern is 1 to ${MAX_PATTERN} characters with no control characters and at most ${MAX_STARS} *`;
+    }
+    if (allow && /[*?]/u.test(pattern.split(RUST_WORDS)[0] ?? "")) {
+      return `${line}: an allow pattern starts with a command name, such as rm -rf /tmp/*`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * What a host or group form sends, as text. A field left out (hidden by the
+ * protocol, or not on the form) is not checked.
+ */
+export interface CheckedFields {
+  readonly label: string;
+  /** The message for a blank name. */
+  readonly emptyLabel: string;
+  readonly address?: string | undefined;
+  readonly tags?: string | undefined;
+  readonly port: string;
+  readonly user?: string | undefined;
+  readonly jumps?: string | undefined;
+  readonly identityFiles?: string | undefined;
+  readonly identityAgent?: string | undefined;
+  readonly guard: GuardFieldsState;
+  /** The saved route is a `ProxyCommand`, which takes no jump hosts. */
+  readonly proxyCommand: boolean;
+}
+
+/**
+ * Each field the backend would refuse, with the reason, using the same check
+ * Add host uses for that field. O(n) in the text.
+ */
+export function problemsOf(fields: CheckedFields): Problems {
+  const found: Problems = {};
+  const add = (field: ProblemField, problem: string | undefined) => {
+    if (problem !== undefined) found[field] = problem;
+  };
+  add("label", labelProblem(fields.label, fields.emptyLabel));
+  if (fields.address !== undefined) add("address", hostProblem(fields.address));
+  if (fields.tags !== undefined) add("tags", tagsProblem(fields.tags));
+  add("port", portProblem(fields.port));
+  if (fields.user !== undefined) add("user", userProblem(fields.user));
+  if (fields.jumps !== undefined) {
+    add("jumps", jumpsProblem(list(fields.jumps) ?? [], fields.proxyCommand));
+  }
+  if (fields.identityFiles !== undefined) {
+    add("identityFiles", keyFilesProblem(fields.identityFiles));
+  }
+  if (fields.identityAgent !== undefined) {
+    add("identityAgent", identityAgentProblem(fields.identityAgent));
+  }
+  add("deny", patternsProblem(fields.guard.deny, false));
+  add("allow", patternsProblem(fields.guard.allow, true));
+  return found;
 }
 
 export function describeRoute(route: NonNullable<SettingsSpec["route"]>): string {

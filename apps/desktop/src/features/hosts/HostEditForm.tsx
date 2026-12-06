@@ -15,9 +15,12 @@ import type {
 import { ForwardFields } from "@/features/forwards/ForwardFields.tsx";
 import { type RuleError, ruleRow, rulesToSave } from "@/features/forwards/rules.ts";
 
+import { hostOf } from "./add-host.ts";
 import {
   ENCODINGS,
   type GuardFieldsState,
+  type ProblemField,
+  type Problems,
   type SessionFieldsState,
   descendants,
   describeRoute,
@@ -30,7 +33,7 @@ import {
   inheritedConnection,
   list,
   ownEnvNames,
-  port,
+  problemsOf,
   savedForwards,
   sessionFields,
   sessionSettingsFor,
@@ -45,11 +48,45 @@ import { type HostsStore, messageOf } from "./hosts-store.ts";
 const FIELD = "field";
 
 /**
- * A problem with one field. Each failed save sets a new object, so the
- * section that holds the field opens again even when the message repeats.
+ * The problems a failed save found, one per field, with the props that tie
+ * each field to its message. `failures` counts the failed saves, so each one
+ * opens and focuses the first field again even when the messages repeat.
  */
-interface FieldError {
-  readonly message: string;
+function useProblems() {
+  const [problems, setProblems] = useState<Problems>({});
+  const [failures, setFailures] = useState(0);
+  const base = useId();
+  const id = (field: ProblemField) => `${base}-${field}`;
+  return {
+    problems,
+    failures,
+    /** Shows `found`; false when there is nothing to show. */
+    fail(found: Problems): boolean {
+      setProblems(found);
+      if (Object.keys(found).length === 0) return false;
+      setFailures((count) => count + 1);
+      return true;
+    },
+    clear(field?: ProblemField) {
+      setProblems((current) => {
+        if (field === undefined) return {};
+        if (current[field] === undefined) return current;
+        const { [field]: _, ...rest } = current;
+        return rest;
+      });
+    },
+    id,
+    /** The message `Field` shows under `field`, and its id. */
+    error(field: ProblemField) {
+      return { error: problems[field], errorId: id(field) };
+    },
+    /** The ARIA props of `field`'s control. */
+    aria(field: ProblemField) {
+      return problems[field] === undefined
+        ? {}
+        : { "aria-invalid": true as const, "aria-describedby": id(field) };
+    },
+  };
 }
 
 export function HostForm({
@@ -98,7 +135,7 @@ export function HostForm({
   const [startup, setStartup] = useState(saved.startup);
   const [error, setError] = useState<string | undefined>();
   const [forwardError, setForwardError] = useState<RuleError | undefined>();
-  const [envError, setEnvError] = useState<FieldError | undefined>();
+  const check = useProblems();
   const shown = hostFieldsFor(protocol);
   const [saving, setSaving] = useState(false);
   const [groupDirty, setGroupDirty] = useState(false);
@@ -127,16 +164,9 @@ export function HostForm({
     () => onDirtyChange?.(groupDirty || draft !== initialDraft),
     [draft, initialDraft, groupDirty, onDirtyChange],
   );
-  const [portError, setPortError] = useState(false);
-  const portId = useId();
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const number = port(portText);
-    if (number === null || (number !== undefined && (number < 1 || number > 65535))) {
-      setPortError(true);
-      return;
-    }
     // Only what the protocol shows is checked; hidden fields go back to their
     // saved values, so every error below names a field on screen.
     const fields = withHiddenSaved(
@@ -144,6 +174,29 @@ export function HostForm({
       saved,
       shown,
     );
+    const withOptions = withSession(
+      { ...host.settings, identity: fields.identity || null },
+      fields.session,
+    );
+    const found = problemsOf({
+      label,
+      emptyLabel: "Enter a name for this host",
+      address,
+      tags,
+      port: portText,
+      ...(shown.signIn
+        ? {
+            user: fields.user,
+            jumps: fields.direct ? "" : fields.jumps,
+            identityFiles: fields.identityFiles,
+            identityAgent: fields.identityAgent,
+          }
+        : {}),
+      guard,
+      proxyCommand: host.settings.route?.kind === "proxyCommand",
+    });
+    if (typeof withOptions === "string") found.env = withOptions;
+    if (check.fail(found) || typeof withOptions === "string") return;
     const forwards = shown.forwards
       ? rulesToSave(rules)
       : savedForwards(rules, host.forwards ?? []);
@@ -151,20 +204,12 @@ export function HostForm({
       setForwardError(forwards);
       return;
     }
-    const withOptions = withSession(
-      { ...host.settings, identity: fields.identity || null },
-      fields.session,
-    );
-    if (typeof withOptions === "string") {
-      setEnvError({ message: withOptions });
-      return;
-    }
     setSaving(true);
     try {
       await store.saveHost({
         id: host.id,
         label,
-        address,
+        address: hostOf(address),
         protocol,
         group: group || null,
         tags: list(tags) ?? [],
@@ -220,6 +265,7 @@ export function HostForm({
       title={`Edit ${host.label}`}
       titleId={titleId}
       error={error}
+      failures={check.failures}
       saving={saving}
       onSubmit={(event) => {
         void submit(event);
@@ -227,19 +273,25 @@ export function HostForm({
       onCancel={onCancel ?? onDone}
       onDelete={() => store.deleteHost(host.id).then(onDone)}
     >
-      <Field label="Name">
+      <Field label="Name" {...check.error("label")}>
         <input
-          required
           value={label}
-          onChange={(e) => setLabel(e.target.value)}
+          onChange={(e) => {
+            setLabel(e.target.value);
+            check.clear("label");
+          }}
+          {...check.aria("label")}
           className={FIELD}
         />
       </Field>
-      <Field label="Address">
+      <Field label="Address" {...check.error("address")}>
         <input
-          required
           value={address}
-          onChange={(e) => setAddress(e.target.value)}
+          onChange={(e) => {
+            setAddress(e.target.value);
+            check.clear("address");
+          }}
+          {...check.aria("address")}
           placeholder="db.example.com or 10.0.0.5"
           spellCheck={false}
           className={`${FIELD} font-mono`}
@@ -253,7 +305,7 @@ export function HostForm({
               e.target.value === "telnet" ? "telnet" : e.target.value === "mosh" ? "mosh" : "ssh",
             );
             setForwardError(undefined);
-            setEnvError(undefined);
+            check.clear();
           }}
           className={FIELD}
         >
@@ -280,36 +332,34 @@ export function HostForm({
       )}
       <div className="grid grid-cols-[1fr_7rem] gap-2">
         {shown.signIn && (
-          <Field label="User (blank inherits)">
+          <Field label="User (blank inherits)" {...check.error("user")}>
             <input
               value={user}
-              onChange={(e) => setUser(e.target.value)}
+              onChange={(e) => {
+                setUser(e.target.value);
+                check.clear("user");
+              }}
+              {...check.aria("user")}
               spellCheck={false}
               className={FIELD}
             />
             {!user.trim() && inherited.user && <small>{inherited.user}</small>}
           </Field>
         )}
-        <Field label="Port">
+        <Field label="Port" {...check.error("port")}>
           <input
             value={portText}
             onChange={(e) => {
               setPortText(e.target.value);
-              setPortError(false);
+              check.clear("port");
             }}
             inputMode="numeric"
-            aria-invalid={portError || undefined}
-            aria-describedby={portError ? portId : undefined}
+            {...check.aria("port")}
             placeholder={protocol === "telnet" ? "23" : "22"}
             className={FIELD}
           />
           {protocol !== "telnet" && !portText.trim() && inherited.port && (
             <small>{inherited.port}</small>
-          )}
-          {portError && (
-            <span id={portId} role="alert" className="block text-error">
-              Port must be 1 to 65535
-            </span>
           )}
         </Field>
       </div>
@@ -334,10 +384,14 @@ export function HostForm({
         )}
       </div>
 
-      <Field label="Tags (comma-separated)">
+      <Field label="Tags (comma-separated)" {...check.error("tags")}>
         <input
           value={tags}
-          onChange={(e) => setTags(e.target.value)}
+          onChange={(e) => {
+            setTags(e.target.value);
+            check.clear("tags");
+          }}
+          {...check.aria("tags")}
           spellCheck={false}
           className={FIELD}
         />
@@ -352,11 +406,15 @@ export function HostForm({
       </Field>
       {shown.signIn && (
         <>
-          <Field label="Jump hosts (like ssh -J; blank inherits)">
+          <Field label="Jump hosts (like ssh -J; blank inherits)" {...check.error("jumps")}>
             <input
               disabled={direct}
               value={jumps}
-              onChange={(e) => setJumps(e.target.value)}
+              onChange={(e) => {
+                setJumps(e.target.value);
+                check.clear("jumps");
+              }}
+              {...check.aria("jumps")}
               placeholder="user@bastion:22"
               spellCheck={false}
               className={`${FIELD} font-mono`}
@@ -364,7 +422,14 @@ export function HostForm({
             {!jumps.trim() && !direct && inherited.jumps && <small>{inherited.jumps}</small>}
           </Field>
           <label className="mb-3 flex items-center gap-2">
-            <input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={direct}
+              onChange={(e) => {
+                setDirect(e.target.checked);
+                check.clear("jumps");
+              }}
+            />
             <span>Connect directly, without the group's jump hosts</span>
           </label>
           {host.settings.route && host.settings.route.kind !== "direct" && (
@@ -373,10 +438,17 @@ export function HostForm({
               is kept as it is.
             </p>
           )}
-          <Field label="Key files (blank uses ssh-agent and ~/.ssh/id_*)">
+          <Field
+            label="Key files (blank uses ssh-agent and ~/.ssh/id_*)"
+            {...check.error("identityFiles")}
+          >
             <input
               value={identityFiles}
-              onChange={(e) => setIdentityFiles(e.target.value)}
+              onChange={(e) => {
+                setIdentityFiles(e.target.value);
+                check.clear("identityFiles");
+              }}
+              {...check.aria("identityFiles")}
               placeholder="~/.ssh/id_work"
               spellCheck={false}
               className={`${FIELD} font-mono`}
@@ -385,10 +457,17 @@ export function HostForm({
               host.settings.identityFiles?.length !== 0 &&
               inherited.identityFiles && <small>{inherited.identityFiles}</small>}
           </Field>
-          <Field label="Agent socket (IdentityAgent; blank inherits, else the default agent; none turns it off)">
+          <Field
+            label="Agent socket (IdentityAgent; blank inherits, else the default agent; none turns it off)"
+            {...check.error("identityAgent")}
+          >
             <input
               value={identityAgent}
-              onChange={(e) => setIdentityAgent(e.target.value)}
+              onChange={(e) => {
+                setIdentityAgent(e.target.value);
+                check.clear("identityAgent");
+              }}
+              {...check.aria("identityAgent")}
               placeholder="~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
               spellCheck={false}
               className={`${FIELD} font-mono`}
@@ -409,13 +488,22 @@ export function HostForm({
         value={session}
         onChange={(next) => {
           setSession(next);
-          setEnvError(undefined);
+          check.clear("env");
         }}
         inherited={inherited}
         protocol={protocol}
-        envError={envError}
+        check={check}
       />
-      <GuardFields value={guard} onChange={setGuard} inherited="Inherit (on when tagged prod)" />
+      <GuardFields
+        value={guard}
+        onChange={(next) => {
+          setGuard(next);
+          check.clear("deny");
+          check.clear("allow");
+        }}
+        inherited="Inherit (on when tagged prod)"
+        check={check}
+      />
       {highlightSets && (
         <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />
       )}
@@ -470,9 +558,7 @@ export function GroupForm({
   const [guard, setGuard] = useState(() => guardFields(group?.settings.guard));
   const [session, setSession] = useState(() => sessionFields(group?.settings));
   const [error, setError] = useState<string | undefined>();
-  const [portError, setPortError] = useState(false);
-  const [envError, setEnvError] = useState<FieldError | undefined>();
-  const portId = useId();
+  const check = useProblems();
   const [saving, setSaving] = useState(false);
   const draft = JSON.stringify([
     name,
@@ -491,16 +577,18 @@ export function GroupForm({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const number = port(portText);
-    if (number === null || (number !== undefined && (number < 1 || number > 65535))) {
-      setPortError(true);
-      return;
-    }
     const withOptions = withSession({ ...group?.settings, identity: identity || null }, session);
-    if (typeof withOptions === "string") {
-      setEnvError({ message: withOptions });
-      return;
-    }
+    const found = problemsOf({
+      label: name,
+      emptyLabel: "Enter a name for this group",
+      port: portText,
+      user,
+      jumps,
+      guard,
+      proxyCommand: group?.settings.route?.kind === "proxyCommand",
+    });
+    if (typeof withOptions === "string") found.env = withOptions;
+    if (check.fail(found) || typeof withOptions === "string") return;
     setSaving(true);
     try {
       const id = group?.id ?? crypto.randomUUID();
@@ -526,6 +614,7 @@ export function GroupForm({
       title={group ? `Edit group ${group.name}` : "New group"}
       titleId={titleId}
       error={error}
+      failures={check.failures}
       saving={saving}
       onSubmit={(event) => {
         void submit(event);
@@ -534,8 +623,16 @@ export function GroupForm({
       onDelete={group ? () => store.deleteGroup(group.id).then(onDone) : undefined}
       deleteNote="Its hosts and groups move up a level and keep their settings."
     >
-      <Field label="Name">
-        <input required value={name} onChange={(e) => setName(e.target.value)} className={FIELD} />
+      <Field label="Name" {...check.error("label")}>
+        <input
+          value={name}
+          onChange={(e) => {
+            setName(e.target.value);
+            check.clear("label");
+          }}
+          {...check.aria("label")}
+          className={FIELD}
+        />
       </Field>
       <Field label="Inside">
         <select value={parent} onChange={(e) => setParent(e.target.value)} className={FIELD}>
@@ -553,37 +650,39 @@ export function GroupForm({
         Hosts in this group use these unless they set their own.
       </p>
       <div className="grid grid-cols-[1fr_7rem] gap-2">
-        <Field label="User">
+        <Field label="User" {...check.error("user")}>
           <input
             value={user}
-            onChange={(e) => setUser(e.target.value)}
+            onChange={(e) => {
+              setUser(e.target.value);
+              check.clear("user");
+            }}
+            {...check.aria("user")}
             spellCheck={false}
             className={FIELD}
           />
         </Field>
-        <Field label="Port">
+        <Field label="Port" {...check.error("port")}>
           <input
             value={portText}
             onChange={(e) => {
               setPortText(e.target.value);
-              setPortError(false);
+              check.clear("port");
             }}
             inputMode="numeric"
-            aria-invalid={portError || undefined}
-            aria-describedby={portError ? portId : undefined}
+            {...check.aria("port")}
             className={FIELD}
           />
-          {portError && (
-            <span id={portId} role="alert" className="block text-error">
-              Port must be 1 to 65535
-            </span>
-          )}
         </Field>
       </div>
-      <Field label="Jump hosts (like ssh -J)">
+      <Field label="Jump hosts (like ssh -J)" {...check.error("jumps")}>
         <input
           value={jumps}
-          onChange={(e) => setJumps(e.target.value)}
+          onChange={(e) => {
+            setJumps(e.target.value);
+            check.clear("jumps");
+          }}
+          {...check.aria("jumps")}
           spellCheck={false}
           className={`${FIELD} font-mono`}
         />
@@ -593,12 +692,21 @@ export function GroupForm({
         value={session}
         onChange={(next) => {
           setSession(next);
-          setEnvError(undefined);
+          check.clear("env");
         }}
         inherited={inheritedConnection(view.groups, parent, identities)}
-        envError={envError}
+        check={check}
       />
-      <GuardFields value={guard} onChange={setGuard} inherited="Inherit from the parent group" />
+      <GuardFields
+        value={guard}
+        onChange={(next) => {
+          setGuard(next);
+          check.clear("deny");
+          check.clear("allow");
+        }}
+        inherited="Inherit from the parent group"
+        check={check}
+      />
       {highlightSets && (
         <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />
       )}
@@ -642,7 +750,7 @@ function SessionFields({
   onChange,
   inherited,
   protocol,
-  envError,
+  check,
 }: {
   value: SessionFieldsState;
   onChange: (next: SessionFieldsState) => void;
@@ -653,21 +761,12 @@ function SessionFields({
   >;
   /** The host's protocol; a group leaves it out. */
   protocol?: ProtocolSpec;
-  /**
-   * A line `withSession` could not read; it shows under the field, and each
-   * failed save opens the section and focuses the field.
-   */
-  envError?: FieldError | undefined;
+  /** The form's problems; the environment field's shows under it. */
+  check: Pick<ReturnType<typeof useProblems>, "problems" | "id">;
 }) {
   const shown = sessionSettingsFor(protocol);
-  const detailsRef = useRef<HTMLDetailsElement>(null);
-  const envRef = useRef<HTMLTextAreaElement>(null);
-  const envErrorId = useId();
-  useEffect(() => {
-    if (!envError) return;
-    if (detailsRef.current) detailsRef.current.open = true;
-    envRef.current?.focus();
-  }, [envError]);
+  const envError = check.problems.env;
+  const envErrorId = check.id("env");
   const forwarding = inherited?.forwarding;
   const history = inherited?.history;
   const encoding = inherited?.encoding;
@@ -679,7 +778,7 @@ function SessionFields({
     (value.forwardAgent === "on" || (value.forwardAgent === "inherit" && forwarding?.enabled));
   const set = (patch: Partial<SessionFieldsState>) => onChange({ ...value, ...patch });
   return (
-    <details ref={detailsRef} className="disclosure mb-3">
+    <details className="disclosure mb-3">
       <summary className="cursor-pointer select-none">Session</summary>
       <div className="mt-2">
         {shown.forwardAgent && (
@@ -752,24 +851,26 @@ function SessionFields({
           <>
             <Field label="Environment variables (one per line, as LANG=C.UTF-8)">
               <textarea
-                ref={envRef}
                 value={value.env}
                 onChange={(e) => set({ env: e.target.value })}
                 rows={2}
                 placeholder="LC_ALL=C.UTF-8"
                 spellCheck={false}
-                aria-invalid={envError ? true : undefined}
+                aria-invalid={envError === undefined ? undefined : true}
                 aria-describedby={
-                  [envError ? envErrorId : "", inheritedEnv.length > 0 ? envListId : ""]
+                  [
+                    envError === undefined ? "" : envErrorId,
+                    inheritedEnv.length > 0 ? envListId : "",
+                  ]
                     .filter(Boolean)
                     .join(" ") || undefined
                 }
                 className={`${FIELD} font-mono`}
               />
             </Field>
-            {envError && (
+            {envError !== undefined && (
               <p id={envErrorId} role="alert" className="mb-2 text-error">
-                {envError.message}
+                {envError}
               </p>
             )}
             {inheritedEnv.length > 0 && (
@@ -809,10 +910,13 @@ function GuardFields({
   value,
   onChange,
   inherited,
+  check,
 }: {
   value: GuardFieldsState;
   onChange: (next: GuardFieldsState) => void;
   inherited: string;
+  /** The form's problems; each pattern list's shows under it. */
+  check: Pick<ReturnType<typeof useProblems>, "error" | "aria">;
 }) {
   const set = (patch: Partial<GuardFieldsState>) => onChange({ ...value, ...patch });
   return (
@@ -830,9 +934,13 @@ function GuardFields({
             <option value="off">Off</option>
           </select>
         </Field>
-        <Field label="Always ask before (one pattern per line, * matches anything)">
+        <Field
+          label="Always ask before (one pattern per line, * matches anything)"
+          {...check.error("deny")}
+        >
           <textarea
             value={value.deny}
+            {...check.aria("deny")}
             onChange={(e) => set({ deny: e.target.value })}
             rows={2}
             placeholder="systemctl stop *"
@@ -840,9 +948,10 @@ function GuardFields({
             className={`${FIELD} font-mono`}
           />
         </Field>
-        <Field label="Never ask before">
+        <Field label="Never ask before" {...check.error("allow")}>
           <textarea
             value={value.allow}
+            {...check.aria("allow")}
             onChange={(e) => set({ allow: e.target.value })}
             rows={2}
             placeholder="rm -rf /tmp/build/*"
@@ -859,11 +968,27 @@ function GuardFields({
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Field({
+  label,
+  error,
+  errorId,
+  children,
+}: {
+  label: string;
+  /** Why the last save refused the field; it shows under the control. */
+  error?: string | undefined;
+  errorId?: string;
+  children: ReactNode;
+}) {
   return (
     <label className="mb-3 block">
       <span className="mb-1.5 block text-[13px] font-medium text-muted">{label}</span>
       {children}
+      {error !== undefined && (
+        <span id={errorId} role="alert" className="block text-error">
+          {error}
+        </span>
+      )}
     </label>
   );
 }
@@ -872,6 +997,7 @@ function Form({
   title,
   titleId,
   error,
+  failures = 0,
   saving,
   onSubmit,
   onCancel,
@@ -882,6 +1008,11 @@ function Form({
   title: string;
   titleId: string;
   error: string | undefined;
+  /**
+   * Failed saves so far. Each one opens the sections around the first field
+   * marked invalid and focuses it.
+   */
+  failures?: number;
   saving: boolean;
   onSubmit: (event: FormEvent) => void;
   onCancel: () => void;
@@ -893,8 +1024,19 @@ function Form({
   const [confirming, setConfirming] = useState(false);
   const [deleteError, setDeleteError] = useState<string | undefined>();
   const shown = deleteError ?? error;
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (failures === 0) return;
+    const field = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
+    if (!field) return;
+    for (let section = field.closest("details"); section;) {
+      section.open = true;
+      section = section.parentElement?.closest("details") ?? null;
+    }
+    field.focus();
+  }, [failures]);
   return (
-    <form onSubmit={onSubmit} className="p-4">
+    <form ref={formRef} onSubmit={onSubmit} className="p-4">
       <h2 id={titleId} className="mb-3 font-semibold">
         {title}
       </h2>

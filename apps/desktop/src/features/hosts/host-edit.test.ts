@@ -13,9 +13,15 @@ import {
   envList,
   guardFields,
   hostFieldsFor,
+  identityAgentProblem,
+  keyFilesProblem,
+  patternsProblem,
+  problemsOf,
   savedForwards,
   sessionFields,
   sessionSettingsFor,
+  tagsProblem,
+  userProblem,
   withEdits,
   withGuard,
   withHiddenSaved,
@@ -329,5 +335,121 @@ describe("savedForwards", () => {
     const api: ForwardSpec = { ...web, id: "f2", label: "api" };
     const rows = [{ ...ruleRow(web), label: "" }, newRow("local")];
     expect(savedForwards(rows, [web, api])).toEqual([web]);
+  });
+});
+
+/** `n` entries made by `entry`, joined by `separator`. */
+const numbered = (n: number, entry: (i: number) => string, separator: string) =>
+  Array.from({ length: n }, (_, i) => entry(i)).join(separator);
+const tags = (n: number) => numbered(n, (i) => `t${i}`, ",");
+const files = (n: number) => numbered(n, (i) => `~/.ssh/k${i}`, ", ");
+const many = (n: number) => numbered(n, (i) => `stop ${i}`, "\n");
+const invalid = (line: string) =>
+  `${line}: a pattern is 1 to 256 characters with no control characters and at most 16 *`;
+
+describe("field checks, as the backend parses what the form sends", () => {
+  it("reads tags as Tag::parse does", () => {
+    expect(tagsProblem("")).toBeUndefined();
+    // ASCII lower case, and Rust's trim cuts U+0085, which JavaScript's keeps.
+    expect(tagsProblem("Prod, web_1.eu-west, \u0085db\u0085")).toBeUndefined();
+    expect(tagsProblem("x".repeat(32))).toBeUndefined();
+    expect(tagsProblem("x".repeat(33))).toMatch(/^x{33}: a tag is 1 to 32/u);
+    // Only ASCII letters are lowered; `É` stays and is refused.
+    expect(tagsProblem("prod, É")).toBe(
+      "É: a tag is 1 to 32 letters, digits, dot, dash or underscore",
+    );
+    expect(tagsProblem("web server")).toMatch(/^web server: /u);
+    expect(tagsProblem(tags(32))).toBeUndefined();
+    // The count comes first, before any tag is read, as in parse_host.
+    expect(tagsProblem(`${tags(32)},bad tag`)).toBe("At most 32 tags");
+  });
+
+  it("reads the user as UserName::parse reads the trimmed value", () => {
+    expect(userProblem("")).toBeUndefined();
+    expect(userProblem("  deploy  ")).toBeUndefined();
+    expect(userProblem("svc@corp.example")).toBeUndefined();
+    expect(userProblem("-root")).toMatch(/^Use letters/u);
+    expect(userProblem("a b")).toMatch(/^Use letters/u);
+    // JavaScript's trim keeps U+0085, so the backend gets it and refuses it.
+    expect(userProblem("root\u0085")).toMatch(/^Use letters/u);
+    expect(userProblem("x".repeat(65))).toMatch(/^Use letters/u);
+  });
+
+  it("counts key files and their bytes as settings does", () => {
+    expect(keyFilesProblem("")).toBeUndefined();
+    expect(keyFilesProblem(`/${"k".repeat(4095)}`)).toBeUndefined();
+    expect(keyFilesProblem(`/${"k".repeat(4096)}`)).toBe("A key file path is at most 4096 bytes");
+    // 2049 characters of two bytes each: 4098 bytes.
+    expect(keyFilesProblem("é".repeat(2049))).toBe("A key file path is at most 4096 bytes");
+    expect(keyFilesProblem(files(32))).toBeUndefined();
+    expect(keyFilesProblem(files(33))).toBe("At most 32 key files");
+  });
+
+  it("drops an agent socket the backend's trim leaves blank, and checks the rest", () => {
+    expect(identityAgentProblem("")).toBeUndefined();
+    // Sent as nothing: JavaScript's trim cuts U+FEFF.
+    expect(identityAgentProblem("\ufeff")).toBeUndefined();
+    // Sent, then dropped by `settings`: Rust's trim cuts U+0085.
+    expect(identityAgentProblem(" \u0085 ")).toBeUndefined();
+    expect(identityAgentProblem(" none ")).toBeUndefined();
+    expect(identityAgentProblem("~/agent.sock")).toBeUndefined();
+    expect(identityAgentProblem("agent.sock")).toBe("agent.sock is not an absolute path");
+    expect(identityAgentProblem("$1X")).toBe("$1X is not a variable name");
+  });
+
+  it("reads guard patterns as Pattern::parse and GuardSettings::new do", () => {
+    expect(patternsProblem("", false)).toBeUndefined();
+    expect(patternsProblem("systemctl stop *\n\n  rm -rf *  ", false)).toBeUndefined();
+    expect(patternsProblem("*".repeat(16), false)).toBeUndefined();
+    expect(patternsProblem("*".repeat(17), false)).toBe(invalid("*".repeat(17)));
+    expect(patternsProblem("x".repeat(256), false)).toBeUndefined();
+    expect(patternsProblem("x".repeat(257), false)).toBe(invalid("x".repeat(257)));
+    expect(patternsProblem("rm\u0007 *", false)).toBe(invalid("rm\u0007 *"));
+    // Sent, then trimmed to nothing by the backend.
+    expect(patternsProblem("\u0085", false)).toBe(invalid("\u0085"));
+    expect(patternsProblem(many(100), true)).toBeUndefined();
+    expect(patternsProblem(many(101), false)).toBe("At most 100 patterns");
+    // Deny takes a leading wildcard; allow wants a command name first.
+    expect(patternsProblem("* --force", false)).toBeUndefined();
+    expect(patternsProblem("* --force", true)).toBe(
+      "* --force: an allow pattern starts with a command name, such as rm -rf /tmp/*",
+    );
+    expect(patternsProblem("rm? -rf", true)).toMatch(/^rm\? -rf: an allow pattern/u);
+    expect(patternsProblem("rm -rf /tmp/*", true)).toBeUndefined();
+    // The first word after Rust's trim, split on Rust's white space.
+    expect(patternsProblem("\u0085rm\u00a0*", true)).toBeUndefined();
+  });
+
+  it("names each refused field once, and skips the fields left out", () => {
+    const guard = { enabled: "inherit", deny: "", allow: "" } as const;
+    expect(
+      problemsOf({ label: "web", emptyLabel: "Name it", port: "", guard, proxyCommand: false }),
+    ).toEqual({});
+    expect(
+      problemsOf({
+        label: " ",
+        emptyLabel: "Name it",
+        address: "db.lan:22",
+        tags: "a b",
+        port: "0",
+        user: "-u",
+        jumps: "bastion",
+        identityFiles: "",
+        identityAgent: "relative",
+        guard: { enabled: "on", deny: "*".repeat(17), allow: "*" },
+        proxyCommand: true,
+      }),
+    ).toEqual({
+      label: "Name it",
+      address: "Enter the port in Port, and only the host here",
+      tags: "a b: a tag is 1 to 32 letters, digits, dot, dash or underscore",
+      port: "Port must be 1 to 65535",
+      user: "Use letters, digits, dot, dash, underscore or @, not starting with a dash",
+      jumps:
+        "This host connects through a ProxyCommand from ~/.ssh/config, which takes no jump hosts",
+      identityAgent: "relative is not an absolute path",
+      deny: `${"*".repeat(17)}: a pattern is 1 to 256 characters with no control characters and at most 16 *`,
+      allow: "*: an allow pattern starts with a command name, such as rm -rf /tmp/*",
+    });
   });
 });
