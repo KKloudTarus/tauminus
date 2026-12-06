@@ -838,6 +838,11 @@ pub trait OutputTap: Send + Sync + 'static {
     fn resize(&self, size: TerminalSize);
     /// The session ended, or the tap was taken off.
     fn end(&self);
+    /// The agent CLI the pane runs (its id) became known, or changed, while
+    /// the tap is on: a screen model reads the pane with that agent's rules
+    /// from now on and keeps what it has seen. Never waits. Taps that do not
+    /// read an agent ignore it.
+    fn set_agent(&self, _agent: &str) {}
 }
 
 /// Keeps a headless screen per agent pane and turns what the pane shows

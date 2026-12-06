@@ -2657,6 +2657,150 @@ mod runtime {
 
     /// A cold restore has no shared connection yet: the restore finds no usable
     /// link and the helper locator finds no helper, so no journal reader starts.
+    /// An agent runtime whose start gives the session and the launch it was
+    /// told: the retry of a start that finds the session a restart restored.
+    struct Fixed(AgentStarted);
+
+    impl AgentRuntime for Fixed {
+        fn start<'a>(
+            &'a self,
+            _: &'a AgentStart,
+        ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
+            let started = self.0.clone();
+            Box::pin(async move { Ok(started) })
+        }
+        fn cancel<'a>(
+            &'a self,
+            _: &'a SessionKey,
+            _: Option<AgentCli>,
+            _: Option<LaunchPane>,
+            _: Option<&'a LaunchToken>,
+        ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn reconcile_one<'a>(
+            &'a self,
+            _: &'a HostRef,
+        ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn host_removed(&self, _: &HostRef) {}
+        fn locate_pane<'a>(
+            &'a self,
+            _: &'a SessionKey,
+            _: Option<&'a LaunchToken>,
+        ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// A pane attached while its agent was unknown (a restored row has no CLI)
+    /// reads its screen with no rules. The retry of the start that finds the same
+    /// launch gives the row its CLI, and the pane's screen worker is told: with
+    /// the real pump and the real screen model, the permission prompt that shows
+    /// next is needs-input, with no new attach. The row keeps its stream and the
+    /// status it had.
+    #[tokio::test]
+    async fn a_start_that_supplies_the_cli_of_an_attached_restored_row_reaches_its_screen_worker() {
+        use tauminus_app::ports::TerminalEvent;
+        use tauminus_domain::agent_status::Activity;
+        let manager = Arc::new(SessionManager::new(SessionConfig::default()));
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let key = SessionKey::new(
+            web.clone(),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$61").unwrap(),
+        );
+        let agent = LaunchToken::from_bytes([61; 16]);
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Fixed(AgentStarted {
+                key: key.clone(),
+                agent: agent.clone(),
+                conversation: None,
+                pane: Some(launch_pane(610)),
+            })),
+            Arc::clone(&manager),
+            || HostTime(1_700_000_000_000),
+        ));
+        let screens = tauminus_agents::AgentScreens::new(
+            tauminus_agents::rules::RuleBook::built_in(),
+            tokio::runtime::Handle::current(),
+        );
+        sessions
+            .restored(key.clone(), agent.clone(), launch_pane(610))
+            .unwrap();
+
+        // The pane's stream attaches in control mode with the agent unknown.
+        let (to_app, from_host) = tokio::sync::mpsc::channel(64);
+        let (input, _input) = tokio::sync::mpsc::channel(8);
+        let (sink, handle) = sessions.sink(Quiet);
+        let session = manager.attach(
+            manager.reserve().unwrap(),
+            tauminus_app::ports::TerminalStream {
+                input,
+                events: from_host,
+                terminator: Box::new(Nothing),
+            },
+            sink,
+            tauminus_domain::SessionMeta {
+                agent: true,
+                ..tauminus_domain::SessionMeta::local()
+            },
+        );
+        handle.set(session).unwrap();
+        sessions
+            .stream_started(
+                sessions.reserve(&key).unwrap(),
+                session,
+                &handle,
+                &screens,
+                TerminalSize::new(100, 30).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(sessions.rows()[0].cli, None);
+        assert_eq!(sessions.rows()[0].attached, Some(session));
+        // The pane shows a permission prompt. Its agent is unknown, so there
+        // are no rules to read it with: the status stays what it was.
+        to_app
+            .send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(sessions.rows()[0].state.activity(), Activity::Unknown);
+
+        // The start's retry finds the same launch and supplies the CLI. The
+        // screen worker is told, evaluates the screen it already holds with the
+        // CLI's rules, and the prompt is read with no new output and no attach.
+        let started = sessions
+            .start(StartRequest {
+                host: web.clone(),
+                cli: AgentCli::ClaudeCode,
+                args: Vec::new(),
+                project: None,
+                folder: None,
+                executable: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started, key);
+        for _ in 0..200 {
+            if sessions.rows()[0].state.activity() == Activity::NeedsInput {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let row = sessions.rows().remove(0);
+        assert_eq!(row.cli, Some(AgentCli::ClaudeCode));
+        assert_eq!(row.state.activity(), Activity::NeedsInput);
+        assert_eq!(
+            row.attached,
+            Some(session),
+            "the same stream, not attached again"
+        );
+        assert_eq!(sessions.rows().len(), 1);
+        assert!(manager.meta(session).is_ok(), "and open");
+    }
+
     /// The feeds are driven again when the link comes up: the locator probes the
     /// host on the new connection, the reader starts, and a hook line updates the
     /// restored row. A link that never comes up starts nothing.

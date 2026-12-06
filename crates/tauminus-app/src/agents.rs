@@ -401,6 +401,14 @@ impl crate::ports::OutputTap for HeldTap {
             tap.end();
         }
     }
+
+    /// Forwarded once the tap forwards; while it keeps, the screen model is
+    /// not made yet and reads the record's agent when it is.
+    fn set_agent(&self, agent: &str) {
+        if let HeldTapState::Forwarding(tap) = &*self.state() {
+            tap.set_agent(agent);
+        }
+    }
 }
 
 /// The targets an automatic send may go to, and the rest with the reason.
@@ -958,7 +966,17 @@ impl AgentSessions {
             && let Some(existing) = book.records.get_mut(&key)
         {
             existing.pane = existing.pane.or(record.pane);
+            let cli_before = existing.cli;
             existing.cli = existing.cli.or(record.cli);
+            // A pane attached while its agent was unknown reads its screen
+            // with the rules of "unknown": the model is told the CLI now, in
+            // place. The stream, the attached state, the status and the
+            // evidence are not touched.
+            if cli_before.is_none()
+                && let (Some(cli), Some(session)) = (existing.cli, existing.attached)
+            {
+                self.sessions.set_agent_of_tap(session, cli.id());
+            }
             existing.project = existing.project.take().or(record.project);
             existing.folder = existing.folder.take().or(record.folder);
             existing.conversation = existing.conversation.take().or(record.conversation);
@@ -2006,6 +2024,20 @@ impl AgentSessions {
         {
             self.stream_ended(session);
             return Err(AgentError::NotFound);
+        }
+        // The record may have learned its CLI between the read above and the
+        // tap taking its place (a start's reconciliation holds the same lock
+        // and tells the tap that is in the slot then): read again, now that
+        // the tap is in the slot, so one of the two sees the other.
+        let current = self
+            .book()
+            .records
+            .get(&key)
+            .filter(|record| record.attached == Some(session))
+            .and_then(|record| record.cli)
+            .map_or("unknown", AgentCli::id);
+        if current != agent {
+            self.sessions.set_agent_of_tap(session, current);
         }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {

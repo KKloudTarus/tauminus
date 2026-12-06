@@ -546,6 +546,20 @@ impl SessionManager {
         Ok(replaced)
     }
 
+    /// Tells the session's agent tap which agent CLI its pane runs (see
+    /// [`OutputTap::set_agent`]). The tap stays in its slot and the stream
+    /// is untouched; nothing happens when the session has no agent tap or is
+    /// gone. O(1): the tap is cloned under the lock and called outside it.
+    pub fn set_agent_of_tap(&self, id: SessionId, agent: &str) {
+        let Ok(control) = self.control(id) else {
+            return;
+        };
+        let tap = lock(&control.tap.0).agent.clone();
+        if let Some(tap) = tap {
+            tap.set_agent(agent);
+        }
+    }
+
     /// Ends the session. The stream is terminated even while output is
     /// paused; output already in flight and the exit notification still
     /// reach the sink.
