@@ -1983,18 +1983,22 @@ impl AgentSessions {
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut was_lost = false;
+            // The first pass sets the host's state from the link as it is, whatever
+            // was set before the task ran: a loss marked by a restore that the link
+            // has since come back from is ended here, not left to a transition
+            // this task never sees.
+            let mut was_lost = None;
             loop {
                 let lost = status.borrow_and_update().is_lost();
                 let Some(sessions) = weak.upgrade() else {
                     return;
                 };
-                if lost && !was_lost {
+                if lost && was_lost != Some(true) {
                     sessions.link_lost(&HostRef::Saved(host.clone()));
-                } else if !lost && was_lost {
+                } else if !lost && was_lost != Some(false) {
                     sessions.link_regained(&HostRef::Saved(host.clone()));
                 }
-                was_lost = lost;
+                was_lost = Some(lost);
                 drop(sessions);
                 if status.changed().await.is_err() {
                     if let Some(sessions) = weak.upgrade() {

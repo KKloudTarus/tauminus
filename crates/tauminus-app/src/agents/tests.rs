@@ -2776,3 +2776,49 @@ mod discovered_then_started {
         assert_eq!(world.agents.rows().len(), 1);
     }
 }
+
+/// The loss that a restore marks from the link's state, when the link is back
+/// before the link watcher has run its first pass: the watcher sets the host's
+/// state from the link as it is, so the loss ends and the next hook line makes
+/// the row fresh.
+mod restore_and_link {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_loss_the_restore_marks_is_ended_when_the_link_is_back_before_the_watcher_runs() {
+        use crate::host_links::{IncompleteState, LinkStatus};
+        let world = world();
+        let web = host("web");
+        let id = HostId::parse("web").unwrap();
+        let (tx, rx) = watch::channel(LinkStatus::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 0,
+        });
+        // watch_host registers the watcher; its first poll has not happened.
+        let watcher = world.agents.watch_link(id, rx);
+        // restore: the row, then the explicit loss it reads from the status.
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10))
+            .unwrap();
+        world.agents.link_lost(&web);
+        assert!(row(&world.agents, &key).state.is_stale());
+        // The link is back before the watcher ever ran.
+        tx.send_replace(LinkStatus::StateUnavailable(IncompleteState {
+            reason: "state is being read".into(),
+            tmux: None,
+        }));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        // Evidence after the link is back: the next line makes the row fresh.
+        world.agents.journal(&web, hook(1, 1, HookReport::Working));
+        assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+        assert!(
+            !row(&world.agents, &key).state.is_stale(),
+            "the link is up and a hook line arrived: the row must be fresh"
+        );
+        watcher.abort();
+    }
+}
