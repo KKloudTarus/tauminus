@@ -470,6 +470,7 @@ pub struct InputConfirmation {
 #[derive(Debug)]
 struct PromptTicket {
     offer: InputConfirmation,
+    revision: u64,
     changed_at: HostTime,
     kind: Option<tauminus_domain::agent_status::InputKind>,
     source: Source,
@@ -2046,6 +2047,7 @@ impl AgentSessions {
             .get(&id)
             .filter(|ticket| {
                 ticket.offer.key == key
+                    && ticket.revision == state.prompt_revision()
                     && ticket.changed_at == state.changed_at()
                     && ticket.kind == state.input_kind()
                     && ticket.source == source
@@ -2072,6 +2074,7 @@ impl AgentSessions {
                 id,
                 PromptTicket {
                     offer: offer.clone(),
+                    revision: state.prompt_revision(),
                     changed_at: state.changed_at(),
                     kind: state.input_kind(),
                     source,

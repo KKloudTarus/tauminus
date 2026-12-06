@@ -1119,6 +1119,35 @@ async fn an_automatic_interrupt_never_waits_for_queue_space() {
 }
 
 #[tokio::test]
+async fn a_fresh_same_kind_prompt_after_a_gap_refuses_the_old_confirmation() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut input) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, 1).await;
+    let prompt = HookReport::NeedsInput(Some(InputKind::Permission));
+    world.agents.journal(&web, hook(1, 2, prompt));
+    let old = world
+        .agents
+        .gate_input(id, None)
+        .unwrap_err()
+        .confirmation
+        .unwrap();
+    world.agents.journal(
+        &web,
+        JournalItem::Gap {
+            agent: token(1),
+            last: 2,
+            next: 4,
+        },
+    );
+    world.agents.journal(&web, hook(1, 4, prompt));
+    let refused = world.agents.gate_input(id, Some(&old)).unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::Changed);
+    assert_ne!(refused.confirmation.unwrap(), old);
+    assert!(input.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     let world = world();
     let web = host("web");
