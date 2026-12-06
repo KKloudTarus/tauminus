@@ -356,6 +356,9 @@ struct Book {
     held: HashMap<HostRef, HeldHost>,
     /// Items the store could not keep: over a cap, or too old.
     held_dropped: u64,
+    /// The hosts whose journal restarted at least once while read: a record
+    /// made after it takes the baseline of the numbers (see `release_held`).
+    restarted: HashSet<HostRef>,
     records: HashMap<SessionKey, Record>,
     by_agent: HashMap<LaunchToken, SessionKey>,
     by_stream: HashMap<SessionId, SessionKey>,
@@ -957,6 +960,7 @@ impl AgentSessions {
             // This is the verified break after which the next hook line of each
             // launch is its new baseline (see `AgentState::resync_hook`).
             JournalItem::Restarted => {
+                book.restarted.insert(host.clone());
                 book.hold_for_all(host, Held::Restarted);
                 self.mark_host(&mut book, host, |state| {
                     state.mark_gap(Source::Hook).resync_hook()
@@ -977,7 +981,11 @@ impl AgentSessions {
     /// the step after the record and its launch key are in the book, under the
     /// same lock. A launch that lost items (over a cap, or dropped whole) is
     /// marked as having a gap first, and a record made while the link is down
-    /// stays stale. Nothing is published here: the caller publishes the row.
+    /// stays stale. A record made after a verified restart of the host's
+    /// journal takes the baseline of the numbers as the decoder does for the
+    /// launch: the decoder accepts the first line of any launch since the break
+    /// at any number, and the record must accept it too. Nothing is published
+    /// here: the caller publishes the row.
     fn release_held(book: &mut Book, key: &SessionKey) {
         let Some(agent) = book
             .records
@@ -987,22 +995,29 @@ impl AgentSessions {
             return;
         };
         let lost = book.lost.contains(&key.host);
-        let Some(held) = book.take_held(&key.host, &agent) else {
+        let restarted = book.restarted.contains(&key.host);
+        let held = book.take_held(&key.host, &agent);
+        if held.is_none() && !restarted {
             return;
-        };
+        }
         let Some(record) = book.records.get_mut(key) else {
             return;
         };
         let mut state = record.state;
-        if held.lost_before {
-            state = state.mark_gap(Source::Hook);
+        if restarted {
+            state = state.resync_hook();
         }
-        for item in held.items {
-            state = match item {
-                Held::Evidence(evidence) => state.apply(evidence),
-                Held::Gap => state.mark_gap(Source::Hook),
-                Held::Restarted => state.mark_gap(Source::Hook).resync_hook(),
-            };
+        if let Some(held) = held {
+            if held.lost_before {
+                state = state.mark_gap(Source::Hook);
+            }
+            for item in held.items {
+                state = match item {
+                    Held::Evidence(evidence) => state.apply(evidence),
+                    Held::Gap => state.mark_gap(Source::Hook),
+                    Held::Restarted => state.mark_gap(Source::Hook).resync_hook(),
+                };
+            }
         }
         if lost {
             state = state.mark_stale();

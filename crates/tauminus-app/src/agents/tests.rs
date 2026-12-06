@@ -2235,6 +2235,31 @@ mod pending {
         assert_eq!(held_lines(&world, &web), 0);
     }
 
+    /// A restart that came while no record or kept line existed for the launch:
+    /// the decoder takes the launch's first line after it at any number, and
+    /// the record made later must take it too.
+    #[tokio::test]
+    async fn a_record_made_after_a_restart_takes_its_first_line_at_any_number() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        world.agents.journal(&web, JournalItem::Restarted);
+        let key = world.agents.start(request(&web)).await.unwrap();
+        world.agents.journal(&web, hook(1, 5001, PERMISSION));
+        assert_eq!(
+            row(&world.agents, &key).state.activity(),
+            Activity::NeedsInput
+        );
+        // The baseline is taken once: a second jump is refused.
+        world
+            .agents
+            .journal(&web, hook(1, 20_000, HookReport::Idle));
+        assert_eq!(
+            row(&world.agents, &key).state.activity(),
+            Activity::NeedsInput
+        );
+    }
+
     #[tokio::test]
     async fn a_gap_kept_for_a_launch_marks_the_row_until_its_next_line() {
         let world = world();
@@ -2451,5 +2476,178 @@ mod pending {
         let key = world.agents.start(request(&web)).await.unwrap();
 
         assert!(row(&world.agents, &key).state.is_stale());
+    }
+}
+
+/// The invariant of the journal, against a model: an evidence line that the
+/// reader has consumed is applied to a record, or kept for a launch that will
+/// get a record, and is never silently dropped. Lines, the start of the
+/// launch's record, a lost and a regained link, the end of the stream and a
+/// verified restart come in every order of five and in 3 000 seeded orders of
+/// twelve, and after each step the row of the launch (once there is one) shows
+/// the last line's activity and the staleness the model says.
+mod invariant {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Line,
+        Make,
+        Lost,
+        Regained,
+        End,
+        Restart,
+    }
+
+    const STEPS: [Step; 6] = [
+        Step::Line,
+        Step::Make,
+        Step::Lost,
+        Step::Regained,
+        Step::End,
+        Step::Restart,
+    ];
+
+    #[derive(Clone, Copy)]
+    enum Kept {
+        Line,
+        Break,
+    }
+
+    #[derive(Default)]
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "one flag per fact of the model, each read on its own"
+    )]
+    struct Model {
+        made: bool,
+        lost: bool,
+        stale: bool,
+        /// Lines passed so far, and the activity of the last: odd is Working.
+        lines: u32,
+        /// What is kept for the launch, until its record is made.
+        kept: Vec<Kept>,
+        /// A restart came and no line has since: that line carries a number far
+        /// past the last, and is the baseline.
+        jump: bool,
+    }
+
+    impl Model {
+        fn activity(&self) -> Option<Activity> {
+            let activity = if self.lines % 2 == 1 {
+                Activity::Working
+            } else {
+                Activity::Idle
+            };
+            (self.lines > 0).then_some(activity)
+        }
+    }
+
+    async fn run(order: &[Step]) {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        let mut model = Model::default();
+        let mut seq = 0_u64;
+        let mut key = None;
+        for &step in order {
+            match step {
+                Step::Make if model.made => continue,
+                Step::Line => {
+                    model.lines += 1;
+                    seq += if std::mem::take(&mut model.jump) {
+                        5000
+                    } else {
+                        1
+                    };
+                    let report = if model.lines % 2 == 1 {
+                        HookReport::Working
+                    } else {
+                        HookReport::Idle
+                    };
+                    world.agents.journal(&web, hook(1, seq, report));
+                    if model.made {
+                        model.stale = model.lost;
+                    } else {
+                        model.kept.push(Kept::Line);
+                    }
+                }
+                Step::Make => {
+                    key = Some(world.agents.start(request(&web)).await.unwrap());
+                    model.made = true;
+                    model.stale = false;
+                    for kept in std::mem::take(&mut model.kept) {
+                        model.stale = matches!(kept, Kept::Break);
+                    }
+                    model.stale |= model.lost;
+                }
+                Step::Lost => {
+                    world.agents.link_lost(&web);
+                    model.lost = true;
+                    model.stale |= model.made;
+                }
+                Step::Regained => {
+                    world.agents.link_regained(&web);
+                    model.lost = false;
+                }
+                Step::End => {
+                    let (to, feed) = mpsc::channel(1);
+                    let follower = world.agents.follow_journal(web.clone(), feed);
+                    drop(to);
+                    follower.await.unwrap();
+                    if model.made {
+                        model.stale = true;
+                    } else if !model.kept.is_empty() {
+                        model.kept.push(Kept::Break);
+                    }
+                }
+                Step::Restart => {
+                    world.agents.journal(&web, JournalItem::Restarted);
+                    model.jump = true;
+                    if model.made {
+                        model.stale = true;
+                    } else if !model.kept.is_empty() {
+                        model.kept.push(Kept::Break);
+                    }
+                }
+            }
+            if let Some(key) = &key {
+                let shown = row(&world.agents, key);
+                if let Some(activity) = model.activity() {
+                    assert_eq!(shown.state.activity(), activity, "{order:?} at {step:?}");
+                }
+                assert_eq!(shown.state.is_stale(), model.stale, "{order:?} at {step:?}");
+            } else {
+                assert_eq!(world.agents.rows().len(), 0);
+            }
+        }
+        // Nothing is left behind once the record is there.
+        if model.made {
+            assert!(world.agents.book().held.is_empty(), "{order:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_order_of_lines_the_record_the_link_and_the_stream_drops_a_consumed_line() {
+        for n in 0..STEPS.len().pow(5) {
+            let mut rest = n;
+            let mut order = Vec::with_capacity(5);
+            for _ in 0..5 {
+                order.push(STEPS[rest % STEPS.len()]);
+                rest /= STEPS.len();
+            }
+            run(&order).await;
+        }
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..3000 {
+            let mut order = Vec::with_capacity(12);
+            for _ in 0..12 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                order.push(STEPS[usize::try_from(state % STEPS.len() as u64).unwrap()]);
+            }
+            run(&order).await;
+        }
     }
 }
