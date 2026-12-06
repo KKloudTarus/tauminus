@@ -5,7 +5,15 @@
 // and hosts a cloud account lists (ADR 0032). Each import keeps its report,
 // and none connects, runs a command on a host or installs anything.
 
-import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type FormEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
@@ -59,10 +67,15 @@ export function useFileOrCloudImport({
   const [provider, setProvider] = useState<Provider>("ec2");
   const [scope, setScope] = useState("");
   const [address, setAddress] = useState<CloudAsk["address"]>("public");
-  const [busy, setBusy] = useState<string>();
+  const [localBusy, setBusy] = useState<string>();
+  const { backgroundImport } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const pending = backgroundImport?.kind === "pending";
+  const busy = pending ? backgroundImport.text : localBusy;
   const [cloudError, setCloudError] = useState<string>();
   const [preview, setPreview] = useState<CloudPreview>();
-  const [file, setFile] = useState<FileOutcome>();
+  const [localFile, setFile] = useState<FileOutcome>();
+  const file =
+    backgroundImport && backgroundImport.kind !== "pending" ? backgroundImport : localFile;
   // The listing asked last: an answer to an earlier one is dropped.
   const asked = useRef(0);
   // Whether the dialog is still open: an answer that comes after it closed
@@ -90,7 +103,7 @@ export function useFileOrCloudImport({
     try {
       const result = await store.importFrom(kind);
       // Picking nothing changes nothing.
-      if (result) {
+      if (result && alive.current) {
         setFile({
           kind: "report",
           text: importNotice(result, IMPORT_SOURCES[kind]),
@@ -98,9 +111,9 @@ export function useFileOrCloudImport({
         });
       }
     } catch (error) {
-      setFile({ kind: "failed", text: `Import failed: ${messageOf(error)}` });
+      if (alive.current) setFile({ kind: "failed", text: `Import failed: ${messageOf(error)}` });
     } finally {
-      setBusy(undefined);
+      if (alive.current) setBusy(undefined);
     }
   };
 
@@ -124,6 +137,7 @@ export function useFileOrCloudImport({
 
   const accept = () => {
     if (!preview || !chosen || busy !== undefined) return;
+    const background = store.getSnapshot().sshImport?.kind === "finalizing";
     setBusy("Importing…");
     store
       .cloudImport(preview.token, chosen.label)
@@ -131,7 +145,7 @@ export function useFileOrCloudImport({
         if (!alive.current) return;
         // Its token is spent: a dialog kept open for a draft lists again.
         changed();
-        onImported();
+        if (!background) onImported();
       })
       .catch((failure: unknown) => setCloudError(messageOf(failure)))
       .finally(() => setBusy(undefined));
@@ -316,12 +330,12 @@ export function useFileOrCloudImport({
   );
 
   const footer = (
-    <Button disabled={busy !== undefined} onClick={onClose}>
+    <Button disabled={busy !== undefined && !pending} onClick={onClose}>
       Done
     </Button>
   );
   // Listing only reads; a file or cloud import saves.
-  return { body, footer, saving: busy !== undefined && busy !== "Listing…" };
+  return { body, footer, saving: busy !== undefined && busy !== "Listing…" && !pending };
 }
 
 function Listed({ title, items, more }: { title: string; items: string[]; more: number }) {

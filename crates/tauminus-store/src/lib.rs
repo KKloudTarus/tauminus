@@ -1025,7 +1025,10 @@ fn write_atomic_by(
         })?;
         sync(dir).map_err(|error| {
             if commit.is_some() {
-                ImportPublicationUncertain::after_rename(error)
+                ImportPublicationUncertain::after_rename(
+                    error,
+                    StoreVersion(Some(fingerprint(bytes))),
+                )
             } else {
                 error
             }

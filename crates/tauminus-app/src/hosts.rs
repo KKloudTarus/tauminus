@@ -55,6 +55,37 @@ struct HostEdit {
     durability_warning: Option<String>,
 }
 
+/// An uncertain rename is witnessed by every newly assigned host id, its
+/// contents, and its destination group hierarchy. Unrelated concurrent edits
+/// remain in the reloaded list.
+fn imported_records_present(before: &Inventory, intended: &Inventory, loaded: &Inventory) -> bool {
+    let mut checked_groups = std::collections::HashSet::new();
+    let mut saw_host = false;
+    for host in intended
+        .hosts()
+        .filter(|host| before.host(&host.id).is_none())
+    {
+        saw_host = true;
+        if loaded.host(&host.id) != Some(host) {
+            return false;
+        }
+        let mut destination = host.group.as_ref();
+        while let Some(id) = destination {
+            if !checked_groups.insert(id) {
+                break;
+            }
+            let Some(group) = intended.group(id) else {
+                return false;
+            };
+            if loaded.group(id) != Some(group) {
+                return false;
+            }
+            destination = group.parent.as_ref();
+        }
+    }
+    saw_host
+}
+
 /// Name of the group that hosts imported from `~/.ssh/config` go into.
 pub const IMPORT_GROUP: &str = "SSH config";
 
@@ -632,12 +663,25 @@ impl HostBook {
                         }
                     }
                 };
-                reconciled.map_err(|why| {
-                    StoreError::Io(std::io::Error::other(format!(
+                let published = ImportPublicationUncertain::published_version(&error);
+                if let Err(why) = reconciled {
+                    if let Some(version) = published {
+                        // Last witnessed publication. Its version still fences a later
+                        // save if another process changed the file before this read.
+                        self.hold(&mut current, next.clone(), version);
+                        return Ok(HostEdit {
+                            before,
+                            after: next,
+                            durability_warning: Some(format!(
+                                "The import replaced the host list, but the changes may be lost after a crash ({error}). The current list could not be reloaded: {why}"
+                            )),
+                        });
+                    }
+                    return Err(StoreError::Io(std::io::Error::other(format!(
                         "the import write failed ({error}) and its outcome could not be verified: {why}"
-                    )))
-                })?;
-                if ImportPublicationUncertain::renamed(&error) || *current == next {
+                    ))).into());
+                }
+                if published.is_some() || imported_records_present(&before, &next, &current) {
                     return Ok(HostEdit {
                         before,
                         after: current.clone(),
@@ -951,7 +995,7 @@ impl HostBook {
                         Err(e) => return Err(e),
                     }
                 }
-                Ok(true)
+                Ok(!report.added.is_empty())
             })
             .await?;
         report.durability_warning = edit.durability_warning;

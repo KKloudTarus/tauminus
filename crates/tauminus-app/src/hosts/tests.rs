@@ -8,11 +8,20 @@ use crate::ports::BoxFuture;
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum ImportFault {
+    RenameNotApplied,
+    LostRenameReply,
+    DirectoryFlush,
+}
+
+type ConcurrentEdit = Box<dyn FnOnce(&mut Inventory) + Send>;
+
 #[derive(Default)]
 struct MemoryStore {
-    write_timeout: AtomicBool,
-    timeout_after_write: AtomicBool,
-    concurrent_host: StdMutex<Option<Host>>,
+    import_fault: StdMutex<Option<ImportFault>>,
+    after_publish: StdMutex<Option<ConcurrentEdit>>,
+    fail_read: AtomicBool,
     saved: StdMutex<Option<Inventory>>,
     fail: AtomicBool,
     /// The next save reports that another window changed the list.
@@ -24,6 +33,9 @@ struct MemoryStore {
 
 impl HostStore for MemoryStore {
     fn load(&self) -> BoxFuture<'_, Result<(Inventory, StoreVersion), StoreError>> {
+        if self.fail_read.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(std::io::Error::other("reread failed").into()) });
+        }
         let inventory = self.saved.lock().unwrap().clone().unwrap_or_default();
         Box::pin(async move { Ok((inventory, StoreVersion(None))) })
     }
@@ -44,30 +56,32 @@ impl HostStore for MemoryStore {
             if self.conflict.swap(false, Ordering::Relaxed) {
                 return Err(StoreError::Conflict);
             }
-            if self.write_timeout.load(Ordering::Relaxed)
-                && !self.timeout_after_write.load(Ordering::Relaxed)
-            {
+            let fault = self.import_fault.lock().unwrap().take();
+            if matches!(fault, Some(ImportFault::RenameNotApplied)) {
                 return Err(
                     ImportPublicationUncertain::error(std::io::ErrorKind::TimedOut.into()).into(),
                 );
             }
-            *self.saved.lock().unwrap() = Some(inventory.clone());
-            if self.write_timeout.load(Ordering::Relaxed) {
-                if let Some(host) = self.concurrent_host.lock().unwrap().take() {
-                    self.saved
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .unwrap()
-                        .put_host(host)
-                        .unwrap();
+            let mut published = inventory.clone();
+            if let Some(edit) = self.after_publish.lock().unwrap().take() {
+                edit(&mut published);
+            }
+            *self.saved.lock().unwrap() = Some(published);
+            match fault {
+                Some(ImportFault::DirectoryFlush) => {
+                    return Err(ImportPublicationUncertain::after_rename(
+                        std::io::Error::other("directory flush failed"),
+                        StoreVersion(Some(42)),
+                    )
+                    .into());
                 }
-                return Err(
-                    ImportPublicationUncertain::after_rename(std::io::Error::other(
-                        "directory flush failed",
+                Some(ImportFault::LostRenameReply) => {
+                    return Err(ImportPublicationUncertain::error(std::io::Error::other(
+                        "rename reply lost",
                     ))
-                    .into(),
-                );
+                    .into());
+                }
+                _ => {}
             }
             Ok(StoreVersion(None))
         })
@@ -1522,11 +1536,15 @@ async fn a_config_import_past_its_deadline_saves_nothing() {
 async fn import_reconciles_an_uncertain_rename_or_failed_directory_flush_with_the_actual_file() {
     for landed in [false, true] {
         let (store, book) = book().await;
-        store.write_timeout.store(true, Ordering::Relaxed);
-        store.timeout_after_write.store(landed, Ordering::Relaxed);
+        *store.import_fault.lock().unwrap() = Some(if landed {
+            ImportFault::DirectoryFlush
+        } else {
+            ImportFault::RenameNotApplied
+        });
         if landed {
-            *store.concurrent_host.lock().unwrap() =
-                Some(saved(&book, "other", "other.internal", "ops", None));
+            let other = saved(&book, "other", "other.internal", "ops", None);
+            *store.after_publish.lock().unwrap() =
+                Some(Box::new(move |list| list.put_host(other).unwrap()));
         }
         let result = book
             .import_entries_by(
@@ -1556,6 +1574,115 @@ async fn import_reconciles_an_uncertain_rename_or_failed_directory_flush_with_th
             assert!(message.contains("reloaded"), "{message}");
             assert!(!message.contains("nothing was saved"), "{message}");
             assert_eq!(book.snapshot().await, Inventory::default());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_rename_reply_checks_imported_records_among_concurrent_changes() {
+    #[derive(Clone, Copy)]
+    enum Change {
+        Unrelated,
+        ImportedHostDeleted,
+        ImportedGroupRenamed,
+    }
+    for change in [
+        Change::Unrelated,
+        Change::ImportedHostDeleted,
+        Change::ImportedGroupRenamed,
+    ] {
+        let (store, book) = book().await;
+        let old = saved(&book, "old", "old.internal", "ops", None);
+        let retired = old.id.clone();
+        book.edit(|list| list.put_host(old)).await.unwrap();
+        let other = saved(&book, "other", "other.internal", "ops", None);
+        *store.import_fault.lock().unwrap() = Some(ImportFault::LostRenameReply);
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| {
+            list.remove_host(&retired).unwrap();
+            list.put_host(other).unwrap();
+            let imported = list
+                .hosts()
+                .find(|h| h.label.as_str() == "db")
+                .unwrap()
+                .clone();
+            match change {
+                Change::Unrelated => {}
+                Change::ImportedHostDeleted => {
+                    list.remove_host(&imported.id).unwrap();
+                }
+                Change::ImportedGroupRenamed => {
+                    let mut group = list
+                        .group(imported.group.as_ref().unwrap())
+                        .unwrap()
+                        .clone();
+                    group.name = Label::parse("moved").unwrap();
+                    list.put_group(group).unwrap();
+                }
+            }
+        }));
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![
+                    reached("db", "user", "db.internal", 22),
+                    reached("db", "ops", "another.internal", 22),
+                ],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+        if !matches!(change, Change::Unrelated) {
+            assert!(result.unwrap_err().to_string().contains("does not match"));
+        } else {
+            let (report, list) = result.unwrap();
+            assert_eq!(report.added.len(), 1);
+            assert_eq!(report.skipped, [("db".into(), "already saved".into())]);
+            assert!(
+                report
+                    .durability_warning
+                    .unwrap()
+                    .contains("rename reply lost")
+            );
+            assert_eq!(list.hosts().count(), 2);
+        }
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn failed_reread_preserves_only_a_confirmed_publication_and_its_version() {
+    for uncertain in [false, true] {
+        let (store, book) = book().await;
+        *store.import_fault.lock().unwrap() = Some(if uncertain {
+            ImportFault::LostRenameReply
+        } else {
+            ImportFault::DirectoryFlush
+        });
+        store.fail_read.store(true, Ordering::Relaxed);
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![
+                    reached("db", "user", "db.internal", 22),
+                    reached("db", "ops", "other.internal", 22),
+                ],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+        if uncertain {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("could not be verified")
+            );
+            assert_eq!(book.snapshot().await, Inventory::default());
+        } else {
+            let (report, list) = result.unwrap();
+            assert_eq!(report.added.len(), 1);
+            assert_eq!(report.skipped, [("db".into(), "already saved".into())]);
+            assert!(report.durability_warning.unwrap().contains("reread failed"));
+            assert_eq!(book.snapshot().await, list);
+            assert_eq!(book.version(), StoreVersion(Some(42)));
         }
     }
 }

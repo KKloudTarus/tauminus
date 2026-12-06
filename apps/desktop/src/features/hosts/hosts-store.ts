@@ -31,6 +31,12 @@ export interface HostsState {
     | { kind: "complete"; done: SshConfigImported; count: number }
     | { kind: "failed"; message: string }
     | undefined;
+  /** A file or cloud import started while an SSH write was finalizing. */
+  readonly backgroundImport?:
+    | { kind: "pending"; text: string }
+    | { kind: "report"; text: string; partial: boolean }
+    | { kind: "failed"; text: string }
+    | undefined;
   readonly status: "loading" | "ready" | "failed";
   /** Why the list could not load; the sidebar shows it instead of hosts. */
   readonly error: string | undefined;
@@ -328,10 +334,11 @@ export class HostsStore {
    * for; picking nothing changes nothing and gives `null`.
    */
   async importFrom(kind: ImportKind): Promise<ImportResult | null> {
-    const result = await this.#client.importFrom(kind);
-    if (!result) return null;
-    this.#setView(result.view, { notice: importNotice(result, IMPORT_SOURCES[kind] ?? kind) });
-    return result;
+    const from = IMPORT_SOURCES[kind] ?? kind;
+    return this.#importOther(from, async () => {
+      const result = await this.#client.importFrom(kind);
+      return result && { result, notice: importNotice(result, from) };
+    });
   }
 
   /** What importing a cloud account would do, as its CLI lists it now. */
@@ -341,16 +348,61 @@ export class HostsStore {
 
   /** Imports what the preview with `token` showed. */
   async cloudImport(token: number, from: string): Promise<void> {
-    const done = await this.#client.cloudImport(token);
-    const changes = [
-      done.moved > 0 ? `${done.moved} moved` : "",
-      done.back > 0 ? `${done.back} back` : "",
-      done.gone > 0 ? `${done.gone} gone from the account` : "",
-    ].filter(Boolean);
-    this.#setView(done.result.view, {
-      notice:
-        importNotice(done.result, from) + (changes.length > 0 ? `; ${changes.join(", ")}` : ""),
+    await this.#importOther(from, async () => {
+      const done = await this.#client.cloudImport(token);
+      const changes = [
+        done.moved > 0 ? `${done.moved} moved` : "",
+        done.back > 0 ? `${done.back} back` : "",
+        done.gone > 0 ? `${done.gone} gone from the account` : "",
+      ].filter(Boolean);
+      return {
+        result: done.result,
+        notice:
+          importNotice(done.result, from) + (changes.length > 0 ? `; ${changes.join(", ")}` : ""),
+      };
     });
+  }
+
+  async #importOther(
+    from: string,
+    write: () => Promise<{ result: ImportResult; notice: string } | null>,
+  ): Promise<ImportResult | null> {
+    if (this.#state.backgroundImport?.kind === "pending")
+      throw new Error("Another import is still running");
+    const background = this.#state.sshImport?.kind === "finalizing";
+    if (background || this.#state.backgroundImport) {
+      this.#set({
+        ...this.#state,
+        backgroundImport: background
+          ? { kind: "pending", text: `Importing from ${from}… You can close this dialog.` }
+          : undefined,
+      });
+    }
+    try {
+      const done = await write();
+      if (!done) {
+        if (background) this.#set({ ...this.#state, backgroundImport: undefined });
+        return null;
+      }
+      const { result, notice } = done;
+      if (background) {
+        this.#set({
+          ...this.#state,
+          notice,
+          backgroundImport: { kind: "report", text: notice, partial: result.skippedCount > 0 },
+        });
+        void this.#loadView();
+      } else {
+        this.#setView(result.view, { notice });
+      }
+      return result;
+    } catch (error) {
+      if (background) {
+        const text = `Import from ${from} failed: ${messageOf(error)}`;
+        this.#set({ ...this.#state, notice: text, backgroundImport: { kind: "failed", text } });
+      }
+      throw error;
+    }
   }
 
   /** Shows `text` where import results appear, for example why a host cannot connect. */

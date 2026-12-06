@@ -993,7 +993,7 @@ impl ImportExpired {
 pub struct ImportPublicationUncertain {
     #[source]
     cause: std::io::Error,
-    renamed: bool,
+    published: Option<StoreVersion>,
 }
 
 impl ImportPublicationUncertain {
@@ -1002,27 +1002,27 @@ impl ImportPublicationUncertain {
             cause.kind(),
             Self {
                 cause,
-                renamed: false,
+                published: None,
             },
         )
     }
 
     /// The rename completed before syncing the parent directory failed.
-    pub fn after_rename(cause: std::io::Error) -> std::io::Error {
+    pub fn after_rename(cause: std::io::Error, version: StoreVersion) -> std::io::Error {
         std::io::Error::new(
             cause.kind(),
             Self {
                 cause,
-                renamed: true,
+                published: Some(version),
             },
         )
     }
 
-    pub fn renamed(error: &std::io::Error) -> bool {
+    pub fn published_version(error: &std::io::Error) -> Option<StoreVersion> {
         error
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<Self>())
-            .is_some_and(|failure| failure.renamed)
+            .and_then(|failure| failure.published)
     }
 
     pub fn matches(error: &std::io::Error) -> bool {

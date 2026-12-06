@@ -545,6 +545,69 @@ describe("An import under way", () => {
     },
   );
 
+  it.each(["success", "failure"])(
+    "can dismiss and recover a file import started during SSH finalization (%s)",
+    async (outcome) => {
+      let finishSsh!: () => void;
+      const ssh = new Promise<void>((resolve) => {
+        finishSsh = resolve;
+      });
+      let finishFile!: () => void;
+      const file = new Promise<void>((resolve) => {
+        finishFile = resolve;
+      });
+      let writes = 0;
+      const made = await setup({
+        wrap: (client) => ({
+          ...client,
+          async importSshConfig(token, chosen, finalizing) {
+            finalizing?.();
+            await ssh;
+            return client.importSshConfig(token, chosen);
+          },
+          async importFrom(kind) {
+            writes += 1;
+            await file;
+            if (outcome === "failure") throw new Error("file write failed");
+            return client.importFrom(kind);
+          },
+        }),
+      });
+      const first = await open(made, { mode: "sshConfig" });
+      await readConfig();
+      await row("kbd → bob@kbd.test:22").click();
+      await importButton().click();
+      await expect
+        .element(page.getByRole("status").filter({ hasText: "still finalizing" }))
+        .toBeVisible();
+      await tab("File or cloud").click();
+      const source = page.getByRole("button", { name: /MobaXterm/ });
+      await source.click();
+      await expect.poll(() => writes).toBe(1);
+      await expect.element(page.getByText(/You can close this dialog/)).toBeVisible();
+      await page.getByRole("button", { name: "Done", exact: true }).click();
+      expect(made.closed).toEqual(["closed"]);
+      await first.unmount();
+      const reopened = await open(made, { mode: "fileOrCloud" });
+      await expect.element(source).toHaveAttribute("aria-disabled", "true");
+      finishSsh();
+      await expect.poll(() => made.app.hosts.getSnapshot().sshImport?.kind).toBe("complete");
+      await userEvent.keyboard("{Escape}");
+      expect(made.closed).toEqual(["closed", "closed"]);
+      await reopened.unmount();
+      finishFile();
+      await expect
+        .poll(() => made.app.hosts.getSnapshot().backgroundImport?.kind)
+        .toBe(outcome === "failure" ? "failed" : "report");
+      await open(made, { mode: "fileOrCloud" });
+      const pattern = outcome === "failure" ? /file write failed/ : /Imported.*MobaXterm/;
+      await expect.element(page.getByText(pattern)).toBeVisible();
+      expect(made.app.hosts.getSnapshot().notice).toMatch(pattern);
+      expect(made.app.hosts.getSnapshot().sshImport?.kind).toBe("complete");
+      expect(writes).toBe(1);
+    },
+  );
+
   it("keeps the dialog on File or cloud while a cloud import saves", async () => {
     const release: { go?: () => void } = {};
     const made = await setup({
