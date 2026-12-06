@@ -269,8 +269,7 @@ impl Pair {
         self.events
             .iter()
             .filter(|e| match e {
-                Out::Delivered(d) => *d == id,
-                Out::Undelivered { id: d, .. } => *d == id,
+                Out::Delivered(d) | Out::Undelivered { id: d, .. } => *d == id,
                 Out::Withdrawn { id: d, .. } => d.id == id,
                 _ => false,
             })
