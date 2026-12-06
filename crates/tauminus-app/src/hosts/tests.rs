@@ -1630,9 +1630,7 @@ async fn a_lost_rename_reply_checks_imported_records_among_concurrent_changes() 
                 tokio::time::Instant::now() + std::time::Duration::from_secs(3),
             )
             .await;
-        if !matches!(change, Change::Unrelated) {
-            assert!(result.unwrap_err().to_string().contains("does not match"));
-        } else {
+        if matches!(change, Change::Unrelated) {
             let (report, list) = result.unwrap();
             assert_eq!(report.added.len(), 1);
             assert_eq!(report.skipped, [("db".into(), "already saved".into())]);
@@ -1643,6 +1641,8 @@ async fn a_lost_rename_reply_checks_imported_records_among_concurrent_changes() 
                     .contains("rename reply lost")
             );
             assert_eq!(list.hosts().count(), 2);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("does not match"));
         }
         assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
     }
@@ -1670,7 +1670,7 @@ async fn an_all_skipped_import_detects_a_host_removed_in_another_window() {
     assert_eq!(first.snapshot().await, file.saved());
     let (retried, _) = first.import_entries(IMPORT_GROUP, entries).await.unwrap();
     assert_eq!(retried.added.len(), 1);
-    assert!(retried.skipped.is_empty());
+    assert_eq!(retried.skipped, Vec::<(String, String)>::new());
 }
 
 #[tokio::test]

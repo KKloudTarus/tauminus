@@ -505,7 +505,7 @@ export const commands = {
 	 *  Imports the aliases at `chosen`, positions in the preview `token`
 	 *  showed, into the "SSH config" group. An alias a saved host now repeats
 	 *  is skipped and reported. If the deadline expires before rename, nothing
-	 *  is saved. An admitted rename returns None at the deadline, and on_settled
+	 *  is saved. An admitted rename returns `None` at the deadline, and `on_settled`
 	 *  carries the complete result once the host book reconciles the write.
 	 */
 	hostsImportSshConfigChosen: (token: number, chosen: number[], onSettled: Channel<ImportSettlement>) => typedError<{

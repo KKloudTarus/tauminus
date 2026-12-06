@@ -678,50 +678,15 @@ impl HostBook {
                 if at.is_some() && ImportPublicationUncertain::matches(&error) =>
             {
                 // The rename or its durability flush failed after admission.
-                let before = current.clone();
-                let reconciled = {
-                    let check = self.reload(&mut current);
-                    tokio::pin!(check);
-                    let until = at.expect("timed import");
-                    tokio::select! {
-                        biased;
-                        result = &mut check => result,
-                        () = tokio::time::sleep_until(until) => {
-                            finalizing.expect("timed import").notify_one();
-                            check.await
-                        }
-                    }
-                };
-                let published = ImportPublicationUncertain::published_version(&error);
-                if let Err(why) = reconciled {
-                    if let Some(version) = published {
-                        // Last witnessed publication. Its version still fences a later
-                        // save if another process changed the file before this read.
-                        self.hold(&mut current, next.clone(), version);
-                        return Ok(HostEdit {
-                            before,
-                            after: next,
-                            durability_warning: Some(format!(
-                                "The import replaced the host list, but the changes may be lost after a crash ({error}). The current list could not be reloaded: {why}"
-                            )),
-                        });
-                    }
-                    return Err(StoreError::Io(std::io::Error::other(format!(
-                        "the import write failed ({error}) and its outcome could not be verified: {why}"
-                    ))).into());
-                }
-                if published.is_some() || imported_records_present(&before, &next, &current) {
-                    return Ok(HostEdit {
-                        before,
-                        after: current.clone(),
-                        durability_warning: Some(format!(
-                            "The updated host list is visible, but the changes may be lost after a crash. The write could not be confirmed: {error}"
-                        )),
-                    });
-                }
-                return Err(StoreError::Io(std::io::Error::other(format!(
-                    "the import write failed; the saved host list was reloaded and does not match the requested change: {error}"
-                ))).into());
+                return self
+                    .settle_uncertain(
+                        &mut current,
+                        next,
+                        error,
+                        at.expect("timed import"),
+                        finalizing.expect("timed import"),
+                    )
+                    .await;
             }
             Err(e) => return Err(e.into()),
         };
@@ -731,6 +696,64 @@ impl HostBook {
             after: next,
             durability_warning: None,
         })
+    }
+
+    /// What a timed import's save that failed at or after its admitted
+    /// rename left: the file is read again to find out. Past `until`,
+    /// `finalizing` tells the caller to stop waiting, and the read goes on.
+    async fn settle_uncertain(
+        &self,
+        current: &mut Inventory,
+        next: Inventory,
+        error: std::io::Error,
+        until: tokio::time::Instant,
+        finalizing: Arc<tokio::sync::Notify>,
+    ) -> Result<HostEdit, HostBookError> {
+        let before = current.clone();
+        let reconciled = {
+            let check = self.reload(current);
+            tokio::pin!(check);
+            tokio::select! {
+                biased;
+                result = &mut check => result,
+                () = tokio::time::sleep_until(until) => {
+                    finalizing.notify_one();
+                    check.await
+                }
+            }
+        };
+        let published = ImportPublicationUncertain::published_version(&error);
+        if let Err(why) = reconciled {
+            if let Some(version) = published {
+                // Last witnessed publication. Its version still fences a later
+                // save if another process changed the file before this read.
+                self.hold(current, next.clone(), version);
+                return Ok(HostEdit {
+                    before,
+                    after: next,
+                    durability_warning: Some(format!(
+                        "The import replaced the host list, but the changes may be lost after a crash ({error}). The current list could not be reloaded: {why}"
+                    )),
+                });
+            }
+            return Err(StoreError::Io(std::io::Error::other(format!(
+                "the import write failed ({error}) and its outcome could not be verified: {why}"
+            )))
+            .into());
+        }
+        if published.is_some() || imported_records_present(&before, &next, current) {
+            return Ok(HostEdit {
+                before,
+                after: current.clone(),
+                durability_warning: Some(format!(
+                    "The updated host list is visible, but the changes may be lost after a crash. The write could not be confirmed: {error}"
+                )),
+            });
+        }
+        Err(StoreError::Io(std::io::Error::other(format!(
+            "the import write failed; the saved host list was reloaded and does not match the requested change: {error}"
+        )))
+        .into())
     }
 
     /// The list, waited for until `deadline` at most.

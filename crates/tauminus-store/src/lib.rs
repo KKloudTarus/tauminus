@@ -976,9 +976,12 @@ fn write_atomic(path: &Path, bytes: &[u8], temp_name: &str) -> Result<(), StoreE
     write_atomic_by(path, bytes, temp_name, None, sync_directory)
 }
 
-fn sync_directory(_dir: &Path) -> std::io::Result<()> {
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    // A directory cannot be opened for a flush on Windows.
     #[cfg(unix)]
-    std::fs::File::open(_dir)?.sync_all()?;
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 

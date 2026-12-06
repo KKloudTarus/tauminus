@@ -982,7 +982,9 @@ impl ImportExpired {
     }
 
     pub fn matches(error: &std::io::Error) -> bool {
-        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+        error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Self>)
     }
 }
 
@@ -1026,7 +1028,9 @@ impl ImportPublicationUncertain {
     }
 
     pub fn matches(error: &std::io::Error) -> bool {
-        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+        error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Self>)
     }
 }
 
@@ -1042,7 +1046,7 @@ impl From<tokio::time::Instant> for ImportDeadline {
     fn from(at: tokio::time::Instant) -> Self {
         Self {
             at,
-            finalizing: Default::default(),
+            finalizing: Arc::default(),
         }
     }
 }
