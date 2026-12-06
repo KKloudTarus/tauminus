@@ -34,7 +34,9 @@
 //!    record path from environment variables with delayed expansion, which
 //!    never parses a value again, so the words reach the batch launcher as
 //!    they do from a drive letter. The batch launcher sees those variables
-//!    too.
+//!    too. cmd.exe's limits on the words apply here and are checked only
+//!    once this rule is chosen: a launcher (1) starts takes what a native
+//!    executable takes.
 //! 3. When `pushd` maps no letter, the `.ps1` launcher of the same name runs
 //!    instead if the execution policy runs scripts; else the launch is
 //!    refused with a sentence that says why.
@@ -189,6 +191,10 @@ const SCRIPT: &str = r#"try {
             $line = '"' + $dp0 + '\' + $target + '"'
             if ($p.line) { $line += ' ' + $p.line }
         } else {
+            if ($p.refusal) {
+                [Console]::Error.WriteLine($p.refusal)
+                exit 1
+            }
             $record = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'tauminus-drive-' + [guid]::NewGuid().ToString('N') + '.txt')
             $security = New-Object Security.AccessControl.FileSecurity
             $security.SetAccessRuleProtection($true, $false)
@@ -250,6 +256,7 @@ $p = [pscustomobject]@{
     program = Take 'PROGRAM'
     line = Take 'LINE'
     batch = Take 'BATCH'
+    refusal = Take 'REFUSAL'
     head = Take 'HEAD'
     tail = Take 'TAIL'
     safe = Take 'SAFE'
@@ -377,12 +384,14 @@ enum Target<'a> {
     /// first rule of the module's list that applies: `line` holds the
     /// words `node.exe` gets after the script's path, `batch` the
     /// drive-letter cmd.exe command line, and `args` the words of a `.ps1`
-    /// launcher.
+    /// launcher. When cmd.exe cannot take the words, `batch` is empty and
+    /// `refusal` holds the sentence the host prints if it chooses cmd.exe.
     Network {
         program: &'a str,
         args: &'a [String],
         line: String,
         batch: String,
+        refusal: String,
     },
     Batch {
         line: String,
@@ -410,16 +419,18 @@ fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, 
     match extension.as_deref() {
         Some("ps1") => Ok(Target::Script { program, args }),
         Some("cmd" | "bat") => {
-            let batch = batch_line(program, args)?;
             let network = folder.is_some_and(network_folder);
             // In a network folder the outer cmd.exe's line holds the quoted
             // cmd.exe before the command line.
-            let length = units(&batch) + if network { CMD_PATH_ROOM } else { 0 };
-            if length > CMD_LINE {
-                return Err(too_long("batch command", length, CMD_LINE));
-            }
+            let batch = batch_line(program, args).and_then(|batch| {
+                let length = units(&batch) + if network { CMD_PATH_ROOM } else { 0 };
+                if length > CMD_LINE {
+                    return Err(too_long("batch command", length, CMD_LINE));
+                }
+                Ok(batch)
+            });
             if !network {
-                return Ok(Target::Batch { line: batch });
+                return batch.map(|line| Target::Batch { line });
             }
             // `node.exe` sees its path, the script's and the words; both
             // paths fit in the room the plan keeps.
@@ -428,11 +439,17 @@ fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, 
             if length > PROCESS_LINE {
                 return Err(too_long("Windows command line", length, PROCESS_LINE));
             }
+            // Only the host knows whether cmd.exe runs the launcher.
+            let (batch, refusal) = match batch {
+                Ok(batch) => (batch, String::new()),
+                Err(error) => (String::new(), error.message),
+            };
             Ok(Target::Network {
                 program,
                 args,
                 line,
                 batch,
+                refusal,
             })
         }
         _ => {
@@ -533,11 +550,13 @@ pub(super) fn local_env(
             args,
             line,
             batch,
+            refusal,
         } => {
             put("MODE", "network");
             put("PROGRAM", program);
             put("LINE", &line);
             put("BATCH", &batch);
+            put("REFUSAL", &refusal);
             put("HEAD", SHIM_HEAD);
             put("TAIL", SHIM_TAIL);
             put("SAFE", SHIM_PATH);
@@ -574,12 +593,14 @@ fn remote_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Vec<u8>, Comma
             args,
             line,
             batch,
+            refusal,
         } => serde_json::json!({
             "mode": "network",
             "program": program,
             "args": args,
             "line": line,
             "batch": batch,
+            "refusal": refusal,
             "head": SHIM_HEAD,
             "tail": SHIM_TAIL,
             "safe": SHIM_PATH,
@@ -914,6 +935,7 @@ mod tests {
                 assert_eq!(local["PROGRAM"], program);
                 assert_eq!(local["LINE"], line);
                 assert_eq!(local["BATCH"], drive);
+                assert_eq!(local["REFUSAL"], "");
                 assert_eq!(local["COUNT"], NETWORK_WORDS.len().to_string());
                 for (index, word) in NETWORK_WORDS.iter().enumerate() {
                     assert_eq!(local[&format!("ARG_{index}")], *word);
@@ -923,6 +945,7 @@ mod tests {
                 assert_eq!(data["program"], program);
                 assert_eq!(data["line"], line.as_str());
                 assert_eq!(data["batch"], drive.as_str());
+                assert_eq!(data["refusal"], "");
                 assert_eq!(data["args"], serde_json::json!(NETWORK_WORDS));
                 assert_eq!(data["folder"], folder);
             }
@@ -936,18 +959,80 @@ mod tests {
             assert_eq!(data["mode"], mode);
             assert_eq!(data["program"], program);
         }
-        // What cmd.exe refuses from a drive letter it refuses here too.
-        for folder in [r"C:\Work", r"\\files\app"] {
-            let launch = plan(r"C:\npm\codex.cmd", &["two\nlines"]);
-            assert!(local_env(&launch, Some(folder)).is_err());
-            assert!(remote_launch(&launch, Some(folder), NAME).is_err());
-        }
         // The outer line keeps room for the quoted cmd.exe.
         let long = "x".repeat(CMD_LINE - 40);
         let launch = plan(r"C:\a.cmd", &[&long]);
         assert!(target(&launch, Some(r"C:\Work")).is_ok());
-        let error = target(&launch, Some(r"\\files\app")).unwrap_err();
-        assert!(error.message.contains("characters") && !error.message.contains("xxx"));
+        let Target::Network { batch, refusal, .. } = target(&launch, Some(r"\\files\app")).unwrap()
+        else {
+            panic!("network");
+        };
+        assert_eq!(batch, "");
+        assert!(refusal.contains("characters") && !refusal.contains("xxx"));
+    }
+
+    /// A multi-line prompt and a long argument of `%` signs: a native
+    /// executable takes both, cmd.exe neither in a network folder.
+    fn node_only_words() -> [String; 3] {
+        [
+            "--append-system-prompt".into(),
+            "first line\nsecond line".into(),
+            "%".repeat(1_000),
+        ]
+    }
+
+    #[test]
+    fn a_network_folder_checks_cmd_exe_s_limits_only_where_cmd_exe_runs() {
+        let words = node_only_words();
+        let words = words.each_ref().map(String::as_str);
+        let launch = plan(r"C:\npm\codex.cmd", &words);
+        // From a drive letter cmd.exe always runs it: refused up front.
+        let lines = target(&plan(r"C:\npm\codex.cmd", &words[..2]), None).unwrap_err();
+        assert!(lines.message.contains("line break"));
+        assert!(local_env(&launch, Some(r"C:\Work")).is_err());
+        assert!(remote_launch(&launch, Some(r"C:\Work"), NAME).is_err());
+        let percents = plan(r"C:\npm\codex.cmd", &[words[2]]);
+        assert!(target(&percents, None).is_ok());
+        let Target::Network { refusal, .. } = target(&percents, Some(r"\\files\app")).unwrap()
+        else {
+            panic!("network");
+        };
+        assert!(refusal.contains("batch command of 8") && !refusal.contains('%'));
+        // In a network folder the launch starts, the words travel to node
+        // unchanged, and the refusal waits for the host to choose cmd.exe.
+        for folder in [r"\\files\app", "//files/app"] {
+            let local = fields(&local_env(&launch, Some(folder)).unwrap());
+            let (_, _, data) = remote(&launch, Some(folder));
+            assert_eq!(local["MODE"], "network");
+            assert_eq!(data["mode"], "network");
+            assert_eq!(local["LINE"], native_line(&launch.argv[1..]));
+            assert_eq!(data["line"], local["LINE"].as_str());
+            for (index, word) in words.iter().enumerate() {
+                assert_eq!(local[&format!("ARG_{index}")], *word);
+            }
+            assert_eq!(data["args"], serde_json::json!(words));
+            assert_eq!(local["BATCH"], "");
+            assert_eq!(data["batch"], "");
+            // The sentence a drive letter gives, without the words.
+            assert_eq!(local["REFUSAL"], lines.message);
+            assert_eq!(data["refusal"], lines.message.as_str());
+            assert!(!local["REFUSAL"].contains("second"));
+        }
+        // The host prints it only in the branch of rule 2, before the
+        // record, the letter or cmd.exe; rule 1 never reads it.
+        let script = script();
+        assert_eq!(script.matches("$p.refusal").count(), 2);
+        let node = script.find("if ($node) {").unwrap();
+        let other = script
+            .find("} else {\n            if ($p.refusal) {")
+            .unwrap();
+        let refuse = script
+            .find("if ($p.refusal) {\n                [Console]::Error.WriteLine($p.refusal)\n                exit 1\n            }")
+            .unwrap();
+        let record = script.find("$record = [IO.Path]::Combine(").unwrap();
+        let start = script.find("[Diagnostics.Process]::Start($start)").unwrap();
+        assert!(node < other && other < refuse && refuse < record && record < start);
+        assert!(LOCAL_FIELDS.contains("refusal = Take 'REFUSAL'"));
     }
 
     #[test]
@@ -1058,7 +1143,9 @@ mod tests {
         // Node sees the script as the launcher passes it, then the words.
         // Without a template or a node.exe the batch launcher itself runs.
         let node = script.find("if ($node) {").unwrap();
-        let other = script.find("} else {\n            $record =").unwrap();
+        let other = script
+            .find("} else {\n            if ($p.refusal)")
+            .unwrap();
         assert!(node < other);
         assert!(script[node..other].contains(r#"$line = '"' + $dp0 + '\' + $target + '"'"#));
         assert!(script[node..other].contains("if ($p.line) { $line += ' ' + $p.line }"));
@@ -1556,12 +1643,17 @@ mod tests {
              process.exitCode = 7;\n",
         )
         .unwrap();
+        // With a multi-line prompt and `%` signs past cmd.exe's room in a
+        // network folder, which node takes unchanged.
+        let node_only = node_only_words();
         let args = [
             "",
             "say \"hi\"",
             "trailing\\",
             "100% %PATH% ^&|<>!",
             "two words",
+            node_only[1].as_str(),
+            node_only[2].as_str(),
         ];
         let launch = plan(npm.join("codex.cmd").to_str().unwrap(), &args);
         // The node.exe on PATH, then one beside the launcher, which wins.
