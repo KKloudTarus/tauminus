@@ -649,8 +649,7 @@ export class AppShell {
           ...((spec?.kind === "host" && (spec.folder !== undefined || spec.restoreProjectFolder)) ||
           (spec?.kind === "local" && spec.folder !== undefined && !chooseProjectFolder)
             ? {
-                changeSavedFolder: (folder: string) =>
-                  this.#replaceRestoredFolder(paneId, { ...spec, folder }),
+                changeSavedFolder: (folder: string) => this.#repairFolder(paneId, folder),
               }
             : {}),
           ...(spec?.kind === "local" &&
@@ -2218,18 +2217,15 @@ export class AppShell {
   /** Start stays open while Restore session opens tabs and decides its outcome. */
   #keepStart = false;
 
-  #replaceRestoredFolder(
-    pane: PaneId,
-    spec: Extract<SessionSpec, { kind: "local" | "host" }> & { folder: string },
-  ): void {
-    if (spec.kind === "local") this.workspace.setPaneTabFolder(pane, spec.folder);
-    const opening = this.#openingSaved;
-    this.#openingSaved = true;
-    try {
-      this.workspace.replacePane(pane, spec);
-    } finally {
-      this.#openingSaved = opening;
-    }
+  #repairFolder(pane: PaneId, folder: string): string | undefined {
+    const terminal = this.workspace.terminal(pane);
+    return terminal?.retryInFolder(folder, () => {
+      this.workspace.confirmPaneFolder(
+        pane,
+        terminal.spec,
+        terminal.spec.kind === "local" ? folder : undefined,
+      );
+    });
   }
 
   finishRestorePath(confirmed = false): void {
@@ -2241,7 +2237,7 @@ export class AppShell {
     const terminal = this.workspace.terminal(repair.pane);
     const spec = terminal?.spec;
     if ((spec?.kind === "local" || spec?.kind === "host") && spec.folder !== undefined) {
-      this.#replaceRestoredFolder(repair.pane, { ...spec, folder: saved.path });
+      this.#repairFolder(repair.pane, saved.path);
     } else terminal?.retry();
   }
 

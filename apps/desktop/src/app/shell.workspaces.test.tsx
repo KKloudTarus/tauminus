@@ -262,6 +262,85 @@ describe("AppShell restore outcome", () => {
     },
   );
 
+  it("persists an SSH repair only after native open, while other workspace changes keep saving", async () => {
+    const hosts = fakeHosts();
+    const hostId = (await hosts.saveHost({ label: "Build", address: "reconnect.test" })).hosts[0]!
+      .id;
+    const store = fakeWorkspace();
+    await store.save({
+      activeTab: "kept",
+      tabs: [
+        {
+          id: "kept",
+          title: "Build",
+          hostId,
+          projectId: "api",
+          kind: "terminal",
+          folder: "/legacy",
+          tree: {
+            kind: "pane",
+            launch: { kind: "host", hostId, transport: "plainSsh", folder: "/original" },
+          },
+        },
+      ],
+    });
+    let confirm!: () => void;
+    const pending = new Promise<void>((done) => {
+      confirm = done;
+    });
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind === "host") {
+        if (spec.folder !== "/correct")
+          throw new SessionCommandError({
+            code: "folder_unavailable",
+            message: `Could not enter ${spec.folder}`,
+          });
+        await pending;
+      }
+      return fakeSessions.open(spec, size, events);
+    });
+    const app = shell(hosts, { ...fakeSessions, open });
+    await app.restoreWorkspace(store);
+    const view = await render(<Root shell={app} />);
+    const field = view.getByRole("textbox", { name: "New folder" });
+    const submit = view.getByRole("button", { name: "Open in this folder" });
+    await expect.element(field).toBeVisible();
+    const overlong = "/" + "\u754c".repeat(1366);
+    await field.fill(overlong);
+    await submit.click();
+    const input = field.element();
+    expect(input instanceof HTMLInputElement && input.validationMessage).toContain(
+      "4096 UTF-8 bytes",
+    );
+    expect(open).toHaveBeenCalledTimes(1);
+
+    await field.fill("/still-gone");
+    await submit.click();
+    await expect.element(view.getByText("Could not enter /still-gone")).toBeVisible();
+    const saved = (title: string, folder: string) =>
+      expect(store.saved?.tabs[0]).toMatchObject({
+        title,
+        folder: "/legacy",
+        tree: { launch: { folder } },
+      });
+    app.workspace.renameTab("kept", "After failure");
+    await vi.waitFor(() => saved("After failure", "/original"));
+    await field.fill("/correct");
+    await submit.click();
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(3));
+    app.workspace.renameTab("kept", "While opening");
+    await vi.waitFor(() => saved("While opening", "/original"));
+    confirm();
+    await vi.waitFor(() => saved("While opening", "/correct"));
+    await view.unmount();
+    app.dispose();
+    const next = shell(hosts, { ...fakeSessions, open });
+    await next.restoreWorkspace(store);
+    await render(<Root shell={next} />);
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(4));
+    expect(open.mock.lastCall?.[0]).toMatchObject({ kind: "host", hostId, folder: "/correct" });
+  });
+
   it("opens two cold SSH panes on their own channels and skips startup on folder repair", async () => {
     const hosts = fakeHosts();
     const snippets = fakeSnippets(() => ["snippet-1"]);

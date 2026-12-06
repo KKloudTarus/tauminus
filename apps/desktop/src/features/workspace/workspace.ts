@@ -104,6 +104,7 @@ function withName(tab: Tab, name: string): Tab {
   const next: Tab = {
     ...(tab.diff ? { diff: tab.diff } : {}),
     id: tab.id,
+    ...(tab.folder !== undefined ? { folder: tab.folder } : {}),
     host: tab.host,
     project: tab.project,
     kind: tab.kind,
@@ -675,8 +676,12 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     return paneId;
   }
 
-  /** Keeps a user-chosen replacement for a saved tab's working directory. */
-  setPaneTabFolder(paneId: PaneId, folder: string): void {
+  /** Future splits inherit the confirmed launch. A local repair also updates the tab's legacy folder. */
+  confirmPaneFolder(paneId: PaneId, spec: S, folder?: string): void {
+    const entry = this.#terminals.get(paneId);
+    if (!entry) return;
+    entry.spec = spec;
+    if (folder === undefined) return;
     const tab = this.#tabOf(paneId);
     if (tab && tab.folder !== folder) this.#replaceTab({ ...tab, folder });
   }

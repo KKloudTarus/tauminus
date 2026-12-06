@@ -111,9 +111,13 @@ export function TerminalView({
                 className="flex items-center gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  const path = new FormData(event.currentTarget).get("folder");
-                  if (typeof path === "string" && path.length > 0)
-                    controller.changeSavedFolder?.(path);
+                  const input = event.currentTarget.elements.namedItem("folder");
+                  if (!(input instanceof HTMLInputElement) || !input.value) return;
+                  const error = controller.changeSavedFolder?.(input.value);
+                  if (error) {
+                    input.setCustomValidity(error);
+                    input.reportValidity();
+                  }
                 }}
               >
                 <label>
@@ -121,11 +125,8 @@ export function TerminalView({
                   <input
                     name="folder"
                     required
-                    defaultValue={
-                      controller.spec.kind === "local" || controller.spec.kind === "host"
-                        ? controller.spec.folder
-                        : ""
-                    }
+                    defaultValue={controller.repairFolder}
+                    onInput={(event) => event.currentTarget.setCustomValidity("")}
                   />
                 </label>
                 <button type="submit" className="btn">

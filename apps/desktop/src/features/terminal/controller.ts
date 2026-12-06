@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { MAX_PATH_BYTES } from "@/ipc/projects.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -239,7 +240,7 @@ export class TerminalController {
   readonly openFresh: (() => void) | undefined;
   readonly restoredLocal: boolean;
   readonly chooseFolder: (() => void) | undefined;
-  readonly changeSavedFolder: ((path: string) => void) | undefined;
+  readonly changeSavedFolder: ((path: string) => string | undefined) | undefined;
   readonly #checkRestoreFolder: (() => Promise<void>) | undefined;
   /** Starts a new session after the key this pane held stopped answering. */
   readonly newSession: (() => void) | undefined;
@@ -425,7 +426,7 @@ export class TerminalController {
       openFresh?: () => void;
       restoredLocal?: boolean;
       chooseFolder?: () => void;
-      changeSavedFolder?: (path: string) => void;
+      changeSavedFolder?: (path: string) => string | undefined;
       checkRestoreFolder?: () => Promise<void>;
       spec?: SessionSpec;
       /** Opens a link the user Ctrl+clicked (Cmd+clicked on macOS). */
@@ -1858,6 +1859,36 @@ export class TerminalController {
     if (this.#prompts.length === 0) this.focus();
   }
 
+  #folderTrial:
+    | {
+        spec: Extract<SessionSpec, { kind: "local" | "host" }> & { folder: string };
+        confirmed: () => void;
+      }
+    | undefined;
+
+  get repairFolder(): string {
+    const spec = this.#folderTrial?.spec ?? this.spec;
+    return spec.kind === "host" || spec.kind === "local" ? (spec.folder ?? "") : "";
+  }
+
+  /** A candidate is sent only to the opener. Workspace saves still see the last
+   * persisted specification until that native open succeeds. */
+  retryInFolder(folder: string, confirmed: () => void): string | undefined {
+    if (new TextEncoder().encode(folder).length > MAX_PATH_BYTES) {
+      return `Enter a folder of at most ${MAX_PATH_BYTES} UTF-8 bytes.`;
+    }
+    if (
+      (this.#spec.kind !== "host" && this.#spec.kind !== "local") ||
+      this.#status.kind !== "failed" ||
+      this.#opening ||
+      this.#disposed
+    )
+      return undefined;
+    this.#folderTrial = { spec: { ...this.#spec, folder }, confirmed };
+    this.retry();
+    return undefined;
+  }
+
   /** Opens the session again after it failed to start. */
   retry(): void {
     if (this.#disposed || this.#status.kind !== "failed" || this.#opening) return;
@@ -2137,7 +2168,11 @@ export class TerminalController {
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
     this.#openGate = undefined;
-    const checkFolder = this.#checkRestoreFolder;
+    const trial = this.#folderTrial;
+    const checkFolder =
+      trial || (this.#spec.kind === "local" && this.#spec.folder !== undefined)
+        ? undefined
+        : this.#checkRestoreFolder;
     const sessions: Pick<SessionClient, "open"> =
       gate || checkFolder
         ? {
@@ -2153,7 +2188,7 @@ export class TerminalController {
           }
         : this.#sessions;
     this.#inflight = sessions
-      .open(this.spec, this.#sentSize, {
+      .open(trial?.spec ?? this.spec, this.#sentSize, {
         runtime: {
           attached: (info) => this.#attached(info),
           created: (info) => this.#created(info),
@@ -2198,6 +2233,12 @@ export class TerminalController {
           // The exit callback already handled this session.
           this.#settleOpened?.(undefined);
           return undefined;
+        }
+        if (trial) {
+          this.#folderTrial = undefined;
+          this.#setSpec(trial.spec);
+          trial.confirmed();
+          this.#specChanged?.();
         }
         this.#session = opened;
         void this.#drainClipboard(opened.id);
