@@ -89,6 +89,36 @@ async fn register(rig: &Rig, peer: &mut Peer, agent: &str) {
     task.await.unwrap().unwrap();
 }
 
+/// The helper's record of a finished call, which says it acted on an answer.
+fn call_json(id: u64, revision: u64, outcome: &str) -> String {
+    format!(
+        r#"{{"type":"call","id":{id},"revision":{revision},"agent":"{AGENT}","session":null,"cwd":"/srv","command":"rm -rf build","findings":[],"outcome":"{outcome}","reason":""}}"#
+    )
+}
+
+/// Replies and plays the helper: it reads the answer, then reports the call
+/// finished. The reply result and the frame the helper read.
+async fn confirmed(
+    rig: &Rig,
+    peer: &mut Peer,
+    id: ApprovalId,
+    revision: u64,
+    choice: Choice,
+    confirm: Option<&str>,
+) -> (serde_json::Value, Result<(), ReplyError>) {
+    let broker = Arc::clone(&rig.broker);
+    let confirm = confirm.map(str::to_owned);
+    let task = tokio::spawn(async move {
+        broker
+            .reply(&host(), id, revision, choice, confirm.as_deref())
+            .await
+    });
+    let frame = peer.recv().await;
+    let outcome = if choice == Choice::Allow { "allowed" } else { "denied" };
+    peer.send(&call_json(id.id, revision, outcome)).await;
+    (frame, task.await.unwrap())
+}
+
 fn held_json(id: u64, revision: u64, agent: &str) -> String {
     super::support::held_json(id, revision, agent)
 }
@@ -333,11 +363,9 @@ async fn a_policy_change_while_a_call_is_held_denies_it_and_the_agent_is_told_to
     let fresh = next(&mut stream).await;
     assert_eq!(id_of(&fresh).id, 3);
     // The answer to the new call carries the new revision.
-    rig.broker
-        .reply(&host(), id_of(&fresh), 2, Choice::Allow, None)
-        .await
-        .unwrap();
-    let answer = peer.recv().await;
+    let (answer, result) =
+        confirmed(&rig, &mut peer, id_of(&fresh), 2, Choice::Allow, None).await;
+    result.unwrap();
     assert_eq!(answer["type"], "answer");
     assert_eq!(answer["id"], 3);
     assert_eq!(answer["revision"], 2);
@@ -407,11 +435,8 @@ async fn the_approval_stream_delivers_a_request_once_and_a_reply_for_an_unknown_
     );
     assert!(peer.try_recv().is_none());
     // The right one is written once; a second is refused.
-    rig.broker
-        .reply(&host(), id, 1, Choice::Deny, None)
-        .await
-        .unwrap();
-    let frame = peer.recv().await;
+    let (frame, result) = confirmed(&rig, &mut peer, id, 1, Choice::Deny, None).await;
+    result.unwrap();
     assert_eq!(frame["type"], "answer");
     assert_eq!(frame["decision"], "deny");
     assert_eq!(
@@ -702,11 +727,8 @@ async fn a_reply_the_caller_gave_up_on_is_never_written_and_a_later_deny_wins() 
     })
     .unwrap();
     // The user, told "busy", denies.
-    rig.broker
-        .reply(&host(), id, 1, Choice::Deny, None)
-        .await
-        .unwrap();
-    let frame = peer.recv().await;
+    let (frame, result) = confirmed(&rig, &mut peer, id, 1, Choice::Deny, None).await;
+    result.unwrap();
     assert_eq!(frame["type"], "answer");
     assert_eq!(
         frame["decision"], "deny",
@@ -1017,11 +1039,10 @@ async fn an_allow_on_a_prod_host_needs_the_typed_name_and_a_deny_never_does() {
         "an Allow without the name was written"
     );
     // The call is still held: the right name allows it.
-    rig.broker
-        .reply(&host(), id, 1, Choice::Allow, Some("prod-db-1"))
-        .await
-        .unwrap();
-    assert_eq!(peer.recv().await["decision"], "allow");
+    let (frame, result) =
+        confirmed(&rig, &mut peer, id, 1, Choice::Allow, Some("prod-db-1")).await;
+    result.unwrap();
+    assert_eq!(frame["decision"], "allow");
     // A Deny needs no name.
     peer.send(&held_json(2, 1, AGENT)).await;
     let approval = loop {
@@ -1029,11 +1050,9 @@ async fn an_allow_on_a_prod_host_needs_the_typed_name_and_a_deny_never_does() {
             break approval;
         }
     };
-    rig.broker
-        .reply(&host(), approval.id, 1, Choice::Deny, None)
-        .await
-        .unwrap();
-    assert_eq!(peer.recv().await["decision"], "deny");
+    let (frame, result) = confirmed(&rig, &mut peer, approval.id, 1, Choice::Deny, None).await;
+    result.unwrap();
+    assert_eq!(frame["decision"], "deny");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1047,11 +1066,9 @@ async fn a_host_that_is_not_prod_asks_for_no_name() {
         panic!("not a request");
     };
     assert!(!approval.confirm_required);
-    rig.broker
-        .reply(&host(), approval.id, 1, Choice::Allow, None)
-        .await
-        .unwrap();
-    assert_eq!(peer.recv().await["decision"], "allow");
+    let (frame, result) = confirmed(&rig, &mut peer, approval.id, 1, Choice::Allow, None).await;
+    result.unwrap();
+    assert_eq!(frame["decision"], "allow");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1117,4 +1134,66 @@ async fn an_allow_queued_before_the_policy_refresh_is_refused_and_the_old_answer
         tokio::task::yield_now().await;
     }
     assert!(peer.try_recv().is_none(), "an answer was written");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_is_reported_only_when_the_helper_finished_the_call() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    // The answer is written, and nobody has said it was acted on yet.
+    assert_eq!(peer.recv().await["type"], "answer");
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!task.is_finished(), "told the user before the helper acted");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), stream.next())
+            .await
+            .is_err(),
+        "the call left the other windows as answered"
+    );
+    // The helper's record of the call: now it is answered, here and elsewhere.
+    peer.send(&call_json(1, 1, "allowed")).await;
+    assert_eq!(task.await.unwrap(), Ok(()));
+    assert!(matches!(
+        next(&mut stream).await,
+        ApprovalEvent::Withdrawn {
+            why: Why::Answered,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_the_writer_accepted_and_lost_afterwards_is_refused_and_ends_with_the_link() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    // The writer took the answer off the queue, and the link dies before the
+    // helper acted on it.
+    assert_eq!(peer.recv().await["type"], "answer");
+    peer.events.send(TerminalEvent::Lost).await.unwrap();
+    assert_eq!(task.await.unwrap(), Err(ReplyError::NotLive));
+    let ended = next(&mut stream).await;
+    assert!(
+        matches!(
+            ended,
+            ApprovalEvent::Withdrawn {
+                why: Why::GuardLinkLost,
+                ..
+            }
+        ),
+        "{ended:?}"
+    );
 }

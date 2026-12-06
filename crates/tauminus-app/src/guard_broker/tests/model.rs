@@ -219,7 +219,7 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
                 assert_eq!(core.applied_revision(), core.revision(), "{path:?}");
             }
             Out::Close(_) => shadow.closed = true,
-            Out::Registered(_) | Out::RegisterRefused(_) | Out::Probe(_) => {}
+            Out::Registered(_) | Out::RegisterRefused(_) | Out::Probe(_) | Out::Delivered(_) => {}
         }
     }
     assert_eq!(

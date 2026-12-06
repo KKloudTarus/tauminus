@@ -534,6 +534,8 @@ struct Driver<'a> {
     started: Instant,
     decoder: Decoder,
     waiters: HashMap<Key, oneshot::Sender<bool>>,
+    /// Repliers whose answer was written and is awaiting the helper's record.
+    delivering: HashMap<u64, oneshot::Sender<Result<(), ReplyRefusal>>>,
     /// What the run learned when it went live, and since when.
     ready: Option<Ready>,
     live_since: Option<Instant>,
@@ -562,6 +564,7 @@ impl<'a> Driver<'a> {
             started: Instant::now(),
             decoder: Decoder::new(),
             waiters: HashMap::new(),
+            delivering: HashMap::new(),
             ready: None,
             live_since: None,
             published: false,
@@ -731,13 +734,7 @@ impl<'a> Driver<'a> {
                     },
                     now,
                 );
-                let answered = ApprovalId { run, id };
-                let replied = self.apply(core, out, Some(respond));
-                if replied == Some(true) {
-                    self.broker
-                        .hub
-                        .withdraw(self.host, self.task, answered, Why::Answered);
-                }
+                self.apply(core, out, Some((respond, id)));
             }
             Cmd::Register {
                 run,
@@ -801,8 +798,8 @@ impl<'a> Driver<'a> {
         &mut self,
         core: &mut Core,
         out: Vec<Out>,
-        mut reply: Option<oneshot::Sender<Result<(), ReplyRefusal>>>,
-    ) -> Option<bool> {
+        mut reply: Option<(oneshot::Sender<Result<(), ReplyRefusal>>, u64)>,
+    ) {
         let mut queue: VecDeque<Out> = out.into();
         let mut replied = None;
         while let Some(out) = queue.pop_front() {
@@ -847,8 +844,25 @@ impl<'a> Driver<'a> {
                         let _ = waiter.send(false);
                     }
                 }
+                // The helper acted on an answer: only now is the replier told, and
+                // the call leaves the other windows as answered.
+                Out::Delivered(id) => {
+                    if let Some(tx) = self.delivering.remove(&id) {
+                        let _ = tx.send(Ok(()));
+                    }
+                    self.broker.hub.withdraw(
+                        self.host,
+                        self.task,
+                        ApprovalId { run: self.run, id },
+                        Why::Answered,
+                    );
+                }
                 Out::Probe(_) => {}
                 Out::Close(why) => {
+                    // An answer queued and not confirmed went with the link.
+                    for (_, tx) in self.delivering.drain() {
+                        let _ = tx.send(Err(ReplyRefusal::NotLive));
+                    }
                     self.closed = Some(why);
                 }
             }
@@ -862,11 +876,19 @@ impl<'a> Driver<'a> {
                 result
             }
         });
-        if let (Some(result), Some(tx)) = (result, reply.take()) {
-            let _ = tx.send(result);
+        if let (Some(result), Some((tx, id))) = (result, reply.take()) {
+            match result {
+                // Written to the channel, not yet known to have reached the
+                // helper: the replier waits for its record of the call.
+                Ok(()) => {
+                    self.delivering.insert(id, tx);
+                }
+                Err(refusal) => {
+                    let _ = tx.send(Err(refusal));
+                }
+            }
         }
         self.publish(core);
-        result.map(|result| result.is_ok())
     }
 
     /// Shows the run to the launcher as live only while the broker holds the

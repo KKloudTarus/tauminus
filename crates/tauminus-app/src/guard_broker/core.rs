@@ -52,6 +52,8 @@ pub const APPLIED: u64 = 5_000;
 pub const HOLD: u64 = 305_000;
 /// A `register` waits this long for its answer.
 pub const REGISTER: u64 = 5_000;
+/// Answers kept while their finished records are awaited, at most.
+const MAX_ANSWERED: usize = 256;
 /// The broker's limit of registered agents.
 pub const MAX_AGENTS: usize = 256;
 
@@ -331,6 +333,9 @@ pub enum Out {
     RegisterRefused(Key),
     /// The agent's `SessionStart` hook reached the broker.
     Probe(Key),
+    /// The helper finished the call `id` it was answered: the first sign, after
+    /// the answer was written, that it acted on it.
+    Delivered(u64),
     /// The run is over: nothing follows.
     Close(Close),
 }
@@ -363,6 +368,8 @@ pub struct Core {
     next_beat: u64,
     beat_seq: u64,
     held: HeldTable,
+    /// Calls answered whose finished record has not come back.
+    answered: BTreeSet<u64>,
     /// The typed name an Allow needs under the policy last written.
     confirm: Option<String>,
     registered: BTreeSet<Key>,
@@ -391,6 +398,7 @@ impl Core {
             next_beat: now + HEARTBEAT_EVERY,
             beat_seq: 0,
             held: HeldTable::new(),
+            answered: BTreeSet::new(),
             confirm: first.confirm_name.clone(),
             registered: BTreeSet::new(),
             registering: Vec::new(),
@@ -530,6 +538,7 @@ impl Core {
             out.push(Out::RegisterRefused(agent));
         }
         self.registered.clear();
+        self.answered.clear();
         self.pending_since = None;
         out.push(Out::Close(why));
     }
@@ -626,6 +635,10 @@ impl Core {
             return;
         }
         self.held.remove(id);
+        self.answered.insert(id);
+        if self.answered.len() > MAX_ANSWERED {
+            self.answered.pop_first();
+        }
         out.push(Out::Write(ToBroker::Answer {
             id,
             revision,
@@ -745,9 +758,16 @@ impl Core {
                 }
             }
             FromBroker::Error { code } => self.close(Close::Broker(known_code(&code)), out),
-            // Records for the sealed event of `M6-09`: checked by the parser,
+            // The helper's record of a finished call. For a call this side
+            // answered it says the helper acted on the answer.
+            FromBroker::Call { call, .. } => {
+                if self.answered.remove(&call.id.0) {
+                    out.push(Out::Delivered(call.id.0));
+                }
+            }
+            // Denials the broker spooled, for `M6-09`: checked by the parser,
             // used by nothing here.
-            FromBroker::Call { .. } | FromBroker::Spooled { .. } => {}
+            FromBroker::Spooled { .. } => {}
         }
     }
 
