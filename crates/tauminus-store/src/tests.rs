@@ -81,7 +81,7 @@ async fn host_order_survives_reopening_a_version_14_store() {
     ));
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(json["hostOrder"], serde_json::json!(["b", "a"]));
     let reopened = dir.store().load().await.unwrap();
     assert_eq!(reopened, inventory);
@@ -188,7 +188,7 @@ async fn forwarding_rules_load_back_and_the_file_is_written_at_the_current_versi
     };
     let mut inventory = rich();
     store.save(&inventory).await.unwrap();
-    assert_eq!(version(), 17);
+    assert_eq!(version(), u64::from(crate::format::VERSION));
     let mut host = inventory
         .host(&HostId::parse("db1").unwrap())
         .unwrap()
@@ -229,7 +229,7 @@ async fn forwarding_rules_load_back_and_the_file_is_written_at_the_current_versi
     ];
     inventory.put_host(host).unwrap();
     store.save(&inventory).await.unwrap();
-    assert_eq!(version(), 17);
+    assert_eq!(version(), u64::from(crate::format::VERSION));
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -251,7 +251,7 @@ async fn startup_snippets_load_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -270,7 +270,7 @@ async fn an_encoding_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert!(String::from_utf8_lossy(&bytes).contains("\"encoding\": \"EUC-JP\""));
     assert_eq!(store.load().await.unwrap(), inventory);
 }
@@ -291,7 +291,7 @@ async fn an_encoding_set_on_a_group_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -310,7 +310,7 @@ async fn a_telnet_host_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -538,7 +538,7 @@ async fn an_older_file_with_tmux_settings_loads_drops_them_and_reports_once() {
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(!saved.contains("tmux"), "{saved}");
     let json: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), loaded);
     assert_eq!(store.store.take_tmux_notice(), Vec::<TmuxLeftover>::new());
 }
@@ -589,7 +589,7 @@ async fn a_stale_writer_never_replaces_the_newer_report_beside_the_file() {
     let stale = dir.store();
     let stale_inventory = stale.load().await.unwrap();
     // Another process saw a newer legacy file and saved: its report goes
-    // beside the file with version 17.
+    // beside the file with the current version.
     std::fs::write(&path, old_file(16, "{}", r#"{"tmux": "newer"}"#)).unwrap();
     let newer = dir.store();
     let newer_inventory = newer.load().await.unwrap();
@@ -777,9 +777,9 @@ async fn every_combination_of_dropped_settings_loads_as_the_file_without_them() 
 
 #[test]
 fn a_file_of_a_newer_version_is_still_refused() {
-    let bytes = old_file(18, "{}", "{}");
+    let bytes = old_file(19, "{}", "{}");
     let error = format::from_json_reporting(bytes.as_bytes()).err().unwrap();
-    assert!(error.contains("version 18"), "{error}");
+    assert!(error.contains("version 19"), "{error}");
 }
 
 #[tokio::test]
@@ -801,7 +801,7 @@ async fn highlight_sets_load_back_in_order_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -822,7 +822,7 @@ async fn a_file_with_the_retired_leave_loads_and_saves_at_the_current_version_wi
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("aiOutput"), "{text}");
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), loaded);
 }
 
@@ -838,7 +838,7 @@ async fn a_host_s_origin_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), inventory);
     // A file whose origin is not one is refused, not read without it.
     let text = std::fs::read_to_string(dir.0.join("hosts.json"))
@@ -863,7 +863,7 @@ async fn an_identity_agent_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), inventory);
     // `none` and `SSH_AUTH_SOCK` keep their meaning.
     for agent in [IdentityAgent::None, IdentityAgent::Environment] {
@@ -892,7 +892,7 @@ async fn policy_revisions_load_back_and_only_past_the_first_are_written() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     let written: Vec<_> = json["hosts"]
         .as_array()
         .unwrap()
@@ -1054,7 +1054,7 @@ async fn a_file_without_policy_revisions_loads_at_the_first() {
     store.save(&inventory).await.unwrap();
     let text = std::fs::read_to_string(dir.0.join("hosts.json")).unwrap();
     assert!(!text.contains("policyRevision"), "{text}");
-    assert!(text.contains("\"version\": 17"), "{text}");
+    assert!(text.contains("\"version\": 18"), "{text}");
 }
 
 #[tokio::test]
@@ -1070,7 +1070,7 @@ async fn a_damaged_or_newer_file_is_reported_and_kept() {
     let path = dir.0.join("hosts.json");
     for (label, contents) in [
         ("not json", "{ hosts: ".to_owned()),
-        ("newer", r#"{"version": 18, "hosts": []}"#.to_owned()),
+        ("newer", r#"{"version": 19, "hosts": []}"#.to_owned()),
         (
             "highlight set id",
             r#"{"version": 8, "hosts": [{"id": "a", "label": "a", "address": "a", "settings": {"triggers": ["no spaces"]}}]}"#.to_owned(),
@@ -1548,7 +1548,7 @@ async fn a_mosh_host_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -1640,7 +1640,7 @@ async fn a_file_of_the_previous_version_loads_with_no_project_and_saves_at_the_n
     assert_eq!(host.forwards, vec![rule_with_project(None)]);
     store.save(&loaded).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 17);
+    assert_eq!(json["version"], crate::format::VERSION);
     assert_eq!(store.load().await.unwrap(), loaded);
 }
 
@@ -1710,7 +1710,7 @@ async fn a_file_one_version_newer_than_the_build_is_refused_and_left_as_it_is() 
     let dir = Dir::new();
     std::fs::create_dir_all(&dir.0).unwrap();
     let path = dir.0.join("hosts.json");
-    let contents = r#"{"version": 18, "hosts": [{"id": "a", "label": "a", "address": "a", "forwards": [{"id": "pg", "label": "pg", "kind": "dynamic", "bind": "loopback", "port": 1080, "project": "web-app"}]}]}"#;
+    let contents = r#"{"version": 19, "hosts": [{"id": "a", "label": "a", "address": "a", "forwards": [{"id": "pg", "label": "pg", "kind": "dynamic", "bind": "loopback", "port": 1080, "project": "web-app"}]}]}"#;
     std::fs::write(&path, contents).unwrap();
     let result = dir.store().load().await;
     let Err(StoreError::Corrupt(message)) = result else {
@@ -2147,4 +2147,27 @@ mod project_file {
         let store = JsonProjectStore::new(path);
         assert!(matches!(store.load().await, Err(StoreError::Corrupt(_))));
     }
+}
+
+#[tokio::test]
+async fn version_17_host_metadata_defaults_and_version_18_round_trips() {
+    let dir = Dir::new();
+    let file = dir.0.join("hosts.json");
+    std::fs::write(
+        &file,
+        r#"{"version":17,"hosts":[{"id":"h1","label":"Demo","address":"example.test"}]}"#,
+    )
+    .unwrap();
+    let store = dir.store();
+    let mut inventory = store.load().await.unwrap();
+    let id = HostId::parse("h1").unwrap();
+    let mut host = inventory.host(&id).unwrap().clone();
+    assert!(host.notes.is_empty() && !host.favourite);
+    host.notes = "line one\n二".into();
+    host.favourite = true;
+    inventory.put_host(host).unwrap();
+    store.save(&inventory).await.unwrap();
+    assert_eq!(store.load().await.unwrap(), inventory);
+    let wire = crate::interchange::hosts_to_json(&inventory).unwrap();
+    assert_eq!(crate::interchange::hosts_version(&wire), Some(18));
 }

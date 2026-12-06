@@ -384,6 +384,8 @@ pub struct Host {
     /// What outside this app the host stands for, so a later import finds
     /// it again: a cloud instance (ADR 0032). The view never sets it.
     pub origin: Option<Origin>,
+    pub notes: String,
+    pub favourite: bool,
     pub group: Option<GroupId>,
     /// Sorted and without repeats; see [`Host::set_tags`].
     tags: Vec<Tag>,
@@ -403,6 +405,8 @@ impl Host {
             label,
             address,
             origin: None,
+            notes: String::new(),
+            favourite: false,
             group: None,
             tags: Vec::new(),
             settings: Settings::default(),
@@ -667,6 +671,15 @@ impl Inventory {
             return Err(HostsError::TooMany);
         }
         self.hosts.insert(host.id.clone(), host);
+        Ok(())
+    }
+
+    /// Changes only this host's favourite flag. An unknown host stays absent.
+    pub fn set_favourite(&mut self, id: &HostId, favourite: bool) -> Result<(), HostsError> {
+        self.hosts
+            .get_mut(id)
+            .ok_or_else(|| HostsError::NoSuchHost(id.clone()))?
+            .favourite = favourite;
         Ok(())
     }
 

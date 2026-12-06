@@ -116,6 +116,7 @@
     "allow-serial-ports",
     "allow-serial-open",
     "allow-host-save",
+    "allow-host-set-favourite",
     "allow-host-duplicate",
     "allow-host-move",
     "allow-host-delete",
