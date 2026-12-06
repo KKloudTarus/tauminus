@@ -792,7 +792,11 @@ function ConnectionStep({
         </div>
       )}
       {busy && <output className="mb-3 block text-xs text-muted">{busy}</output>}
-      <Field label="Quick connect" hint="user@host[:port] fills the form below">
+      <Field
+        label="Quick connect"
+        error={shown("quick")}
+        hint="user@host[:port] fills the form below"
+      >
         {(control) => (
           <TextInput
             {...control}
@@ -802,6 +806,7 @@ function ConnectionStep({
             spellCheck={false}
             autoComplete="off"
             placeholder="vinh@build-01.internal:22"
+            onBlur={touch("quick")}
             value={form.quick}
             onChange={(e) => {
               const quick = e.target.value;

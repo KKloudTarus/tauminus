@@ -952,6 +952,10 @@ pub(crate) async fn host_test(
             tauminus_app::LoginError::Vault(error) => error.into(),
             other => invalid(other),
         })?;
+    let revisions = gate.sign_in_changes(&login.host, login.identity.as_ref());
+    let login = login.with_sign_in_sources(revisions);
+    gate.check_with(book, &login.host, login.identity.as_ref())
+        .await?;
     let replace = replace.map(|r| tauminus_app::ports::KeyReplacement {
         host: r.host,
         port: r.port,

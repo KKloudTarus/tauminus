@@ -18,7 +18,7 @@ export const commands = {
 	 *  `shell` is the path of a shell [`local_shells`] lists, for this session
 	 *  only; absent, the default shell. Any other path is refused.
 	 */
-	sessionOpen: (project: string, size: GridSize, shell: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, onOutput, onExit })),
+	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
 	/**
 	 *  The shells a new terminal on This computer may start, the default
 	 *  first: the known shells found on `PATH` until the inventory lists them
@@ -28,6 +28,11 @@ export const commands = {
 	preflightRun: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("preflight_run", { hostId })),
 	inventoryGet: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
 	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
+	/**
+	 *  Space IDs from the Core layout of one restored project's host. No window,
+	 *  no usable connection or an unreadable listing leaves existence unconfirmed.
+	 */
+	inventoryHerdrSpaces: (hostId: string) => typedError<string[] | null, CommandError>(__TAURI_INVOKE("inventory_herdr_spaces", { hostId })),
 	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
 	inventorySetMapping: (hostId: string, key: SessionKeyView, projectId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("inventory_set_mapping", { hostId, key, projectId })),
 	hostDefaultShellSet: (hostId: string | null, path: string) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("host_default_shell_set", { hostId, path })),
@@ -305,6 +310,14 @@ export const commands = {
 	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
+	/**  Named snapshots, including previously imported workspaces, in saved order. */
+	workspaceNamedList: () => typedError<NamedWorkspaceView[], CommandError>(__TAURI_INVOKE("workspace_named_list")),
+	/**  Saves this layout as a new named snapshot. */
+	workspaceNamedSave: (name: string, workspace: WorkspaceSpec) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_save", { name, workspace })),
+	/**  Reads a snapshot with fresh tab IDs for the active workspace. */
+	workspaceNamedLoad: (id: string) => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_named_load", { id })),
+	/**  Deletes a named snapshot by ID. */
+	workspaceNamedDelete: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_delete", { id })),
 	/**
 	 *  Keeps `workspace` as the current one. It is checked now and written
 	 *  within half a second; a newer save replaces one not written yet.
@@ -360,6 +373,8 @@ export const commands = {
 	recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
 	/**  Puts a project first among the recent ones. Home is not kept. */
 	recentProjectNote: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
+	/**  Removes a project from the device's recent list. */
+	recentProjectForget: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_forget", { project })),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**
@@ -513,7 +528,7 @@ export const commands = {
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A
@@ -1239,7 +1254,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent";
+"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -1623,10 +1638,11 @@ export type GuardVerdict = {
 	class: GuardClass,
 };
 
-/**
- *  A Herdr terminal's name, and the space its label names.
- */
-export type HerdrOriginView = { session: string; space: string | null }
+/**  A Herdr terminal's name, and the space its label names. */
+export type HerdrOriginView = {
+	session: string,
+	space: string | null,
+};
 
 export type HistoryHitSpec = {
 	/**  Pass to `history_output` for the full output. */
@@ -2138,6 +2154,11 @@ export type LoginIdentityView = {
 
 export type MetadataReasonSpec = "tooLarge" | "binary" | "privateKey" | "notRegularFile";
 
+export type NamedWorkspaceView = {
+	id: string,
+	name: string,
+};
+
 /**
  *  Which notice a dismissal is for: the identity and generation of the reply
  *  whose words were on screen.
@@ -2200,7 +2221,7 @@ export type PaneDirectoryView = {
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec } | 
+export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.
@@ -2483,6 +2504,9 @@ export type ReportView = {
 	repairs: string[],
 	notices: string[],
 };
+
+/**  The working directory a restored pane must enter on its own shell channel. */
+export type RestoredSshFolder = { kind: "project" } | { kind: "path"; path: string };
 
 /**  What a resume of a paused or failed transfer would do. */
 export type ResumeSpec = 

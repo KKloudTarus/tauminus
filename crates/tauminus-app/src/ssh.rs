@@ -57,14 +57,21 @@ impl SshSessions {
         prompter: Arc<dyn Prompter>,
         replace: Option<&KeyReplacement>,
     ) -> Result<(), ConnectError> {
-        self.connector
-            .probe(
-                &login.target,
-                prompter,
-                Arc::clone(&login.credentials),
-                replace,
-            )
-            .await
+        let probe = self.connector.probe(
+            &login.target,
+            prompter,
+            Arc::clone(&login.credentials),
+            replace,
+        );
+        let mut probe = std::pin::pin!(probe);
+        tokio::select! {
+            biased;
+            () = login.sign_in_changed() => Err(ConnectError::LoginChanged),
+            result = std::future::poll_fn(|cx| {
+                let _authorized = login.sign_in_guards()?;
+                probe.as_mut().poll(cx)
+            }) => result,
+        }
     }
 
     /// Runs a one-off script on `target`, such as adding a key to
@@ -239,6 +246,32 @@ mod tests {
         fn closed(&self) -> BoxFuture<'_, ()> {
             Box::pin(std::future::pending())
         }
+    }
+
+    #[tokio::test]
+    async fn a_probe_waiting_for_sign_in_stops_if_approval_changes() {
+        let (started, mut attempts) = mpsc::unbounded_channel();
+        let ssh = SshSessions::new(
+            Arc::new(Shells(Some(started))),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+        );
+        let (revision, current) = tokio::sync::watch::channel(0);
+        let saved = login("db", "db.example").with_sign_in_sources([current]);
+        let probe = ssh.probe(&saved, prompter(), None);
+        tokio::pin!(probe);
+        let finish = tokio::select! {
+            result = &mut probe => panic!("probe completed before approval changed: {result:?}"),
+            seen = attempts.recv() => seen.unwrap(),
+        };
+        revision.send(1).unwrap();
+        assert!(matches!(probe.await, Err(ConnectError::LoginChanged)));
+        assert!(finish.send(Ok(())).is_err());
+        let unstable = login("db", "db.example").with_sign_in_sources([revision.subscribe()]);
+        assert!(matches!(
+            ssh.probe(&unstable, prompter(), None).await,
+            Err(ConnectError::LoginChanged)
+        ));
+        assert!(attempts.try_recv().is_err());
     }
 
     #[tokio::test]

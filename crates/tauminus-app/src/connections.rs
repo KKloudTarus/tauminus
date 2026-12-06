@@ -99,7 +99,7 @@ impl Login {
         self
     }
 
-    fn sign_in_guards(&self) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
+    pub(crate) fn sign_in_guards(&self) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
         sign_in_guards(&self.sign_in_sources)
     }
 

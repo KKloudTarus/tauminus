@@ -70,6 +70,7 @@ export interface HostForm {
 
 /** A field that can be wrong, so its message shows at it (4.4-R4). */
 export type FormField =
+  | "quick"
   | "name"
   | "host"
   | "port"
@@ -408,6 +409,10 @@ export function validate(
   } = {},
 ): FieldErrors {
   const errors: FieldErrors = {};
+  if (form.quick.trim()) {
+    const quick = parseDestination(form.quick, 0);
+    if (!quick.ok) errors.quick = quick.error;
+  }
   const draft = toInput(form, context.saved);
   if (form.name.trim() === "") errors.name = "Enter a name for this host";
   const host = hostProblem(form.host);
