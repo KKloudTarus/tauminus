@@ -339,6 +339,9 @@ impl GuardBroker {
         .map_err(|_| ReplyError::Busy)?;
         match timeout_at(deadline, &mut answer).await {
             Ok(Ok(result)) => return result.map_err(ReplyError::from),
+            // The task ended without an answer: stopped, or replaced by
+            // another. An answer it wrote went to the helper all the same.
+            Ok(Err(_)) if claim.written() => return Err(ReplyError::Unconfirmed),
             Ok(Err(_)) => return Err(ReplyError::Busy),
             Err(_) => {}
         }

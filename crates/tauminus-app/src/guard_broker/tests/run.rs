@@ -1460,6 +1460,27 @@ async fn an_answer_the_helper_never_confirms_is_reported_unconfirmed_and_leaves_
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_answer_written_before_the_broker_stopped_is_unconfirmed_and_never_busy() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    assert_eq!(peer.recv().await["type"], "answer");
+    // The host's broker is stopped before the helper's record comes: the
+    // task ends and drops the replier's answer.
+    assert!(rig.broker.stop(&host(), Some(1)));
+    assert_eq!(
+        task.await.unwrap(),
+        Err(ReplyError::Unconfirmed),
+        "Busy says nothing was sent, and the Allow was"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_answer_written_late_is_settled_within_the_wait_of_its_replier() {
     let rig = rig();
     let mut stream = rig.broker.subscribe();
