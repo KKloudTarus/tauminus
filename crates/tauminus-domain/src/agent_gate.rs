@@ -44,6 +44,9 @@ pub enum Refusal {
     Changed,
     /// The transport failed the first write: nothing reached the terminal.
     Failed,
+    /// The session's output ends on a login password prompt
+    /// ([`crate::password_prompt`]): the input would be typed as a password.
+    LoginPrompt,
     /// Only the agent or its pane reported the status.
     Advisory,
     /// Only screen rules gave the status.
@@ -62,6 +65,7 @@ impl Refusal {
             Self::Gone => "the terminal session is no longer open",
             Self::Changed => "status changed since confirmation",
             Self::Failed => "the terminal did not accept the input",
+            Self::LoginPrompt => "the terminal is asking for a login password",
             Self::Advisory => "the agent reports its own status; type in this pane",
             Self::Inferred => "the agent's status is read from its screen only",
         }

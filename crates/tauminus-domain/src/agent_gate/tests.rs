@@ -129,6 +129,7 @@ fn unknown_starting_stale_and_inferred_have_distinct_reasons() {
         Refusal::Gone,
         Refusal::Changed,
         Refusal::Failed,
+        Refusal::LoginPrompt,
     ]
     .map(Refusal::reason);
     for (i, a) in reasons.iter().enumerate() {

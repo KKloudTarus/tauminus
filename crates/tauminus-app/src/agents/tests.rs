@@ -1246,6 +1246,58 @@ async fn a_write_its_transport_cannot_take_at_once_is_busy_and_never_sent_later(
     assert!(!delivery.begin());
 }
 
+/// Waits until the session's kept output ends with `text`.
+async fn shown(world: &World, id: SessionId, text: &[u8]) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !world.sessions.tail(id).unwrap().0.ends_with(text) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the output reached the session tail");
+}
+
+#[tokio::test]
+async fn a_login_prompt_that_arrives_before_the_writer_decides_refuses_the_write() {
+    let world = world();
+    let (id, output, mut receiver) = gate_stream_with_input(&world, false);
+    let (result, ()) = tokio::join!(world.agents.write_input(id, "ls\r".into(), None), async {
+        // The caller decided and the write is admitted; the prompt comes
+        // in while it is on its way to the writer.
+        let message = receiver.recv().await.unwrap();
+        let prompt = b"$ sudo -v\r\n[sudo] password for ops: ";
+        output
+            .send(TerminalEvent::Output(prompt.to_vec()))
+            .await
+            .unwrap();
+        shown(&world, id, prompt).await;
+        assert!(message.at_writer().is_none(), "nothing is written");
+    });
+    assert_eq!(
+        result.unwrap().unwrap_err().skip.refusal,
+        Refusal::LoginPrompt
+    );
+}
+
+#[tokio::test]
+async fn output_that_asks_for_no_login_lets_the_write_out() {
+    let world = world();
+    let (id, output, mut receiver) = gate_stream_with_input(&world, false);
+    let (result, ()) = tokio::join!(world.agents.write_input(id, "ls\r".into(), None), async {
+        let message = receiver.recv().await.unwrap();
+        let line = b"$ echo password for ops:\r\npassword for ops:\r\n$ ";
+        output
+            .send(TerminalEvent::Output(line.to_vec()))
+            .await
+            .unwrap();
+        shown(&world, id, line).await;
+        let (_, delivery) = message.at_writer().expect("the write goes out");
+        // Dropped after its first write: reported sent.
+        drop(delivery);
+    });
+    assert_eq!(result.unwrap(), Ok(()));
+}
+
 #[tokio::test]
 async fn a_write_that_reaches_its_writer_late_is_busy() {
     tokio::time::pause();

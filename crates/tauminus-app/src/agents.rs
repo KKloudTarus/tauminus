@@ -109,6 +109,7 @@ use tauminus_domain::agent_status::{
 };
 use tauminus_domain::{
     AgentRef, HostId, HostRef, LaunchPane, ProjectId, SessionId, SessionKey, TerminalSize,
+    password_prompt,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -2062,6 +2063,17 @@ impl AgentSessions {
                     };
                     if let Err(refusal) = result {
                         decide(Err(refusal));
+                        return false;
+                    }
+                    // The caller checked its view of the screen before the
+                    // call; a login prompt that arrived since is in this tail
+                    // first, as output is kept before the view gets it.
+                    if agents
+                        .sessions
+                        .tail(id)
+                        .is_ok_and(|(tail, _)| password_prompt(&tail).is_some())
+                    {
+                        decide(Err(refused(None, Refusal::LoginPrompt)));
                         return false;
                     }
                     // Checked after the prompt, so a changed prompt is named.
