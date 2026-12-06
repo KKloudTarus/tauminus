@@ -208,12 +208,24 @@ fn read_loop(
 trait Line {
     /// Bytes written and not sent yet: a held line keeps them.
     fn queued(&self) -> std::io::Result<u32>;
+    /// Whether the device lets the line send now, before anything is queued:
+    /// under RTS/CTS, whether CTS is up. Under XON/XOFF no signal says it,
+    /// so never; the gate refuses those sessions before they get here.
+    fn clear(&mut self) -> std::io::Result<bool>;
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize>;
 }
 
 impl Line for Box<dyn serialport::SerialPort> {
     fn queued(&self) -> std::io::Result<u32> {
         Ok(self.bytes_to_write()?)
+    }
+
+    fn clear(&mut self) -> std::io::Result<bool> {
+        Ok(match self.flow_control()? {
+            serialport::FlowControl::None => true,
+            serialport::FlowControl::Hardware => self.read_clear_to_send()?,
+            serialport::FlowControl::Software => false,
+        })
     }
 
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -246,9 +258,10 @@ fn write_loop<L: Line>(
                 continue;
             }
             // Decided as the line takes the first bytes. A line still
-            // holding earlier bytes (XOFF, or CTS low), or taking none now,
-            // makes the write busy: it is refused, never kept to go out
-            // once the line frees, into whatever prompt shows by then.
+            // holding earlier bytes, a device holding the line (CTS low), or
+            // a line taking none now makes the write busy: it is refused,
+            // never kept to go out once the line frees, into whatever
+            // prompt shows by then.
             let first = delivery.poll_start(
                 || first_write(&mut port, rest),
                 |written| matches!(written, Ok(n) if *n > 0),
@@ -269,10 +282,11 @@ fn write_loop<L: Line>(
     }
 }
 
-/// One write, only if the line holds nothing written before.
+/// One write, only if the line holds nothing written before and the device
+/// lets it send.
 fn first_write<L: Line>(port: &mut L, bytes: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
     use std::task::Poll;
-    if !matches!(port.queued(), Ok(0)) {
+    if !matches!(port.queued(), Ok(0)) || !matches!(port.clear(), Ok(true)) {
         return Poll::Pending;
     }
     match port.write(bytes) {
@@ -378,10 +392,12 @@ mod tests {
 
     use super::{Line, is_com_name, write_loop};
 
-    /// A line that holds `queued` earlier bytes, or times out every write.
+    /// A line that holds `queued` earlier bytes, is held by its device
+    /// (`paused`), or times out every write.
     #[derive(Default)]
     struct FakeLine {
         queued: u32,
+        paused: bool,
         timed_out: bool,
         sent: std::sync::Arc<Mutex<Vec<u8>>>,
     }
@@ -389,6 +405,10 @@ mod tests {
     impl Line for FakeLine {
         fn queued(&self) -> std::io::Result<u32> {
             Ok(self.queued)
+        }
+
+        fn clear(&mut self) -> std::io::Result<bool> {
+            Ok(!self.paused)
         }
 
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -437,6 +457,21 @@ mod tests {
         let (outcome, sent) = write_one(
             FakeLine {
                 timed_out: true,
+                ..FakeLine::default()
+            },
+            true,
+        );
+        assert_eq!(outcome, Some(TestOutcome::Busy));
+        assert_eq!(sent, b"");
+    }
+
+    #[test]
+    fn a_device_holding_an_empty_line_makes_the_write_busy() {
+        // CTS low with nothing queued: the bytes would wait in the driver
+        // for whatever prompt shows when the device lets the line go.
+        let (outcome, sent) = write_one(
+            FakeLine {
+                paused: true,
                 ..FakeLine::default()
             },
             true,

@@ -2125,6 +2125,9 @@ impl AgentSessions {
             })
         };
         let meta = self.sessions.meta(id).map_err(|_| hard(Refusal::Gone))?;
+        if meta.software_flow {
+            return Err(hard(Refusal::SoftwareFlow));
+        }
         let key = book.current_stream_key(id);
         let Some(key) = key else {
             return if confirmed.is_some() {

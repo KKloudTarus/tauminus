@@ -957,6 +957,23 @@ fn gate_stream_with_input(
     mpsc::Sender<TerminalEvent>,
     mpsc::Receiver<crate::ports::TerminalInput>,
 ) {
+    gate_stream_of(
+        world,
+        SessionMeta {
+            agent,
+            ..SessionMeta::of(SessionKind::Ssh)
+        },
+    )
+}
+
+fn gate_stream_of(
+    world: &World,
+    meta: SessionMeta,
+) -> (
+    SessionId,
+    mpsc::Sender<TerminalEvent>,
+    mpsc::Receiver<crate::ports::TerminalInput>,
+) {
     struct Quiet;
     impl OutputSink for Quiet {
         fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
@@ -974,10 +991,6 @@ fn gate_stream_with_input(
         input,
         events,
         terminator: Box::new(Nothing),
-    };
-    let meta = SessionMeta {
-        agent,
-        ..SessionMeta::of(SessionKind::Ssh)
     };
     let id = world
         .sessions
@@ -1294,6 +1307,36 @@ async fn a_secret_prompt_that_arrives_before_the_writer_decides_refuses_the_writ
             String::from_utf8_lossy(prompt)
         );
     }
+}
+
+#[tokio::test]
+async fn a_serial_line_under_xon_xoff_takes_no_automatic_input() {
+    // The device can send XOFF with nothing queued and show a sign-in
+    // prompt before XON: a write taken then would land there.
+    let world = world();
+    let (paced, _keep, mut input) = gate_stream_of(
+        &world,
+        SessionMeta {
+            software_flow: true,
+            ..SessionMeta::of(SessionKind::Serial)
+        },
+    );
+    let (plain, _plain_keep, _plain_input) =
+        gate_stream_of(&world, SessionMeta::of(SessionKind::Serial));
+    let gated = world.agents.gate(&[paced, plain]);
+    assert_eq!(gated.allowed, [plain]);
+    assert_eq!(
+        gated.skipped.iter().map(|s| s.refusal).collect::<Vec<_>>(),
+        [Refusal::SoftwareFlow]
+    );
+    let refused = world
+        .agents
+        .write_input(paced, "ls\r".into(), None)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::SoftwareFlow);
+    assert!(input.try_recv().is_err(), "nothing reached the writer");
 }
 
 #[tokio::test]

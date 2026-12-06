@@ -130,6 +130,7 @@ fn unknown_starting_stale_and_inferred_have_distinct_reasons() {
         Refusal::Changed,
         Refusal::Failed,
         Refusal::SecretPrompt,
+        Refusal::SoftwareFlow,
     ]
     .map(Refusal::reason);
     for (i, a) in reasons.iter().enumerate() {

@@ -207,6 +207,7 @@ impl World {
             transfers: false,
             agent: false,
             tmux_client: false,
+            software_flow: false,
         }
     }
 }

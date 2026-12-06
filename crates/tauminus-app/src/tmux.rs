@@ -1002,6 +1002,7 @@ impl TmuxSessions {
                 transfers: false,
                 agent: control.agent || tagged,
                 tmux_client: false,
+                software_flow: false,
             },
         );
         // The sink is installed: the reader finds the pane through the map, and

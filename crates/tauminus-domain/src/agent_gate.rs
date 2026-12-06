@@ -47,6 +47,9 @@ pub enum Refusal {
     /// The session's output ends on a prompt for a password or another
     /// secret ([`crate::secret_prompt`]): the input would be typed as one.
     SecretPrompt,
+    /// A serial line under XON/XOFF: the device can hold a write it took
+    /// until a later prompt shows, and nothing here can see that.
+    SoftwareFlow,
     /// Only the agent or its pane reported the status.
     Advisory,
     /// Only screen rules gave the status.
@@ -66,6 +69,9 @@ impl Refusal {
             Self::Changed => "status changed since confirmation",
             Self::Failed => "the terminal did not accept the input",
             Self::SecretPrompt => "the terminal is asking for a password or another secret",
+            Self::SoftwareFlow => {
+                "the serial line uses XON/XOFF flow control, which can hold input for a later prompt"
+            }
             Self::Advisory => "the agent reports its own status; type in this pane",
             Self::Inferred => "the agent's status is read from its screen only",
         }
