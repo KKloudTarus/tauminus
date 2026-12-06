@@ -140,10 +140,21 @@ pub enum Event {
     UploadFailed,
     Target(TargetFile),
     Exec(ExecVerdict),
-    Published(bool),
+    Published(Published),
     /// The partial was removed (`true`) or could not be.
     Discarded(bool),
     Final(ExecVerdict),
+}
+
+/// How publishing the partial file came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Published {
+    Done,
+    /// It failed. `left`: the adapter's own cleanup failed too, so the staged
+    /// file may remain at its path.
+    Failed {
+        left: bool,
+    },
 }
 
 /// What `lstat` of the target file found.
@@ -398,14 +409,23 @@ impl Install {
                     self.discard_then(InstallOutcome::Unsafe)
                 }
             },
-            (Stage::Publishing, Event::Published(true)) => {
+            (Stage::Publishing, Event::Published(Published::Done)) => {
                 self.stage = Stage::Finishing;
                 Step::Final
             }
-            (Stage::Publishing, Event::Published(false)) => {
+            (Stage::Publishing, Event::Published(Published::Failed { left })) => {
                 // A failed publish removes the staged file itself and leaves
-                // the target untouched (`ProjectStage::publish_*`).
-                self.end(InstallOutcome::Failed(FailedAt::Rename))
+                // the target untouched (`ProjectStage::publish_*`), unless that
+                // removal failed too: then the file is named.
+                let failed = InstallOutcome::Failed(FailedAt::Rename);
+                self.end(if left {
+                    InstallOutcome::Left {
+                        path: self.plan.partial.clone(),
+                        cause: Box::new(failed),
+                    }
+                } else {
+                    failed
+                })
             }
             (Stage::Discarding(outcome), Event::Discarded(true)) => self.end(*outcome),
             (Stage::Discarding(outcome), Event::Discarded(false)) => {
@@ -1122,12 +1142,12 @@ impl HelperInstaller {
         seen: &Seen,
         stage: &mut Option<Box<dyn ProjectStage>>,
         replace: bool,
-    ) -> bool {
+    ) -> Published {
         let Some(held) = stage.take() else {
-            return false;
+            return Published::Failed { left: false };
         };
         let to = seen.plan.path.as_str();
-        if replace {
+        let result = if replace {
             held.publish_replace(
                 to,
                 PublishTarget {
@@ -1136,9 +1156,16 @@ impl HelperInstaller {
                 },
             )
             .await
-            .is_ok()
         } else {
-            held.publish_no_replace(to).await.is_ok()
+            held.publish_no_replace(to).await
+        };
+        match result {
+            Ok(()) => Published::Done,
+            Err(error) => Published::Failed {
+                // The adapter says in its error when it could not remove the
+                // staged file, and where it is.
+                left: error.to_string().contains(crate::ports::STAGE_MAY_REMAIN),
+            },
         }
     }
 }

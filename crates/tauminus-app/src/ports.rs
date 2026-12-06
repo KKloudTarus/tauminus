@@ -2318,6 +2318,12 @@ pub struct FsStat {
     pub hard_links: Option<u64>,
 }
 
+/// What a failed publish or save says when its own cleanup failed too: the
+/// staged file stays on the host. A caller that must tell the user whether the
+/// file was removed looks for it in the error text, since that is all the port
+/// carries; the adapters build the text with this prefix.
+pub const STAGE_MAY_REMAIN: &str = "staged file may remain at";
+
 /// Distinct errors returned by [`ProjectFs`] and [`HostFs`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FsError {

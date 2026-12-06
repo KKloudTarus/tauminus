@@ -8,7 +8,8 @@
 use std::collections::BTreeSet;
 
 use crate::guard_broker::install::{
-    Event, ExecVerdict, Install, InstallOutcome, Origin, Plan, Rejected, Step, TargetFile,
+    Event, ExecVerdict, Install, InstallOutcome, Origin, Plan, Published, Rejected, Step,
+    TargetFile,
 };
 use tauminus_domain::HostId;
 
@@ -51,8 +52,9 @@ fn events() -> Vec<Event> {
         Event::Exec(ExecVerdict::Ok),
         Event::Exec(ExecVerdict::NoExec),
         Event::Exec(ExecVerdict::Bad),
-        Event::Published(true),
-        Event::Published(false),
+        Event::Published(Published::Done),
+        Event::Published(Published::Failed { left: false }),
+        Event::Published(Published::Failed { left: true }),
         Event::Swept,
         Event::Discarded(true),
         Event::Discarded(false),
@@ -209,7 +211,11 @@ fn every_complete_install_ends_with_a_known_outcome_and_no_partial_file() {
                 Event::Exec(ExecVerdict::NoExec),
                 Event::Exec(ExecVerdict::Bad),
             ],
-            Step::Publish { .. } => vec![Event::Published(true), Event::Published(false)],
+            Step::Publish { .. } => vec![
+                Event::Published(Published::Done),
+                Event::Published(Published::Failed { left: false }),
+                Event::Published(Published::Failed { left: true }),
+            ],
             Step::Sweep => vec![Event::Swept],
             Step::Discard => vec![Event::Discarded(true), Event::Discarded(false)],
             Step::Final => vec![

@@ -114,7 +114,11 @@ async fn confirmed(
             .await
     });
     let frame = peer.recv().await;
-    let outcome = if choice == Choice::Allow { "allowed" } else { "denied" };
+    let outcome = if choice == Choice::Allow {
+        "allowed"
+    } else {
+        "denied"
+    };
     peer.send(&call_json(id.id, revision, outcome)).await;
     (frame, task.await.unwrap())
 }
@@ -363,8 +367,7 @@ async fn a_policy_change_while_a_call_is_held_denies_it_and_the_agent_is_told_to
     let fresh = next(&mut stream).await;
     assert_eq!(id_of(&fresh).id, 3);
     // The answer to the new call carries the new revision.
-    let (answer, result) =
-        confirmed(&rig, &mut peer, id_of(&fresh), 2, Choice::Allow, None).await;
+    let (answer, result) = confirmed(&rig, &mut peer, id_of(&fresh), 2, Choice::Allow, None).await;
     result.unwrap();
     assert_eq!(answer["type"], "answer");
     assert_eq!(answer["id"], 3);
@@ -1039,8 +1042,7 @@ async fn an_allow_on_a_prod_host_needs_the_typed_name_and_a_deny_never_does() {
         "an Allow without the name was written"
     );
     // The call is still held: the right name allows it.
-    let (frame, result) =
-        confirmed(&rig, &mut peer, id, 1, Choice::Allow, Some("prod-db-1")).await;
+    let (frame, result) = confirmed(&rig, &mut peer, id, 1, Choice::Allow, Some("prod-db-1")).await;
     result.unwrap();
     assert_eq!(frame["decision"], "allow");
     // A Deny needs no name.
@@ -1100,7 +1102,8 @@ async fn a_view_that_reloads_replaces_its_old_subscription_and_the_newest_gets_w
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_allow_queued_before_the_policy_refresh_is_refused_and_the_old_answer_is_never_written() {
+async fn an_allow_queued_before_the_policy_refresh_is_refused_and_the_old_answer_is_never_written()
+{
     let rig = rig();
     let mut stream = rig.broker.subscribe();
     let mut peer = live(&rig).await;
@@ -1111,7 +1114,11 @@ async fn an_allow_queued_before_the_policy_refresh_is_refused_and_the_old_answer
     // policy is revision 2 and the driver has not been nudged.
     rig.policy.set(Ok(snapshot(2)));
     let result = rig.broker.reply(&host(), id, 1, Choice::Allow, None).await;
-    assert_eq!(result, Err(ReplyError::NotLive), "the old Allow was admitted");
+    assert_eq!(
+        result,
+        Err(ReplyError::NotLive),
+        "the old Allow was admitted"
+    );
     // The helper got the new policy and never the old answer.
     let mut frames = Vec::new();
     while let Some(frame) = peer.try_recv() {

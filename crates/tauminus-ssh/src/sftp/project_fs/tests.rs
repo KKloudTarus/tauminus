@@ -1663,7 +1663,10 @@ async fn failed_rename_leaves_a_replacement_at_the_staged_path_untouched() {
         };
         let error = result.unwrap_err().to_string();
         assert!(
-            error.contains(&format!("staged file may remain at {staged}")),
+            error.contains(&format!(
+                "{} {staged}",
+                tauminus_app::ports::STAGE_MAY_REMAIN
+            )),
             "{error}"
         );
         assert_eq!(*mode_changes.lock().unwrap(), [0o644]);

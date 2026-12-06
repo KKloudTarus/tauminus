@@ -212,6 +212,18 @@ impl Stage {
         let refuse = state.fail_publish || (exists && !replace);
         let node = state.nodes.remove(&self.path);
         state.open_writers.remove(&self.path);
+        if refuse && state.fail_discard {
+            // The publish failed and so did the removal: the file stays, and the
+            // error says so the way the adapter does.
+            if let Some(node) = node {
+                state.nodes.insert(self.path.clone(), node);
+            }
+            return Err(FsError::Io(format!(
+                "rename refused; {} {}: the link dropped",
+                crate::ports::STAGE_MAY_REMAIN,
+                self.path
+            )));
+        }
         if refuse {
             // A failed publish removes the staged file itself.
             drop(state);

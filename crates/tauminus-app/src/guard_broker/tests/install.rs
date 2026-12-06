@@ -984,3 +984,28 @@ fn a_file_still_open_for_writing_is_busy_and_not_a_noexec_home() {
         ExecVerdict::NoExec
     );
 }
+
+#[tokio::test]
+async fn a_failed_rename_whose_cleanup_failed_too_names_the_partial() {
+    let rig = rig();
+    rig.fs.state().fail_publish = true;
+    rig.fs.state().fail_discard = true;
+    let outcome = install(&rig).await;
+    let InstallOutcome::Left { path, cause } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(**cause, InstallOutcome::Failed(FailedAt::Rename));
+    assert!(path.contains(".partial-"));
+    let message = outcome.message();
+    assert!(message.contains("may remain"), "{message}");
+    assert!(message.contains(path.as_str()), "{message}");
+    assert!(!message.contains("was removed"), "{message}");
+    assert_eq!(rig.fs.partials().len(), 1);
+    // Without the cleanup failure the same rename failure says it was removed.
+    let rig = self::rig();
+    rig.fs.state().fail_publish = true;
+    let outcome = install(&rig).await;
+    assert_eq!(outcome, InstallOutcome::Failed(FailedAt::Rename));
+    assert!(outcome.message().contains("was removed"));
+    assert!(rig.fs.partials().is_empty());
+}
