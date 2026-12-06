@@ -539,7 +539,10 @@ impl TmuxSessions {
                 .open_client(login, request.size, topology, stream, true, request.agent)
                 .await
             {
-                Ok(opened) => return Ok(attached(AttachedHow::Control(opened))),
+                Ok(opened) => {
+                    self.set_server(opened.control, request.key.clone());
+                    return Ok(attached(AttachedHow::Control(opened)));
+                }
                 // A window was split, or tmux changed its mind about the
                 // version, between the probe and the attach: the session
                 // opens with tmux's own client, again verified.

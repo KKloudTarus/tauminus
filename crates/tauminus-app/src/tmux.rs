@@ -36,7 +36,7 @@ use tauminus_domain::{
     Acted, AttachPath, ControlEvent, ControlParser, Encoding, GuardRefusal, HostRef,
     MAX_NAME_CHARS, MAX_WINDOWS, PaneCursor, PaneId, SavedHost, SessionId, SessionKey, SessionKind,
     SessionMeta, SessionName, TerminalSize, TmuxCommand, TmuxVersion, WindowId, WindowInfo,
-    choose_path, layout_panes, pane_tag_length, shown_text,
+    choose_path, layout_panes, pane_launch, pane_tag_length, shown_text,
 };
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -206,6 +206,17 @@ pub enum TopologyEvent {
 /// Where a control client's topology changes go, usually an IPC channel.
 pub trait TopologySink: Send + Sync + 'static {
     fn send(&self, event: TopologyEvent) -> Result<(), SinkClosed>;
+}
+
+/// The launch a pane's tag names, as [`TmuxSessions::pane_launch`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneLaunch {
+    /// The session the control client is attached to.
+    pub server: SessionKey,
+    /// The launch key in the tag.
+    pub agent: tauminus_domain::agent_launch::LaunchToken,
+    /// The pane and the pid of its process now, which the tag names.
+    pub pane: tauminus_domain::LaunchPane,
 }
 
 /// A control client just started: its id and the windows it shows.
@@ -432,6 +443,9 @@ struct Control {
     /// listing of its window said: [`Control::note_tags`] writes it, so the tag
     /// is known before the pane is attached. Bounded by [`MAX_TAGS`].
     tags: StdMutex<HashMap<PaneId, bool>>,
+    /// The session this client is attached to, once the attach is verified: the
+    /// server it runs on is what a pane's launch tag is resolved against.
+    server: StdMutex<Option<SessionKey>>,
     /// The session is an agent's: every pane this client shows is registered
     /// as an agent's, so no password is filled into it (spec 27-R8). Read when
     /// the client attached. A pane of a session that is not marked is still an
@@ -491,6 +505,7 @@ impl Control {
             windows: StdMutex::default(),
             host: None,
             tags: StdMutex::default(),
+            server: StdMutex::default(),
             agent: false,
             terminator: Box::new(Nothing),
             shown: AtomicBool::new(false),
@@ -702,6 +717,7 @@ impl TmuxSessions {
             windows: StdMutex::default(),
             host: Some(login.saved()),
             tags: StdMutex::default(),
+            server: StdMutex::default(),
             agent,
             terminator: stream.terminator,
             shown: AtomicBool::new(false),
@@ -1054,6 +1070,41 @@ impl TmuxSessions {
                 .map_or(WindowId(pane.0), |(window, _)| *window)
         };
         self.attach_window(id, window, pane, size, sink).await
+    }
+
+    /// Remembers the session the control client `id` attached to.
+    pub(crate) fn set_server(&self, id: ControlId, key: SessionKey) {
+        if let Ok(control) = self.control(id) {
+            *lock(&control.server) = Some(key);
+        }
+    }
+
+    /// What a control client's pane says it was launched as: the launch key its
+    /// tag names, with the pane's own id and pid, and the session the client is
+    /// attached to (the server's identity is in its key). The tag is read as
+    /// hex digits only, so what runs in the pane cannot put anything else in the
+    /// reply. `None` when the pane has no tag, when its text is not
+    /// `<key>:<pid>`, when the pid the tag names is not the pane's own process
+    /// (a tag copied from another pane or left from an older process), or when
+    /// the read fails: the caller then attaches the pane to no record. The tag
+    /// proves nothing about who wrote it (the key is in the agent's environment),
+    /// so the caller still checks the record it names.
+    pub async fn pane_launch(&self, id: ControlId, pane: PaneId) -> Option<PaneLaunch> {
+        let control = self.control(id).ok()?;
+        let server = lock(&control.server).clone()?;
+        let lines = control.ask(TmuxCommand::PaneLaunch { pane }).await.ok()?;
+        let tag = pane_launch(&lines)?;
+        if tag.tag_pid != tag.pane_pid {
+            return None;
+        }
+        Some(PaneLaunch {
+            server,
+            agent: tauminus_domain::agent_launch::LaunchToken::parse(&tag.key).ok()?,
+            pane: tauminus_domain::LaunchPane {
+                id: pane,
+                pid: tag.pane_pid,
+            },
+        })
     }
 
     /// A point of the attach where a test lets another task act.

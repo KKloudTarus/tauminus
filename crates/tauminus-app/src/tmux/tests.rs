@@ -9,7 +9,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tauminus_domain::{PANE_TAG_FORMAT, SshTarget};
+use tauminus_domain::{PANE_LAUNCH_FORMAT, PANE_TAG_FORMAT, SshTarget};
 
 use super::*;
 use crate::fakes::{login, prompter};
@@ -144,6 +144,8 @@ pub(super) struct State {
     pub(super) tagged: HashSet<u32>,
     /// The pane tag read answers in a shape that cannot be read.
     pub(super) tag_unreadable: bool,
+    /// What the launch read answers for a pane: the line tmux prints.
+    pub(super) launch_replies: HashMap<u32, String>,
     /// The window a guard named, empty for a command that had none.
     pub(super) executed: Vec<(&'static str, u32, String, String)>,
 }
@@ -328,6 +330,14 @@ impl FakeTmux {
         if line.starts_with("capture-pane") {
             let screen = state.screens.get(&pane(line)).cloned().unwrap_or_default();
             return (screen, true, String::new());
+        }
+        if line.starts_with("display-message -p -t %") && line.contains(PANE_LAUNCH_FORMAT) {
+            let reply = state
+                .launch_replies
+                .get(&pane(line))
+                .cloned()
+                .unwrap_or_else(|| " 4242".to_owned());
+            return (vec![reply], true, String::new());
         }
         if line.starts_with("display-message -p -t %") && line.contains(PANE_TAG_FORMAT) {
             let reply = if state.tag_unreadable {
@@ -5442,4 +5452,56 @@ async fn a_pane_with_a_launch_tag_is_an_agent_s_wherever_it_sits_and_a_plain_one
     assert!(world.sessions.meta(unknown).unwrap().agent);
     world.sessions.close(unknown).unwrap();
     world.sessions.close(moved).unwrap();
+}
+
+/// A control client says what a pane's tag names only when the tag is a key and
+/// the pid of the pane's own process, and the client knows its session.
+#[tokio::test]
+async fn a_pane_s_launch_tag_is_read_as_a_key_and_the_pane_s_own_pid_or_not_at_all() {
+    use tauminus_domain::agent_launch::LaunchToken;
+    use tauminus_domain::{HostId, LaunchPane, RuntimeId, RuntimeInstance};
+    let world = world("3.4", &["@1 %1 1 shell", "@2 %2 1 moved"]);
+    let opened = world.open().await.unwrap();
+    let control = opened.control;
+    let key = SessionKey::new(
+        HostRef::Saved(HostId::parse("db").unwrap()),
+        RuntimeInstance::tmux(4242, 1_700_000_000),
+        RuntimeId::parse("$1").unwrap(),
+    );
+    let launch = "fedcba9876543210fedcba9876543210";
+    let reply = |text: &str| {
+        world.tmux.state().launch_replies.insert(2, text.to_owned());
+    };
+
+    // The client does not know its session yet: nothing is named.
+    reply(&format!("{launch}4242 4242"));
+    assert_eq!(world.tmuxes.pane_launch(control, PaneId(2)).await, None);
+    world.tmuxes.set_server(control, key.clone());
+
+    let named = world.tmuxes.pane_launch(control, PaneId(2)).await.unwrap();
+    assert_eq!(named.server, key);
+    assert_eq!(named.agent, LaunchToken::parse(launch).unwrap());
+    assert_eq!(
+        named.pane,
+        LaunchPane {
+            id: PaneId(2),
+            pid: 4242
+        }
+    );
+    // Not named: a pid that is not the pane's process, no tag, a tag that is not
+    // a key and a pid, a reply that is not one line of the shape.
+    for bad in [
+        format!("{launch}77 4242"),
+        " 4242".to_owned(),
+        "zz 4242".to_owned(),
+        format!("{launch} 4242"),
+        "what".to_owned(),
+    ] {
+        reply(&bad);
+        assert_eq!(
+            world.tmuxes.pane_launch(control, PaneId(2)).await,
+            None,
+            "{bad:?}"
+        );
+    }
 }

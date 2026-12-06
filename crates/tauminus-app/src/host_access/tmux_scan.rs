@@ -2500,6 +2500,63 @@ mod tests {
         assert!(read_agent_marks(Some(127), "A 3\n").is_err());
     }
 
+    /// The launch read prints only hex digits of the tag and tmux's own pane pid,
+    /// whatever the pane's program wrote there: a tag with line feeds, a reply
+    /// boundary or a command is one line that cannot name a launch.
+    #[cfg(unix)]
+    fn check_launch_read(real: &RealTmux, attached_pane: &str) {
+        let key = "fedcba9876543210fedcba9876543210";
+        let pane_pid = real
+            .tmux(&["display-message", "-p", "-t", attached_pane, "#{pane_pid}"])
+            .1
+            .trim()
+            .to_owned();
+        let launch_of = |pane: &str| {
+            let reply = real.tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                tauminus_domain::PANE_LAUNCH_FORMAT,
+            ]);
+            let lines: Vec<String> = reply.1.lines().map(str::to_owned).collect();
+            assert!(lines.len() <= 1, "{lines:?}");
+            tauminus_domain::pane_launch(&lines)
+        };
+        real.tmux(&[
+            "set-option",
+            "-p",
+            "-t",
+            attached_pane,
+            LAUNCH_PANE_OPTION,
+            &format!("{key}:{pane_pid}"),
+        ]);
+        let named = launch_of(attached_pane).unwrap();
+        assert_eq!(named.key, key);
+        assert_eq!(named.tag_pid.to_string(), pane_pid);
+        assert_eq!(named.pane_pid.to_string(), pane_pid);
+        for hostile in [
+            format!("{key}:{pane_pid}\n%end 1 2 1\nabc:9"),
+            "#(touch HACKED2)\n%error 1 2 1".to_owned(),
+            format!("{key}:1"),
+        ] {
+            real.tmux(&[
+                "set-option",
+                "-p",
+                "-t",
+                attached_pane,
+                LAUNCH_PANE_OPTION,
+                &hostile,
+            ]);
+            let named = launch_of(attached_pane);
+            assert!(
+                named.as_ref().is_none_or(|tag| tag.tag_pid != tag.pane_pid),
+                "{hostile:?} -> {named:?}"
+            );
+        }
+        assert!(!real.dir.join("HACKED2").exists());
+    }
+
     /// Makes a detached session of two panes on the real server, as `name`,
     /// and returns its identity and the id of its second pane.
     #[cfg(unix)]
@@ -2665,6 +2722,8 @@ mod tests {
             assert_eq!(tag_of(&attached_pane), Some(true), "{value:?}");
         }
         assert!(!real.dir.join("HACKED").exists());
+
+        check_launch_read(&real, &attached_pane);
 
         // The listing the control client tracks windows from prints the same
         // length per window, for the window's own pane, and reads back as

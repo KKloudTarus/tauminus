@@ -274,6 +274,70 @@ impl AgentsState {
         Ok(())
     }
 
+    /// The stream of a pane of a control client, which the pane's launch tag made
+    /// an agent's stream, joins the record the tag names: the moved pane's stream
+    /// becomes the record's current stream, the stream it had is closed, and its
+    /// screen feeds the record's status like any attached agent pane's. The tag
+    /// is checked first ([`tauminus_app::TmuxSessions::pane_launch`]: the pid it
+    /// names is the pane's own) and then against the records
+    /// ([`AgentSessions::launch_record`]: same host, same tmux server, same
+    /// launch pane). A tag that fails either check leaves the stream as it is,
+    /// protected from password fill and joined to nothing, and no record is made
+    /// from a tag. Failures to join are not errors of the attach.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one stream, the client it came from and the records"
+    )]
+    pub(crate) async fn enroll_pane(
+        &self,
+        manager: &tauminus_app::SessionManager,
+        tmux: &tauminus_app::TmuxSessions,
+        control: tauminus_app::ControlId,
+        pane: tauminus_domain::PaneId,
+        session: SessionId,
+        stream: &tauminus_app::agents::StreamHandle,
+        size: TerminalSize,
+    ) {
+        if !manager.meta(session).is_ok_and(|meta| meta.agent) {
+            return;
+        }
+        let launch = tmux.pane_launch(control, pane).await;
+        self.enroll_launch(manager, launch, session, stream, size);
+    }
+
+    /// The second half of [`Self::enroll_pane`], with what the pane's tag said:
+    /// the stream joins the record the launch names if the records vouch for it,
+    /// and joins nothing otherwise.
+    pub(crate) fn enroll_launch(
+        &self,
+        manager: &tauminus_app::SessionManager,
+        launch: Option<tauminus_app::PaneLaunch>,
+        session: SessionId,
+        stream: &tauminus_app::agents::StreamHandle,
+        size: TerminalSize,
+    ) {
+        if !manager.meta(session).is_ok_and(|meta| meta.agent) {
+            return;
+        }
+        let Some(launch) = launch else {
+            return;
+        };
+        let Some(key) = self.sessions.launch_record(
+            &launch.server.host,
+            &launch.server.instance,
+            &launch.agent,
+            launch.pane,
+        ) else {
+            return;
+        };
+        let Ok(slot) = self.sessions.reserve(&key) else {
+            return;
+        };
+        let _ = self
+            .sessions
+            .stream_started(slot, session, stream, &*self.screens, size);
+    }
+
     /// Makes the records of `host` follow its link. An agent starts over the
     /// shared connection of the host, so the host monitor is started for it
     /// (it does not prompt or reset a link in use), and a drop of that

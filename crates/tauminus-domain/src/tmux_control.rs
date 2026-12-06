@@ -357,6 +357,51 @@ pub fn layout_panes(layout: &str) -> Vec<PaneId> {
 /// nothing in it is expanded or run.
 pub const PANE_TAG_FORMAT: &str = "#{n:#{@tauminus_launch}}";
 
+/// The format of [`Command::PaneLaunch`]: the tag's hex digits and the pane's
+/// own pid. `s/[^0-9a-f]//` is a regular expression over the whole value, line
+/// feeds included.
+pub const PANE_LAUNCH_FORMAT: &str = "#{s/[^0-9a-f]//:@tauminus_launch} #{pane_pid}";
+
+/// What a pane's launch tag says, as [`Command::PaneLaunch`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneLaunchTag {
+    /// The launch key: 32 lowercase hex digits.
+    pub key: String,
+    /// The pid the tag names (`<key>:<pid>`).
+    pub tag_pid: u32,
+    /// The pid of the process in the pane now, as tmux has it.
+    pub pane_pid: u32,
+}
+
+/// Reads the reply of [`Command::PaneLaunch`]: `<hex> <pane_pid>`, where the hex is
+/// a 32 digit key followed by the decimal digits of the tag's pid. `None` for a
+/// pane with no tag and for any text that is not that shape, which the caller
+/// treats as a tag it cannot attach to a record. O(1).
+#[must_use]
+pub fn pane_launch(lines: &[String]) -> Option<PaneLaunchTag> {
+    let [line] = lines else { return None };
+    let (tag, pane_pid) = line.split_once(' ')?;
+    let number = |text: &str| {
+        let plain = !text.is_empty()
+            && text.len() <= 9
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && !text.starts_with('0');
+        plain.then(|| text.parse::<u32>().ok()).flatten()
+    };
+    if tag.len() <= 32 || !tag.is_char_boundary(32) {
+        return None;
+    }
+    let (key, pid) = tag.split_at(32);
+    if !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(PaneLaunchTag {
+        key: key.to_owned(),
+        tag_pid: number(pid)?,
+        pane_pid: number(pane_pid)?,
+    })
+}
+
 /// Reads the reply of [`Command::PaneTag`]: whether the pane carries a launch
 /// tag (its length is above zero). `None` for any other shape, which the caller
 /// treats as a tag, since a pane that cannot be read is not known to be plain.
@@ -515,6 +560,15 @@ pub enum Command {
     PaneTag {
         pane: PaneId,
     },
+    /// The pane's launch tag with every character but `0-9a-f` removed by tmux,
+    /// and tmux's own `#{pane_pid}`: the tag is `<32 hex>:<pid>`, so what is left
+    /// is the key and the digits of the pid. The text of the tag is set by
+    /// whatever runs in the pane and may hold line feeds or format text; nothing
+    /// but hex digits can reach the reply, so it cannot forge a reply boundary.
+    /// Read by [`pane_launch`].
+    PaneLaunch {
+        pane: PaneId,
+    },
     /// [`Command::Cursor`] then [`Command::Capture`], on one line: two
     /// replies, with no output between them that neither holds.
     Snapshot {
@@ -630,6 +684,9 @@ impl Command {
             )],
             Self::Cursor { pane } => {
                 vec![format!("display-message -p -t {pane} '{CURSOR_FORMAT}'\n")]
+            }
+            Self::PaneLaunch { pane } => {
+                vec![format!("display-message -p -t {pane} '{PANE_LAUNCH_FORMAT}'\n")]
             }
             Self::PaneTag { pane } => {
                 vec![format!(

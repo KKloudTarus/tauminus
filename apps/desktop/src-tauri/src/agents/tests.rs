@@ -2096,6 +2096,150 @@ mod runtime {
         );
     }
 
+    /// Tags that name a launch the records do not vouch for: the right key with
+    /// a pane pid the record was not launched with, the right key in another
+    /// pane, the same key said for another host, for another tmux server, and a
+    /// key no record has.
+    fn forged_launches(launch: &tauminus_app::PaneLaunch) -> [tauminus_app::PaneLaunch; 5] {
+        let other_host = HostRef::Saved(HostId::parse("elsewhere").unwrap());
+        [
+            // The right key and a pane pid the record was not launched with.
+            tauminus_app::PaneLaunch {
+                pane: LaunchPane {
+                    id: PaneId(10),
+                    pid: 1,
+                },
+                ..launch.clone()
+            },
+            // The right key in another pane.
+            tauminus_app::PaneLaunch {
+                pane: launch_pane(20),
+                ..launch.clone()
+            },
+            // The key of this record, said on another host.
+            tauminus_app::PaneLaunch {
+                server: SessionKey::new(
+                    other_host,
+                    launch.server.instance.clone(),
+                    launch.server.runtime_id.clone(),
+                ),
+                ..launch.clone()
+            },
+            // The same host on another tmux server.
+            tauminus_app::PaneLaunch {
+                server: SessionKey::new(
+                    launch.server.host.clone(),
+                    RuntimeInstance::tmux(1, 1),
+                    launch.server.runtime_id.clone(),
+                ),
+                ..launch.clone()
+            },
+            // A key no record has.
+            tauminus_app::PaneLaunch {
+                agent: LaunchToken::from_bytes([9; 16]),
+                ..launch.clone()
+            },
+        ]
+    }
+
+    /// A pane an agent was launched in comes into another session of the same
+    /// server (`break-pane`) and a control client shows it in a stream of its
+    /// own. The pane's tag made that stream an agent's stream (no fill). What the
+    /// tag names is checked against the records: the stream joins the original
+    /// agent's record, becomes its current stream, its screen feeds the row, and
+    /// the end of the stream the record had before is no business of the new one.
+    #[test]
+    fn a_moved_agent_pane_joins_the_original_record_and_its_prompt_shows_in_the_list() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, tmux, events) = app("agent-moved-pane");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent,
+            pane: launch_pane(10),
+        };
+
+        // The agent's own stream, attached the usual way.
+        let (_old_feed, old, _) = {
+            let (feed, session, stream_id) = begin_agent_stream(&app, Quiet);
+            enroll_agent_stream(&app, &key, session, &stream_id);
+            (feed, session, stream_id)
+        };
+        wait_for(&events, |seen| {
+            seen.iter().any(|e| row(e) && e["row"]["attached"] == true)
+        });
+        let records = state.sessions.rows().len();
+
+        // The tag matrix: each of these leaves the stream an agent's stream, no
+        // password fill, and joined to nothing. No record is made from any of them.
+        let forged = forged_launches(&launch);
+        for (n, bad) in forged.into_iter().map(Some).chain([None]).enumerate() {
+            let (feed, stray, stream_id) = begin_agent_stream(&app, Quiet);
+            state.enroll_launch(
+                &manager,
+                bad,
+                stray,
+                &stream_id,
+                TerminalSize::new(100, 30).unwrap(),
+            );
+            assert!(manager.meta(stray).unwrap().agent, "{n}");
+            assert_eq!(state.sessions.rows().len(), records, "{n}");
+            // Still the old stream the record shows.
+            let shown = state.sessions.rows().remove(0);
+            assert_eq!(shown.attached, Some(old), "{n}");
+            drop(feed);
+            manager.close(stray).unwrap();
+        }
+
+        // The pane the tag names: its stream joins the original record.
+        let (feed, moved, stream_id) = begin_agent_stream(&app, Quiet);
+        feed.try_send(TerminalEvent::Output(
+            "\u{1b}[2J\u{1b}[HDo you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\r\n Esc to cancel\r\n"
+                .as_bytes()
+                .to_vec(),
+        ))
+        .unwrap();
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
+        state.enroll_launch(
+            &manager,
+            Some(launch),
+            moved,
+            &stream_id,
+            TerminalSize::new(100, 30).unwrap(),
+        );
+        assert_eq!(state.sessions.rows().len(), records, "no second record");
+        assert_eq!(state.sessions.rows()[0].attached, Some(moved));
+        // The prompt on the moved pane shows in the list, and the gate refuses it.
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "needsInput")
+        });
+        let gated = state.sessions.gate(&[moved]);
+        assert_eq!(
+            gated.skipped[0].refusal,
+            tauminus_domain::agent_gate::Refusal::NeedsInput
+        );
+        // The stream the record had was closed for the new one, and what it
+        // reports of its end changes nothing: the new stream stays attached.
+        assert!(manager.meta(old).is_err(), "the replaced stream is closed");
+        std::thread::park_timeout(std::time::Duration::from_millis(100));
+        assert_eq!(state.sessions.rows()[0].attached, Some(moved));
+        // Fill is refused for the pane whatever the records said.
+        assert!(manager.meta(moved).unwrap().agent);
+        drop(feed);
+    }
+
     /// A view that closed ends the session without a word to the sink: the
     /// row detaches through the refused output, with the real pump.
     #[test]

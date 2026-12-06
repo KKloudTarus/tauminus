@@ -1540,6 +1540,30 @@ impl AgentSessions {
         })
     }
 
+    /// The record a pane's launch tag names, if the tag can be trusted to name
+    /// it: the record is the one with launch key `agent`, on `host`, on the tmux
+    /// server `instance`, and where the record knows its launch pane (id and
+    /// pid) it is `pane`. Anything else is `None`: a key of another host, of
+    /// another server, an unknown key, and a pane the record was not launched in.
+    /// A tag proves nothing about who wrote it, so this binds status to a record
+    /// the user already has and never makes one. O(1).
+    #[must_use]
+    pub fn launch_record(
+        &self,
+        host: &HostRef,
+        instance: &tauminus_domain::RuntimeInstance,
+        agent: &LaunchToken,
+        pane: LaunchPane,
+    ) -> Option<SessionKey> {
+        let book = self.book();
+        let key = book.by_agent.get(agent)?;
+        let record = book.records.get(key)?;
+        (&key.host == host
+            && &key.instance == instance
+            && record.pane.is_none_or(|launched| launched == pane))
+        .then(|| key.clone())
+    }
+
     /// Whether `key` is an agent session: it has a record. What attaches such
     /// a session flags it, so no password or agent forwarding goes to it.
     pub fn is_agent(&self, key: &SessionKey) -> bool {

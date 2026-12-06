@@ -96,6 +96,7 @@ pub use sync::{SyncRunError, SyncService, SyncServiceError, Syncer};
 pub use telnet::TelnetSessions;
 pub use tmux::{
     AttachRequest, Attached, AttachedHow, Change, ControlId, CreateProgress, EndOutcome, MAX_PAGE,
-    Opened, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink, WindowPage,
+    Opened, PaneLaunch, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink,
+    WindowPage,
 };
 pub use triggers::{Prepared, TriggerBook, TriggerBookError};

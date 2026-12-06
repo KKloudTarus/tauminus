@@ -638,8 +638,14 @@ fn ssh_hosts<R: tauri::Runtime>(
 /// is shown.
 #[tauri::command]
 #[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri passes each IPC argument separately"
+)]
 pub(crate) async fn runtime_pane_attach(
     tmux: State<'_, Arc<TmuxSessions>>,
+    sessions: State<'_, Arc<tauminus_app::SessionManager>>,
+    agents: State<'_, crate::agents::AgentsState>,
     control: u32,
     window: u32,
     pane: u32,
@@ -647,19 +653,38 @@ pub(crate) async fn runtime_pane_attach(
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<SessionHandle, CommandError> {
-    let sink = ChannelSink {
+    // The sink tells the record when this stream ends, if the stream joins one.
+    let (sink, stream_id) = agents.sessions.sink(ChannelSink {
         output: on_output,
         exit: on_exit,
-    };
+    });
+    let size = size.try_into()?;
     let session = tmux
         .attach_window(
             control_id(control),
             WindowId(window),
             PaneId(pane),
-            size.try_into()?,
+            size,
             sink,
         )
         .await?;
+    let _ = stream_id.set(session);
+    // A pane an agent was launched in can come into this session by tmux
+    // (`break-pane`, `move-pane`, `join-pane`): the pane's tag makes its stream
+    // an agent's (no password fill, whatever record there is), and the same tag,
+    // checked against the records, says whose status it feeds. The two are
+    // separate: a tag no record vouches for protects the pane and joins nothing.
+    agents
+        .enroll_pane(
+            &sessions,
+            &tmux,
+            control_id(control),
+            PaneId(pane),
+            session,
+            &stream_id,
+            size,
+        )
+        .await;
     SessionHandle::try_from(session)
 }
 
