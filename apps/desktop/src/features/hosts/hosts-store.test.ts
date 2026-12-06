@@ -8,6 +8,14 @@ import type { HostsClient } from "@/ipc/index.ts";
 
 import { HostsStore } from "./hosts-store.ts";
 
+function gate() {
+  let open!: () => void;
+  const waiting = new Promise<void>((done) => {
+    open = done;
+  });
+  return { open, waiting };
+}
+
 describe("HostsStore", () => {
   it("loads the list and the import offer", async () => {
     const store = new HostsStore(fakeHosts());
@@ -79,6 +87,74 @@ describe("HostsStore", () => {
               },
             ],
       );
+    },
+  );
+
+  it.each(["ready", "failed"] as const)(
+    "keeps confirmed deletes out of the inventory while the newest refresh is pending or %s",
+    async (status) => {
+      const backend = fakeHosts();
+      const a = (await backend.saveHost({ label: "A", address: "a" })).hosts[0]!.id;
+      const b = (await backend.saveHost({ label: "B", address: "b" })).hosts.find(
+        (h) => h.label === "B",
+      )!.id;
+      const c = (await backend.saveHost({ label: "C", address: "c" })).hosts.find(
+        (h) => h.label === "C",
+      )!.id;
+      const deleteA = gate(),
+        deleteB = gate();
+      const refreshA = gate(),
+        refreshB = gate();
+      const readingA = gate(),
+        readingB = gate();
+      let reads = 0;
+      const store = new HostsStore({
+        ...backend,
+        async deleteHost(id) {
+          await (id === a ? deleteA : deleteB).waiting;
+          return backend.deleteHost(id);
+        },
+        async list() {
+          const snapshot = await backend.list();
+          reads += 1;
+          if (reads === 1) {
+            readingA.open();
+            await refreshA.waiting;
+          } else {
+            readingB.open();
+            await refreshB.waiting;
+            if (status === "failed") throw new Error("refresh unavailable");
+          }
+          return snapshot;
+        },
+      });
+      const removingA = store.deleteHost(a);
+      const removingB = store.deleteHost(b);
+      await store.setFavourite(c, true);
+      const editableA: boolean[] = [];
+      const unsubscribe = store.subscribe(() => {
+        const { view, pendingDeletes } = store.getSnapshot();
+        editableA.push(view.hosts.some((host) => host.id === a) && !pendingDeletes.has(a));
+      });
+      deleteA.open();
+      await readingA.waiting;
+      deleteB.open();
+      await readingB.waiting;
+      refreshA.open();
+      await removingA;
+      const pending = store.getSnapshot();
+      expect(pending.view.hosts.map((h) => h.id)).not.toContain(a);
+      expect(pending.view.order).not.toContain(a);
+      expect(pending.pendingDeletes.has(b)).toBe(true);
+      expect(pending.pendingDeletes.has(c)).toBe(false);
+      expect(pending.view.hosts.find((host) => host.id === c)?.favourite).toBe(true);
+      refreshB.open();
+      await removingB;
+      unsubscribe();
+      expect(editableA).not.toContain(true);
+      expect(store.getSnapshot().view).toEqual(await backend.list());
+      expect(store.getSnapshot().pendingDeletes.size).toBe(0);
+      expect(store.getSnapshot().status).toBe(status);
     },
   );
 

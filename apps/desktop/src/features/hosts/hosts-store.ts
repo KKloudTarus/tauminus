@@ -209,7 +209,19 @@ export class HostsStore {
     const epoch = this.#epoch;
     const request = Promise.resolve()
       .then(() => this.#client.deleteHost(id))
-      .then((view) => this.#publish(epoch, view))
+      .then((reply) => {
+        // Another write landed. Its other hosts are newer, but this deletion is
+        // confirmed even if the inventory refresh fails or a later one wins.
+        if (epoch !== this.#epoch && this.#hosts.has(id)) {
+          const { view } = this.#state;
+          this.#setView({
+            ...view,
+            hosts: view.hosts.filter((host) => host.id !== id),
+            order: view.order.filter((hostId) => hostId !== id),
+          });
+        }
+        return this.#publish(epoch, reply);
+      })
       .finally(() => {
         const pendingDeletes = new Map(this.#state.pendingDeletes);
         pendingDeletes.delete(id);
