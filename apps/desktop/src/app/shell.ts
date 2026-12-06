@@ -179,7 +179,7 @@ export interface ClosePrompt {
   readonly answer: (answer: AnswerSpec) => void;
 }
 
-export type WorkspaceAction = "save" | "open" | "delete";
+export type WorkspaceAction = "save" | "open" | "delete" | "retained";
 
 interface ShellState {
   workspaceAction?: WorkspaceAction | undefined;
@@ -2153,7 +2153,11 @@ export class AppShell {
    * did not come back (the load failed, a tab did not read, or tabs did not
    * fit), `saving` is false, so the store keeps them.
    */
-  #openSaved(loaded: LoadedWorkspaceView | undefined, failed: string | undefined): OpenedSaved {
+  #openSaved(
+    loaded: LoadedWorkspaceView | undefined,
+    failed: string | undefined,
+    serialPanes?: ReadonlyMap<string, PaneId>,
+  ): OpenedSaved {
     const ready = this.hosts.getSnapshot().status === "ready";
     const hosts = this.hosts.getSnapshot().view.hosts;
     const missing = new Set(loaded?.missingHosts ?? []);
@@ -2287,11 +2291,20 @@ export class AppShell {
       }
       const template = templateOf(tab.tree, (launch) => open(launch, placement));
       if (
-        this.workspace.openTemplate(template, placement, {
-          name: tab.title,
-          restored: true,
-          savedId: tab.id,
-        }).ok
+        this.workspace.openTemplate(
+          template,
+          placement,
+          {
+            name: tab.title,
+            restored: true,
+            savedId: tab.id,
+            ...(tab.folder != null ? { folder: tab.folder } : {}),
+          },
+          serialPanes
+            ? (spec) =>
+                spec?.kind === "serial" ? serialPanes.get(serialDevice(spec.port.path)) : undefined
+            : undefined,
+        ).ok
       ) {
         const id = this.workspace.activeTab?.id;
         if (id !== undefined) {
@@ -2426,29 +2439,105 @@ export class AppShell {
     );
   }
 
+  #switchingNamed = false;
+
   async openNamedWorkspace(id: string): Promise<void> {
-    const client = this.#workspaceClient;
-    if (!client) throw new Error("Workspace storage is unavailable.");
-    const loaded = await client.loadNamed(id);
-    if (loaded.failedTabs.length) throw new Error(loaded.failedTabs[0]!.why);
-    await this.#drainWorkspace?.();
-    if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
-    const need = loaded.workspace.tabs.reduce(
-      (sum, tab) => sum + (tab.kind === "diff" ? 0 : paneCountOf(tab.tree)),
-      0,
-    );
-    if (need + this.workspace.retainedCount(keepTerminalOnSwitch) > MAX_PANES) {
+    if (this.#switchingNamed) throw new Error("Another workspace is opening.");
+    this.#switchingNamed = true;
+    try {
+      const client = this.#workspaceClient;
+      if (!client) throw new Error("Workspace storage is unavailable.");
+      const loaded = await client.loadNamed(id);
+      if (loaded.failedTabs.length) throw new Error(loaded.failedTabs[0]!.why);
+      await this.#drainWorkspace?.();
+      if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+      this.#planNamedSwitch(loaded);
+      const opening: Promise<void>[] = [];
+      this.workspace.forEachTerminal((terminal) => opening.push(terminal.waitForRuntimeOpen()));
+      await Promise.all(opening);
+      await this.runtimeTabs.detachForWorkspaceSwitch();
+      const releasing: Promise<void>[] = [];
+      this.workspace.forEachTerminal((terminal) =>
+        releasing.push(terminal.releaseRuntimeForSwitch()),
+      );
+      const outcomes = await Promise.allSettled(releasing);
+      const failure = outcomes.find((outcome) => outcome.status === "rejected");
+      if (failure)
+        throw new Error(`Could not detach the current session: ${messageOf(failure.reason)}`);
+      if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+      // A process can exit or a tab can change while the backend detaches its client.
+      const reuse = this.#planNamedSwitch(loaded);
+      this.#stopSaving?.();
+      this.#heldWorkspace = undefined;
+      this.workspace.leaveLayout(keepTerminalOnSwitch);
+      const result = this.#openSaved(loaded, undefined, reuse);
+      if (result.saving) this.#startSaving(client);
+      this.start.setRestore({ kind: "open" });
+      this.closeStart();
+    } finally {
+      this.#switchingNamed = false;
+    }
+  }
+
+  #planNamedSwitch(loaded: LoadedWorkspaceView): ReadonlyMap<string, PaneId> {
+    const ports = new Map<
+      string,
+      { id: PaneId; port: Extract<SessionSpec, { kind: "serial" }>["port"] }
+    >();
+    const remember = (id: PaneId, controller: TerminalController) => {
+      const spec = controller.spec;
+      if (spec.kind === "serial" && keepTerminalOnSwitch(controller)) {
+        ports.set(serialDevice(spec.port.path), { id, port: spec.port });
+      }
+    };
+    for (const { paneId, terminal } of this.workspace.getRetainedTerminals())
+      remember(paneId, terminal);
+    for (const tab of this.workspace.getSharedSnapshot().tabs) {
+      for (const id of paneIds(tab.root)) {
+        const terminal = this.workspace.terminal(id);
+        if (terminal) remember(id, terminal);
+      }
+    }
+    // An empty snapshot opens a fresh Home terminal.
+    let need = loaded.workspace.tabs.length === 0 ? 1 : 0;
+    const requested = new Set<string>();
+    const reuse = new Map<string, PaneId>();
+    const visit = (tree: PaneTreeSpec) => {
+      if (tree.kind === "split") {
+        tree.children.forEach(visit);
+        return;
+      }
+      need++;
+      if (tree.launch.kind !== "serial") return;
+      const port = tree.launch.port;
+      const device = serialDevice(port.path);
+      if (requested.has(device))
+        throw new Error(`The saved workspace opens ${port.path} more than once.`);
+      requested.add(device);
+      const existing = ports.get(device);
+      if (!existing) return;
+      const current = existing.port;
+      if (
+        current.baud !== port.baud ||
+        current.dataBits !== port.dataBits ||
+        current.parity !== port.parity ||
+        current.stopBits !== port.stopBits ||
+        current.flow !== port.flow ||
+        (current.encoding ?? null) !== (port.encoding ?? null)
+      ) {
+        throw new Error(
+          `The running terminal on ${port.path} uses different settings. Return to that terminal and close it before opening this workspace.`,
+        );
+      }
+      reuse.set(device, existing.id);
+    };
+    for (const tab of loaded.workspace.tabs) if (tab.kind !== "diff") visit(tab.tree);
+    if (need - reuse.size + this.workspace.retainedCount(keepTerminalOnSwitch) > MAX_PANES) {
       throw new Error(
         "The saved workspace and the running terminals exceed the pane limit. Close a terminal before opening this workspace.",
       );
     }
-    this.#stopSaving?.();
-    this.#heldWorkspace = undefined;
-    this.workspace.leaveLayout(keepTerminalOnSwitch);
-    const result = this.#openSaved(loaded, undefined);
-    if (result.saving) this.#startSaving(client);
-    this.start.setRestore({ kind: "open" });
-    this.closeStart();
+    return reuse;
   }
 
   /** The history client, when this window keeps one. */
@@ -3850,6 +3939,10 @@ function localOsOf(userAgent: string): LocalOs {
 }
 
 /** What opens a saved host, by its protocol, or why it cannot open. */
+function serialDevice(path: string): string {
+  return /^com[0-9]+$/iu.test(path) ? path.toUpperCase() : path;
+}
+
 function keepTerminalOnSwitch(terminal: TerminalController): boolean {
   return terminal.keepsProcessOnSwitch;
 }

@@ -2005,6 +2005,29 @@ export class TerminalController {
     );
   }
 
+  /** A pending attach can acquire a control client. Wait until its callbacks have registered it. */
+  async waitForRuntimeOpen(): Promise<void> {
+    if (this.#spec.kind === "runtime" || this.#spec.kind === "runtime-new") await this.#inflight;
+  }
+
+  /** Releases this runtime client's permit and attachment claim before the next layout starts.
+   * A failed detach leaves the live handle available for another attempt. */
+  async releaseRuntimeForSwitch(): Promise<void> {
+    if (this.#spec.kind !== "runtime" && this.#spec.kind !== "runtime-new") return;
+    await this.waitForRuntimeOpen();
+    const session = this.#session;
+    if (!session) return;
+    try {
+      await session.close();
+    } catch (error) {
+      if (!isEndedSession(error)) throw error;
+    }
+    if (this.#session === session) {
+      this.#session = undefined;
+      this.#setStatus({ kind: "exited", code: null });
+    }
+  }
+
   /** Removes the terminal from its host. The session keeps running. */
   detach(): void {
     this.#observer?.disconnect();

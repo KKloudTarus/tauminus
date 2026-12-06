@@ -132,6 +132,219 @@ describe("named workspaces", () => {
     expect(app.workspace.getSharedSnapshot().tabs).toHaveLength(1);
   });
 
+  it("returns a retained shell to a visible tab and closes that original process", async () => {
+    const app = shell();
+    const store = fakeWorkspace();
+    await app.restoreWorkspace(store);
+    const screen = await render(<Root shell={app} />);
+    const original = app.activeController()!;
+    await vi.waitFor(() => expect(original.getStatus().kind).toBe("running"));
+    await store.saveNamed("Empty", { tabs: [] });
+    app.setWorkspaceAction("open");
+    await app.openNamedWorkspace((await store.listNamed())[0]!.id);
+    app.setWorkspaceAction(undefined);
+    const [retained] = app.workspace.getRetainedTerminals();
+    expect(retained?.terminal).toBe(original);
+    app.setPaletteOpen(true);
+    await screen.getByRole("option", { name: /Return to running terminal/u }).click();
+    await screen.getByRole("button", { name: new RegExp(retained!.paneId, "u") }).click();
+    expect(app.activeController()).toBe(original);
+    expect(app.workspace.getRetainedTerminals()).toHaveLength(0);
+    const close = vi.spyOn(original, "dispose");
+    app.workspace.closeTab(app.workspace.activeTab!.id);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("reuses a pending exclusive serial controller across repeated opens and rejects incompatible line settings", async () => {
+    const store = fakeWorkspace();
+    const port = {
+      path: "/dev/ttyUSB0",
+      baud: 9600,
+      dataBits: 8,
+      parity: "none",
+      stopBits: 1,
+      flow: "none",
+    } as const;
+    const serial = {
+      tabs: [
+        {
+          id: "serial",
+          projectId: "home",
+          hostId: null,
+          kind: "terminal" as const,
+          title: "Cable",
+          tree: { kind: "pane" as const, launch: { kind: "serial" as const, port } },
+        },
+      ],
+    };
+    await store.save(serial);
+    await store.saveNamed("Cable", serial);
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind === "serial") await waiting;
+      return fakeSessions.open(spec, size, events);
+    });
+    const app = shell(undefined, { ...fakeSessions, open });
+    await app.restoreWorkspace(store);
+    await render(<Root shell={app} />);
+    const original = app.activeController()!;
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    const id = (await store.listNamed())[0]!.id;
+    app.setWorkspaceAction("open");
+    await app.openNamedWorkspace(id);
+    expect(app.activeController()).toBe(original);
+    release();
+    await vi.waitFor(() => expect(original.getStatus().kind).toBe("running"));
+    await app.openNamedWorkspace(id);
+    expect(app.activeController()).toBe(original);
+    expect(app.workspace.getRetainedTerminals()).toHaveLength(0);
+    expect(app.workspace.paneCount).toBe(1);
+    expect(open).toHaveBeenCalledTimes(1);
+    await store.saveNamed("Other settings", {
+      tabs: [
+        {
+          ...serial.tabs[0]!,
+          tree: { kind: "pane", launch: { kind: "serial", port: { ...port, baud: 115200 } } },
+        },
+      ],
+    });
+    const incompatible = (await store.listNamed()).find((item) => item.name === "Other settings")!;
+    await expect(app.openNamedWorkspace(incompatible.id)).rejects.toThrow("different settings");
+    expect(app.activeController()).toBe(original);
+  });
+
+  it("waits for an opening runtime PTY, keeps the layout on close failure and waits for a successful retry", async () => {
+    const hosts = fakeHosts();
+    const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+    const store = fakeWorkspace();
+    await store.save({
+      tabs: [
+        {
+          id: "old",
+          hostId: host,
+          projectId: "project",
+          kind: "terminal",
+          title: "Old",
+          tree: {
+            kind: "pane",
+            launch: {
+              kind: "session",
+              hostId: host,
+              instance: "tmux:1:2",
+              runtimeId: "$0",
+              witness: 11,
+            },
+          },
+        },
+      ],
+    });
+    await store.saveNamed("New", {
+      tabs: [
+        {
+          id: "new",
+          hostId: null,
+          projectId: "home",
+          kind: "terminal",
+          title: "New",
+          tree: { kind: "pane", launch: { kind: "local" } },
+        },
+      ],
+    });
+    let allowOpening!: () => void;
+    const opening = new Promise<void>((done) => {
+      allowOpening = done;
+    });
+    let allowClose!: () => void;
+    const closing = new Promise<void>((done) => {
+      allowClose = done;
+    });
+    const close = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("detach refused"))
+      .mockImplementation(async () => closing);
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind !== "runtime") return fakeSessions.open(spec, size, events);
+      await opening;
+      const session = await fakeSessions.open({ kind: "local", project: "home" }, size, events);
+      return { ...session, close };
+    });
+    const app = shell(hosts, { ...fakeSessions, open });
+    await app.restoreWorkspace(store);
+    await render(<Root shell={app} />);
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    const old = app.activeController()!;
+    const waiting = vi.spyOn(old, "waitForRuntimeOpen");
+    app.setWorkspaceAction("open");
+    const id = (await store.listNamed())[0]!.id;
+    const failed = app.openNamedWorkspace(id).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+    expect(close).not.toHaveBeenCalled();
+    allowOpening();
+    expect(await failed).toEqual(new Error("Could not detach the current session: detach refused"));
+    expect(app.activeController()).toBe(old);
+    expect(open).toHaveBeenCalledTimes(1);
+    const retry = app.openNamedWorkspace(id);
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+    expect(app.activeController()).toBe(old);
+    allowClose();
+    await retry;
+    await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+    expect(app.activeController()).not.toBe(old);
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for the old tmux client to end before the incoming snapshot attaches", async () => {
+    fakeRuntimeControls.reset();
+    const hosts = fakeHosts();
+    const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+    const store = fakeWorkspace();
+    const layout = {
+      tabs: [
+        {
+          id: "build",
+          hostId: host,
+          projectId: "project",
+          kind: "terminal" as const,
+          title: "Build",
+          tree: {
+            kind: "pane" as const,
+            launch: {
+              kind: "session" as const,
+              hostId: host,
+              instance: fakeRuntimeControls.instance(host),
+              runtimeId: "$0",
+              witness: 1_700_000_100,
+            },
+          },
+        },
+      ],
+    };
+    await store.save(layout);
+    await store.saveNamed("Build", layout);
+    const app = shell(hosts, fakeSessions, fakeRuntimeClient);
+    await app.restoreWorkspace(store);
+    await render(<Root shell={app} />);
+    await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+    fakeRuntimeControls.holdEnds(true);
+    try {
+      app.setWorkspaceAction("open");
+      const switching = app.openNamedWorkspace((await store.listNamed())[0]!.id);
+      await vi.waitFor(() =>
+        expect(fakeRuntimeControls.commands().some((c) => c.startsWith("detach "))).toBe(true),
+      );
+      expect(attaches()).toEqual(["attach $0"]);
+      fakeRuntimeControls.releaseEnds();
+      await switching;
+      await vi.waitFor(() => expect(attaches()).toEqual(["attach $0", "attach $0"]));
+    } finally {
+      fakeRuntimeControls.holdEnds(false);
+      fakeRuntimeControls.releaseEnds();
+    }
+  });
+
   it.each([
     ["$0", "running"],
     ["$99", "failed"],

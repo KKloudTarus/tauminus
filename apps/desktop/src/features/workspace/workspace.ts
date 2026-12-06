@@ -182,7 +182,22 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     PaneId,
     { terminal: T; spec: S | undefined; unsubscribe: () => void }
   >();
-  readonly #background = new Map<PaneId, { terminal: T; unsubscribe: () => void }>();
+  readonly #background = new Map<
+    PaneId,
+    {
+      paneId: PaneId;
+      tab: Tab;
+      terminal: T;
+      spec: S | undefined;
+      unsubscribe: () => void;
+    }
+  >();
+  #retained: readonly { paneId: PaneId; tab: Tab; terminal: T }[] = [];
+  readonly getRetainedTerminals = () => this.#retained;
+
+  #refreshRetained(): void {
+    this.#retained = [...this.#background.values()];
+  }
   readonly #listeners = new Set<() => void>();
   #snapshot: WorkspaceSnapshot = { tabs: [], activeTabId: undefined };
   #byId = new Map<string, Tab>();
@@ -341,19 +356,33 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     template: Template<S | undefined>,
     placement: Placement,
     options?: TabOptions,
+    reuse?: (spec: S | undefined) => PaneId | undefined,
   ): Opened {
     const count = templatePanes(template);
     if (this.#disposed) return CLOSED;
     if (count === 0) return EMPTY;
     if (count > MAX_PANES_PER_TAB) return TAB_FULL;
-    if (this.paneCount + count > MAX_PANES) return ALL_FULL;
+    const fresh = new Map<PaneId, S | undefined>();
+    const retained = new Set<PaneId>();
     const root = fromTemplate(
       template,
-      (spec) => this.#newPane(spec),
+      (spec) => {
+        const id = reuse?.(spec);
+        if (id && this.#background.has(id) && !retained.has(id)) {
+          retained.add(id);
+          return id;
+        }
+        const created = this.#id("pane");
+        fresh.set(created, spec);
+        return created;
+      },
       () => this.#id("split"),
     );
     const [first] = root ? paneIds(root) : [];
     if (!root || !first) return EMPTY;
+    if (this.paneCount + fresh.size > MAX_PANES) return ALL_FULL;
+    for (const [id, spec] of fresh) this.#newPane(spec, id);
+    for (const id of retained) this.#resumePane(id);
     this.#add(placement, root, first, options);
     return OPENED;
   }
@@ -656,10 +685,11 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     return n;
   }
 
-  /** Unmounts the old layout. A running process stays owned until it exits or the window closes. */
+  /** Unmounts the old layout. Retained processes keep their original placement and controller. */
   leaveLayout(keep: (terminal: T) => boolean): void {
     for (const [id, entry] of this.#terminals) {
-      if (!keep(entry.terminal)) {
+      const tab = this.#tabOf(id);
+      if (!tab || !keep(entry.terminal)) {
         this.#disposePane(id);
         continue;
       }
@@ -673,15 +703,36 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
           this.#update(this.#snapshot);
         }
       });
-      this.#background.set(id, { terminal, unsubscribe });
+      this.#background.set(id, { paneId: id, tab, spec: entry.spec, terminal, unsubscribe });
     }
+    this.#refreshRetained();
     this.#update({ tabs: [], activeTabId: undefined });
+  }
+
+  /** Returns the running controller to a tab, where ordinary close and split actions work. */
+  returnRetained(paneId: PaneId): void {
+    const entry = this.#background.get(paneId);
+    if (!entry) return;
+    this.#resumePane(paneId);
+    this.#add(entry.tab, pane(paneId), paneId, {
+      name: entry.tab.name,
+      ...(entry.tab.folder !== undefined ? { folder: entry.tab.folder } : {}),
+    });
+  }
+
+  #resumePane(id: PaneId): void {
+    const entry = this.#background.get(id)!;
+    this.#background.delete(id);
+    entry.unsubscribe();
+    this.#watchPane(id, entry.terminal, entry.spec);
+    this.#refreshRetained();
   }
 
   #releaseBackground(id: PaneId): void {
     const entry = this.#background.get(id);
     if (!entry) return;
     this.#background.delete(id);
+    this.#refreshRetained();
     entry.unsubscribe();
     entry.terminal.dispose();
   }
@@ -697,9 +748,12 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#listeners.clear();
   }
 
-  #newPane(spec: S | undefined): PaneId {
-    const paneId = this.#id("pane");
-    const terminal = this.#create(paneId, spec);
+  #newPane(spec: S | undefined, paneId = this.#id("pane")): PaneId {
+    this.#watchPane(paneId, this.#create(paneId, spec), spec);
+    return paneId;
+  }
+
+  #watchPane(paneId: PaneId, terminal: T, spec: S | undefined): void {
     const unsubscribe = terminal.subscribe(() => {
       const status = terminal.getStatus();
       if (status.kind === "exited" && status.code === 0) {
@@ -708,7 +762,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       }
     });
     this.#terminals.set(paneId, { terminal, spec, unsubscribe });
-    return paneId;
   }
 
   #add(placement: Placement, root: LayoutNode, focused: PaneId, options?: TabOptions): string {

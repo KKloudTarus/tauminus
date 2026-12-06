@@ -124,7 +124,8 @@ export function registerCommands(shell: AppShell): void {
       | "layout.reset"
       | "workspace.saveAs"
       | "workspace.open"
-      | "workspace.delete",
+      | "workspace.delete"
+      | "workspace.retained",
     label: string,
     group: CommandGroup,
     keywords: readonly string[],
@@ -176,6 +177,18 @@ export function registerCommands(shell: AppShell): void {
     ["layout", "remove"],
     () => shell.setWorkspaceAction("delete"),
     needWorkspaces,
+  );
+
+  add(
+    "workspace.retained",
+    "Return to running terminal",
+    "Project & sessions",
+    ["workspace", "background", "previous", "close"],
+    () => shell.setWorkspaceAction("retained"),
+    () =>
+      w.getRetainedTerminals().length
+        ? undefined
+        : "No terminals from previous workspaces are running",
   );
 
   add("palette.open", "Show all commands", "Navigate", ["search", "find"], () =>

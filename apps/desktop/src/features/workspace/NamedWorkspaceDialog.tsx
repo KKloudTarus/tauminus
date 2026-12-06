@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import type { AppShell, WorkspaceAction } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
@@ -14,6 +14,45 @@ export function NamedWorkspaceDialog({
   shell,
 }: {
   action: WorkspaceAction;
+  shell: AppShell;
+}) {
+  if (action === "retained") return <RetainedTerminals shell={shell} />;
+  return <SavedWorkspaceDialog action={action} shell={shell} />;
+}
+
+function RetainedTerminals({ shell }: { shell: AppShell }) {
+  const terminals = useSyncExternalStore(
+    shell.workspace.subscribe,
+    shell.workspace.getRetainedTerminals,
+  );
+  const close = () => shell.setWorkspaceAction(undefined);
+  return (
+    <Dialog size="sm" title="Return to running terminal" onClose={close}>
+      {terminals.length === 0 && <p>No terminals from previous workspaces are running.</p>}
+      {terminals.map(({ paneId, tab, terminal }) => (
+        <Button
+          key={paneId}
+          onClick={() => {
+            shell.workspace.returnRetained(paneId);
+            close();
+            shell.closeStart();
+            shell.focusActivePane();
+          }}
+        >
+          {tab.name || terminal.title || "Terminal"} ?{" "}
+          {terminal.spec.kind === "serial" ? terminal.spec.port.path : (tab.folder ?? tab.project)}{" "}
+          ? {paneId}
+        </Button>
+      ))}
+    </Dialog>
+  );
+}
+
+function SavedWorkspaceDialog({
+  action,
+  shell,
+}: {
+  action: Exclude<WorkspaceAction, "retained">;
   shell: AppShell;
 }) {
   const client = shell.namedWorkspaces;
