@@ -142,6 +142,32 @@ pub enum Source {
     Hook,
 }
 
+/// The highest number a launch's first hook line may carry, and the most a
+/// later one may jump above the last accepted. `tauminus-guard status` numbers
+/// each launch from 1, one up per event (two after a lost lock wait, which marks
+/// the number it skipped), so the first line a reader sees of a launch is 1 or
+/// 2, and a gap is the few events a lock timeout or a rotation lost. A line past
+/// these bounds is not the helper's counting: the launch key sits in the
+/// environment of the agent and of every program it starts, so any of them can
+/// append a line with a number near `u64::MAX`, which would otherwise make every
+/// later real line a "repeat" for good. Such a line is malformed: dropped, and
+/// never stored as the last number. A forged number within the bound moves the
+/// barrier by at most this much, which a few real events pass.
+pub const MAX_SEQ_JUMP: u64 = 1024;
+/// See [`MAX_SEQ_JUMP`]: the bound of a launch's first line.
+pub const MAX_FIRST_SEQ: u64 = 1024;
+
+/// Whether a hook line numbered `seq` is within the bounds of the helper's
+/// counting, given the last number accepted for its launch (`None` before the
+/// first). A number at or below the last is a repeat and is judged elsewhere. O(1).
+#[must_use]
+pub const fn hook_seq_in_bounds(last: Option<u64>, seq: u64) -> bool {
+    match last {
+        None => seq <= MAX_FIRST_SEQ,
+        Some(last) => seq <= last.saturating_add(MAX_SEQ_JUMP),
+    }
+}
+
 impl Source {
     /// Every source, weakest first.
     pub const ALL: [Self; 5] = [
@@ -630,6 +656,13 @@ impl AgentState {
         let stamp = evidence.stamp();
         let last = &mut self.last_seq[source.index()];
         if last.is_some_and(|last| stamp.seq <= last) {
+            return self;
+        }
+        // The hook journal is written by programs that hold the launch key: a
+        // number past the helper's own counting is dropped and never stored,
+        // or it would freeze the source for good (see [`MAX_SEQ_JUMP`]). The
+        // other sources number their reports themselves.
+        if source == Source::Hook && !hook_seq_in_bounds(*last, stamp.seq) {
             return self;
         }
         *last = Some(stamp.seq);

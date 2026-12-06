@@ -1297,6 +1297,52 @@ mod runtime {
         assert_eq!(hosts.host.record(|s| s.journals.len()), 1);
     }
 
+    /// The attack on the journal, end to end: a program that holds the launch key
+    /// appends a Stop numbered `u64::MAX`. It must not freeze the launch: the real
+    /// permission request after it still reaches the row, which says it needs input.
+    #[test]
+    fn a_forged_journal_number_does_not_hide_a_permission_prompt_from_the_row() {
+        use tauminus_app::ports::TerminalEvent;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        hosts.host.install_helper();
+        let feed = hosts.host.next_journal();
+        let (app, _scratch, tmux, events) = app_over("agent-journal-forged", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| {
+                row["tracked"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("Hook events are read"))
+            })
+        });
+        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
+        let line = |seq: u64, event: &str| {
+            format!("{{\"agent\":\"{agent}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n")
+        };
+        let lines = [
+            "{\"start\":\"continue\"}\n".to_owned(),
+            "{\"generation\":1,\"created_ms\":1}\n".to_owned(),
+            line(1, "SessionStart"),
+            // The forged line, then the real permission request.
+            line(u64::MAX, "Stop"),
+            line(2, "PermissionRequest"),
+        ];
+        for text in lines {
+            feed.try_send(TerminalEvent::Output(text.into_bytes()))
+                .unwrap();
+        }
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| row["activity"] == "needsInput")
+        });
+        let row = last_row(&events, &started).unwrap();
+        assert_eq!(row["source"], "hook");
+        assert_eq!(row["inputKind"], "permission");
+    }
+
     /// With no helper on the host, or one that is not this app's, there is no
     /// hook in the launch, no journal is opened, nothing of the helper is run
     /// from a path that was not verified, and the row says why.

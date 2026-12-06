@@ -14,6 +14,18 @@
 //!   device does not watch is dropped and counted.
 //! - A number not above the agent's last is a repeat and is dropped; a
 //!   number that skips is lost evidence, passed on as a gap.
+//! - A number the helper could not have written is dropped, counted and never
+//!   stored: a first line above `MAX_FIRST_SEQ` or a jump of more than
+//!   `MAX_SEQ_JUMP` above the last (`tauminus_domain::agent_status`). The
+//!   helper numbers each launch from 1, and the launch key is in the
+//!   environment of every program the agent starts, so a forged `u64::MAX`
+//!   would otherwise turn every later real line into a repeat.
+//!
+//! What this journal says is advisory. A line is authenticated only by the
+//! launch key, which any program that runs as the agent's user can read and
+//! write a line with, so hook status is the agent's own word until a source
+//! the agent cannot write exists (ADR 0038). It shows a row; it must not by
+//! itself unlock an unattended send.
 //!
 //! [`JournalReader::read`] runs one stream into a channel bounded at
 //! [`EVIDENCE_CAPACITY`]. It reads the next bytes only once the items of the
@@ -32,7 +44,9 @@ use tauminus_domain::agent_journal::{
     CAUGHT_UP, EVIDENCE_CAPACITY, MAX_LINE, Position, START_CONTINUE, START_RESTART,
 };
 use tauminus_domain::agent_launch::LaunchToken;
-use tauminus_domain::agent_status::{Evidence, HookReport, HostTime, InputKind, Outcome, Stamp};
+use tauminus_domain::agent_status::{
+    Evidence, HookReport, HostTime, InputKind, Outcome, Stamp, hook_seq_in_bounds,
+};
 use tokio::sync::mpsc;
 
 /// The bounded channel between a reader and its consumer.
@@ -82,6 +96,10 @@ pub struct Dropped {
     pub unknown_agent: AtomicU64,
     /// A number not above the agent's last.
     pub repeated: AtomicU64,
+    /// A number past the helper's own counting ([`hook_seq_in_bounds`]): a first
+    /// line above `MAX_FIRST_SEQ` or a jump above `MAX_SEQ_JUMP`. Never
+    /// stored as the agent's last.
+    pub bad_seq: AtomicU64,
 }
 
 impl Dropped {
@@ -295,6 +313,14 @@ impl Decoder {
                 Dropped::count(&self.dropped.repeated);
                 return;
             }
+        }
+        // Before the number is stored: a line whose number the helper could
+        // not have written must not move what later lines are judged by.
+        if !hook_seq_in_bounds(self.last.get(&agent).copied(), event.seq) {
+            Dropped::count(&self.dropped.bad_seq);
+            return;
+        }
+        if let Some(&last) = self.last.get(&agent) {
             if event.seq > last.saturating_add(1) {
                 out.push(JournalItem::Gap {
                     agent: agent.clone(),

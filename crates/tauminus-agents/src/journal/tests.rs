@@ -32,7 +32,7 @@ fn header(generation: u64) -> String {
 fn event(agent: &str, seq: u64, name: &str) -> String {
     format!(
         "{{\"agent\":\"{agent}\",\"seq\":{seq},\"ms\":{},\"event\":\"{name}\"}}\n",
-        100 + seq
+        100_u64.saturating_add(seq)
     )
 }
 
@@ -217,6 +217,91 @@ fn a_repeated_number_is_dropped_and_a_skipped_one_is_a_gap() {
         }
     );
     assert!(matches!(items[2], JournalItem::Evidence { .. }));
+}
+
+/// Any program that holds the launch key can append a line with a number near
+/// `u64::MAX`. It must not make every real line after it a repeat: a number the
+/// helper could not have written is dropped, counted and never stored.
+#[test]
+fn a_forged_number_is_dropped_and_never_freezes_the_launch() {
+    use tauminus_domain::agent_status::{MAX_FIRST_SEQ, MAX_SEQ_JUMP};
+    let mut decoder = Decoder::new(watched(&[AGENT]), None);
+    let text = format!(
+        "{{\"start\":\"continue\"}}\n{}{}{}{}",
+        header(1),
+        event(AGENT, 1, "UserPromptSubmit"),
+        event(AGENT, u64::MAX, "Stop"),
+        event(AGENT, 2, "PermissionRequest"),
+    );
+    let items = feed(&mut decoder, &text);
+    let seqs: Vec<u64> = items
+        .iter()
+        .filter_map(|item| match item {
+            JournalItem::Evidence {
+                evidence: Evidence::Hook(stamp, _),
+                ..
+            } => Some(stamp.seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seqs, [1, 2], "the real permission request still lands");
+    assert_eq!(decoder.dropped().bad_seq.load(Ordering::Relaxed), 1);
+    assert_eq!(decoder.dropped().repeated.load(Ordering::Relaxed), 0);
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, JournalItem::Gap { .. }))
+    );
+
+    // The jump is bounded: the last number and 1024 more is the helper's own
+    // doing (events lost to a lock timeout or a rotation), one more is not.
+    let last = 2;
+    let ok = feed(&mut decoder, &event(AGENT, last + MAX_SEQ_JUMP, "Stop"));
+    assert!(matches!(ok[0], JournalItem::Gap { .. }), "{ok:?}");
+    assert_eq!(decoder.dropped().bad_seq.load(Ordering::Relaxed), 1);
+    let last = last + MAX_SEQ_JUMP;
+    let bad = feed(&mut decoder, &event(AGENT, last + MAX_SEQ_JUMP + 1, "Stop"));
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(decoder.dropped().bad_seq.load(Ordering::Relaxed), 2);
+    // A malformed jump moved nothing: the next real line is the next number.
+    let next = feed(&mut decoder, &event(AGENT, last + 1, "UserPromptSubmit"));
+    assert!(matches!(next[0], JournalItem::Evidence { .. }), "{next:?}");
+    assert_eq!(decoder.dropped().repeated.load(Ordering::Relaxed), 0);
+
+    // A launch's first line is bounded too, and the bound is the same on both
+    // sides of a journal restart, which forgets the numbers.
+    let mut fresh = Decoder::new(watched(&[OTHER]), None);
+    let first = feed(
+        &mut fresh,
+        &format!(
+            "{{\"start\":\"continue\"}}\n{}{}",
+            header(1),
+            event(OTHER, MAX_FIRST_SEQ + 1, "Stop"),
+        ),
+    );
+    assert!(first.is_empty(), "{first:?}");
+    assert_eq!(fresh.dropped().bad_seq.load(Ordering::Relaxed), 1);
+    let kept = feed(&mut fresh, &event(OTHER, MAX_FIRST_SEQ, "Stop"));
+    assert!(matches!(kept[0], JournalItem::Evidence { .. }), "{kept:?}");
+    fresh.begin();
+    let restart = feed(
+        &mut fresh,
+        &format!(
+            "{{\"start\":\"restart\"}}\n{}{}{}",
+            header(1),
+            event(OTHER, u64::MAX, "Stop"),
+            event(OTHER, 1, "PermissionRequest"),
+        ),
+    );
+    assert_eq!(restart[0], JournalItem::Restarted);
+    let landed = restart
+        .iter()
+        .filter(|item| matches!(item, JournalItem::Evidence { .. }))
+        .count();
+    assert_eq!(
+        landed, 1,
+        "the real line after the restart lands: {restart:?}"
+    );
 }
 
 #[test]

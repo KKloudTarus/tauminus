@@ -37,6 +37,25 @@ fn an_idle_or_working_agent_a_hook_or_osc_7501_reports_takes_input() {
     assert_eq!(check(&osc), Ok(()));
 }
 
+/// The attack: a process with the launch key appends a Stop numbered
+/// `u64::MAX`. The real permission request that comes after still lands and the
+/// gate refuses the agent, as it would without the forged line.
+#[test]
+fn a_forged_hook_number_does_not_hide_a_permission_prompt_from_the_gate() {
+    use crate::agent_status::Outcome;
+    let idle = idle_by_hook();
+    let forged = idle.apply(Evidence::Hook(
+        stamp(u64::MAX),
+        HookReport::TurnEnded(Outcome::Completed),
+    ));
+    assert_eq!(forged, idle, "the forged line changed nothing");
+    let prompted = forged.apply(Evidence::Hook(
+        stamp(2),
+        HookReport::NeedsInput(Some(InputKind::Permission)),
+    ));
+    assert_eq!(check(&prompted), Err(Refusal::NeedsInput));
+}
+
 #[test]
 fn needs_input_is_refused_from_every_source_and_named_before_staleness() {
     for evidence in [

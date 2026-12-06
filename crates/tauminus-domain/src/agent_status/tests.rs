@@ -6,7 +6,7 @@ use super::*;
 fn stamp(seq: u64) -> Stamp {
     Stamp {
         seq,
-        at: HostTime(seq * 10),
+        at: HostTime(seq.saturating_mul(10)),
     }
 }
 
@@ -41,6 +41,53 @@ fn run(state: AgentState, trace: &[Evidence]) -> AgentState {
 
 fn start() -> AgentState {
     AgentState::discovered(HostTime(0))
+}
+
+/// The attack on the hook source: a line numbered near `u64::MAX` is dropped
+/// and never stored, so the next real line is still the next number. The
+/// bounds are the last number and 1024 more, and a launch's first line is 1024
+/// at most. Other sources number their own reports and are not bounded.
+#[test]
+fn a_hook_number_past_the_helpers_counting_changes_nothing_and_is_never_stored() {
+    let working = run(start(), &[hook(1, HookReport::Working)]);
+    for seq in [u64::MAX, u64::MAX - 1, 1 + MAX_SEQ_JUMP + 1, 1 << 40] {
+        assert_eq!(
+            apply(working, hook(seq, HookReport::Idle)),
+            working,
+            "{seq}"
+        );
+    }
+    // Nothing was stored: a real needs-input at number 2 lands.
+    let asked = apply(
+        apply(
+            working,
+            hook(u64::MAX, HookReport::TurnEnded(Outcome::Completed)),
+        ),
+        hook(2, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    assert_eq!(asked.activity(), Activity::NeedsInput);
+    // The bound is inclusive at the last number and 1024.
+    let edge = apply(working, hook(1 + MAX_SEQ_JUMP, HookReport::Idle));
+    assert_eq!(edge.activity(), Activity::Idle);
+    assert_eq!(
+        apply(working, hook(1 + MAX_SEQ_JUMP + 1, HookReport::Idle)),
+        working
+    );
+    // A launch's first line: 1024 is the helper's, 1025 is not.
+    assert_eq!(
+        apply(start(), hook(MAX_FIRST_SEQ, HookReport::Working)).activity(),
+        Activity::Working
+    );
+    assert_eq!(
+        apply(start(), hook(MAX_FIRST_SEQ + 1, HookReport::Working)),
+        start()
+    );
+    assert_eq!(apply(start(), hook(u64::MAX, HookReport::Working)), start());
+    // The sources that number their own reports are not bounded.
+    assert_eq!(
+        apply(start(), screen(u64::MAX, ScreenReport::Working)).activity(),
+        Activity::Working
+    );
 }
 
 #[test]

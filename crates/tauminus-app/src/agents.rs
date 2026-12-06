@@ -1176,6 +1176,13 @@ impl AgentSessions {
     /// status allows input or the user confirmed it; the next send uses a
     /// confirmation up either way. An agent pane with no record is refused as
     /// Unknown.
+    ///
+    /// No send path calls this in production yet, and none may until it can ask
+    /// for more than a Hook status to let a send through unattended: that status
+    /// is written by the same user as the agent, and by any program that holds the
+    /// launch key (ADR 0038), so it is advisory until a source the agent cannot
+    /// write exists. The bounds of the hook numbers keep a forged line from
+    /// freezing the status; they do not make it trustworthy.
     pub fn gate(&self, targets: &[SessionId]) -> Gated {
         let mut book = self.book();
         let mut gated = Gated::default();

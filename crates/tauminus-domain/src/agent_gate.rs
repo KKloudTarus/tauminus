@@ -55,6 +55,13 @@ impl Refusal {
 
 /// Whether input may go into an agent whose status is `state` now.
 ///
+/// A Hook status is advisory: it comes from the hook journal, which is written by
+/// the same user as the agent and by every program that holds the launch key, and
+/// OSC 7501 comes through the pane's tty (ADR 0038). `Ok` here is what those
+/// sources say, not proof that the agent is ready, and it must not by itself
+/// unlock an unattended send once a send path calls this: that needs a source the
+/// agent cannot write.
+///
 /// # Errors
 /// The [`Refusal`] the module's order gives first.
 pub const fn check(state: &AgentState) -> Result<(), Refusal> {
