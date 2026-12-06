@@ -591,7 +591,12 @@ async fn one_install_runs_per_host() {
         tokio::spawn(async move { installer.install(asked, Origin::User).await })
     };
     // The first install is at the consent, holding the host.
-    rig.records.reached.notified().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        rig.records.reached.notified(),
+    )
+    .await
+    .expect("the install reached its consent record");
     assert_eq!(
         rig.installer.install(asked, Origin::User).await,
         InstallOutcome::Rejected(Rejected::Busy)
