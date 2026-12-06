@@ -1312,6 +1312,24 @@ fn recent_projects_round_trip_through_state_db() {
     );
     let refused = call(&app, "recent_project_note", json!({"project": "../etc"})).unwrap_err();
     assert_eq!(refused["code"], "invalid_argument");
+    for project in ["api", "api", "home"] {
+        call(&app, "recent_project_forget", json!({"project": project})).unwrap();
+    }
+    assert_eq!(
+        call(&app, "recent_projects", json!({})).unwrap(),
+        json!(["web"])
+    );
+    let refused = call(
+        &app,
+        "recent_project_forget",
+        json!({"project": "x".repeat(65)}),
+    )
+    .unwrap_err();
+    assert_eq!(refused["code"], "invalid_argument");
+    assert_eq!(
+        call(&app, "recent_projects", json!({})).unwrap(),
+        json!(["web"])
+    );
 }
 
 /// First launch in an empty config directory, through the real composition

@@ -166,7 +166,11 @@ export type TerminalStatus =
        * Herdr command ran. Rescan or Start core is theirs to choose.
        */
       waiting?: true;
+      projectFolder?: true;
     };
+
+/** An inaccessible project folder prevents starting a restored pane in another directory. */
+export class RestoreFolderError extends Error {}
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
 /** A shell of This computer in Home. */
@@ -233,6 +237,10 @@ export class TerminalController {
   readonly #hostLinks: HostLinkClient | undefined;
   readonly #savedLinkHost: string | undefined;
   readonly openFresh: (() => void) | undefined;
+  readonly restoredLocal: boolean;
+  readonly chooseFolder: (() => void) | undefined;
+  readonly changeSavedFolder: ((path: string) => void) | undefined;
+  readonly #checkRestoreFolder: (() => Promise<void>) | undefined;
   /** Starts a new session after the key this pane held stopped answering. */
   readonly newSession: (() => void) | undefined;
   /** Reads the host's sessions again: what an unconfirmed request did. */
@@ -415,6 +423,10 @@ export class TerminalController {
       renderer?: RendererPreference;
       hostLinks?: HostLinkClient;
       openFresh?: () => void;
+      restoredLocal?: boolean;
+      chooseFolder?: () => void;
+      changeSavedFolder?: (path: string) => void;
+      checkRestoreFolder?: () => Promise<void>;
       spec?: SessionSpec;
       /** Opens a link the user Ctrl+clicked (Cmd+clicked on macOS). */
       openLink?: (url: string) => void;
@@ -487,6 +499,10 @@ export class TerminalController {
         : undefined;
     this.#hostLinks = options.hostLinks;
     this.openFresh = options.openFresh;
+    this.restoredLocal = options.restoredLocal === true;
+    this.chooseFolder = options.chooseFolder;
+    this.changeSavedFolder = options.changeSavedFolder;
+    this.#checkRestoreFolder = options.checkRestoreFolder;
     this.#runtime = options.runtime;
     this.newSession = options.newSession;
     this.rescan = options.rescan;
@@ -2121,17 +2137,21 @@ export class TerminalController {
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
     this.#openGate = undefined;
-    const sessions: Pick<SessionClient, "open"> = gate
-      ? {
-          open: async (...args) => {
-            await gate;
-            // Gone while it waited: nothing is opened, so nothing is left
-            // to close for the pane that took this one's place.
-            if (this.#disposed) throw new Error("the pane was replaced before it opened");
-            return this.#sessions.open(...args);
-          },
-        }
-      : this.#sessions;
+    const checkFolder = this.#checkRestoreFolder;
+    const sessions: Pick<SessionClient, "open"> =
+      gate || checkFolder
+        ? {
+            open: async (...args) => {
+              await gate;
+              // Gone while it waited: nothing is opened, so nothing is left
+              // to close for the pane that took this one's place.
+              if (!current()) throw new Error("the pane was replaced before it opened");
+              await checkFolder?.();
+              if (!current()) throw new Error("the pane was replaced before it opened");
+              return this.#sessions.open(...args);
+            },
+          }
+        : this.#sessions;
     this.#inflight = sessions
       .open(this.spec, this.#sentSize, {
         runtime: {
@@ -2211,6 +2231,9 @@ export class TerminalController {
           kind: "failed",
           message,
           code,
+          ...(error instanceof RestoreFolderError || code === "folder_unavailable"
+            ? { projectFolder: true }
+            : {}),
           ...(this.#afterLoss ? { afterLoss: true } : {}),
         });
         return undefined;

@@ -97,6 +97,7 @@ const COMMANDS: &[&str] = &[
     "layout_save_inspector",
     "recent_projects",
     "recent_project_note",
+    "recent_project_forget",
     "trigger_defaults_save",
     "trigger_pattern_check",
     "trigger_prepare",

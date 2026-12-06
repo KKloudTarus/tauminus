@@ -568,6 +568,7 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
     plain: Option<bool>,
     size: GridSize,
     project: Option<String>,
+    folder: Option<String>,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
     on_prompt: Channel<PromptRequest>,
@@ -605,6 +606,15 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
                     .as_deref()
                     .map(|id| login_in_project(&app.state::<ProjectsState>(), &login, id))
                     .transpose()?;
+                if let Some(folder) = folder.as_deref() {
+                    let path = tauminus_domain::HostPath::parse(OsFamily::Posix, folder)
+                        .map_err(|e| CommandError::new(ErrorCode::FolderUnavailable, e.to_string()))?;
+                    let target = &mut project_login.get_or_insert_with(|| login.clone()).target.session;
+                    if target.command.is_some() {
+                        return Err(CommandError::new(ErrorCode::FolderUnavailable, "A saved startup command cannot restore the terminal's working directory."));
+                    }
+                    target.folder = Some(path);
+                }
                 if let Some(shell) = app
                     .state::<crate::preflight::PreflightState>()
                     .saved_shell(&login)

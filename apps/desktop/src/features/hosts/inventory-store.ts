@@ -37,6 +37,8 @@ import {
 
 export interface HostInventory {
   readonly scanning: boolean;
+  /** Timestamp of a successful scan on this link. A cached read cannot establish absence. */
+  readonly confirmedScanMs?: number | undefined;
   /** The last answer of the backend; kept when a scan fails. */
   readonly view: SessionInventoryView | undefined;
   /** Why a scan call did not answer at all; a failed scan is in `view.failure`. */
@@ -199,6 +201,7 @@ export function scanSummary(label: string, view: SessionInventoryView): string {
 interface Watch {
   unsubscribe: () => void;
   up: boolean;
+  generation: number;
 }
 
 export class InventoryStore {
@@ -272,7 +275,7 @@ export class InventoryStore {
     }
     for (const host of hosts) {
       if (this.#watch.has(host)) continue;
-      const watch: Watch = { unsubscribe: () => {}, up: false };
+      const watch: Watch = { unsubscribe: () => {}, up: false, generation: 0 };
       this.#watch.set(host, watch);
       void this.read(host);
       if (!this.#links) continue;
@@ -295,6 +298,10 @@ export class InventoryStore {
     const up = linkIsUp(link);
     const was = watch.up;
     watch.up = up;
+    if (was && !up) {
+      watch.generation++;
+      this.#update(host, { confirmedScanMs: undefined });
+    }
     if (up && !was) void this.scan(host);
   }
 
@@ -368,9 +375,10 @@ export class InventoryStore {
     if (running) return running;
     const epoch = this.#epoch.get(host) ?? 0;
     this.#bump(host);
-    this.#update(host, { scanning: true, error: undefined });
+    const generation = this.#watch.get(host)?.generation;
+    this.#update(host, { scanning: true, error: undefined, confirmedScanMs: undefined });
     const flight = this.#client.scan(host).then(
-      (view) => this.#finish(host, epoch, { view }, announce),
+      (view) => this.#finish(host, epoch, { view }, announce, generation),
       (error: unknown) => this.#fail(host, epoch, error),
     );
     this.#flights.set(host, flight);
@@ -382,11 +390,20 @@ export class InventoryStore {
     epoch: number,
     answer: { view: SessionInventoryView },
     announce: { readonly label: string } | undefined,
+    generation: number | undefined,
   ): void {
     if ((this.#epoch.get(host) ?? 0) !== epoch) return;
     this.#flights.delete(host);
     this.#bump(host);
-    this.#update(host, { scanning: false, view: answer.view, error: undefined });
+    const watch = this.#watch.get(host);
+    const sameLink = !this.#links || (watch?.up && watch.generation === generation);
+    this.#update(host, {
+      scanning: false,
+      view: answer.view,
+      error: undefined,
+      confirmedScanMs:
+        sameLink && !answer.view.failure ? (answer.view.scannedMs ?? undefined) : undefined,
+    });
     if (announce && !answer.view.failure) {
       this.#notify?.(scanSummary(announce.label, answer.view));
     }

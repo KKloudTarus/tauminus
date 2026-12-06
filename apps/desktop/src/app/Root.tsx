@@ -24,13 +24,14 @@ import { StartScreen as Start } from "@/features/start/StartScreen.tsx";
 import { Rail } from "@/features/sidebar/Rail.tsx";
 import type { PaneId } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
+import { ProjectDialog } from "@/features/hosts/ProjectDialog.tsx";
 import { SplitBanner, WindowBar } from "@/features/workspace/WindowBar.tsx";
 import { TabDialogs } from "@/features/workspace/TabDialogs.tsx";
 import { TabStrip } from "@/features/workspace/TabStrip.tsx";
 import { QuitDialog } from "@/features/lifecycle/QuitDialog.tsx";
 import { computeQuitImpact } from "@/features/lifecycle/quit-impact.ts";
 import { UpdateStatusMark } from "@/features/updates/UpdateStatusMark.tsx";
-import type { HostView } from "@/ipc/index.ts";
+import type { HostView, ProjectView } from "@/ipc/index.ts";
 
 import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
@@ -73,6 +74,7 @@ export function Root({
   const focusedSpec = useSyncExternalStore(workspace.subscribe, () => workspace.focusedSpec());
   const {
     sidebar,
+    restorePath,
     inspectorWidth,
     addingHost,
     navSheet,
@@ -312,6 +314,7 @@ export function Root({
           )}
           <TabStrip shell={shell} />
           <FirstLaunchHint shell={shell} />
+          {project && <MissingSpaceBanner shell={shell} project={project} />}
           <div data-work-area className="relative min-h-0 min-w-0 flex-1 overflow-hidden p-2">
             {/* Under an open file the sessions keep running, out of reach of focus. */}
             <div className="contents" inert={editing && !suspended}>
@@ -493,6 +496,13 @@ export function Root({
         />
       )}
       <TabDialogs shell={shell} />
+      {restorePath && (
+        <ProjectDialog
+          shell={shell}
+          mode={{ kind: "path", project: restorePath.project }}
+          onClose={() => shell.finishRestorePath()}
+        />
+      )}
       <Palette shell={shell} />
       <LegacyDialogs shell={shell} />
       <TooltipLayer />
@@ -673,4 +683,56 @@ function ShellToasts({ shell }: { shell: AppShell }) {
   const toast = useToast();
   useEffect(() => shell.onToast((message) => toast(message)), [shell, toast]);
   return null;
+}
+
+/** Restore choices stay in the affected project's work area. */
+function MissingSpaceBanner({ shell, project }: { shell: AppShell; project: ProjectView }) {
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      const stops = [
+        shell.subscribe(notify),
+        shell.workspace.subscribe(notify),
+        shell.inventory?.subscribe(notify),
+      ];
+      return () => {
+        for (const stop of stops) stop?.();
+      };
+    },
+    [shell],
+  );
+  const count = useSyncExternalStore(subscribe, () => shell.missingSpaceSessions(project)?.length);
+  if (count === undefined || project.origin.kind !== "herdr") return null;
+  return (
+    <section
+      aria-label={`Restore ${project.name}`}
+      className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-sm"
+    >
+      <p className="mr-auto">
+        <strong>
+          Herdr space {project.origin.space} for {project.name} no longer exists.
+        </strong>
+      </p>
+      <Button size="sm" onClick={() => shell.freshTerminalForMissingSpace(project)}>
+        Open with fresh terminals
+      </Button>
+      {count > 0 && (
+        <Button size="sm" onClick={() => shell.reopenMissingSpaceTmux(project)}>
+          Reopen tmux tabs ({count})
+        </Button>
+      )}
+      <Button
+        size="sm"
+        disabled={!shell.canForgetRecent}
+        {...(!shell.canForgetRecent
+          ? { reason: "Recent projects are unavailable in this window" }
+          : {})}
+        onClick={() => void shell.forgetMissingSpace(project)}
+      >
+        Remove from recent
+      </Button>
+      <Button size="sm" variant="ghost" onClick={() => shell.dismissMissingSpace(project)}>
+        Dismiss
+      </Button>
+    </section>
+  );
 }

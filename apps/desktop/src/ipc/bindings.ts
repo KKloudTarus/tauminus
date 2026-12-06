@@ -18,7 +18,7 @@ export const commands = {
 	 *  `shell` is the path of a shell [`local_shells`] lists, for this session
 	 *  only; absent, the default shell. Any other path is refused.
 	 */
-	sessionOpen: (project: string, size: GridSize, shell: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, onOutput, onExit })),
+	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
 	/**
 	 *  The shells a new terminal on This computer may start, the default
 	 *  first: the known shells found on `PATH` until the inventory lists them
@@ -341,6 +341,8 @@ export const commands = {
 	recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
 	/**  Puts a project first among the recent ones. Home is not kept. */
 	recentProjectNote: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
+	/**  Removes a project from the device's recent list. */
+	recentProjectForget: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_forget", { project })),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**
@@ -494,7 +496,7 @@ export const commands = {
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A
@@ -1220,7 +1222,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent";
+"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -1604,10 +1606,11 @@ export type GuardVerdict = {
 	class: GuardClass,
 };
 
-/**
- *  A Herdr terminal's name, and the space its label names.
- */
-export type HerdrOriginView = { session: string; space: string | null }
+/**  A Herdr terminal's name, and the space its label names. */
+export type HerdrOriginView = {
+	session: string,
+	space: string | null,
+};
 
 export type HistoryHitSpec = {
 	/**  Pass to `history_output` for the full output. */

@@ -80,6 +80,11 @@ export function TerminalView({
         </output>
       )}
       {status.kind === "cached" && <CachedPane status={status} controller={controller} />}
+      {controller.restoredLocal && status.kind === "running" && (
+        <output className="border-t border-line px-3 py-1 text-xs text-muted">
+          The previous local shell ended. A new shell is running.
+        </output>
+      )}
       {status.kind === "exited" && (
         <output className="block border-t border-line bg-surface-1 px-3 py-1.5 text-xs text-muted">
           {remote ? "Connection closed" : "Process exited"}
@@ -93,6 +98,48 @@ export function TerminalView({
             onRescan={() => controller.rescanHerdr()}
             onStartCore={controller.startHerdr}
           />
+        ) : status.projectFolder ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 border-t border-line p-2 text-sm"
+          >
+            <span>{status.message}</span>
+            {controller.changeSavedFolder && (
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const path = new FormData(event.currentTarget).get("folder");
+                  if (typeof path === "string" && path.length > 0)
+                    controller.changeSavedFolder?.(path);
+                }}
+              >
+                <label>
+                  New folder{" "}
+                  <input
+                    name="folder"
+                    required
+                    defaultValue={
+                      controller.spec.kind === "local" || controller.spec.kind === "host"
+                        ? controller.spec.folder
+                        : ""
+                    }
+                  />
+                </label>
+                <button type="submit" className="btn">
+                  Open in this folder
+                </button>
+              </form>
+            )}
+            {controller.chooseFolder && (
+              <button type="button" className="btn" onClick={controller.chooseFolder}>
+                Choose another folder
+              </button>
+            )}
+            <button type="button" className="btn" onClick={() => controller.retry()}>
+              Retry
+            </button>
+          </div>
         ) : controller.spec.kind === "unavailable" && controller.openFresh ? (
           <div className="flex items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs">
             <output className="min-w-0 flex-1">{status.message}</output>
@@ -127,6 +174,11 @@ export function TerminalView({
         ) : (
           <output className="block border-t border-line bg-surface-1 px-3 py-1.5 text-xs text-error">
             Could not start the shell: {status.message}
+            {controller.restoredLocal && (
+              <button type="button" className="btn ml-2" onClick={() => controller.retry()}>
+                Retry
+              </button>
+            )}
           </output>
         ))}
       {(fill?.kind === "echoed" || fill?.kind === "failed") && (

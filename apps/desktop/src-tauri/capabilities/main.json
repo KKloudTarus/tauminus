@@ -88,6 +88,7 @@
     "allow-layout-save-inspector",
     "allow-recent-projects",
     "allow-recent-project-note",
+    "allow-recent-project-forget",
     "allow-trigger-defaults-save",
     "allow-trigger-pattern-check",
     "allow-trigger-prepare",

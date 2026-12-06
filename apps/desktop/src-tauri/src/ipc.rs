@@ -160,6 +160,8 @@ pub(crate) enum ErrorCode {
     Internal,
     NotARepository,
     GitFileAbsent,
+    // The saved working directory could not be opened.
+    FolderUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
