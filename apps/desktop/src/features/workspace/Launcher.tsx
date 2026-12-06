@@ -15,7 +15,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { type AppShell, type LaunchPlace, type TabLauncher, sessionHost } from "@/app/shell.ts";
 import { AgentMark, Settings, TerminalMark, WebPage } from "@/design/icons.tsx";
-import { Menu, type MenuEntry } from "@/design/Menu.tsx";
+import { Menu, type MenuEntry, type MenuItem } from "@/design/Menu.tsx";
 import type { InventoryView, LocalShellView } from "@/ipc/index.ts";
 
 /** Why the Coding agents rows wait: agents start from New tab with M5-07 (#154). */
@@ -96,9 +96,9 @@ export function agentRows(
   setup: (url: string) => void,
   unavailable?: string,
   launch?: (group: string) => void,
-): MenuEntry[] {
-  const installed: MenuEntry[] = [];
-  const missing: MenuEntry[] = [];
+): MenuItem[] {
+  const installed: MenuItem[] = [];
+  const missing: MenuItem[] = [];
   for (const [group, label, url] of agentTools) {
     const probe = inventory.probes.find((p) => p.group === group);
     if (probe?.status === "notFound") {
@@ -192,7 +192,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     if (!hostId || !store || current.hostId !== hostId || current.unavailable) return;
     const project = target.kind === "project" ? target.project.id : null;
     try {
-      const identity = JSON.stringify([hostId, project, group]);
+      const identity = JSON.stringify([hostId, project, current.path ?? null, group]);
       let pending = unclaimedStarts.get(shell);
       if (!pending) {
         pending = new Map();
@@ -216,21 +216,47 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
       }
       const key = await start;
       if (key.hostId !== hostId) throw new Error("Started session belongs to another host");
+      // A scan already underway may predate the successful start.
+      const joined = store.state(hostId).scanning;
       await store.scan(hostId);
       const state = store.state(hostId);
       const row = state.view?.sessions.find(
         (item) => item.instance === key.instance && item.id === key.runtimeId,
       );
+      const view = state.view;
+      const confirmed =
+        view !== undefined &&
+        !view.scanning &&
+        !state.scanning &&
+        !state.error &&
+        !view.failure &&
+        state.confirmedScanMs !== undefined &&
+        state.confirmedScanMs === view.scannedMs;
+      // The native agent launcher starts tmux sessions. A scan can succeed
+      // for another runtime while tmux itself is unconfirmed.
+      const tmux = view?.runtimes.find((runtime) => runtime.kind === "tmux");
+      const listed = tmux?.state === "running" || tmux?.state === "notRunning";
       if (
-        state.error ||
-        state.view?.failure ||
-        state.confirmedScanMs === undefined ||
-        row?.witness == null
+        !row &&
+        confirmed &&
+        listed &&
+        view.skipped === 0 &&
+        !joined &&
+        pending.get(identity) === start
       ) {
+        pending.delete(identity);
+        throw new Error(
+          "The started agent session has ended. Select the agent again to start a new session.",
+        );
+      }
+      if (!confirmed || tmux?.state !== "running" || row?.witness == null) {
         throw new Error(
           "Agent started. Select this agent again to retry attaching its existing session.",
         );
       }
+      const latest = shell.launchPlace(target);
+      if (latest.hostId !== hostId || latest.path !== current.path || latest.unavailable)
+        throw new Error("The launch target changed before the agent could attach.");
       const attached = shell.attachRuntimeSession(
         hostId,
         { instance: key.instance, runtimeId: key.runtimeId },
