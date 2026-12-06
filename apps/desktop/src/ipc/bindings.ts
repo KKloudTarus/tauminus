@@ -465,7 +465,9 @@ export const commands = {
 	/**
 	 *  Imports the aliases at `chosen`, positions in the preview `token`
 	 *  showed, into the "SSH config" group. An alias a saved host now repeats
-	 *  is skipped and reported.
+	 *  is skipped and reported, every one with its reason. Past 30 s before
+	 *  its save starts, it fails with `timed_out` and saves nothing; a save
+	 *  that has started ends, and the import with it.
 	 */
 	hostsImportSshConfigChosen: (token: number, chosen: number[]) => typedError<SshConfigImported, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen })),
 	/**
@@ -475,7 +477,11 @@ export const commands = {
 	 */
 	hostsImportFrom: (kind: ImportKind) => typedError<{
 	added: number,
-	/**  How many were skipped; `skipped` lists the first 50. */
+	/**
+	 *  How many were skipped; `skipped` lists the first 50 for another
+	 *  client's file or a cloud, and every one for `~/.ssh/config`, whose
+	 *  import takes at most 10 000 chosen aliases.
+	 */
 	skippedCount: number,
 	skipped: SkippedHost[],
 	view: HostsView,
@@ -1855,7 +1861,11 @@ export type ImportKind =
 
 export type ImportResult = {
 	added: number,
-	/**  How many were skipped; `skipped` lists the first 50. */
+	/**
+	 *  How many were skipped; `skipped` lists the first 50 for another
+	 *  client's file or a cloud, and every one for `~/.ssh/config`, whose
+	 *  import takes at most 10 000 chosen aliases.
+	 */
 	skippedCount: number,
 	skipped: SkippedHost[],
 	view: HostsView,

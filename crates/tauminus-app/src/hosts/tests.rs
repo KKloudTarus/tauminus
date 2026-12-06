@@ -15,6 +15,8 @@ struct MemoryStore {
     /// The next save reports that another window changed the list.
     conflict: AtomicBool,
     next: AtomicUsize,
+    /// How long each save takes, in milliseconds: a slow disk.
+    slow: std::sync::atomic::AtomicU64,
 }
 
 impl HostStore for MemoryStore {
@@ -29,6 +31,10 @@ impl HostStore for MemoryStore {
         _read: StoreVersion,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
         Box::pin(async move {
+            let slow = self.slow.load(Ordering::Relaxed);
+            if slow > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+            }
             if self.fail.load(Ordering::Relaxed) {
                 return Err(StoreError::Io(std::io::Error::other("disk full")));
             }
@@ -1319,6 +1325,57 @@ fn reached(alias: &str, user: &str, hostname: &str, port: u16) -> ConfigHost {
         port: Some(port),
         ..entry(alias, hostname)
     }
+}
+
+#[tokio::test]
+async fn a_config_import_past_its_deadline_saves_nothing() {
+    let (store, book) = book().await;
+    let entries = vec![reached("db", "vinh", "db.internal", 22)];
+
+    // The deadline passes once the change is made, before the save.
+    let late = book
+        .import_entries_by(IMPORT_GROUP, entries.clone(), tokio::time::Instant::now())
+        .await;
+    assert!(matches!(late, Err(HostBookError::TimedOut)), "{late:?}");
+    // Or while another edit holds the list.
+    let held = book.inventory.lock().await;
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        book.import_entries_by(
+            IMPORT_GROUP,
+            entries,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+        ),
+    )
+    .await
+    .expect("the import waited past its deadline");
+    drop(held);
+    assert!(matches!(waited, Err(HostBookError::TimedOut)), "{waited:?}");
+
+    assert!(store.saved.lock().unwrap().is_none());
+    assert_eq!(book.snapshot().await, Inventory::default());
+}
+
+#[tokio::test]
+async fn a_config_import_whose_save_started_in_time_ends_saved() {
+    let (store, book) = book().await;
+    store.slow.store(300, Ordering::Relaxed);
+    let started = tokio::time::Instant::now();
+
+    let (report, inventory) = book
+        .import_entries_by(
+            IMPORT_GROUP,
+            vec![reached("db", "vinh", "db.internal", 22)],
+            started + std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+
+    // The save outlasted the deadline, and landed: memory and disk agree.
+    assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(store.saved.lock().unwrap().as_ref(), Some(&inventory));
+    assert_eq!(book.snapshot().await, inventory);
 }
 
 #[tokio::test]

@@ -18,6 +18,8 @@ use crate::ipc::ErrorCode;
 struct MemoryStore {
     saved: Mutex<Inventory>,
     next: AtomicUsize,
+    /// The next save waits until this is notified, when set: a stalled disk.
+    hold: Mutex<Option<Arc<Notify>>>,
 }
 
 impl HostStore for MemoryStore {
@@ -33,8 +35,14 @@ impl HostStore for MemoryStore {
         inventory: &'a Inventory,
         _read: tauminus_app::ports::StoreVersion,
     ) -> BoxFuture<'a, Result<tauminus_app::ports::StoreVersion, StoreError>> {
-        *self.saved.lock().unwrap() = inventory.clone();
-        Box::pin(async { Ok(tauminus_app::ports::StoreVersion(None)) })
+        let hold = self.hold.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
+            *self.saved.lock().unwrap() = inventory.clone();
+            Ok(tauminus_app::ports::StoreVersion(None))
+        })
     }
 
     fn new_id(&self) -> String {
@@ -273,6 +281,87 @@ async fn an_alias_saved_since_the_preview_is_skipped_with_its_reason() {
             ("broken", "Bad configuration option: compresion"),
         ]
     );
+}
+
+#[tokio::test]
+async fn every_skipped_alias_is_listed_past_the_fifty_another_import_lists() {
+    let book = book().await;
+    let source = Config {
+        entries: (0..60)
+            .map(|n| ConfigHost {
+                problem: Some(format!("refused {n}")),
+                ..alias(&format!("h{n}"), "vinh", "h.test", None)
+            })
+            .collect(),
+        ..Config::default()
+    };
+    let import = ConfigImport::default();
+    let shown = preview(&import, &book, &source).await.unwrap();
+
+    let done = import_chosen(&import, &book, shown.token, (0..60).collect())
+        .await
+        .unwrap();
+
+    assert_eq!(done.result.skipped_count, 60);
+    let skipped: Vec<_> = done
+        .result
+        .skipped
+        .iter()
+        .map(|s| (s.alias.clone(), s.reason.clone()))
+        .collect();
+    let all: Vec<_> = (0..60)
+        .map(|n| (format!("h{n}"), format!("refused {n}")))
+        .collect();
+    assert_eq!(skipped, all);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_import_that_cannot_start_its_save_in_time_fails_and_saves_nothing() {
+    let store = Arc::new(MemoryStore::default());
+    let book = HostBook::open(Arc::clone(&store) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    let source = config();
+    let import = ConfigImport::default();
+    let shown = preview(&import, &book, &source).await.unwrap();
+    // Another window's save holds the list, on a stalled disk.
+    let release = Arc::new(Notify::new());
+    *store.hold.lock().unwrap() = Some(Arc::clone(&release));
+    let started = tokio::time::Instant::now();
+
+    let ((), error) = tokio::join!(save(&book, "other", "other.test", "root"), async {
+        // Bounded here too, so an import with no deadline fails this test
+        // instead of waiting for the list forever.
+        let error = tokio::time::timeout(
+            READ_LIMIT + Duration::from_secs(5),
+            import_chosen(&import, &book, shown.token, vec![0, 1]),
+        )
+        .await
+        .expect("the import waited for the list past its limit")
+        .unwrap_err();
+        release.notify_one();
+        error
+    });
+
+    assert_eq!(started.elapsed(), READ_LIMIT);
+    assert_eq!(error.code, ErrorCode::TimedOut);
+    assert_eq!(
+        error.message,
+        "the import took longer than 30 s: nothing was saved"
+    );
+    let labels = |inventory: &Inventory| -> Vec<String> {
+        inventory
+            .hosts()
+            .map(|h| h.label.as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(labels(&book.snapshot().await), ["other"]);
+    assert_eq!(labels(&store.saved.lock().unwrap()), ["other"]);
+    // The list shown can be imported again, once the disk answers.
+    let done = import_chosen(&import, &book, shown.token, vec![0, 1])
+        .await
+        .unwrap();
+    assert_eq!(done.result.added, 2);
 }
 
 #[tokio::test]

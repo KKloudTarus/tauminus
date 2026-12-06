@@ -426,8 +426,8 @@ describe("An import under way", () => {
     ).toEqual(["db-1", "web-1"]);
   });
 
-  it("lets every skip it was told of be read, the ones past ten behind a disclosure", async () => {
-    let told = { listed: 12, count: 12 };
+  it("lets every skip be read, the ones past ten behind a disclosure", async () => {
+    let told = 12;
     const made = await setup({
       wrap: (client) => ({
         ...client,
@@ -435,7 +435,7 @@ describe("An import under way", () => {
           const done = await client.importSshConfig(token, chosen);
           return {
             ...done,
-            result: { ...done.result, skipped: skips(told.listed), skippedCount: told.count },
+            result: { ...done.result, skipped: skips(told), skippedCount: told },
           };
         },
       }),
@@ -451,12 +451,15 @@ describe("An import under way", () => {
     await more.click();
     await expect.element(report.getByText("h11: reason 11")).toBeVisible();
     await expect.element(report.getByText("h12: reason 12")).toBeVisible();
-    await expect.element(report.getByText(/not listed/)).not.toBeInTheDocument();
-    // Past the 50 the backend lists, the rest are counted.
-    told = { listed: 50, count: 55 };
+    // Past the 50 another client's import lists, an SSH config import
+    // still lists every skip.
+    told = 1234;
     await row("prompt → alice@prompt.test:22").click();
     await importButton().click();
-    await expect.element(report.getByText("5 more skipped, not listed")).toBeVisible();
+    // The disclosure stays open as the user left it.
+    await expect.element(report.getByText("1,224 more skipped", { exact: true })).toBeVisible();
+    await expect.element(report.getByText("h1234: reason 1234")).toBeVisible();
+    await expect.element(report.getByText(/not listed/)).not.toBeInTheDocument();
   });
 });
 

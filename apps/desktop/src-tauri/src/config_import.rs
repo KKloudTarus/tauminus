@@ -14,18 +14,19 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::ports::{ConfigHost, SshConfigSource};
-use tauminus_app::{ConfigState, HostBook, HostBookError};
+use tauminus_app::{ConfigState, HostBook, HostBookError, config_states_in};
 use tauminus_domain::MAX_HOSTS;
 use tauri::State;
 
-use crate::hosts::{Hosts, ImportResult, SshConfig, import_result, is_bidi_control};
+use crate::hosts::{Hosts, ImportResult, SshConfig, import_result_listing, is_bidi_control};
 use crate::ipc::{CommandError, ErrorCode};
 
 /// The longest alias, user or address shown, and the longest path or reason.
 const MAX_NAME: usize = 255;
 const MAX_TEXT: usize = 512;
 /// A whole reading, from the first file read to the list shown (ADR 0005):
-/// past it the reading fails and another may start.
+/// past it the reading fails and another may start. An import of the
+/// chosen aliases has the same limit, up to the start of its save.
 const READ_LIMIT: Duration = Duration::from_secs(30);
 /// What is kept of it for marking the aliases against the saved hosts: the
 /// files and `ssh -G` runs get the rest.
@@ -127,7 +128,9 @@ pub(crate) async fn ssh_config_preview(
 
 /// Imports the aliases at `chosen`, positions in the preview `token`
 /// showed, into the "SSH config" group. An alias a saved host now repeats
-/// is skipped and reported.
+/// is skipped and reported, every one with its reason. Past 30 s before
+/// its save starts, it fails with `timed_out` and saves nothing; a save
+/// that has started ends, and the import with it.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn hosts_import_ssh_config_chosen(
@@ -162,7 +165,9 @@ pub(crate) async fn preview(
             })?;
         let entries = Arc::new(listing.hosts);
         let token = import.next.fetch_add(1, Ordering::Relaxed);
-        let shown = shown(token, book, &entries, listing.total).await;
+        let listed = &entries[..entries.len().min(MAX_HOSTS)];
+        let states = book.config_states(listed).await;
+        let shown = shown(token, &entries, states, listing.total);
         *import
             .pending
             .lock()
@@ -194,6 +199,7 @@ pub(crate) async fn import_chosen(
     token: u32,
     mut chosen: Vec<u32>,
 ) -> Result<SshConfigImported, CommandError> {
+    let deadline = tokio::time::Instant::now() + READ_LIMIT;
     if chosen.len() > MAX_HOSTS {
         return Err(CommandError::new(
             ErrorCode::InvalidArgument,
@@ -232,25 +238,37 @@ pub(crate) async fn import_chosen(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let (report, inventory) = book
-        .import_entries(tauminus_app::IMPORT_GROUP, picked)
+        .import_entries_by(tauminus_app::IMPORT_GROUP, picked, deadline)
         .await
-        .map_err(CommandError::from)?;
+        .map_err(|error| match error {
+            HostBookError::TimedOut => CommandError::new(
+                ErrorCode::TimedOut,
+                format!(
+                    "the import took longer than {} s: nothing was saved",
+                    READ_LIMIT.as_secs()
+                ),
+            ),
+            other => CommandError::from(other),
+        })?;
+    // Marked against the list the import left, with no wait for the lock:
+    // the save has landed, and the import reports it.
+    let states = config_states_in(&inventory, &entries[..shown]);
     Ok(SshConfigImported {
-        result: import_result(report, &inventory),
-        preview: self::shown(token, book, &entries, total).await,
+        // Every skip, as at most 10 000 aliases are chosen.
+        result: import_result_listing(report, &inventory, MAX_HOSTS),
+        preview: self::shown(token, &entries, states, total),
     })
 }
 
-/// The first [`MAX_HOSTS`] of `entries`, each with what importing it would
-/// do now, of `total` the config names.
-async fn shown(
+/// The first [`MAX_HOSTS`] of `entries`, each with `states`, what importing
+/// it would do now, of `total` the config names.
+fn shown(
     token: u32,
-    book: &HostBook,
     entries: &[ConfigHost],
+    states: Vec<ConfigState>,
     total: usize,
 ) -> SshConfigPreview {
     let listed = &entries[..entries.len().min(MAX_HOSTS)];
-    let states = book.config_states(listed).await;
     let hosts = listed
         .iter()
         .zip(states)

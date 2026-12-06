@@ -239,9 +239,9 @@ export function useSshConfigImport({
 /** What an import that skipped some of the chosen hosts did, and why each was skipped. */
 function Report({ result, chosen }: { result: ImportResult; chosen: number }) {
   const shown = result.skipped.slice(0, LISTED_SKIPS);
+  // The backend lists every skip of an SSH config import, at most the
+  // 10,000 aliases one may choose.
   const folded = result.skipped.slice(LISTED_SKIPS);
-  // The backend lists the first skips it made; the rest are counted.
-  const unlisted = result.skippedCount - result.skipped.length;
   return (
     <div
       role="alert"
@@ -258,7 +258,7 @@ function Report({ result, chosen }: { result: ImportResult; chosen: number }) {
         </ul>
         {folded.length > 0 && (
           <details className="mt-1">
-            <summary>{`${folded.length} more skipped`}</summary>
+            <summary>{`${folded.length.toLocaleString("en")} more skipped`}</summary>
             <ul aria-label="More skipped hosts" className="mt-1 mb-0 pl-4">
               {folded.map((skip, at) => (
                 // oxlint-disable-next-line react/no-array-index-key -- aliases may repeat
@@ -266,9 +266,6 @@ function Report({ result, chosen }: { result: ImportResult; chosen: number }) {
               ))}
             </ul>
           </details>
-        )}
-        {unlisted > 0 && (
-          <p className="mt-1 mb-0">{`${unlisted.toLocaleString("en")} more skipped, not listed`}</p>
         )}
       </div>
     </div>

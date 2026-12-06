@@ -24,6 +24,9 @@ pub enum HostBookError {
     Store(#[from] StoreError),
     #[error("could not read {what}: {error}")]
     Config { what: String, error: std::io::Error },
+    /// The deadline passed before the save started: nothing was written.
+    #[error("took longer than it allows: nothing was saved")]
+    TimedOut,
 }
 
 /// A rule copied, and the inventory before and after the save.
@@ -54,6 +57,36 @@ pub enum ConfigState {
     Added(String),
     /// Why it cannot be saved. An import skips it with this reason.
     Problem(String),
+}
+
+/// What importing each of `entries` would do to `inventory`, in their order
+/// (spec 4.4-R2): the checks [`HostBook::import_entries`] makes. O(H + n).
+pub fn config_states_in(inventory: &Inventory, entries: &[ConfigHost]) -> Vec<ConfigState> {
+    let saved = Saved::of(inventory);
+    let labels: std::collections::HashSet<&str> =
+        inventory.hosts().map(|h| h.label.as_str()).collect();
+    // An entry is only read here; the id it would get is made on import.
+    let placeholder = HostId::parse("preview");
+    entries
+        .iter()
+        .map(|entry| {
+            if let Some(problem) = &entry.problem {
+                return ConfigState::Problem(problem.clone());
+            }
+            match placeholder
+                .clone()
+                .and_then(|id| host_from_config(id, entry.clone()))
+            {
+                Err(reason) => ConfigState::Problem(reason.to_string()),
+                Ok(host) if labels.contains(host.label.as_str()) => {
+                    ConfigState::Added(host.label.as_str().to_owned())
+                }
+                Ok(host) => saved.find(&host).map_or(ConfigState::New, |label| {
+                    ConfigState::Added(label.to_owned())
+                }),
+            }
+        })
+        .collect()
 }
 
 /// Which saved hosts an imported entry repeats.
@@ -430,12 +463,28 @@ impl HostBook {
         &self,
         change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
     ) -> Result<(Inventory, Inventory), HostBookError> {
-        let mut current = self.inventory.lock().await;
+        self.edit_when_by(None, change).await
+    }
+
+    /// As [`HostBook::edit_when`], refused with [`HostBookError::TimedOut`]
+    /// when `deadline` passes before the save starts: while the list is
+    /// held by another edit, or once the change is made. A save that has
+    /// started is left to end, so one that lands is never reported as
+    /// timed out, and the list in memory stays the one on disk.
+    async fn edit_when_by(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
+    ) -> Result<(Inventory, Inventory), HostBookError> {
+        let mut current = self.lock_by(deadline).await?;
         let mut next = current.clone();
         if !change(&mut next)? {
             return Ok((current.clone(), next));
         }
         next.carry_policy_revisions(&current)?;
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(HostBookError::TimedOut);
+        }
         let version = match self.store.save(&next, self.version()).await {
             Ok(version) => version,
             Err(StoreError::Conflict) => {
@@ -446,6 +495,19 @@ impl HostBook {
         };
         let before = self.hold(&mut current, next.clone(), version);
         Ok((before, next))
+    }
+
+    /// The list, waited for until `deadline` at most.
+    async fn lock_by(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<tokio::sync::MutexGuard<'_, Inventory>, HostBookError> {
+        match deadline {
+            None => Ok(self.inventory.lock().await),
+            Some(deadline) => tokio::time::timeout_at(deadline, self.inventory.lock())
+                .await
+                .map_err(|_| HostBookError::TimedOut),
+        }
     }
 
     /// Replaces the inventory with `next` if it is still `expected`, and
@@ -579,7 +641,7 @@ impl HostBook {
                 what: source.what().to_owned(),
                 error,
             })?;
-        self.add_entries(source.group(), entries, Repeats::Name)
+        self.add_entries(source.group(), entries, Repeats::Name, None)
             .await
     }
 
@@ -587,32 +649,7 @@ impl HostBook {
     /// 4.4-R2): the checks [`HostBook::import_entries`] makes, against the
     /// hosts as saved now. Nothing is saved. O(H + n).
     pub async fn config_states(&self, entries: &[ConfigHost]) -> Vec<ConfigState> {
-        let inventory = self.inventory.lock().await;
-        let saved = Saved::of(&inventory);
-        let labels: std::collections::HashSet<&str> =
-            inventory.hosts().map(|h| h.label.as_str()).collect();
-        // An entry is only read here; the id it would get is made on import.
-        let placeholder = HostId::parse("preview");
-        entries
-            .iter()
-            .map(|entry| {
-                if let Some(problem) = &entry.problem {
-                    return ConfigState::Problem(problem.clone());
-                }
-                match placeholder
-                    .clone()
-                    .and_then(|id| host_from_config(id, entry.clone()))
-                {
-                    Err(reason) => ConfigState::Problem(reason.to_string()),
-                    Ok(host) if labels.contains(host.label.as_str()) => {
-                        ConfigState::Added(host.label.as_str().to_owned())
-                    }
-                    Ok(host) => saved.find(&host).map_or(ConfigState::New, |label| {
-                        ConfigState::Added(label.to_owned())
-                    }),
-                }
-            })
-            .collect()
+        config_states_in(&*self.inventory.lock().await, entries)
     }
 
     /// Adds `entries`, aliases of `~/.ssh/config`, to the group named
@@ -626,7 +663,21 @@ impl HostBook {
         group: &str,
         entries: Vec<ConfigHost>,
     ) -> Result<(ImportReport, Inventory), HostBookError> {
-        self.add_entries(group, entries, Repeats::NameOrAddress)
+        self.add_entries(group, entries, Repeats::NameOrAddress, None)
+            .await
+    }
+
+    /// As [`HostBook::import_entries`], by `deadline`: past it before the
+    /// save starts, nothing is saved and the import fails with
+    /// [`HostBookError::TimedOut`]. A save that has started ends, and the
+    /// import with it.
+    pub async fn import_entries_by(
+        &self,
+        group: &str,
+        entries: Vec<ConfigHost>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(ImportReport, Inventory), HostBookError> {
+        self.add_entries(group, entries, Repeats::NameOrAddress, Some(deadline))
             .await
     }
 
@@ -635,6 +686,7 @@ impl HostBook {
         group: &str,
         entries: Vec<ConfigHost>,
         repeats: Repeats,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(ImportReport, Inventory), HostBookError> {
         let mut ids = Vec::with_capacity(entries.len() + 1);
         for _ in 0..=entries.len() {
@@ -642,7 +694,7 @@ impl HostBook {
         }
         // One id for the import's group and each folder it might make, no
         // more than the group list has room for.
-        let free_groups = MAX_GROUPS.saturating_sub(self.inventory.lock().await.groups().count());
+        let free_groups = MAX_GROUPS.saturating_sub(self.lock_by(deadline).await?.groups().count());
         let folders: usize = entries
             .iter()
             .map(|e| e.folder.len().min(MAX_FOLDERS))
@@ -654,8 +706,8 @@ impl HostBook {
         }
         let name = group.to_owned();
         let mut report = ImportReport::default();
-        let inventory = self
-            .edit(|inventory| {
+        let (_, inventory) = self
+            .edit_when_by(deadline, |inventory| {
                 let mut fresh = group_ids.into_iter();
                 let name = Label::parse(&name)?;
                 // The import's own group is a top-level one: a folder of the
@@ -726,7 +778,7 @@ impl HostBook {
                         Err(e) => return Err(e),
                     }
                 }
-                Ok(())
+                Ok(true)
             })
             .await?;
         Ok((report, inventory))
