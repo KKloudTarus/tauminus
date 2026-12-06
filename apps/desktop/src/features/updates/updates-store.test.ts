@@ -337,6 +337,85 @@ describe("UpdatesStore", () => {
     expect(store.getSnapshot().error).toBe("failed to spawn staged installer");
   });
 
+  it("prefers explicit non-network backend error over navigator.onLine === false", async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis.navigator, "onLine");
+    Object.defineProperty(globalThis.navigator, "onLine", {
+      value: false,
+      configurable: true,
+    });
+    try {
+      const store = new UpdatesStore(
+        {
+          version: async () => ({ current: "0.5.0", ready: null }),
+          check: async () => ({ current: "0.5.0", update: NEW }),
+          install: async () => {
+            throw new SessionCommandError({
+              code: "protocol_error",
+              message: "local installer verification failed",
+            });
+          },
+          postpone: async () => {},
+          restart: async () => {},
+        },
+        memory(),
+      );
+      await store.check(true);
+      await store.download();
+      expect(store.getSnapshot().phase).toBe("failed");
+      expect(store.getSnapshot().failed).toBe("install");
+      expect(store.getSnapshot().error).toBe("local installer verification failed");
+    } finally {
+      if (original) {
+        Object.defineProperty(globalThis.navigator, "onLine", original);
+      } else {
+        delete (globalThis.navigator as { onLine?: boolean }).onLine;
+      }
+    }
+  });
+
+  it("serializes overlapping restart requests and preserves postponed when disarm fails", async () => {
+    let restartCalls = 0;
+    let rejectFirst: ((error: Error) => void) | undefined;
+    const store = new UpdatesStore(
+      {
+        version: async () => ({
+          current: "0.14.0",
+          ready: { version: "0.15.0", current: "0.14.0", error: null },
+        }),
+        check: async () => ({ current: "0.14.0", update: null }),
+        install: async () => {},
+        postpone: async () => {},
+        restart: () => {
+          restartCalls += 1;
+          return new Promise<void>((_, reject) => {
+            rejectFirst = reject;
+          });
+        },
+      },
+      memory(),
+    );
+
+    await store.loadVersion();
+    expect(await store.postpone()).toBe(true);
+
+    const first = store.restart();
+    const second = store.restart();
+    expect(restartCalls).toBe(1);
+    expect(store.getSnapshot().restarting).toBe(true);
+
+    rejectFirst?.(
+      new SessionCommandError({
+        code: "store_failed",
+        message: "could not disarm postponed update",
+      }),
+    );
+    await Promise.all([first, second]);
+
+    expect(store.getSnapshot().restarting).toBe(false);
+    expect(store.getSnapshot().postponed).toBe(true);
+    expect(store.getSnapshot().error).toBe("could not disarm postponed update");
+  });
+
   it("reports download progress and stops in Ready to restart when finished", async () => {
     let step: ((percent: number) => void) | undefined;
     let finish: (() => void) | undefined;

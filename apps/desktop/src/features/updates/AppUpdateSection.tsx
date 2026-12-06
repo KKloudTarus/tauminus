@@ -252,16 +252,24 @@ export function AppUpdateSection({
                   {state.error && <p className="tm-set-error">{state.error}</p>}
 
                   <div className="tm-set-actions">
-                    <Button size="sm" data-autofocus onClick={() => setAskingRestart(false)}>
+                    <Button
+                      size="sm"
+                      data-autofocus
+                      disabled={state.restarting}
+                      onClick={() => setAskingRestart(false)}
+                    >
                       Cancel
                     </Button>
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={transfersLoading}
+                      busy={state.restarting}
+                      disabled={transfersLoading || state.restarting}
                       {...(transfersLoading
                         ? { reason: "Waiting for active SFTP transfers to load" }
-                        : {})}
+                        : state.restarting
+                          ? { reason: "Restart in progress" }
+                          : {})}
                       onClick={() => void store.restart()}
                     >
                       Restart now

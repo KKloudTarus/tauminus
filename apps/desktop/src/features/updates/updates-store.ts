@@ -32,6 +32,8 @@ export interface UpdatesState {
   readonly failed?: "check" | "install" | undefined;
   /** True after the user clicked Later on a Ready to restart update. */
   readonly postponed: boolean;
+  /** True while `restart()` is in flight, preventing overlapping restart requests. */
+  readonly restarting: boolean;
   /** Whether to look when the app starts. */
   readonly auto: boolean;
   /** The user asked; a quiet check at start says nothing unless it finds a version. */
@@ -68,6 +70,7 @@ export class UpdatesStore {
       current: currentVersion,
       progress: 0,
       postponed: false,
+      restarting: false,
       auto: read(storage, AUTO_KEY) !== "0",
       asked: false,
     };
@@ -228,7 +231,7 @@ export class UpdatesStore {
 
   /** Keeps the prepared update for the next start without restarting now. */
   async postpone(): Promise<boolean> {
-    if (this.#state.phase !== "ready") return false;
+    if (this.#state.phase !== "ready" || this.#state.restarting) return false;
     try {
       await this.#client.postpone();
       this.#set({ ...this.#state, postponed: true, error: undefined });
@@ -239,18 +242,27 @@ export class UpdatesStore {
     }
   }
 
-  /** Restarts the app into the installed update. */
+  /** Restarts the app into the installed update. Serialized so concurrent clicks cannot race. */
   async restart(): Promise<void> {
-    if (this.#state.phase !== "ready") return;
+    if (this.#state.phase !== "ready" || this.#state.restarting) return;
+    this.#set({ ...this.#state, restarting: true, error: undefined });
     try {
       await this.#client.restart();
+      this.#set({ ...this.#state, restarting: false });
     } catch (error) {
-      // `store_failed` means disarming `staged.json` failed before launch, so
-      // the on-disk postponed flag is still armed. Any launch/install failure
-      // happened after disarming, so clear `postponed` to match disk state.
-      const stillPostponed = this.#state.postponed && errorCodeOf(error) === "store_failed";
+      // Only clear `postponed` when the backend error proves disarming succeeded
+      // and a subsequent launch/install step failed. Preserve `postponed` on
+      // `store_failed` (disarm failed), `not_found`, or unclassified errors.
+      const code = errorCodeOf(error);
+      const disarmedBeforeFailure =
+        code === "launch_failed" ||
+        code === "protocol_error" ||
+        code === "connect_failed" ||
+        code === "internal";
+      const stillPostponed = this.#state.postponed && !disarmedBeforeFailure;
       this.#set({
         ...this.#state,
+        restarting: false,
         postponed: stillPostponed,
         error: messageOf(error),
       });
@@ -295,8 +307,11 @@ function errorCodeOf(error: unknown): string | undefined {
 }
 
 function isOfflineError(error: unknown): boolean {
-  if (errorCodeOf(error) === "connect_failed") {
-    return true;
+  const code = errorCodeOf(error);
+  // Prefer an explicit backend error code over browser connectivity so a local
+  // installer/verification failure while offline is still reported as Failed.
+  if (code !== undefined) {
+    return code === "connect_failed";
   }
   if (
     typeof navigator !== "undefined" &&
