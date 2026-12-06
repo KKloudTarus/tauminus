@@ -67,6 +67,45 @@ impl<T> std::ops::Deref for Reading<'_, T> {
     }
 }
 
+/// Each saved host's policy revision as of the list last published, read
+/// without awaiting and without the list's lock. The last word of an
+/// automatic save asks it, as nothing may be awaited between that word and
+/// the rename. A change is visible from the moment it is published.
+#[derive(Clone, Default)]
+pub struct PolicyMarks(Arc<StdMutex<HashMap<HostId, PolicyRevision>>>);
+
+impl std::fmt::Debug for PolicyMarks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyMarks").finish_non_exhaustive()
+    }
+}
+
+impl PolicyMarks {
+    fn of(inventory: &Inventory) -> HashMap<HostId, PolicyRevision> {
+        inventory
+            .hosts()
+            .filter_map(|host| {
+                let revision = inventory.policy_revision(&host.id).ok()?;
+                Some((host.id.clone(), revision))
+            })
+            .collect()
+    }
+
+    fn set(&self, inventory: &Inventory) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Self::of(inventory);
+    }
+
+    /// The revision of the host's policy, or `None` for a host not saved.
+    /// O(1).
+    pub fn revision(&self, id: &HostId) -> Option<PolicyRevision> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .copied()
+    }
+}
+
 #[derive(Default)]
 struct LoginRevision {
     transport: watch::Sender<u64>,
@@ -98,6 +137,7 @@ pub struct HostBook {
     /// and by an agent start from its check of the revision to the queueing
     /// of its command ([`crate::ports::AdmissionFence`]).
     order: Arc<StdMutex<()>>,
+    marks: PolicyMarks,
     login_revisions: StdMutex<LoginRevisions>,
     observer: OnceLock<PublicationObserver>,
     /// Where the Connections settings are read; the defaults until set.
@@ -113,8 +153,11 @@ impl std::fmt::Debug for HostBook {
 impl HostBook {
     pub async fn open(store: Arc<dyn HostStore>) -> Result<Self, StoreError> {
         let (inventory, version) = store.load().await?;
+        let marks = PolicyMarks::default();
+        marks.set(&inventory);
         Ok(Self {
             store,
+            marks,
             inventory: Mutex::new(inventory),
             version: StdMutex::new(version),
             revision: watch::Sender::new(0),
@@ -145,6 +188,8 @@ impl HostBook {
             let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
             let before = std::mem::replace(current, inventory);
             *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version;
+            // O(H): a list is copied whole to change, so this costs no more.
+            self.marks.set(current);
             self.revision.send_modify(|revision| *revision += 1);
             before
         };
@@ -210,9 +255,20 @@ impl HostBook {
         }
     }
 
+    /// A read of the list that does not wait: `None` while another task holds it.
+    pub(crate) fn try_reading(&self) -> Option<Reading<'_, Inventory>> {
+        self.inventory.try_lock().ok().map(Reading::new)
+    }
+
     /// Bumped on every change to the list, a sync's included.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
+    }
+
+    /// Where each host's policy revision is read without awaiting, from
+    /// whatever holds the handle. O(1).
+    pub fn policy_marks(&self) -> PolicyMarks {
+        self.marks.clone()
     }
 
     /// Follows transport and channel settings for a saved shell or tmux open.
