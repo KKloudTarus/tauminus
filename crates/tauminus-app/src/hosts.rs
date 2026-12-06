@@ -83,22 +83,22 @@ struct Witness {
 /// An added host must be there as intended; a changed host must hold every
 /// field the import set; a removed host must be gone. A host whose group
 /// the import set also needs that group chain as intended. Unrelated
-/// concurrent edits stay in the reloaded list. O(H + G) with the chain
-/// walk bounded by [`MAX_GROUP_DEPTH`].
+/// concurrent edits stay in the reloaded list. O(H + G): each group's
+/// chain is judged once, and hosts in a judged group reuse its verdict.
 fn witness(before: &Inventory, intended: &Inventory, loaded: &Inventory) -> Witness {
     let mut out = Witness::default();
-    let mut checked_groups = std::collections::HashSet::new();
+    let mut group_verdicts = HashMap::new();
     for host in intended.hosts() {
         let held = match before.host(&host.id) {
             None => {
                 loaded.host(&host.id) == Some(host)
-                    && groups_held(intended, loaded, host, &mut checked_groups)
+                    && groups_held(intended, loaded, host, &mut group_verdicts)
             }
             Some(old) if old == host => continue,
             Some(old) => loaded.host(&host.id).is_some_and(|now| {
                 fields_held(old, host, now)
                     && (old.group == host.group
-                        || groups_held(intended, loaded, host, &mut checked_groups))
+                        || groups_held(intended, loaded, host, &mut group_verdicts))
             }),
         };
         if held {
@@ -136,27 +136,37 @@ fn fields_held(old: &Host, intended: &Host, now: &Host) -> bool {
 }
 
 /// The destination group of `host` and its parents are in `loaded` as
-/// `intended` has them.
+/// `intended` has them. `verdicts` keeps each group's outcome, held or
+/// not, once its whole ancestry is checked, so every host in a group gets
+/// the same verdict and each group is compared once: O(G) over a witness.
 fn groups_held<'a>(
     intended: &'a Inventory,
     loaded: &Inventory,
     host: &'a Host,
-    checked: &mut std::collections::HashSet<&'a GroupId>,
+    verdicts: &mut HashMap<&'a GroupId, bool>,
 ) -> bool {
-    let mut destination = host.group.as_ref();
-    while let Some(id) = destination {
-        if !checked.insert(id) {
-            break;
+    let mut path = Vec::new();
+    let mut at = host.group.as_ref();
+    // A group's verdict is its ancestry's: the first group that differs, or
+    // one already judged, decides it for every group below it on the path.
+    let verdict = loop {
+        let Some(id) = at else { break true };
+        if let Some(&known) = verdicts.get(id) {
+            break known;
         }
-        let Some(group) = intended.group(id) else {
-            return false;
-        };
-        if loaded.group(id) != Some(group) {
-            return false;
+        path.push(id);
+        if path.len() > MAX_GROUP_DEPTH {
+            break false;
         }
-        destination = group.parent.as_ref();
+        match intended.group(id) {
+            Some(group) if loaded.group(id) == Some(group) => at = group.parent.as_ref(),
+            _ => break false,
+        }
+    };
+    for id in path {
+        verdicts.insert(id, verdict);
     }
-    true
+    verdict
 }
 
 /// Name of the group that hosts imported from `~/.ssh/config` go into.

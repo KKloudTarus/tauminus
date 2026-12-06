@@ -2313,3 +2313,80 @@ async fn the_revised_list_follows_each_held_list() {
     assert!(deleted.revision > saved.revision);
     assert_eq!(*deleted.inventory, book.snapshot().await);
 }
+
+/// Two aliases share one import group. A group another instance renamed
+/// before the reload fails both; one left alone confirms both. The verdict
+/// is per group, so the second host never reuses a half-checked chain.
+#[tokio::test]
+async fn hosts_in_one_import_group_share_its_verdict_after_an_unconfirmed_write() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        RenamedAfterRename,
+        RenamedWithLostReply,
+        Unchanged,
+    }
+    for case in [
+        Case::RenamedAfterRename,
+        Case::RenamedWithLostReply,
+        Case::Unchanged,
+    ] {
+        let (store, book) = book().await;
+        *store.import_fault.lock().unwrap() = Some(match case {
+            Case::RenamedAfterRename => ImportFault::DirectoryFlush,
+            Case::RenamedWithLostReply | Case::Unchanged => ImportFault::LostRenameReply,
+        });
+        if !matches!(case, Case::Unchanged) {
+            *store.after_publish.lock().unwrap() = Some(Box::new(|list| {
+                let mut group = list
+                    .groups()
+                    .find(|g| g.name.as_str() == IMPORT_GROUP)
+                    .unwrap()
+                    .clone();
+                group.name = Label::parse("renamed").unwrap();
+                list.put_group(group).unwrap();
+            }));
+        }
+
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![
+                    reached("db", "ops", "db.internal", 22),
+                    reached("cache", "ops", "cache.internal", 22),
+                ],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+
+        match case {
+            Case::RenamedAfterRename => {
+                let (report, _) = result.unwrap();
+                assert_eq!(report.added, Vec::<HostId>::new(), "{case:?}");
+                assert_eq!(
+                    report.skipped,
+                    [
+                        ("db".into(), UNCONFIRMED.into()),
+                        ("cache".into(), UNCONFIRMED.into())
+                    ],
+                    "{case:?}"
+                );
+            }
+            Case::RenamedWithLostReply => {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("does not match"), "{message}");
+            }
+            Case::Unchanged => {
+                let (report, list) = result.unwrap();
+                assert_eq!(
+                    report.added,
+                    [
+                        by_label(&list, "db").id.clone(),
+                        by_label(&list, "cache").id.clone()
+                    ]
+                );
+                assert_eq!(report.skipped, Vec::<(String, String)>::new());
+            }
+        }
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
