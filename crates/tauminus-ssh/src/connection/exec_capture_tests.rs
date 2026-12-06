@@ -16,6 +16,8 @@ use tokio::time::{sleep, timeout};
 use super::*;
 use crate::{AgentSource, HostKeyStore, RusshConnector};
 
+mod herdr;
+
 struct TestClient;
 
 impl client::Handler for TestClient {
@@ -33,6 +35,7 @@ struct Fixture {
     opening: Notify,
     allow_open: Notify,
     started: Notify,
+    subsystems: AtomicUsize,
     closed: Notify,
     delayed_slot: Option<DelayedSlot>,
     connection_open: watch::Sender<bool>,
@@ -49,6 +52,7 @@ impl Default for Fixture {
             opening: Notify::new(),
             allow_open: Notify::new(),
             started: Notify::new(),
+            subsystems: AtomicUsize::new(0),
             closed: Notify::new(),
             delayed_slot: None,
             connection_open: watch::channel(false).0,
@@ -137,6 +141,7 @@ impl server::Handler for TestServer {
         _: &str,
         session: &mut server::Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.0.subsystems.fetch_add(1, Ordering::Relaxed);
         ready(if self.0.sftp {
             session.channel_success(channel)
         } else {
@@ -257,18 +262,7 @@ async fn connected_fixture(fixture: Arc<Fixture>) -> Arc<Connection> {
             .unwrap();
         let _ = session.await;
     });
-    let target = SshTarget::new(
-        Endpoint::new(
-            UserName::parse("test").unwrap(),
-            HostName::parse("127.0.0.1").unwrap(),
-            port,
-        )
-        .unwrap(),
-        vec![],
-        Route::Direct,
-        AuthOptions::default(),
-    )
-    .unwrap();
+    let target = fixture_target(port);
     let keys = HostKeyStore::new(
         vec![],
         std::env::temp_dir().join(format!(
@@ -281,6 +275,21 @@ async fn connected_fixture(fixture: Arc<Fixture>) -> Arc<Connection> {
         .connect(&target, Arc::new(TrustTestHost), Arc::default(), false)
         .await
         .unwrap()
+}
+
+fn fixture_target(port: u16) -> SshTarget {
+    SshTarget::new(
+        Endpoint::new(
+            UserName::parse("test").unwrap(),
+            HostName::parse("127.0.0.1").unwrap(),
+            port,
+        )
+        .unwrap(),
+        vec![],
+        Route::Direct,
+        AuthOptions::default(),
+    )
+    .unwrap()
 }
 
 #[tokio::test]

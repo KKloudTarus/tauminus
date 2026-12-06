@@ -64,12 +64,11 @@ async fn scan(
         }
     }
 
-    let connection = Arc::clone(connection);
     let mut stream = open_owned(
         slots,
         OpenClass::Regular,
-        Arc::clone(&connection),
-        async move { connection.open_streamlocal(&socket).await },
+        Arc::clone(connection),
+        move |conn, _| Box::pin(async move { conn.open_streamlocal(&socket).await }),
         |stream| ExecStream {
             stream,
             complete: false,

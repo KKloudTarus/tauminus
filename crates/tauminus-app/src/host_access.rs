@@ -1131,18 +1131,22 @@ impl OpenFailure {
 /// Runs `open` in a task of its own, which owns the result. The caller may
 /// stop waiting, but the open is never dropped while the connection lives.
 /// The slot stays held through cleanup when the channel arrives late.
-async fn open_owned<A, T, Fut, Discard>(
+async fn open_owned<A, T, Discard>(
     slots: &Arc<Semaphore>,
     class: OpenClass,
     connection: Arc<dyn SshConnection>,
-    open: Fut,
+    open: impl for<'a> FnOnce(
+        &'a dyn SshConnection,
+        &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<A, ConnectError>>
+    + Send
+    + 'static,
     deliver: impl FnOnce(A) -> T + Send + 'static,
     discard: impl FnOnce(T) -> Discard + Send + 'static,
 ) -> Result<T, OpenFailure>
 where
     A: Send + 'static,
     T: Send + 'static,
-    Fut: Future<Output = Result<A, ConnectError>> + Send + 'static,
     Discard: Future<Output = ()> + Send + 'static,
 {
     let opens = match class {
@@ -1159,7 +1163,15 @@ where
     let (tx, rx) = oneshot::channel::<Result<T, String>>();
     tokio::spawn(async move {
         let lifecycle = async {
-            let result = open.await.map(deliver).map_err(|e| e.to_string());
+            if tx.is_closed() {
+                return;
+            }
+            // The receiver belongs to the Herdr or other host-access caller.
+            // A late reply still has an owner, but a retry needs that receiver.
+            let result = open(connection.as_ref(), &|| !tx.is_closed())
+                .await
+                .map(deliver)
+                .map_err(|e| e.to_string());
             if let Err(Ok(late)) = tx.send(result) {
                 discard(late).await;
             }
@@ -1238,12 +1250,11 @@ async fn open_sftp(
     class: OpenClass,
     connection: &Arc<dyn SshConnection>,
 ) -> Result<Arc<dyn SftpPort>, String> {
-    let conn = Arc::clone(connection);
     open_owned(
         slots,
         class,
         Arc::clone(connection),
-        async move { conn.open_sftp().await },
+        |conn, waiting| conn.open_sftp_while(waiting),
         std::convert::identity,
         |late| async move { drop(late) },
     )
@@ -1623,13 +1634,12 @@ async fn open_exec(
     } else {
         OpenClass::Regular
     };
-    let conn = Arc::clone(connection);
     let stream_connection = Arc::clone(connection);
     open_owned(
         opens,
         class,
         Arc::clone(connection),
-        async move { conn.open_session().await },
+        |conn, waiting| conn.open_session_while(waiting),
         move |channel| UnsentExec {
             channel: Some(channel),
             permits: Some(permits),
