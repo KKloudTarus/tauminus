@@ -508,11 +508,11 @@ if [ -n "${first_apt:-}" ] && canon /usr/bin/apt-cache && [ -n "$P_dpkgq" ] && [
 elif [ -n "${P_rpm:-}" ] && [ -n "${first_dnf:-}${first_yum:-}${first_zypper:-}" ]; then
   # An rpm of the right name must own the file. The copy check above also verifies its digest.
   # Keep epoch:version-release through review, execution and the installed-package check.
-  # A solver display without an explicit candidate epoch cannot approve a package.
+  # DNF is asked for the epoch explicitly. Zypper omits the prefix for epoch zero.
   full_evr() {
     case "$1" in *:*) e=${1%%:*}; vr=${1#*:};; *) return 1;; esac
     case "$e" in ''|*[!0-9]*) return 1;; esac
-    case "$vr" in ''|*[!A-Za-z0-9.+~_-]*) return 1;; ?*-?*) return 0;; *) return 1;; esac
+    case "$vr" in ''|*[!A-Za-z0-9.+~_-]*|-*|*-|*-*-*) return 1;; ?*-?*) return 0;; *) return 1;; esac
   }
   read_rpm_candidate() {
     installed=$(tl rpm -qf --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH} %{EPOCHNUM}' "$T/usr/bin/tmux" 2>/dev/null) || return 0
@@ -532,16 +532,24 @@ elif [ -n "${P_rpm:-}" ] && [ -n "${first_dnf:-}${first_yum:-}${first_zypper:-}"
         elif [ -z "$newer" ] && [ "$candidate" = "$ver" ]; then relation=equal; fi
       fi
     elif [ -n "${first_zypper:-}" ]; then
+      # Zypper omits a zero epoch in both the update listing and the repository search.
+      # Compare its normalized installed edition to rpm and pin the normalized candidate.
+      zypper_editions() {
+        tl awk -F ' *[|] *' -v mode="$1" -v v="$ver" -v a="$arch" '
+          function evr(s) { return index(s, ":") ? s : "0:" s }
+          mode == "updates" && $3 == "tmux" && $6 == a {
+            if (NF == 6 && $2 != "" && evr($4) == v) print evr($5); else print "unknown";
+          }
+          mode == "current" && NF == 6 && $2 == "tmux" && $3 == "package" &&
+            $5 == a && $6 != "" && $6 !~ /^[(]?System|^@System/ && evr($4) == v { print v; exit }
+        '
+      }
       updates=$("$T$first_zypper" --non-interactive --no-refresh --terse list-updates --type package 2>/dev/null) || updates=''
-      # Only the installed column may omit zero: rpm verified that epoch independently.
-      candidate=$(printf '%s\n' "$updates" | tl awk -F ' *[|] *' -v v="$ver" -v a="$arch" '
-        $3 == "tmux" && $6 == a {
-          if ($4 == v || ("0:" $4) == v) print $5; else print "unknown";
-        }')
-      if full_evr "$candidate" && [ "$candidate" != "$ver" ]; then relation=newer
+      candidate=$(printf '%s\n' "$updates" | zypper_editions updates)
+      if full_evr "$candidate" && [ "${candidate%%:*}" -ge "$4" ] && [ "$candidate" != "$ver" ]; then relation=newer
       elif [ -z "$candidate" ] && [ -n "$updates" ]; then
         available=$("$T$first_zypper" --non-interactive --no-refresh --terse search --details --match-exact --type package tmux 2>/dev/null) || available=''
-        same=$(printf '%s\n' "$available" | tl awk -F ' *[|] *' -v v="$ver" -v a="$arch" '$2=="tmux" && $3=="package" && $4==v && $5==a && $6 !~ /^[(]?System|^@System/ {print $4; exit}')
+        same=$(printf '%s\n' "$available" | zypper_editions current)
         if [ "$same" = "$ver" ]; then candidate=$ver; relation=equal; fi
       fi
     fi
@@ -3246,15 +3254,25 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
 
     #[cfg(unix)]
     #[test]
-    fn zypper_uses_explicit_candidate_epochs_and_rejects_incomplete_editions() {
+    fn zypper_normalizes_omitted_epochs_and_pins_the_verified_edition() {
         use super::super::commands::{Tools, update_steps};
         let box_ = Sandbox::fixed("zypper-epochs");
-        for (epoch, installed_column, available, update, newer) in [
-            (0, "3.4-1", "1:3.4-1", true, Some(true)),
-            (1, "1:3.4-1", "2:3.4-1", true, Some(true)),
-            (1, "1:3.4-1", "1:3.4-1", false, Some(false)),
-            (0, "3.4-1", "3.5-2", true, None),
+        for (epoch, installed_column, available, update, expected) in [
+            (0, "3.4-1", "3.5-2", true, Some(("0:3.5-2", true))),
+            (0, "0:3.4-1", "0:3.5-2", true, Some(("0:3.5-2", true))),
+            (0, "3.4-1", "3.4-1", false, Some(("0:3.4-1", false))),
+            (0, "3.4-1", "0:3.4-1", false, Some(("0:3.4-1", false))),
+            (0, "3.4-1", "1:3.4-1", true, Some(("1:3.4-1", true))),
+            (1, "1:3.4-1", "2:3.4-1", true, Some(("2:3.4-1", true))),
+            (1, "1:3.4-1", "1:3.4-1", false, Some(("1:3.4-1", false))),
             (1, "3.4-1", "2:3.4-1", true, None),
+            (1, "1:3.4-1", "3.5-2", true, None),
+            (1, "1:3.4-1", "3.4-1", false, None),
+            (0, "3.4-1", "1:3.4-1", false, None),
+            (0, "3.4-1", "bad:3.5-2", true, None),
+            (0, "3.4-1", "3.5", true, None),
+            (0, "3.4-1", "3.5--2", true, None),
+            (0, "3.4-1", ":3.4-1", false, None),
         ] {
             rpm_record(&box_, epoch);
             let listing = if update {
@@ -3268,8 +3286,13 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
 *) exit 1;; esac"#));
             let facts = read_of(&box_);
             assert_eq!(facts.installed, Some(format!("{epoch}:3.4-1")));
-            assert_eq!(facts.newer, newer);
-            assert_eq!(facts.candidate.as_deref(), newer.map(|_| available));
+            let context = format!("{epoch} {installed_column} {available} {update}");
+            assert_eq!(facts.newer, expected.map(|(_, newer)| newer), "{context}");
+            assert_eq!(
+                facts.candidate.as_deref(),
+                expected.map(|(evr, _)| evr),
+                "{context}"
+            );
             if let Some(candidate) = facts.candidate {
                 let manager = PackageManager::Zypper;
                 let steps = update_steps(
@@ -3280,7 +3303,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                 );
                 assert_eq!(
                     steps.last().unwrap().words.last().unwrap(),
-                    &format!("tmux={available}")
+                    &format!("tmux={candidate}")
                 );
             }
         }

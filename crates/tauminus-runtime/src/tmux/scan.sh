@@ -14,9 +14,11 @@ uid=$(id -u) || { printf '#end\t125\terror\n'; exit 125; }
 sock="${TMUX_TMPDIR:-/tmp}/tmux-$uid/default"
 nl=$(printf '\n_'); nl=${nl%_}
 exec 3>&1
+# The session loop yields one digit per session, including on tmux 3.2a and 3.3a.
+# Test for empty text: a nonempty list may contain more than one digit.
 out=$( { tmux -u -S "$sock" \
-  if-shell -F '#{==:#{server_sessions},0}' \
-    "display-message -p 'E #{server_sessions} #{pid}'" \
+  if-shell -F '#{==:#{S:1},}' \
+    "display-message -p 'E 0 #{pid}'" \
     "list-sessions -F 'S #{pid} #{start_time} #{session_id} #{session_created} #{session_windows} #{session_attached} #{session_name}' ; \
     list-sessions -F 'D #{session_id} #{session_path}' ; \
     display-message -p '=W=' ; \

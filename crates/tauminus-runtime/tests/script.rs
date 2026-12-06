@@ -189,6 +189,11 @@ fn skip(why: &str) {
     eprintln!("skipped: {why}");
 }
 
+/// The same tmux must create the fixture, run the scan and close its sessions.
+fn tmux_path() -> String {
+    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+}
+
 fn tmux_installed() -> bool {
     std::process::Command::new("tmux")
         .arg("-V")
@@ -211,7 +216,7 @@ impl Isolated {
             .args(["-L", "default"])
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", tmux_path())
             .env("TMUX_TMPDIR", self.scratch.path())
             .stdin(Stdio::null())
             .output()
@@ -259,7 +264,7 @@ impl Drop for Isolated {
             let _ = std::process::Command::new("tmux")
                 .args(["-L", "default", "kill-session", "-t", id])
                 .env_clear()
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", tmux_path())
                 .env("TMUX_TMPDIR", self.scratch.path())
                 .stderr(Stdio::null())
                 .status();
@@ -276,14 +281,63 @@ async fn the_real_scan_keeps_an_empty_running_server_distinct_from_no_server() {
     let mut tmux = Isolated::new();
     let work = tmux.dir("empty");
     let id = tmux.session("last", &work).await;
+    let pid = tmux.tmux(&["display-message", "-p", "#{pid}"]).await;
+    let second = tmux.session("another", &work).await;
+    let both = parse(&run_script(&tmux_path(), tmux.scratch.path()).await).unwrap();
+    assert_eq!(both.sessions.len(), 2);
+    tmux.tmux(&["kill-session", "-t", &second]).await;
+    let one = parse(&run_script(&tmux_path(), tmux.scratch.path()).await).unwrap();
+    assert_eq!(one.sessions.len(), 1);
     tmux.tmux(&["set-option", "-s", "exit-empty", "off"]).await;
     tmux.tmux(&["kill-session", "-t", &id]).await;
-    let output = run_script("/usr/bin:/bin", tmux.scratch.path()).await;
+    let output = run_script(&tmux_path(), tmux.scratch.path()).await;
+    let remaining_pid = tmux.tmux(&["display-message", "-p", "#{pid}"]).await;
     tmux.tmux(&["set-option", "-s", "exit-empty", "on"]).await;
+    assert_eq!(remaining_pid, pid);
     let facts = parse(&output).unwrap();
     assert_eq!(facts.runtimes[0].state, RuntimeState::Running);
     assert_eq!(facts.sessions.len(), 0);
     assert_eq!(facts.skipped, 0);
+}
+
+async fn assert_window_directories(
+    tmux: &Isolated,
+    notes_pane: &str,
+    record: &tauminus_app::inventory::SessionRecord,
+    api: &Path,
+    notes: &Path,
+) {
+    let api_dir = api.to_str().unwrap();
+    let notes_dir = notes.to_str().unwrap();
+    assert_eq!(
+        record.session.windows[0].start_dir.as_deref(),
+        Some(api_dir)
+    );
+    // Older tmux versions omit pane_start_path. In that case the scanner uses
+    // the session start directory while keeping the pane's actual current directory.
+    let pane_start = tmux
+        .tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            notes_pane,
+            "#{pane_start_path}",
+        ])
+        .await;
+    let expected_start = if pane_start.is_empty() {
+        api_dir
+    } else {
+        assert_eq!(pane_start, notes_dir);
+        notes_dir
+    };
+    assert_eq!(
+        record.session.windows[1].start_dir.as_deref(),
+        Some(expected_start)
+    );
+    assert_eq!(
+        record.session.windows[1].current_dir.as_deref(),
+        Some(notes_dir)
+    );
 }
 
 #[tokio::test]
@@ -302,16 +356,21 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
     tmux.session("dá»± Ã¡n", &api).await;
     tmux.session(&long, &api).await;
     tmux.session("bell\u{7}", &api).await;
-    tmux.tmux(&[
-        "new-window",
-        "-t",
-        &build,
-        "-c",
-        notes.to_str().unwrap(),
-        "sleep",
-        "600",
-    ])
-    .await;
+    let notes_pane = tmux
+        .tmux(&[
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &build,
+            "-c",
+            notes.to_str().unwrap(),
+            "sleep",
+            "600",
+        ])
+        .await;
     tmux.tmux(&[
         "split-window",
         "-t",
@@ -323,8 +382,7 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
     ])
     .await;
 
-    let path = "/usr/bin:/bin";
-    let output = run_script(path, tmux.scratch.path()).await;
+    let output = run_script(&tmux_path(), tmux.scratch.path()).await;
     assert_eq!(
         output.code,
         Some(0),
@@ -361,20 +419,8 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
     assert_eq!(record.session.key.runtime_id.as_str(), build);
     assert_eq!(record.session.windows.len(), 2, "two windows");
     assert_eq!(record.panes.len(), 3, "the first window has two panes");
-    let api_dir = api.to_str().unwrap();
+    assert_window_directories(&tmux, &notes_pane, record, &api, &notes).await;
     let notes_dir = notes.to_str().unwrap();
-    assert_eq!(
-        record.session.windows[0].start_dir.as_deref(),
-        Some(api_dir)
-    );
-    assert_eq!(
-        record.session.windows[1].start_dir.as_deref(),
-        Some(notes_dir)
-    );
-    assert_eq!(
-        record.session.windows[1].current_dir.as_deref(),
-        Some(notes_dir)
-    );
     // The version of the script's own line is the one tmux reports.
     let reported = tmux.tmux(&["-V"]).await;
     assert_eq!(
@@ -399,7 +445,7 @@ async fn a_scan_never_starts_a_server_and_a_missing_one_is_not_running() {
         return;
     }
     let scratch = Scratch::new("none");
-    let output = run_script("/usr/bin:/bin", scratch.path()).await;
+    let output = run_script(&tmux_path(), scratch.path()).await;
     let facts = parse(&output).unwrap();
     assert_eq!(facts.runtimes[0].state, RuntimeState::NotRunning);
     assert_eq!(facts.sessions.len(), 0);
@@ -429,7 +475,7 @@ async fn a_window_linked_into_another_session_and_at_a_second_index_is_listed_un
         .await;
     tmux.tmux(&["link-window", "-s", &source, "-t", &format!("{first}:7")])
         .await;
-    let output = run_script("/usr/bin:/bin", tmux.scratch.path()).await;
+    let output = run_script(&tmux_path(), tmux.scratch.path()).await;
     assert_eq!(output.code, Some(0));
     let facts = parse(&output).unwrap();
     assert_eq!(facts.skipped, 0, "tmux's own output skips nothing");
