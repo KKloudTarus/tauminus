@@ -191,6 +191,8 @@ export const commands = {
 	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
 	/**  Adds a host, or replaces the one with the same id. */
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
+	/**  Changes the picker flag without resubmitting connection settings or notes. */
+	hostSetFavourite: (id: string, favourite: boolean) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_favourite", { id, favourite })),
 	/**  Copies an existing saved record without trusting settings from the view. */
 	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
 	/**  Moves a saved host relative to another row or by one step in the sidebar. */
@@ -1697,6 +1699,10 @@ export type HostDependencyView = {
 export type HostFamilyView = "posix" | "windows";
 
 export type HostInput = {
+	/**  Omitted keeps the saved notes. An empty string clears them. */
+	notes?: string | null,
+	/**  Omitted keeps the saved flag. */
+	favourite?: boolean | null,
 	/**  Absent for a new host. */
 	id?: string | null,
 	label: string,
@@ -1728,6 +1734,8 @@ export type HostOverridesView = {
 };
 
 export type HostView = {
+	notes: string,
+	favourite: boolean,
 	id: string,
 	label: string,
 	address: string,
