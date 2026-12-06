@@ -87,6 +87,9 @@ struct JsonFile {
     /// Refuse a symlink or anything but a regular file at the path.
     strict: bool,
     pause: Pause,
+    /// Runs once a timed save's temporary files are written and flushed,
+    /// before its admission, in tests only.
+    staged: Pause,
     admitted: Pause,
 }
 
@@ -122,6 +125,7 @@ impl JsonFile {
             what,
             strict: false,
             pause: Pause::default(),
+            staged: Pause::default(),
             admitted: Pause::default(),
         }
     }
@@ -220,9 +224,9 @@ impl JsonFile {
     /// file per save.
     /// `before` runs under the writers' lock once the version check passed
     /// and before the file is replaced. A stale writer, whose check fails,
-    /// never runs it. It gets the save's admission: a timed save's hook
-    /// calls it before it publishes anything, so past the deadline the hook
-    /// writes nothing either (see [`Gate`]).
+    /// never runs it. It may name a companion file, which is written beside
+    /// the file and renamed first: a timed save admits both renames at once
+    /// (see [`Gate`]), so past the deadline it publishes neither.
     async fn save_at(
         &self,
         bytes: Result<Vec<u8>, serde_json::Error>,
@@ -245,12 +249,15 @@ impl JsonFile {
         let at = deadline.as_ref().map(|d| d.at);
         let admission = at.map(|_| Arc::new(AtomicBool::new(false)));
         let writer = admission.clone();
-        let admitted = self.admitted.clone();
+        let (staged, admitted) = (self.staged.clone(), self.admitted.clone());
         let work = blocking(move || {
             let check = Check {
-                commit: at
-                    .zip(writer.as_deref())
-                    .map(|(at, gate)| (at, gate, &admitted)),
+                commit: at.zip(writer.as_deref()).map(|(until, admission)| Commit {
+                    until,
+                    admission,
+                    staged: &staged,
+                    admitted: &admitted,
+                }),
                 what,
                 strict,
                 expected: Some(read.0),
@@ -497,28 +504,26 @@ impl JsonHostStore {
             // one beside the file is written, and the process carries it on.
             // The file it was saved with does not matter, so a host write
             // that then fails leaves a report that any process finds.
-            // Look up the pending migration notice inside the timed blocking
-            // worker. A previous writer may still hold it across sidecar I/O.
-            // A timed import's sidecar goes out only once its save is
-            // admitted: one that waited here past the deadline writes
-            // neither file.
-            let before: Arc<Before> = Arc::new(move |admit| {
+            // The hook only picks the report and serializes it: the sidecar
+            // is written by `replace_if` with the host file, and a timed
+            // import renames neither unless the save is admitted.
+            let before: Arc<Before> = Arc::new(move || {
                 let mut notice = notice.lock().unwrap_or_else(PoisonError::into_inner);
                 if notice.unstored.is_none() {
-                    return Ok(());
+                    return Ok(Prepared::default());
                 }
                 if let Some(kept) = read_notice_sidecar(&sidecar, now()) {
                     notice.adopt_if_newer(&kept);
                 }
-                if let Some(report) = &notice.unstored {
-                    admit()?;
-                    write_notice_sidecar(&sidecar, report)?;
-                }
+                let Some(report) = &notice.unstored else {
+                    return Ok(Prepared::default());
+                };
+                let bytes = notice_sidecar_bytes(report)?;
                 drop(notice);
-                if fail.swap(false, Ordering::SeqCst) {
-                    return Err(std::io::Error::other("the host file could not be written"));
-                }
-                Ok(())
+                Ok(Prepared {
+                    companion: Some((sidecar.clone(), bytes)),
+                    fail_after_companion: fail.swap(false, Ordering::SeqCst),
+                })
             });
             self.file.save_at(bytes, read, Some(before), deadline).await
         })
@@ -871,7 +876,7 @@ pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs
 
 /// What a save checks before it writes.
 struct Check<'a> {
-    commit: Option<(tokio::time::Instant, &'a AtomicBool, &'a Pause)>,
+    commit: Option<Commit<'a>>,
     /// What the file holds, for messages.
     what: &'static str,
     strict: bool,
@@ -884,27 +889,41 @@ struct Check<'a> {
     before: Option<&'a BeforeRef>,
 }
 
-/// A hook a save runs before it replaces the file. It gets the save's
-/// admission, to call before it publishes a file of its own.
-type Before = dyn Fn(&dyn Fn() -> std::io::Result<()>) -> std::io::Result<()> + Send + Sync;
-type BeforeRef = dyn Fn(&dyn Fn() -> std::io::Result<()>) -> std::io::Result<()> + Sync;
+/// The deadline of a timed save and the admission it shares with the timer
+/// in [`JsonFile::save_at`].
+#[derive(Clone, Copy)]
+struct Commit<'a> {
+    until: tokio::time::Instant,
+    admission: &'a AtomicBool,
+    staged: &'a Pause,
+    admitted: &'a Pause,
+}
 
-/// The admission of one timed save: the first publication it makes, its
-/// sidecar's or its rename, takes it, and only before the deadline. Past
-/// the deadline the timer has taken it (see [`JsonFile::save_at`]), and
-/// nothing is published. Once taken, the save's later writes go ahead. An
-/// untimed save is always admitted.
+/// What a save's hook adds: a companion file, its path and bytes, renamed
+/// right before the file itself.
+#[derive(Default)]
+struct Prepared {
+    companion: Option<(PathBuf, Vec<u8>)>,
+    /// Fails the save after the companion's rename, as a disk error before
+    /// the file's rename does. For tests.
+    fail_after_companion: bool,
+}
+
+/// A hook a save runs under the lock before it replaces the file.
+type Before = dyn Fn() -> std::io::Result<Prepared> + Send + Sync;
+type BeforeRef = dyn Fn() -> std::io::Result<Prepared> + Sync;
+
+/// The admission of one timed save, taken once, after every temporary file
+/// is written and flushed and right before the first rename. Past the
+/// deadline the timer has taken it (see [`JsonFile::save_at`]), and nothing
+/// is renamed. An untimed save is always admitted.
 struct Gate<'a> {
-    commit: Option<(tokio::time::Instant, &'a AtomicBool, &'a Pause)>,
-    taken: std::cell::Cell<bool>,
+    commit: Option<Commit<'a>>,
 }
 
 impl<'a> Gate<'a> {
-    fn new(commit: Option<(tokio::time::Instant, &'a AtomicBool, &'a Pause)>) -> Self {
-        Self {
-            commit,
-            taken: std::cell::Cell::new(false),
-        }
+    fn new(commit: Option<Commit<'a>>) -> Self {
+        Self { commit }
     }
 
     fn timed(&self) -> bool {
@@ -913,25 +932,27 @@ impl<'a> Gate<'a> {
 
     /// Admits the save, or fails with [`ImportExpired`] past its deadline.
     fn admit(&self) -> std::io::Result<()> {
-        let Some((until, admission, admitted)) = self.commit else {
+        let Some(commit) = self.commit else {
             return Ok(());
         };
-        if self.taken.get() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= until || admission.swap(true, Ordering::SeqCst) {
+        commit.staged.run();
+        if tokio::time::Instant::now() >= commit.until
+            || commit.admission.swap(true, Ordering::SeqCst)
+        {
             return Err(ImportExpired::error());
         }
-        self.taken.set(true);
-        admitted.run();
+        commit.admitted.run();
         Ok(())
     }
 }
 
 /// Replaces `path` with `bytes` if it still holds `check.expected`, under
-/// the writers' lock: the check, the temporary file, its flush, the rename
-/// and the directory's flush happen with no other writer between them.
-/// The lock drops on every return.
+/// the writers' lock: the check, the temporary files, their flush, the
+/// renames and the directory's flush happen with no other writer between
+/// them. The hook's companion, if any, is written and flushed with the file,
+/// then the save is admitted once, then the companion is renamed, then the
+/// file. A refused admission removes both temporary files. The lock drops on
+/// every return.
 fn replace_if(
     path: &Path,
     check: &Check<'_>,
@@ -941,7 +962,7 @@ fn replace_if(
     let _lock = lock_writers(path, check.what)?;
     if check
         .commit
-        .is_some_and(|(until, _, _)| tokio::time::Instant::now() >= until)
+        .is_some_and(|commit| tokio::time::Instant::now() >= commit.until)
     {
         return Err(ImportExpired::error().into());
     }
@@ -951,11 +972,25 @@ fn replace_if(
         return Err(StoreError::Conflict);
     }
     check.pause.run();
+    let prepared = check.before.map(|before| before()).transpose()?;
+    let prepared = prepared.unwrap_or_default();
+    let companion = prepared
+        .companion
+        .as_ref()
+        .map(|(path, bytes)| Staged::write(path, bytes, &new_id()))
+        .transpose()?;
+    let staged = Staged::write(path, bytes, temp_name)?;
     let gate = Gate::new(check.commit);
-    if let Some(before) = check.before {
-        before(&|| gate.admit())?;
+    gate.admit()?;
+    if let Some(companion) = companion {
+        let dir = companion.dir().to_owned();
+        companion.rename()?;
+        sync_directory(&dir)?;
     }
-    write_atomic_by(path, bytes, temp_name, &gate, sync_directory)
+    if prepared.fail_after_companion {
+        return Err(std::io::Error::other("the host file could not be written").into());
+    }
+    publish(staged, bytes, &gate, sync_directory)
 }
 
 /// An exclusive lock on `<path>.lock`, held until the handle drops; every
@@ -1041,50 +1076,94 @@ fn write_atomic_by(
     gate: &Gate<'_>,
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), StoreError> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)?;
-    let name = path
-        .file_name()
-        .map_or_else(|| "hosts".into(), |n| n.to_string_lossy());
-    let temp = dir.join(format!(".{name}.{temp_name}.tmp"));
-    let result = (|| {
+    let staged = Staged::write(path, bytes, temp_name)?;
+    gate.admit()?;
+    publish(staged, bytes, gate, sync)
+}
+
+/// Renames a written and flushed temporary file over its path, then flushes
+/// the directory. A timed save that fails here may have published.
+fn publish(
+    staged: Staged,
+    bytes: &[u8],
+    gate: &Gate<'_>,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), StoreError> {
+    let dir = staged.dir().to_owned();
+    // A reported rename failure can be a lost acknowledgement. Once
+    // rename succeeded, any directory flush failure can leave the new file visible.
+    staged.rename().map_err(|error| {
+        if gate.timed() {
+            ImportPublicationUncertain::error(error)
+        } else {
+            error
+        }
+    })?;
+    sync(&dir).map_err(|error| {
+        if gate.timed() {
+            ImportPublicationUncertain::after_rename(error, StoreVersion(Some(fingerprint(bytes))))
+        } else {
+            error
+        }
+    })?;
+    Ok(())
+}
+
+/// A temporary file beside `path`, written and flushed, removed on drop
+/// unless renamed over `path`. Its name is unguessable and it is created
+/// exclusively, which also refuses to follow a symlink planted at that name.
+struct Staged {
+    temp: PathBuf,
+    path: PathBuf,
+    renamed: bool,
+}
+
+impl Staged {
+    fn write(path: &Path, bytes: &[u8], temp_name: &str) -> std::io::Result<Self> {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
+        let name = path
+            .file_name()
+            .map_or_else(|| "hosts".into(), |n| n.to_string_lossy());
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let temp = dir.join(format!(".{name}.{temp_name}.tmp"));
         let mut file = options.open(&temp)?;
+        // Ours from here: the drop removes it on any error. A file that was
+        // already at the name is never removed.
+        let staged = Self {
+            temp,
+            path: path.to_owned(),
+            renamed: false,
+        };
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        gate.admit()?;
-        // A reported rename failure can be a lost acknowledgement. Once
-        // rename succeeded, any directory flush failure can leave the new file visible.
-        std::fs::rename(&temp, path).map_err(|error| {
-            if gate.timed() {
-                ImportPublicationUncertain::error(error)
-            } else {
-                error
-            }
-        })?;
-        sync(dir).map_err(|error| {
-            if gate.timed() {
-                ImportPublicationUncertain::after_rename(
-                    error,
-                    StoreVersion(Some(fingerprint(bytes))),
-                )
-            } else {
-                error
-            }
-        })
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        Ok(staged)
     }
-    result.map_err(StoreError::Io)
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    fn rename(mut self) -> std::io::Result<()> {
+        std::fs::rename(&self.temp, &self.path)?;
+        self.renamed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.renamed {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1108,9 +1187,10 @@ struct KeptReport {
     items: Vec<KeptLeftover>,
 }
 
-/// Writes the report next to `hosts.json` by replacing a temporary file, so a
-/// crash leaves the old copy or the new one. O(n).
-fn write_notice_sidecar(path: &Path, report: &TmuxReport) -> std::io::Result<()> {
+/// The sidecar's bytes for `report`. `replace_if` writes them next to
+/// `hosts.json` by replacing a temporary file, so a crash leaves the old copy
+/// or the new one. O(n).
+fn notice_sidecar_bytes(report: &TmuxReport) -> std::io::Result<Vec<u8>> {
     let kept = KeptReport {
         identity: report.identity.clone(),
         generation: report.generation,
@@ -1125,13 +1205,7 @@ fn write_notice_sidecar(path: &Path, report: &TmuxReport) -> std::io::Result<()>
             })
             .collect(),
     };
-    let bytes = serde_json::to_vec(&kept).map_err(std::io::Error::other)?;
-    // The hardening of every other file here: 0600, created exclusively under
-    // an unguessable name, so a link planted at a fixed name is never followed.
-    write_atomic(path, &bytes, &new_id()).map_err(|e| match e {
-        StoreError::Io(e) => e,
-        other => std::io::Error::other(other.to_string()),
-    })
+    serde_json::to_vec(&kept).map_err(std::io::Error::other)
 }
 
 /// How far past the clock a report's generation may be, in milliseconds. A

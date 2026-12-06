@@ -1434,6 +1434,87 @@ async fn a_timed_import_can_retry_while_the_first_writer_holds_the_migration_not
     assert!(!sidecar.exists(), "no notice after \"nothing was saved\"");
 }
 
+/// A timed import that stalls after writing its temporary files, past its
+/// deadline, renames neither of them once it resumes: the host file and the
+/// migration notice beside it keep their bytes, and no temporary file stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_import_stalled_while_preparing_publishes_neither_file() {
+    let dir = Dir::new();
+    let path = dir.0.join("hosts.json");
+    let sidecar = dir.0.join("hosts.json.tmux-notice.json");
+    dir.store().save(&rich()).await.unwrap();
+    let older = TmuxReport {
+        identity: "older".into(),
+        generation: 7,
+        items: Vec::new(),
+    };
+    std::fs::write(&sidecar, notice_sidecar_bytes(&older).unwrap()).unwrap();
+    let (hosts_before, notice_before) = (
+        std::fs::read(&path).unwrap(),
+        std::fs::read(&sidecar).unwrap(),
+    );
+    let mut store = JsonHostStore::new(path.clone()).with_clock(|| 42);
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let reached = Mutex::new(Some(reached));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    store.file.staged = Pause(Some(Arc::new(move || {
+        if let Some(reached) = reached.lock().unwrap().take() {
+            let _ = reached.send(());
+        }
+        let _ = hold
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5));
+    })));
+    let (_, version) = store.load().await.unwrap();
+    store.notice.lock().unwrap().unstored = Some(TmuxReport {
+        identity: "migration".into(),
+        generation: 42,
+        items: Vec::new(),
+    });
+    let worker = tokio::spawn(async move {
+        let deadline = ImportDeadline::from(
+            tokio::time::Instant::now() + std::time::Duration::from_millis(250),
+        );
+        let result = store
+            .save_by(&Inventory::default(), version, deadline)
+            .await;
+        (store, result)
+    });
+    ready.await.unwrap();
+    let temps = || {
+        std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count()
+    };
+    assert_eq!(
+        temps(),
+        2,
+        "both temporary files are written before admission"
+    );
+    let (store, result) = worker.await.unwrap();
+    assert!(matches!(result, Err(StoreError::Io(e)) if ImportExpired::matches(&e)));
+    // The worker resumes past the deadline and is refused its admission.
+    release.send(()).unwrap();
+    let wait = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while temps() > 0 && tokio::time::Instant::now() < wait {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // Taking the writers' lock waits for the worker to let it go.
+    drop(lock_writers(&path, "host list").unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), hosts_before);
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        notice_before,
+        "no notice after \"nothing was saved\""
+    );
+    assert_eq!(temps(), 0, "the refused save removes its temporary files");
+    drop(store);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_import_retry_returns_the_writer_lock_timeout_before_the_notice_is_released() {
     let dir = Dir::new();
@@ -1483,7 +1564,12 @@ fn a_directory_flush_error_reports_possible_publication_and_leaves_the_new_file(
         &path,
         b"new list",
         "flush-test",
-        &Gate::new(Some((until, &gate, &Pause::default()))),
+        &Gate::new(Some(Commit {
+            until,
+            admission: &gate,
+            staged: &Pause::default(),
+            admitted: &Pause::default(),
+        })),
         |_| Err(std::io::Error::other("directory flush failed")),
     );
     assert!(
