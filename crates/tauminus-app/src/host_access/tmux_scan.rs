@@ -697,7 +697,10 @@ pub struct PlainStaging {
     pub write: String,
     /// What the file holds, sent on stdin.
     pub data: Vec<u8>,
-    /// Removes the file, for an agent that never opened to read it.
+    /// Removes the file, for an agent that never opened to read it. It runs
+    /// over the same connection, so a file left by a connection that dropped
+    /// is the host's to expire: `write` and `remove` also clear launch files
+    /// past their lifetime.
     pub remove: String,
 }
 

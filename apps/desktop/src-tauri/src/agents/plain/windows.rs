@@ -25,6 +25,11 @@
 //! way to the `PowerShell` launcher of the same name beside it, which npm
 //! installs with every `.cmd` shim, and the launch is refused only when
 //! the host has none.
+//!
+//! A staged file the agent never read, because the connection dropped
+//! between the two requests, lives until the next launch on that host
+//! account: each staging removes the launch files older than
+//! [`STAGED_LIFETIME_MINUTES`].
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
@@ -53,6 +58,10 @@ const LAUNCH_PREFIX: &str = "TAUMINUS_LAUNCH_";
 /// Room on a native command line for the executable's path and the words
 /// the launch plan adds to the user's.
 const PLAN_ROOM: usize = 8 * 1024;
+/// How long a staged launch file may wait for its agent. An agent reads
+/// its file within seconds of the staging; one older than this was left by
+/// a connection that dropped in between.
+pub(super) const STAGED_LIFETIME_MINUTES: u32 = 5;
 /// The refusal of a batch launcher in a network folder with no `PowerShell`
 /// launcher beside it. A `PowerShell` string: it holds no `'`.
 const NO_SIBLING: &str = "The agent launcher is a .cmd or .bat file, which cmd.exe cannot start in a network folder, and no .ps1 launcher of the same name is beside it. Open the project from a drive letter.";
@@ -310,6 +319,21 @@ fn script() -> String {
     SCRIPT.replace("NO_SIBLING", NO_SIBLING)
 }
 
+/// Removes this account's launch files older than
+/// [`STAGED_LIFETIME_MINUTES`]: only names [`file_name`] makes, and never a
+/// file of another account, which its access list keeps from this one.
+fn sweep() -> String {
+    format!(
+        r"try {{
+    $stale = [DateTime]::UtcNow.AddMinutes(-{STAGED_LIFETIME_MINUTES})
+    Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'tauminus-launch-*.json' -File -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.Name -cmatch '^tauminus-launch-[0-9a-f]{{32}}\.json$' -and $_.LastWriteTimeUtc -lt $stale }} |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}} catch {{ }}
+"
+    )
+}
+
 /// The environment variables that carry a local launch's fields. The
 /// plan's own variables go to the process as they are. The folder is the
 /// process's working directory.
@@ -420,9 +444,10 @@ pub(super) fn remote_launch(
     // data without it was cut short and is never saved. Only this account
     // may open the file, and CreateNew never takes over a file that is
     // there already.
+    let sweep = sweep();
     let write = format!(
         r"$ErrorActionPreference = 'Stop'
-$path = {path}
+{sweep}$path = {path}
 $made = $false
 try {{
     $buffer = New-Object IO.MemoryStream
@@ -461,7 +486,8 @@ if ($null -eq $p) {{
 {script}",
         script = script()
     );
-    let remove = format!("Remove-Item -LiteralPath ({path}) -Force -ErrorAction SilentlyContinue");
+    let remove =
+        format!("{sweep}Remove-Item -LiteralPath ({path}) -Force -ErrorAction SilentlyContinue");
     Ok((
         powershell("", &read),
         PlainStaging {
@@ -620,6 +646,32 @@ mod tests {
         assert!(script.contains("if ($p.mode -eq 'script' -or $p.mode -eq 'sibling')"));
         assert!(!NO_SIBLING.contains('\''));
         assert!(script_of(&local_command()).contains(NO_SIBLING));
+    }
+
+    #[test]
+    fn every_staging_sweeps_launch_files_left_past_their_lifetime() {
+        let (command, staging, _) = remote(&plan(r"C:\a.exe", &[]), None);
+        let sweep = sweep();
+        assert!(sweep.contains(&format!("AddMinutes(-{STAGED_LIFETIME_MINUTES})")));
+        // Only the names `file_name` makes, under this account's temp folder.
+        assert!(sweep.contains("[IO.Path]::GetTempPath()"));
+        assert!(sweep.contains(r"-cmatch '^tauminus-launch-[0-9a-f]{32}\.json$'"));
+        let pattern = |name: &str| {
+            name.strip_prefix("tauminus-launch-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .is_some_and(|hex| {
+                    hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        };
+        assert!(pattern(&file_name()));
+        assert!(pattern(NAME));
+        // The next staging and every cleanup sweep before they touch their
+        // own file; the agent's own read does not, so it never races a
+        // launch that is still opening.
+        let write = script_of(&staging.write);
+        assert!(write.find(&sweep).unwrap() < write.find("$path =").unwrap());
+        assert!(script_of(&staging.remove).starts_with(&sweep));
+        assert!(!script_of(&command).contains(&sweep));
     }
 
     #[test]
@@ -940,5 +992,41 @@ mod tests {
             }
         }
         assert!(cmd.is_empty() && refused_cmd.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_staging_removes_launch_files_a_dropped_connection_left() {
+        let temp = std::env::temp_dir();
+        // A connection dropped after its staging: the file stayed, and the
+        // cleanup that would have run over that connection never did.
+        let left = temp.join(file_name());
+        let fresh = temp.join(file_name());
+        let other = temp.join(format!("{}.keep", file_name()));
+        for path in [&left, &fresh, &other] {
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(u64::from(STAGED_LIFETIME_MINUTES) * 60 + 60);
+        for path in [&left, &other] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        // The next launch on the same account sweeps before it stages.
+        let dir = scratch("sweep");
+        let status = run_remote(
+            &plan(r"C:\Windows\System32\whoami.exe", &[]),
+            &dir.join("work"),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success());
+        assert!(!left.exists());
+        assert!(fresh.exists() && other.exists());
+        let _ = std::fs::remove_file(&fresh);
+        let _ = std::fs::remove_file(&other);
     }
 }
