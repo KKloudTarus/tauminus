@@ -161,6 +161,11 @@ export type TerminalStatus =
       code: ErrorCode | undefined;
       /** The screen holds the lost session's work. */
       afterLoss?: boolean;
+      /**
+       * A Herdr session waiting for the person: nothing was attached and no
+       * Herdr command ran. Rescan or Start core is theirs to choose.
+       */
+      waiting?: true;
     };
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
@@ -181,6 +186,11 @@ type Listener = () => void;
 function creationToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** A session of a Herdr core, which attaches only after the person's Rescan. */
+function isHerdr(spec: SessionSpec): boolean {
+  return spec.kind === "runtime" && spec.key.instance.startsWith("herdr:");
 }
 
 /** A link on which a session can attach: SSH is up, with or without the host state. */
@@ -211,6 +221,8 @@ export class TerminalController {
   readonly newSession: (() => void) | undefined;
   /** Reads the host's sessions again: what an unconfirmed request did. */
   readonly rescan: (() => void) | undefined;
+  /** Start core on the host of a waiting Herdr session (ADR 0044). */
+  readonly startHerdr: (() => Promise<void>) | undefined;
   readonly #reattach: (() => void) | undefined;
   readonly #retryByKey: (() => boolean) | undefined;
   readonly #mayReattach: (() => boolean) | undefined;
@@ -405,6 +417,10 @@ export class TerminalController {
       /** Starts a new session in this pane's place, offered once its session is gone. */
       newSession?: () => void;
       rescan?: () => void;
+      /** Runs Start core on the host of this pane's Herdr session, asking SSH questions through `ask`. */
+      startHerdr?: (
+        ask: (prompt: PromptKind, withdrawn?: AbortSignal) => Promise<AnswerSpec>,
+      ) => Promise<void>;
       /**
        * For a pane of a session that is attached by its key: the app
        * reattaches the tab when the link returns. Used by panes that
@@ -457,6 +473,10 @@ export class TerminalController {
     this.#runtime = options.runtime;
     this.newSession = options.newSession;
     this.rescan = options.rescan;
+    const startHerdr = options.startHerdr;
+    this.startHerdr = startHerdr
+      ? () => startHerdr((prompt, withdrawn) => this.#ask(prompt, withdrawn))
+      : undefined;
     this.#reattach = options.reattach;
     this.#retryByKey = options.retryByKey;
     this.#mayReattach = options.mayReattach;
@@ -754,8 +774,23 @@ export class TerminalController {
     }
     // The screen is the user's work: it stays, as after any lost connection.
     this.#afterLoss = true;
+    // A Herdr session runs no Herdr command by itself: it waits.
+    if (isHerdr(spec)) this.#spec = { ...spec, waiting: true };
     this.#setStatus({ kind: "starting" });
     this.#open();
+  }
+
+  /**
+   * The person's Rescan of a waiting Herdr session: the backend reads the
+   * core with the Herdr command, checks this key against it, and attaches.
+   * The pane said beforehand that the command starts a stopped core.
+   */
+  rescanHerdr(): void {
+    const spec = this.#spec;
+    if (this.#status.kind !== "failed" || this.#status.waiting !== true) return;
+    if (spec.kind !== "runtime") return;
+    this.#spec = { ...spec, waiting: false };
+    this.retry();
   }
 
   #linkFailed(error: unknown): void {
@@ -2003,6 +2038,18 @@ export class TerminalController {
     // replaces this pane with one that opens the key.
     if (this.#spec.kind === "runtime" && this.#spec.detached === true) {
       this.#setStatus({ kind: "exited", code: null });
+      return;
+    }
+    // A Herdr session waits for the person: any Herdr command may start a
+    // stopped core, so none runs until they choose (ADR 0044).
+    if (this.#spec.kind === "runtime" && this.#spec.waiting === true) {
+      this.#setStatus({
+        kind: "failed",
+        code: undefined,
+        message: `Waiting for you. Rescan or start the Herdr core on ${this.#spec.label}.`,
+        waiting: true,
+        ...(this.#afterLoss ? { afterLoss: true } : {}),
+      });
       return;
     }
     // A create keeps one token for all its tries.

@@ -130,6 +130,12 @@ export const commands = {
 	 *  `unconfirmed`: the call is not repeated, and a scan decides.
 	 */
 	runtimeEnd: (id: string, key: SessionKeyView, witness: number | null, onPrompt: Channel<PromptRequest>) => typedError<EndView, CommandError>(__TAURI_INVOKE("runtime_end", { id, key, witness, onPrompt })),
+	/**
+	 *  Start core: runs `hc server start` on saved host `id` (ADR 0044). A core
+	 *  that runs already stays as it is. Only the person's click sends it: Herdr
+	 *  tabs restored on launch, reconnect or wake run no Herdr command.
+	 */
+	runtimeHerdrStart: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_herdr_start", { id, onPrompt })),
 	/**  Where transfer events go from now on. */
 	zmodemListen: (onEvent: Channel<ZmodemView>) => __TAURI_INVOKE<void>("zmodem_listen", { onEvent }),
 	/**

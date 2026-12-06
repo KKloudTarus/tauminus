@@ -915,6 +915,24 @@ export class RuntimeTabs {
   }
 
   /** The tab of `key` that the person detached, and a pane of it. O(P). */
+  /** The tab of a Herdr key that waits for the person, with its terminal. O(P). */
+  #waitingTab(
+    hostId: string,
+    key: SessionKeyView,
+  ): { tab: Tab; terminal: TerminalController } | undefined {
+    const record = this.#byKey.get(keyText(hostId, key));
+    if (!record || record.ended) return undefined;
+    const { workspace } = this.#host;
+    for (const pane of [record.primary, ...record.shown.values()]) {
+      const terminal = workspace.terminal(pane);
+      const status = terminal?.getStatus();
+      if (!terminal || status?.kind !== "failed" || status.waiting !== true) continue;
+      const tab = workspace.getSnapshot().tabs.find((t) => paneIds(t.root).includes(pane));
+      if (tab) return { tab, terminal };
+    }
+    return undefined;
+  }
+
   #detachedTab(hostId: string, key: SessionKeyView): { tab: Tab; pane: PaneId } | undefined {
     const record = this.#byKey.get(keyText(hostId, key));
     if (record?.detached !== true) return undefined;
@@ -1050,10 +1068,19 @@ export class RuntimeTabs {
     key: SessionKeyView,
     witness: number,
     placement: Placement,
+    origin: { readonly session?: string; readonly space?: string } = {},
   ): Opened & { selected: boolean } {
     const existing = this.openTab(hostId, key);
     if (existing) {
       this.#host.workspace.activateTab(existing.id);
+      return { ok: true, selected: true };
+    }
+    // A Herdr tab of this key that waits for the person (ADR 0044) is the one
+    // to attach: the person chose it, so it checks the session now.
+    const waiting = this.#waitingTab(hostId, key);
+    if (waiting) {
+      this.#host.workspace.activateTab(waiting.tab.id);
+      waiting.terminal.rescanHerdr();
       return { ok: true, selected: true };
     }
     // The tab of this key that the person detached is the one to attach: a
@@ -1070,6 +1097,8 @@ export class RuntimeTabs {
       label,
       key,
       witness,
+      ...(origin.session === undefined ? {} : { session: origin.session }),
+      ...(origin.space === undefined ? {} : { space: origin.space }),
     });
     return { ...opened, selected: false };
   }

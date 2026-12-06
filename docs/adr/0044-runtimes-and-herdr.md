@@ -487,6 +487,13 @@ shows no kind when no source gives one.
     The start that the call itself caused cannot be undone, and the message says
     one may have happened. The only way to remove it is an upstream read-only
     attach or the protocol client above.
+  - **As built (issue #140).** The waiting pane carries the dialog's text, and
+    its **Rescan** button is the confirmation. An attach from the host tree asks
+    in a dialog first. Each tab runs its own Rescan: one Rescan reads
+    `hc server status --json` and `hc ls --json` in a single SSH command and
+    verifies only that tab's key. The restart message gives no HH:MM, like the
+    tmux messages. The parser follows the schema and `cli.rs` (open question 3):
+    its fixtures are not recorded output.
   - Tests, with a Herdr fake behind `HostExec` that counts core starts and keeps
     a stale socket file:
     - **Stale socket.** A restore with the socket file present and no core

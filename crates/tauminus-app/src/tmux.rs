@@ -2499,6 +2499,7 @@ impl Terminator for PaneTerminator {
 }
 
 mod attach;
+pub(crate) mod herdr;
 mod pane_life;
 
 pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome};

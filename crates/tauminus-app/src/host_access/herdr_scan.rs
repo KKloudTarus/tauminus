@@ -396,7 +396,7 @@ impl Hello {
     }
 }
 
-fn supported_version(version: &str) -> bool {
+pub(super) fn supported_version(version: &str) -> bool {
     let mut parts = version.split('.');
     let number = |part: &str| {
         if part.len() > 1 && part.starts_with('0')

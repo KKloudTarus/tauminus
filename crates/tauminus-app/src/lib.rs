@@ -91,6 +91,7 @@ pub use snippets::{Skipped, SnippetBook, SnippetBookError, startup_text};
 pub use ssh::{SshOpenError, SshSessions};
 pub use sync::{SyncRunError, SyncService, SyncServiceError, Syncer};
 pub use telnet::TelnetSessions;
+pub use tmux::herdr::{HerdrChange, HerdrError};
 pub use tmux::{
     AttachRequest, Attached, AttachedHow, Change, ControlId, CreateProgress, EndOutcome, MAX_PAGE,
     Opened, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink, WindowPage,

@@ -101,6 +101,7 @@ import type {
   SnippetsClient,
   SyncClient,
   MigrationNoticeClient,
+  PromptHandler,
   RuntimeClient,
   SessionKeyView,
   TriggersClient,
@@ -702,6 +703,14 @@ export class AppShell {
                 rescan: () => void this.inventory?.scan(spec.hostId),
               }
             : {}),
+          ...(spec?.kind === "runtime" &&
+          spec.key.instance.startsWith("herdr:") &&
+          this.runtime?.startHerdr
+            ? {
+                startHerdr: (ask: PromptHandler) =>
+                  this.runtime?.startHerdr?.(spec.hostId, ask) ?? Promise.resolve(),
+              }
+            : {}),
           ...(links
             ? {
                 openLink: (url: string) => {
@@ -1138,13 +1147,15 @@ export class AppShell {
    * Attaches the session `key` names on a saved host, in a tab. A key that is
    * open selects its tab and sends nothing to the backend. Never creates.
    * `placement` is where the tab belongs: the host's tabs by default. Says why
-   * when it cannot open one.
+   * when it cannot open one. `origin` names the Herdr session and space the
+   * tab came from, for its origin mark.
    */
   attachRuntimeSession(
     hostId: string,
     key: SessionKeyView,
     witness: number,
     placement?: Placement,
+    origin?: { readonly session?: string; readonly space?: string },
   ): Opened {
     const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId);
     if (!host) return this.#say({ ok: false, reason: "The saved host is gone" });
@@ -1157,6 +1168,7 @@ export class AppShell {
       key,
       witness,
       placement ?? HOME_TERMINAL,
+      origin,
     );
     if (opened.selected) this.focusActivePane();
     return opened.selected ? opened : this.#opened(opened);
@@ -2186,6 +2198,11 @@ export class AppShell {
               key: { instance: launch.instance, runtimeId: launch.runtimeId },
               witness: launch.witness ?? 0,
               ...(launch.detached === true ? { detached: true } : {}),
+              // A Herdr tab waits for the person's Rescan or Start core: a
+              // restore runs no Herdr command, which could start a stopped core.
+              ...(launch.detached !== true && launch.instance.startsWith("herdr:")
+                ? { waiting: true }
+                : {}),
               ...(placement.host === host.id && placement.project !== null
                 ? { project: placement.project }
                 : {}),

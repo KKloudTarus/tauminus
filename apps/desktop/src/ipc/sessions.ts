@@ -96,6 +96,12 @@ export type SessionSpec =
       session?: string;
       /** The Herdr space of a Herdr session, for the tab's origin mark. */
       space?: string;
+      /**
+       * A Herdr session restored on launch, or whose link came back: it opens
+       * nothing and runs no Herdr command, which could start a stopped core,
+       * until the person chooses Rescan or Start core (ADR 0044).
+       */
+      waiting?: boolean;
     }
   /**
    * An explicit create: a detached session is made on the host and attached.
@@ -558,6 +564,11 @@ export interface RuntimeClient {
     witness: number,
     onPrompt?: PromptHandler,
   ): Promise<EndView>;
+  /**
+   * Start core: runs `hc server start` on `hostId` (ADR 0044). Only a
+   * person's click calls it. Absent where the backend has no Herdr client.
+   */
+  startHerdr?(hostId: string, onPrompt?: PromptHandler): Promise<void>;
 }
 
 export const tauriRuntime: RuntimeClient = {
@@ -568,4 +579,6 @@ export const tauriRuntime: RuntimeClient = {
   resolveWindow: (control, window) => unwrap(commands.runtimeWindowResolve(control, window)),
   end: (hostId, key, witness, onPrompt) =>
     unwrap(commands.runtimeEnd(hostId, key, witness, promptChannel(onPrompt))),
+  startHerdr: (hostId, onPrompt) =>
+    done(commands.runtimeHerdrStart(hostId, promptChannel(onPrompt))),
 };
