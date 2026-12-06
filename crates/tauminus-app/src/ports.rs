@@ -991,6 +991,20 @@ pub trait HostStore: Send + Sync + 'static {
         inventory: &'a tauminus_domain::Inventory,
         read: StoreVersion,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>>;
+    /// A timed save may expire only before publication. Stores whose writes
+    /// outlive the future must fence their commit and await any admitted rename.
+    fn save_by<'a>(
+        &'a self,
+        inventory: &'a tauminus_domain::Inventory,
+        read: StoreVersion,
+        deadline: tokio::time::Instant,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
+        Box::pin(async move {
+            tokio::time::timeout_at(deadline, self.save(inventory, read))
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+        })
+    }
     /// A fresh, unguessable id for a new host or group.
     fn new_id(&self) -> String;
 }

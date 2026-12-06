@@ -310,13 +310,22 @@ fn parse_ssh_g(alias: &str, output: &str) -> ConfigHost {
 async fn run_ssh_g(mut command: Command) -> Result<String, String> {
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     let child = command
         .spawn()
         .map_err(|e| format!("could not run ssh -G: {e}"))?;
+    #[cfg(windows)]
+    let group =
+        windows_job::contain(&child).map_err(|e| format!("could not contain ssh -G: {e}"))?;
+    #[cfg(not(windows))]
     let group = Group(child.id());
     match tokio::time::timeout(RESOLVE_TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(output)) => {
+            #[cfg(not(windows))]
             group.exited();
+            #[cfg(windows)]
+            drop(group);
             if output.status.success() {
                 return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
             }
@@ -340,8 +349,10 @@ async fn run_ssh_g(mut command: Command) -> Result<String, String> {
 /// `ssh` may still run: after its own timeout, or when the reading's
 /// deadline drops the run. `kill_on_drop` ends `ssh` alone, not what a
 /// `Match exec` line started in its group.
+#[cfg(not(windows))]
 struct Group(Option<u32>);
 
+#[cfg(not(windows))]
 impl Group {
     /// `ssh` ended by itself: its group is left alone.
     fn exited(mut self) {
@@ -349,6 +360,7 @@ impl Group {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for Group {
     fn drop(&mut self) {
         kill_group(self.0.take());
@@ -364,11 +376,11 @@ fn kill_group(pid: Option<u32>) {
     }
 }
 
-#[cfg(not(unix))]
-fn kill_group(_pid: Option<u32>) {
-    // `kill_on_drop` ends ssh itself; Windows has no process groups to end
-    // with it.
-}
+#[cfg(not(any(unix, windows)))]
+fn kill_group(_pid: Option<u32>) {}
+
+#[cfg(windows)]
+mod windows_job;
 
 /// The `ssh` binary on `PATH`. Relative entries are skipped: they resolve
 /// against the working directory, where anyone could plant an `ssh`.

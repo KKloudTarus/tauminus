@@ -704,3 +704,47 @@ fn a_match_block_setting_forwarding_is_reported_not_guessed() {
     assert_eq!(host.problem, None);
     assert_eq!(host.forward_agent, Some(true));
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_probe_fixture() {
+    let Some(dir) = std::env::var_os("TAUMINUS_TEST_SSH_G_TREE") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if std::env::var_os("TAUMINUS_TEST_SSH_G_DESCENDANT").is_some() {
+        std::fs::write(dir.join("running"), b"yes").unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        std::fs::write(dir.join("outlived"), b"yes").unwrap();
+    } else {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "config::tests::windows_probe_fixture"])
+            .env("TAUMINUS_TEST_SSH_G_DESCENDANT", "1")
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cancelling_a_windows_probe_stops_its_running_descendant() {
+    let dir = Dir::new();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "config::tests::windows_probe_fixture"])
+        .env("TAUMINUS_TEST_SSH_G_TREE", &dir.0)
+        .kill_on_drop(true);
+    let task = tokio::spawn(run_ssh_g(command));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !dir.0.join("running").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(!dir.0.join("outlived").exists());
+}

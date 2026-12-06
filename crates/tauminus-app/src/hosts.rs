@@ -559,11 +559,9 @@ impl HostBook {
         self.edit_when_by(None, change).await
     }
 
-    /// As [`HostBook::edit_when`], refused with [`HostBookError::TimedOut`]
-    /// when `deadline` passes before the save starts: while the list is
-    /// held by another edit, or once the change is made. A save that has
-    /// started is left to end, so one that lands is never reported as
-    /// timed out, and the list in memory stays the one on disk.
+    /// A deadline covers preparation, the inventory and writer locks, and
+    /// preparation of the replacement file. Once its rename is admitted, wait
+    /// for the outcome so the caller receives the result that landed.
     async fn edit_when_by(
         &self,
         deadline: Option<tokio::time::Instant>,
@@ -578,11 +576,27 @@ impl HostBook {
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err(HostBookError::TimedOut);
         }
-        let version = match self.store.save(&next, self.version()).await {
+        let save = match deadline {
+            Some(until) => self.store.save_by(&next, self.version(), until),
+            None => self.store.save(&next, self.version()),
+        };
+        let version = match save.await {
             Ok(version) => version,
             Err(StoreError::Conflict) => {
-                self.reload(&mut current).await?;
+                let reload = self.reload(&mut current);
+                if let Some(until) = deadline {
+                    tokio::time::timeout_at(until, reload)
+                        .await
+                        .map_err(|_| HostBookError::TimedOut)??;
+                } else {
+                    reload.await?;
+                }
                 return Err(StoreError::Conflict.into());
+            }
+            Err(StoreError::Io(error))
+                if deadline.is_some() && error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(HostBookError::TimedOut);
             }
             Err(e) => return Err(e.into()),
         };

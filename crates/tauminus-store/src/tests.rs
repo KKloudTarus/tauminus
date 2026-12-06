@@ -1362,6 +1362,21 @@ async fn a_save_waits_for_the_writer_holding_the_lock() {
     assert_eq!(dir.store().load().await.unwrap(), rich());
 }
 
+#[tokio::test]
+async fn timed_host_import_cannot_publish_after_the_writer_lock_is_released() {
+    let dir = Dir::new();
+    let path = dir.0.join("hosts.json");
+    let store = JsonHostStore::new(path.clone());
+    let (_, read) = store.load().await.unwrap();
+    let held = lock_writers(&path, "host list").unwrap();
+    let until = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+    let result = store.save_by(&rich(), read, until).await;
+    assert!(matches!(result, Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+    drop(held);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!path.exists());
+}
+
 /// A lock held past the wait fails the save with a time-out and writes
 /// nothing.
 #[tokio::test]
