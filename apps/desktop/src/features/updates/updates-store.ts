@@ -113,7 +113,7 @@ export class UpdatesStore {
             error: status.ready.error ?? undefined,
           });
         } else if (status.startupError && this.#state.phase !== "downloading") {
-          this.#startupBlocked = true;
+          this.#startupBlocked = status.startupUnresolved;
           this.#set({
             ...this.#state,
             phase: "failed",

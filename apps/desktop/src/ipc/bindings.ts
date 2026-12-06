@@ -453,8 +453,9 @@ export const commands = {
 	cloudImport: (token: number) => typedError<CloudResult, CommandError>(__TAURI_INVOKE("cloud_import", { token })),
 	/**
 	 *  Returns the running application's version string and any staged update
-	 *  recovered on startup that can be retried offline. If a prior startup read
-	 *  error left the local staging state unknown, re-inspects it without launching.
+	 *  recovered on startup that can be retried offline. Only re-inspects the
+	 *  local staging directory when a prior startup error was an unresolved read
+	 *  error; completed rejections remain visible until the user retries.
 	 */
 	updateVersion: () => __TAURI_INVOKE<UpdateStatusView>("update_version"),
 	/**
@@ -3007,12 +3008,13 @@ export type UpdateCheckView = {
 /**
  *  Initial status returned by `update_version`: always includes the running
  *  version, plus any staged update waiting for explicit offline retry or any
- *  startup rejection error from a corrupted/missing postponed update.
+ *  startup rejection/read error from a postponed update.
  */
 export type UpdateStatusView = {
 	current: string,
 	ready: ReadyUpdateView | null,
 	startupError: string | null,
+	startupUnresolved: boolean,
 };
 
 /**  A newer version, as the user sees it. */

@@ -19,7 +19,12 @@ function runningVersion(storage: Storage | undefined): string {
 
 export function fakeUpdates(storage: Storage | undefined): UpdatesClient {
   return {
-    version: async () => ({ current: runningVersion(storage), ready: null, startupError: null }),
+    version: async () => ({
+      current: runningVersion(storage),
+      ready: null,
+      startupError: null,
+      startupUnresolved: false,
+    }),
     check: async () => {
       const current = runningVersion(storage);
       const mode = storage?.getItem("tauminus.e2e.update");

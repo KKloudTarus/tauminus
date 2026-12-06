@@ -31,7 +31,12 @@ function client(
 ): { updates: UpdatesClient; checks: () => number } {
   let checks = 0;
   const updates: UpdatesClient = {
-    version: async () => ({ current, ready: null, startupError: null }),
+    version: async () => ({
+      current,
+      ready: null,
+      startupError: null,
+      startupUnresolved: false,
+    }),
     check: async () => {
       checks += 1;
       if (found instanceof Error) throw found;
@@ -108,6 +113,7 @@ describe("UpdatesStore", () => {
             error: "temp dir unavailable",
           },
           startupError: null,
+          startupUnresolved: false,
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},
@@ -142,6 +148,7 @@ describe("UpdatesStore", () => {
             error: string | null;
           } | null;
           startupError: string | null;
+          startupUnresolved: boolean;
         }) => void)
       | undefined;
     let checkCalls = 0;
@@ -175,6 +182,7 @@ describe("UpdatesStore", () => {
         error: "temp dir unavailable",
       },
       startupError: null,
+      startupUnresolved: false,
     });
     await Promise.all([boot, manual]);
 
@@ -236,7 +244,12 @@ describe("UpdatesStore", () => {
     let shouldFail = true;
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.5.0", ready: null, startupError: null }),
+        version: async () => ({
+          current: "0.5.0",
+          ready: null,
+          startupError: null,
+          startupUnresolved: false,
+        }),
         check: async () => ({ current: "0.5.0", update: NEW }),
         install: async (progress) => {
           events.push("install");
@@ -278,7 +291,12 @@ describe("UpdatesStore", () => {
     let failOffline = true;
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.5.0", ready: null, startupError: null }),
+        version: async () => ({
+          current: "0.5.0",
+          ready: null,
+          startupError: null,
+          startupUnresolved: false,
+        }),
         check: async () => {
           checks += 1;
           return { current: "0.5.0", update: NEW };
@@ -325,6 +343,7 @@ describe("UpdatesStore", () => {
           current: "0.14.0",
           ready: { version: "0.15.0", current: "0.14.0", postponed: false, error: null },
           startupError: null,
+          startupUnresolved: false,
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},
@@ -366,7 +385,12 @@ describe("UpdatesStore", () => {
     try {
       const store = new UpdatesStore(
         {
-          version: async () => ({ current: "0.5.0", ready: null, startupError: null }),
+          version: async () => ({
+            current: "0.5.0",
+            ready: null,
+            startupError: null,
+            startupUnresolved: false,
+          }),
           check: async () => ({ current: "0.5.0", update: NEW }),
           install: async () => {
             throw new SessionCommandError({
@@ -402,6 +426,7 @@ describe("UpdatesStore", () => {
           current: "0.14.0",
           ready: { version: "0.15.0", current: "0.14.0", postponed: false, error: null },
           startupError: null,
+          startupUnresolved: false,
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},
@@ -451,6 +476,7 @@ describe("UpdatesStore", () => {
               ready: null,
               startupError:
                 "Could not read the staged update manifest; any postponed update may still launch on a later start.",
+              startupUnresolved: true,
             };
           }
           if (startupState === "recovered") {
@@ -458,9 +484,15 @@ describe("UpdatesStore", () => {
               current: "0.14.0",
               ready: { version: "0.15.0", current: "0.14.0", postponed: true, error: null },
               startupError: null,
+              startupUnresolved: false,
             };
           }
-          return { current: "0.14.0", ready: null, startupError: null };
+          return {
+            current: "0.14.0",
+            ready: null,
+            startupError: null,
+            startupUnresolved: false,
+          };
         },
         check: async () => {
           checkCalls += 1;
@@ -501,7 +533,12 @@ describe("UpdatesStore", () => {
     let finish: (() => void) | undefined;
     const store = new UpdatesStore(
       {
-        version: async () => ({ current: "0.5.0", ready: null, startupError: null }),
+        version: async () => ({
+          current: "0.5.0",
+          ready: null,
+          startupError: null,
+          startupUnresolved: false,
+        }),
         check: async () => ({ current: "0.5.0", update: NEW }),
         install: (progress) =>
           new Promise<void>((resolve) => {

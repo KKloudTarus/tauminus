@@ -64,11 +64,11 @@ mod signed {
     use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 
     use super::super::{
-        CommandError, ErrorCode, PostponedOutcome, ReadyUpdate, StagedManifest, Updates, WATCH,
-        apply_postponed_from_dir, apply_postponed_with_verifier, download, install_with_options,
-        is_newer_version, persist_staged_files, postpone_ready, recheck_staged_without_launching,
-        retry_recovered_update, update_check, update_install, update_restart, update_version,
-        windows_installer_command,
+        CommandError, ErrorCode, PostponedOutcome, ReadyUpdate, StagedManifest, StartupError,
+        Updates, WATCH, apply_postponed_from_dir, apply_postponed_with_verifier, download,
+        install_with_options, is_newer_version, persist_staged_files, postpone_ready,
+        recheck_staged_without_launching, retry_recovered_update, update_check, update_install,
+        update_restart, update_version, windows_installer_command,
     };
 
     /// A bundle and its signatures, made with the test key in
@@ -919,13 +919,10 @@ mod signed {
             other => panic!("expected rejection, got {other:?}"),
         }
         assert!(
-            updates_relaunch
-                .0
-                .lock()
-                .unwrap()
-                .startup_error
-                .as_deref()
-                .is_some_and(|msg| msg.contains("signature verification failed")),
+            matches!(
+                updates_relaunch.0.lock().unwrap().startup_error.as_ref(),
+                Some(StartupError::Rejected(msg)) if msg.contains("signature verification failed")
+            ),
             "startup rejection must be surfaced to Settings"
         );
         assert!(!staging_dir.join("staged.json").exists());
@@ -1015,15 +1012,108 @@ mod signed {
         // Staged files are preserved and the error is surfaced to Settings.
         assert!(staging_dir.join("staged.json").exists());
         assert!(staging_dir.join("staged.bin").exists());
+        assert!(matches!(
+            updates.0.lock().unwrap().startup_error.as_ref(),
+            Some(StartupError::UnresolvedRead(msg)) if msg.contains("may still launch on a later start")
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[test]
+    fn invalid_bundle_file_path_is_rejected_without_touching_external_files() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-traversal-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let staging_dir = base_dir.join("updates");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let outside = base_dir.join("outside-secret.txt");
+        std::fs::write(&outside, b"do-not-delete").unwrap();
+
+        let bad_manifest = StagedManifest {
+            version: "99.0.0".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: "sig".to_owned(),
+            download_url:
+                "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus.exe"
+                    .to_owned(),
+            postponed: true,
+            bundle_file: "../outside-secret.txt".to_owned(),
+        };
+        std::fs::write(
+            staging_dir.join("staged.json"),
+            serde_json::to_vec(&bad_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        let outcome = apply_postponed_from_dir(
+            &staging_dir,
+            "0.14.0",
+            text("signer.key.pub").trim(),
+            Some(&updates),
+            |_, _| panic!("must not launch invalid bundle path"),
+        );
+        match outcome {
+            PostponedOutcome::Rejected(reason) => {
+                assert!(reason.contains("invalid bundle path"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+        assert!(!staging_dir.join("staged.json").exists());
         assert!(
-            updates
-                .0
-                .lock()
-                .unwrap()
+            outside.exists(),
+            "external file outside staging dir must never be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completed_startup_rejection_is_preserved_across_update_version_calls() {
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-keep-reject-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        // Corrupt manifest -> startup rejects & removes it.
+        std::fs::write(staging_dir.join("staged.json"), b"{not json").unwrap();
+
+        let mut settings = app_settings();
+        settings["pubkey"] = json!(text("signer.key.pub").trim());
+        let mut context = mock_context(noop_assets());
+        context
+            .config_mut()
+            .plugins
+            .0
+            .insert("updater".into(), settings);
+        let app = mock_builder().build(context).unwrap();
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        let outcome = apply_postponed_from_dir(
+            &staging_dir,
+            "0.14.0",
+            text("signer.key.pub").trim(),
+            Some(&updates),
+            |_, _| panic!("corrupt manifest must not launch"),
+        );
+        assert!(matches!(outcome, PostponedOutcome::Rejected(_)));
+        app.manage(updates);
+
+        // First ordinary `update_version` call must NOT clear the completed rejection.
+        let status = update_version::<MockRuntime>(app.handle().clone(), app.state());
+        assert!(
+            status
                 .startup_error
                 .as_deref()
-                .is_some_and(|msg| msg.contains("may still launch on a later start"))
+                .is_some_and(|m| m.contains("corrupt"))
         );
+        assert!(!status.startup_unresolved);
         let _ = std::fs::remove_dir_all(&staging_dir);
     }
 
@@ -1102,10 +1192,10 @@ mod signed {
 
         let updates = Updates::default();
         updates.set_staging_dir(staging_dir.clone());
-        updates.0.lock().unwrap().startup_error = Some(
+        updates.0.lock().unwrap().startup_error = Some(StartupError::UnresolvedRead(
             "Could not read the staged update manifest; any postponed update may still launch on a later start."
                 .to_owned(),
-        );
+        ));
 
         let outcome =
             recheck_staged_without_launching(&staging_dir, "0.14.0", pubkey.trim(), &updates);

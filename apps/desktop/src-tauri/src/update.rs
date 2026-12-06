@@ -70,6 +70,31 @@ fn next_bundle_filename(version: &str) -> String {
     format!("staged-{safe_ver}-{}-{nonce}.bin", std::process::id())
 }
 
+fn is_valid_bundle_filename(name: &str) -> bool {
+    if name == STAGED_BUNDLE_FILE {
+        return true;
+    }
+    name.starts_with("staged-")
+        && name.ends_with(".bin")
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+        && !name.contains("..")
+}
+
+fn safe_bundle_path(dir: &Path, bundle_file: &str) -> Option<PathBuf> {
+    if !is_valid_bundle_filename(bundle_file) {
+        return None;
+    }
+    let rel = Path::new(bundle_file);
+    let mut comps = rel.components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(dir.join(rel)),
+        _ => None,
+    }
+}
+
 /// Persisted metadata needed to reverify and apply a postponed staged update
 /// offline on the next launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +150,29 @@ pub(crate) enum ReadyUpdate {
     },
 }
 
+/// Startup staging error tracked in memory until resolved or retried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartupError {
+    /// Completed rejection (corrupt, missing, or tampered): staged files were
+    /// already removed; retain until the user explicitly triggers `update_check`.
+    Rejected(String),
+    /// Unresolved read error (e.g., Windows sharing violation): staged files
+    /// remain on disk and must be rechecked without launching on Retry.
+    UnresolvedRead(String),
+}
+
+impl StartupError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Rejected(msg) | Self::UnresolvedRead(msg) => msg,
+        }
+    }
+
+    fn is_unresolved(&self) -> bool {
+        matches!(self, Self::UnresolvedRead(_))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct UpdateState {
     /// Directory where staged updates are persisted across restarts.
@@ -133,9 +181,8 @@ pub(crate) struct UpdateState {
     pub(crate) pending: Option<Update>,
     /// The update waiting in Ready to restart.
     pub(crate) ready: Option<ReadyUpdate>,
-    /// Error from a postponed update rejected on startup (e.g., corrupt or
-    /// missing staged bundle), surfaced in Settings with Retry to check again.
-    pub(crate) startup_error: Option<String>,
+    /// Startup rejection or unresolved staging read error, surfaced in Settings.
+    pub(crate) startup_error: Option<StartupError>,
 }
 
 /// Update workflow state shared between `update_version`, `update_check`,
@@ -175,13 +222,14 @@ pub(crate) struct ReadyUpdateView {
 
 /// Initial status returned by `update_version`: always includes the running
 /// version, plus any staged update waiting for explicit offline retry or any
-/// startup rejection error from a corrupted/missing postponed update.
+/// startup rejection/read error from a postponed update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateStatusView {
     pub(crate) current: String,
     pub(crate) ready: Option<ReadyUpdateView>,
     pub(crate) startup_error: Option<String>,
+    pub(crate) startup_unresolved: bool,
 }
 
 /// Answer to `update_check`: always carries the running app's version, plus the
@@ -251,28 +299,40 @@ fn persist_staged_files(
     manifest: &StagedManifest,
     bytes: &[u8],
 ) -> Result<(), CommandError> {
+    let Some(bundle_path) = safe_bundle_path(dir, &manifest.bundle_file) else {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "invalid staged bundle filename",
+        ));
+    };
     let manifest_path = dir.join(STAGED_MANIFEST_FILE);
-    // Remember any previous bundle file so we can remove it only AFTER the
-    // new manifest is durably committed, never clobbering an existing pair.
-    let previous_bundle = std::fs::read(&manifest_path)
+    // Remember any previous validated bundle file so we can remove it only
+    // AFTER the new manifest is durably committed, never clobbering an
+    // existing pair or following an untrusted path outside `dir`.
+    let previous_bundle_name = std::fs::read(&manifest_path)
         .ok()
         .and_then(|raw| serde_json::from_slice::<StagedManifest>(&raw).ok())
-        .map(|prev| prev.bundle_file)
-        .filter(|prev| prev != &manifest.bundle_file);
+        .map(|prev| prev.bundle_file);
+    let previous_bundle_path = previous_bundle_name
+        .as_deref()
+        .filter(|prev| *prev != manifest.bundle_file)
+        .and_then(|prev| safe_bundle_path(dir, prev));
+    let is_newly_reserved = previous_bundle_name.as_deref() != Some(manifest.bundle_file.as_str());
 
-    let bundle_path = dir.join(&manifest.bundle_file);
     let manifest_bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
     write_atomic(&bundle_path, bytes)
         .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
     if let Err(err) = write_atomic(&manifest_path, &manifest_bytes) {
-        // Clean up the newly written orphan bundle while leaving any previous
-        // manifest + bundle pair completely intact.
-        let _ = std::fs::remove_file(&bundle_path);
+        // Only remove a newly reserved, unpublished bundle on rollback so we
+        // never delete a bundle referenced by the already-committed manifest.
+        if is_newly_reserved {
+            let _ = std::fs::remove_file(&bundle_path);
+        }
         return Err(CommandError::new(ErrorCode::StoreFailed, err.to_string()));
     }
-    if let Some(prev) = previous_bundle {
-        let _ = std::fs::remove_file(dir.join(prev));
+    if let Some(prev_path) = previous_bundle_path {
+        let _ = std::fs::remove_file(prev_path);
     }
     Ok(())
 }
@@ -290,8 +350,9 @@ fn clear_staged_files(dir: &Path) {
     let manifest_path = dir.join(STAGED_MANIFEST_FILE);
     if let Ok(raw) = std::fs::read(&manifest_path)
         && let Ok(manifest) = serde_json::from_slice::<StagedManifest>(&raw)
+        && let Some(bundle_path) = safe_bundle_path(dir, &manifest.bundle_file)
     {
-        let _ = std::fs::remove_file(dir.join(manifest.bundle_file));
+        let _ = std::fs::remove_file(bundle_path);
     }
     let _ = std::fs::remove_file(&manifest_path);
     let _ = std::fs::remove_file(dir.join(STAGED_BUNDLE_FILE));
@@ -419,13 +480,14 @@ where
     F: FnOnce(&StagedManifest, &[u8]) -> Result<(), String>,
 {
     let manifest_path = staging_dir.join(STAGED_MANIFEST_FILE);
-    let record_rejection = |reason: String| -> PostponedOutcome {
+    let record_error = |err: StartupError| -> PostponedOutcome {
+        let reason = err.message().to_owned();
         if let Some(store) = updates {
             store
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .startup_error = Some(reason.clone());
+                .startup_error = Some(err);
         }
         PostponedOutcome::Rejected(reason)
     };
@@ -442,36 +504,45 @@ where
                 "Could not read the staged update manifest ({err}); any postponed update may still launch on a later start."
             );
             tracing::warn!(%reason, "staged update manifest could not be read on startup");
-            return record_rejection(reason);
+            return record_error(StartupError::UnresolvedRead(reason));
         }
     };
     let Ok(mut manifest) = serde_json::from_slice::<StagedManifest>(&manifest_raw) else {
         clear_staged_files(staging_dir);
-        return record_rejection("staged update manifest is corrupt".to_owned());
+        return record_error(StartupError::Rejected(
+            "staged update manifest is corrupt".to_owned(),
+        ));
     };
     if !is_newer_version(&manifest.version, running_version) {
         clear_staged_files(staging_dir);
         return PostponedOutcome::AlreadyInstalled;
     }
-    let bundle_path = staging_dir.join(&manifest.bundle_file);
+    let Some(bundle_path) = safe_bundle_path(staging_dir, &manifest.bundle_file) else {
+        clear_staged_files(staging_dir);
+        return record_error(StartupError::Rejected(
+            "staged update manifest references an invalid bundle path".to_owned(),
+        ));
+    };
     let bytes = match std::fs::read(&bundle_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             clear_staged_files(staging_dir);
-            return record_rejection("staged update bundle is missing".to_owned());
+            return record_error(StartupError::Rejected(
+                "staged update bundle is missing".to_owned(),
+            ));
         }
         Err(err) => {
             let reason = format!(
                 "Could not read the staged update bundle ({err}); any postponed update may still launch on a later start."
             );
             tracing::warn!(%reason, version = %manifest.version, "staged update bundle could not be read on startup");
-            return record_rejection(reason);
+            return record_error(StartupError::UnresolvedRead(reason));
         }
     };
     if let Err(reason) = verify_fn(&bytes, &manifest) {
         tracing::warn!(%reason, version = %manifest.version, "refusing tampered staged update");
         clear_staged_files(staging_dir);
-        return record_rejection(reason);
+        return record_error(StartupError::Rejected(reason));
     }
     if !manifest.postponed {
         // Keep the verified package recoverable for explicit offline Restart/Later,
@@ -607,7 +678,7 @@ fn launch_postponed_installer(_manifest: &StagedManifest, _bytes: &[u8]) -> Resu
 }
 
 /// Re-inspects the staging directory without launching an installer, used when
-/// the user retries after a startup staging read error.
+/// the user retries after an unresolved startup staging read error.
 pub(crate) fn recheck_staged_without_launching(
     staging_dir: &Path,
     running_version: &str,
@@ -633,7 +704,7 @@ pub(crate) fn recheck_staged_without_launching(
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .startup_error = Some(reason.clone());
+                .startup_error = Some(StartupError::UnresolvedRead(reason.clone()));
             return PostponedOutcome::Rejected(reason);
         }
     };
@@ -644,7 +715,7 @@ pub(crate) fn recheck_staged_without_launching(
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .startup_error = Some(reason.clone());
+            .startup_error = Some(StartupError::Rejected(reason.clone()));
         return PostponedOutcome::Rejected(reason);
     };
     if !is_newer_version(&manifest.version, running_version) {
@@ -656,7 +727,16 @@ pub(crate) fn recheck_staged_without_launching(
             .startup_error = None;
         return PostponedOutcome::AlreadyInstalled;
     }
-    let bundle_path = staging_dir.join(&manifest.bundle_file);
+    let Some(bundle_path) = safe_bundle_path(staging_dir, &manifest.bundle_file) else {
+        clear_staged_files(staging_dir);
+        let reason = "staged update manifest references an invalid bundle path".to_owned();
+        updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .startup_error = Some(StartupError::Rejected(reason.clone()));
+        return PostponedOutcome::Rejected(reason);
+    };
     let bytes = match std::fs::read(&bundle_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -666,7 +746,7 @@ pub(crate) fn recheck_staged_without_launching(
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .startup_error = Some(reason.clone());
+                .startup_error = Some(StartupError::Rejected(reason.clone()));
             return PostponedOutcome::Rejected(reason);
         }
         Err(err) => {
@@ -677,7 +757,7 @@ pub(crate) fn recheck_staged_without_launching(
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .startup_error = Some(reason.clone());
+                .startup_error = Some(StartupError::UnresolvedRead(reason.clone()));
             return PostponedOutcome::Rejected(reason);
         }
     };
@@ -689,7 +769,7 @@ pub(crate) fn recheck_staged_without_launching(
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .startup_error = Some(reason.clone());
+            .startup_error = Some(StartupError::Rejected(reason.clone()));
         return PostponedOutcome::Rejected(reason);
     }
     let version = manifest.version.clone();
@@ -707,8 +787,9 @@ pub(crate) fn recheck_staged_without_launching(
 }
 
 /// Returns the running application's version string and any staged update
-/// recovered on startup that can be retried offline. If a prior startup read
-/// error left the local staging state unknown, re-inspects it without launching.
+/// recovered on startup that can be retried offline. Only re-inspects the
+/// local staging directory when a prior startup error was an unresolved read
+/// error; completed rejections remain visible until the user retries.
 #[tauri::command]
 #[specta::specta]
 pub(crate) fn update_version<R: tauri::Runtime>(
@@ -721,7 +802,12 @@ pub(crate) fn update_version<R: tauri::Runtime>(
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.ready.is_none() && state.startup_error.is_some() {
+        if state.ready.is_none()
+            && state
+                .startup_error
+                .as_ref()
+                .is_some_and(StartupError::is_unresolved)
+        {
             state.staging_dir.clone()
         } else {
             None
@@ -732,7 +818,7 @@ pub(crate) fn update_version<R: tauri::Runtime>(
     {
         let _ = recheck_staged_without_launching(&dir, &current, &pubkey, &updates);
     }
-    let (ready, startup_error) = {
+    let (ready, startup_error, startup_unresolved) = {
         let state = updates
             .0
             .lock()
@@ -748,12 +834,18 @@ pub(crate) fn update_version<R: tauri::Runtime>(
             }),
             _ => None,
         };
-        (ready, state.startup_error.clone())
+        let startup_error = state.startup_error.as_ref().map(|e| e.message().to_owned());
+        let startup_unresolved = state
+            .startup_error
+            .as_ref()
+            .is_some_and(StartupError::is_unresolved);
+        (ready, startup_error, startup_unresolved)
     };
     UpdateStatusView {
         current,
         ready,
         startup_error,
+        startup_unresolved,
     }
 }
 
@@ -1124,9 +1216,9 @@ pub(crate) async fn update_restart<R: tauri::Runtime>(
                     app.restart();
                 }
                 (update, bytes, Err(e)) => {
-                    if let Some(dir) = &staging_dir {
-                        let _ = persist_staged_files(dir, &manifest, &bytes);
-                    }
+                    // The disarmed manifest and verified bundle are already on
+                    // disk from `disarm_before_launch`; do not redundantly
+                    // restage them.
                     updates
                         .0
                         .lock()
