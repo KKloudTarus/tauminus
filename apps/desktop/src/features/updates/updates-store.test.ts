@@ -577,6 +577,58 @@ describe("UpdatesStore", () => {
     expect(store.getSnapshot().update).toEqual(NEW);
   });
 
+  it("keeps a staged-bundle rejection discovered during a pending initial version load visible across a waiting check()", async () => {
+    let checkCalls = 0;
+    let resolveVersion:
+      | ((status: {
+          current: string;
+          ready: null;
+          startupError: string | null;
+          startupUnresolved: boolean;
+        }) => void)
+      | undefined;
+    const store = new UpdatesStore(
+      {
+        version: () =>
+          new Promise((resolve) => {
+            resolveVersion = resolve;
+          }),
+        check: async () => {
+          checkCalls += 1;
+          return { current: "0.14.0", update: NEW };
+        },
+        install: async () => {},
+        postpone: async () => {},
+        restart: async () => {},
+      },
+      memory(),
+    );
+
+    // Start the initial version request, then click "Check for updates" while it is still pending.
+    const initialLoad = store.loadVersion();
+    const waitingCheck = store.check(true);
+
+    resolveVersion?.({
+      current: "0.14.0",
+      ready: null,
+      startupError: "staged bundle signature verification failed",
+      startupUnresolved: false,
+    });
+    await Promise.all([initialLoad, waitingCheck]);
+
+    // The newly discovered rejection must stay visible without hitting the release server.
+    expect(checkCalls).toBe(0);
+    expect(store.getSnapshot().phase).toBe("failed");
+    expect(store.getSnapshot().failed).toBe("check");
+    expect(store.getSnapshot().error).toBe("staged bundle signature verification failed");
+
+    // A subsequent explicit Retry checks the release server for a fresh package.
+    await store.check(true);
+    expect(checkCalls).toBe(1);
+    expect(store.getSnapshot().phase).toBe("available");
+    expect(store.getSnapshot().update).toEqual(NEW);
+  });
+
   it("reports download progress and stops in Ready to restart when finished", async () => {
     let step: ((percent: number) => void) | undefined;
     let finish: (() => void) | undefined;

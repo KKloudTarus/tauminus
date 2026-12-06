@@ -54,6 +54,7 @@ export class UpdatesStore {
   readonly #listeners = new Set<() => void>();
   #versionLoaded = false;
   #startupBlocked = false;
+  #startupErrorSeq = 0;
   #versionLoading: Promise<void> | undefined;
   #state: UpdatesState;
 
@@ -114,6 +115,7 @@ export class UpdatesStore {
           });
         } else if (status.startupError && this.#state.phase !== "downloading") {
           this.#startupBlocked = status.startupUnresolved;
+          this.#startupErrorSeq += 1;
           this.#set({
             ...this.#state,
             phase: "failed",
@@ -164,11 +166,13 @@ export class UpdatesStore {
   /** Looks for a new version; `asked` when the user did, so the answer shows either way. */
   async check(asked = true): Promise<void> {
     const wasBlocked = this.#startupBlocked;
+    const startupErrorSeqBefore = this.#startupErrorSeq;
     await this.loadVersion(wasBlocked);
-    // If local staging is still unreadable, or if rechecking it just
-    // uncovered a new rejection (e.g. missing/tampered bundle), keep that
-    // rejection visible; a subsequent Retry can check the release server.
-    if (this.#startupBlocked || (wasBlocked && this.#state.phase === "failed")) return;
+    // If local staging is still unreadable, or if `loadVersion()` just surfaced
+    // a startup/local rejection (either from the initial version load or from
+    // rechecking an unreadable manifest), keep that rejection visible; a
+    // subsequent Retry can check the release server.
+    if (this.#startupBlocked || this.#startupErrorSeq !== startupErrorSeqBefore) return;
     if (this.#state.phase === "checking") {
       // The check running answers the user too.
       if (asked && !this.#state.asked) this.#set({ ...this.#state, asked: true });
