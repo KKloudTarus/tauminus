@@ -641,6 +641,24 @@ impl AgentState {
         self
     }
 
+    /// Whether `other` shows differently from `self` in the Agents list: the
+    /// activity, the kind of input, the result and its serial, the source that
+    /// holds the status, when it changed, staleness and what outranks it. The
+    /// numbers of the last accepted reports and `confirmed_at` are left out: a
+    /// report that moves only those shows nothing new. O(1).
+    #[must_use]
+    pub fn shows_differently(&self, other: &Self) -> bool {
+        self.activity() != other.activity()
+            || self.input_kind() != other.input_kind()
+            || self.result() != other.result()
+            || self.result_serial() != other.result_serial()
+            || self.source() != other.source()
+            || self.changed_at() != other.changed_at()
+            || self.is_stale() != other.is_stale()
+            || self.stale_source() != other.stale_source()
+            || self.outranked() != other.outranked()
+    }
+
     /// The highest live source.
     fn holder(&self) -> Option<Source> {
         Source::ALL

@@ -1253,6 +1253,112 @@ mod runtime {
         );
     }
 
+    /// A source whose streams open and then end: at once, or after a while.
+    struct Ends {
+        opens: std::sync::atomic::AtomicUsize,
+        /// How long a stream stays open before it ends.
+        lasts: std::time::Duration,
+    }
+
+    struct EndingStream(std::time::Duration);
+
+    impl tauminus_app::ports::JournalStream for EndingStream {
+        fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, EventSourceError>> {
+            let lasts = self.0;
+            Box::pin(async move {
+                tokio::time::sleep(lasts).await;
+                Ok(None)
+            })
+        }
+    }
+
+    impl AgentEventSource for Ends {
+        fn open<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            _from: Option<tauminus_domain::agent_journal::Position>,
+        ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>>
+        {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let lasts = self.lasts;
+            Box::pin(async move {
+                Ok(Box::new(EndingStream(lasts)) as Box<dyn tauminus_app::ports::JournalStream>)
+            })
+        }
+    }
+
+    /// Lets the tasks of a paused clock run, then moves it by `by`.
+    async fn pass(by: std::time::Duration) {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(by).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A helper that ends its stream at once is not opened again every 5 s: the
+    /// wait doubles (5, 10, 20 s, up to 5 min), and a stream that ran for 30 s
+    /// starts it again from 5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_ends_at_once_is_reopened_less_and_less_often() {
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1),
+        ));
+        let source = Arc::new(Ends {
+            opens: std::sync::atomic::AtomicUsize::new(0),
+            lasts: std::time::Duration::ZERO,
+        });
+        let opens = || source.opens.load(Ordering::SeqCst);
+        let task = tokio::spawn(read_journal(
+            Arc::downgrade(&sessions),
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            Arc::clone(&source) as Arc<dyn AgentEventSource>,
+            Watched::default(),
+            JOURNAL_RETRY,
+        ));
+        pass(std::time::Duration::ZERO).await;
+        assert_eq!(opens(), 1);
+        // The waits are 5, 10, 20, 40 s: after each the count goes up by one, and
+        // not before.
+        let mut expected = 1;
+        for wait in [5_u64, 10, 20, 40, 80, 160, 300, 300] {
+            pass(std::time::Duration::from_secs(wait - 1)).await;
+            assert_eq!(opens(), expected, "not yet after {wait} s");
+            pass(std::time::Duration::from_secs(2)).await;
+            expected += 1;
+            assert_eq!(opens(), expected, "reopened after {wait} s");
+        }
+        task.abort();
+
+        // A stream that lasts 40 s was a working one: the wait starts again.
+        let source = Arc::new(Ends {
+            opens: std::sync::atomic::AtomicUsize::new(0),
+            lasts: std::time::Duration::from_secs(40),
+        });
+        let task = tokio::spawn(read_journal(
+            Arc::downgrade(&sessions),
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            Arc::clone(&source) as Arc<dyn AgentEventSource>,
+            Watched::default(),
+            JOURNAL_RETRY,
+        ));
+        pass(std::time::Duration::ZERO).await;
+        assert_eq!(source.opens.load(Ordering::SeqCst), 1);
+        // It ends at 40 s; the wait after it is 5 s (not 10, 20, ...).
+        for round in 2..=4 {
+            pass(std::time::Duration::from_secs(40)).await;
+            pass(std::time::Duration::from_secs(4)).await;
+            assert_eq!(source.opens.load(Ordering::SeqCst), round - 1, "{round}");
+            pass(std::time::Duration::from_secs(2)).await;
+            assert_eq!(source.opens.load(Ordering::SeqCst), round, "{round}");
+        }
+        task.abort();
+    }
+
     /// The readers of a host go with the host: when its link status channel
     /// closes (the host was removed), the journal reader is stopped, which drops
     /// its open stream and so asks the helper to stop.

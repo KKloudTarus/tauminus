@@ -48,6 +48,9 @@ pub struct HelperState {
     feeds: VecDeque<mpsc::Receiver<TerminalEvent>>,
     /// How many journal streams were asked to end.
     pub terminated: usize,
+    /// How many times the host was asked for its state paths: once for each
+    /// probe of the helper.
+    pub env_reads: usize,
     /// The connection is open.
     pub open: bool,
 }
@@ -269,6 +272,7 @@ pub async fn helper_hosts(id: &str) -> HelperHosts {
             journals: Vec::new(),
             feeds: VecDeque::new(),
             terminated: 0,
+            env_reads: 0,
             open: true,
         }),
         closed: Notify::new(),
@@ -324,7 +328,10 @@ impl ControlChannel for Channel {
             .unwrap_or_default();
         let (to_app, events) = mpsc::channel(8);
         let (input, _inputs) = mpsc::channel(1);
-        let state = self.host.state();
+        let mut state = self.host.state();
+        if command.contains("XDG_STATE_HOME") {
+            state.env_reads += 1;
+        }
         let (out, code) = if command.contains("XDG_STATE_HOME") {
             // The state paths of the login: home, no runtime or config or state
             // folder of its own, then the uid.

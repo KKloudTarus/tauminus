@@ -722,10 +722,19 @@ impl AgentSessions {
                 else {
                     return;
                 };
+                // A line that changes nothing (a repeated report, one the rules
+                // keep out, a lower source's) publishes nothing: a program that
+                // holds the launch key can write lines as fast as it likes, and
+                // each would otherwise reach every subscriber of the list.
+                let mut changed = false;
                 if let Some(record) = book.records.get_mut(&key) {
-                    record.state = record.state.apply(evidence);
+                    let state = record.state.apply(evidence);
+                    changed = state.shows_differently(&record.state);
+                    record.state = state;
                 }
-                self.publish(&book, &key);
+                if changed {
+                    self.publish(&book, &key);
+                }
             }
             JournalItem::Gap { agent, .. } => {
                 let Some(key) = book
@@ -736,10 +745,15 @@ impl AgentSessions {
                 else {
                     return;
                 };
+                let mut changed = false;
                 if let Some(record) = book.records.get_mut(&key) {
-                    record.state = record.state.mark_gap(Source::Hook);
+                    let state = record.state.mark_gap(Source::Hook);
+                    changed = state.shows_differently(&record.state);
+                    record.state = state;
                 }
-                self.publish(&book, &key);
+                if changed {
+                    self.publish(&book, &key);
+                }
             }
             // Every session of the host may have missed events.
             JournalItem::Restarted => {
@@ -833,7 +847,7 @@ impl AgentSessions {
         let mut changed = false;
         if let Some(record) = book.records.get_mut(key) {
             let state = record.state.apply(Evidence::Process(stamp, report));
-            changed = state != record.state;
+            changed = state.shows_differently(&record.state);
             record.state = state;
         }
         if changed {
@@ -1064,8 +1078,12 @@ impl AgentSessions {
         let mut keys = Vec::new();
         for (key, record) in &mut book.records {
             if &key.host == host {
-                record.state = mark(record.state);
-                keys.push(key.clone());
+                let state = mark(record.state);
+                // Only a row that changed is published.
+                if state.shows_differently(&record.state) {
+                    keys.push(key.clone());
+                }
+                record.state = state;
             }
         }
         for key in &keys {

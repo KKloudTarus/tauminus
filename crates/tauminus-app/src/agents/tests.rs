@@ -194,7 +194,7 @@ fn hook(n: u8, seq: u64, report: HookReport) -> JournalItem {
         ),
         position: Position {
             generation: 1,
-            offset: seq * 100,
+            offset: seq.saturating_mul(100),
         },
     }
 }
@@ -1122,6 +1122,66 @@ async fn the_65th_attached_stream_is_refused_with_the_cap_while_detached_records
         world.agents.attach(held, SessionId::new(503)),
         Err(AgentError::Cap)
     ));
+}
+
+/// A hook line that shows nothing new publishes nothing: a program that holds
+/// the launch key can write lines as fast as it likes, and each would otherwise
+/// reach every subscriber of the list. Only a line that changes what the list
+/// shows is a change.
+#[tokio::test]
+async fn evidence_that_changes_nothing_the_list_shows_is_not_published() {
+    let world = world();
+    let web = host("web");
+    let first = idle_agent(&world, &web, 1).await;
+    let mut list = world.agents.subscribe();
+    let Some(ListEvent::Rows(_)) = list.next().await else {
+        panic!("rows first");
+    };
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    let Some(ListEvent::Change(AgentChange::Row(row))) = list.next().await else {
+        panic!("a change");
+    };
+    assert_eq!(row.state.activity(), Activity::Working);
+    // The same report again, many times, and numbers that are repeats or past
+    // the helper's counting: nothing changes, nothing is published.
+    for seq in 3..40 {
+        world
+            .agents
+            .journal(&web, hook(1, seq, HookReport::Working));
+    }
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    world
+        .agents
+        .journal(&web, hook(1, u64::MAX, HookReport::Idle));
+    world.agents.journal(
+        &web,
+        JournalItem::Gap {
+            agent: token(1),
+            last: 39,
+            next: 41,
+        },
+    );
+    world.agents.journal(
+        &web,
+        JournalItem::Gap {
+            agent: token(1),
+            last: 39,
+            next: 41,
+        },
+    );
+    // The first gap marks the row stale, which is a change; the second is not.
+    let Some(ListEvent::Change(AgentChange::Row(stale))) = list.next().await else {
+        panic!("the gap");
+    };
+    assert!(stale.state.is_stale());
+    // A change that follows is the next event: nothing was queued before it.
+    world.agents.journal(&web, hook(1, 41, HookReport::Idle));
+    let Some(ListEvent::Change(AgentChange::Row(idle))) = list.next().await else {
+        panic!("idle");
+    };
+    assert_eq!(idle.key, first);
+    assert_eq!(idle.state.activity(), Activity::Idle);
+    assert!(!idle.state.is_stale());
 }
 
 #[tokio::test]

@@ -183,6 +183,10 @@ pub(crate) const JOURNAL_RETRY: std::time::Duration = std::time::Duration::from_
 /// A host that refused the stream (no verified helper) is asked this many times
 /// more rarely than one whose link dropped.
 const JOURNAL_REFUSED_FACTOR: u32 = 12;
+/// The longest wait between two streams, and how long a stream must have run to
+/// count as a working one, both as multiples of the retry (5 s): 5 min and 30 s.
+const JOURNAL_BACKOFF_CAP: u32 = 60;
+const JOURNAL_STABLE_FACTOR: u32 = 6;
 
 /// What feeds the rows besides an attached pane's screen.
 pub(crate) struct Sources {
@@ -423,7 +427,14 @@ async fn read_journal(
         inner: source,
         opened: Arc::clone(&opened),
     };
+    // The wait between streams doubles from `retry` up to 60 times it (5 s up to
+    // 5 min), so a helper that ends its stream at once is not opened again every
+    // few seconds; a stream that ran for 6 times `retry` (30 s) was a working
+    // one, and the wait starts again from `retry`.
+    let mut delay = retry;
+    let cap = retry * JOURNAL_BACKOFF_CAP;
     loop {
+        let began = tokio::time::Instant::now();
         let (to, items) = journal_channel();
         let mut items = Some(items);
         let mut follower = None;
@@ -446,12 +457,17 @@ async fn read_journal(
         if let Some(follower) = follower {
             let _ = follower.await;
         }
+        if began.elapsed() >= retry * JOURNAL_STABLE_FACTOR {
+            delay = retry;
+        }
         let wait = match ended {
             ReadEnd::Closed => return,
-            ReadEnd::Failed(EventSourceError::Refused(_)) => retry * JOURNAL_REFUSED_FACTOR,
-            ReadEnd::Ended | ReadEnd::Failed(_) => retry,
-        };
+            ReadEnd::Failed(EventSourceError::Refused(_)) => delay * JOURNAL_REFUSED_FACTOR,
+            ReadEnd::Ended | ReadEnd::Failed(_) => delay,
+        }
+        .min(cap);
         tokio::time::sleep(wait).await;
+        delay = (delay * 2).min(cap);
     }
 }
 

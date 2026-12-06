@@ -295,6 +295,36 @@ async fn one_probe_runs_for_a_host_at_a_time_and_a_none_is_asked_again_later() {
     );
 }
 
+/// A host with no helper is probed less and less often: after each "none" in a
+/// row the wait doubles, from 1 minute to 10, and does not reach the host in
+/// between.
+#[tokio::test(start_paused = true)]
+async fn a_host_with_no_helper_is_probed_at_growing_intervals_up_to_ten_minutes() {
+    let hosts = helper_hosts("web").await;
+    let host = reference(&hosts);
+    let probes = |hosts: &HelperHosts| hosts.host.record(|s| s.env_reads);
+    assert_eq!(HelperLocator::path(&*hosts.hosts, &host).await, None);
+    assert_eq!(probes(&hosts), 1);
+    let mut expected = 1;
+    for wait in [60_u64, 120, 240, 480, 600, 600, 600] {
+        tokio::time::advance(Duration::from_secs(wait - 1)).await;
+        assert_eq!(HelperLocator::path(&*hosts.hosts, &host).await, None);
+        assert_eq!(probes(&hosts), expected, "not yet after {wait} s");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(HelperLocator::path(&*hosts.hosts, &host).await, None);
+        expected += 1;
+        assert_eq!(probes(&hosts), expected, "asked again after {wait} s");
+    }
+    // A helper that was installed meanwhile is found at the next ask, and the
+    // wait starts again from a minute after it is gone.
+    hosts.host.install_helper();
+    tokio::time::advance(Duration::from_secs(601)).await;
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &host).await,
+        Some(hosts.host.helper_path())
+    );
+}
+
 /// The journal is streamed from the verified helper with the stored position,
 /// one stream per host, and it stops the helper when it is dropped.
 #[tokio::test]

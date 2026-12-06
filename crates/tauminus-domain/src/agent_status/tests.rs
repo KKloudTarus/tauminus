@@ -90,6 +90,27 @@ fn a_hook_number_past_the_helpers_counting_changes_nothing_and_is_never_stored()
     );
 }
 
+/// What the list shows is what makes a report a change: the numbers of the last
+/// reports and `confirmed_at` move with every accepted line and show nothing.
+#[test]
+fn a_report_that_moves_only_the_numbers_shows_nothing_new() {
+    let working = run(start(), &[hook(1, HookReport::Working)]);
+    let again = apply(working, hook(2, HookReport::Working));
+    assert_ne!(again, working, "the numbers and the confirmation moved");
+    assert!(!again.shows_differently(&working));
+    assert!(!working.shows_differently(&again));
+    for next in [
+        apply(working, hook(2, HookReport::Idle)),
+        working.mark_stale(),
+        apply(
+            working,
+            hook(2, HookReport::NeedsInput(Some(InputKind::Permission))),
+        ),
+    ] {
+        assert!(next.shows_differently(&working));
+    }
+}
+
 #[test]
 fn an_older_or_equal_sequence_from_the_same_source_changes_nothing() {
     let working = run(start(), &[hook(5, HookReport::Working)]);

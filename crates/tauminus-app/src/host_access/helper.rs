@@ -68,8 +68,12 @@ use crate::ports::{
     RemoteMetadata, SshConnection, TerminalEvent, TerminalStream,
 };
 
-/// How long "no usable helper" holds before the host is asked again.
+/// How long "no usable helper" holds before the host is asked again, the first
+/// time. Each "none" in a row doubles it up to [`NO_HELPER_TTL_MAX`] (1 min, 2,
+/// 4, 8, then 10 min), so a host that has no helper is not probed every minute
+/// for good; a helper found starts it again.
 const NO_HELPER_TTL: Duration = Duration::from_secs(60);
+const NO_HELPER_TTL_MAX: Duration = Duration::from_secs(600);
 /// The version line is short.
 const VERSION_OUTPUT: usize = 1024;
 
@@ -113,6 +117,15 @@ struct Verdict {
     /// When the file of a helper found was last looked at.
     checked: Instant,
     found: Option<Found>,
+    /// "None" verdicts in a row on this connection, this one included.
+    misses: u32,
+}
+
+/// How long the `misses`-th "no helper" in a row holds. O(1).
+fn no_helper_wait(misses: u32) -> Duration {
+    NO_HELPER_TTL
+        .saturating_mul(1_u32 << misses.saturating_sub(1).min(10))
+        .min(NO_HELPER_TTL_MAX)
 }
 
 /// The helper state of the saved hosts: verdicts, the probe gate of each host
@@ -153,7 +166,9 @@ impl Helpers {
                 Lookup::Recheck(found.clone())
             }
             Some(_) => Lookup::Fresh(Known(verdict.found.clone())),
-            None if verdict.at.elapsed() < NO_HELPER_TTL => Lookup::Fresh(Known(None)),
+            None if verdict.at.elapsed() < no_helper_wait(verdict.misses) => {
+                Lookup::Fresh(Known(None))
+            }
             None => Lookup::Miss,
         }
     }
@@ -177,19 +192,34 @@ impl Helpers {
         epoch: u64,
         found: Option<Found>,
     ) {
-        self.verdicts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                host.clone(),
-                Verdict {
-                    connection: Arc::downgrade(connection),
-                    epoch,
-                    at: Instant::now(),
-                    checked: Instant::now(),
-                    found,
-                },
-            );
+        let mut verdicts = self.verdicts.lock().unwrap_or_else(PoisonError::into_inner);
+        // "None" in a row on the same connection and epoch count up; a helper
+        // found, or another connection, starts again.
+        let misses = match (&found, verdicts.get(host)) {
+            (None, Some(before))
+                if before.found.is_none()
+                    && before.epoch == epoch
+                    && before
+                        .connection
+                        .upgrade()
+                        .is_some_and(|known| super::same_connection(&known, connection)) =>
+            {
+                before.misses.saturating_add(1)
+            }
+            (None, _) => 1,
+            (Some(_), _) => 0,
+        };
+        verdicts.insert(
+            host.clone(),
+            Verdict {
+                connection: Arc::downgrade(connection),
+                epoch,
+                at: Instant::now(),
+                checked: Instant::now(),
+                found,
+                misses,
+            },
+        );
     }
 
     fn forget(&self, host: &HostId) {
