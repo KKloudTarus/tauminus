@@ -18,7 +18,7 @@ export const commands = {
 	 *  `shell` is the path of a shell [`local_shells`] lists, for this session
 	 *  only; absent, the default shell. Any other path is refused.
 	 */
-	sessionOpen: (project: string, size: GridSize, shell: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, onOutput, onExit })),
+	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
 	/**
 	 *  The shells a new terminal on This computer may start, the default
 	 *  first: the known shells found on `PATH` until the inventory lists them
@@ -28,6 +28,11 @@ export const commands = {
 	preflightRun: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("preflight_run", { hostId })),
 	inventoryGet: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
 	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
+	/**
+	 *  Space IDs from the Core layout of one restored project's host. No window,
+	 *  no usable connection or an unreadable listing leaves existence unconfirmed.
+	 */
+	inventoryHerdrSpaces: (hostId: string) => typedError<string[] | null, CommandError>(__TAURI_INVOKE("inventory_herdr_spaces", { hostId })),
 	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
 	inventorySetMapping: (hostId: string, key: SessionKeyView, projectId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("inventory_set_mapping", { hostId, key, projectId })),
 	hostDefaultShellSet: (hostId: string | null, path: string) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("host_default_shell_set", { hostId, path })),
@@ -164,15 +169,6 @@ export const commands = {
 	/**  Reports bytes the terminal view has finished parsing, for flow control. */
 	sessionAcknowledge: (id: SessionHandle, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, bytes })),
 	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
-	/**
-	 *  Connects to an SSH host and opens a shell. Questions for the user arrive
-	 *  on `on_prompt`; answer each with `ssh_prompt_reply`.
-	 * 
-	 *  A `ProxyCommand` is refused here: the shell would run it, and it must not
-	 *  come from the webview. Saved hosts imported from `~/.ssh/config` connect
-	 *  through `host_connect` instead, which reads theirs from the store.
-	 */
-	sshOpen: (target: SshTargetSpec, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("ssh_open", { target, size, onOutput, onExit, onPrompt })),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
 	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
 	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
@@ -186,6 +182,34 @@ export const commands = {
 	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
 	/**  Adds a host, or replaces the one with the same id. */
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
+	/**
+	 *  Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
+	 *  host would once saved with its group's settings, and closes the
+	 *  connection. Nothing is saved. Questions for the user arrive on
+	 *  `on_prompt`, as for `host_connect`.
+	 * 
+	 *  A `ProxyCommand` is refused, as `host_save` refuses one, unless it is
+	 *  the saved host's own (ADR 0005). With `replace`, a changed host key that
+	 *  is the one named there replaces the saved key, when only Tauminus's own
+	 *  file holds it (ADR 0004).
+	 */
+	hostTest: (host: HostInput, limits: {
+	/**  Seconds a connect may take, 5 to 120. */
+	timeout?: number | null,
+	/**  Seconds between keepalives, 0 to 300; 0 turns them off. */
+	keepalive?: number | null,
+} | null, replace: {
+	host: string,
+	port: number,
+	/**  `SHA256:…`, the presented key the user saw. */
+	fingerprint: string,
+} | null, onPrompt: Channel<PromptRequest>) => typedError<HostTestView, CommandError>(__TAURI_INVOKE("host_test", { host, limits, replace, onPrompt })),
+	/**
+	 *  Resolves `host` as `host_test` would try it, without connecting, and
+	 *  says who it signs in as: the user and port, and the vault identity that
+	 *  applies, read without counting as use of the vault. Nothing is saved.
+	 */
+	hostLogin: (host: HostInput) => typedError<HostLoginView, CommandError>(__TAURI_INVOKE("host_login", { host })),
 	/**  Copies an existing saved record without trusting settings from the view. */
 	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
 	/**  Moves a saved host relative to another row or by one step in the sidebar. */
@@ -286,6 +310,14 @@ export const commands = {
 	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
+	/**  Named snapshots, including previously imported workspaces, in saved order. */
+	workspaceNamedList: () => typedError<NamedWorkspaceView[], CommandError>(__TAURI_INVOKE("workspace_named_list")),
+	/**  Saves this layout as a new named snapshot. */
+	workspaceNamedSave: (name: string, workspace: WorkspaceSpec) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_save", { name, workspace })),
+	/**  Reads a snapshot with fresh tab IDs for the active workspace. */
+	workspaceNamedLoad: (id: string) => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_named_load", { id })),
+	/**  Deletes a named snapshot by ID. */
+	workspaceNamedDelete: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_delete", { id })),
 	/**
 	 *  Keeps `workspace` as the current one. It is checked now and written
 	 *  within half a second; a newer save replaces one not written yet.
@@ -341,6 +373,8 @@ export const commands = {
 	recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
 	/**  Puts a project first among the recent ones. Home is not kept. */
 	recentProjectNote: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
+	/**  Removes a project from the device's recent list. */
+	recentProjectForget: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_forget", { project })),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**
@@ -494,7 +528,7 @@ export const commands = {
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A
@@ -1234,7 +1268,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent";
+"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -1618,10 +1652,11 @@ export type GuardVerdict = {
 	class: GuardClass,
 };
 
-/**
- *  A Herdr terminal's name, and the space its label names.
- */
-export type HerdrOriginView = { session: string; space: string | null }
+/**  A Herdr terminal's name, and the space its label names. */
+export type HerdrOriginView = {
+	session: string,
+	space: string | null,
+};
 
 export type HistoryHitSpec = {
 	/**  Pass to `history_output` for the full output. */
@@ -1710,6 +1745,25 @@ export type HostInput = {
 	protocol?: ProtocolSpec,
 };
 
+/**  Who a host signs in as, before it is tried or saved. */
+export type HostLoginView = {
+	/**
+	 *  The user from the host, its groups or the Connections settings. A
+	 *  vault identity that names a user signs in as that one instead
+	 *  (ADR 0007).
+	 */
+	user: string,
+	/**  The port, the host's own or the one it inherits. */
+	port: number,
+	/**
+	 *  The methods a try offers, in order: the host's own, or those it
+	 *  inherits. A vault key is offered only when one of them takes keys.
+	 */
+	methods: AuthMethodSpec[],
+	/**  The vault identity the host signs in with, if any. */
+	identity: LoginIdentityView | null,
+};
+
 export type HostMoveResult = {
 	moved: boolean,
 	view: HostsView,
@@ -1724,6 +1778,24 @@ export type HostOverridesView = {
 	host: string,
 	values: OverrideView[],
 };
+
+/**  How a try of a host went, when it reached the host. */
+export type HostTestView = 
+/**  Signed in, and closed again. */
+{ kind: "connected" } | 
+/**
+ *  The host presented another key than the one saved for it, so the try
+ *  stopped before signing in. `replaceable` is false when a saved line
+ *  is in `~/.ssh` or names other hosts too: Tauminus never edits those.
+ */
+{ kind: "hostKeyChanged"; host: string; port: number; algorithm: string; fingerprint: string; savedAlgorithm: string; savedFingerprint: string; 
+/**  The saved line, as `file:line`. */
+recorded: string; replaceable: boolean; 
+/**
+ *  A line for the host in that file also names other hosts, or is a
+ *  pattern, so removing the host's lines there would unpin them.
+ */
+shared: boolean };
 
 export type HostView = {
 	id: string,
@@ -1928,6 +2000,14 @@ export type InventoryView = {
 /**  A key Tauminus generates for an identity. */
 export type KeyKindSpec = "ed25519" | "ecdsa-p256" | "ecdsa-p384" | "ecdsa-p521" | "rsa3072" | "rsa4096";
 
+/**  The changed host key the user chose to replace, as `host_test` named it. */
+export type KeyReplacementSpec = {
+	host: string,
+	port: number,
+	/**  `SHA256:…`, the presented key the user saw. */
+	fingerprint: string,
+};
+
 export type KeychainSpec = { kind: "unavailable"; reason: string } | { kind: "off" } | 
 /**
  *  With `presence`, the OS confirms the user is present before the
@@ -2008,6 +2088,17 @@ export type LifecycleStatus = {
 
 export type LineEndingSpec = "lf" | "crlf" | "cr";
 
+/**
+ *  Limits typed in Add host's Advanced, for one try. An absent one is the
+ *  Connections setting's.
+ */
+export type LinkLimitsSpec = {
+	/**  Seconds a connect may take, 5 to 120. */
+	timeout?: number | null,
+	/**  Seconds between keepalives, 0 to 300; 0 turns them off. */
+	keepalive?: number | null,
+};
+
 export type LinkTargetView = {
 	path: string,
 	directory: boolean,
@@ -2078,7 +2169,27 @@ export type LocalShellView = {
 	default: boolean,
 };
 
+/**  The vault identity a host signs in with, as far as it can be read now. */
+export type LoginIdentityView = {
+	id: string,
+	/**  From a group or the Connections settings, not the host's own. */
+	inherited: boolean,
+	/**
+	 *  Its name and user. Absent while the vault is locked, or when no
+	 *  identity has the id.
+	 */
+	name: string | null,
+	user: string | null,
+	/**  The vault is locked, so what the identity holds is not known yet. */
+	locked: boolean,
+};
+
 export type MetadataReasonSpec = "tooLarge" | "binary" | "privateKey" | "notRegularFile";
+
+export type NamedWorkspaceView = {
+	id: string,
+	name: string,
+};
 
 /**
  *  Which notice a dismissal is for: the identity and generation of the reply
@@ -2142,7 +2253,7 @@ export type PaneDirectoryView = {
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec } | 
+export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.
@@ -2425,6 +2536,9 @@ export type ReportView = {
 	repairs: string[],
 	notices: string[],
 };
+
+/**  The working directory a restored pane must enter on its own shell channel. */
+export type RestoredSshFolder = { kind: "project" } | { kind: "path"; path: string };
 
 /**  What a resume of a paused or failed transfer would do. */
 export type ResumeSpec = 

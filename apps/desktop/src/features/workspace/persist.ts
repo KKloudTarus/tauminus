@@ -19,17 +19,20 @@ import type {
 import type { LayoutNode, PaneId, Template } from "./layout.ts";
 import type { WorkspaceSnapshot } from "./workspace.ts";
 
-/** What a pane opened over a typed-in connection is called once kept. */
-export const NOT_SAVED_LABEL = "SSH connection typed in by hand";
-
 /** How a pane was launched, as the backend keeps it. O(1). */
 export function launchOf(spec: SessionSpec | undefined, detached = false): PaneLaunchSpec {
   switch (spec?.kind) {
     case undefined:
-    case "local":
       return { kind: "local" };
+    case "local":
+      return { kind: "local", ...(spec.folder !== undefined ? { folder: spec.folder } : {}) };
     case "host":
-      return { kind: "host", hostId: spec.hostId, transport: spec.plain ? "plainSsh" : "ssh" };
+      return {
+        kind: "host",
+        hostId: spec.hostId,
+        transport: spec.plain ? "plainSsh" : "ssh",
+        ...(spec.folder !== undefined ? { folder: spec.folder } : {}),
+      };
     case "telnet":
       return { kind: "host", hostId: spec.hostId, transport: "telnet" };
     case "mosh":
@@ -48,8 +51,6 @@ export function launchOf(spec: SessionSpec | undefined, detached = false): PaneL
       return { kind: "unavailable", label: spec.label, reason: "notRestorable" };
     case "serial":
       return { kind: "serial", port: spec.port };
-    case "ssh":
-      return { kind: "unavailable", label: NOT_SAVED_LABEL, reason: "connectionNotSaved" };
     case "unavailable":
       return spec.saved;
     default:
@@ -123,7 +124,7 @@ export function workspaceSpecOf(
         hostId: tab.host,
         projectId: tab.project,
         kind: tab.kind,
-        folder: null,
+        folder: tab.folder ?? null,
         tree: tab.diff
           ? {
               kind: "pane" as const,
