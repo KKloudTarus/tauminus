@@ -20,6 +20,11 @@
 //! native executable's command line, or cmd.exe's for a batch launcher.
 //! Every limit is checked before anything starts, and a refusal names sizes
 //! only, never argument contents.
+//!
+//! cmd.exe cannot start in a network folder. There a batch launcher gives
+//! way to the `PowerShell` launcher of the same name beside it, which npm
+//! installs with every `.cmd` shim, and the launch is refused only when
+//! the host has none.
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
@@ -48,6 +53,9 @@ const LAUNCH_PREFIX: &str = "TAUMINUS_LAUNCH_";
 /// Room on a native command line for the executable's path and the words
 /// the launch plan adds to the user's.
 const PLAN_ROOM: usize = 8 * 1024;
+/// The refusal of a batch launcher in a network folder with no `PowerShell`
+/// launcher beside it. A `PowerShell` string: it holds no `'`.
+const NO_SIBLING: &str = "The agent launcher is a .cmd or .bat file, which cmd.exe cannot start in a network folder, and no .ps1 launcher of the same name is beside it. Open the project from a drive letter.";
 
 // The arguments Settings accepts always fit a native executable: quoting
 // at most doubles a word and adds two quotes and a space, and a UTF-8 text
@@ -57,12 +65,16 @@ const _: () = assert!(2 * MAX_ARG_BYTES + 3 * MAX_ARGS + PLAN_ROOM <= PROCESS_LI
 /// The `PowerShell` that starts the launch fields in `$p`. Errors print a
 /// fixed sentence and the exception's message, never the fields.
 const SCRIPT: &str = r"try {
+    if ($p.mode -eq 'sibling' -and -not (Test-Path -LiteralPath $p.program -PathType Leaf)) {
+        [Console]::Error.WriteLine('NO_SIBLING')
+        exit 1
+    }
     if ($null -ne $p.folder) {
         Set-Location -LiteralPath $p.folder
         [Environment]::CurrentDirectory = (Get-Location).ProviderPath
     }
     foreach ($pair in $p.env) { [Environment]::SetEnvironmentVariable($pair[0], $pair[1], 'Process') }
-    if ($p.mode -eq 'script') {
+    if ($p.mode -eq 'script' -or $p.mode -eq 'sibling') {
         $words = @($p.args)
         & $p.program @words
         exit $LASTEXITCODE
@@ -195,13 +207,25 @@ fn network_folder(folder: &str) -> bool {
     folder.starts_with(['\\', '/'])
 }
 
+/// The `PowerShell` launcher beside the batch launcher `program`, whose
+/// extension is the `extension` bytes at its end: `codex.cmd` gives
+/// `codex.ps1`. O(n).
+fn sibling_script(program: &str, extension: usize) -> String {
+    format!("{}ps1", &program[..program.len() - extension])
+}
+
 /// What runs the plan's program: `PowerShell` itself for a script, cmd.exe
-/// with its whole command for a batch file, or the program with its quoted
-/// words.
+/// with its whole command for a batch file, the script beside a batch file
+/// in a network folder, or the program with its quoted words.
 #[derive(Debug, PartialEq, Eq)]
 enum Target<'a> {
     Script {
         program: &'a str,
+        args: &'a [String],
+    },
+    /// Runs as a script when the host has it, and is refused otherwise.
+    Sibling {
+        program: String,
         args: &'a [String],
     },
     Batch {
@@ -217,9 +241,8 @@ enum Target<'a> {
 /// that receives the words checked. O(n) in the plan.
 ///
 /// # Errors
-/// A plan without an executable, a batch launcher in a network folder or
-/// with a word cmd.exe cannot take, or a command line over its process's
-/// limit.
+/// A plan without an executable, a batch launcher with a word cmd.exe
+/// cannot take, or a command line over its process's limit.
 fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, CommandError> {
     let (program, args) = plan
         .argv
@@ -232,9 +255,10 @@ fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, 
         Some("ps1") => Ok(Target::Script { program, args }),
         Some("cmd" | "bat") => {
             if folder.is_some_and(network_folder) {
-                return Err(launch_error(
-                    "A .cmd or .bat launcher cannot start in a network folder: cmd.exe would run it in the Windows folder instead. Open the project from a drive letter, or set the agent's command in Settings to its executable.",
-                ));
+                return Ok(Target::Sibling {
+                    program: sibling_script(program, 3),
+                    args,
+                });
             }
             let line = batch_line(program, args)?;
             let length = units(&line);
@@ -278,7 +302,12 @@ fn powershell(flags: &str, script: &str) -> String {
 /// The `-EncodedCommand` of a local launch, which reads its fields from
 /// the variables of [`local_env`].
 pub(super) fn local_command() -> String {
-    encode(&format!("{LOCAL_FIELDS}{SCRIPT}"))
+    encode(&format!("{LOCAL_FIELDS}{}", script()))
+}
+
+/// [`SCRIPT`] with its refusal filled in.
+fn script() -> String {
+    SCRIPT.replace("NO_SIBLING", NO_SIBLING)
 }
 
 /// The environment variables that carry a local launch's fields. The
@@ -299,6 +328,14 @@ pub(super) fn local_env(
         Target::Script { program, args } => {
             put("MODE", "script");
             put("PROGRAM", program);
+            put("COUNT", &args.len().to_string());
+            for (index, arg) in args.iter().enumerate() {
+                put(&format!("ARG_{index}"), arg);
+            }
+        }
+        Target::Sibling { program, args } => {
+            put("MODE", "sibling");
+            put("PROGRAM", &program);
             put("COUNT", &args.len().to_string());
             for (index, arg) in args.iter().enumerate() {
                 put(&format!("ARG_{index}"), arg);
@@ -329,6 +366,9 @@ fn remote_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Vec<u8>, Comma
     let mut data = match target(plan, folder)? {
         Target::Script { program, args } => {
             serde_json::json!({ "mode": "script", "program": program, "args": args })
+        }
+        Target::Sibling { program, args } => {
+            serde_json::json!({ "mode": "sibling", "program": program, "args": args })
         }
         Target::Batch { line } => serde_json::json!({ "mode": "batch", "line": line }),
         Target::Process { program, line } => {
@@ -418,7 +458,8 @@ if ($null -eq $p) {{
     [Console]::Error.WriteLine('Tauminus could not read the agent launch data.')
     exit 1
 }}
-{SCRIPT}"
+{script}",
+        script = script()
     );
     let remove = format!("Remove-Item -LiteralPath ({path}) -Force -ErrorAction SilentlyContinue");
     Ok((
@@ -530,28 +571,55 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_launcher_never_starts_in_a_network_folder() {
-        let launch = plan(r"C:\npm\codex.cmd", &["--model", "o4"]);
-        for folder in [r"\\files\projects\app", "//files/projects/app"] {
-            let error = local_env(&launch, Some(folder)).unwrap_err();
-            assert!(
-                error.message.contains("network folder"),
-                "{}",
-                error.message
-            );
-            assert!(!error.message.contains("files"));
-            assert!(remote_launch(&launch, Some(folder), NAME).is_err());
-            // PowerShell and a native executable keep a network folder.
-            for program in [r"C:\Tools\codex.exe", r"C:\Tools\codex.ps1"] {
-                let (_, _, data) = remote(&plan(program, &[]), Some(folder));
+    fn a_batch_launcher_in_a_network_folder_gives_way_to_its_powershell_sibling() {
+        let args = ["--model", "o4"];
+        for (program, sibling) in [
+            (r"C:\npm\codex.cmd", r"C:\npm\codex.ps1"),
+            (r"C:\Tools\Agent.BAT", r"C:\Tools\Agent.ps1"),
+        ] {
+            let launch = plan(program, &args);
+            for folder in [r"\\files\projects\app", "//files/projects/app"] {
+                let local = fields(&local_env(&launch, Some(folder)).unwrap());
+                assert_eq!(local["MODE"], "sibling");
+                assert_eq!(local["PROGRAM"], sibling);
+                assert_eq!(local["COUNT"], "2");
+                assert_eq!(
+                    (local["ARG_0"].as_str(), local["ARG_1"].as_str()),
+                    ("--model", "o4")
+                );
+                let (_, _, data) = remote(&launch, Some(folder));
+                assert_eq!(data["mode"], "sibling");
+                assert_eq!(data["program"], sibling);
+                assert_eq!(data["args"], serde_json::json!(args));
                 assert_eq!(data["folder"], folder);
-                assert!(local_env(&plan(program, &[]), Some(folder)).is_ok());
             }
+            // On a drive letter cmd.exe starts the batch launcher itself.
+            let (_, _, data) = remote(&launch, Some(r"C:\Work"));
+            assert_eq!(data["mode"], "batch");
+            assert_eq!(data["folder"], r"C:\Work");
+            assert_eq!(fields(&local_env(&launch, None).unwrap())["MODE"], "batch");
         }
-        // A drive letter is where cmd.exe starts.
-        let (_, _, data) = remote(&launch, Some(r"C:\Work"));
-        assert_eq!(data["mode"], "batch");
-        assert_eq!(data["folder"], r"C:\Work");
+        // PowerShell and a native executable keep a network folder as they are.
+        for (program, mode) in [
+            (r"C:\Tools\codex.exe", "process"),
+            (r"C:\Tools\codex.ps1", "script"),
+        ] {
+            let (_, _, data) = remote(&plan(program, &[]), Some(r"\\files\app"));
+            assert_eq!(data["mode"], mode);
+            assert_eq!(data["program"], program);
+        }
+        // The sibling runs only when the host has it; otherwise the launch is
+        // refused with a fixed sentence, before the folder or any variable
+        // is touched.
+        let script = script();
+        let check = script
+            .find("if ($p.mode -eq 'sibling' -and -not (Test-Path -LiteralPath $p.program -PathType Leaf))")
+            .unwrap();
+        let refusal = script.find(NO_SIBLING).unwrap();
+        assert!(check < refusal && refusal < script.find("Set-Location").unwrap());
+        assert!(script.contains("if ($p.mode -eq 'script' -or $p.mode -eq 'sibling')"));
+        assert!(!NO_SIBLING.contains('\''));
+        assert!(script_of(&local_command()).contains(NO_SIBLING));
     }
 
     #[test]
@@ -713,7 +781,7 @@ mod tests {
     fn run_local(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::ExitStatus {
         std::process::Command::new("powershell.exe")
             .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &local_command()])
-            .envs(local_env(launch, None).unwrap())
+            .envs(local_env(launch, folder.to_str()).unwrap())
             .current_dir(folder)
             .status()
             .unwrap()
@@ -821,5 +889,56 @@ mod tests {
         receives(|launch| run_local(launch, &work), 'x', MAX_ARG_BYTES - 64);
         receives(|launch| run_remote(launch, &work), '"', MAX_ARG_BYTES - 64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `path` through the administrative share of its drive, a UNC path
+    /// cmd.exe cannot start in. Needs an administrator, as CI runners are.
+    #[cfg(windows)]
+    fn unc(path: &std::path::Path) -> std::path::PathBuf {
+        let text = path.to_str().unwrap();
+        let (drive, rest) = text.split_once(':').unwrap();
+        std::path::PathBuf::from(format!(r"\\localhost\{drive}${rest}"))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_launcher_in_a_network_folder_runs_its_sibling_there() {
+        let dir = scratch("share");
+        let share = unc(&dir.join("work"));
+        assert!(share.is_dir(), "{}", share.display());
+        // The batch launcher would record cmd.exe's fallback folder. The
+        // sibling records its own folder and that of a native child, as an
+        // npm .ps1 shim starts node.exe.
+        std::fs::write(
+            dir.join("cd.cmd"),
+            "@echo off\r\n>>\"%~dp0cmd.txt\" echo(%CD%\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cd.ps1"),
+            "Add-Content -LiteralPath (Join-Path $PSScriptRoot 'ps.txt') -Value ((Get-Location).ProviderPath)\r\n\
+             & powershell.exe -NoProfile -Command \"Add-Content -LiteralPath '$PSScriptRoot\\child.txt' -Value ([Environment]::CurrentDirectory)\"\r\n\
+             exit 7\r\n",
+        )
+        .unwrap();
+        let launch = plan(dir.join("cd.cmd").to_str().unwrap(), &[]);
+        assert_eq!(run_local(&launch, &share).code(), Some(7));
+        assert_eq!(run_remote(&launch, &share).code(), Some(7));
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let (ps, child, cmd) = (read("ps.txt"), read("child.txt"), read("cmd.txt"));
+        // Without the sibling the launch is refused, and cmd.exe never runs.
+        std::fs::remove_file(dir.join("cd.ps1")).unwrap();
+        assert_eq!(run_local(&launch, &share).code(), Some(1));
+        assert_eq!(run_remote(&launch, &share).code(), Some(1));
+        let refused_cmd = read("cmd.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+        for seen in [ps, child] {
+            let seen = seen.lines().collect::<Vec<_>>();
+            assert_eq!(seen.len(), 2);
+            for line in seen {
+                assert!(line.eq_ignore_ascii_case(share.to_str().unwrap()), "{line}");
+            }
+        }
+        assert!(cmd.is_empty() && refused_cmd.is_empty());
     }
 }
