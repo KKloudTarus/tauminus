@@ -114,6 +114,8 @@ async fn the_helper_is_installed_after_the_consent_record_and_checked() {
     assert_eq!(versions[1][0], helper_path());
 }
 
+type Change = fn(&Rig);
+
 #[tokio::test]
 async fn no_helper_file_is_written_without_a_consent_record() {
     // The record cannot be stored: nothing reaches the host.
@@ -147,7 +149,6 @@ async fn no_helper_file_is_written_without_a_consent_record() {
 
     // What the user confirmed is not what would be installed: the digest
     // differs, or the host, the helper or the policy changed after the offer.
-    type Change = fn(&Rig);
     let changes: [(&str, Change); 4] = [
         ("digest", |_| {}),
         ("policy", |rig| rig.guard.0.lock().unwrap().revision += 1),
