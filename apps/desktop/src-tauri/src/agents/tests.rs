@@ -1359,6 +1359,225 @@ mod runtime {
         task.abort();
     }
 
+    /// What one scripted stream does next.
+    enum Act {
+        /// Bytes, ready at once.
+        Bytes(Vec<u8>),
+        /// The next bytes come after the clock moved.
+        Later,
+        /// The stream ends.
+        End,
+    }
+
+    /// Streams that do what a script says, one script per open, and the
+    /// positions each open was asked for.
+    #[derive(Default)]
+    struct Scripted {
+        scripts: Mutex<Vec<Vec<Act>>>,
+        froms: Mutex<Vec<Option<tauminus_domain::agent_journal::Position>>>,
+    }
+
+    struct ScriptedStream(Vec<Act>);
+
+    impl tauminus_app::ports::JournalStream for ScriptedStream {
+        fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, EventSourceError>> {
+            Box::pin(async move {
+                loop {
+                    if self.0.is_empty() {
+                        // A script that ran out leaves the stream open.
+                        std::future::pending::<()>().await;
+                    }
+                    match self.0.remove(0) {
+                        Act::Bytes(bytes) => return Ok(Some(bytes)),
+                        Act::Later => {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        Act::End => return Ok(None),
+                    }
+                }
+            })
+        }
+    }
+
+    impl AgentEventSource for Scripted {
+        fn open<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            from: Option<tauminus_domain::agent_journal::Position>,
+        ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>>
+        {
+            self.froms.lock().unwrap().push(from);
+            let mut scripts = self.scripts.lock().unwrap();
+            let script = (!scripts.is_empty()).then(|| scripts.remove(0));
+            Box::pin(async move {
+                script
+                    .map(|script| {
+                        Box::new(ScriptedStream(script))
+                            as Box<dyn tauminus_app::ports::JournalStream>
+                    })
+                    .ok_or_else(|| EventSourceError::Failed("the script is over".into()))
+            })
+        }
+    }
+
+    const START: &str = "{\"start\":\"continue\"}\n";
+    const HEADER: &str = "{\"generation\":1,\"created_ms\":1}\n";
+
+    fn event_line(agent: &LaunchToken, seq: u64, event: &str) -> String {
+        format!("{{\"agent\":\"{agent}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n")
+    }
+
+    /// A reader of the journal of `web` over `source`, and the one record it
+    /// feeds: the record of the launch `agent`, which the reader watches.
+    fn journal_world(
+        source: &Arc<Scripted>,
+    ) -> (Arc<AgentSessions>, LaunchToken, tokio::task::JoinHandle<()>) {
+        use tauminus_domain::{RuntimeId, RuntimeInstance};
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1),
+        ));
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let agent = LaunchToken::from_bytes([7; 16]);
+        sessions
+            .discovered(
+                SessionKey::new(
+                    web.clone(),
+                    RuntimeInstance::tmux(1, 1_700_000_000),
+                    RuntimeId::parse("$1").unwrap(),
+                ),
+                Some(agent.clone()),
+                None,
+                None,
+            )
+            .unwrap();
+        let watched = Watched::default();
+        watched.watch(agent.clone());
+        let task = tokio::spawn(read_journal(
+            Arc::downgrade(&sessions),
+            web,
+            Arc::clone(source) as Arc<dyn AgentEventSource>,
+            watched,
+            JOURNAL_RETRY,
+        ));
+        (sessions, agent, task)
+    }
+
+    fn shown(sessions: &AgentSessions) -> (Activity, bool, bool) {
+        let row = sessions.rows().remove(0);
+        (
+            row.state.activity(),
+            row.state.is_stale(),
+            row.tracking.hooks,
+        )
+    }
+
+    /// The batch and the end of the stream come in the one poll that opened it:
+    /// the lines are applied once, and the next stream is asked for the
+    /// position after them. A consumer started by a task that notices the open
+    /// would start after the end, and the lines would be lost with the
+    /// position past them.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_batch_and_the_end_of_the_stream_in_one_poll_are_applied_once() {
+        use tauminus_domain::agent_journal::Position;
+        use tauminus_domain::agent_status::Activity;
+        let source = Arc::new(Scripted::default());
+        let (sessions, agent, task) = journal_world(&source);
+        let batch = [
+            START.to_owned(),
+            HEADER.to_owned(),
+            event_line(&agent, 1, "SessionStart"),
+            event_line(&agent, 2, "PermissionRequest"),
+        ]
+        .concat();
+        let after = u64::try_from(
+            HEADER.len()
+                + event_line(&agent, 1, "SessionStart").len()
+                + event_line(&agent, 2, "PermissionRequest").len(),
+        )
+        .unwrap();
+        source.scripts.lock().unwrap().extend([
+            vec![Act::Bytes(batch.into_bytes()), Act::End],
+            vec![
+                Act::Bytes(START.as_bytes().to_vec()),
+                Act::Bytes(event_line(&agent, 3, "UserPromptSubmit").into_bytes()),
+            ],
+        ]);
+
+        pass(std::time::Duration::ZERO).await;
+
+        // Both lines were applied: the prompt shows, stale for the stream that
+        // ended, which marks a gap that the next line ends.
+        assert_eq!(shown(&sessions), (Activity::NeedsInput, true, false));
+        assert_eq!(source.froms.lock().unwrap().len(), 1);
+        pass(std::time::Duration::from_secs(6)).await;
+        // The second stream was asked for the position after the applied lines,
+        // and its line applies.
+        assert_eq!(
+            source.froms.lock().unwrap()[1],
+            Some(Position {
+                generation: 1,
+                offset: after
+            })
+        );
+        assert_eq!(shown(&sessions), (Activity::Working, false, true));
+        task.abort();
+    }
+
+    /// A stream that ends before it passes anything: the consumer starts and
+    /// ends with it, the rows say no hooks are read, and the next open starts
+    /// from nowhere.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_stream_before_any_batch_is_applied_as_an_end_and_reopens_from_the_start()
+    {
+        use tauminus_domain::agent_status::Activity;
+        let source = Arc::new(Scripted::default());
+        let (sessions, agent, task) = journal_world(&source);
+        source.scripts.lock().unwrap().extend([
+            vec![Act::End],
+            vec![
+                Act::Bytes(START.as_bytes().to_vec()),
+                Act::Bytes(HEADER.as_bytes().to_vec()),
+                Act::Bytes(event_line(&agent, 1, "UserPromptSubmit").into_bytes()),
+            ],
+        ]);
+
+        pass(std::time::Duration::ZERO).await;
+        let (_, stale, hooks) = shown(&sessions);
+        assert!(stale && !hooks);
+        pass(std::time::Duration::from_secs(6)).await;
+
+        assert_eq!(source.froms.lock().unwrap().as_slice(), [None, None]);
+        assert_eq!(shown(&sessions), (Activity::Working, false, true));
+        task.abort();
+    }
+
+    /// A line split over two reads, with the clock moving between them, and
+    /// the end right after the second.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_split_across_polls_is_applied_whole() {
+        use tauminus_domain::agent_status::Activity;
+        let source = Arc::new(Scripted::default());
+        let (sessions, agent, task) = journal_world(&source);
+        let line = event_line(&agent, 1, "PermissionRequest");
+        let (head, tail) = line.split_at(20);
+        source.scripts.lock().unwrap().push(vec![
+            Act::Bytes(format!("{START}{HEADER}{head}").into_bytes()),
+            Act::Later,
+            Act::Bytes(tail.as_bytes().to_vec()),
+            Act::End,
+        ]);
+
+        pass(std::time::Duration::ZERO).await;
+        // Half a line is nothing yet.
+        assert!(shown(&sessions).2);
+        pass(std::time::Duration::from_millis(60)).await;
+
+        assert_eq!(shown(&sessions).0, Activity::NeedsInput);
+        task.abort();
+    }
+
     /// The readers of a host go with the host: when its link status channel
     /// closes (the host was removed), the journal reader is stopped, which drops
     /// its open stream and so asks the helper to stop.

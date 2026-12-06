@@ -386,12 +386,67 @@ impl AgentsState {
     }
 }
 
-/// A journal source that says when a stream opened: the rows say hooks are
-/// read only from then on, and a host that cannot open one is not marked stale
-/// again and again.
+/// A journal source that hands the stream's consumer over in the step that
+/// opens the stream: the rows say hooks are read from then on, and what the
+/// stream passes has a consumer from its first byte.
+///
+/// The consumer must exist before the stream can end. A stream that opens, has
+/// its bytes ready and then ends is read to its end in the one poll that
+/// opened it, so a consumer started by a task that notices the open later is
+/// started after the lines were passed, and they are lost with the reader's
+/// position already past them. Here the receiver of the stream's channel goes
+/// to the use case ([`AgentSessions::follow_journal`]) inside `open`, before
+/// `open` returns the stream, so every item the reader sends has a consumer
+/// that drains the channel to its end.
+///
+/// A host that cannot open a stream is not marked stale again and again: no
+/// consumer is started for it.
 struct Announcing {
     inner: Arc<dyn AgentEventSource>,
-    opened: Arc<tokio::sync::Notify>,
+    sessions: std::sync::Weak<AgentSessions>,
+    host: HostRef,
+    /// The receiver for the stream about to open, and the consumer of the one
+    /// that did.
+    slot: Mutex<Consumer>,
+}
+
+#[derive(Default)]
+struct Consumer {
+    items: Option<tokio::sync::mpsc::Receiver<tauminus_app::ports::JournalItem>>,
+    follower: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Announcing {
+    fn new(
+        inner: Arc<dyn AgentEventSource>,
+        sessions: std::sync::Weak<AgentSessions>,
+        host: HostRef,
+    ) -> Self {
+        Self {
+            inner,
+            sessions,
+            host,
+            slot: Mutex::default(),
+        }
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Consumer> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The receiver the next stream's consumer will drain.
+    fn arm(&self, items: tokio::sync::mpsc::Receiver<tauminus_app::ports::JournalItem>) {
+        *self.slot() = Consumer {
+            items: Some(items),
+            follower: None,
+        };
+    }
+
+    /// The consumer of the stream that opened, if one did. It ends when the
+    /// channel's sender is dropped, after it has handled every item sent.
+    fn take_follower(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.slot().follower.take()
+    }
 }
 
 impl AgentEventSource for Announcing {
@@ -402,18 +457,28 @@ impl AgentEventSource for Announcing {
     ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>> {
         Box::pin(async move {
             let stream = self.inner.open(host, from).await?;
-            self.opened.notify_one();
+            // No await from here to the return: the consumer is installed in
+            // the step that hands the stream out.
+            let Some(sessions) = self.sessions.upgrade() else {
+                return Err(EventSourceError::NotConnected);
+            };
+            let mut slot = self.slot();
+            if let Some(items) = slot.items.take() {
+                slot.follower = Some(sessions.follow_journal(self.host.clone(), items));
+            }
             Ok(stream)
         })
     }
 }
 
 /// Reads the journal of `host` for as long as the use case lives, one stream
-/// after another. Each stream that opens has its own channel, which the use case
-/// follows: the rows say hooks are read while it is open, and are stale by a gap
-/// when it ends. The reader keeps its position, so a stream continues after the
-/// last line it read, and a host that refuses the stream is asked again after a
-/// longer wait.
+/// after another. Each stream that opens has its own channel, whose consumer
+/// is the use case's follower, started as the stream opens (see [`Announcing`]):
+/// the rows say hooks are read while it is open, and are stale by a gap when it
+/// ends. The reader keeps its position, which moves only over lines it has
+/// passed to the channel, and the follower handles every item before it ends,
+/// so a stream continues after the last line applied. A host that refuses the
+/// stream is asked again after a longer wait.
 async fn read_journal(
     sessions: std::sync::Weak<AgentSessions>,
     host: HostRef,
@@ -422,11 +487,7 @@ async fn read_journal(
     retry: std::time::Duration,
 ) {
     let mut reader = JournalReader::new(host.clone(), watched, None);
-    let opened = Arc::new(tokio::sync::Notify::new());
-    let announcing = Announcing {
-        inner: source,
-        opened: Arc::clone(&opened),
-    };
+    let announcing = Announcing::new(source, sessions.clone(), host);
     // The wait between streams doubles from `retry` up to 60 times it (5 s up to
     // 5 min), so a helper that ends its stream at once is not opened again every
     // few seconds; a stream that ran for 6 times `retry` (30 s) was a working
@@ -434,27 +495,17 @@ async fn read_journal(
     let mut delay = retry;
     let cap = retry * JOURNAL_BACKOFF_CAP;
     loop {
+        if sessions.strong_count() == 0 {
+            return;
+        }
         let began = tokio::time::Instant::now();
         let (to, items) = journal_channel();
-        let mut items = Some(items);
-        let mut follower = None;
-        let ended = {
-            let read = reader.read(&announcing, &to);
-            tokio::pin!(read);
-            loop {
-                tokio::select! {
-                    end = &mut read => break end,
-                    () = opened.notified(), if follower.is_none() => {
-                        let Some(live) = sessions.upgrade() else { return };
-                        if let Some(items) = items.take() {
-                            follower = Some(live.follow_journal(host.clone(), items));
-                        }
-                    }
-                }
-            }
-        };
+        announcing.arm(items);
+        let ended = reader.read(&announcing, &to).await;
+        // The sender goes first: the follower ends when it has handled what
+        // was sent, and only then is the stream's end applied to the rows.
         drop(to);
-        if let Some(follower) = follower {
+        if let Some(follower) = announcing.take_follower() {
             let _ = follower.await;
         }
         if began.elapsed() >= retry * JOURNAL_STABLE_FACTOR {
