@@ -367,7 +367,7 @@ fn the_broker_cancelling_a_call_withdraws_it_with_the_reason() {
         ("policy-changed", Why::PolicyChanged),
         ("no-answer", Why::NoAnswer),
         ("agent-ended", Why::AgentEnded),
-        ("client-gone", Why::Cancelled),
+        ("client-gone", Why::ClientGone),
         ("anything", Why::Cancelled),
     ] {
         let (mut core, _) = live_core(1);

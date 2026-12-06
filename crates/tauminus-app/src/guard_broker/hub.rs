@@ -12,6 +12,7 @@
 //! smaller one is a no-op, a larger one replaces the entry.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tauminus_domain::HostId;
@@ -109,6 +110,7 @@ pub(super) enum Cmd {
         choice: Choice,
         confirm: Option<String>,
         respond: oneshot::Sender<Result<(), ReplyRefusal>>,
+        claim: Arc<Claim>,
     },
     Register {
         run: u64,
@@ -123,6 +125,59 @@ pub(super) enum Cmd {
     },
     /// The host's policy may have changed: read it again.
     PolicyChanged,
+}
+
+/// Who owns a reply once its caller's wait runs out: the caller, which then
+/// reports that nothing was written, or the host's task, which writes it. Each
+/// side takes it with one compare-and-swap, so a reply is never reported as
+/// unwritten after it was written.
+#[derive(Debug, Default)]
+pub(super) struct Claim(AtomicU8);
+
+impl Claim {
+    const OPEN: u8 = 0;
+    const TASK: u8 = 1;
+    const CALLER: u8 = 2;
+    /// The task wrote the answer and waits for the helper's record.
+    const WRITTEN: u8 = 3;
+    /// The task answered the caller without writing.
+    const ANSWERED: u8 = 4;
+
+    /// The task takes the reply before its step. `false`: the caller gave up.
+    pub(super) fn take(&self) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, Self::TASK, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The caller gives up. `false`: the task holds the reply.
+    pub(super) fn give_up(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::OPEN,
+                Self::CALLER,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(super) fn set_written(&self) {
+        self.0.store(Self::WRITTEN, Ordering::Release);
+    }
+
+    pub(super) fn set_answered(&self) {
+        self.0.store(Self::ANSWERED, Ordering::Release);
+    }
+
+    /// The task is inside its step: it ends without an await.
+    pub(super) fn in_step(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::TASK
+    }
+
+    pub(super) fn written(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::WRITTEN
+    }
 }
 
 pub(super) struct Slot {

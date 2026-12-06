@@ -90,10 +90,14 @@ async fn register(rig: &Rig, peer: &mut Peer, agent: &str) {
 }
 
 /// The helper's record of a finished call, which says it acted on an answer.
+/// A denial carries the reason of the user's Deny.
 fn call_json(id: u64, revision: u64, outcome: &str) -> String {
-    format!(
-        r#"{{"type":"call","id":{id},"revision":{revision},"agent":"{AGENT}","session":null,"cwd":"/srv","command":"rm -rf build","findings":[],"outcome":"{outcome}","reason":""}}"#
-    )
+    let reason = if outcome == "denied" {
+        "denied-by-user"
+    } else {
+        "allowed"
+    };
+    super::support::call_json(id, revision, outcome, reason)
 }
 
 /// Replies and plays the helper: it reads the answer, then reports the call
@@ -727,6 +731,7 @@ async fn a_reply_the_caller_gave_up_on_is_never_written_and_a_later_deny_wins() 
         choice: Choice::Allow,
         confirm: None,
         respond,
+        claim: Arc::default(),
     })
     .unwrap();
     // The user, told "busy", denies.
@@ -1116,8 +1121,8 @@ async fn an_allow_queued_before_the_policy_refresh_is_refused_and_the_old_answer
     let result = rig.broker.reply(&host(), id, 1, Choice::Allow, None).await;
     assert_eq!(
         result,
-        Err(ReplyError::NotLive),
-        "the old Allow was admitted"
+        Err(ReplyError::Revision),
+        "the old Allow was admitted, or refused for another reason"
     );
     // The helper got the new policy and never the old answer.
     let mut frames = Vec::new();
@@ -1203,4 +1208,225 @@ async fn an_answer_the_writer_accepted_and_lost_afterwards_is_refused_and_ends_w
         ),
         "{ended:?}"
     );
+}
+
+/// An Allow written, and the call ended by the helper with `reason` before it
+/// read the answer: its cancellation, then its record of a denied call, cross
+/// the answer. The reply result and the event the views got.
+async fn allow_ended_by_the_helper(
+    reason: &str,
+    cancelled_first: bool,
+) -> (Result<(), ReplyError>, ApprovalEvent, Peer) {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    assert_eq!(peer.recv().await["type"], "answer");
+    if cancelled_first {
+        peer.send(&format!(
+            r#"{{"type":"cancelled","id":1,"reason":"{reason}"}}"#
+        ))
+        .await;
+    }
+    peer.send(&super::support::call_json(1, 1, "denied", reason))
+        .await;
+    let result = task.await.unwrap();
+    (result, next(&mut stream).await, peer)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_allow_the_helper_ended_because_the_agent_left_is_refused_with_that_reason() {
+    let (result, event, _peer) = allow_ended_by_the_helper("client-gone", true).await;
+    assert_eq!(result, Err(ReplyError::Ended(Why::ClientGone)));
+    assert!(
+        matches!(
+            event,
+            ApprovalEvent::Withdrawn {
+                why: Why::ClientGone,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_allow_the_helper_timed_out_before_reading_is_refused_and_keeps_the_no_answer_reason() {
+    let (result, event, _peer) = allow_ended_by_the_helper("no-answer", true).await;
+    assert_eq!(result, Err(ReplyError::Ended(Why::NoAnswer)));
+    assert!(
+        matches!(
+            event,
+            ApprovalEvent::Withdrawn {
+                why: Why::NoAnswer,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_denied_record_alone_does_not_confirm_an_allow() {
+    let (result, event, _peer) = allow_ended_by_the_helper("no-answer", false).await;
+    assert_eq!(result, Err(ReplyError::Ended(Why::NoAnswer)));
+    assert!(
+        matches!(
+            event,
+            ApprovalEvent::Withdrawn {
+                why: Why::NoAnswer,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_of_an_answered_call_refuses_the_reply_without_a_record() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Deny, None).await });
+    assert_eq!(peer.recv().await["type"], "answer");
+    peer.send(r#"{"type":"cancelled","id":1,"reason":"agent-ended"}"#)
+        .await;
+    assert_eq!(task.await.unwrap(), Err(ReplyError::Ended(Why::AgentEnded)));
+    assert!(matches!(
+        next(&mut stream).await,
+        ApprovalEvent::Withdrawn {
+            why: Why::AgentEnded,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deny_the_helper_denied_for_its_own_deadline_is_not_reported_as_the_users() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Deny, None).await });
+    assert_eq!(peer.recv().await["type"], "answer");
+    peer.send(&super::support::call_json(1, 1, "denied", "no-answer"))
+        .await;
+    assert_eq!(task.await.unwrap(), Err(ReplyError::Ended(Why::NoAnswer)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_the_helper_never_confirms_is_reported_unconfirmed_and_leaves_the_views() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    assert_eq!(peer.recv().await["type"], "answer");
+    // The helper's record never comes (spooled: its outbox was full).
+    let result = task.await.unwrap();
+    assert_eq!(
+        result,
+        Err(ReplyError::Unconfirmed),
+        "Busy says nothing was written, and the Allow was"
+    );
+    assert!(matches!(
+        next(&mut stream).await,
+        ApprovalEvent::Withdrawn {
+            why: Why::Unconfirmed,
+            ..
+        }
+    ));
+    // The call is no longer shown or held: a later Deny writes nothing.
+    let again = rig.broker.reply(&host(), id, 1, Choice::Deny, None).await;
+    assert_eq!(again, Err(ReplyError::Unknown));
+    assert!(peer.try_recv().is_none());
+    assert!(matches!(
+        rig.broker.availability(&host()),
+        Availability::Live(_)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_read_that_hangs_refuses_the_reply_as_busy_and_keeps_the_run() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    // The host book is held by a save.
+    let held = rig.policy.1.write().await;
+    let started = tokio::time::Instant::now();
+    let result = rig.broker.reply(&host(), id, 1, Choice::Allow, None).await;
+    assert_eq!(result, Err(ReplyError::Busy));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the fence waited past its bound"
+    );
+    assert!(
+        peer.try_recv().is_none(),
+        "a reply refused as busy was written"
+    );
+    drop(held);
+    // The run is as it was: live, the call still shown, and answered now.
+    assert!(matches!(
+        rig.broker.availability(&host()),
+        Availability::Live(_)
+    ));
+    let (frame, result) = confirmed(&rig, &mut peer, id, 1, Choice::Deny, None).await;
+    result.unwrap();
+    assert_eq!(frame["decision"], "deny");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_whose_caller_gave_up_during_the_fence_writes_no_answer_and_a_later_deny_wins() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    // The fence waits on the policy while the caller's wait runs out.
+    let held = rig.policy.1.write().await;
+    let tx = rig.broker.hub_route_for_test(&host(), id.run).unwrap();
+    let (respond, _answer) = tokio::sync::oneshot::channel();
+    let claim = Arc::new(crate::guard_broker::hub::Claim::default());
+    tx.try_send(crate::guard_broker::hub::Cmd::Reply {
+        run: id.run,
+        id: id.id,
+        revision: 1,
+        choice: Choice::Allow,
+        confirm: None,
+        respond,
+        claim: Arc::clone(&claim),
+    })
+    .unwrap();
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    // The caller's wait ran out: it takes the reply and says Busy.
+    assert!(claim.give_up(), "the task took the reply before its fence");
+    // The policy read resumes, with the policy unchanged.
+    drop(held);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(peer.try_recv().is_none(), "the expired Allow was written");
+    let (frame, result) = confirmed(&rig, &mut peer, id, 1, Choice::Deny, None).await;
+    result.unwrap();
+    assert_eq!(frame["decision"], "deny");
 }

@@ -164,6 +164,8 @@ fn a_reply_error_maps_to_a_code_and_a_sentence_the_dialog_can_show() {
         (ReplyError::Revision, ErrorCode::NotAllowed),
         (ReplyError::NotLive, ErrorCode::Unavailable),
         (ReplyError::Busy, ErrorCode::Busy),
+        (ReplyError::Ended(Why::NoAnswer), ErrorCode::NotFound),
+        (ReplyError::Unconfirmed, ErrorCode::Busy),
     ] {
         let mapped = reply_error(error);
         assert_eq!(
@@ -175,6 +177,23 @@ fn a_reply_error_maps_to_a_code_and_a_sentence_the_dialog_can_show() {
         reply_error(ReplyError::Revision)
             .message
             .contains("policy changed")
+    );
+    // Busy says nothing was sent; an answer sent and not confirmed says so.
+    assert!(
+        reply_error(ReplyError::Busy)
+            .message
+            .contains("Nothing was sent")
+    );
+    assert!(
+        reply_error(ReplyError::Unconfirmed)
+            .message
+            .contains("was sent")
+    );
+    // An answer the helper did not act on names why the call ended.
+    assert!(
+        reply_error(ReplyError::Ended(Why::ClientGone))
+            .message
+            .contains(Why::ClientGone.text())
     );
 }
 

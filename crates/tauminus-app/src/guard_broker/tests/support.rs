@@ -86,6 +86,17 @@ pub(super) fn cancelled(id: u64, reason: &str) -> In {
     ))
 }
 
+/// The helper's record of the finished call `id`.
+pub(super) fn call_record(id: u64, revision: u64, outcome: &str, reason: &str) -> In {
+    frame(&call_json(id, revision, outcome, reason))
+}
+
+pub(super) fn call_json(id: u64, revision: u64, outcome: &str, reason: &str) -> String {
+    format!(
+        r#"{{"type":"call","id":{id},"revision":{revision},"agent":"{AGENT}","session":null,"cwd":"/srv","command":"rm -rf build","findings":[],"outcome":"{outcome}","reason":"{reason}"}}"#
+    )
+}
+
 pub(super) fn heartbeat(seq: u64) -> In {
     frame(&format!(r#"{{"type":"heartbeat","seq":{seq}}}"#))
 }

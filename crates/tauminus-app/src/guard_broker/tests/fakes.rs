@@ -159,11 +159,18 @@ impl BrokerTransport for Channels {
 }
 
 /// The policy a host has now, set by the test.
-pub(super) struct Policy(pub(super) Mutex<Result<Snapshot, PolicyError>>);
+/// The host's policy, and a gate a test closes to hold every read.
+pub(super) struct Policy(
+    pub(super) Mutex<Result<Snapshot, PolicyError>>,
+    pub(super) tokio::sync::RwLock<()>,
+);
 
 impl Policy {
     pub(super) fn at(revision: u64) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Ok(support::snapshot(revision)))))
+        Arc::new(Self(
+            Mutex::new(Ok(support::snapshot(revision))),
+            tokio::sync::RwLock::new(()),
+        ))
     }
 
     pub(super) fn set(&self, value: Result<Snapshot, PolicyError>) {
@@ -174,6 +181,7 @@ impl Policy {
 impl PolicySource for Policy {
     fn snapshot<'a>(&'a self, _host: &'a HostId) -> BoxFuture<'a, Result<Snapshot, PolicyError>> {
         Box::pin(async move {
+            let _open = self.1.read().await;
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

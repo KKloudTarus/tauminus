@@ -593,7 +593,23 @@ fn reply_error(error: ReplyError) -> CommandError {
             ErrorCode::NeedsConfirmation,
             "Type the host name to allow this call.",
         ),
-        ReplyError::Busy => CommandError::new(ErrorCode::Busy, "The guard did not answer in time."),
+        // The answer was written and the helper ended the call otherwise: the
+        // agent did not get it.
+        ReplyError::Ended(why) => CommandError::new(
+            ErrorCode::NotFound,
+            format!(
+                "That call ended before the guard acted on your answer ({}). The agent has to ask again.",
+                why.text()
+            ),
+        ),
+        ReplyError::Unconfirmed => CommandError::new(
+            ErrorCode::Busy,
+            "Your answer was sent. The guard has not confirmed it.",
+        ),
+        ReplyError::Busy => CommandError::new(
+            ErrorCode::Busy,
+            "The guard did not answer in time. Nothing was sent.",
+        ),
     }
 }
 

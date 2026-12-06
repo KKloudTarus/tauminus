@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::support::{AGENT, applied, bound, cancelled, held, hello, key, registered, snapshot};
+use super::support::{
+    AGENT, applied, bound, call_record, cancelled, held, hello, key, registered, snapshot,
+};
 use crate::guard_broker::core::{Core, In, Out, ReplyRefusal};
 use crate::guard_broker::wire::{Choice, ToBroker};
 
@@ -29,12 +31,13 @@ enum Sym {
     ReplyNamed,
     ReplyBadRevision,
     Cancel,
+    CallDenied,
     Tick,
     Lost,
     Stop,
 }
 
-const SYMS: [Sym; 17] = [
+const SYMS: [Sym; 18] = [
     Sym::Hello,
     Sym::Bound,
     Sym::Applied,
@@ -49,6 +52,7 @@ const SYMS: [Sym; 17] = [
     Sym::ReplyNamed,
     Sym::ReplyBadRevision,
     Sym::Cancel,
+    Sym::CallDenied,
     Sym::Tick,
     Sym::Lost,
     Sym::Stop,
@@ -63,6 +67,8 @@ struct Shadow {
     /// Calls shown and not ended: id to revision.
     held: BTreeMap<u64, u64>,
     delivered: BTreeSet<u64>,
+    /// Calls answered whose outcome is not known yet.
+    answered: BTreeSet<u64>,
     last_delivered: u64,
     next_id: u64,
     written: u64,
@@ -142,6 +148,7 @@ fn input(sym: Sym, core: &Core, shadow: &mut Shadow) -> In {
             confirm: None,
         },
         Sym::Cancel => cancelled(last, "policy-changed"),
+        Sym::CallDenied => call_record(last, revision, "denied", "no-answer"),
         Sym::Tick => {
             shadow.now += 6_000;
             In::Tick
@@ -205,6 +212,7 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
                 if shadow.name_required && *decision == Choice::Allow {
                     assert_eq!(shadow.given.as_deref(), Some("n"), "unnamed Allow {path:?}");
                 }
+                assert!(shadow.answered.insert(*id), "answered twice {path:?}");
                 answers += 1;
             }
             Out::Write(_) => assert!(!was_closed && !shadow.closed, "write after close {path:?}"),
@@ -218,8 +226,18 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
                 // Live on the policy last written, never an older one.
                 assert_eq!(core.applied_revision(), core.revision(), "{path:?}");
             }
-            Out::Close(_) => shadow.closed = true,
-            Out::Registered(_) | Out::RegisterRefused(_) | Out::Probe(_) | Out::Delivered(_) => {}
+            // An answer ends once: confirmed, or refused to its replier.
+            Out::Delivered(id) | Out::Undelivered { id, .. } => {
+                assert!(
+                    shadow.answered.remove(id),
+                    "an outcome for a call not answered {path:?}"
+                );
+            }
+            Out::Close(_) => {
+                shadow.closed = true;
+                shadow.answered.clear();
+            }
+            Out::Registered(_) | Out::RegisterRefused(_) | Out::Probe(_) => {}
         }
     }
     assert_eq!(

@@ -25,7 +25,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use super::Unavailable;
 use super::core::{ApprovalId, Close, Core, Expected, In, Out, Ready, ReplyRefusal, Snapshot, Why};
 use super::hub::{
-    ApprovalStream, Availability, BrokerState, Cmd, Hub, LiveInfo, Reservation, TaskEnd,
+    ApprovalStream, Availability, BrokerState, Claim, Cmd, Hub, LiveInfo, Reservation, TaskEnd,
 };
 use super::ports::{BrokerTransport, ExpectedHelper, OpenError, PolicyError, PolicySource};
 use super::wire::{self, Choice, DESKTOP_FRAME, Decoder, Key};
@@ -35,6 +35,9 @@ use crate::ports::{TerminalEvent, TerminalInput, TerminalStream, Terminator};
 const OPEN: Duration = Duration::from_secs(20);
 /// How long a caller waits for the task to answer a reply or a registration.
 const ANSWER: Duration = Duration::from_secs(5);
+/// How long the fence of a reply waits for the host's policy. The read may
+/// wait on a save of the saved hosts; the run's heartbeats do not.
+const FENCE: Duration = Duration::from_secs(2);
 /// The longest wait between two runs.
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// A run that stayed live this long was a working one: the wait before the next
@@ -81,7 +84,11 @@ pub enum ReplyError {
     NotLive,
     /// An Allow on this host needs the typed host name, absent or wrong.
     Confirm,
-    /// The host's task did not take or answer it.
+    /// The answer was written and the call ended otherwise, for this reason.
+    Ended(Why),
+    /// The answer was written and the helper has not confirmed it.
+    Unconfirmed,
+    /// Nothing was written: the host's task did not take or answer it.
     Busy,
 }
 
@@ -92,6 +99,9 @@ impl From<ReplyRefusal> for ReplyError {
             ReplyRefusal::Revision => Self::Revision,
             ReplyRefusal::NotLive => Self::NotLive,
             ReplyRefusal::Confirm => Self::Confirm,
+            ReplyRefusal::Ended(why) => Self::Ended(why),
+            ReplyRefusal::Unconfirmed => Self::Unconfirmed,
+            ReplyRefusal::Busy => Self::Busy,
         }
     }
 }
@@ -103,6 +113,18 @@ pub enum RegisterError {
     BadKey,
     /// The broker is not live, refused it (256 agents) or did not answer.
     Refused,
+}
+
+/// What the fence of a reply found.
+enum Fence {
+    /// The helper holds the host's policy as it is now.
+    Current,
+    /// A newer policy was written now: the reply was made under an older one.
+    Stepped,
+    /// The policy did not come within [`FENCE`]: nothing changed.
+    Slow,
+    /// The policy cannot be read or the host is gone: the run ends.
+    Ended,
 }
 
 /// What `start` did.
@@ -282,11 +304,13 @@ impl GuardBroker {
     /// the run that is live now and `revision` is the one the call was held
     /// under, the last written and the last applied. An Allow on a host that
     /// asks for its typed name (`Snapshot::confirm_name`) needs `confirm` to be
-    /// that name; a Deny never does. A reply this call gave up on (`Busy`) is
-    /// never written later.
+    /// that name; a Deny never does. A reply this call gave up on before it
+    /// was written (`Busy`) is never written later. `Ok` only once the helper
+    /// reported the call finished as answered.
     ///
     /// # Errors
-    /// [`ReplyError`], with nothing written.
+    /// [`ReplyError`]. Nothing was written, except for
+    /// [`ReplyError::Ended`] and [`ReplyError::Unconfirmed`].
     pub async fn reply(
         &self,
         host: &HostId,
@@ -299,7 +323,8 @@ impl GuardBroker {
             return Err(ReplyError::Unknown);
         }
         let tx = self.hub.route(host, id.run).ok_or(ReplyError::Unknown)?;
-        let (respond, answer) = oneshot::channel();
+        let (respond, mut answer) = oneshot::channel();
+        let claim = Arc::new(Claim::default());
         tx.try_send(Cmd::Reply {
             run: id.run,
             id: id.id,
@@ -307,11 +332,27 @@ impl GuardBroker {
             choice,
             confirm: confirm.map(str::to_owned),
             respond,
+            claim: Arc::clone(&claim),
         })
         .map_err(|_| ReplyError::Busy)?;
-        match timeout(ANSWER, answer).await {
-            Ok(Ok(result)) => result.map_err(ReplyError::from),
-            _ => Err(ReplyError::Busy),
+        match timeout(ANSWER, &mut answer).await {
+            Ok(Ok(result)) => return result.map_err(ReplyError::from),
+            Ok(Err(_)) => return Err(ReplyError::Busy),
+            Err(_) => {}
+        }
+        // The wait ran out. Either this side takes the reply, and the task
+        // will never write it, or the task holds it: its step has no await, so
+        // it ends at once, with an answer or with the answer written.
+        if claim.give_up() {
+            return Err(ReplyError::Busy);
+        }
+        while claim.in_step() {
+            tokio::task::yield_now().await;
+        }
+        match answer.try_recv() {
+            Ok(result) => result.map_err(ReplyError::from),
+            Err(_) if claim.written() => Err(ReplyError::Unconfirmed),
+            Err(_) => Err(ReplyError::Busy),
         }
     }
 
@@ -704,6 +745,7 @@ impl<'a> Driver<'a> {
                 choice,
                 confirm,
                 respond,
+                claim,
             } => {
                 // The caller gave up (it told the user `Busy`): a reply the user
                 // no longer stands behind is never written, so a later Deny is
@@ -718,10 +760,27 @@ impl<'a> Driver<'a> {
                 // The fence: a reply is admitted against the host's policy as it
                 // is now, not as the last notification said. A policy edit that
                 // committed while the call was held is written first, which
-                // withdraws every held call, so the old Allow finds nothing and
-                // the helper gets the new Policy before any Answer.
-                if !self.fence(core).await {
-                    let _ = respond.send(Err(ReplyRefusal::NotLive));
+                // withdraws every held call and asks the helper to apply it, so
+                // the old Allow is refused as of another revision and the helper
+                // gets the new Policy before any Answer.
+                match self.fence(core).await {
+                    Fence::Current => {}
+                    Fence::Stepped => {
+                        let _ = respond.send(Err(ReplyRefusal::Revision));
+                        return;
+                    }
+                    Fence::Slow => {
+                        let _ = respond.send(Err(ReplyRefusal::Busy));
+                        return;
+                    }
+                    Fence::Ended => {
+                        let _ = respond.send(Err(ReplyRefusal::NotLive));
+                        return;
+                    }
+                }
+                // From here to the answer there is no await: the caller sees
+                // either nothing written or the answer written.
+                if !claim.take() {
                     return;
                 }
                 let now = self.now();
@@ -734,7 +793,7 @@ impl<'a> Driver<'a> {
                     },
                     now,
                 );
-                self.apply(core, out, Some((respond, id)));
+                self.apply(core, out, Some((respond, id, claim)));
             }
             Cmd::Register {
                 run,
@@ -771,24 +830,28 @@ impl<'a> Driver<'a> {
     }
 
     /// Reads the host's policy and, when it is newer than the one the helper
-    /// was told, steps it into the core now. `false` when the policy cannot be
-    /// read or the host is gone: the run ends and nothing is admitted.
-    async fn fence(&mut self, core: &mut Core) -> bool {
-        let read = self.broker.deps.policy.snapshot(self.host).await;
+    /// was told, steps it into the core now. The read waits [`FENCE`] at most:
+    /// the run's frames and heartbeats are not handled meanwhile, so a slow
+    /// read refuses the reply and leaves the run as it was.
+    async fn fence(&mut self, core: &mut Core) -> Fence {
+        let Ok(read) = timeout(FENCE, self.broker.deps.policy.snapshot(self.host)).await else {
+            return Fence::Slow;
+        };
         let now = self.now();
-        let input = match read {
-            Ok(snapshot) if snapshot.revision > core.revision() => In::Policy(snapshot),
-            Ok(_) => return true,
+        let (input, fence) = match read {
+            Ok(snapshot) if snapshot.revision > core.revision() => {
+                (In::Policy(snapshot), Fence::Stepped)
+            }
+            Ok(_) => return Fence::Current,
             Err(PolicyError::NoSuchHost) => {
                 self.gone = true;
-                In::Stop
+                (In::Stop, Fence::Ended)
             }
-            Err(PolicyError::Unavailable) => In::PolicyUnavailable,
+            Err(PolicyError::Unavailable) => (In::PolicyUnavailable, Fence::Ended),
         };
-        let refuse = matches!(input, In::Stop | In::PolicyUnavailable);
         let out = core.step(input, now);
         self.apply(core, out, None);
-        !refuse
+        fence
     }
 
     /// Carries out what the core asked for. A write that fails ends the run
@@ -798,7 +861,7 @@ impl<'a> Driver<'a> {
         &mut self,
         core: &mut Core,
         out: Vec<Out>,
-        mut reply: Option<(oneshot::Sender<Result<(), ReplyRefusal>>, u64)>,
+        mut reply: Option<(oneshot::Sender<Result<(), ReplyRefusal>>, u64, Arc<Claim>)>,
     ) {
         let mut queue: VecDeque<Out> = out.into();
         let mut replied = None;
@@ -857,6 +920,20 @@ impl<'a> Driver<'a> {
                         Why::Answered,
                     );
                 }
+                // The answer was written and the call ended otherwise, or the
+                // helper never said: the replier is told, and the call leaves
+                // every window, so none shows a call that is over.
+                Out::Undelivered { id, refusal, why } => {
+                    if let Some(tx) = self.delivering.remove(&id) {
+                        let _ = tx.send(Err(refusal));
+                    }
+                    self.broker.hub.withdraw(
+                        self.host,
+                        self.task,
+                        ApprovalId { run: self.run, id },
+                        why,
+                    );
+                }
                 Out::Probe(_) => {}
                 Out::Close(why) => {
                     // An answer queued and not confirmed went with the link.
@@ -876,15 +953,18 @@ impl<'a> Driver<'a> {
                 result
             }
         });
-        if let (Some(result), Some((tx, id))) = (result, reply.take()) {
-            match result {
+        if let Some((tx, id, claim)) = reply.take() {
+            // A step that gave a reply no result wrote nothing for it.
+            match result.unwrap_or(Err(ReplyRefusal::NotLive)) {
                 // Written to the channel, not yet known to have reached the
                 // helper: the replier waits for its record of the call.
                 Ok(()) => {
                     self.delivering.insert(id, tx);
+                    claim.set_written();
                 }
                 Err(refusal) => {
                     let _ = tx.send(Err(refusal));
+                    claim.set_answered();
                 }
             }
         }

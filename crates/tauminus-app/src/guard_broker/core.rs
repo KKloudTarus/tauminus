@@ -31,11 +31,11 @@
 //!    itself: a frame out of order, a revision the desktop never wrote or an
 //!    unknown agent ends the run or is dropped, and never widens an approval.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::held::{Entry, Found, HeldTable, Refused};
-use super::wire::{Choice, FromBroker, Key, Line, ToBroker, hello};
+use super::wire::{Choice, FromBroker, Key, Line, Outcome, ToBroker, hello};
 use tauminus_domain::agent_journal::HELPER_PROTOCOL;
 use tauminus_domain::agent_launch::is_plain_path;
 
@@ -54,6 +54,11 @@ pub const HOLD: u64 = 305_000;
 pub const REGISTER: u64 = 5_000;
 /// Answers kept while their finished records are awaited, at most.
 const MAX_ANSWERED: usize = 256;
+/// The reason of the helper's record of a call the user denied.
+const DENIED_BY_USER: &str = "denied-by-user";
+/// How long a written answer waits for the helper's record of the call. Under
+/// the replier's own wait, so the user is told what came of the answer.
+pub const DELIVERY: u64 = 4_000;
 /// The broker's limit of registered agents.
 pub const MAX_AGENTS: usize = 256;
 
@@ -171,7 +176,7 @@ pub fn visible(text: &str) -> String {
 }
 
 /// Why a held call left the table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
     PolicyChanged,
     GuardLinkLost,
@@ -179,8 +184,12 @@ pub enum Why {
     AgentEnded,
     /// Another window answered it.
     Answered,
+    /// The agent's check went away before the call was answered.
+    ClientGone,
     /// The broker cancelled it for another reason.
     Cancelled,
+    /// An answer was written and the helper did not say what it did with it.
+    Unconfirmed,
 }
 
 impl Why {
@@ -193,7 +202,9 @@ impl Why {
             Self::NoAnswer => "no answer in 5 minutes",
             Self::AgentEnded => "the agent ended",
             Self::Answered => "answered",
+            Self::ClientGone => "the agent stopped waiting",
             Self::Cancelled => "the call ended before an answer",
+            Self::Unconfirmed => "the guard did not confirm the answer",
         }
     }
 
@@ -204,6 +215,7 @@ impl Why {
             "policy-changed" => Self::PolicyChanged,
             "no-answer" => Self::NoAnswer,
             "agent-ended" => Self::AgentEnded,
+            "client-gone" => Self::ClientGone,
             _ => Self::Cancelled,
         }
     }
@@ -220,6 +232,14 @@ pub enum ReplyRefusal {
     NotLive,
     /// An Allow on this host needs its typed name, and it was absent or wrong.
     Confirm,
+    /// The answer was written and the call ended otherwise: the helper's
+    /// record names another outcome, or it cancelled the call, for `Why`.
+    Ended(Why),
+    /// The answer was written and the helper's record of the call did not
+    /// come within [`DELIVERY`].
+    Unconfirmed,
+    /// Nothing was written: the host's policy could not be read in time.
+    Busy,
 }
 
 /// Why a run ended.
@@ -336,6 +356,13 @@ pub enum Out {
     /// The helper finished the call `id` it was answered: the first sign, after
     /// the answer was written, that it acted on it.
     Delivered(u64),
+    /// The answer to `id` was written and the call did not end as answered:
+    /// the replier gets `refusal`, and the call leaves the view for `why`.
+    Undelivered {
+        id: u64,
+        refusal: ReplyRefusal,
+        why: Why,
+    },
     /// The run is over: nothing follows.
     Close(Close),
 }
@@ -368,8 +395,9 @@ pub struct Core {
     next_beat: u64,
     beat_seq: u64,
     held: HeldTable,
-    /// Calls answered whose finished record has not come back.
-    answered: BTreeSet<u64>,
+    /// Calls answered whose finished record has not come back: the choice
+    /// written and the time the record is due by.
+    answered: BTreeMap<u64, (Choice, u64)>,
     /// The typed name an Allow needs under the policy last written.
     confirm: Option<String>,
     registered: BTreeSet<Key>,
@@ -398,7 +426,7 @@ impl Core {
             next_beat: now + HEARTBEAT_EVERY,
             beat_seq: 0,
             held: HeldTable::new(),
-            answered: BTreeSet::new(),
+            answered: BTreeMap::new(),
             confirm: first.confirm_name.clone(),
             registered: BTreeSet::new(),
             registering: Vec::new(),
@@ -476,6 +504,10 @@ impl Core {
         if let Some((_, at)) = self.registering.iter().min_by_key(|(_, at)| *at) {
             next = next.min(at + REGISTER);
         }
+        // O(a) for at most MAX_ANSWERED answers.
+        if let Some(due) = self.answered.values().map(|(_, due)| *due).min() {
+            next = next.min(due);
+        }
         Some(next)
     }
 
@@ -507,7 +539,7 @@ impl Core {
                 revision,
                 choice,
                 confirm,
-            } => self.reply(id, revision, choice, confirm.as_deref(), &mut out),
+            } => self.reply(id, revision, choice, confirm.as_deref(), now, &mut out),
             In::Register {
                 agent,
                 session,
@@ -559,6 +591,20 @@ impl Core {
         for id in self.held.expire(now) {
             out.push(self.withdrawn(id, Why::NoAnswer));
         }
+        let late: Vec<u64> = self
+            .answered
+            .iter()
+            .filter(|(_, (_, due))| now >= *due)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in late {
+            self.answered.remove(&id);
+            out.push(Out::Undelivered {
+                id,
+                refusal: ReplyRefusal::Unconfirmed,
+                why: Why::Unconfirmed,
+            });
+        }
         let (late, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.registering)
             .into_iter()
             .partition(|(_, at)| now >= at + REGISTER);
@@ -608,6 +654,7 @@ impl Core {
         revision: u64,
         choice: Choice,
         confirm: Option<&str>,
+        now: u64,
         out: &mut Vec<Out>,
     ) {
         if !self.live() || self.sent != self.applied {
@@ -635,9 +682,15 @@ impl Core {
             return;
         }
         self.held.remove(id);
-        self.answered.insert(id);
-        if self.answered.len() > MAX_ANSWERED {
-            self.answered.pop_first();
+        self.answered.insert(id, (choice, now + DELIVERY));
+        if self.answered.len() > MAX_ANSWERED
+            && let Some((oldest, _)) = self.answered.pop_first()
+        {
+            out.push(Out::Undelivered {
+                id: oldest,
+                refusal: ReplyRefusal::Unconfirmed,
+                why: Why::Unconfirmed,
+            });
         }
         out.push(Out::Write(ToBroker::Answer {
             id,
@@ -740,8 +793,16 @@ impl Core {
             }
             FromBroker::Held(call) => self.held_call(call, now, out),
             FromBroker::Cancelled { id, reason } => {
+                let why = Why::from_broker(reason.as_str());
                 if self.held.remove(id.0).is_some() {
-                    out.push(self.withdrawn(id.0, Why::from_broker(reason.as_str())));
+                    out.push(self.withdrawn(id.0, why));
+                } else if self.answered.remove(&id.0).is_some() {
+                    // Answered, and ended before the helper acted on the answer.
+                    out.push(Out::Undelivered {
+                        id: id.0,
+                        refusal: ReplyRefusal::Ended(why),
+                        why,
+                    });
                 }
             }
             FromBroker::Registered { agent } => self.registered_ack(agent, out),
@@ -760,9 +821,32 @@ impl Core {
             FromBroker::Error { code } => self.close(Close::Broker(known_code(&code)), out),
             // The helper's record of a finished call. For a call this side
             // answered it says the helper acted on the answer.
-            FromBroker::Call { call, .. } => {
-                if self.answered.remove(&call.id.0) {
-                    out.push(Out::Delivered(call.id.0));
+            // Only an outcome that is the answer written says so: a call the
+            // helper ended otherwise (its client went, no answer came in time)
+            // is not reported as answered.
+            FromBroker::Call {
+                call,
+                outcome,
+                reason,
+            } => {
+                if let Some((choice, _)) = self.answered.remove(&call.id.0) {
+                    // A Deny is acted on only as the user's: a call the
+                    // helper denied for its own deadline is not.
+                    let acted = match (choice, outcome) {
+                        (Choice::Allow, Outcome::Allowed) => true,
+                        (Choice::Deny, Outcome::Denied) => reason.as_str() == DENIED_BY_USER,
+                        _ => false,
+                    };
+                    if acted {
+                        out.push(Out::Delivered(call.id.0));
+                    } else {
+                        let why = Why::from_broker(reason.as_str());
+                        out.push(Out::Undelivered {
+                            id: call.id.0,
+                            refusal: ReplyRefusal::Ended(why),
+                            why,
+                        });
+                    }
                 }
             }
             // Denials the broker spooled, for `M6-09`: checked by the parser,
