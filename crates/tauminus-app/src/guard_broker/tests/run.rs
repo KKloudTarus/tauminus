@@ -100,8 +100,10 @@ fn call_json(id: u64, revision: u64, outcome: &str) -> String {
     super::support::call_json(id, revision, outcome, reason)
 }
 
-/// Replies and plays the helper: it reads the answer, then reports the call
-/// finished. The reply result and the frame the helper read.
+/// Replies and plays the helper as `tauminus-guard` does: it reads the answer
+/// and ends the call, which for a Deny writes `cancelled` with the user's
+/// reason before the record of the call. The reply result and the frame the
+/// helper read.
 async fn confirmed(
     rig: &Rig,
     peer: &mut Peer,
@@ -121,6 +123,11 @@ async fn confirmed(
     let outcome = if choice == Choice::Allow {
         "allowed"
     } else {
+        peer.send(&format!(
+            r#"{{"type":"cancelled","id":{},"reason":"denied-by-user"}}"#,
+            id.id
+        ))
+        .await;
         "denied"
     };
     peer.send(&call_json(id.id, revision, outcome)).await;
@@ -1307,6 +1314,69 @@ async fn a_cancellation_of_an_answered_call_refuses_the_reply_without_a_record()
             ..
         }
     ));
+}
+
+/// The frames `tauminus-guard` writes for a user's Deny: `cancelled` with the
+/// user's reason, then the record of the denied call. The helper acted on the
+/// answer, so the reply succeeds and the views see it answered.
+#[tokio::test(start_paused = true)]
+async fn a_user_deny_the_helper_cancels_and_records_is_delivered() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Deny, None).await });
+    assert_eq!(peer.recv().await["decision"], "deny");
+    peer.send(r#"{"type":"cancelled","id":1,"reason":"denied-by-user"}"#)
+        .await;
+    peer.send(&super::support::call_json(1, 1, "denied", "denied-by-user"))
+        .await;
+    assert_eq!(task.await.unwrap(), Ok(()));
+    let event = next(&mut stream).await;
+    assert!(
+        matches!(
+            event,
+            ApprovalEvent::Withdrawn {
+                why: Why::Answered,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+/// An Allow the helper ended for the user's reason is still not an allow:
+/// `denied-by-user` settles only a Deny.
+#[tokio::test(start_paused = true)]
+async fn an_allow_cancelled_as_denied_by_the_user_is_refused_on_the_cancel() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    assert_eq!(peer.recv().await["type"], "answer");
+    // No record follows: the cancel alone refuses an Allow, and the delivery
+    // deadline never has to.
+    peer.send(r#"{"type":"cancelled","id":1,"reason":"denied-by-user"}"#)
+        .await;
+    assert_eq!(task.await.unwrap(), Err(ReplyError::Ended(Why::Cancelled)));
+    let event = next(&mut stream).await;
+    assert!(
+        matches!(
+            event,
+            ApprovalEvent::Withdrawn {
+                why: Why::Cancelled,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

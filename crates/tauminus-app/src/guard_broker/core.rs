@@ -796,13 +796,20 @@ impl Core {
                 let why = Why::from_broker(reason.as_str());
                 if self.held.remove(id.0).is_some() {
                     out.push(self.withdrawn(id.0, why));
-                } else if self.answered.remove(&id.0).is_some() {
-                    // Answered, and ended before the helper acted on the answer.
-                    out.push(Out::Undelivered {
-                        id: id.0,
-                        refusal: ReplyRefusal::Ended(why),
-                        why,
-                    });
+                } else if let Some((choice, _)) = self.answered.get(&id.0).copied() {
+                    // The helper writes `cancelled` and then its record for
+                    // every held call it denies, the user's Deny included. That
+                    // one is the answer acted on: its record, or the delivery
+                    // deadline, settles it. Any other reason ended the call
+                    // before the helper read the answer.
+                    if !(choice == Choice::Deny && reason.as_str() == DENIED_BY_USER) {
+                        self.answered.remove(&id.0);
+                        out.push(Out::Undelivered {
+                            id: id.0,
+                            refusal: ReplyRefusal::Ended(why),
+                            why,
+                        });
+                    }
                 }
             }
             FromBroker::Registered { agent } => self.registered_ack(agent, out),
