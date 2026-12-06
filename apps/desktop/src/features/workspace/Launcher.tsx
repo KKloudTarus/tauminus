@@ -8,7 +8,7 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
-import { tauriAgents } from "@/ipc/agents.ts";
+import type { AgentKeyView } from "@/ipc/agents.ts";
 import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
 import { HOME_PROJECT } from "./workspace.ts";
 import { tauriLinks } from "@/ipc/links.ts";
@@ -134,10 +134,7 @@ export function agentRows(
 }
 
 /** The same launcher opens under the tab strip button or a project row's opener. */
-const unclaimedStarts = new WeakMap<
-  AppShell,
-  Map<string, Promise<Awaited<ReturnType<typeof tauriAgents.start>>>>
->();
+const unclaimedStarts = new WeakMap<AppShell, Map<string, Promise<AgentKeyView>>>();
 
 export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLauncher }) {
   const { at, target, menuId } = launcher;
@@ -208,14 +205,16 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
       }
       let start = pending.get(identity);
       if (!start) {
-        start = tauriAgents.start({
-          hostId,
-          projectId: project,
-          folder: current.path ?? null,
-          cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
-          executable: null,
-          args,
-        });
+        start = shell.agents().then((client) =>
+          client.start({
+            hostId,
+            projectId: project,
+            folder: current.path ?? null,
+            cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
+            executable: null,
+            args,
+          }),
+        );
         pending.set(identity, start);
         const attempts = pending;
         void start.catch(() => {
