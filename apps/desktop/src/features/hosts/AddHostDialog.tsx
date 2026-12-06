@@ -496,6 +496,7 @@ export function AddHostDialog({
   }
 
   const dirty = edited(form, initial);
+  const savingImport = sshConfig.saving || fileOrCloud.saving;
   // The modes are offered on Connection, before anything was tried, and
   // never for a saved host (spec 4.4: the switch shows on step 1 only).
   const switchable = host === undefined && step === "connection" && failure === undefined;
@@ -509,6 +510,7 @@ export function AddHostDialog({
           : "Connect over SSH, check the environment, then open it as a host."
       }
       dirty={dirty && !replacing}
+      dismissBlocked={savingImport ? "Waiting for the import result" : undefined}
       leaveRef={leave}
       onClose={close}
       footer={footer}
@@ -520,7 +522,7 @@ export function AddHostDialog({
             mode={mode}
             onMode={setMode}
             // An import that is saving ends on the mode that started it.
-            disabled={busy !== undefined || sshConfig.saving || fileOrCloud.saving}
+            disabled={busy !== undefined || savingImport}
           />
         )}
         {mode === "create" && (step !== "connection" || failure) && (

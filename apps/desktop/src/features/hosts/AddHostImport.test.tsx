@@ -270,7 +270,8 @@ describe("Import from SSH config", () => {
   });
 
   it("reports a partial import with each skip and why, and never as a full success", async () => {
-    const made = await setup();
+    const release: { go?: () => void } = {};
+    const made = await setup({ wrap: gated(release) });
     await open(made, { mode: "sshConfig" });
     await readConfig();
     await row("prompt → alice@prompt.test:22").click();
@@ -283,6 +284,15 @@ describe("Import from SSH config", () => {
       settings: {},
     });
     await importButton().click();
+    await expect.poll(() => release.go).toBeDefined();
+    const dialog = page.getByRole("dialog", { name: "Add host" });
+    await userEvent.keyboard("{Escape}");
+    await dialog.getByRole("button", { name: "Close", exact: true }).click({ force: true });
+    dialog
+      .element()
+      .parentElement!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    expect(made.closed).toEqual([]);
+    release.go?.();
     const report = page.getByRole("alert");
     await expect
       .element(
@@ -483,6 +493,9 @@ describe("An import under way", () => {
     await expect.poll(() => release.go).toBeDefined();
     await userEvent.keyboard("{Escape}");
     await expect.element(page.getByText("Discard unsaved input?")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Discard" }))
+      .toHaveAttribute("aria-disabled", "true");
     release.go?.();
     await expect.poll(() => made.toasts).toEqual(["Imported 1 host. Connect to run preflight."]);
     // Saved, and still asking: the import's end does not answer for the user.
