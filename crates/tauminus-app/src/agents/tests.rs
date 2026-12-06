@@ -2722,3 +2722,57 @@ mod held_tap {
         assert_eq!(held.kept(), 0);
     }
 }
+
+/// A Start whose create reply was lost: the restart discovery made the row from the
+/// session's marker and its pane's tag (it has the launch key and no CLI), and the
+/// same Start is retried and finds the session. The row is enriched, not refused
+/// and not replaced.
+mod discovered_then_started {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_start_that_finds_the_same_launch_enriches_the_row_and_keeps_its_stream_and_status()
+    {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        // The first start of the fake runtime makes session $1 with launch key 1.
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .discovered(key.clone(), Some(token(1)), None, None)
+            .unwrap();
+        attach(&world.agents, &key, 7);
+        world.agents.journal(&web, hook(1, 1, HookReport::Working));
+        let before = row(&world.agents, &key);
+        assert_eq!(before.cli, None);
+        assert_eq!(before.state.activity(), Activity::Working);
+
+        let started = world.agents.start(request(&web)).await.unwrap();
+
+        assert_eq!(started, key);
+        let after = row(&world.agents, &key);
+        assert_eq!(after.cli, Some(AgentCli::ClaudeCode));
+        assert_eq!(after.project, Some(project()));
+        assert!(after.conversation.is_some());
+        assert_eq!(after.attached, Some(SessionId::new(7)), "its stream stays");
+        assert_eq!(after.state.activity(), Activity::Working, "and its status");
+        assert_eq!(world.agents.rows().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_row_with_another_launch_key_is_still_a_duplicate() {
+        let world = world();
+        let web = host("web");
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .discovered(key.clone(), Some(token(9)), None, None)
+            .unwrap();
+        let refused = world.agents.start(request(&web)).await;
+        assert!(matches!(refused, Err(AgentError::Duplicate)), "{refused:?}");
+        let after = row(&world.agents, &key);
+        assert_eq!(after.cli, None, "the other launch's row is left alone");
+        assert_eq!(world.agents.rows().len(), 1);
+    }
+}

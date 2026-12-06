@@ -910,6 +910,26 @@ impl AgentSessions {
         launched: bool,
     ) -> Result<SessionKey, AgentError> {
         let mut book = self.book();
+        // A start (or the runtime's adoption of an unconfirmed one) of a launch the
+        // session's row already has, which the restart discovery made from the
+        // session's marker and its pane's tag: the launch identity matches, so the
+        // row is enriched with what the start knows (the agent CLI, the project, the
+        // folder, the pane and the conversation it lacks) and keeps its stream, its
+        // attached state, its status and its evidence. It is never replaced. A row
+        // with another launch key is no match and stays a duplicate.
+        if launched
+            && let Some(agent) = &record.agent
+            && book.by_agent.get(agent) == Some(&key)
+            && let Some(existing) = book.records.get_mut(&key)
+        {
+            existing.pane = existing.pane.or(record.pane);
+            existing.cli = existing.cli.or(record.cli);
+            existing.project = existing.project.take().or(record.project);
+            existing.folder = existing.folder.take().or(record.folder);
+            existing.conversation = existing.conversation.take().or(record.conversation);
+            self.publish(&book, &key);
+            return Ok(key);
+        }
         let mut launch_known = record
             .agent
             .as_ref()
