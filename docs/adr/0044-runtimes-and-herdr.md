@@ -508,7 +508,10 @@ shows no kind when no source gives one.
     `default.sock` in the runtime or state folder). It reads over SFTP, or,
     on a host whose SFTP subsystem is off, with the same checks over exec:
     the first line of POSIX `ls -ldn` for each path (which never follows a
-    symlink operand) and the config's bytes between two listings of it. The socket's parents
+    symlink operand) and the config's bytes between two listings of it. The
+    SSH adapter waits for the server's answer to the `sftp` subsystem
+    request before it treats the channel as SFTP, so a server without the
+    subsystem refuses at once and the fallback runs in time. The socket's parents
     must be ones only the account or root can change, and the socket itself
     the account's own, never a symlink, or nothing yet. Every step is pinned
     to it with `HC_SOCKET`, which comes before the config, so a shell's

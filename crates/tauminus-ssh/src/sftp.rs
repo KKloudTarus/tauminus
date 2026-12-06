@@ -302,7 +302,7 @@ impl std::fmt::Debug for Sftp {
 }
 
 pub(crate) async fn open(connection: Arc<Connection>) -> Result<Sftp, ConnectError> {
-    let channel = connection
+    let mut channel = connection
         .last()
         .channel_open_session()
         .await
@@ -311,7 +311,40 @@ pub(crate) async fn open(connection: Arc<Connection>) -> Result<Sftp, ConnectErr
         .request_subsystem(true, "sftp")
         .await
         .map_err(protocol)?;
+    subsystem_started(&mut channel).await?;
     Sftp::from_stream(channel.into_stream(), Some(connection)).await
+}
+
+/// Waits for the server's answer to the subsystem request. A server
+/// without SFTP refuses it at once; as a byte stream the channel would drop
+/// that refusal and wait for a handshake that never comes, so a caller
+/// could not fall back in time.
+async fn subsystem_started(
+    channel: &mut russh::Channel<russh::client::Msg>,
+) -> Result<(), ConnectError> {
+    loop {
+        match channel.wait().await {
+            Some(russh::ChannelMsg::Success) => return Ok(()),
+            Some(russh::ChannelMsg::Failure) => {
+                return Err(ConnectError::Protocol(
+                    "SFTP: the host refused the SFTP subsystem".into(),
+                ));
+            }
+            // Nothing comes before the answer: the client speaks first.
+            Some(
+                russh::ChannelMsg::Data { .. }
+                | russh::ChannelMsg::ExtendedData { .. }
+                | russh::ChannelMsg::Eof
+                | russh::ChannelMsg::Close,
+            )
+            | None => {
+                return Err(ConnectError::Protocol(
+                    "SFTP: the channel ended before the SFTP subsystem started".into(),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 fn sftp_protocol(error: &RawError) -> ConnectError {
