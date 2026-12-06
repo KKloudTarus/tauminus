@@ -1307,6 +1307,10 @@ export class EditorStore {
     this.#reloads.delete(projectId);
     this.#doc(projectId, { saving: true, ...(doc.saveAsDraft && { saveAsDraft: { name } }) });
     const refused = (error: string) => {
+      if (this.#snapshot.docs.get(projectId)?.generation !== generation) return error;
+      // A queued Close or Open would hide the failed copy, even for a clean
+      // read-only file. Stay here until the user chooses what to do next.
+      this.#waiting.delete(projectId);
       this.#doc(
         projectId,
         {

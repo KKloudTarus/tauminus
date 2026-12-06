@@ -568,6 +568,40 @@ it("Close, another open and a second Save as wait for a slow Save as, whose copy
   await expect.poll(() => f.store.getSnapshot().docs.get("p")?.path).toBe("src/main.py");
 });
 
+it.each(["close", "open"] as const)(
+  "keeps the Save as error when %s was requested during the copy",
+  async (action) => {
+    const f = await fixture();
+    await render(<Mounted f={f} />);
+    let rejectCopy!: (error: Error) => void;
+    vi.mocked(f.client.write).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectCopy = reject;
+        }),
+    );
+    f.store.open(f.request("locked.txt"));
+    const editor = page.getByRole("region", { name: "Editor: locked.txt" });
+    await editor.getByRole("button", { name: /^Save as/u }).click();
+    const field = editor.getByRole("textbox", { name: "Save as name" });
+    await field.fill("copy.txt");
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => vi.mocked(f.client.write).mock.calls.length).toBe(1);
+    const navigate = () =>
+      action === "close" ? f.store.close("p") : f.store.open(f.request("notes.txt"));
+    const pending = navigate();
+    rejectCopy(new Error("Storage is full"));
+    await pending;
+    await expect.element(editor.getByRole("alert")).toMatchTextContent("Storage is full");
+    await expect.element(field).toHaveValue("copy.txt");
+    await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+    await navigate();
+    expect(f.store.getSnapshot().docs.get("p")?.path).toBe(
+      action === "close" ? undefined : "notes.txt",
+    );
+  },
+);
+
 it("a newer change while Compare shows makes it read the file again, and Overwrite waits until it shows", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);
