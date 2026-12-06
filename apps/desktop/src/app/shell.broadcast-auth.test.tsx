@@ -14,6 +14,7 @@ import { fakeHistory } from "@/ipc/fake-history.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import type { AgentsClient } from "@/ipc/index.ts";
 import { AppShell } from "./shell.ts";
 
 const shells: AppShell[] = [];
@@ -22,8 +23,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function twoPanes() {
+async function twoPanes(gateInput: AgentsClient["gateInput"] = () => ({ kind: "allowed" })) {
   const app = new AppShell({
+    gateInput,
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
@@ -75,6 +77,7 @@ describe("broadcast at authentication prompts", () => {
   it("uses the saved SSH pane's live shell integration identity and drops history on lock", async () => {
     const recentCommands = vi.fn<(host: string) => Promise<string[]>>(async () => ["git status"]);
     const app = new AppShell({
+      gateInput: () => ({ kind: "allowed" }),
       sessions: fakeSessions,
       hosts: fakeHosts(),
       vault: fakeVault(),
@@ -128,6 +131,7 @@ describe("broadcast at authentication prompts", () => {
         "Password: example",
       ]);
       const app = new AppShell({
+        gateInput: () => ({ kind: "allowed" }),
         sessions: fakeSessions,
         hosts: fakeHosts(),
         vault: fakeVault(),
@@ -205,9 +209,78 @@ describe("broadcast at authentication prompts", () => {
     app.workspace.focusPane(left!);
     await write(two, "\r\n[sudo] password for me: ");
     one.acceptCompletion(entry);
-    expect(source).toHaveBeenCalledWith("tus ");
+    await vi.waitFor(() => expect(source).toHaveBeenCalledWith("tus "));
+    await vi.waitFor(() => expect(notices.at(-1)).toContain(right));
     expect(peer).not.toHaveBeenCalled();
     expect(notices.at(-1)).toContain(right);
+  });
+
+  it.each(["source", "destination"])(
+    "drops an in-flight key when a %s sign-in prompt comes and goes",
+    async (where) => {
+      let release!: (value: { kind: "allowed" }) => void;
+      const gate = new Promise<{ kind: "allowed" }>((resolve) => {
+        release = resolve;
+      });
+      const { app, one, two } = await twoPanes(() => gate);
+      broadcastTab(app);
+      const typed = vi.spyOn(two, "typeShared");
+      one.terminal.input("x");
+      const prompt = where === "source" ? one : two;
+      await write(prompt, "\r\nPassword: ");
+      await vi.waitFor(() => expect(prompt.atSecretPrompt).toBe(true));
+      await write(prompt, "\r\n$ ");
+      expect(prompt.atSecretPrompt).toBe(false);
+      release({ kind: "allowed" });
+      await vi.waitFor(() => expect(app.automaticInput.getSnapshot()).toHaveLength(1));
+      expect(typed).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["source", "destination"])(
+    "does not replay an in-flight key when the %s rejoins broadcast",
+    async (where) => {
+      let release!: (value: { kind: "allowed" }) => void;
+      const check = new Promise<{ kind: "allowed" }>((resolve) => {
+        release = resolve;
+      });
+      const { app, one, two } = await twoPanes(() => check);
+      broadcastTab(app);
+      const typed = vi.spyOn(two, "typeShared");
+      one.terminal.input("x");
+      const [left, right] = paneIds(app.workspace.activeTab!.root);
+      const changed = where === "source" ? left! : right!;
+      app.broadcast.toggle(changed);
+      app.broadcast.toggle(changed);
+      release({ kind: "allowed" });
+      await vi.waitFor(() => expect(app.automaticInput.getSnapshot()).toHaveLength(1));
+      expect(typed).not.toHaveBeenCalled();
+      one.terminal.input("y");
+      await vi.waitFor(() => expect(typed).toHaveBeenCalledExactlyOnceWith("y"));
+    },
+  );
+
+  it("keeps the completion list open when its source gate refuses", async () => {
+    const { app, one, two } = await twoPanes(() => ({
+      kind: "skipped",
+      reason: "Waiting for an answer",
+      confirmation: null,
+    }));
+    const [left] = paneIds(app.workspace.activeTab!.root);
+    app.workspace.focusPane(left!);
+    broadcastTab(app);
+    await write(one, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07git sta");
+    expect(await one.complete()).toBe(true);
+    const source = vi.spyOn(one, "type");
+    const peer = vi.spyOn(two, "typeShared");
+    one.acceptCompletion(one.getCompletion()!.items.findIndex((item) => item.name === "status"));
+    await vi.waitFor(() =>
+      expect(app.automaticInput.getSnapshot()).toMatchObject([
+        { action: "Completion", session: one.sessionId, confirmable: false },
+      ]),
+    );
+    expect(one.getCompletion()).toBeDefined();
+    expect(source).not.toHaveBeenCalled();
+    expect(peer).not.toHaveBeenCalled();
   });
 
   it("keeps a password typed at the source's real sudo prompt in that pane", async () => {

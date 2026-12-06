@@ -159,6 +159,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         agents::agent_list,
         agents::agent_cancel,
         agents::agent_resume,
+        agents::agent_gate_input,
+        agents::agent_write_input,
         agents::agent_seen,
         workspaces::workspace_load,
         workspaces::workspace_named_list,

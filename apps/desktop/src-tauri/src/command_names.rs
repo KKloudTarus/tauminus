@@ -86,6 +86,8 @@ const COMMANDS: &[&str] = &[
     "agent_list",
     "agent_cancel",
     "agent_resume",
+    "agent_gate_input",
+    "agent_write_input",
     "agent_seen",
     "workspace_load",
     "workspace_named_list",

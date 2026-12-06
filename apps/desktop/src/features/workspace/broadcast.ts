@@ -9,6 +9,13 @@ import type { PaneId } from "./layout.ts";
  */
 export class Broadcast {
   #panes: ReadonlySet<PaneId> = new Set();
+  readonly #membership = new Map<PaneId, number>();
+  #generation = 0;
+
+  /** Changes when a pane leaves the group and later rejoins it. */
+  membership(pane: PaneId): number | undefined {
+    return this.#membership.get(pane);
+  }
   readonly #listeners = new Set<() => void>();
 
   subscribe = (listener: () => void): (() => void) => {
@@ -52,6 +59,9 @@ export class Broadcast {
   }
 
   #set(panes: ReadonlySet<PaneId>): void {
+    for (const pane of this.#panes) if (!panes.has(pane)) this.#membership.delete(pane);
+    for (const pane of panes)
+      if (!this.#panes.has(pane)) this.#membership.set(pane, ++this.#generation);
     this.#panes = panes;
     for (const listener of this.#listeners) listener();
   }

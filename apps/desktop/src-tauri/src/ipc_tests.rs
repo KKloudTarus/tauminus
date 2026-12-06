@@ -228,6 +228,21 @@ fn pending_saved_host_commands_share_admission_and_settle_without_a_prompt() {
 }
 
 #[test]
+fn agent_input_gate_refuses_a_vanished_stream_over_ipc() {
+    let (app, _dir) = app("agent-gate-input");
+    let skipped = call(
+        &app,
+        "agent_gate_input",
+        json!({"session": 999_999,"confirmed": null}),
+    )
+    .unwrap();
+    assert_eq!(
+        skipped,
+        json!({"kind":"skipped", "reason":"the terminal session is no longer open","confirmation":null})
+    );
+}
+
+#[test]
 fn hosts_commands_run_against_the_managed_state() {
     let (app, _dir) = app("hosts");
     assert_eq!(call(&app, "ssh_config_aliases", json!({})), Ok(json!(0)));
