@@ -304,6 +304,125 @@ fn a_forged_number_is_dropped_and_never_freezes_the_launch() {
     );
 }
 
+/// A reader that was disconnected misses more than 1024 events and a rotation
+/// removes the earlier lines: it reconnects with a restart of the journal, a
+/// verified break, and the first retained line of a launch carries a number far
+/// above anything the bound allows. That line is the launch's new baseline, once,
+/// and the bound applies from it; without a break the same jump is refused.
+#[test]
+fn after_a_restart_the_first_line_of_a_launch_is_its_baseline_at_any_number() {
+    use tauminus_domain::agent_status::MAX_SEQ_JUMP;
+    let mut decoder = Decoder::new(watched(&[AGENT]), None);
+    feed(
+        &mut decoder,
+        &format!(
+            "{{\"start\":\"continue\"}}\n{}{}{}",
+            header(1),
+            event(AGENT, 1, "SessionStart"),
+            event(AGENT, 2, "UserPromptSubmit"),
+        ),
+    );
+    // Without a break, a jump of 5000 is refused (the freeze defence).
+    let refused = feed(&mut decoder, &event(AGENT, 5002, "PermissionRequest"));
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(decoder.dropped().bad_seq.load(Ordering::Relaxed), 1);
+
+    // The reader reconnects: the journal restarts, and the retained lines of the
+    // launch begin at 5001. A line that is not an event of the helper does not
+    // take the baseline; the permission request does, and the line after it
+    // follows from it.
+    decoder.begin();
+    let items = feed(
+        &mut decoder,
+        &format!(
+            "{{\"start\":\"restart\"}}\n{}{}{}{}",
+            header(5),
+            event(AGENT, 5000, "SubagentStop"),
+            event(AGENT, 5001, "PermissionRequest"),
+            event(AGENT, 5002, "PostToolUse"),
+        ),
+    );
+    assert_eq!(items[0], JournalItem::Restarted);
+    let seqs: Vec<u64> = items
+        .iter()
+        .filter_map(|item| match item {
+            JournalItem::Evidence {
+                evidence: Evidence::Hook(stamp, _),
+                ..
+            } => Some(stamp.seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seqs, [5001, 5002], "{items:?}");
+    assert_eq!(decoder.dropped().bad_seq.load(Ordering::Relaxed), 2);
+
+    // Once: a forged line right after the baseline cannot move the barrier more
+    // than the bound, and a second jump needs a new break.
+    let forged = feed(&mut decoder, &event(AGENT, u64::MAX, "Stop"));
+    assert!(forged.is_empty(), "{forged:?}");
+    let jump = feed(&mut decoder, &event(AGENT, 5002 + MAX_SEQ_JUMP + 1, "Stop"));
+    assert!(jump.is_empty(), "{jump:?}");
+    let real = feed(&mut decoder, &event(AGENT, 5003, "Stop"));
+    assert!(matches!(real[0], JournalItem::Evidence { .. }), "{real:?}");
+
+    // A launch's baseline is its own: another launch takes one too.
+    let mut two = Decoder::new(watched(&[AGENT, OTHER]), None);
+    two.begin();
+    let items = feed(
+        &mut two,
+        &format!(
+            "{{\"start\":\"restart\"}}\n{}{}{}{}",
+            header(2),
+            event(AGENT, 9000, "PermissionRequest"),
+            event(OTHER, 7000, "PermissionRequest"),
+            event(OTHER, 7000 + MAX_SEQ_JUMP + 1, "Stop"),
+        ),
+    );
+    let landed = items
+        .iter()
+        .filter(|item| matches!(item, JournalItem::Evidence { .. }))
+        .count();
+    assert_eq!(landed, 2, "{items:?}");
+
+    // What a forger gains by timing a line right after a real break: it can be the
+    // baseline, and the real lines after it are then repeats. This is the known
+    // limit: the same user can write the journal, and the status is advisory.
+    let mut timed = Decoder::new(watched(&[AGENT]), None);
+    timed.begin();
+    let items = feed(
+        &mut timed,
+        &format!(
+            "{{\"start\":\"restart\"}}\n{}{}{}",
+            header(2),
+            event(AGENT, u64::MAX, "Stop"),
+            event(AGENT, 5001, "PermissionRequest"),
+        ),
+    );
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item, JournalItem::Evidence { .. }))
+            .count(),
+        1,
+        "the forged baseline lands and the real line is a repeat"
+    );
+    // A new break ends it.
+    timed.begin();
+    let items = feed(
+        &mut timed,
+        &format!(
+            "{{\"start\":\"restart\"}}\n{}{}",
+            header(3),
+            event(AGENT, 5001, "PermissionRequest")
+        ),
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, JournalItem::Evidence { .. }))
+    );
+}
+
 #[test]
 fn a_rotation_resets_the_offset_and_a_restart_forgets_the_numbers() {
     let start = header(1).len();

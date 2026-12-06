@@ -173,6 +173,12 @@ pub struct Decoder {
     skipped: u64,
     /// The next line is the stream's start line.
     at_start: bool,
+    /// A restart of the journal was passed (the reader lost lines to a rotation:
+    /// a verified break): the first well-formed line of each watched launch
+    /// since is its new baseline, at any number, once. See [`Decoder::line`].
+    resync: bool,
+    /// The launches that took their baseline since that break.
+    baselined: HashSet<LaunchToken>,
 }
 
 impl Decoder {
@@ -188,6 +194,8 @@ impl Decoder {
             skipping: false,
             skipped: 0,
             at_start: true,
+            resync: false,
+            baselined: HashSet::new(),
         }
     }
 
@@ -268,6 +276,10 @@ impl Decoder {
             self.at_start = false;
             self.position = None;
             self.last.clear();
+            // A verified break: the numbers of what was lost cannot be told, so
+            // the first well-formed line of each launch is its new baseline.
+            self.resync = true;
+            self.baselined.clear();
             out.push(JournalItem::Restarted);
             return;
         }
@@ -316,9 +328,24 @@ impl Decoder {
         }
         // Before the number is stored: a line whose number the helper could
         // not have written must not move what later lines are judged by.
-        if !hook_seq_in_bounds(self.last.get(&agent).copied(), event.seq) {
+        //
+        // The one exception is the baseline after a verified break (a restart
+        // of the journal, where lines were lost to a rotation and the first
+        // retained line of a launch can carry any number): the first line of a
+        // launch since the break that is a known event of the helper is taken
+        // as its baseline, once, and the bound applies from it. A forger who
+        // writes a line right after a real break can be that baseline, and a
+        // number near `u64::MAX` then freezes the launch until the next break:
+        // the same user can write the journal in any case, so this is advisory
+        // status (ADR 0038), and a forger without a break gets nothing.
+        let known = hook_report(&event.event, event.kind.as_deref()).is_some();
+        let baseline = self.resync && known && !self.baselined.contains(&agent);
+        if !baseline && !hook_seq_in_bounds(self.last.get(&agent).copied(), event.seq) {
             Dropped::count(&self.dropped.bad_seq);
             return;
+        }
+        if baseline {
+            self.baselined.insert(agent.clone());
         }
         if let Some(&last) = self.last.get(&agent)
             && event.seq > last.saturating_add(1)

@@ -755,9 +755,14 @@ impl AgentSessions {
                     self.publish(&book, &key);
                 }
             }
-            // Every session of the host may have missed events.
+            // Every session of the host may have missed events, and the journal
+            // lost lines to a rotation: the numbers of what was lost cannot be told.
+            // This is the verified break after which the next hook line of each
+            // launch is its new baseline (see `AgentState::resync_hook`).
             JournalItem::Restarted => {
-                self.mark_host(&mut book, host, |state| state.mark_gap(Source::Hook));
+                self.mark_host(&mut book, host, |state| {
+                    state.mark_gap(Source::Hook).resync_hook()
+                });
             }
             JournalItem::CaughtUp { .. } => {}
         }

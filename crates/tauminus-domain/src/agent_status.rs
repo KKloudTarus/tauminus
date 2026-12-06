@@ -494,6 +494,10 @@ pub struct AgentState {
     /// sources that hold precedence in this run.
     live: u8,
     last_seq: [Option<u64>; Source::ALL.len()],
+    /// A verified break in the hook journal was passed: the next hook report
+    /// is the new baseline of the numbers, at whatever number it carries. See
+    /// [`AgentState::resync_hook`].
+    hook_resync: bool,
     ended: Option<Ended>,
     outranked: Option<Evidence>,
     /// The last accepted screen report was Needs input, with its kind. See
@@ -527,6 +531,7 @@ impl AgentState {
             stale: None,
             live: 0,
             last_seq: [None; Source::ALL.len()],
+            hook_resync: false,
             ended: None,
             outranked: None,
             screen_danger: None,
@@ -641,6 +646,26 @@ impl AgentState {
         self
     }
 
+    /// A verified break in the hook journal was passed (a restart of the stream:
+    /// the reader lost lines to a rotation, so the numbers of what was lost cannot
+    /// be told): the next hook report is the new baseline of the numbers, at
+    /// whatever number it carries, and the bound of [`MAX_SEQ_JUMP`] applies again
+    /// from it. Only one report is taken so, and a second jump needs a new break.
+    ///
+    /// What this gives a forger: the launch key is in the environment of every
+    /// program the agent starts, and a line written right after a real break can
+    /// be the baseline, so a number near `u64::MAX` freezes the hook source of the
+    /// launch again until the next break. The same user can write the journal in
+    /// any case, so the hook status is advisory (ADR 0038); the bound and the
+    /// single baseline keep it from being cheaper than that: a forger has to
+    /// win a race with the next real line at every break, and one without a break
+    /// gets nothing. O(1).
+    #[must_use]
+    pub const fn resync_hook(mut self) -> Self {
+        self.hook_resync = true;
+        self
+    }
+
     /// Whether `other` shows differently from `self` in the Agents list: the
     /// activity, the kind of input, the result and its serial, the source that
     /// holds the status, when it changed, staleness and what outranks it. The
@@ -672,16 +697,22 @@ impl AgentState {
     pub fn apply(mut self, evidence: Evidence) -> Self {
         let source = evidence.source();
         let stamp = evidence.stamp();
+        // After a verified break in the journal the next hook report is the new
+        // baseline, whatever its number, once (see `resync_hook`).
+        let baseline = source == Source::Hook && std::mem::take(&mut self.hook_resync);
         let last = &mut self.last_seq[source.index()];
-        if last.is_some_and(|last| stamp.seq <= last) {
-            return self;
-        }
-        // The hook journal is written by programs that hold the launch key: a
-        // number past the helper's own counting is dropped and never stored,
-        // or it would freeze the source for good (see [`MAX_SEQ_JUMP`]). The
-        // other sources number their reports themselves.
-        if source == Source::Hook && !hook_seq_in_bounds(*last, stamp.seq) {
-            return self;
+        if !baseline {
+            if last.is_some_and(|last| stamp.seq <= last) {
+                return self;
+            }
+            // The hook journal is written by programs that hold the launch key:
+            // a number past the helper's own counting is dropped and never
+            // stored, or it would freeze the source for good (see
+            // [`MAX_SEQ_JUMP`]). The other sources number their reports
+            // themselves.
+            if source == Source::Hook && !hook_seq_in_bounds(*last, stamp.seq) {
+                return self;
+            }
         }
         *last = Some(stamp.seq);
         // The mark ends after the report is taken, so a turn end in it still

@@ -111,6 +111,48 @@ fn a_report_that_moves_only_the_numbers_shows_nothing_new() {
     }
 }
 
+/// After a verified break the next hook report is the new baseline, at any
+/// number, once; the bound applies again from it. Without the break the same
+/// jump is refused, and a report of another source does not take the baseline.
+#[test]
+fn after_a_verified_break_the_next_hook_report_is_the_baseline_once() {
+    let working = run(
+        start(),
+        &[hook(1, HookReport::Working), hook(2, HookReport::Idle)],
+    );
+    let jump = 5001;
+    // No break: refused.
+    assert_eq!(apply(working, hook(jump, HookReport::Working)), working);
+    // A break, then a screen report: the baseline is still pending.
+    let resync = working.resync_hook();
+    let screened = apply(resync, screen(1, ScreenReport::Working));
+    let asked = apply(
+        screened,
+        hook(jump, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    assert_eq!(asked.activity(), Activity::NeedsInput);
+    // Once: the bound applies from the new baseline.
+    assert_eq!(
+        apply(asked, hook(jump + MAX_SEQ_JUMP + 1, HookReport::Idle)),
+        asked
+    );
+    assert_eq!(
+        apply(asked, hook(jump + MAX_SEQ_JUMP, HookReport::Idle)).activity(),
+        Activity::Idle
+    );
+    // A forged number right after the baseline moves nothing more than the bound.
+    assert_eq!(apply(asked, hook(u64::MAX, HookReport::Idle)), asked);
+    // A baseline may be lower than the old last number: the numbers restarted.
+    let lower = apply(resync, hook(1, HookReport::Working));
+    assert_eq!(lower.activity(), Activity::Working);
+    assert_eq!(
+        apply(lower, hook(2, HookReport::Idle)).activity(),
+        Activity::Idle
+    );
+    // The break shows nothing by itself.
+    assert!(!resync.shows_differently(&working));
+}
+
 #[test]
 fn an_older_or_equal_sequence_from_the_same_source_changes_nothing() {
     let working = run(start(), &[hook(5, HookReport::Working)]);

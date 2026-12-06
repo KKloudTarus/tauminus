@@ -1449,6 +1449,82 @@ mod runtime {
         assert_eq!(row["inputKind"], "permission");
     }
 
+    /// A detached reader misses 5000 events, a rotation removes them, and it
+    /// reconnects with a restart of the journal: the retained permission request,
+    /// numbered far above the bound, lands on the row, which says it needs input.
+    /// Without a break a jump of that size is still refused: the forged
+    /// `u64::MAX` case does not freeze the launch.
+    #[test]
+    fn a_reader_that_missed_thousands_of_events_resyncs_at_the_restart_and_shows_the_prompt() {
+        use tauminus_app::ports::TerminalEvent;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        hosts.host.install_helper();
+        let first = hosts.host.next_journal();
+        let (app, _scratch, tmux, events) = app_over("agent-journal-resync", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| {
+                row["tracked"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("Hook events are read"))
+            })
+        });
+        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
+        let line = |seq: u64, event: &str| {
+            format!("{{\"agent\":\"{agent}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n")
+        };
+        let send = |feed: &tokio::sync::mpsc::Sender<TerminalEvent>, lines: &[String]| {
+            for text in lines {
+                feed.try_send(TerminalEvent::Output(text.clone().into_bytes()))
+                    .unwrap();
+            }
+        };
+        send(
+            &first,
+            &[
+                "{\"start\":\"continue\"}\n".to_owned(),
+                "{\"generation\":1,\"created_ms\":1}\n".to_owned(),
+                line(1, "SessionStart"),
+                line(2, "UserPromptSubmit"),
+                // Without a break: a jump of thousands, and the forged number.
+                line(5002, "PermissionRequest"),
+                line(u64::MAX, "Stop"),
+            ],
+        );
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| row["activity"] == "working")
+        });
+        std::thread::park_timeout(std::time::Duration::from_millis(100));
+        assert_eq!(
+            last_row(&events, &started).unwrap()["activity"],
+            "working",
+            "no break: the jump is refused"
+        );
+
+        // The stream ends. The journal restarts at the next one: the lines in
+        // between are gone, and the first retained line is a permission request.
+        let second = hosts.host.next_journal();
+        send(
+            &second,
+            &[
+                "{\"start\":\"restart\"}\n".to_owned(),
+                "{\"generation\":5,\"created_ms\":1}\n".to_owned(),
+                line(5001, "PermissionRequest"),
+            ],
+        );
+        first.try_send(TerminalEvent::Lost).unwrap();
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| row["activity"] == "needsInput")
+        });
+        let row = last_row(&events, &started).unwrap();
+        assert_eq!(row["inputKind"], "permission");
+        assert_eq!(row["source"], "hook");
+    }
+
     /// With no helper on the host, or one that is not this app's, there is no
     /// hook in the launch, no journal is opened, nothing of the helper is run
     /// from a path that was not verified, and the row says why.
