@@ -625,3 +625,18 @@ it("returns and reuses retained panes at the cap without opening a new terminal"
   expect(workspace.getRetainedTerminals()).toHaveLength(MAX_PANES - 3);
   expect(workspace.paneCount).toBe(MAX_PANES - 1);
 });
+
+it("preserves a returned terminal's tab folder after a rename and workspace switch", () => {
+  const { workspace } = setup();
+  workspace.newTab(HOME_TERMINAL, undefined, { folder: "/work/analysis" });
+  const pane = workspace.activeTab!.focused;
+  workspace.renameTab(workspace.activeTab!.id, "Analysis");
+  workspace.leaveLayout(() => true);
+  expect(workspace.getRetainedTerminals()[0]?.tab.folder).toBe("/work/analysis");
+  workspace.returnRetained(pane);
+  expect(workspace.activeTab).toMatchObject({
+    name: "Analysis",
+    folder: "/work/analysis",
+    focused: pane,
+  });
+});
