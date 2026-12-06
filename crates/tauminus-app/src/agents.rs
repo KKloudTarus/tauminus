@@ -1232,6 +1232,12 @@ impl AgentSessions {
                 // each would otherwise reach every subscriber of the list.
                 let mut changed = false;
                 if let Some(record) = book.records.get_mut(&key) {
+                    // A line decoded before a restart the row is past is from before
+                    // that break (a late item of a reader that was replaced): the row
+                    // has taken what followed, and goes back to nothing.
+                    if restart < record.applied_restart {
+                        return;
+                    }
                     let mut state = record.state.apply(evidence);
                     // The row is past every restart this line was decoded after.
                     record.applied_restart = record.applied_restart.max(restart);

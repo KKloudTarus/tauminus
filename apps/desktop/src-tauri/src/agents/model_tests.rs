@@ -185,6 +185,10 @@ enum Ev {
     /// A hook line of B that says it works.
     BWork,
     Break,
+    /// The host's reader is replaced by a new one (the host was deleted and saved
+    /// again, or the reader ended and was made anew): a new decoder, with an epoch
+    /// of its own, that opens at a break and reads on from far ahead.
+    ReplaceReader,
     StartRetry,
     PaneEnrols,
     PtyRegisters,
@@ -195,10 +199,22 @@ const CORE: [Ev; 9] = [
     Ev::Track,
     Ev::Insert,
     Ev::Deliver,
-    Ev::LinkDown,
-    Ev::LinkUp,
     Ev::BPerm,
     Ev::BWork,
+    Ev::Break,
+    Ev::ReplaceReader,
+    Ev::LinkDown,
+];
+
+/// The link and the watcher against the journal.
+const LINK: [Ev; 8] = [
+    Ev::Register,
+    Ev::Track,
+    Ev::Insert,
+    Ev::LinkDown,
+    Ev::LinkUp,
+    Ev::WatcherRuns,
+    Ev::BPerm,
     Ev::Break,
 ];
 
@@ -503,7 +519,13 @@ impl Run {
                     reference.kept.push(token);
                 }
             }
-            Ev::Break => {
+            Ev::Break | Ev::ReplaceReader => {
+                if event == Ev::ReplaceReader {
+                    self.decoder = Decoder::new(web(), self.state.sources.watched.clone(), None)
+                        .open_is_a_break();
+                }
+                // The journal may have rotated: the next line is far ahead.
+                self.seq += 2000;
                 self.generation += 1;
                 let text = format!(
                     "{{\"start\":\"restart\"}}\n{{\"generation\":{},\"created_ms\":2}}\n",
@@ -730,7 +752,8 @@ fn every_ordering_of_the_restore_the_link_and_the_journal_keeps_the_rules() {
     let mut count = 0;
     // The CLI does not matter to what the journal and the link do to a row.
     count += explore(&CORE, 5, None);
-    assert!(count > 60_000, "{count}");
+    count += explore(&LINK, 5, None);
+    assert!(count > 90_000, "{count}");
 }
 
 #[test]

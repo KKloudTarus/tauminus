@@ -84,6 +84,9 @@ struct WatchState {
     kept: HashMap<(HostRef, LaunchToken), Kept>,
     /// Counts the keys that began to be kept, so a tie is broken by age.
     began: u64,
+    /// Per host, how many readers (decoders) were made: never reset while the app
+    /// runs, so no two readers of a host share an epoch.
+    epochs: HashMap<HostRef, u64>,
 }
 
 #[derive(Debug)]
@@ -182,6 +185,19 @@ impl Watched {
             taken.extend(kept.items);
         }
         hand(taken);
+    }
+
+    /// The epoch of a new reader of `host`: one more than the last, so the restarts
+    /// of one reader are never confused with those of another that replaced it
+    /// (a host deleted and saved again, a reader that ended and was made anew). A
+    /// row keeps what it applied across readers, and compares it with the identity
+    /// of each restart. Saturates at `u32::MAX`, which no run reaches.
+    #[must_use]
+    pub fn next_epoch(&self, host: &HostRef) -> u64 {
+        let mut state = self.state();
+        let epoch = state.epochs.entry(host.clone()).or_default();
+        *epoch = epoch.saturating_add(1).min(u64::from(u32::MAX));
+        *epoch
     }
 
     pub fn forget(&self, agent: &LaunchToken) {
@@ -344,6 +360,10 @@ pub fn hook_report(event: &str, kind: Option<&str>) -> Option<HookReport> {
 /// Turns the journal stream of one host into items. Keeps the position and
 /// each agent's last number across streams.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag for each fact the decoder keeps about the stream it is reading"
+)]
 pub struct Decoder {
     host: HostRef,
     watched: Watched,
@@ -358,8 +378,15 @@ pub struct Decoder {
     skipped: u64,
     /// The next line is the stream's start line.
     at_start: bool,
-    /// How many verified restarts of the journal were passed: the number each
-    /// line is decoded under and each restart carries.
+    /// This reader's epoch (see [`Watched::next_epoch`]).
+    epoch: u64,
+    /// The first start line of this reader was read: the reader has opened.
+    opened: bool,
+    /// The reader's open is a break when it has no cursor and is told to continue
+    /// (see [`Decoder::open_is_a_break`]).
+    open_is_a_break: bool,
+    /// How many verified restarts of the journal this reader passed. With the epoch
+    /// it makes the identity each line is decoded under and each restart carries.
     restarts: u64,
     /// A restart of the journal was passed (the reader lost lines to a rotation:
     /// a verified break): the first well-formed line of each watched launch
@@ -373,6 +400,7 @@ impl Decoder {
     /// Reads the journal of `host`. `from` is the stored position, if any.
     #[must_use]
     pub fn new(host: HostRef, watched: Watched, from: Option<Position>) -> Self {
+        let epoch = watched.next_epoch(&host);
         Self {
             host,
             watched,
@@ -383,10 +411,24 @@ impl Decoder {
             skipping: false,
             skipped: 0,
             at_start: true,
+            epoch,
+            opened: false,
+            open_is_a_break: false,
             restarts: 0,
             resync: false,
             baselined: HashSet::new(),
         }
+    }
+
+    /// Makes the decoder's open a break when it has no cursor and the helper says
+    /// to continue: the reader has not seen what came before its first line (the
+    /// journal may have rotated), so every row of the host is past a gap and takes
+    /// the next line as its baseline, as it does for a restart. A reader made with
+    /// a cursor resumes exactly where it was, and has no break.
+    #[must_use]
+    pub const fn open_is_a_break(mut self) -> Self {
+        self.open_is_a_break = true;
+        self
     }
 
     /// The position after the last complete line read: what to store, and
@@ -469,11 +511,16 @@ impl Decoder {
         // the first well-formed line of each launch is its new baseline.
         self.resync = true;
         self.baselined.clear();
-        self.restarts += 1;
-        self.watched.mark_restart(&self.host, self.restarts);
-        out.push(JournalItem::Restarted {
-            restart: self.restarts,
-        });
+        self.restarts = self.restarts.saturating_add(1).min(u64::from(u32::MAX));
+        let restart = self.identity();
+        self.watched.mark_restart(&self.host, restart);
+        out.push(JournalItem::Restarted { restart });
+    }
+
+    /// The identity of the restarts passed so far: the reader's epoch and the count
+    /// of its restarts, in one number that orders by epoch and then by count.
+    fn identity(&self) -> u64 {
+        (self.epoch << 32) | self.restarts
     }
 
     /// One complete line, its newline included.
@@ -481,12 +528,21 @@ impl Decoder {
         // A restart can also come while following, when the generation
         // after the one being read was rotated away.
         if line == START_RESTART {
+            self.opened = true;
             self.restart(out);
             return;
         }
         if self.at_start {
             self.at_start = false;
+            let first = !std::mem::replace(&mut self.opened, true);
             if line == START_CONTINUE {
+                // A reader that opens with no cursor and is told to continue has
+                // not seen what came before its first line: its open is a break,
+                // as a restart is. One that opens at the cursor it was given
+                // resumes exactly, and there is no break.
+                if first && self.open_is_a_break && self.position.is_none() {
+                    self.restart(out);
+                }
                 return;
             }
             // Not a start line, so not the helper's stream: count it.
@@ -528,7 +584,7 @@ impl Decoder {
                     },
                     report,
                 ),
-                self.restarts,
+                self.identity(),
             )
         });
         if !self.watched.accepts_or_keeps(&self.host, &agent, kept) {
@@ -588,7 +644,7 @@ impl Decoder {
                 report,
             ),
             position,
-            restart: self.restarts,
+            restart: self.identity(),
         });
     }
 }
@@ -625,7 +681,7 @@ impl JournalReader {
     #[must_use]
     pub fn new(host: HostRef, watched: Watched, from: Option<Position>) -> Self {
         Self {
-            decoder: Decoder::new(host.clone(), watched, from),
+            decoder: Decoder::new(host.clone(), watched, from).open_is_a_break(),
             host,
         }
     }

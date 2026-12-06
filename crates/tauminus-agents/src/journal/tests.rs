@@ -10,6 +10,11 @@ use tauminus_domain::agent_journal::ReadFrom;
 
 use super::*;
 
+/// The identity of the `n`th restart of the first reader of a host.
+fn id(n: u64) -> u64 {
+    (1 << 32) | n
+}
+
 const AGENT: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
 
@@ -104,18 +109,18 @@ fn a_stream_becomes_evidence_with_the_position_after_each_line() {
     assert_eq!(
         feed(&mut decoder, &text),
         [
-            JournalItem::Restarted { restart: 1 },
+            JournalItem::Restarted { restart: id(1) },
             JournalItem::Evidence {
                 agent: token(AGENT),
                 evidence: hook(1, HookReport::Idle),
                 position: at(1, header(1).len() + first.len()),
-                restart: 1,
+                restart: id(1),
             },
             JournalItem::Evidence {
                 agent: token(AGENT),
                 evidence: hook(2, HookReport::Working),
                 position: at(1, end),
-                restart: 1,
+                restart: id(1),
             },
             JournalItem::CaughtUp {
                 position: at(1, end)
@@ -151,7 +156,7 @@ fn a_truncated_last_line_is_skipped_and_read_again_when_complete() {
             agent: token(AGENT),
             evidence: hook(1, HookReport::TurnEnded(Outcome::Completed)),
             position: at(1, start + line.len()),
-            restart: 0,
+            restart: id(0),
         }]
     );
 }
@@ -182,7 +187,7 @@ fn a_long_line_or_an_unknown_key_is_dropped_and_counted() {
             agent: token(AGENT),
             evidence: hook(1, HookReport::Idle),
             position: at(1, end),
-            restart: 0,
+            restart: id(0),
         }]
     );
     // A line of exactly the limit is read.
@@ -297,7 +302,7 @@ fn a_forged_number_is_dropped_and_never_freezes_the_launch() {
             event(OTHER, 1, "PermissionRequest"),
         ),
     );
-    assert_eq!(restart[0], JournalItem::Restarted { restart: 1 });
+    assert_eq!(restart[0], JournalItem::Restarted { restart: id(1) });
     let landed = restart
         .iter()
         .filter(|item| matches!(item, JournalItem::Evidence { .. }))
@@ -346,7 +351,7 @@ fn after_a_restart_the_first_line_of_a_launch_is_its_baseline_at_any_number() {
             event(AGENT, 5002, "PostToolUse"),
         ),
     );
-    assert_eq!(items[0], JournalItem::Restarted { restart: 1 });
+    assert_eq!(items[0], JournalItem::Restarted { restart: id(1) });
     let seqs: Vec<u64> = items
         .iter()
         .filter_map(|item| match item {
@@ -450,7 +455,7 @@ fn a_rotation_resets_the_offset_and_a_restart_forgets_the_numbers() {
         event(AGENT, 1, "SessionStart"),
     );
     let items = feed(&mut decoder, &text);
-    assert_eq!(items[0], JournalItem::Restarted { restart: 1 });
+    assert_eq!(items[0], JournalItem::Restarted { restart: id(1) });
     assert!(matches!(items[1], JournalItem::Evidence { .. }));
     assert_eq!(decoder.dropped().repeated.load(Ordering::Relaxed), 0);
 }
@@ -474,7 +479,7 @@ fn a_restart_while_following_forgets_the_position_and_the_numbers() {
     );
     let items = feed(&mut decoder, &text);
     let position = at(4, header(4).len() + event(AGENT, 8, "Stop").len());
-    assert_eq!(items[0], JournalItem::Restarted { restart: 2 });
+    assert_eq!(items[0], JournalItem::Restarted { restart: id(2) });
     // No gap from 1 to 7: the numbers before the restart are forgotten.
     assert!(
         !items
@@ -624,7 +629,7 @@ async fn events_written_while_the_link_was_down_arrive_in_order_after_reconnect(
     let mut reader = JournalReader::new(host(), watched(&[AGENT]), None);
     assert_eq!(reader.read(&host_journal, &tx).await, ReadEnd::Ended);
     let first = drain(&mut rx);
-    assert_eq!(first[0], JournalItem::Restarted { restart: 1 });
+    assert_eq!(first[0], JournalItem::Restarted { restart: id(1) });
     assert_eq!(seqs(&first), [1]);
     assert!(matches!(first.last(), Some(JournalItem::CaughtUp { .. })));
 
@@ -829,14 +834,67 @@ fn a_restart_of_the_journal_is_marked_between_the_kept_events() {
     feed(&mut decoder, &event(OTHER, 3000, "UserPromptSubmit"));
     // A key with nothing kept gets no marker, and two restarts in a row make one.
     let items = feed(&mut decoder, "{\"start\":\"restart\"}\n");
-    assert_eq!(items, [JournalItem::Restarted { restart: 1 }]);
+    assert_eq!(items, [JournalItem::Restarted { restart: id(1) }]);
     feed(&mut decoder, "{\"start\":\"restart\"}\n");
     feed(&mut decoder, &header(2));
     feed(&mut decoder, &event(OTHER, 9000, "PermissionRequest"));
     let taken = watched.watch_and_take(&host(), &token(OTHER));
     assert_eq!(taken.len(), 3, "{taken:?}");
     assert!(matches!(taken[0], Replay::Evidence(..)));
-    assert_eq!(taken[1], Replay::Restarted(1));
+    assert_eq!(taken[1], Replay::Restarted(id(1)));
     assert!(matches!(taken[2], Replay::Evidence(..)));
     assert_eq!(seqs_of(&taken), [3000, 9000]);
+}
+
+/// Each reader of a host has an epoch of its own, so the restarts of a reader that
+/// replaced another (a host deleted and saved again) are after every restart of
+/// the one before, whatever the old one counted.
+#[test]
+fn the_restarts_of_a_later_reader_of_a_host_are_after_those_of_an_earlier_one() {
+    let watched = Watched::default();
+    let mut first = Decoder::new(host(), watched.clone(), None);
+    let mut second = Decoder::new(host(), watched.clone(), None);
+    let restart = "{\"start\":\"restart\"}\n";
+    let mut last = 0;
+    for _ in 0..3 {
+        let items = feed(&mut first, restart);
+        let [JournalItem::Restarted { restart }] = items[..] else {
+            panic!("{items:?}");
+        };
+        last = restart;
+    }
+    let items = feed(&mut second, restart);
+    let [JournalItem::Restarted { restart }] = items[..] else {
+        panic!("{items:?}");
+    };
+    assert!(restart > last, "{restart} after {last}");
+    // Another host counts its own epochs.
+    let other = HostRef::Saved(HostId::parse("db").unwrap());
+    let items = feed(&mut Decoder::new(other, watched, None), restart_line());
+    assert_eq!(items, [JournalItem::Restarted { restart: id(1) }]);
+}
+
+fn restart_line() -> &'static str {
+    "{\"start\":\"restart\"}\n"
+}
+
+/// A reader that opens with no cursor and is told to continue has missed what came
+/// before its first line: its open is a break. One that opens at its cursor, and a
+/// decoder that is not a reader's, have none.
+#[test]
+fn the_open_of_a_reader_with_no_cursor_is_a_break_and_the_open_at_a_cursor_is_not() {
+    let continue_line = "{\"start\":\"continue\"}\n";
+    let mut cursorless = Decoder::new(HostRef::Local, watched(&[AGENT]), None).open_is_a_break();
+    assert_eq!(
+        feed(&mut cursorless, continue_line),
+        [JournalItem::Restarted { restart: id(1) }]
+    );
+    let mut resumed =
+        Decoder::new(HostRef::Local, watched(&[AGENT]), Some(at(1, 10))).open_is_a_break();
+    assert_eq!(feed(&mut resumed, continue_line), []);
+    let mut plain = Decoder::new(HostRef::Local, watched(&[AGENT]), None);
+    assert_eq!(feed(&mut plain, continue_line), []);
+    // Only the first start line of a reader is its open.
+    cursorless.begin();
+    assert_eq!(feed(&mut cursorless, continue_line), []);
 }

@@ -3779,6 +3779,85 @@ mod runtime {
         assert_eq!(run(before, false).await, (Activity::NeedsInput, true));
     }
 
+    /// A row outlives the reader that fed it: the host is deleted and saved again
+    /// with the same id, or the reader ends and a new one is made, while the agent
+    /// goes on. The new reader starts its own count of restarts, and the row keeps
+    /// what it applied, so the identity of a restart is the reader's epoch and its
+    /// count: the new reader's first restart is after everything the old one did.
+    /// The journal may have rotated meanwhile, so the line after the break can be
+    /// more than the bound ahead of the row's last. The decoders and the use case
+    /// are driven by hand, with the delivery as a step of the test.
+    #[tokio::test]
+    async fn a_row_that_outlives_its_reader_takes_the_next_readers_lines() {
+        use tauminus_agents::journal::Decoder;
+        use tauminus_domain::agent_status::Activity;
+        let (_manager, state) = enrolment_world();
+        let watched = state.sources.watched.clone();
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let key = SessionKey::new(
+            web.clone(),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$82").unwrap(),
+        );
+        let agent = LaunchToken::from_bytes([82; 16]);
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: agent.clone(),
+            pane: launch_pane(820),
+        };
+        let line = |seq: u64, event: &str| {
+            format!("{{\"agent\":\"{agent}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n")
+        };
+        let activity = || state.sessions.rows().remove(0).state.activity();
+        let stale = || state.sessions.rows().remove(0).state.is_stale();
+        let decode = |decoder: &mut Decoder, text: String| {
+            let mut items = Vec::new();
+            decoder.feed(text.as_bytes(), &mut items);
+            for item in items {
+                state.sessions.journal(&web, item);
+            }
+        };
+        let header = "{\"generation\":1,\"created_ms\":1}\n";
+        // The first reader: B's row exists, and the reader applied restart one and
+        // a line at sequence 40.
+        assert!(state.verify(&key, Some(&agent), std::slice::from_ref(&launch)));
+        state.adopt(
+            &key,
+            Some(&agent),
+            std::slice::from_ref(&launch),
+            None,
+            false,
+        );
+        let mut old = Decoder::new(web.clone(), watched.clone(), None).open_is_a_break();
+        decode(
+            &mut old,
+            format!(
+                "{{\"start\":\"restart\"}}\n{header}{}",
+                line(40, "UserPromptSubmit")
+            ),
+        );
+        assert_eq!(activity(), Activity::Working);
+        // The reader is replaced. The new one opens at a break, whichever way its
+        // helper says it (a restart, or to continue for a reader with no cursor), and
+        // the first line it retains is far ahead of the row's.
+        for opens in ["{\"start\":\"restart\"}\n", "{\"start\":\"continue\"}\n"] {
+            let mut new = Decoder::new(web.clone(), watched.clone(), None).open_is_a_break();
+            decode(
+                &mut new,
+                format!("{opens}{header}{}", line(3000, "PermissionRequest")),
+            );
+            assert_eq!(activity(), Activity::NeedsInput, "{opens}");
+            assert!(!stale(), "{opens}");
+            // A late line of the old reader, older than what the row applied, is
+            // ignored: the row does not go back.
+            decode(&mut old, line(41, "UserPromptSubmit"));
+            assert_eq!(activity(), Activity::NeedsInput, "a late line, {opens}");
+            // The row goes back to the state before the new reader for the next round.
+            decode(&mut new, line(3001, "UserPromptSubmit"));
+            assert_eq!(activity(), Activity::Working);
+        }
+    }
+
     /// A reader that already runs for agent A passes the events of agent B before
     /// B is restored, and its cursor moves on. B's events were kept (bounded) and
     /// are given to B's row when B is verified and watched, in order, with no new
