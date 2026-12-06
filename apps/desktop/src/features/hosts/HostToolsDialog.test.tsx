@@ -42,6 +42,15 @@ const web: ForwardSpec = {
   autoStart: false,
 };
 
+/** A promise the test settles with `release`. */
+function held() {
+  const settle: { resolve?: () => void } = {};
+  const promise = new Promise<void>((resolve) => {
+    settle.resolve = resolve;
+  });
+  return { promise, release: () => settle.resolve?.() };
+}
+
 /** Where Host tools opens: a host's edit form, or a group's form by name (`null` for a new one). */
 type At = { host: string } | { group: string | null };
 
@@ -726,6 +735,48 @@ describe("Host tools edit form", () => {
       methods: ["agent"],
     });
   });
+
+  it.each(["save", "delete"] as const)(
+    "leaves a newer host draft open when an earlier group %s resolves",
+    async (operation) => {
+      const base = fakeHosts();
+      await base.saveGroup({ name: "ops", settings: {} });
+      await base.saveHost({ label: "db", address: "db.lan" });
+      const gate = held();
+      const client: HostsClient = {
+        ...base,
+        saveGroup: async (input) => {
+          await gate.promise;
+          return base.saveGroup(input);
+        },
+        deleteGroup: async (id) => {
+          await gate.promise;
+          return base.deleteGroup(id);
+        },
+      };
+      const { screen, groups } = await open(client, { group: "ops" });
+      if (operation === "save") {
+        await screen.getByRole("textbox", { name: "Name" }).fill("core");
+        await screen.getByRole("button", { name: "Save" }).click();
+        await screen.getByRole("button", { name: "Cancel" }).click();
+        await screen.getByRole("button", { name: "Discard" }).click();
+      } else {
+        await screen.getByRole("button", { name: "Delete" }).click();
+        await screen.getByRole("button", { name: "Confirm delete" }).click();
+        await screen.getByRole("button", { name: "Cancel" }).click();
+      }
+      await screen.getByRole("combobox", { name: "Target host" }).selectOptions("db");
+      await screen.getByRole("button", { name: "Edit host" }).click();
+      const notes = screen.getByRole("textbox", { name: "Notes" });
+      await notes.fill("newer");
+      gate.release();
+      await expect
+        .poll(() => groups().map((item) => item.name))
+        .toEqual(operation === "save" ? ["core"] : []);
+      await expect.element(notes).toHaveValue("newer");
+      await expect.element(screen.getByRole("heading", { name: "Edit db" })).toBeVisible();
+    },
+  );
 });
 
 describe("Host tools group form", () => {

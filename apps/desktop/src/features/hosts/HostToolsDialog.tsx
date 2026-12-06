@@ -10,6 +10,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
+import { useEditorRun } from "./editor-run.ts";
 import { GroupForm, HostForm } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
 import { hostAxes, observedAt } from "./host-axes.ts";
@@ -273,9 +274,19 @@ export function HostToolsDialog({
   const connection = axes?.connection ?? "Saved host unavailable";
   const nav = useRef<HTMLElement>(null);
   const page = useRef<HTMLElement>(null);
+  const editor = useEditorRun();
+  const startEditing = (kind: "add" | "edit") => {
+    editor.next();
+    setEditing(kind);
+  };
   const finishEditing = () => {
+    editor.next();
     setEditing(undefined);
     setDirty(false);
+  };
+  /** Closes the editor run `started` opened, if it is still on screen. */
+  const finishRun = (started: number) => () => {
+    if (editor.current(started)) finishEditing();
   };
   const changeTarget = (id: string) => {
     selected.current = id;
@@ -426,7 +437,7 @@ export function HostToolsDialog({
           identities={vault.identities}
           highlightSets={triggers?.loaded ? triggers.sets : undefined}
           titleId={titleId}
-          onDone={finishEditing}
+          onDone={finishRun(editor.run)}
           onDirtyChange={setDirty}
           onCancel={() => leave.current?.(finishEditing)}
         />
@@ -438,7 +449,7 @@ export function HostToolsDialog({
           snippets={snippets?.loaded ? snippets.snippets : undefined}
           highlightSets={triggers?.loaded ? triggers.sets : undefined}
           titleId={titleId}
-          onDone={finishEditing}
+          onDone={finishRun(editor.run)}
           onDirtyChange={setDirty}
           onCancel={() => leave.current?.(finishEditing)}
         />
@@ -494,7 +505,7 @@ export function HostToolsDialog({
                     className="btn"
                     type="button"
                     disabled={targetPending}
-                    onClick={() => setEditing("add")}
+                    onClick={() => startEditing("add")}
                   >
                     Add host
                   </button>
@@ -503,7 +514,7 @@ export function HostToolsDialog({
                       className="btn"
                       type="button"
                       disabled={targetPending}
-                      onClick={() => setEditing("edit")}
+                      onClick={() => startEditing("edit")}
                     >
                       Edit host
                     </button>
