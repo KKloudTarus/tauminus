@@ -10,12 +10,15 @@ use tauminus_domain::OsFamily;
 use tokio::sync::Notify;
 
 use super::fake_host::{Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig};
+use super::fakes::{Channels, Policy};
 use crate::guard_broker::install::{
     FailedAt, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, Origin, Rejected,
     classify_versions, exec_verdict, parse_version,
 };
+use crate::guard_broker::launch::{LaunchGuard, LinkIncarnations};
 use crate::guard_broker::ports::{BundleError, Bundled, MAX_HELPER_BYTES, RunOutcome, Target, hex};
 use crate::guard_broker::{ExpectedHelper, Unavailable};
+use crate::guard_broker::{GuardBroker, GuardDeps, OpenError};
 
 async fn offer(rig: &Rig) -> InstallOffer {
     match rig.installer.status(&host()).await {
@@ -286,7 +289,15 @@ async fn an_older_helper_is_never_replaced_by_a_background_connection() {
             }
         );
         assert!(offer.unwrap().update);
-        assert!(rig.installer.expected(&host()).await.is_ok());
+        // The launch gate reads the same diagnosis: the broker is refused for
+        // the same reason, before any channel opens.
+        assert_eq!(
+            rig.installer.expected(&host()).await.unwrap_err(),
+            Unavailable::TooOld {
+                have: "1.2.2".into(),
+                need: VERSION.into()
+            }
+        );
     }
     assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
     assert!(
@@ -1138,6 +1149,10 @@ async fn a_folder_made_unsafe_after_a_noexec_install_is_said_and_offers_nothing(
             offer: None,
         }
     );
+    assert_eq!(
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::UnsafeFolder
+    );
 }
 
 #[tokio::test]
@@ -1163,6 +1178,10 @@ async fn a_noexec_mark_of_another_login_is_not_applied_to_a_retargeted_host() {
     };
     assert_eq!(why, Unavailable::NotInstalled);
     assert!(offer.is_some());
+    assert_eq!(
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::NotInstalled
+    );
 }
 
 #[tokio::test]
@@ -1176,4 +1195,95 @@ async fn a_removed_host_drops_its_noexec_mark() {
         rig.records.unsupported.lock().unwrap().is_empty(),
         "the mark outlived its host"
     );
+}
+
+struct OneLink;
+
+impl LinkIncarnations for OneLink {
+    fn incarnation(&self, _host: &tauminus_domain::HostId) -> Option<u64> {
+        Some(1)
+    }
+}
+
+/// A guarded launch of the rig's host through the launch gate, with the rig's
+/// installer as the broker's helper: the reason it is refused with, and how
+/// many channels the broker opened.
+async fn launch_gate(rig: &Rig) -> (Result<(), String>, usize) {
+    let channels = Channels::new();
+    // A channel that opens says the gate let the launch through to it.
+    channels.add_error(OpenError::NoLink);
+    let broker = GuardBroker::new(
+        GuardDeps {
+            transport: Arc::clone(&channels) as _,
+            policy: Policy::at(1) as _,
+            helper: Arc::clone(&rig.installer) as _,
+            jitter: Arc::new(|| 0.5),
+            stable: std::time::Duration::from_secs(10),
+        },
+        0,
+    );
+    let guard = LaunchGuard::new(Arc::clone(&broker), Arc::new(OneLink), true);
+    let admitted = guard.admit(&host()).await.map(drop);
+    assert_eq!(
+        broker.state(&host()),
+        None,
+        "a refused launch kept a broker"
+    );
+    (
+        admitted,
+        channels.opens.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_launch_gate_says_what_the_status_says() {
+    // Not installed.
+    let rig = rig();
+    let (admitted, opens) = launch_gate(&rig).await;
+    assert_eq!(admitted, Err(Unavailable::NotInstalled.message()));
+    assert_eq!(opens, 0);
+
+    // Only an older version.
+    let rig = self::rig();
+    trusted_dirs(&rig);
+    rig.fs.set(
+        &dir(".local/share/tauminus/guard/1.2.2"),
+        Node::Dir {
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+    let older = Unavailable::TooOld {
+        have: "1.2.2".into(),
+        need: VERSION.into(),
+    };
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable { why, .. } if why == older
+    ));
+    let (admitted, opens) = launch_gate(&rig).await;
+    assert_eq!(admitted, Err(older.message()));
+    assert_eq!(opens, 0);
+
+    // A home an install found noexec.
+    let rig = self::rig();
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    assert_eq!(install(&rig).await, InstallOutcome::NoExec);
+    let (admitted, opens) = launch_gate(&rig).await;
+    assert_eq!(admitted, Err(Unavailable::NoExec.message()));
+    assert_eq!(opens, 0);
+
+    // A Windows host.
+    let rig = self::rig();
+    *rig.hosts.family.lock().unwrap() = OsFamily::Windows;
+    let (admitted, opens) = launch_gate(&rig).await;
+    assert_eq!(admitted, Err(Unavailable::WindowsHost.message()));
+    assert_eq!(opens, 0);
+
+    // A verified helper: the gate lets the launch through to the channel.
+    let rig = self::rig();
+    *rig.locator.path.lock().unwrap() = Some(helper_path());
+    let (admitted, opens) = launch_gate(&rig).await;
+    assert!(admitted.is_err(), "the fake channel never opens");
+    assert_eq!(opens, 1);
 }

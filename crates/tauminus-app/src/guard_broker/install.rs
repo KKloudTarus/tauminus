@@ -1326,8 +1326,12 @@ impl ExpectedHelper for HelperInstaller {
         host: &'a HostId,
     ) -> BoxFuture<'a, Result<super::core::Expected, Unavailable>> {
         Box::pin(async move {
+            // The launch gate says what `status` says: one diagnosis.
             let seen = self.see(host).await?;
-            Ok(expected(seen.target, &seen.bundled))
+            match self.diagnose(&seen).await {
+                Ok(_) => Ok(expected(seen.target, &seen.bundled)),
+                Err((why, _)) => Err(why),
+            }
         })
     }
 }
