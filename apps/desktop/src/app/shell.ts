@@ -3757,6 +3757,7 @@ export class AppShell {
     }
     return computeQuitImpact({
       tabs: this.workspace.getSnapshot().tabs,
+      retained: this.workspace.getRetainedTerminals(),
       specOf: (paneId) => this.workspace.terminal(paneId)?.spec,
       hosts: this.hosts.getSnapshot().view.hosts,
       links: this.#state.hostLinks,

@@ -161,6 +161,20 @@ export function Root({
   // hold panes of other projects. O(P) per pane that renders.
   const projectOf = (pane: PaneId) =>
     active ? paneProjectPath(workspace.terminal(pane)?.spec, active, projects.projects) : undefined;
+  const retained = useSyncExternalStore(workspace.subscribe, workspace.getRetainedTerminals);
+  const shutdownImpact = computeQuitImpact({
+    tabs,
+    retained,
+    specOf: (paneId) => workspace.terminal(paneId)?.spec,
+    hosts: hostSnapshot.view.hosts,
+    links: hostLinks,
+    inventory: inventorySnapshot ?? new Map(),
+    lastConfirmed: lastConfirmedRuntimes,
+    activeForwards: forwardsSnapshot
+      ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
+      : 0,
+    transfers: quitTransfers,
+  });
   const watchRestartImpact = useCallback(() => shell.watchQuitImpact(), [shell]);
 
   const settingsHosts = useMemo(
@@ -456,18 +470,7 @@ export function Root({
           notify={(text) => shell.toast(text)}
           trayAvailable={lifecycleStatus.trayAvailable}
           updates={shell.updates}
-          restartImpact={computeQuitImpact({
-            tabs,
-            specOf: (paneId) => workspace.terminal(paneId)?.spec,
-            hosts: hostSnapshot.view.hosts,
-            links: hostLinks,
-            inventory: inventorySnapshot ?? new Map(),
-            lastConfirmed: lastConfirmedRuntimes,
-            activeForwards: forwardsSnapshot
-              ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
-              : 0,
-            transfers: quitTransfers,
-          })}
+          restartImpact={shutdownImpact}
           onWatchRestartImpact={watchRestartImpact}
           onChange={(views, host) => shell.settings.take(views, host)}
           shortcuts={{
@@ -478,18 +481,7 @@ export function Root({
       ) : null}
       {quitDialogOpen && (
         <QuitDialog
-          impact={computeQuitImpact({
-            tabs,
-            specOf: (paneId) => workspace.terminal(paneId)?.spec,
-            hosts: hostSnapshot.view.hosts,
-            links: hostLinks,
-            inventory: inventorySnapshot ?? new Map(),
-            lastConfirmed: lastConfirmedRuntimes,
-            activeForwards: forwardsSnapshot
-              ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
-              : 0,
-            transfers: quitTransfers,
-          })}
+          impact={shutdownImpact}
           onKeepRunning={() => shell.closeQuitDialog()}
           onConfirmQuit={() => shell.confirmQuit()}
         />
