@@ -7,33 +7,37 @@
 //! prevents it, so both run only from a person's click. An attach reports
 //! the step that failed and never a success it did not see:
 //!
+//! First the app reads over SFTP where herdr-core would listen for this
+//! login, as the background snapshot does (its config read as TOML), and
+//! pins every command below to that socket with `HC_SOCKET`, which comes
+//! before the config. The socket's parents must be ones only this account
+//! or root can change, and the socket itself this account's, never a
+//! symlink: nothing else can be put behind the path between the steps.
+//!
 //! 1. Rescan: `server status` and `get tN` in one call. The key is judged
 //!    against that answer: the core id first, then the address, `state:
-//!    live` and `created_ms`.
-//! 2. In a PTY, first the gate ([`herdr_attach_command`]): in the PTY's own
-//!    environment it works out the socket once, pins it in `HC_SOCKET`, and
-//!    runs `server status` on it. Only when that answer names the Rescan's
-//!    core id and process, and an uptime that grew with the time between,
-//!    does the app send the line that runs `hc attach tN` in place of the
-//!    gate, on the same pinned socket. So the client reaches the very core
-//!    the checks read, whatever its shell exports when it has a terminal and
-//!    however its config changes meanwhile. A restart of that core after the
-//!    gate is step 3's to find. The client writes [`ATTACHED`] once the
-//!    core accepted the attach (herdr-core `attach.rs`): that is the proof it
-//!    attached. A client that exits before has failed, and the `error:` line
-//!    it wrote is the cause: nothing of the terminal's screen comes before.
-//! 3. `server status` on a second channel, after that proof. A core id that
-//!    differs says the core was reset. Another core process (`pid`) says a
-//!    core started after the Rescan read it, and so does an uptime that grew
-//!    less than the time that surely passed between the two answers. Either
-//!    closes the PTY.
+//!    live` and `created_ms`. The socket is then verified again, now that a
+//!    core listens there.
+//! 2. In a PTY, first the gate ([`herdr_attach_command`]): it refuses
+//!    unless a socket that is not a symlink is at the pinned path, and runs
+//!    `server status` on it. Only when that answer names the Rescan's core
+//!    id and process, and an uptime that grew with the time between, does
+//!    the app send the line that runs `hc attach tN` in place of the gate,
+//!    on the same socket. A restart of that core after the gate is step 3's
+//!    to find. The client writes [`ATTACHED`] once the core accepted the
+//!    attach (herdr-core `attach.rs`): that is the proof it attached. A
+//!    client that exits before has failed, and the `error:` line it wrote
+//!    is the cause: nothing of the terminal's screen comes before.
+//! 3. `server status` on a second channel, after that proof, on the same
+//!    socket. A core id that differs says the core was reset. Another core
+//!    process (`pid`) says a core started after the Rescan read it, and so
+//!    does an uptime that grew less than the time that surely passed between
+//!    the two answers. Either closes the PTY. The core at the socket before
+//!    and after the client connected is the Rescan's, process and all.
 //!
 //! All three run with the login's own environment, less the variables that
-//! point Herdr at another core ([`herdr_attach_command`]): the PTY gets none
-//! of the host's saved variables. A shell can still select another socket
-//! with a terminal than without one (herdr-core `paths.rs`:
-//! `XDG_CONFIG_HOME`, `XDG_STATE_HOME`): the gate is what binds the client
-//! to the core the checks read.
+//! point Herdr at another core ([`herdr_attach_command`]), and the PTY gets
+//! none of the host's saved variables.
 //!
 //! Until step 3 is settled the PTY's output is held and nothing reaches the
 //! view; what the client wrote before [`ATTACHED`] (its questions to the
@@ -196,7 +200,7 @@ impl TmuxSessions {
         let connection = dial
             .connect(login, prompter, Arc::clone(&login.credentials), false)
             .await?;
-        let start = access.run_herdr(&login.host, &connection, &HerdrAction::Start);
+        let start = access.run_herdr(&login.host, &connection, &HerdrAction::Start, None);
         tokio::select! {
             biased;
             () = revoked => Err(ConnectError::HostDisabled.into()),
@@ -214,9 +218,14 @@ impl TmuxSessions {
         sink: impl OutputSink,
         access: &SshHosts,
     ) -> Result<Attached, HerdrError> {
+        // Every step is pinned to the one socket herdr-core would use,
+        // verified as this account's own: nothing else can answer there.
+        let (socket, _) = access.herdr_socket(&login.host, connection).await?;
         // Step 1. The host read the core before its answer arrived.
         let rescan = HerdrAction::Rescan(request.key.runtime_id.clone());
-        let HerdrReply::Rescan(rescan) = access.run_herdr(&login.host, connection, &rescan).await?
+        let HerdrReply::Rescan(rescan) = access
+            .run_herdr(&login.host, connection, &rescan, Some(&socket))
+            .await?
         else {
             return Err(HerdrError::CheckFailed(
                 "The reply of the Herdr command could not be read.".into(),
@@ -224,10 +233,22 @@ impl TmuxSessions {
         };
         let answered = Instant::now();
         let origin = judge_herdr(&request.key, witness, &rescan)?;
+        // The Rescan's core listens there now, and may have just started:
+        // the endpoint itself must be this account's socket. None there
+        // means that core stopped since.
+        match access.herdr_socket(&login.host, connection).await? {
+            (again, true) if again == socket => {}
+            (again, false) if again == socket => return Err(HerdrError::Restarted),
+            _ => {
+                return Err(HerdrError::CheckFailed(
+                    "The Herdr socket moved during the check.".into(),
+                ));
+            }
+        }
         // Step 2, with none of the host's saved variables, and through the
         // gate, which reads the core in the PTY's own environment after the
         // PTY was asked for.
-        let command = herdr_attach_command(&request.key.runtime_id)?;
+        let command = herdr_attach_command(&request.key.runtime_id, &socket)?;
         let slot = self.sessions.reserve()?;
         let options = SessionOptions {
             env: Vec::new(),
@@ -246,7 +267,7 @@ impl TmuxSessions {
         let check = || async {
             let asked = Instant::now();
             let reply = access
-                .run_herdr(&login.host, connection, &HerdrAction::Status)
+                .run_herdr(&login.host, connection, &HerdrAction::Status, Some(&socket))
                 .await;
             (asked, reply)
         };

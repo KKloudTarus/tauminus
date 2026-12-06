@@ -23,6 +23,25 @@ fn reads_the_configured_socket_and_rejects_a_config_herdr_would_ignore() {
     assert!(parse_config("socket = '/home/me/run/custom.sock'\nnotes = 'off'").is_err());
     assert!(parse_config("socket = 12").is_err());
     assert!(parse_config("notes_quiet = inf").is_err());
+    // Read as TOML, as herdr-core reads it: quoted and escaped keys, escapes
+    // in the value and a comment after it name the same setting.
+    for text in [
+        "\"socket\" = \"/tmp/herdr-a.sock\"",
+        "'socket' = '/tmp/herdr-a.sock'",
+        r#""so\u0063ket" = '/tmp/herdr-a.sock'"#,
+        r#"socket = "/tmp/herdr-\u0061.sock" # mine"#,
+    ] {
+        assert_eq!(
+            parse_config(text).unwrap(),
+            Some("/tmp/herdr-a.sock".into()),
+            "{text}"
+        );
+    }
+    // A key of a table is not the top-level socket.
+    assert_eq!(
+        parse_config("[machine]\nsocket = '/tmp/herdr-a.sock'").unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -679,6 +698,41 @@ async fn an_unverifiable_socket_or_parent_is_unavailable_and_never_opened() {
     denied.insert("/run/user/1000/herdr-core".into(), Metadata::Denied);
     reason(scan_with(denied, &conn, &env()).await);
     assert!(conn.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_explicit_action_is_pinned_only_to_this_accounts_own_socket() {
+    // Nothing there yet: a Rescan may start the core there.
+    assert_eq!(
+        pinned_socket(&Tree(tree()), &env()).await.unwrap(),
+        (SOCKET.to_owned(), false)
+    );
+    let mut owned = tree();
+    owned.insert(SOCKET.into(), socket(1000));
+    assert_eq!(
+        pinned_socket(&Tree(owned.clone()), &env()).await.unwrap(),
+        (SOCKET.to_owned(), true)
+    );
+    // A symlink could be retargeted after the check, another account's
+    // socket is not this core, and a shared parent lets another account
+    // swap the socket.
+    let mut link = tree();
+    link.insert(
+        SOCKET.into(),
+        Metadata::Present(RemoteMetadata {
+            kind: EntryKind::Link,
+            mode: Some(0o120_777),
+            owner: Some(1000),
+            len: None,
+        }),
+    );
+    let mut foreign = tree();
+    foreign.insert(SOCKET.into(), socket(1001));
+    let mut shared = owned.clone();
+    shared.insert("/run/user/1000/herdr-core".into(), dir(1000, 0o40_777));
+    for files in [link, foreign, shared] {
+        assert!(pinned_socket(&Tree(files), &env()).await.is_err());
+    }
 }
 
 #[tokio::test]

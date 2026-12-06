@@ -14,8 +14,9 @@ use super::*;
 use crate::fakes::{login, prompter};
 use crate::host_access::{LoginSource, SshHosts};
 use crate::ports::{
-    BoxFuture, ControlChannel, Credentials, ForwardHandle, ScriptOutcome, SftpPort, SshConnector,
-    TunnelError,
+    BoxFuture, ControlChannel, Credentials, Download, EntryKind, ForwardHandle, HostCopy,
+    RemoteEntry, RemoteMetadata, RemoteRead, RemoteWrite, ScriptOutcome, SftpError, SftpPort,
+    SshConnector, TransferJob, TransferProgress, TunnelError, Upload,
 };
 use crate::{Connections, LiveKey, SessionConfig};
 
@@ -106,6 +107,22 @@ impl Core {
 
 type Hook = Box<dyn FnOnce(&mut Core) + Send>;
 
+/// Where herdr-core listens for the login: `XDG_RUNTIME_DIR` is set.
+const SOCKET: &str = "/run/user/1000/herdr-core/default.sock";
+/// The command's word that pins it there.
+const PINNED: &str = "HC_SOCKET=/run/user/1000/herdr-core/default.sock";
+
+/// What SFTP finds at [`SOCKET`].
+#[derive(Debug, Clone, Copy)]
+enum Leaf {
+    /// The core's socket while it runs, and nothing while it is stopped.
+    Core,
+    /// A symlink, which could be retargeted after it was checked.
+    Link,
+    /// Another account's socket.
+    Foreign,
+}
+
 struct HostState {
     core: Core,
     /// Runs once, right after the Rescan answered.
@@ -116,6 +133,11 @@ struct HostState {
     pty_core: Option<Core>,
     /// Commands the app sent: the action word or `attach tN`.
     seen: Vec<String>,
+    /// Every command the app sent, whole: exec and PTY.
+    commands: Vec<String>,
+    leaf: Leaf,
+    /// What is at the socket once the Rescan answered, when it changes.
+    leaf_after_rescan: Option<Leaf>,
     /// The names of the saved variables each attach's PTY was given.
     pty_env: Vec<Vec<String>>,
     installed: bool,
@@ -147,6 +169,9 @@ impl Host {
             out.push_str(&block(status, &body));
             if let Some(hook) = state.after_rescan.take() {
                 hook(&mut state.core);
+            }
+            if let Some(leaf) = state.leaf_after_rescan.take() {
+                state.leaf = leaf;
             }
         }
         out
@@ -192,7 +217,14 @@ impl ControlChannel for ExecChannel {
 
     fn stream(self: Box<Self>) -> TerminalStream {
         let command = lock(&self.1).take().unwrap_or_default();
-        let text = self.0.answer(&script_words(&command));
+        self.0.state().commands.push(command.clone());
+        // The login's paths, which the socket is resolved from; else the
+        // fixed Herdr script.
+        let text = if command.contains("id -ru") {
+            "/home/u\0/run/user/1000\0\0\x001000\n".to_owned()
+        } else {
+            self.0.answer(&script_words(&command))
+        };
         let (to_app, events) = mpsc::channel(8);
         let (input, _inputs) = mpsc::channel(1);
         to_app
@@ -229,6 +261,9 @@ impl SshConnection for Host {
             // select another core, and which starts a stopped one.
             let gate = {
                 let mut state = self.state();
+                state
+                    .commands
+                    .push(options.command.clone().unwrap_or_default());
                 state
                     .pty_env
                     .push(options.env.iter().map(|v| v.name().to_owned()).collect());
@@ -321,7 +356,8 @@ impl SshConnection for Host {
     }
 
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
-        Box::pin(async { Err(ConnectError::Cancelled) })
+        let files = Files(self.clone());
+        Box::pin(async move { Ok(Arc::new(files) as Arc<dyn SftpPort>) })
     }
 
     fn is_open(&self) -> bool {
@@ -330,6 +366,108 @@ impl SshConnection for Host {
 
     fn closed(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
+    }
+}
+
+/// The host's files as SFTP shows them: the runtime folders, private to
+/// the user or root, and the socket.
+struct Files(Host);
+
+impl SftpPort for Files {
+    fn snapshot_metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, SftpError>> {
+        let entry = |kind, mode, owner| RemoteMetadata {
+            kind,
+            mode: Some(mode),
+            owner: Some(owner),
+            len: None,
+        };
+        let found = match path {
+            "/" | "/run" | "/run/user" => Some(entry(EntryKind::Dir, 0o40_755, 0)),
+            "/run/user/1000" | "/run/user/1000/herdr-core" => {
+                Some(entry(EntryKind::Dir, 0o40_700, 1000))
+            }
+            SOCKET => {
+                let state = self.0.state();
+                match state.leaf {
+                    Leaf::Core => state
+                        .core
+                        .running
+                        .then(|| entry(EntryKind::Other, 0o140_600, 1000)),
+                    Leaf::Link => Some(entry(EntryKind::Link, 0o120_777, 1000)),
+                    Leaf::Foreign => Some(entry(EntryKind::Other, 0o140_600, 1001)),
+                }
+            }
+            _ => None,
+        };
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, SftpError>> {
+        assert_eq!(path, ".");
+        Box::pin(async { Ok("/home/u".to_owned()) })
+    }
+
+    fn list<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>> {
+        unreachable!()
+    }
+    fn stat<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<RemoteEntry, SftpError>> {
+        unreachable!()
+    }
+    fn mkdir<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+        unreachable!()
+    }
+    fn remove_file<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+        unreachable!()
+    }
+    fn remove_dir<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+        unreachable!()
+    }
+    fn rename<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+        unreachable!()
+    }
+    fn chmod<'a>(&'a self, _: &'a str, _: u32) -> BoxFuture<'a, Result<(), SftpError>> {
+        unreachable!()
+    }
+    fn download<'a>(
+        &'a self,
+        _: &'a Download,
+        _: tokio::sync::watch::Sender<TransferProgress>,
+        _: tokio::sync::watch::Receiver<()>,
+    ) -> BoxFuture<'a, Result<u64, SftpError>> {
+        unreachable!()
+    }
+    fn upload<'a>(
+        &'a self,
+        _: &'a Upload,
+        _: tokio::sync::watch::Sender<TransferProgress>,
+        _: tokio::sync::watch::Receiver<()>,
+    ) -> BoxFuture<'a, Result<u64, SftpError>> {
+        unreachable!()
+    }
+    fn resume_plan<'a>(
+        &'a self,
+        _: &'a TransferJob,
+    ) -> BoxFuture<'a, Result<tauminus_domain::Start, SftpError>> {
+        unreachable!()
+    }
+    fn open_read<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<dyn RemoteRead>, SftpError>> {
+        unreachable!()
+    }
+    fn open_write<'a>(
+        &'a self,
+        _: &'a HostCopy,
+        _: &'a RemoteEntry,
+    ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>> {
+        unreachable!()
+    }
+    fn discard<'a>(&'a self, _: &'a TransferJob) -> BoxFuture<'a, Result<(), SftpError>> {
+        unreachable!()
     }
 }
 
@@ -398,6 +536,9 @@ fn rig(core: Core) -> Rig {
         after_gate: None,
         pty_core: None,
         seen: Vec::new(),
+        commands: Vec::new(),
+        leaf: Leaf::Core,
+        leaf_after_rescan: None,
         pty_env: Vec::new(),
         installed: true,
     })));
@@ -498,6 +639,13 @@ async fn a_verified_terminal_attaches_after_the_three_steps_and_shows_its_screen
     assert_eq!(rig.seen(), ["rescan", "attach t1", "status"]);
     // The PTY selects its core as the checks did: no saved variables.
     assert_eq!(rig.host.state().pty_env, [Vec::<String>::new()]);
+    // The socket was resolved before the Rescan and verified again after
+    // it, and every Herdr command is pinned to it.
+    let commands = rig.host.state().commands.clone();
+    let (probes, herdr): (Vec<_>, Vec<_>) = commands.iter().partition(|c| c.contains("id -ru"));
+    assert_eq!(probes.len(), 2, "{commands:?}");
+    assert_eq!(herdr.len(), 3, "{commands:?}");
+    assert!(herdr.iter().all(|c| c.contains(PINNED)), "{commands:?}");
     // What the client drew from its proof on reaches the view; its
     // questions to the display before it do not.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -510,6 +658,36 @@ async fn a_verified_terminal_attaches_after_the_three_steps_and_shows_its_screen
     ));
     assert_eq!(rig.seen().len(), 3);
     assert_eq!(rig.starts(), 0);
+}
+
+#[tokio::test]
+async fn a_socket_that_is_a_symlink_or_another_accounts_runs_no_herdr_command() {
+    for leaf in [Leaf::Link, Leaf::Foreign] {
+        let rig = rig(Core::live());
+        rig.host.state().leaf = leaf;
+        let key = rig.key("core-1", "t1");
+        let error = rig.attach(&key, Some(1_700_000_000_123)).await.unwrap_err();
+        assert!(
+            matches!(&error, HerdrError::CheckFailed(m) if m.contains("socket")),
+            "{leaf:?}: {error}"
+        );
+        assert!(rig.seen().is_empty(), "{leaf:?}: {:?}", rig.seen());
+        assert_eq!(rig.starts(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_socket_swapped_for_a_symlink_after_the_rescan_opens_no_client() {
+    let rig = rig(Core::live());
+    rig.host.state().leaf_after_rescan = Some(Leaf::Link);
+    let key = rig.key("core-1", "t1");
+    let error = rig.attach(&key, Some(1_700_000_000_123)).await.unwrap_err();
+    assert!(
+        matches!(&error, HerdrError::CheckFailed(m) if m.contains("socket")),
+        "{error}"
+    );
+    assert_eq!(rig.seen(), ["rescan"], "no client was opened");
+    assert_eq!(rig.host.state().pty_env, Vec::<Vec<String>>::new());
 }
 
 #[tokio::test]
@@ -556,10 +734,10 @@ async fn a_key_that_no_longer_holds_attaches_nothing() {
 }
 
 #[tokio::test]
-async fn a_core_that_exits_after_the_rescan_is_caught_by_the_gate_before_any_client() {
+async fn a_core_that_exits_after_the_rescan_is_caught_before_any_client() {
     let rig = rig(Core::live());
-    // The core exits after the Rescan answered; the gate's own status
-    // starts another, with another process.
+    // The core exits after the Rescan answered: its socket is gone when it
+    // is verified again, before any PTY.
     rig.host.state().after_rescan = Some(Box::new(|core: &mut Core| {
         core.running = false;
     }));
@@ -571,7 +749,8 @@ async fn a_core_that_exits_after_the_rescan_is_caught_by_the_gate_before_any_cli
         .unwrap_err();
     assert!(matches!(error, HerdrError::Restarted), "{error}");
     assert_eq!(rig.seen(), ["rescan"], "no client ran");
-    assert_eq!(rig.starts(), 1, "exactly one start, from the gate");
+    assert_eq!(rig.host.state().pty_env, Vec::<Vec<String>>::new());
+    assert_eq!(rig.starts(), 0, "nothing started another core");
     assert!(!rig.tmuxes.is_open(&key));
     assert!(sink.bytes().is_empty(), "nothing reaches the view");
 }

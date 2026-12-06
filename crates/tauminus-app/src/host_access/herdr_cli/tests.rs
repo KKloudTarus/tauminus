@@ -124,13 +124,27 @@ fn a_terminal_the_core_does_not_have_is_read_with_the_core() {
 
 #[test]
 fn a_rescan_needs_a_terminal_address() {
-    assert!(herdr_command(&t1()).is_ok());
+    assert!(herdr_command(&t1(), None).is_ok());
     let t1b = HerdrAction::Rescan(RuntimeId::parse("t1b").unwrap());
-    assert!(herdr_command(&t1b).is_ok());
+    assert!(herdr_command(&t1b, None).is_ok());
     for bad in ["$3", "t0", "t1;x", "t1a"] {
         let action = HerdrAction::Rescan(RuntimeId::parse(bad).unwrap());
-        assert!(herdr_command(&action).is_err(), "{bad}");
+        assert!(herdr_command(&action, None).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_pinned_command_sets_the_socket_and_an_unpinned_one_removes_it() {
+    let pinned = herdr_command(&t1(), Some("/run/user/1000/herdr-core/default.sock")).unwrap();
+    assert!(
+        pinned.contains("'HC_SOCKET=/run/user/1000/herdr-core/default.sock'"),
+        "{pinned}"
+    );
+    assert!(!pinned.contains("'-u' 'HC_SOCKET'"), "{pinned}");
+    assert!(pinned.contains("'-u' 'HC_SESSION'"), "{pinned}");
+    let start = herdr_command(&HerdrAction::Start, None).unwrap();
+    assert!(start.contains("'-u' 'HC_SOCKET'"), "{start}");
+    assert!(!start.contains("HC_SOCKET="), "{start}");
 }
 
 #[test]
@@ -232,13 +246,19 @@ fn output_that_is_not_exactly_framed_describes_nothing() {
 
 #[test]
 fn the_attach_command_takes_only_a_terminal_address() {
-    let command = herdr_attach_command(&RuntimeId::parse("t12").unwrap()).unwrap();
+    let socket = "/run/user/1000/herdr-core/default.sock";
+    let command = herdr_attach_command(&RuntimeId::parse("t12").unwrap(), socket).unwrap();
     assert!(command.contains("attach"), "{command}");
     assert!(command.contains("t12"), "{command}");
-    assert!(command.contains("'-u' 'HC_SOCKET'"), "{command}");
+    assert!(
+        command.contains(&format!("'HC_SOCKET={socket}'")),
+        "{command}"
+    );
+    assert!(!command.contains("'-u' 'HC_SOCKET'"), "{command}");
+    assert!(command.contains("'-u' 'HC_SESSION'"), "{command}");
     for bad in ["$3", "t0", "t", "t1a"] {
         let id = RuntimeId::parse(bad).unwrap();
-        assert!(herdr_attach_command(&id).is_err(), "{bad}");
+        assert!(herdr_attach_command(&id, socket).is_err(), "{bad}");
     }
 }
 
@@ -406,15 +426,15 @@ esac"#,
     }
 
     /// A fake `herdr-core` that logs each call with the socket it was
-    /// pinned to, and runs `on_status` as it answers `server status`.
-    fn gate_core(dir: &std::path::Path, log: &std::path::Path, on_status: &str) {
+    /// pinned to.
+    fn gate_core(dir: &std::path::Path, log: &std::path::Path) {
         fake(
             dir,
             "herdr-core",
             &format!(
                 r#"echo "$* $HC_SOCKET" >> {log}
 case "$*" in
-  "--json server status") {on_status} printf '%s\n' '{STATUS}' ;;
+  "--json server status") printf '%s\n' '{STATUS}' ;;
   "attach t1") echo attached ;;
   *) exit 3 ;;
 esac"#,
@@ -423,11 +443,16 @@ esac"#,
         );
     }
 
-    /// Runs the attach's PTY command with `line` as its input, without a
-    /// terminal, as the inner `sh -c` would.
-    async fn run_attach(dir: &std::path::Path, line: &[u8]) -> Vec<u8> {
+    /// Runs the attach's PTY command pinned to `socket`, with `line` as its
+    /// input, without a terminal, as the inner `sh -c` would.
+    async fn run_attach(
+        dir: &std::path::Path,
+        socket: Option<&std::path::Path>,
+        line: &[u8],
+    ) -> Vec<u8> {
         use tokio::io::AsyncWriteExt as _;
-        let mut child = tokio::process::Command::new("sh")
+        let mut command = tokio::process::Command::new("sh");
+        command
             .args(["-c", ATTACH_SCRIPT, "sh", "t1"])
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
             .envs(homes(dir))
@@ -435,9 +460,11 @@ esac"#,
             .env_remove("HC_SESSION")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(std::process::Stdio::piped());
+        if let Some(socket) = socket {
+            command.env("HC_SOCKET", socket);
+        }
+        let mut child = command.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(line).await.unwrap();
         drop(stdin);
@@ -452,54 +479,44 @@ esac"#,
     async fn the_attach_runs_the_client_only_once_the_gate_is_let_through() {
         let dir = folder("gate");
         let log = dir.join("log");
-        gate_core(&dir, &log, "");
+        gate_core(&dir, &log);
         let socket = dir.join("run/herdr-core/default.sock");
         let _core = listen(&socket);
-        let out = run_attach(&dir, GATE_GO).await;
+        let out = run_attach(&dir, Some(&socket), GATE_GO).await;
         let Some(Ok((status, end))) = read_gate(&out) else {
             panic!("a gate in {:?}", String::from_utf8_lossy(&out));
         };
         assert_eq!(status.pid, 4242);
         assert_eq!(&out[end..], b"attached\n");
-        // Both on the socket herdr-core would pick.
-        let socket = socket.display();
+        // Both on the pinned socket.
+        let shown = socket.display();
         assert_eq!(
             logged(&log),
-            format!("--json server status {socket}\nattach t1 {socket}\n")
+            format!("--json server status {shown}\nattach t1 {shown}\n")
         );
         // The frame starts on a line of its own, after a banner the login
         // printed without a newline.
-        let shown = [b"Welcome to db".as_slice(), &out].concat();
-        assert!(matches!(read_gate(&shown), Some(Ok((s, _))) if s.pid == 4242));
+        let banner = [b"Welcome to db".as_slice(), &out].concat();
+        assert!(matches!(read_gate(&banner), Some(Ok((s, _))) if s.pid == 4242));
         // Any other line, or none, runs no client.
         for line in [b"no\n".as_slice(), b""] {
             std::fs::write(&log, "").unwrap();
-            let out = run_attach(&dir, line).await;
+            let out = run_attach(&dir, Some(&socket), line).await;
             assert!(matches!(read_gate(&out), Some(Ok((_, end))) if end == out.len()));
-            assert_eq!(logged(&log), format!("--json server status {socket}\n"));
+            assert_eq!(logged(&log), format!("--json server status {shown}\n"));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
-    async fn the_client_keeps_the_socket_the_gate_read_when_the_config_changes_between() {
+    async fn the_gate_and_the_client_keep_the_pinned_socket_whatever_the_config_says() {
         let dir = folder("pin");
         let log = dir.join("log");
         let (a, b) = (dir.join("a.sock"), dir.join("b.sock"));
         let (_a, _b) = (listen(&a), listen(&b));
-        let config = dir.join("config/herdr-core/config.toml");
-        // The config moves to core B right after the gate read core A.
-        gate_core(
-            &dir,
-            &log,
-            &format!(
-                r#"printf 'socket = "%s"\n' '{}' > '{}';"#,
-                b.display(),
-                config.display()
-            ),
-        );
-        write_config(&dir, &format!("socket = \"{}\"\n", a.display()));
-        let out = run_attach(&dir, GATE_GO).await;
+        gate_core(&dir, &log);
+        write_config(&dir, &format!("socket = \"{}\"\n", b.display()));
+        let out = run_attach(&dir, Some(&a), GATE_GO).await;
         assert!(
             out.ends_with(b"attached\n"),
             "{}",
@@ -509,79 +526,35 @@ esac"#,
         assert_eq!(
             logged(&log),
             format!("--json server status {a}\nattach t1 {a}\n"),
-            "the client went where the gate looked"
-        );
-        // The next attach reads the config as it is now, for both.
-        std::fs::write(&log, "").unwrap();
-        run_attach(&dir, GATE_GO).await;
-        let b = b.display();
-        assert_eq!(
-            logged(&log),
-            format!("--json server status {b}\nattach t1 {b}\n")
+            "the client went where the app verified"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
-    async fn a_socket_in_the_config_is_read_as_herdr_core_reads_it() {
-        let dir = folder("config");
-        let log = dir.join("log");
-        gate_core(&dir, &log, "");
-        let mine = dir.join("mine.sock");
-        let default = dir.join("run/herdr-core/default.sock");
-        let (_mine, _default) = (listen(&mine), listen(&default));
-        let cases = [
-            (format!("socket = '{}' # mine\n", mine.display()), &mine),
-            (format!("  socket=\"{}\"\r\n", mine.display()), &mine),
-            // A key of a table is not the top-level socket.
-            (
-                format!("[machine]\nsocket = \"{}\"\n", mine.display()),
-                &default,
-            ),
-            ("timeout = 30\n".to_owned(), &default),
-        ];
-        for (text, socket) in cases {
-            write_config(&dir, &text);
-            std::fs::write(&log, "").unwrap();
-            let out = run_attach(&dir, GATE_GO).await;
-            assert!(out.ends_with(b"attached\n"), "{text:?}");
-            let socket = socket.display();
-            assert_eq!(
-                logged(&log),
-                format!("--json server status {socket}\nattach t1 {socket}\n"),
-                "{text:?}"
-            );
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_socket_the_gate_cannot_read_or_find_refuses_and_runs_no_herdr_command() {
+    async fn a_pinned_socket_that_is_missing_or_a_symlink_refuses_and_runs_no_herdr_command() {
         let dir = folder("refuse");
         let log = dir.join("log");
-        gate_core(&dir, &log, "");
-        let unplain = "the socket in the Herdr config is not a plain string";
-        let absent = "no Herdr core listens at its socket";
-        let cases = [
-            (r#"socket = "a\"b""#.to_owned(), unplain),
-            (r#"socket = """/x.sock""""#.to_owned(), unplain),
-            ("\"socket\" = \"/x.sock\"".to_owned(), unplain),
-            (
-                format!("socket = \"{}\"", dir.join("none.sock").display()),
-                absent,
-            ),
-            // No config, and no core at the default socket.
-            (String::new(), absent),
-        ];
-        for (text, message) in cases {
-            write_config(&dir, &text);
-            let out = run_attach(&dir, GATE_GO).await;
+        gate_core(&dir, &log);
+        let real = dir.join("run/herdr-core/default.sock");
+        let _core = listen(&real);
+        // A symlink could be retargeted between the gate and the client.
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let file = dir.join("file.sock");
+        std::fs::write(&file, "").unwrap();
+        let none = dir.join("none.sock");
+        for socket in [None, Some(&none), Some(&link), Some(&file)] {
+            let out = run_attach(&dir, socket.map(std::path::PathBuf::as_path), GATE_GO).await;
             assert!(
-                matches!(read_gate(&out), Some(Err(HerdrError::Refused(m))) if m == message),
-                "{text:?}: {:?}",
+                matches!(
+                    read_gate(&out),
+                    Some(Err(HerdrError::Refused(m))) if m == "no Herdr core listens at its socket"
+                ),
+                "{socket:?}: {:?}",
                 String::from_utf8_lossy(&out)
             );
-            assert_eq!(logged(&log), "", "{text:?}: no Herdr command ran");
+            assert_eq!(logged(&log), "", "{socket:?}: no Herdr command ran");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

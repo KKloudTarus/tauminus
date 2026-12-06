@@ -96,7 +96,9 @@ and a Herdr session named otherwise are not listed, and the Rescan result says
 so once per host. Each tmux and Herdr call clears `TMUX`, `TMUX_PANE`,
 `HC_SESSION`, `HC_SOCKET` and `HC_TERMINAL_ID` in its environment, because a set
 `TMUX` or `HC_SOCKET` redirects the command to another server, which matters
-when the app was started from inside a tmux pane (This computer).
+when the app was started from inside a tmux pane (This computer). The Herdr
+calls of an attach then set `HC_SOCKET` to the default socket the app
+resolved and verified itself ("As built" below).
 
 `RuntimeInstance` is opaque outside `tauminus-runtime`. The UI compares two
 instances for equality and prints them only in Session info.
@@ -500,20 +502,23 @@ shows no kind when no source gives one.
     reporting on (`ESC[?1004h`), which herdr-core writes after the core
     accepted `terminal.attach`. A client that exits before then fails step 2
     with its `error:` line, or with a generic cause when it wrote none. The PTY
-    gets none of the host's saved environment variables. A shell can still
-    export another `XDG_CONFIG_HOME` or `XDG_STATE_HOME` when it has a
-    terminal, and those choose the socket, so the PTY runs a gate before the
-    client. In the PTY's own environment it works out the socket once, as
-    herdr-core's `paths.rs` does (the config's `socket`, else `default.sock`
-    in the runtime or state folder), and pins it in `HC_SOCKET`, which comes
-    before the config. It runs `hc server status --json` on that socket,
-    prints the answer framed on a fresh line, then waits for one line. The
-    app sends `attach` only when that answer names the Rescan's core id and
-    process, with an uptime that grew with the time between, and the client
-    then runs on the same pinned socket, so a config that changes meanwhile
-    cannot move it. Another core id fails step 2 and runs no client. A config
-    `socket` the gate cannot read plainly, or no socket file there, refuses at
-    once and starts no core. Step 3
+    gets none of the host's saved environment variables. Before the Rescan
+    the app reads over SFTP where herdr-core would listen for the login, as
+    discovery does: `paths.rs` (the config's `socket`, read as TOML, else
+    `default.sock` in the runtime or state folder). The socket's parents
+    must be ones only the account or root can change, and the socket itself
+    the account's own, never a symlink, or nothing yet. Every step is pinned
+    to it with `HC_SOCKET`, which comes before the config, so a shell's
+    exports or a config that changes meanwhile cannot move any of them, and
+    nothing else can be put behind the path. After the Rescan the socket is
+    verified again: none there means the Rescan's core stopped (Restarted).
+    The PTY then runs a gate before the client: it refuses at once, starting
+    no core, unless a socket that is not a symlink is at the pinned path,
+    runs `hc server status --json` there, prints the answer framed on a
+    fresh line, then waits for one line. The app sends `attach` only when
+    that answer names the Rescan's core id and process, with an uptime that
+    grew with the time between. Another core id fails step 2 and runs no
+    client. Step 3, on the same socket,
     finds a restart by the core's process id, and by an uptime that grew less
     than the time surely passed between the Rescan's answer and step 3's
     question. An answer slow to arrive is not taken for a restart. A client

@@ -98,6 +98,26 @@ async fn scan(
     })
 }
 
+/// The socket an explicit Herdr action is pinned to with `HC_SOCKET`,
+/// resolved as herdr-core resolves it (the config read with TOML
+/// semantics), and whether a socket listens there. Each parent must be one
+/// only this user or root can change, so nothing can be swapped in behind
+/// the path, and the leaf (by lstat, so never a symlink) a socket owned by
+/// this user, or nothing yet.
+pub(super) async fn pinned_socket(
+    sftp: &dyn SftpPort,
+    env: &SnapshotEnv,
+) -> Result<(String, bool), ExecError> {
+    let socket = socket_path(sftp, env).await?;
+    match endpoint_metadata(sftp, &socket, env.uid).await? {
+        None => Ok((socket, false)),
+        Some(entry) if owned_socket(&entry, env.uid) => Ok((socket, true)),
+        Some(_) => Err(unavailable(
+            "the Herdr endpoint is not a socket owned by this user",
+        )),
+    }
+}
+
 async fn socket_path(sftp: &dyn SftpPort, env: &SnapshotEnv) -> Result<String, ExecError> {
     let config_path = format!(
         "{}/herdr-core/config.toml",

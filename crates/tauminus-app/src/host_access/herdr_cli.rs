@@ -38,9 +38,10 @@ use tauminus_domain::{RuntimeId, RuntimeInstance, shown_text};
 use crate::host_links::HERDR_SPACE_LABEL;
 use crate::tmux::herdr::HerdrError;
 
+use super::herdr_scan::pinned_socket;
 use super::{
     Arc, ExecError, ExecOutput, ExecRequest, HostId, OpenClass, SshConnection, SshHosts,
-    remote_command, run_command,
+    remote_command, run_command, snapshot_env,
 };
 
 /// The fixed script. `$1` is the action: `rescan` (status, then `get` of the
@@ -60,37 +61,23 @@ pub(crate) const SCRIPT: &str = concat!(
 /// then `attach tN` in place of the shell. A host with neither binary says
 /// so and exits 127.
 ///
-/// The gate binds the attach to the core the Rescan read. With echo and
-/// newline translation off, in the PTY's own environment, it works out once
-/// the socket herdr-core v0.1.22 would use (`paths.rs`): the `socket` of
-/// `$XDG_CONFIG_HOME/herdr-core/config.toml`, else `default.sock` in
-/// `$XDG_RUNTIME_DIR/herdr-core`, `/run/user/<uid>/herdr-core` or the state
-/// folder (`HC_SESSION` and `HC_SOCKET` are removed). It pins that socket
-/// in `HC_SOCKET`, which comes before the config, so `server status` and
-/// the client read the same endpoint however the config changes between
-/// them. A `socket` it cannot read plainly, or no socket file there, refuses
-/// at once and starts no core. It prints the status framed as `#gate <exit
-/// status> <bytes>` on a fresh line, after whatever the login printed, then
-/// waits for one line: only `attach` runs the client, which the app sends
-/// once that answer names the Rescan's core and process. Anything else, or
-/// the PTY closing, attaches nothing.
+/// The gate binds the attach to the core the Rescan read. The app pins
+/// the socket in `HC_SOCKET`, which herdr-core reads before its config: the
+/// one it resolved and verified over SFTP for the Rescan, so the gate, the
+/// client and the check after it all reach one endpoint. With echo and
+/// newline translation off, the gate refuses at once, starting no core,
+/// unless a socket that is not a symlink is there. It prints `server
+/// status` framed as `#gate <exit status> <bytes>` on a fresh line, after
+/// whatever the login printed, then waits for one line: only `attach` runs
+/// the client, which the app sends once that answer names the Rescan's core
+/// and process. Anything else, or the PTY closing, attaches nothing.
 const ATTACH_SCRIPT: &str = concat!(
     r#"c=; if command -v herdr-core >/dev/null 2>&1; then c=herdr-core; "#,
     r#"elif command -v hc >/dev/null 2>&1; then case $(hc --version 2>/dev/null) in "hc "[0-9]*.[0-9]*.[0-9]*) c=hc;; esac; fi; "#,
     r#"if [ -z "$c" ]; then printf 'error: Herdr is not installed on this host.\r\n'; exit 127; fi; "#,
     r#"t=$(stty -g 2>/dev/null); stty -echo -onlcr 2>/dev/null; "#,
     r#"no() { m="error: $1"; printf '\n#gate 1 %s\n%s\n' "$(( $(printf %s "$m" | LC_ALL=C wc -c) ))" "$m"; exit 3; }; "#,
-    r#"h=${HOME:-/}; h=${h%/}; st=${XDG_STATE_HOME:-$h/.local/state}/herdr-core/default; "#,
-    r#"cf=${XDG_CONFIG_HOME:-$h/.config}/herdr-core/config.toml; k=; "#,
-    r##"if [ -f "$cf" ]; then k=$(awk '/^[ \t]*\[/ { exit } { l = $0; sub(/^[ \t]+/, "", l) } "##,
-    r##"l ~ /^["\047]?socket["\047]?[ \t]*[=.]/ { "##,
-    r##"if (l ~ /^socket[ \t]*=[ \t]*"[^"\\]*"[ \t\r]*(#.*)?$/) { sub(/^socket[ \t]*=[ \t]*"/, "", l); sub(/".*$/, "", l) } "##,
-    r##"else if (l ~ /^socket[ \t]*=[ \t]*\047[^\047]*\047[ \t\r]*(#.*)?$/) { sub(/^socket[ \t]*=[ \t]*\047/, "", l); sub(/\047.*$/, "", l) } "##,
-    r##"else l = ""; print "socket " l; exit }' "$cf") || no "the Herdr config could not be read"; fi; "##,
-    r#"case $k in "") if [ -n "$XDG_RUNTIME_DIR" ]; then r=$XDG_RUNTIME_DIR/herdr-core; "#,
-    r#"elif [ -d "/run/user/$(id -u)" ]; then r=/run/user/$(id -u)/herdr-core; else r=$st; fi; k=$r/default.sock;; "#,
-    r#""socket "?*) k=${k#socket };; *) no "the socket in the Herdr config is not a plain string";; esac; "#,
-    r#"[ -S "$k" ] || no "no Herdr core listens at its socket"; HC_SOCKET=$k; export HC_SOCKET; "#,
+    r#"k=${HC_SOCKET-}; { [ -n "$k" ] && [ -S "$k" ] && [ ! -L "$k" ]; } || no "no Herdr core listens at its socket"; "#,
     r#"o=$(LC_ALL=C "$c" --json server status 2>&1); s=$?; n=$(printf %s "$o" | LC_ALL=C wc -c); "#,
     r#"printf '\n#gate %s %s\n%s\n' "$s" "$((n))" "$o"; "#,
     r#"IFS= read -r go; if [ -n "$t" ]; then stty "$t" 2>/dev/null; fi; "#,
@@ -227,8 +214,9 @@ impl SshHosts {
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
         action: &HerdrAction,
+        socket: Option<&str>,
     ) -> Result<HerdrReply, HerdrError> {
-        let command = herdr_command(action).map_err(|e| exec_failure(&e))?;
+        let command = herdr_command(action, socket).map_err(|e| exec_failure(&e))?;
         let channels = self.exec_channels(host, connection);
         let output = tokio::time::timeout(
             ACTION_TIMEOUT,
@@ -246,6 +234,36 @@ impl SshHosts {
         .map_err(|e| exec_failure(&e))?;
         parse(action, &output)
     }
+
+    /// The socket an attach is pinned to, and whether a socket listens
+    /// there: where herdr-core would listen for this login, read over SFTP
+    /// as the background snapshot reads it. Its parents must be ones only
+    /// this account or root can change, and the leaf a socket of this
+    /// account, never a symlink, or nothing yet: no other core can be put
+    /// behind the path between the steps.
+    ///
+    /// # Errors
+    /// [`HerdrError::CheckFailed`] when it cannot be read or verified.
+    pub(crate) async fn herdr_socket(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+    ) -> Result<(String, bool), HerdrError> {
+        let read = async {
+            let channels = self.exec_channels(host, connection);
+            let (sftp, env) = snapshot_env(&channels, connection).await?;
+            pinned_socket(sftp.as_ref(), &env).await
+        };
+        tokio::time::timeout(ACTION_TIMEOUT, read)
+            .await
+            .unwrap_or(Err(ExecError::TimedOut))
+            .map_err(|e| match e {
+                ExecError::Unreachable(_) | ExecError::Spawn(_) => HerdrError::CheckFailed(
+                    "The Herdr socket could not be verified as this account's own.".into(),
+                ),
+                other => exec_failure(&other),
+            })
+    }
 }
 
 /// What an action answered.
@@ -257,7 +275,10 @@ pub(crate) enum HerdrReply {
 
 /// The exec command of `action`. A Rescan's terminal is `t` and digits,
 /// checked here, so it needs no quoting.
-pub(crate) fn herdr_command(action: &HerdrAction) -> Result<String, ExecError> {
+pub(crate) fn herdr_command(
+    action: &HerdrAction,
+    socket: Option<&str>,
+) -> Result<String, ExecError> {
     if let HerdrAction::Rescan(id) = action
         && !terminal_id(id.as_str())
     {
@@ -267,14 +288,27 @@ pub(crate) fn herdr_command(action: &HerdrAction) -> Result<String, ExecError> {
     argv.extend(action.words());
     let mut request = ExecRequest::new(argv);
     request.env = vec![("LC_ALL".into(), "C".into())];
-    request.env_remove = ENV_REMOVE.map(str::to_owned).to_vec();
+    request.env_remove = env_remove(socket.is_some());
+    if let Some(socket) = socket {
+        request.env.push(("HC_SOCKET".into(), socket.to_owned()));
+    }
     remote_command(&request)
+}
+
+/// [`ENV_REMOVE`], but for `HC_SOCKET` when the command sets it itself.
+fn env_remove(pinned: bool) -> Vec<String> {
+    ENV_REMOVE
+        .iter()
+        .filter(|name| !(pinned && **name == "HC_SOCKET"))
+        .map(|name| (*name).to_owned())
+        .collect()
 }
 
 /// The PTY command that attaches terminal `id`. The id is `t`, digits and
 /// lowercase consonants, checked here again, so it needs no quoting; the
-/// user's locale stays, for the screen the client draws.
-pub(crate) fn herdr_attach_command(id: &RuntimeId) -> Result<String, HerdrError> {
+/// user's locale stays, for the screen the client draws. `socket` is the
+/// one [`SshHosts::herdr_socket`] verified.
+pub(crate) fn herdr_attach_command(id: &RuntimeId, socket: &str) -> Result<String, HerdrError> {
     if !terminal_id(id.as_str()) {
         return Err(HerdrError::CheckFailed(
             "The session id is not a Herdr terminal address.".into(),
@@ -285,7 +319,8 @@ pub(crate) fn herdr_attach_command(id: &RuntimeId) -> Result<String, HerdrError>
             .map(str::to_owned)
             .to_vec(),
     );
-    request.env_remove = ENV_REMOVE.map(str::to_owned).to_vec();
+    request.env = vec![("HC_SOCKET".into(), socket.to_owned())];
+    request.env_remove = env_remove(true);
     remote_command(&request).map_err(|e| exec_failure(&e))
 }
 
