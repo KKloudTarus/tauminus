@@ -10,8 +10,14 @@
 //! 1. Rescan: `server status` and `get tN` in one call. The key is judged
 //!    against that answer: the core id first, then the address, `state:
 //!    live` and `created_ms`.
-//! 2. `hc attach tN` in a PTY. The client writes [`ATTACHED`] once the core
-//!    accepted the attach (herdr-core `attach.rs`): that is the proof it
+//! 2. In a PTY, first the gate: `server status` in the PTY's own
+//!    environment, which selects the socket the client will use. Only when
+//!    that answer names the Rescan's core id and process, and an uptime that
+//!    grew with the time between, does the app send the line that runs
+//!    `hc attach tN` in place of the gate ([`herdr_attach_command`]). So the
+//!    client reaches the very core the checks read, whatever its shell
+//!    exports when it has a terminal. The client writes [`ATTACHED`] once the
+//!    core accepted the attach (herdr-core `attach.rs`): that is the proof it
 //!    attached. A client that exits before has failed, and the `error:` line
 //!    it wrote is the cause: nothing of the terminal's screen comes before.
 //! 3. `server status` on a second channel, after that proof. A core id that
@@ -22,8 +28,10 @@
 //!
 //! All three run with the login's own environment, less the variables that
 //! point Herdr at another core ([`herdr_attach_command`]): the PTY gets none
-//! of the host's saved variables, which could select another core than the
-//! checks read (herdr-core `paths.rs`: `XDG_CONFIG_HOME`, `XDG_STATE_HOME`).
+//! of the host's saved variables. A shell can still select another socket
+//! with a terminal than without one (herdr-core `paths.rs`:
+//! `XDG_CONFIG_HOME`, `XDG_STATE_HOME`): the gate is what binds the client
+//! to the core the checks read.
 //!
 //! Until step 3 is settled the PTY's output is held and nothing reaches the
 //! view; what the client wrote before [`ATTACHED`] (its questions to the
@@ -39,7 +47,9 @@ use tokio::time::Instant;
 
 use super::attach::{AttachRequest, Attached, AttachedHow, HerdrOrigin, Slot};
 use super::*;
-use crate::host_access::{HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command};
+use crate::host_access::{
+    GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command, read_gate,
+};
 use crate::ports::SshConnection;
 
 /// Why a Herdr session on the host is not the one the key names.
@@ -212,8 +222,9 @@ impl TmuxSessions {
         };
         let answered = Instant::now();
         let origin = judge_herdr(&request.key, witness, &rescan)?;
-        // Step 2, with the environment the checks have: none of the host's
-        // saved variables, which could point Herdr at another core.
+        // Step 2, with none of the host's saved variables, and through the
+        // gate, which reads the core in the PTY's own environment after the
+        // PTY was asked for.
         let command = herdr_attach_command(&request.key.runtime_id)?;
         let slot = self.sessions.reserve()?;
         let options = SessionOptions {
@@ -223,6 +234,7 @@ impl TmuxSessions {
             shell: None,
             ..login.target.session.clone()
         };
+        let opened = Instant::now();
         let stream = tokio::time::timeout(ANSWER, connection.open_shell(request.size, &options))
             .await
             .map_err(|_| step2("The host did not answer."))?
@@ -236,7 +248,7 @@ impl TmuxSessions {
                 .await;
             (asked, reply)
         };
-        let stream = confirm_herdr(stream, check, answered, &rescan.status).await?;
+        let stream = confirm_herdr(stream, opened, check, answered, &rescan.status).await?;
         let session = self.sessions.attach(
             slot,
             stream,
@@ -319,19 +331,22 @@ fn hold(held: &mut Vec<u8>, bytes: &[u8]) -> Result<(), HerdrError> {
     Ok(())
 }
 
-/// Holds the client's output until it wrote [`ATTACHED`] and step 3 says the
-/// core is the one the Rescan read. Confirmed, what the client wrote from
-/// [`ATTACHED`] on goes on in order; failed, the PTY closes and nothing is
-/// shown. `rescan_answered` is when the Rescan's answer arrived: the host
-/// read that core before it, and reads step 3's after `check` asks, so a core
+/// Lets the client run only through the gate, then holds its output until
+/// it wrote [`ATTACHED`] and step 3 says the core is the one the Rescan
+/// read. Confirmed, what the client wrote from [`ATTACHED`] on goes on in
+/// order; failed, the PTY closes and nothing is shown. `rescan_answered` is
+/// when the Rescan's answer arrived: the host read that core before it, and
+/// reads the gate's after `opened` and step 3's after `check` asks, so a core
 /// that ran all along aged at least the time between.
 ///
 /// # Errors
-/// Step 2 for a client that ended or never attached, with the `error:` line
-/// it wrote; step 3 for a check that failed or a client that ended during
-/// it, [`HerdrError::Reset`] and [`HerdrError::Restarted`].
+/// Step 2 for a gate that reached another core or could not be read, and
+/// for a client that ended or never attached, with the `error:` line it
+/// wrote; step 3 for a check that failed or a client that ended during it;
+/// [`HerdrError::Reset`] and [`HerdrError::Restarted`].
 pub(super) async fn confirm_herdr<F>(
     stream: TerminalStream,
+    opened: Instant,
     check: impl FnOnce() -> F,
     rescan_answered: Instant,
     rescanned: &HerdrStatus,
@@ -346,20 +361,22 @@ where
     } = stream;
     let mut guard = attach::Unconfirmed(Some(terminator));
     let mut held: Vec<u8> = Vec::new();
+    // Step 2, the gate: the core the PTY's environment selects.
+    let between = opened.saturating_duration_since(rescan_answered);
+    pass_gate(&mut events, &input, &mut held, between, rescanned).await?;
     // Step 2: the client's own proof that it attached.
     let deadline = Instant::now() + ATTACH_WAIT;
+    let mut from = 0;
     loop {
+        if let Some(at) = find(&held[from..], ATTACHED) {
+            held.drain(..from + at);
+            break;
+        }
+        from = held.len().saturating_sub(ATTACHED.len() - 1);
         tokio::select! {
             biased;
             event = events.recv() => match event {
-                Some(TerminalEvent::Output(bytes)) => {
-                    let from = held.len().saturating_sub(ATTACHED.len() - 1);
-                    hold(&mut held, &bytes)?;
-                    if let Some(at) = find(&held[from..], ATTACHED) {
-                        held.drain(..from + at);
-                        break;
-                    }
-                }
+                Some(TerminalEvent::Output(bytes)) => hold(&mut held, &bytes)?,
                 Some(TerminalEvent::Lost) => return Err(lost()),
                 Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => {
                     return Err(step2(&client_error(&held)));
@@ -417,11 +434,50 @@ where
     })
 }
 
-/// Judges step 3's answer against the Rescan's. `between` runs from the
-/// Rescan's answer arriving to step 3 being asked: the host read the two
-/// within a longer time, so the same core's uptime grew at least that much.
-/// The same core keeps its process. Neither check is fooled by an answer
-/// that is slow to arrive.
+/// Step 2's gate: reads the core the PTY's environment selects and, when it
+/// is the Rescan's ([`judge_gate`]), sends the line that runs the client.
+/// What came before the client is dropped from `held`; `between` runs from
+/// the Rescan's answer to the PTY being asked for.
+///
+/// # Errors
+/// Step 2 for a gate that failed, never answered or reached another core,
+/// and [`HerdrError::Restarted`].
+async fn pass_gate(
+    events: &mut mpsc::Receiver<TerminalEvent>,
+    input: &mpsc::Sender<TerminalInput>,
+    held: &mut Vec<u8>,
+    between: Duration,
+    rescanned: &HerdrStatus,
+) -> Result<(), HerdrError> {
+    let deadline = Instant::now() + ATTACH_WAIT;
+    loop {
+        if let Some(gate) = read_gate(held) {
+            let (status, end) = gate.map_err(|error| step2(&error.to_string()))?;
+            judge_gate(&status, between, rescanned)?;
+            held.drain(..end);
+            break;
+        }
+        tokio::select! {
+            biased;
+            event = events.recv() => match event {
+                Some(TerminalEvent::Output(bytes)) => hold(held, &bytes)?,
+                Some(TerminalEvent::Lost) => return Err(lost()),
+                Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => {
+                    return Err(step2(&client_error(held)));
+                }
+            },
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(step2("Herdr did not answer before it attached."));
+            }
+        }
+    }
+    input
+        .send(TerminalInput::Data(GATE_GO.to_vec()))
+        .await
+        .map_err(|_| lost())
+}
+
+/// Judges step 3's answer against the Rescan's ([`drift`]).
 fn judge_status(
     reply: Result<HerdrReply, HerdrError>,
     between: Duration,
@@ -442,14 +498,50 @@ fn judge_status(
             });
         }
     };
+    match drift(&status, between, rescanned) {
+        Some(Drift::OtherCore) => Err(HerdrError::Reset),
+        Some(Drift::Restarted) => Err(HerdrError::Restarted),
+        None => Ok(()),
+    }
+}
+
+/// Judges the gate's answer as step 3's. A core with another id is not
+/// named a reset here: the PTY's environment may select another socket.
+fn judge_gate(
+    status: &HerdrStatus,
+    between: Duration,
+    rescanned: &HerdrStatus,
+) -> Result<(), HerdrError> {
+    match drift(status, between, rescanned) {
+        Some(Drift::OtherCore) => Err(step2(
+            "The attach would reach another Herdr core than the Rescan read: the core was reset, or this login selects another core in a terminal.",
+        )),
+        Some(Drift::Restarted) => Err(HerdrError::Restarted),
+        None => Ok(()),
+    }
+}
+
+/// How a core read again differs from the Rescan's.
+enum Drift {
+    /// Another core id answers.
+    OtherCore,
+    /// Another process, or one that aged less than the time between.
+    Restarted,
+}
+
+/// Compares `status` with the Rescan's. `between` runs from the Rescan's
+/// answer arriving to `status` being asked: the host read the two within a
+/// longer time, so the same core's uptime grew at least that much, and the
+/// same core keeps its process. An answer slow to arrive fools neither. O(1).
+fn drift(status: &HerdrStatus, between: Duration, rescanned: &HerdrStatus) -> Option<Drift> {
     if status.instance != rescanned.instance {
-        return Err(HerdrError::Reset);
+        return Some(Drift::OtherCore);
     }
     let grew = u128::from(status.uptime_ms) + UPTIME_SLACK.as_millis();
     if status.pid != rescanned.pid || grew < u128::from(rescanned.uptime_ms) + between.as_millis() {
-        return Err(HerdrError::Restarted);
+        return Some(Drift::Restarted);
     }
-    Ok(())
+    None
 }
 
 /// Where `needle` starts in `haystack`. O(n·m), m is a few bytes.

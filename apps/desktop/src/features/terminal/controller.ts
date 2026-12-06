@@ -243,6 +243,7 @@ export class TerminalController {
   readonly #retryByKey: (() => boolean) | undefined;
   readonly #mayReattach: (() => boolean) | undefined;
   readonly #specChanged: (() => void) | undefined;
+  readonly #specListeners = new Set<Listener>();
   /** Settles once this terminal's session is closed; at once when it had none. */
   closed: Promise<void> = Promise.resolve();
   #openGate: Promise<unknown> | undefined;
@@ -791,7 +792,7 @@ export class TerminalController {
     // The screen is the user's work: it stays, as after any lost connection.
     this.#afterLoss = true;
     // A Herdr session runs no Herdr command by itself: it waits.
-    if (isHerdr(spec)) this.#spec = { ...spec, waiting: true };
+    if (isHerdr(spec)) this.#setSpec({ ...spec, waiting: true });
     this.#setStatus({ kind: "starting" });
     this.#open();
   }
@@ -806,7 +807,7 @@ export class TerminalController {
     const spec = this.#spec;
     if (this.#status.kind !== "failed" || this.#status.waiting !== true) return;
     if (spec.kind !== "runtime") return;
-    this.#spec = { ...(origin ? withOrigin(spec, origin) : spec), waiting: false };
+    this.#setSpec({ ...(origin ? withOrigin(spec, origin) : spec), waiting: false });
     this.retry();
   }
 
@@ -834,6 +835,20 @@ export class TerminalController {
     return this.#spec;
   }
 
+  /** For `useSyncExternalStore`: changes when {@link spec} does, as when an attach names its session. */
+  subscribeSpec = (listener: Listener): (() => void) => {
+    this.#specListeners.add(listener);
+    return () => {
+      this.#specListeners.delete(listener);
+    };
+  };
+
+  /** Replaces what this terminal opens, and tells the views that show it. */
+  #setSpec(spec: SessionSpec): void {
+    this.#spec = spec;
+    for (const listener of this.#specListeners) listener();
+  }
+
   /** Waits for the open reply, or yields so the pane can show its SSH prompt. */
   waitForOpenOrPrompt(): Promise<void> {
     const opening = this.#inflight;
@@ -859,20 +874,20 @@ export class TerminalController {
     this.#controlPane = info.path === "control";
     const spec = this.#spec;
     if (spec.kind === "runtime-new") {
-      this.#spec = {
+      this.#setSpec({
         kind: "runtime",
         hostId: spec.hostId,
         label: spec.label,
         key: info.key,
         witness: info.witness,
         ...(spec.project === undefined ? {} : { project: spec.project }),
-      };
+      });
       this.#specChanged?.();
     } else if (spec.kind === "runtime" && isHerdr(spec) && info.path === "pty" && info.herdr) {
       // The names come from the record the attach's check verified.
       const { session, space } = info.herdr;
       if (spec.session !== session || spec.space !== space) {
-        this.#spec = withOrigin(spec, info.herdr);
+        this.#setSpec(withOrigin(spec, info.herdr));
         this.#specChanged?.();
       }
     }
@@ -887,14 +902,14 @@ export class TerminalController {
     if (this.#disposed) return;
     const spec = this.#spec;
     if (spec.kind !== "runtime-new") return;
-    this.#spec = {
+    this.#setSpec({
       kind: "runtime",
       hostId: spec.hostId,
       label: spec.label,
       key: info.key,
       witness: info.witness,
       ...(spec.project === undefined ? {} : { project: spec.project }),
-    };
+    });
     this.#specChanged?.();
   }
 
@@ -2078,7 +2093,7 @@ export class TerminalController {
     }
     // A create keeps one token for all its tries.
     if (this.#spec.kind === "runtime-new" && this.#spec.token === undefined) {
-      this.#spec = { ...this.#spec, token: creationToken() };
+      this.#setSpec({ ...this.#spec, token: creationToken() });
     }
     const abort = new AbortController();
     this.#openingAbort = abort;

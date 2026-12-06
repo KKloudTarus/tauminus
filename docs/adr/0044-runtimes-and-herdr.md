@@ -500,14 +500,20 @@ shows no kind when no source gives one.
     reporting on (`ESC[?1004h`), which herdr-core writes after the core
     accepted `terminal.attach`. A client that exits before then fails step 2
     with its `error:` line, or with a generic cause when it wrote none. The PTY
-    gets none of the host's saved environment variables, so it selects its
-    core as the two checks do (`XDG_CONFIG_HOME` and `XDG_STATE_HOME` choose
-    the socket). Step 3 finds a restart by the core's process id, and by an
-    uptime that grew less than the time surely passed between the Rescan's
-    answer and step 3's question. An answer slow to arrive is not taken for a
-    restart. A client exit already queued when that answer arrives fails the
-    attach. The tab takes its session name and space from the `get` record the
-    check verified. The
+    gets none of the host's saved environment variables. A shell can still
+    export another `XDG_CONFIG_HOME` or `XDG_STATE_HOME` when it has a
+    terminal, and those choose the socket, so the PTY runs a gate before the
+    client: `hc server status --json` in the PTY's own environment, printed
+    framed, then it waits for one line. The app sends `attach` only when that
+    answer names the Rescan's core id and process, with an uptime that grew
+    with the time between. Another core id fails step 2 and runs no client. The
+    gate's status can start a stopped core, as any Herdr command can. Step 3
+    finds a restart by the core's process id, and by an uptime that grew less
+    than the time surely passed between the Rescan's answer and step 3's
+    question. An answer slow to arrive is not taken for a restart. A client
+    exit already queued when that answer arrives fails the attach. The tab
+    takes its session name and space from the `get` record the check
+    verified, and its origin mark follows the pane's spec as it changes. The
     restart message gives no HH:MM, like the tmux messages. The parser follows
     the schema and `cli.rs` (open question 3): its fixtures are not recorded
     output.

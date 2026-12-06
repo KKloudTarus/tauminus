@@ -242,6 +242,45 @@ fn the_attach_command_takes_only_a_terminal_address() {
     }
 }
 
+#[test]
+fn the_gate_is_read_once_whole_after_what_a_login_printed() {
+    let frame = format!("#gate 0 {}\n{STATUS}\n", STATUS.len());
+    let held = format!("Last login: today\r\n{frame}\x1b[?10");
+    let Some(Ok((status, end))) = read_gate(held.as_bytes()) else {
+        panic!("a whole gate");
+    };
+    assert_eq!(status.instance.as_str(), "herdr:core-1");
+    assert_eq!(status.pid, 4242);
+    assert_eq!(&held.as_bytes()[end..], b"\x1b[?10");
+    // Not whole yet: nothing is judged.
+    for cut in [3, 10, frame.len() - 1] {
+        assert!(read_gate(&frame.as_bytes()[..cut]).is_none(), "{cut}");
+    }
+    assert!(read_gate(b"motd only\r\n").is_none());
+    // A terminal that kept newline translation.
+    let crlf = format!("#gate 0 {}\r\n{STATUS}\r\nafter", STATUS.len());
+    let Some(Ok((_, end))) = read_gate(crlf.as_bytes()) else {
+        panic!("a whole gate");
+    };
+    assert_eq!(&crlf.as_bytes()[end..], b"after");
+    // What Herdr said, and frames that are not exactly so.
+    let refused = r#"{"error":{"message":"socket refused"}}"#;
+    let failed = format!("#gate 4 {}\n{refused}\n", refused.len());
+    assert!(matches!(
+        read_gate(failed.as_bytes()),
+        Some(Err(HerdrError::Refused(m))) if m == "socket refused"
+    ));
+    for bad in [
+        "#gate 0\n".to_owned(),
+        "#gate x 2\n{}\n".to_owned(),
+        "#gate 0 02\n{}\n".to_owned(),
+        format!("#gate 0 {}\n{STATUS}x", STATUS.len()),
+        "#gate 0 2\n{}\n".to_owned(),
+    ] {
+        assert!(matches!(read_gate(bad.as_bytes()), Some(Err(_))), "{bad:?}");
+    }
+}
+
 /// Runs the real script with fake binaries on `PATH`, as a host would.
 #[cfg(unix)]
 mod wire {
@@ -340,6 +379,64 @@ esac"#,
             Err(HerdrError::NotInstalled)
         ));
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "--version\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs the attach's PTY command with `line` as its input, without a
+    /// terminal, as the inner `sh -c` would.
+    async fn run_attach(dir: &std::path::Path, line: &[u8]) -> Vec<u8> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", ATTACH_SCRIPT, "sh", "t1"])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(line).await.unwrap();
+        drop(stdin);
+        child.wait_with_output().await.unwrap().stdout
+    }
+
+    #[tokio::test]
+    async fn the_attach_runs_the_client_only_once_the_gate_is_let_through() {
+        let dir = folder("gate");
+        let log = dir.join("log");
+        fake(
+            &dir,
+            "herdr-core",
+            &format!(
+                r#"echo "$@" >> {log}
+case "$*" in
+  "--json server status") printf '%s\n' '{STATUS}' ;;
+  "attach t1") echo attached ;;
+  *) exit 3 ;;
+esac"#,
+                log = log.display()
+            ),
+        );
+        let out = run_attach(&dir, GATE_GO).await;
+        let Some(Ok((status, end))) = read_gate(&out) else {
+            panic!("a gate in {:?}", String::from_utf8_lossy(&out));
+        };
+        assert_eq!(status.pid, 4242);
+        assert_eq!(&out[end..], b"attached\n");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "--json server status\nattach t1\n"
+        );
+        // Any other line, or none, runs no client.
+        for line in [b"no\n".as_slice(), b""] {
+            std::fs::write(&log, "").unwrap();
+            let out = run_attach(&dir, line).await;
+            assert!(matches!(read_gate(&out), Some(Ok((_, end))) if end == out.len()));
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "--json server status\n"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

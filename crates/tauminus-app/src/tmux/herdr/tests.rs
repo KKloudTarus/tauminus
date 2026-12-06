@@ -110,6 +110,10 @@ struct HostState {
     core: Core,
     /// Runs once, right after the Rescan answered.
     after_rescan: Option<Hook>,
+    /// Runs once, right after the gate read the core.
+    after_gate: Option<Hook>,
+    /// Another core that a shell with a terminal selects, when it does.
+    pty_core: Option<Core>,
     /// Commands the app sent: the action word or `attach tN`.
     seen: Vec<String>,
     /// The names of the saved variables each attach's PTY was given.
@@ -221,43 +225,72 @@ impl SshConnection for Host {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let (to_app, events) = mpsc::channel(64);
             let (input, mut inputs) = mpsc::channel(8);
-            tokio::spawn(async move { while inputs.recv().await.is_some() {} });
-            let live = {
+            // The gate: `server status` in the PTY's environment, which may
+            // select another core, and which starts a stopped one.
+            let gate = {
                 let mut state = self.state();
-                state.seen.push(format!("attach {address}"));
                 state
                     .pty_env
                     .push(options.env.iter().map(|v| v.name().to_owned()).collect());
-                state.core.ensure();
-                let n: u32 = address[1..].parse().unwrap();
-                state.core.terminals.iter().any(|t| t.0 == n && t.2)
+                let state = &mut *state;
+                let core = state.pty_core.as_mut().unwrap_or(&mut state.core);
+                core.ensure();
+                let body = core.status();
+                if let Some(hook) = state.after_gate.take() {
+                    hook(&mut state.core);
+                }
+                format!("#gate 0 {}\n{body}\n", body.len())
             };
-            if live {
-                // The client asks the display first, then writes its proof
-                // once the core accepted, here split across two reads.
-                to_app
-                    .try_send(TerminalEvent::Output(
-                        b"\x1b]11;?\x07\x1b[c\x1b[?10".to_vec(),
-                    ))
-                    .unwrap();
-                to_app
-                    .try_send(TerminalEvent::Output(b"04h\x1b[H$ screen".to_vec()))
-                    .unwrap();
-                tokio::spawn(async move {
-                    let _keep = to_app;
-                    std::future::pending::<()>().await;
-                });
-            } else {
-                to_app
-                    .try_send(TerminalEvent::Output(
-                        format!("\x1b[31merror: no terminal {address}\x1b[0m\r\nhint: pass an address like t7\r\n")
-                            .into_bytes(),
-                    ))
-                    .unwrap();
-                to_app
-                    .try_send(TerminalEvent::Exited { code: Some(1) })
-                    .unwrap();
-            }
+            // What a login prints comes first.
+            to_app
+                .try_send(TerminalEvent::Output(b"Last login: today\r\n".to_vec()))
+                .unwrap();
+            to_app
+                .try_send(TerminalEvent::Output(gate.into_bytes()))
+                .unwrap();
+            let host = self.clone();
+            tokio::spawn(async move {
+                // Only the one line runs the client; anything else ends it.
+                let go = inputs.recv().await;
+                if !matches!(&go, Some(TerminalInput::Data(line)) if line == GATE_GO) {
+                    let _ = to_app.send(TerminalEvent::Exited { code: Some(3) }).await;
+                    return;
+                }
+                let live = {
+                    let mut state = host.state();
+                    state.seen.push(format!("attach {address}"));
+                    let state = &mut *state;
+                    let core = state.pty_core.as_mut().unwrap_or(&mut state.core);
+                    core.ensure();
+                    let n: u32 = address[1..].parse().unwrap();
+                    core.terminals.iter().any(|t| t.0 == n && t.2)
+                };
+                if live {
+                    // The client asks the display first, then writes its proof
+                    // once the core accepted, here split across two reads.
+                    to_app
+                        .send(TerminalEvent::Output(
+                            b"\x1b]11;?\x07\x1b[c\x1b[?10".to_vec(),
+                        ))
+                        .await
+                        .unwrap();
+                    to_app
+                        .send(TerminalEvent::Output(b"04h\x1b[H$ screen".to_vec()))
+                        .await
+                        .unwrap();
+                    while inputs.recv().await.is_some() {}
+                    drop(to_app);
+                } else {
+                    to_app
+                        .send(TerminalEvent::Output(
+                            format!("\x1b[31merror: no terminal {address}\x1b[0m\r\nhint: pass an address like t7\r\n")
+                                .into_bytes(),
+                        ))
+                        .await
+                        .unwrap();
+                    let _ = to_app.send(TerminalEvent::Exited { code: Some(1) }).await;
+                }
+            });
             Ok(TerminalStream {
                 input,
                 events,
@@ -362,6 +395,8 @@ fn rig(core: Core) -> Rig {
     let host = Host(Arc::new(StdMutex::new(HostState {
         core,
         after_rescan: None,
+        after_gate: None,
+        pty_core: None,
         seen: Vec::new(),
         pty_env: Vec::new(),
         installed: true,
@@ -521,12 +556,33 @@ async fn a_key_that_no_longer_holds_attaches_nothing() {
 }
 
 #[tokio::test]
-async fn a_core_that_exits_after_the_rescan_fails_at_step_2_and_counts_one_start() {
+async fn a_core_that_exits_after_the_rescan_is_caught_by_the_gate_before_any_client() {
     let rig = rig(Core::live());
-    // The core exits after the Rescan answered; the attach starts a new one,
-    // whose fresh shells have new creation times, so t1 no longer exists as
-    // the Rescan read it... and the address is gone from the new core.
+    // The core exits after the Rescan answered; the gate's own status
+    // starts another, with another process.
     rig.host.state().after_rescan = Some(Box::new(|core: &mut Core| {
+        core.running = false;
+    }));
+    let key = rig.key("core-1", "t1");
+    let sink = Sink::default();
+    let error = rig
+        .attach_into(&key, Some(1_700_000_000_123), sink.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HerdrError::Restarted), "{error}");
+    assert_eq!(rig.seen(), ["rescan"], "no client ran");
+    assert_eq!(rig.starts(), 1, "exactly one start, from the gate");
+    assert!(!rig.tmuxes.is_open(&key));
+    assert!(sink.bytes().is_empty(), "nothing reaches the view");
+}
+
+#[tokio::test]
+async fn a_core_that_exits_after_the_gate_fails_at_step_2_and_counts_one_start() {
+    let rig = rig(Core::live());
+    // The core exits once the gate read it; the attach starts a new one,
+    // whose fresh shells have new creation times... and the address is gone
+    // from the new core.
+    rig.host.state().after_gate = Some(Box::new(|core: &mut Core| {
         core.running = false;
         core.terminals.retain(|t| t.0 != 1);
     }));
@@ -541,11 +597,11 @@ async fn a_core_that_exits_after_the_rescan_fails_at_step_2_and_counts_one_start
 }
 
 #[tokio::test]
-async fn a_core_that_restarted_after_the_rescan_fails_at_step_3() {
+async fn a_core_that_restarted_after_the_gate_fails_at_step_3() {
     let rig = rig(Core::live());
-    // The core exits after the Rescan; the attach starts another, which
+    // The core exits after the gate; the attach starts another, which
     // resumes t1 under the same address.
-    rig.host.state().after_rescan = Some(Box::new(|core: &mut Core| {
+    rig.host.state().after_gate = Some(Box::new(|core: &mut Core| {
         core.running = false;
     }));
     let key = rig.key("core-1", "t1");
@@ -561,9 +617,47 @@ async fn a_core_that_restarted_after_the_rescan_fails_at_step_3() {
 }
 
 #[tokio::test]
-async fn a_core_reset_while_attaching_is_named_and_attaches_nothing() {
+async fn a_core_reset_before_the_gate_runs_no_client() {
     let rig = rig(Core::live());
     rig.host.state().after_rescan = Some(Box::new(|core: &mut Core| core.id = "core-2".into()));
+    let key = rig.key("core-1", "t1");
+    let error = rig.attach(&key, Some(1_700_000_000_123)).await.unwrap_err();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause.contains("another Herdr core")),
+        "{error}"
+    );
+    assert_eq!(rig.seen(), ["rescan"], "no client ran");
+    assert!(!rig.tmuxes.is_open(&key));
+}
+
+#[tokio::test]
+async fn a_shell_that_selects_another_core_in_a_terminal_attaches_nothing() {
+    let rig = rig(Core::live());
+    // With a terminal, the login's shell selects core B, which has a t1 too.
+    rig.host.state().pty_core = Some(Core {
+        id: "core-2".into(),
+        ..Core::live()
+    });
+    let key = rig.key("core-1", "t1");
+    let sink = Sink::default();
+    let error = rig
+        .attach_into(&key, Some(1_700_000_000_123), sink.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause.contains("another Herdr core")),
+        "{error}"
+    );
+    // The checks read core A; no client ran against B.
+    assert_eq!(rig.seen(), ["rescan"]);
+    assert!(!rig.tmuxes.is_open(&key));
+    assert!(sink.bytes().is_empty(), "nothing reaches the view");
+}
+
+#[tokio::test]
+async fn a_core_reset_while_attaching_is_named_and_attaches_nothing() {
+    let rig = rig(Core::live());
+    rig.host.state().after_gate = Some(Box::new(|core: &mut Core| core.id = "core-2".into()));
     let key = rig.key("core-1", "t1");
     let sink = Sink::default();
     let error = rig
@@ -649,18 +743,46 @@ async fn a_core_the_rescan_started_attaches_its_terminal_under_the_same_process(
     assert_eq!(rig.starts(), 1);
 }
 
-/// A PTY stream the test feeds by hand, and the sender that feeds it.
-fn hand_stream() -> (TerminalStream, mpsc::Sender<TerminalEvent>) {
+/// The gate's framed answer for `status`.
+fn gate_frame(status: &HerdrStatus) -> Vec<u8> {
+    let body = format!(
+        r#"{{"core":{{"id":"{}"}},"version":"{}","pid":{},"uptime_ms":{}}}"#,
+        status.instance.as_str().strip_prefix("herdr:").unwrap(),
+        status.version,
+        status.pid,
+        status.uptime_ms
+    );
+    format!("#gate 0 {}\n{body}\n", body.len()).into_bytes()
+}
+
+/// The ends of a PTY stream the test holds: what it feeds the app, and
+/// what the app sent.
+struct Hand {
+    to_app: mpsc::Sender<TerminalEvent>,
+    inputs: mpsc::Receiver<TerminalInput>,
+}
+
+/// A PTY stream the test feeds by hand, which first answers the gate with
+/// `gate`.
+fn hand_stream(gate: &HerdrStatus) -> (TerminalStream, Hand) {
     let (to_app, events) = mpsc::channel(16);
-    let (input, _inputs) = mpsc::channel(1);
+    let (input, inputs) = mpsc::channel(4);
+    to_app
+        .try_send(TerminalEvent::Output(gate_frame(gate)))
+        .unwrap();
     (
         TerminalStream {
             input,
             events,
             terminator: Box::new(attach::NoTerminator),
         },
-        to_app,
+        Hand { to_app, inputs },
     )
+}
+
+/// Whether the app sent the line that runs the client.
+fn let_through(hand: &mut Hand) -> bool {
+    matches!(hand.inputs.try_recv(), Ok(TerminalInput::Data(line)) if line == GATE_GO)
 }
 
 fn status(pid: u32, uptime_ms: u64) -> HerdrStatus {
@@ -688,22 +810,23 @@ fn sampled_then_delayed(pid: u32, uptime_ms: u64, delay: Duration) -> impl FnOnc
     }
 }
 
-fn attached_stream() -> (TerminalStream, mpsc::Sender<TerminalEvent>) {
-    let (stream, to_app) = hand_stream();
-    to_app
+fn attached_stream(gate: &HerdrStatus) -> (TerminalStream, Hand) {
+    let (stream, hand) = hand_stream(gate);
+    hand.to_app
         .try_send(TerminalEvent::Output(ATTACHED.to_vec()))
         .unwrap();
-    (stream, to_app)
+    (stream, hand)
 }
 
 #[tokio::test]
 async fn an_answer_slow_to_arrive_is_not_taken_for_a_restart() {
     // A core 2 s old, read again at once, whose answer takes 500 ms to
     // arrive: the same core, though more time passed than it aged.
-    let (stream, _to_app) = attached_stream();
+    let (stream, _hand) = attached_stream(&status(7, 2_000));
     let slow = sampled_then_delayed(7, 2_005, Duration::from_millis(500));
+    let now = Instant::now();
     assert!(
-        confirm_herdr(stream, slow, Instant::now(), &status(7, 2_000))
+        confirm_herdr(stream, now, slow, now, &status(7, 2_000))
             .await
             .is_ok()
     );
@@ -712,33 +835,37 @@ async fn an_answer_slow_to_arrive_is_not_taken_for_a_restart() {
 #[tokio::test]
 async fn another_core_process_or_too_little_ageing_is_a_restart() {
     // Another process, however long it has run.
-    let (stream, _to_app) = attached_stream();
+    let (stream, _hand) = attached_stream(&status(7, 60_000));
     let check = sampled_then_delayed(8, 90_000, Duration::ZERO);
-    let error = confirm_herdr(stream, check, Instant::now(), &status(7, 60_000))
+    let now = Instant::now();
+    let error = confirm_herdr(stream, now, check, now, &status(7, 60_000))
         .await
         .err()
         .unwrap();
     assert!(matches!(error, HerdrError::Restarted), "{error}");
     // The same process number, aged 10 ms over 500 ms that surely passed
     // between the two readings: a new core that reuses the number.
-    let (stream, _to_app) = attached_stream();
+    let (stream, _hand) = attached_stream(&status(7, 60_000));
     let check = sampled_then_delayed(7, 60_010, Duration::ZERO);
     let rescan_answered = Instant::now() - Duration::from_millis(500);
-    let error = confirm_herdr(stream, check, rescan_answered, &status(7, 60_000))
-        .await
-        .err()
-        .unwrap();
+    let error = confirm_herdr(
+        stream,
+        rescan_answered,
+        check,
+        rescan_answered,
+        &status(7, 60_000),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(matches!(error, HerdrError::Restarted), "{error}");
 }
 
 #[tokio::test]
 async fn a_client_that_exits_while_the_status_runs_fails_the_attach() {
-    let (stream, to_app) = hand_stream();
-    to_app
-        .try_send(TerminalEvent::Output(ATTACHED.to_vec()))
-        .unwrap();
+    let (stream, hand) = attached_stream(&status(7, 60_000));
     // The client's end is queued by the time the answer is read.
-    let exits = to_app.clone();
+    let exits = hand.to_app.clone();
     let check = move || async move {
         exits
             .send(TerminalEvent::Exited { code: Some(0) })
@@ -746,7 +873,8 @@ async fn a_client_that_exits_while_the_status_runs_fails_the_attach() {
             .unwrap();
         (Instant::now(), Ok(HerdrReply::Status(status(7, 60_000))))
     };
-    let error = confirm_herdr(stream, check, Instant::now(), &status(7, 60_000))
+    let now = Instant::now();
+    let error = confirm_herdr(stream, now, check, now, &status(7, 60_000))
         .await
         .err()
         .unwrap();
@@ -758,12 +886,13 @@ async fn a_client_that_exits_while_the_status_runs_fails_the_attach() {
 
 #[tokio::test]
 async fn a_client_that_never_proves_the_attach_fails_at_step_2() {
-    let (stream, to_app) = hand_stream();
-    to_app
-        .try_send(TerminalEvent::Output(b"]11;?[c".to_vec()))
+    let (stream, mut hand) = hand_stream(&status(7, 60_000));
+    hand.to_app
+        .try_send(TerminalEvent::Output(b"]11;?[c".to_vec()))
         .unwrap();
     let check = || async { panic!("no check before the proof") };
-    let error = confirm_herdr(stream, check, Instant::now(), &status(7, 60_000))
+    let now = Instant::now();
+    let error = confirm_herdr(stream, now, check, now, &status(7, 60_000))
         .await
         .err()
         .unwrap();
@@ -771,24 +900,25 @@ async fn a_client_that_never_proves_the_attach_fails_at_step_2() {
         matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause == "Herdr did not confirm the attach."),
         "{error}"
     );
-    drop(to_app);
+    assert!(let_through(&mut hand), "the gate let the client run");
 }
 
 #[tokio::test]
 async fn a_client_that_exits_without_an_error_line_is_not_given_a_cause() {
-    let (stream, to_app) = hand_stream();
-    to_app
+    let (stream, hand) = hand_stream(&status(7, 60_000));
+    hand.to_app
         .try_send(TerminalEvent::Output(
-            b"[2J$ something
+            b"[2J$ something
 "
             .to_vec(),
         ))
         .unwrap();
-    to_app
+    hand.to_app
         .try_send(TerminalEvent::Exited { code: Some(1) })
         .unwrap();
     let check = || async { panic!("no check before the proof") };
-    let error = confirm_herdr(stream, check, Instant::now(), &status(7, 60_000))
+    let now = Instant::now();
+    let error = confirm_herdr(stream, now, check, now, &status(7, 60_000))
         .await
         .err()
         .unwrap();
@@ -796,6 +926,133 @@ async fn a_client_that_exits_without_an_error_line_is_not_given_a_cause() {
         matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause == "The Herdr client exited before it attached."),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn the_gate_lets_the_client_run_only_for_the_rescans_core_and_process() {
+    let rescanned = status(7, 60_000);
+    let no_check = || async { panic!("no check without a client") };
+    // Another core id, then another process: nothing is let through.
+    let other = HerdrStatus {
+        instance: RuntimeInstance::herdr("core-2").unwrap(),
+        ..status(7, 60_000)
+    };
+    let (stream, mut hand) = hand_stream(&other);
+    let now = Instant::now();
+    let error = confirm_herdr(stream, now, no_check, now, &rescanned)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause.contains("another Herdr core")),
+        "{error}"
+    );
+    assert!(!let_through(&mut hand));
+    let (stream, mut hand) = hand_stream(&status(8, 90_000));
+    let error = confirm_herdr(stream, now, no_check, now, &rescanned)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, HerdrError::Restarted), "{error}");
+    assert!(!let_through(&mut hand));
+    // The same core: let through, though the login wrote first and the
+    // answer came in pieces.
+    let (to_app, events) = mpsc::channel(16);
+    let (input, mut inputs) = mpsc::channel(4);
+    let frame = gate_frame(&status(7, 60_005));
+    let (head, tail) = frame.split_at(9);
+    for bytes in [b"motd\r\n".as_slice(), head, tail, ATTACHED] {
+        to_app
+            .try_send(TerminalEvent::Output(bytes.to_vec()))
+            .unwrap();
+    }
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(attach::NoTerminator),
+    };
+    let check = || async { (Instant::now(), Ok(HerdrReply::Status(status(7, 60_010)))) };
+    let mut stream = confirm_herdr(stream, now, check, now, &rescanned)
+        .await
+        .unwrap();
+    assert!(matches!(inputs.try_recv(), Ok(TerminalInput::Data(line)) if line == GATE_GO));
+    // Nothing of the login or the gate reaches the view.
+    assert!(matches!(
+        stream.events.recv().await,
+        Some(TerminalEvent::Output(bytes)) if bytes == ATTACHED
+    ));
+    drop(to_app);
+}
+
+#[tokio::test]
+async fn a_gate_that_failed_or_never_answered_fails_at_step_2() {
+    let rescanned = status(7, 60_000);
+    let no_check = || async { panic!("no check without a client") };
+    let now = Instant::now();
+    // What Herdr said in the PTY is the cause.
+    let (to_app, events) = mpsc::channel(16);
+    let (input, mut inputs) = mpsc::channel(4);
+    let body = r#"{"error":{"message":"socket refused"}}"#;
+    to_app
+        .try_send(TerminalEvent::Output(
+            format!("#gate 4 {}\n{body}\n", body.len()).into_bytes(),
+        ))
+        .unwrap();
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(attach::NoTerminator),
+    };
+    let error = confirm_herdr(stream, now, no_check, now, &rescanned)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause == "Herdr said: socket refused"),
+        "{error}"
+    );
+    assert!(inputs.try_recv().is_err());
+    // A host without Herdr: the script's own line, before any gate.
+    let (to_app, events) = mpsc::channel(16);
+    let (input, _inputs) = mpsc::channel(4);
+    to_app
+        .try_send(TerminalEvent::Output(
+            b"error: Herdr is not installed on this host.\r\n".to_vec(),
+        ))
+        .unwrap();
+    to_app
+        .try_send(TerminalEvent::Exited { code: Some(127) })
+        .unwrap();
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(attach::NoTerminator),
+    };
+    let error = confirm_herdr(stream, now, no_check, now, &rescanned)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause == "Herdr is not installed on this host."),
+        "{error}"
+    );
+    // No answer in time.
+    let (to_app, events) = mpsc::channel(16);
+    let (input, _inputs) = mpsc::channel(4);
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(attach::NoTerminator),
+    };
+    let error = confirm_herdr(stream, now, no_check, now, &rescanned)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause == "Herdr did not answer before it attached."),
+        "{error}"
+    );
+    drop(to_app);
 }
 
 #[test]

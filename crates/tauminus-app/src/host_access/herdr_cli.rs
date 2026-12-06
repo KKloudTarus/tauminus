@@ -56,14 +56,31 @@ pub(crate) const SCRIPT: &str = concat!(
     r#"exit 0"#,
 );
 
-/// The PTY command of an attach: the same binary lookup, then `attach tN` in
-/// place of the shell. A host with neither binary says so and exits 127.
+/// The PTY command of an attach: the same binary lookup, then the gate,
+/// then `attach tN` in place of the shell. A host with neither binary says
+/// so and exits 127.
+///
+/// The gate binds the attach to the core the Rescan read. In the PTY's own
+/// environment, which selects the socket the attach will use, it runs
+/// `server status` and prints the answer framed as `#gate <exit status>
+/// <bytes>`, with echo and newline translation off. It then waits for one
+/// line: only `attach` runs the client, which the app sends once that answer
+/// names the Rescan's core and process. Anything else, or the PTY closing,
+/// attaches nothing.
 const ATTACH_SCRIPT: &str = concat!(
     r#"c=; if command -v herdr-core >/dev/null 2>&1; then c=herdr-core; "#,
     r#"elif command -v hc >/dev/null 2>&1; then case $(hc --version 2>/dev/null) in "hc "[0-9]*.[0-9]*.[0-9]*) c=hc;; esac; fi; "#,
     r#"if [ -z "$c" ]; then printf 'error: Herdr is not installed on this host.\r\n'; exit 127; fi; "#,
+    r#"t=$(stty -g 2>/dev/null); stty -echo -onlcr 2>/dev/null; "#,
+    r#"o=$(LC_ALL=C "$c" --json server status 2>&1); s=$?; n=$(printf %s "$o" | LC_ALL=C wc -c); "#,
+    r#"printf '#gate %s %s\n%s\n' "$s" "$((n))" "$o"; "#,
+    r#"IFS= read -r go; if [ -n "$t" ]; then stty "$t" 2>/dev/null; fi; "#,
+    r#"[ "$go" = attach ] || exit 3; "#,
     r#"exec "$c" attach "$1" 2>&1"#,
 );
+
+/// The line that lets the gate run the client.
+pub(crate) const GATE_GO: &[u8] = b"attach\n";
 
 /// Environment a command inherits from a terminal inside Herdr or tmux, which
 /// would point it at another core or server than the account's default.
@@ -251,6 +268,56 @@ pub(crate) fn herdr_attach_command(id: &RuntimeId) -> Result<String, HerdrError>
     );
     request.env_remove = ENV_REMOVE.map(str::to_owned).to_vec();
     remote_command(&request).map_err(|e| exec_failure(&e))
+}
+
+/// Reads the gate's answer from what the attach's PTY wrote so far: `None`
+/// until it is whole, else the core that answered in the PTY's environment
+/// and where the output after it starts. Text a login prints before the
+/// gate is skipped. O(output).
+pub(crate) fn read_gate(held: &[u8]) -> Option<Result<(HerdrStatus, usize), HerdrError>> {
+    let start = if held.starts_with(b"#gate ") {
+        0
+    } else {
+        held.windows(7).position(|w| w == b"\n#gate ")? + 1
+    };
+    let framed = &held[start..];
+    let header_end = framed.iter().position(|&b| b == b'\n')?;
+    let gate = || -> Result<Option<(HerdrStatus, usize)>, HerdrError> {
+        let header = &framed[..header_end];
+        let header = header.strip_suffix(b"\r").unwrap_or(header);
+        let header = std::str::from_utf8(header).map_err(|_| unreadable())?;
+        let mut words = header.split(' ');
+        let (Some("#gate"), Some(status), Some(len), None) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
+            return Err(unreadable());
+        };
+        let status: u8 = number(status).ok_or_else(unreadable)?;
+        let len: usize = number(len).ok_or_else(unreadable)?;
+        let rest = &framed[header_end + 1..];
+        // Whole once the body and its newline arrived. A length the host
+        // made up waits within the held limit, then times out.
+        let Some(&end) = rest.get(len) else {
+            return Ok(None);
+        };
+        // A terminal that kept newline translation ends it with CR LF.
+        let tail = match (end, rest.get(len + 1)) {
+            (b'\n', _) => 1,
+            (b'\r', Some(b'\n')) => 2,
+            (b'\r', None) => return Ok(None),
+            _ => return Err(unreadable()),
+        };
+        let body = &rest[..len];
+        if status != 0 {
+            return Err(HerdrError::Refused(failure(body).1));
+        }
+        let json: StatusJson = serde_json::from_slice(body).map_err(|_| unreadable())?;
+        Ok(Some((
+            read_status(&json)?,
+            start + header_end + 1 + len + tail,
+        )))
+    };
+    gate().transpose()
 }
 
 /// Reads the framed output of [`SCRIPT`]. O(output).
