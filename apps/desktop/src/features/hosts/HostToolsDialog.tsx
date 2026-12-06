@@ -195,10 +195,12 @@ export function HostToolsDialog({
   const compact = useSyncExternalStore(subscribeCompact, isCompact);
   const [level, setLevel] = useState<"sections" | "page">("page");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState<string>();
   const [tag, setTag] = useState("");
   const [section, setSection] = useState<Section>("Hosts");
   const [message, setMessage] = useState("");
   const host = view.hosts.find((item) => item.id === target);
+  const targetPending = target === savingFavourite || target === deleting;
   const identity = host?.settings.identity
     ? (vault.identities.find((item) => item.id === host.settings.identity)?.name ??
       "Saved identity")
@@ -252,6 +254,20 @@ export function HostToolsDialog({
         setMessage(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setSavingFavourite(undefined);
+    }
+  };
+
+  const deleteTarget = async () => {
+    if (!host || deleting) return;
+    setDeleting(host.id);
+    try {
+      await shell.hosts.deleteHost(host.id);
+      if (selected.current === host.id) changeTarget("");
+    } catch (failure) {
+      if (selected.current === host.id)
+        setMessage(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setDeleting(undefined);
     }
   };
 
@@ -414,14 +430,19 @@ export function HostToolsDialog({
               </button>
               {section === "Hosts" && (
                 <>
-                  <button className="btn" type="button" onClick={() => setEditing("add")}>
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={targetPending}
+                    onClick={() => setEditing("add")}
+                  >
                     Add host
                   </button>
                   {host && (
                     <button
                       className="btn"
                       type="button"
-                      disabled={savingFavourite === host.id}
+                      disabled={targetPending}
                       onClick={() => setEditing("edit")}
                     >
                       Edit host
@@ -471,24 +492,19 @@ export function HostToolsDialog({
                         <button
                           className="btn btn-danger"
                           type="button"
-                          onClick={() => {
-                            void shell.hosts.deleteHost(host.id).then(
-                              () => {
-                                if (selected.current === host.id) changeTarget("");
-                              },
-                              (failure: unknown) =>
-                                selected.current === host.id &&
-                                setMessage(
-                                  failure instanceof Error ? failure.message : String(failure),
-                                ),
-                            );
-                          }}
+                          disabled={Boolean(deleting)}
+                          onClick={() => void deleteTarget()}
                         >
                           Confirm delete
                         </button>
                       </div>
                     ) : (
-                      <button className="btn" type="button" onClick={() => setConfirmDelete(true)}>
+                      <button
+                        className="btn"
+                        type="button"
+                        disabled={Boolean(deleting)}
+                        onClick={() => setConfirmDelete(true)}
+                      >
                         Delete host
                       </button>
                     ))}

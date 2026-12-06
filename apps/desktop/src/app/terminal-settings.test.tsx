@@ -515,7 +515,7 @@ describe("Terminal settings in the dialog", () => {
     },
   );
 
-  it("holds Edit on the same target while removing it from a favourites-only picker", async () => {
+  it("holds Add and Edit on the same target while removing it from a favourites-only picker", async () => {
     const { app, web } = await start(async () => {});
     await app.hosts.setFavourite(web, true);
     const update = app.hosts.setFavourite.bind(app.hosts);
@@ -531,10 +531,48 @@ describe("Terminal settings in the dialog", () => {
     const dialog = page.getByRole("dialog", { name: "Host tools" });
     await dialog.getByRole("checkbox", { name: "Favourites only" }).click();
     await dialog.getByRole("button", { name: "Favourite", exact: true }).click();
+    await expect.element(dialog.getByRole("button", { name: "Add host" })).toBeDisabled();
     await expect.element(dialog.getByRole("button", { name: "Edit host" })).toBeDisabled();
     finish();
     await expect.element(dialog.getByRole("combobox", { name: "Target host" })).toHaveValue("");
   });
+
+  it.each(["success", "failure"])(
+    "holds both forms until a same-target deletion settles with %s",
+    async (outcome) => {
+      const { app, web, db } = await start(async () => {});
+      const remove = app.hosts.deleteHost.bind(app.hosts);
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      vi.spyOn(app.hosts, "deleteHost").mockImplementation(async (id) => {
+        await waiting;
+        if (outcome === "failure") throw new Error("Delete refused");
+        await remove(id);
+      });
+      app.openHostTools(web);
+      const dialog = page.getByRole("dialog", { name: "Host tools" });
+      const add = dialog.getByRole("button", { name: "Add host" });
+      const edit = dialog.getByRole("button", { name: "Edit host" });
+      const target = dialog.getByRole("combobox", { name: "Target host" });
+      await dialog.getByRole("button", { name: "Delete host" }).click();
+      const confirm = dialog.getByRole("button", { name: "Confirm delete" });
+      await confirm.click();
+      await expect.element(add).toBeDisabled();
+      await expect.element(edit).toBeDisabled();
+      await expect.element(confirm).toBeDisabled();
+      await target.selectOptions(db);
+      await expect.element(add).toBeEnabled();
+      await expect.element(edit).toBeEnabled();
+      await target.selectOptions(web);
+      await expect.element(add).toBeDisabled();
+      await expect.element(edit).toBeDisabled();
+      release();
+      await expect.element(add).toBeEnabled();
+      await expect.element(target).toHaveValue(outcome === "success" ? "" : web);
+    },
+  );
 
   it("cancels a late SSH prompt when a compact page goes back to sections", async () => {
     const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
