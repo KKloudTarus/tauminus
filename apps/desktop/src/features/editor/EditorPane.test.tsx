@@ -465,7 +465,7 @@ it("a read-only file shows the Read-only pill and its reason, and takes no edit"
   expect(editor.getByRole("button", { name: /^Save/u }).query()).toBeNull();
   // Shown in ranges, it has no whole text to save as another file either.
   f.store.openSaveAs("p");
-  expect(f.store.getSnapshot().docs.get("p")?.savingAs).not.toBe(true);
+  expect(f.store.getSnapshot().docs.get("p")?.saveAsDraft).toBeUndefined();
   expect(await f.store.saveAs("p", "copy.log")).toBe(
     "A file shown in ranges has no whole text to save.",
   );

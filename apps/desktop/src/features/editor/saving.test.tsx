@@ -161,6 +161,43 @@ it("a failed save shows the host's error, keeps the text and stops auto save unt
   expect(vi.mocked(f.client.write).mock.calls[2]?.[4]).toMatchObject({ auto: true });
 });
 
+async function queueManualSaveBeforeFailure(code: "auto_save_refused" | "connect_failed") {
+  const f = await fixture(undefined, { autoSave: true });
+  await render(<Mounted f={f} />);
+  let refuse!: (error: Error) => void;
+  vi.mocked(f.client.write).mockImplementationOnce(
+    () =>
+      new Promise((_resolve, reject) => {
+        refuse = reject;
+      }),
+  );
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  await expect.poll(() => vi.mocked(f.client.write).mock.calls.length).toBe(1);
+  await userEvent.keyboard(" more");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  f.settings.hostManual = "This host is guarded.";
+  f.policyChanged();
+  refuse(new SessionCommandError({ code, message: "Save interrupted" }));
+  return f;
+}
+
+it("runs the queued manual save with the original baseline after an automatic policy refusal", async () => {
+  const f = await queueManualSaveBeforeFailure("auto_save_refused");
+  await expect.poll(() => f.text("notes.txt")).toBe("list () more");
+  const [first, second] = vi.mocked(f.client.write).mock.calls;
+  expect(first?.[4].auto).toBe(true);
+  expect(second?.[4]).toMatchObject({ auto: false, expected: first?.[4].expected });
+});
+
+it("waits for an explicit retry when a pending save loses the connection", async () => {
+  const f = await queueManualSaveBeforeFailure("connect_failed");
+  await expect.element(pill("Not saved")).toBeVisible();
+  expect(f.client.write).toHaveBeenCalledTimes(1);
+  expect(await f.text("notes.txt")).toBe("list (");
+});
+
 it("no second write starts while one is in flight for the same file", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);
@@ -407,6 +444,31 @@ it("keeps the submitted name and shows a delayed Save as failure after a dismiss
   await expect.element(editor.getByRole("button", { name: "Cancel" })).toBeEnabled();
   await userEvent.keyboard("{Escape}");
   await expect.element(name).not.toBeInTheDocument();
+});
+
+it("preserves the Save as draft and reports a failed write after returning to the project", async () => {
+  const f = await fixture();
+  const view = await render(<Mounted f={f} />);
+  let rejectCopy!: (error: Error) => void;
+  vi.mocked(f.client.write).mockImplementationOnce(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectCopy = reject;
+      }),
+  );
+  f.store.open(f.request("locked.txt"));
+  const editor = page.getByRole("region", { name: "Editor: locked.txt" });
+  await editor.getByRole("button", { name: /^Save as/u }).click();
+  const field = editor.getByRole("textbox", { name: "Save as name" });
+  await field.fill("copy.txt");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(() => vi.mocked(f.client.write).mock.calls.length).toBe(1);
+  await view.rerender(<Mounted f={f} projectId="q" />);
+  rejectCopy(new Error("Storage is full"));
+  await expect.poll(() => f.store.getSnapshot().docs.get("p")?.saving).toBe(false);
+  await view.rerender(<Mounted f={f} />);
+  await expect.element(field).toHaveValue("copy.txt");
+  await expect.element(editor.getByRole("alert")).toMatchTextContent("Storage is full");
 });
 
 it("Escape leaves Save as and goes back to the text", async () => {

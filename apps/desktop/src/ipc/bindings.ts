@@ -1208,6 +1208,8 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  still running.
  */
 "not_allowed" | 
+/**  An automatic editor write was refused by policy before it could replace the file. */
+"auto_save_refused" | 
 /**
  *  Another device changed this saved host: the view shows what a
  *  connect to it now does, and the user accepts it first.

@@ -540,6 +540,9 @@ pub(crate) async fn inspector_write<R: tauri::Runtime>(
             })
         }
         Err(tauminus_app::ProjectFilesError::Gone) => Ok(InspectorSaveView::Gone),
+        Err(tauminus_app::ProjectFilesError::NotEligible(reason)) => {
+            Err(CommandError::new(ErrorCode::AutoSaveRefused, reason))
+        }
         Err(error) => Err(fs::fs_error(error)),
     }
 }

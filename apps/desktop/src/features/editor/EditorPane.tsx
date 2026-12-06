@@ -293,11 +293,13 @@ function DocumentView({
           {saveAs}
         </div>
       )}
-      {doc.savingAs === true && copyable && (
+      {doc.saveAsDraft && copyable && (
         <SaveAsField
           key={path}
-          name={name}
+          value={doc.saveAsDraft.name ?? name}
+          error={doc.saveAsDraft.error}
           busy={doc.saving}
+          change={(value) => store.setSaveAsName(projectId, value)}
           save={(value) => store.saveAs(projectId, value)}
           cancel={() => {
             store.closeSaveAs(projectId);
@@ -485,28 +487,27 @@ function ImagePreview({ blob, name }: { blob: Blob; name: string }) {
 
 /** Save as: a new name beside the file. Enter saves, Escape goes back to the text. */
 function SaveAsField({
-  name,
+  value,
+  error,
+  change,
   busy,
   save,
   cancel,
 }: {
-  name: string;
+  value: string;
+  error: string | undefined;
+  change: (value: string) => void;
   busy: boolean;
   save: (name: string) => Promise<string | undefined>;
   cancel: () => void;
 }) {
-  const [value, setValue] = useState(name);
-  const [error, setError] = useState<string>();
-  const submit = () => {
-    if (!busy) void save(value).then(setError);
-  };
   return (
     <form
       className="tm-editor-banner tm-editor-saveas"
       aria-label="Save as"
       onSubmit={(event) => {
         event.preventDefault();
-        submit();
+        if (!busy) void save(value);
       }}
     >
       <Field label="Save as name" error={error} hint="A new file in the same folder.">
@@ -518,10 +519,7 @@ function SaveAsField({
             value={value}
             readOnly={busy}
             spellCheck={false}
-            onChange={(event) => {
-              setValue(event.target.value);
-              setError(undefined);
-            }}
+            onChange={(event) => change(event.target.value)}
             onKeyDown={(event) => {
               if (event.key !== "Escape") return;
               event.preventDefault();

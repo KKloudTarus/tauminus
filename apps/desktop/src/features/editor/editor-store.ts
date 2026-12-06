@@ -98,7 +98,7 @@ export interface EditorDoc {
   /** The file is gone from the host: Recreate or Save as. */
   readonly gone?: boolean;
   /** The Save as field is open. */
-  readonly savingAs?: boolean;
+  readonly saveAsDraft?: { readonly name?: string; readonly error?: string } | undefined;
   /** The conflict dialog is open; Keep editing closes it and leaves the conflict. */
   readonly resolving?: boolean;
   /** The file as the host holds it now, beside the text, while Compare shows. */
@@ -1003,12 +1003,23 @@ export class EditorStore {
         expected,
       });
     } catch (error) {
-      this.#again.delete(projectId);
+      if (this.#snapshot.docs.get(projectId)?.generation !== generation) return false;
       this.#doc(
         projectId,
         { saving: false, error: message(error, "The file could not be saved."), paused: true },
         generation,
       );
+      // A policy refusal happened before publication. A manual save queued by
+      // the user may proceed with the original baseline and the latest text.
+      if (
+        trigger === "auto" &&
+        error instanceof SessionCommandError &&
+        error.code === "auto_save_refused"
+      ) {
+        this.#settle(projectId);
+      } else {
+        this.#again.delete(projectId);
+      }
       return false;
     }
     const after = this.#snapshot.docs.get(projectId);
@@ -1236,11 +1247,17 @@ export class EditorStore {
 
   /** Opens the Save as field of a document with text. */
   openSaveAs(projectId: string): void {
-    if (whole(this.#snapshot.docs.get(projectId)?.body)) this.#doc(projectId, { savingAs: true });
+    const doc = this.#snapshot.docs.get(projectId);
+    if (doc && whole(doc.body) && !doc.saveAsDraft) this.#doc(projectId, { saveAsDraft: {} });
+  }
+
+  setSaveAsName(projectId: string, name: string): void {
+    const doc = this.#snapshot.docs.get(projectId);
+    if (doc?.saveAsDraft && !doc.saving) this.#doc(projectId, { saveAsDraft: { name } });
   }
 
   closeSaveAs(projectId: string): void {
-    this.#doc(projectId, { savingAs: false });
+    this.#doc(projectId, { saveAsDraft: undefined });
   }
 
   /**
@@ -1260,11 +1277,14 @@ export class EditorStore {
       return Promise.resolve("A file shown in ranges has no whole text to save.");
     const slash = source.path.lastIndexOf("/");
     const problem = saveAsNameError(name, source.path.slice(slash + 1));
-    if (problem) return Promise.resolve(problem);
+    if (problem) {
+      if (doc.saveAsDraft) this.#doc(projectId, { saveAsDraft: { name, error: problem } });
+      return Promise.resolve(problem);
+    }
     const path = `${source.path.slice(0, slash + 1)}${name}`;
     // The write in flight until the copy opens: Close, another open and a
     // second Save as wait for all of it, as they wait for a save.
-    const run = this.#saveAs(projectId, path, doc, source, state.doc);
+    const run = this.#saveAs(projectId, path, doc, source, state.doc, name);
     const write = run.then((refused) => refused === undefined);
     this.#writing.set(projectId, write);
     void write.then(() => {
@@ -1279,12 +1299,26 @@ export class EditorStore {
     doc: EditorDoc,
     source: OpenRequest,
     written: Text,
+    name: string,
   ): Promise<string | undefined> {
     if (doc.body.kind !== "text") return "Wait for the file to finish loading or saving.";
     const { body, generation } = doc;
     this.#cancel(projectId);
     this.#reloads.delete(projectId);
-    this.#doc(projectId, { saving: true });
+    this.#doc(projectId, { saving: true, ...(doc.saveAsDraft && { saveAsDraft: { name } }) });
+    const refused = (error: string) => {
+      this.#doc(
+        projectId,
+        {
+          saving: false,
+          paused: true,
+          ...(doc.saveAsDraft && { saveAsDraft: { name, error } }),
+        },
+        generation,
+      );
+      this.#settle(projectId);
+      return error;
+    };
     let result: InspectorSaveView;
     try {
       result = await source.files.write(projectId, source.scope, path, written.toString(), {
@@ -1297,18 +1331,14 @@ export class EditorStore {
     } catch (error) {
       // A failed write stops auto save until a manual save succeeds; a
       // manual save asked for meanwhile is for this file, which stays.
-      this.#doc(projectId, { saving: false, paused: true }, generation);
-      this.#settle(projectId);
-      return error instanceof SessionCommandError && error.code === "already_exists"
-        ? "That name already exists."
-        : message(error, "The file could not be saved.");
+      return refused(
+        error instanceof SessionCommandError && error.code === "already_exists"
+          ? "That name already exists."
+          : message(error, "The file could not be saved."),
+      );
     }
     if (this.#snapshot.docs.get(projectId)?.generation !== generation) return undefined;
-    if (result.kind !== "saved") {
-      this.#doc(projectId, { saving: false, paused: true }, generation);
-      this.#settle(projectId);
-      return "That name already exists.";
-    }
+    if (result.kind !== "saved") return refused("That name already exists.");
     if (body.readOnly !== undefined) {
       this.#replace({ ...source, path });
       return undefined;
@@ -1330,7 +1360,7 @@ export class EditorStore {
         language,
         plainBecause: undefined,
         saving: false,
-        savingAs: false,
+        saveAsDraft: undefined,
         dirty: now ? !cm.sameText(now.doc, written) : false,
         savedAt: Date.now(),
         error: undefined,
