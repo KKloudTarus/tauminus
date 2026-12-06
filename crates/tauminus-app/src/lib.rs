@@ -20,6 +20,7 @@ mod files;
 mod fill;
 mod forwards;
 mod git_changes;
+pub mod guard_broker;
 #[cfg(any(test, feature = "testing"))]
 pub mod helper_host;
 pub mod history;
