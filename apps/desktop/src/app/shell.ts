@@ -182,6 +182,7 @@ export interface ClosePrompt {
 export type WorkspaceAction = "save" | "open" | "delete" | "retained";
 
 interface ShellState {
+  hostTools?: { host: string | null; edit: boolean } | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   paletteOpen: boolean;
@@ -1082,9 +1083,6 @@ export class AppShell {
   readonly #toastListeners = new Set<(message: string) => void>();
   /** Toast messages raised before a view listened. */
   readonly #toastsHeld: string[] = [];
-  readonly #toolsListeners = new Set<(host: string) => void>();
-  /** The host of an Open in Host tools no panel was listening for yet. */
-  #toolsHeld: string | undefined;
   /** The room the panes of the shown tab have, once a tab has been drawn. */
   #workArea: { width: number; height: number } | undefined;
   #stopScheme: (() => void) | undefined;
@@ -3320,13 +3318,13 @@ export class AppShell {
   }
 
   /** Connects to a saved host in a new tab, or says why it cannot. */
-  connectHost(host: HostView): void {
+  connectHost(host: HostView): Opened {
     const spec = this.#terminalSpec(host);
     if (typeof spec === "string") {
       this.hosts.notify(`${host.label}: ${spec}`);
-      return;
+      return { ok: false, reason: spec };
     }
-    this.connect(spec);
+    return this.connect(spec);
   }
 
   /**
@@ -3509,34 +3507,15 @@ export class AppShell {
     });
   }
 
-  /**
-   * Open in Host tools: closes Settings, shows the tree and asks its panel
-   * for the editor of saved host `id`, where every field of the host is set
-   * (the character set among them).
-   */
-  openHostTools(id: string): void {
+  openHostTools(id: string | null, edit = false): void {
+    if (id !== null && !this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
     this.settings.controller.close();
-    this.showTree();
-    if (this.#toolsListeners.size === 0) {
-      // The tree is not mounted yet: its panel takes the request when it listens.
-      this.#toolsHeld = id;
-      return;
-    }
-    for (const listener of this.#toolsListeners) listener(id);
+    this.#set({ ...this.#state, hostTools: { host: id, edit } });
   }
 
-  /** Calls `listener` with the host each Open in Host tools names, a held one first. */
-  onHostTools = (listener: (host: string) => void): (() => void) => {
-    this.#toolsListeners.add(listener);
-    if (this.#toolsHeld !== undefined) {
-      const held = this.#toolsHeld;
-      this.#toolsHeld = undefined;
-      listener(held);
-    }
-    return () => {
-      this.#toolsListeners.delete(listener);
-    };
-  };
+  closeHostTools(): void {
+    this.#set({ ...this.#state, hostTools: undefined });
+  }
 
   /** The editor that `addHost` opened closed. */
   addHostDone(): void {

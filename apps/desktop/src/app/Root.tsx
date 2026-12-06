@@ -8,12 +8,13 @@ import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
 import { Inspector } from "@/features/inspector/Inspector.tsx";
 import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 
-import { Button } from "@/design/Button.tsx";
+import { Button, IconButton } from "@/design/Button.tsx";
 import { type MenuEntry } from "@/design/Menu.tsx";
-import { Power, Settings, StartScreen, TerminalMark } from "@/design/icons.tsx";
+import { Layers, Power, Settings, StartScreen, TerminalMark } from "@/design/icons.tsx";
 import { layerOpen } from "@/design/focus.ts";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
+import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import { isProd, messageOf } from "@/features/hosts/hosts-store.ts";
 import { type Action, displayChord } from "@/features/keymap/keymap.ts";
@@ -83,6 +84,7 @@ export function Root({
     pickedProject,
     pickedHost,
     workspaceAction,
+    hostTools,
     quitDialogOpen,
     quitTransfers,
     hostLinks,
@@ -469,7 +471,7 @@ export function Root({
           preflight={shell.preflight}
           installs={shell.installs}
           dependencies={shell.dependencies}
-          onOpenHostTools={(id) => shell.openHostTools(id)}
+          onOpenHostTools={(id) => shell.openHostTools(id, true)}
           notify={(text) => shell.toast(text)}
           trayAvailable={lifecycleStatus.trayAvailable}
           updates={shell.updates}
@@ -487,6 +489,14 @@ export function Root({
           impact={shutdownImpact}
           onKeepRunning={() => shell.closeQuitDialog()}
           onConfirmQuit={() => shell.confirmQuit()}
+        />
+      )}
+      {hostTools && (
+        <HostToolsDialog
+          shell={shell}
+          initialHost={hostTools.host}
+          initialEdit={hostTools.edit}
+          onClose={() => shell.closeHostTools()}
         />
       )}
       {workspaceAction && (
@@ -553,20 +563,28 @@ function HostSidebar({ shell }: { shell: AppShell }) {
       snippets={snippets}
       highlightSets={highlightSets}
       footer={
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<Settings />}
-          {...(reason ? { disabled: true, reason } : {})}
-          {...(settingsChord ? { kbd: displayChord(settingsChord, shell.platform) } : {})}
-          onClick={() => {
-            shell.commands.run("app.settings");
-            // A sheet covers the dialog's opener, so opening Settings puts it away.
-            dismiss();
-          }}
-        >
-          Settings
-        </Button>
+        <>
+          <IconButton
+            size="sm"
+            label="Host tools"
+            icon={<Layers />}
+            onClick={() => shell.openHostTools(shell.focusedHost()?.id ?? null)}
+          />
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Settings />}
+            {...(reason ? { disabled: true, reason } : {})}
+            {...(settingsChord ? { kbd: displayChord(settingsChord, shell.platform) } : {})}
+            onClick={() => {
+              shell.commands.run("app.settings");
+              // A sheet covers the dialog's opener, so opening Settings puts it away.
+              dismiss();
+            }}
+          >
+            Settings
+          </Button>
+        </>
       }
     />
   );

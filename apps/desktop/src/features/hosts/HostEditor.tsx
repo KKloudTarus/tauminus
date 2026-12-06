@@ -273,7 +273,7 @@ export function EditorDialog({
   );
 }
 
-function HostForm({
+export function HostForm({
   store,
   host,
   identities,
@@ -425,14 +425,16 @@ function HostForm({
         </p>
       )}
       <div className="grid grid-cols-[1fr_7rem] gap-2">
-        <Field label="User (blank inherits)">
-          <input
-            value={user}
-            onChange={(e) => setUser(e.target.value)}
-            spellCheck={false}
-            className={FIELD}
-          />
-        </Field>
+        {protocol !== "telnet" && (
+          <Field label="User (blank inherits)">
+            <input
+              value={user}
+              onChange={(e) => setUser(e.target.value)}
+              spellCheck={false}
+              className={FIELD}
+            />
+          </Field>
+        )}
         <Field label="Port">
           <input
             value={portText}
@@ -461,50 +463,54 @@ function HostForm({
           className={FIELD}
         />
       </Field>
-      <Field label="Jump hosts (like ssh -J; blank inherits)">
-        <input
-          disabled={direct}
-          value={jumps}
-          onChange={(e) => setJumps(e.target.value)}
-          placeholder="user@bastion:22"
-          spellCheck={false}
-          className={`${FIELD} font-mono`}
-        />
-      </Field>
-      <label className="mb-3 flex items-center gap-2">
-        <input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} />
-        <span>Connect directly, without the group's jump hosts</span>
-      </label>
-      {host?.settings.route && host.settings.route.kind !== "direct" && (
-        <p className="mb-3 text-xs opacity-70">
-          Connects through {describeRoute(host.settings.route)}. It came from ~/.ssh/config and is
-          kept as it is.
-        </p>
+      {protocol !== "telnet" && (
+        <>
+          <Field label="Jump hosts (like ssh -J; blank inherits)">
+            <input
+              disabled={direct}
+              value={jumps}
+              onChange={(e) => setJumps(e.target.value)}
+              placeholder="user@bastion:22"
+              spellCheck={false}
+              className={`${FIELD} font-mono`}
+            />
+          </Field>
+          <label className="mb-3 flex items-center gap-2">
+            <input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} />
+            <span>Connect directly, without the group's jump hosts</span>
+          </label>
+          {host?.settings.route && host.settings.route.kind !== "direct" && (
+            <p className="mb-3 text-xs opacity-70">
+              Connects through {describeRoute(host.settings.route)}. It came from ~/.ssh/config and
+              is kept as it is.
+            </p>
+          )}
+          <Field label="Key files (blank uses ssh-agent and ~/.ssh/id_*)">
+            <input
+              value={identityFiles}
+              onChange={(e) => setIdentityFiles(e.target.value)}
+              placeholder="~/.ssh/id_work"
+              spellCheck={false}
+              className={`${FIELD} font-mono`}
+            />
+          </Field>
+          <Field label="Agent socket (IdentityAgent; blank inherits, else the default agent; none turns it off)">
+            <input
+              value={identityAgent}
+              onChange={(e) => setIdentityAgent(e.target.value)}
+              placeholder="~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
+              spellCheck={false}
+              className={`${FIELD} font-mono`}
+            />
+          </Field>
+          <IdentityField value={identity} onChange={setIdentity} identities={identities} />
+          <SessionFields
+            value={session}
+            onChange={setSession}
+            inherited={host?.forwardsAgent ?? false}
+          />
+        </>
       )}
-      <Field label="Key files (blank uses ssh-agent and ~/.ssh/id_*)">
-        <input
-          value={identityFiles}
-          onChange={(e) => setIdentityFiles(e.target.value)}
-          placeholder="~/.ssh/id_work"
-          spellCheck={false}
-          className={`${FIELD} font-mono`}
-        />
-      </Field>
-      <Field label="Agent socket (IdentityAgent; blank inherits, else the default agent; none turns it off)">
-        <input
-          value={identityAgent}
-          onChange={(e) => setIdentityAgent(e.target.value)}
-          placeholder="~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
-          spellCheck={false}
-          className={`${FIELD} font-mono`}
-        />
-      </Field>
-      <IdentityField value={identity} onChange={setIdentity} identities={identities} />
-      <SessionFields
-        value={session}
-        onChange={setSession}
-        inherited={host?.forwardsAgent ?? false}
-      />
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit (on when tagged prod)" />
       {highlightSets && (
         <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />

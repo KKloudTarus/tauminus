@@ -196,16 +196,42 @@ describe("Terminal settings in the dialog", () => {
     const { app, web } = await start(async () => {});
     app.settings.open({ group: "connections", host: web });
     await page.getByRole("button", { name: "Open in Host tools" }).click();
-    await expect.element(page.getByRole("dialog", { name: "Edit web" })).toBeVisible();
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    await expect.element(tools).toBeVisible();
+    await expect.element(tools.getByRole("heading", { name: "Edit web" })).toBeVisible();
+    expect(page.getByRole("dialog").elements()).toHaveLength(1);
     expect(app.settings.controller.request).toBeUndefined();
     expect(page.getByRole("dialog", { name: "Settings" }).elements()).toHaveLength(0);
   });
 
+  it("keeps the active pane when changing targets or editing inside Host tools", async () => {
+    const { app, web } = await start(async () => {});
+    const active = app.workspace.activeTab;
+    app.openHostTools(null);
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const target = tools.getByRole("combobox", { name: "Target host" });
+    await expect.element(target).toHaveValue("");
+    expect(tools.getByRole("button", { name: "Edit host" }).elements()).toHaveLength(0);
+    await target.selectOptions(web);
+    await expect.element(tools.getByText("web.test", { exact: true })).toBeVisible();
+    await tools.getByRole("button", { name: "Edit host" }).click();
+    await expect.element(tools.getByRole("heading", { name: "Edit web" })).toBeVisible();
+    expect(page.getByRole("dialog").elements()).toHaveLength(1);
+    await tools.getByRole("button", { name: "Cancel" }).click();
+    await tools.getByRole("button", { name: "Add host" }).click();
+    await expect.element(tools.getByRole("heading", { name: "New host" })).toBeVisible();
+    expect(page.getByRole("dialog").elements()).toHaveLength(1);
+    await tools.getByRole("button", { name: "Cancel" }).click();
+    await tools.getByRole("button", { name: "Close", exact: true }).click();
+    expect(app.workspace.activeTab).toBe(active);
+  });
+
   it("opens no editor for a host that is not saved", async () => {
     const { app } = await start(async () => {});
+    const before = app.getState().sidebar;
     app.openHostTools("gone");
-    await expect.element(page.getByText("Hosts", { exact: true }).first()).toBeVisible();
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(page.getByRole("dialog", { name: /^Edit / }).elements()).toHaveLength(0);
+    expect(app.getState().hostTools).toBeUndefined();
+    expect(app.getState().sidebar).toBe(before);
+    expect(page.getByRole("dialog", { name: "Host tools" }).elements()).toHaveLength(0);
   });
 });

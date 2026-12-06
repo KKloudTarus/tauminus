@@ -44,7 +44,7 @@ export function HostLinkStatus({
   );
 }
 
-function describeLink(link: LinkView | undefined): string {
+export function describeLink(link: LinkView | undefined): string {
   switch (link?.kind) {
     case "connecting":
       return "Connecting";
