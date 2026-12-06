@@ -18,6 +18,8 @@ import type {
   KeyReplacementSpec,
   LinkLimitsSpec,
   PromptHandler,
+  SshConfigImported,
+  SshConfigPreview,
 } from "@/ipc/index.ts";
 
 import { type MoveOutcome, orderHosts } from "./reorder.ts";
@@ -25,6 +27,20 @@ import { type MoveOutcome, orderHosts } from "./reorder.ts";
 export interface HostsState {
   readonly view: HostsView;
   readonly pendingDeletes: ReadonlyMap<string, Promise<void>>;
+  readonly sshImport?:
+    | { kind: "finalizing" }
+    | { kind: "complete"; done: SshConfigImported; count: number }
+    | { kind: "failed"; message: string }
+    | undefined;
+  /**
+   * A file or cloud import that runs without holding Add host open: one
+   * started detached, or while an SSH write was finalizing.
+   */
+  readonly backgroundImport?:
+    | { kind: "pending"; text: string }
+    | { kind: "report"; text: string; partial: boolean }
+    | { kind: "failed"; text: string }
+    | undefined;
   readonly status: "loading" | "ready" | "failed";
   /** Why the list could not load; the sidebar shows it instead of hosts. */
   readonly error: string | undefined;
@@ -34,7 +50,7 @@ export interface HostsState {
   readonly notice: string | undefined;
 }
 
-const EMPTY: HostsView = { groups: [], hosts: [], order: [] };
+const EMPTY: HostsView = { groups: [], hosts: [], order: [], revision: 0 };
 
 /** The tag that marks a production host, as the domain's `PROD_TAG` names it. */
 export const PROD_TAG = "prod";
@@ -53,11 +69,13 @@ export const IMPORT_SOURCES: Record<ImportKind, string> = {
   secureCrt: "SecureCRT",
 };
 
-function importNotice(result: ImportResult, from: string): string {
+/** What an import did, in a sentence: what it added, and each skip and why. */
+export function importNotice(result: ImportResult, from: string): string {
   const skipped = result.skippedCount;
   const unlisted = skipped - result.skipped.length;
   const listed = result.skipped.map((s) => `${s.alias} (${s.reason})`).join(", ");
   return (
+    (result.durabilityWarning ? `${result.durabilityWarning} ` : "") +
     `Imported ${result.added} ${result.added === 1 ? "host" : "hosts"} from ${from}` +
     (skipped > 0 ? `; skipped ${skipped}: ${listed}` : "") +
     (unlisted > 0 ? `, and ${unlisted} more` : "")
@@ -85,6 +103,7 @@ export class HostsStore {
   #guarded = new Map<string, boolean>();
   #hosts = new Map<string, HostView>();
   #epoch = 0;
+  #aliasEpoch = 0;
   #moveQueue: Promise<unknown> = Promise.resolve();
 
   constructor(client: HostsClient) {
@@ -104,23 +123,25 @@ export class HostsStore {
   getSnapshot = (): HostsState => this.#state;
 
   async load(): Promise<void> {
-    const epoch = ++this.#epoch;
-    try {
-      const [view, configAliases] = await Promise.all([
-        this.#client.list(),
-        this.#client.configAliases().catch((error: unknown) => {
-          // The import offer is optional; the list still loads.
+    const aliases = ++this.#aliasEpoch;
+    await Promise.all([
+      this.#loadView(),
+      this.#client
+        .configAliases()
+        .catch((error: unknown) => {
           console.warn("could not read ~/.ssh/config", error);
           return 0;
+        })
+        .then((configAliases) => {
+          if (aliases === this.#aliasEpoch) this.#set({ ...this.#state, configAliases });
         }),
-      ]);
-      // A mutation or newer load already landed while aliases were probing;
-      // keep the newer host list and update only the alias count.
-      if (epoch !== this.#epoch) {
-        this.#set({ ...this.#state, configAliases });
-        return;
-      }
-      this.#setView(view, { status: "ready", error: undefined, configAliases }, false);
+    ]);
+  }
+
+  async #loadView(): Promise<void> {
+    const epoch = ++this.#epoch;
+    try {
+      this.#setView(await this.#client.list());
     } catch (error) {
       if (epoch !== this.#epoch) return;
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
@@ -168,10 +189,9 @@ export class HostsStore {
    * that was not listed before.
    */
   async saveHost(host: HostInput): Promise<string | undefined> {
-    const epoch = this.#epoch;
     const before = new Set(this.#hosts.keys());
     const view = await this.#client.saveHost(host);
-    await this.#publish(epoch, view);
+    this.#setView(view);
     if (host.id) return host.id;
     return view.hosts.find(
       (h) => !before.has(h.id) && h.label === host.label && h.address === host.address,
@@ -194,34 +214,23 @@ export class HostsStore {
   }
 
   async duplicateHost(id: string): Promise<void> {
-    const epoch = this.#epoch;
-    await this.#publish(epoch, await this.#client.duplicateHost(id));
+    this.#setView(await this.#client.duplicateHost(id));
   }
 
   async setFavourite(id: string, favourite: boolean): Promise<void> {
-    const epoch = this.#epoch;
-    await this.#publish(epoch, await this.#client.setFavourite(id, favourite));
+    this.#setView(await this.#client.setFavourite(id, favourite));
   }
 
+  /**
+   * Deletes host `id`. A second call while the first is pending joins it,
+   * and `pendingDeletes` lists the hosts whose delete has not replied yet.
+   */
   deleteHost(id: string): Promise<void> {
     const existing = this.#state.pendingDeletes.get(id);
     if (existing) return existing;
-    const epoch = this.#epoch;
     const request = Promise.resolve()
       .then(() => this.#client.deleteHost(id))
-      .then((reply) => {
-        // Another write landed. Its other hosts are newer, but this deletion is
-        // confirmed even if the inventory refresh fails or a later one wins.
-        if (epoch !== this.#epoch && this.#hosts.has(id)) {
-          const { view } = this.#state;
-          this.#setView({
-            ...view,
-            hosts: view.hosts.filter((host) => host.id !== id),
-            order: view.order.filter((hostId) => hostId !== id),
-          });
-        }
-        return this.#publish(epoch, reply);
-      })
+      .then((reply) => this.#setView(reply))
       .finally(() => {
         const pendingDeletes = new Map(this.#state.pendingDeletes);
         pendingDeletes.delete(id);
@@ -241,10 +250,9 @@ export class HostsStore {
    */
   moveHost(id: string, target: HostMoveTarget): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
-      const epoch = this.#epoch;
       const fallback = this.orderedHosts().map((h) => h.id);
       const result = await this.#client.moveHost(id, target, fallback);
-      await this.#publish(epoch, result.view);
+      this.#setView(result.view);
       if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
@@ -262,11 +270,10 @@ export class HostsStore {
     return this.#enqueueMove(async () => {
       const ordered = this.orderedHosts();
       if (!ordered.some((h) => h.id === id)) return undefined;
-      const epoch = this.#epoch;
       const fallback = ordered.map((h) => h.id);
       const target: HostMoveTarget = delta < 0 ? { kind: "stepUp" } : { kind: "stepDown" };
       const result = await this.#client.moveHost(id, target, fallback);
-      await this.#publish(epoch, result.view);
+      this.#setView(result.view);
       if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
@@ -285,32 +292,82 @@ export class HostsStore {
   }
 
   async saveGroup(group: GroupInput): Promise<void> {
-    const epoch = this.#epoch;
-    await this.#publish(epoch, await this.#client.saveGroup(group));
+    this.#setView(await this.#client.saveGroup(group));
   }
 
   async deleteGroup(id: string): Promise<void> {
-    const epoch = this.#epoch;
-    await this.#publish(epoch, await this.#client.deleteGroup(id));
+    this.#setView(await this.#client.deleteGroup(id));
   }
 
-  async importConfig(): Promise<void> {
-    const epoch = this.#epoch;
-    const result = await this.#client.importConfig();
-    await this.#publish(epoch, result.view, { notice: importNotice(result, "~/.ssh/config") });
+  /** What importing each alias of `~/.ssh/config` would do; nothing is saved. */
+  sshConfigPreview(): Promise<SshConfigPreview> {
+    return this.#client.sshConfigPreview();
+  }
+
+  /**
+   * Imports the aliases at `chosen`, positions in the preview `token`
+   * showed. The list shows the hosts saved; Add host reports the rest.
+   */
+  async importSshConfig(
+    token: number,
+    chosen: readonly number[],
+    onFinalizing?: () => void,
+  ): Promise<SshConfigImported> {
+    if (this.#state.sshImport?.kind === "finalizing")
+      throw new Error("An SSH config import is still finalizing");
+    let finalizing = false;
+    try {
+      const done = await this.#client.importSshConfig(token, chosen, () => {
+        finalizing = true;
+        this.#set({ ...this.#state, sshImport: { kind: "finalizing" } });
+        onFinalizing?.();
+      });
+      if (finalizing) {
+        // Its list is shown only if no newer one is: see `#setView`.
+        this.#setView(done.result.view, {
+          sshImport: { kind: "complete", done, count: chosen.length },
+          notice: [done.durabilityWarning, importNotice(done.result, "~/.ssh/config")]
+            .filter(Boolean)
+            .join(" "),
+        });
+      } else {
+        this.#setView(
+          done.result.view,
+          done.durabilityWarning ? { notice: done.durabilityWarning } : {},
+        );
+      }
+      return done;
+    } catch (error) {
+      if (finalizing) {
+        const message = messageOf(error);
+        this.#set({ ...this.#state, sshImport: { kind: "failed", message }, notice: message });
+      }
+      throw error;
+    }
+  }
+
+  clearSshImportReport(): void {
+    if (this.#state.sshImport && this.#state.sshImport.kind !== "finalizing")
+      this.#set({ ...this.#state, sshImport: undefined });
   }
 
   /**
    * Imports from another client's file, which the backend asks the user
-   * for; picking nothing changes nothing.
+   * for; picking nothing changes nothing and gives `null`. A `detached`
+   * import keeps its progress and result here, as `backgroundImport`, so
+   * Add host can close while it runs: a file on a stalled mount must not
+   * keep the dialog open, and the backend ends the import by its deadline.
    */
-  async importFrom(kind: ImportKind): Promise<void> {
-    const epoch = this.#epoch;
-    const result = await this.#client.importFrom(kind);
-    if (!result) return;
-    await this.#publish(epoch, result.view, {
-      notice: importNotice(result, IMPORT_SOURCES[kind] ?? kind),
-    });
+  async importFrom(kind: ImportKind, detached = false): Promise<ImportResult | null> {
+    const from = IMPORT_SOURCES[kind] ?? kind;
+    return this.#importOther(
+      from,
+      async () => {
+        const result = await this.#client.importFrom(kind);
+        return result && { result, notice: importNotice(result, from) };
+      },
+      detached,
+    );
   }
 
   /** What importing a cloud account would do, as its CLI lists it now. */
@@ -318,19 +375,73 @@ export class HostsStore {
     return this.#client.cloudPreview(ask);
   }
 
-  /** Imports what the preview with `token` showed. */
-  async cloudImport(token: number, from: string): Promise<void> {
-    const epoch = this.#epoch;
-    const done = await this.#client.cloudImport(token);
-    const changes = [
-      done.moved > 0 ? `${done.moved} moved` : "",
-      done.back > 0 ? `${done.back} back` : "",
-      done.gone > 0 ? `${done.gone} gone from the account` : "",
-    ].filter(Boolean);
-    await this.#publish(epoch, done.result.view, {
-      notice:
-        importNotice(done.result, from) + (changes.length > 0 ? `; ${changes.join(", ")}` : ""),
-    });
+  /**
+   * Imports what the preview with `token` showed. A `detached` import keeps
+   * its progress and result in `backgroundImport`, as a file import does, so
+   * Add host can close while the save runs.
+   */
+  async cloudImport(token: number, from: string, detached = false): Promise<void> {
+    await this.#importOther(
+      from,
+      async () => {
+        const done = await this.#client.cloudImport(token);
+        const changes = [
+          done.moved > 0 ? `${done.moved} moved` : "",
+          done.back > 0 ? `${done.back} back` : "",
+          done.gone > 0 ? `${done.gone} gone from the account` : "",
+        ].filter(Boolean);
+        return {
+          result: done.result,
+          notice:
+            importNotice(done.result, from) + (changes.length > 0 ? `; ${changes.join(", ")}` : ""),
+        };
+      },
+      detached,
+    );
+  }
+
+  /**
+   * Runs one import and shows its result. Its list is shown only if no newer
+   * one is (see `#setView`): a host saved or deleted while it ran keeps its
+   * change in whichever order the replies arrive.
+   */
+  async #importOther(
+    from: string,
+    write: () => Promise<{ result: ImportResult; notice: string } | null>,
+    detached = false,
+  ): Promise<ImportResult | null> {
+    if (this.#state.backgroundImport?.kind === "pending")
+      throw new Error("Another import is still running");
+    const finalizing = this.#state.sshImport?.kind === "finalizing";
+    const background = finalizing || detached;
+    if (background || this.#state.backgroundImport) {
+      this.#set({
+        ...this.#state,
+        backgroundImport: background
+          ? { kind: "pending", text: `Importing from ${from}… You can close this dialog.` }
+          : undefined,
+      });
+    }
+    try {
+      const done = await write();
+      if (!done) {
+        if (background) this.#set({ ...this.#state, backgroundImport: undefined });
+        return null;
+      }
+      const { result, notice } = done;
+      const report = { kind: "report", text: notice, partial: result.skippedCount > 0 } as const;
+      const shown: Partial<HostsState> = background
+        ? { notice, backgroundImport: report }
+        : { notice };
+      this.#setView(result.view, shown);
+      return result;
+    } catch (error) {
+      if (background) {
+        const text = `Import from ${from} failed: ${messageOf(error)}`;
+        this.#set({ ...this.#state, notice: text, backgroundImport: { kind: "failed", text } });
+      }
+      throw error;
+    }
   }
 
   /** Shows `text` where import results appear, for example why a host cannot connect. */
@@ -342,33 +453,23 @@ export class HostsStore {
     if (this.#state.notice !== undefined) this.#set({ ...this.#state, notice: undefined });
   }
 
-  /** Concurrent replies can arrive in a different order than their writes.
-   * Once another snapshot landed, publish the current stored inventory instead. */
-  async #publish(epoch: number, view: HostsView, extra?: Partial<HostsState>): Promise<void> {
-    if (epoch === this.#epoch) {
-      this.#setView(view, extra);
+  /**
+   * Shows `view` with `extra`, unless the list shown has a later revision:
+   * replies can arrive in another order than their changes were saved, and
+   * an older list would undo a newer change. `extra` applies either way. A
+   * shown list ends the wait of an earlier refresh, so its failure is not
+   * reported.
+   */
+  #setView(view: HostsView, extra: Partial<HostsState> = {}): void {
+    if (view.revision < this.#state.view.revision) {
+      this.#set({ ...this.#state, ...extra });
       return;
     }
-    const refresh = ++this.#epoch;
-    try {
-      const latest = await this.#client.list();
-      if (refresh === this.#epoch)
-        this.#setView(latest, { ...extra, status: "ready", error: undefined });
-      else if (extra) this.#set({ ...this.#state, ...extra });
-    } catch (error) {
-      // The write succeeded. A failed reread must not make the caller retry it.
-      if (refresh === this.#epoch) {
-        this.#set({ ...this.#state, ...extra, status: "failed", error: messageOf(error) });
-      }
-    }
-  }
-
-  #setView(view: HostsView, extra: Partial<HostsState> = {}, bumpEpoch = true): void {
-    if (bumpEpoch) this.#epoch += 1;
+    this.#epoch += 1;
     this.#groupNames = new Map(view.groups.map((g) => [g.id, g.name]));
     this.#guarded = new Map(view.hosts.map((h) => [h.id, h.guarded]));
     this.#hosts = new Map(view.hosts.map((h) => [h.id, h]));
-    this.#set({ ...this.#state, ...extra, view });
+    this.#set({ ...this.#state, status: "ready", error: undefined, ...extra, view });
   }
 
   #set(state: HostsState): void {

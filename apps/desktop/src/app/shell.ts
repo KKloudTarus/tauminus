@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { filePagerCommand } from "./file-pager.ts";
+import { agentsClient, type AgentsClient } from "@/ipc/index.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
@@ -44,6 +45,7 @@ import {
   Workspace,
 } from "@/features/workspace/workspace.ts";
 import { type LiveSnapshot, snapshotOf } from "@/features/hosts/host-axes.ts";
+import type { AddHostMode } from "@/features/hosts/add-host.ts";
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
@@ -205,6 +207,8 @@ interface ShellState {
    * the tree shows until its editor closes. Never saved.
    */
   addingHost: boolean;
+  /** The mode that Add host opens in, as `addHost` asked. Never saved. */
+  addHostMode: AddHostMode;
   /**
    * Bumped when the tree should take the keyboard as it shows, such as
    * after Pin on a rail flyout whose button went away. Never saved.
@@ -424,6 +428,7 @@ export class AppShell {
   readonly #sessions: SessionClient;
   readonly #recents: RecentsClient | undefined;
   readonly preflight: PreflightClient | undefined;
+  readonly agents: () => Promise<AgentsClient>;
   readonly dependencies: HostDependenciesClient | undefined;
   readonly installs: InstallClient | undefined;
   readonly platform: Platform;
@@ -431,6 +436,7 @@ export class AppShell {
   #state: ShellState;
 
   constructor(options: {
+    agents?: () => Promise<AgentsClient>;
     preflight?: PreflightClient | undefined;
     dependencies?: HostDependenciesClient | undefined;
     installs?: InstallClient | undefined;
@@ -484,6 +490,7 @@ export class AppShell {
     this.#sessions = options.sessions;
     this.#recents = options.recents;
     this.preflight = options.preflight;
+    this.agents = options.agents ?? agentsClient;
     this.dependencies = options.dependencies;
     this.installs = options.installs;
     this.hosts = new HostsStore(options.hosts);
@@ -547,6 +554,7 @@ export class AppShell {
       frameMode: "wide",
       navSheet: false,
       addingHost: false,
+      addHostMode: "create",
       treeFocus: 0,
       pickedProject: undefined,
       pickedHost: undefined,
@@ -3510,13 +3518,14 @@ export class AppShell {
 
   /**
    * Add host from where the tree is not shown: the tree shows, in the
-   * sheet of a narrow window, and its editor opens on a new host.
+   * sheet of a narrow window, and its dialog opens in `mode`.
    */
-  addHost(): void {
+  addHost(mode: AddHostMode = "create"): void {
     if (this.#state.addingHost) return;
     this.#set({
       ...this.#state,
       addingHost: true,
+      addHostMode: mode,
       navSheet: this.#state.frameMode === "narrow" || this.#state.navSheet,
     });
   }

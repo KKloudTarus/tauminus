@@ -114,6 +114,7 @@ function makeShell(
       hosts: seeded,
       groups: [],
       order: seeded.map((h) => h.id),
+      revision: 1,
     });
   }
 

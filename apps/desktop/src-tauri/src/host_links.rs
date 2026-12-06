@@ -52,8 +52,19 @@ impl SavedLinks {
 
     /// The status of `host`'s link, for what follows it. `None` without saved
     /// hosts.
-    pub(crate) fn status(&self, host: &HostId) -> Option<tokio::sync::watch::Receiver<LinkStatus>> {
-        self.links.as_ref().map(|links| links.status(host))
+    /// The incarnation is the number of the link entry the status is of: a host that is
+    /// removed and added again has a greater one.
+    pub(crate) fn status_with_incarnation(
+        &self,
+        host: &HostId,
+    ) -> Option<(tokio::sync::watch::Receiver<LinkStatus>, u64)> {
+        self.links
+            .as_ref()
+            .map(|links| links.status_with_incarnation(host))
+    }
+
+    pub(crate) fn agent_link(&self, host: &HostId) -> Option<tauminus_app::ports::AgentLink> {
+        self.links.as_ref().map(|links| links.agent_link(host))
     }
 
     pub(crate) fn wake(&self) {
@@ -300,7 +311,7 @@ fn check_ssh(inventory: &Inventory, id: &HostId) -> Result<(), CommandError> {
     }
 }
 
-async fn with_ssh_host<T>(
+pub(crate) async fn with_ssh_host<T>(
     hosts: &Hosts,
     value: &str,
     register: impl FnOnce(HostId) -> Result<T, CommandError>,

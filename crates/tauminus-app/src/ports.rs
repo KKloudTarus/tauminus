@@ -971,6 +971,86 @@ pub trait MoshClient: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<TerminalStream, LaunchError>>;
 }
 
+/// Only this timeout guarantees that the import cannot publish.
+#[derive(Debug, thiserror::Error)]
+#[error("the import deadline expired before publication")]
+pub struct ImportExpired;
+
+impl ImportExpired {
+    pub fn error() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, Self)
+    }
+
+    pub fn matches(error: &std::io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Self>)
+    }
+}
+
+/// A failure at the host-file rename or its durability flush. Reading the
+/// saved list is necessary to determine whether the requested change landed.
+#[derive(Debug, thiserror::Error)]
+#[error("{cause}")]
+pub struct ImportPublicationUncertain {
+    #[source]
+    cause: std::io::Error,
+    published: Option<StoreVersion>,
+}
+
+impl ImportPublicationUncertain {
+    pub fn error(cause: std::io::Error) -> std::io::Error {
+        std::io::Error::new(
+            cause.kind(),
+            Self {
+                cause,
+                published: None,
+            },
+        )
+    }
+
+    /// The rename completed before syncing the parent directory failed.
+    pub fn after_rename(cause: std::io::Error, version: StoreVersion) -> std::io::Error {
+        std::io::Error::new(
+            cause.kind(),
+            Self {
+                cause,
+                published: Some(version),
+            },
+        )
+    }
+
+    pub fn published_version(error: &std::io::Error) -> Option<StoreVersion> {
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<Self>())
+            .and_then(|failure| failure.published)
+    }
+
+    pub fn matches(error: &std::io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Self>)
+    }
+}
+
+/// The last time a host import may start its file rename. An admitted
+/// rename still running at that instant signals its caller to stop waiting.
+#[derive(Clone, Debug)]
+pub struct ImportDeadline {
+    pub at: tokio::time::Instant,
+    pub finalizing: Arc<tokio::sync::Notify>,
+}
+
+impl From<tokio::time::Instant> for ImportDeadline {
+    fn from(at: tokio::time::Instant) -> Self {
+        Self {
+            at,
+            finalizing: Arc::default(),
+        }
+    }
+}
+
 /// Keeps the saved hosts. `save` replaces everything at once, so a crash
 /// leaves either the old list or the new one, never a mix.
 ///
@@ -991,6 +1071,20 @@ pub trait HostStore: Send + Sync + 'static {
         inventory: &'a tauminus_domain::Inventory,
         read: StoreVersion,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>>;
+    /// A timed save may expire only before publication. Stores whose writes
+    /// outlive the future must fence their commit and await any admitted rename.
+    fn save_by<'a>(
+        &'a self,
+        inventory: &'a tauminus_domain::Inventory,
+        read: StoreVersion,
+        deadline: ImportDeadline,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
+        Box::pin(async move {
+            tokio::time::timeout_at(deadline.at, self.save(inventory, read))
+                .await
+                .map_err(|_| ImportExpired::error())?
+        })
+    }
     /// A fresh, unguessable id for a new host or group.
     fn new_id(&self) -> String;
 }
@@ -1261,12 +1355,50 @@ pub struct ConfigHost {
     /// The folder the other client kept it in, outermost first: it becomes
     /// groups inside the import's group.
     pub folder: Vec<String>,
+    /// What the config resolved, for showing. [`Self::user`] and
+    /// [`Self::identity_files`] leave out what equals a default, so the
+    /// saved host inherits it; this keeps it.
+    pub resolved: Resolved,
+}
+
+/// The `User` and `IdentityFile` list a config resolved for a host, defaults
+/// included: the local user when it names none, and the keys OpenSSH tries
+/// when it names none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resolved {
+    pub user: Option<String>,
+    pub identity_files: Vec<std::path::PathBuf>,
+}
+
+/// A source's hosts, with how many it names in all: a source that lists
+/// only the first ones counts the rest here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigListing {
+    pub hosts: Vec<ConfigHost>,
+    pub total: usize,
 }
 
 /// Reads the hosts another client keeps: an OpenSSH config, or a file
 /// another SSH client wrote.
 pub trait SshConfigSource: Send + Sync + 'static {
     fn hosts(&self) -> BoxFuture<'_, Result<Vec<ConfigHost>, std::io::Error>>;
+
+    /// The hosts, read by `deadline`, and how many the source names in all.
+    /// A source that reads only files it was given ignores the deadline and
+    /// lists every host.
+    fn listing(
+        &self,
+        deadline: std::time::Instant,
+    ) -> BoxFuture<'_, Result<ConfigListing, std::io::Error>> {
+        let _ = deadline;
+        Box::pin(async move {
+            let hosts = self.hosts().await?;
+            Ok(ConfigListing {
+                total: hosts.len(),
+                hosts,
+            })
+        })
+    }
 
     /// The group its hosts go into.
     #[expect(
@@ -2704,10 +2836,32 @@ pub struct Reconciled {
     pub started: AgentStarted,
 }
 
+/// A saved host link for an agent launch. Reconnects keep the channel;
+/// removing and restoring the host creates a different one, even for the same ID.
+#[derive(Debug, Clone)]
+pub struct AgentLink(pub watch::Receiver<()>);
+
+impl AgentLink {
+    #[must_use]
+    pub fn retired(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+}
+
+impl PartialEq for AgentLink {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Eq for AgentLink {}
+
 /// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStart {
     pub host: HostRef,
+    /// The saved link this request was made on, when managed by the host monitor.
+    pub link: Option<AgentLink>,
     pub cli: tauminus_domain::agent_launch::AgentCli,
     /// The user's arguments, as words. The adapter plans the launch and
     /// refuses arguments that turn approvals off (27-R7).
@@ -2785,8 +2939,8 @@ pub trait AgentRuntime: Send + Sync + 'static {
         host: &'a HostRef,
     ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>>;
 
-    /// The host was removed: whatever the runtime kept of unconfirmed starts
-    /// on it is dropped.
+    /// A link of the host was removed. Forget its pending attempts while
+    /// preserving attempts on a live replacement link with the same host ID.
     fn host_removed(&self, host: &HostRef);
 
     /// The pane the session's agent runs in, asked of the host when a start
@@ -2944,6 +3098,7 @@ pub trait AgentTmux: Send + Sync + 'static {
     fn start<'a>(
         &'a self,
         host: &'a HostRef,
+        link: Option<&'a AgentLink>,
         start: &'a AgentTmuxStart,
     ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>>;
 
@@ -2971,6 +3126,7 @@ pub trait AgentTmux: Send + Sync + 'static {
     fn find<'a>(
         &'a self,
         host: &'a HostRef,
+        link: Option<&'a AgentLink>,
         session: &'a tauminus_domain::agent_launch::LaunchToken,
         agent: &'a tauminus_domain::agent_launch::LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>>;

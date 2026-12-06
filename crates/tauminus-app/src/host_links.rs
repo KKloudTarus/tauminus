@@ -7,6 +7,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::future::{Future, pending};
 use std::hash::BuildHasher as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -269,15 +270,24 @@ struct Control {
 }
 
 struct Link {
+    // Only this entry owns the sender. Removing it retires outstanding launches
+    // synchronously, even while the old status worker is being cancelled.
+    lifetime: watch::Sender<()>,
     status: watch::Sender<LinkStatus>,
     runner: Option<Runner>,
+    /// Which entry this is: numbers are taken from one counter of the
+    /// [`HostLinks`], rise with each entry made and are never reused, so of two
+    /// entries of a host (one removed, one made after) the later has the greater.
+    incarnation: u64,
 }
 
-impl Default for Link {
-    fn default() -> Self {
+impl Link {
+    fn new(incarnation: u64) -> Self {
         Self {
             status: watch::Sender::new(LinkStatus::Idle),
+            lifetime: watch::Sender::new(()),
             runner: None,
+            incarnation,
         }
     }
 }
@@ -301,6 +311,7 @@ pub struct HostLinks {
     connections: Arc<Connections>,
     source: Arc<dyn LinkSource>,
     links: Mutex<HashMap<HostId, Link>>,
+    incarnations: AtomicU64,
 }
 
 impl std::fmt::Debug for HostLinks {
@@ -315,11 +326,26 @@ impl HostLinks {
             connections,
             source,
             links: Mutex::default(),
+            incarnations: AtomicU64::new(0),
         }
     }
 
     pub fn status(&self, host: &HostId) -> watch::Receiver<LinkStatus> {
         self.entry(host, |link| link.status.subscribe())
+    }
+
+    /// The status of `host`'s link with the incarnation of the entry it is of. A
+    /// host that is removed and added again has a new entry with a greater
+    /// number, so a follower that holds an older one knows it is behind.
+    pub fn status_with_incarnation(&self, host: &HostId) -> (watch::Receiver<LinkStatus>, u64) {
+        self.entry(host, |link| (link.status.subscribe(), link.incarnation))
+    }
+
+    /// Captures the lifetime of this saved host entry for dispatch and token recovery.
+    pub fn agent_link(&self, host: &HostId) -> crate::ports::AgentLink {
+        self.entry(host, |link| {
+            crate::ports::AgentLink(link.lifetime.subscribe())
+        })
     }
 
     /// Starts monitoring after an explicit open, without prompting or
@@ -380,7 +406,9 @@ impl HostLinks {
 
     fn entry<T>(&self, host: &HostId, get: impl FnOnce(&mut Link) -> T) -> T {
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        get(links.entry(host.clone()).or_default())
+        get(links
+            .entry(host.clone())
+            .or_insert_with(|| Link::new(self.incarnations.fetch_add(1, Ordering::Relaxed) + 1)))
     }
 
     fn spawn(&self, host: &HostId, status: watch::Sender<LinkStatus>) -> Runner {

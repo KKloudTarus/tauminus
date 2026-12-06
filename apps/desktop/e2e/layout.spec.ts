@@ -20,7 +20,11 @@ async function noSideScroll(page: Page) {
 
 async function importConfig(page: Page) {
   await frame(page).importSshConfig();
-  await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
+  // The toast says so; dismissed, it covers no button at the bottom.
+  const toast = page.getByRole("region", { name: "Notifications" }).getByRole("status");
+  await expect(toast).toHaveText(/^Imported 3 hosts\. Connect to run preflight\./u);
+  await toast.getByRole("button", { name: "Dismiss" }).click();
+  await expect(toast).toHaveCount(0);
 }
 
 test.describe("on a phone", () => {
@@ -214,7 +218,7 @@ test("keeps the sidebar's footer inside it, and shows the Settings shortcut when
   await expect(focusedScreen(page)).toContainText("$");
   const side = (await sidebar(page).boundingBox())!;
   const settings = sidebar(page).getByRole("button", { name: "Settings" });
-  const names = ["Host tools", "Settings", "Add host", "Import hosts", "More sidebar actions"];
+  const names = ["Host tools", "Settings", "Add host", "More sidebar actions"];
   const controls = names.map((name) => sidebar(page).getByRole("button", { name, exact: true }));
   for (const box of await Promise.all(controls.map((control) => control.boundingBox()))) {
     expect(box!.x).toBeGreaterThanOrEqual(side.x);
@@ -293,6 +297,11 @@ test.describe("on a touch screen", () => {
     await page.goto("/");
     await expect(focusedScreen(page)).toContainText("$");
     await importConfig(page);
+    // An import from the palette leaves its report in the sidebar, with Dismiss.
+    await page.keyboard.press("Control+Shift+P");
+    await palettePage(page).input.fill("Import hosts from MobaXterm");
+    await palettePage(page).input.press("Enter");
+    await expect(sidebar(page).getByRole("status")).toHaveText(/^Imported 1 host from MobaXterm/u);
     const names = [
       "Collapse sidebar",
       "New tab",
@@ -303,7 +312,6 @@ test.describe("on a touch screen", () => {
       "Add project on prompt",
       "More actions for prompt",
       "Add host",
-      "Import hosts",
       "More sidebar actions",
       "Dismiss",
     ];
