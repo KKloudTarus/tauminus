@@ -278,6 +278,7 @@ fn arguments_stay_within_their_limits() {
         "/opt/my tools/hook",
         "/opt/hook;",
         "/opt/a;b",
+        "/opt/a=b/hook",
         "/opt/it's/hook",
         "/opt/a\nb/hook",
         "/opt/a\tb/hook",

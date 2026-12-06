@@ -37,8 +37,8 @@
 //! It ends when the link is lost, the host is disabled or its sign-in changes.
 
 use super::{
-    AgentLink, ExecError, ExecRequest, HostId, Instant, OpenClass, PROBE_TIMEOUT, SnapshotEnv,
-    SshHosts, run_exec_command, snapshot_env,
+    AgentLink, ExecError, ExecRequest, HostId, Instant, OpenClass, PROBE_TIMEOUT, SshHosts,
+    run_exec_command, snapshot_env,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -196,7 +196,12 @@ impl SshHosts {
     async fn probe_helper(&self, link: &AgentLink) -> Option<Found> {
         let channels = self.exec_channels(&link.host, &link.connection);
         let (sftp, env) = snapshot_env(&channels, &link.connection).await.ok()?;
-        let path = helper_path(&env)?;
+        // The home folder as the server's own `realpath` gives it, which is also
+        // how an install found the path to put the helper at (ADR 0045), and not
+        // what `$HOME` says: a link in it is resolved, so the path names a real
+        // folder of the account. `$HOME` is used for the uid only.
+        let home = sftp.canonicalize(".").await.ok()?;
+        let path = helper_path(&home)?;
         let meta = sftp.snapshot_metadata(&path).await.ok()??;
         let found = Found {
             path: path.clone(),
@@ -302,12 +307,13 @@ impl SshHosts {
     }
 }
 
-/// The helper's absolute path under `env`'s home, or `None` when it is not
-/// plain (a home with a space or a quote could not be run without quoting).
-fn helper_path(env: &SnapshotEnv) -> Option<String> {
+/// The helper's absolute path under `home`, or `None` when it is not plain: a
+/// home with a space or a quote could not be run without quoting, and one with
+/// an `=` would be read by `env` as an assignment (see [`is_plain_path`]).
+fn helper_path(home: &str) -> Option<String> {
     let path = format!(
         "{}/{HELPER_FOLDER}/{HELPER_VERSION}/{HELPER_FILE}",
-        env.home.trim_end_matches('/')
+        home.trim_end_matches('/')
     );
     is_plain_path(&path).then_some(path)
 }

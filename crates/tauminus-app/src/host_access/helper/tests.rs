@@ -133,14 +133,22 @@ async fn a_file_that_is_not_a_trusted_helper_is_never_run() {
 /// that can be run without quoting: no helper, and nothing run.
 #[tokio::test]
 async fn a_home_that_is_not_a_plain_path_has_no_helper() {
-    let hosts = helper_hosts("web").await;
-    hosts.host.set_home("/home/dev name");
-    hosts.host.install_helper();
-    assert_eq!(
-        HelperLocator::path(&*hosts.hosts, &reference(&hosts)).await,
-        None
-    );
-    assert_eq!(version_runs(&hosts), 0);
+    // A space, a quote, and an `=`, which GNU `env` reads as an assignment and
+    // so runs the next word from the `PATH` (`env /home/a=b/... version`).
+    for home in ["/home/dev name", "/home/it's", "/home/a=b", "/home/$HOME"] {
+        let hosts = helper_hosts("web").await;
+        hosts.host.set_home(home);
+        hosts.host.install_helper();
+        assert_eq!(
+            HelperLocator::path(&*hosts.hosts, &reference(&hosts)).await,
+            None,
+            "{home}"
+        );
+        assert_eq!(version_runs(&hosts), 0, "{home}");
+        let none = AgentEventSource::open(&*hosts.hosts, &reference(&hosts), None).await;
+        assert!(matches!(none, Err(EventSourceError::Refused(_))), "{home}");
+        assert!(hosts.host.record(|s| s.journals.is_empty()), "{home}");
+    }
 }
 
 /// Two asks at once for one host make one probe: the second waits and reads

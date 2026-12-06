@@ -118,7 +118,7 @@ fn check_launch_words(agent: &str, argv: &[String]) -> Result<(), TmuxError> {
     };
     if !plain_path(executable) {
         return refuse(
-            "the agent's executable is not an absolute path of letters, digits and / . _ + @ : , = -",
+            "the agent's executable is not an absolute path of letters, digits and / . _ + @ : , -",
         );
     }
     if argv.len() > MAX_LAUNCH_WORDS
@@ -143,8 +143,7 @@ fn check_launch(launch: &Launch<'_>) -> Result<(), TmuxError> {
     check_launch_words(launch.agent, launch.argv)?;
     if !plain_path(launch.tmux) {
         return Err(TmuxError::Refused(
-            "the host's tmux is not an absolute path of letters, digits and / . _ + @ : , = -"
-                .into(),
+            "the host's tmux is not an absolute path of letters, digits and / . _ + @ : , -".into(),
         ));
     }
     Ok(())
@@ -728,7 +727,7 @@ impl SshHosts {
                     Ok(path.to_owned())
                 } else {
                     Err(TmuxError::Refused(
-                        "tmux is at a path the launch cannot pass safely: use letters, digits and / . _ + @ : , = - only"
+                        "tmux is at a path the launch cannot pass safely: use letters, digits and / . _ + @ : , - only"
                             .into(),
                     ))
                 }

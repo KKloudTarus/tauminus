@@ -271,7 +271,7 @@ impl TmuxAgentRuntime {
         // folder, and the agent would run what a repository put there.
         if !is_plain_path(&path) {
             return Err(AgentRuntimeError::Failed(
-                "the guard helper's path is not an absolute path of letters, digits and / . _ + @ : , = -: no hook is planned"
+                "the guard helper's path is not an absolute path of letters, digits and / . _ + @ : , -: no hook is planned"
                     .into(),
             ));
         }

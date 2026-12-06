@@ -3626,6 +3626,8 @@ mod agent {
             vec!["/opt/$HOME/claude"],
             vec!["/opt/a;b"],
             vec!["/opt/a'b"],
+            // `env` would read `/opt/a=b/claude` as an assignment.
+            vec!["/opt/a=b/claude"],
             vec![],
             // A word that ends in `;` would start another tmux command.
             vec!["/usr/bin/claude", "--model", "x;"],
