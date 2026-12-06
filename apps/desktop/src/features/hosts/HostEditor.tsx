@@ -204,6 +204,42 @@ export function groupPaths(groups: readonly GroupView[]): { id: string; path: st
     .toSorted((a, b) => a.path.localeCompare(b.path));
 }
 
+/** Nearest group providing each connection field in the currently selected ancestry. */
+export function inheritedConnection(
+  groups: readonly GroupView[],
+  groupId: string,
+  identities: readonly IdentityView[],
+) {
+  const byId = new Map(groups.map((group) => [group.id, group]));
+  const seen = new Set<string>();
+  const inherited: Partial<
+    Record<"user" | "port" | "jumps" | "identityFiles" | "identityAgent", string>
+  > = {};
+  let identity: string | undefined;
+  let forwarding: { group: string; enabled: boolean } | undefined;
+  let group = byId.get(groupId);
+  while (group && !seen.has(group.id)) {
+    seen.add(group.id);
+    if (identity === undefined && group.settings.identity) {
+      const identityId = group.settings.identity;
+      const name = identities.find((item) => item.id === identityId)?.name ?? "Saved identity";
+      identity = `Inherited from ${group.name}: ${name}`;
+    }
+    if (!forwarding && group.settings.forwardAgent != null) {
+      forwarding = { group: group.name, enabled: group.settings.forwardAgent };
+    }
+    for (const key of ["user", "port", "jumps", "identityFiles", "identityAgent"] as const) {
+      const value = group.settings[key];
+      if (inherited[key] === undefined && value != null) {
+        inherited[key] =
+          `Inherited from ${group.name}: ${Array.isArray(value) ? value.join(", ") || "None" : value}`;
+      }
+    }
+    group = group.parent ? byId.get(group.parent) : undefined;
+  }
+  return { ...inherited, identity, forwarding };
+}
+
 /** A group and everything below it, which cannot become its parent. */
 function descendants(groups: readonly GroupView[], id: string): Set<string> {
   const found = new Set([id]);
@@ -276,7 +312,7 @@ export function EditorDialog({
   );
 }
 
-function HostForm({
+export function HostForm({
   store,
   host,
   identities,
@@ -284,6 +320,8 @@ function HostForm({
   highlightSets,
   titleId,
   onDone,
+  onCancel,
+  onDirtyChange,
 }: {
   store: HostsStore;
   host: HostView;
@@ -292,6 +330,8 @@ function HostForm({
   highlightSets: readonly TriggerSetView[] | undefined;
   titleId: string;
   onDone: () => void;
+  onCancel?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [identity, setIdentity] = useState(host.settings.identity ?? "");
   const [triggers, setTriggers] = useState<readonly string[]>(() => host.settings.triggers ?? []);
@@ -302,22 +342,55 @@ function HostForm({
   const [user, setUser] = useState(host.settings.user ?? "");
   const [portText, setPortText] = useState(host.settings.port?.toString() ?? "");
   const [group, setGroup] = useState(host.group ?? "");
+  const [groupEditor, setGroupEditor] = useState<"new" | "edit">();
+  const inherited = inheritedConnection(view.groups, group, identities);
   const [tags, setTags] = useState(host.tags.join(", ") ?? "");
+  const [initialNotes] = useState(host.notes ?? "");
+  const [notes, setNotes] = useState(initialNotes);
   const [jumps, setJumps] = useState(host.settings.jumps?.join(", ") ?? "");
   const [direct, setDirect] = useState(host.settings.jumps?.length === 0);
   const [identityFiles, setIdentityFiles] = useState(host.settings.identityFiles?.join(", ") ?? "");
   const [identityAgent, setIdentityAgent] = useState(host.settings.identityAgent ?? "");
   const [guard, setGuard] = useState(() => guardFields(host.settings.guard));
   const [session, setSession] = useState(() => sessionFields(host.settings));
-  const [rules, setRules] = useState(() => host.forwards.map(ruleRow));
-  const [startup, setStartup] = useState<readonly string[]>(() => host.startup);
+  const [rules, setRules] = useState(() => (host.forwards ?? []).map(ruleRow));
+  const [startup, setStartup] = useState<readonly string[]>(() => host.startup ?? []);
   const [error, setError] = useState<string | undefined>();
   const [saving, setSaving] = useState(false);
+  const [groupDirty, setGroupDirty] = useState(false);
+  const draft = JSON.stringify([
+    label,
+    address,
+    protocol,
+    user,
+    portText,
+    group,
+    tags,
+    notes,
+    jumps,
+    direct,
+    identityFiles,
+    identityAgent,
+    identity,
+    guard,
+    session,
+    rules,
+    startup,
+    triggers,
+  ]);
+  const [initialDraft] = useState(draft);
+  useEffect(
+    () => onDirtyChange?.(groupDirty || draft !== initialDraft),
+    [draft, initialDraft, groupDirty, onDirtyChange],
+  );
+  const [portError, setPortError] = useState(false);
+  const portId = useId();
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (port(portText) === null) {
-      setError("Port must be a whole number");
+    const number = port(portText);
+    if (number === null || (number !== undefined && (number < 1 || number > 65535))) {
+      setPortError(true);
       return;
     }
     const forwards = rulesToSave(rules);
@@ -339,6 +412,7 @@ function HostForm({
         protocol,
         group: group || null,
         tags: list(tags) ?? [],
+        ...(notes !== initialNotes ? { notes } : {}),
         settings: withTriggers(
           withGuard(
             withEdits(withOptions, {
@@ -364,6 +438,27 @@ function HostForm({
     }
   };
 
+  if (groupEditor) {
+    return (
+      <GroupForm
+        store={store}
+        group={groupEditor === "edit" ? view.groups.find((item) => item.id === group) : undefined}
+        identities={identities}
+        highlightSets={highlightSets}
+        titleId={titleId}
+        onSavedGroup={setGroup}
+        onDirtyChange={setGroupDirty}
+        onDone={() => {
+          setGroupEditor(undefined);
+          setGroupDirty(false);
+          setGroup((selected) =>
+            store.getSnapshot().view.groups.some((item) => item.id === selected) ? selected : "",
+          );
+        }}
+      />
+    );
+  }
+
   return (
     <Form
       title={`Edit ${host.label}`}
@@ -373,7 +468,7 @@ function HostForm({
       onSubmit={(event) => {
         void submit(event);
       }}
-      onCancel={onDone}
+      onCancel={onCancel ?? onDone}
       onDelete={() => store.deleteHost(host.id).then(onDone)}
     >
       <Field label="Name">
@@ -426,22 +521,38 @@ function HostForm({
         </p>
       )}
       <div className="grid grid-cols-[1fr_7rem] gap-2">
-        <Field label="User (blank inherits)">
-          <input
-            value={user}
-            onChange={(e) => setUser(e.target.value)}
-            spellCheck={false}
-            className={FIELD}
-          />
-        </Field>
+        {protocol !== "telnet" && (
+          <Field label="User (blank inherits)">
+            <input
+              value={user}
+              onChange={(e) => setUser(e.target.value)}
+              spellCheck={false}
+              className={FIELD}
+            />
+            {!user.trim() && inherited.user && <small>{inherited.user}</small>}
+          </Field>
+        )}
         <Field label="Port">
           <input
             value={portText}
-            onChange={(e) => setPortText(e.target.value)}
+            onChange={(e) => {
+              setPortText(e.target.value);
+              setPortError(false);
+            }}
             inputMode="numeric"
-            placeholder="22"
+            aria-invalid={portError || undefined}
+            aria-describedby={portError ? portId : undefined}
+            placeholder={protocol === "telnet" ? "23" : "22"}
             className={FIELD}
           />
+          {protocol !== "telnet" && !portText.trim() && inherited.port && (
+            <small>{inherited.port}</small>
+          )}
+          {portError && (
+            <span id={portId} role="alert" className="block text-error">
+              Port must be 1 to 65535
+            </span>
+          )}
         </Field>
       </div>
       <Field label="Group">
@@ -454,6 +565,17 @@ function HostForm({
           ))}
         </select>
       </Field>
+      <div className="flex gap-2">
+        <button type="button" className="btn" onClick={() => setGroupEditor("new")}>
+          New group
+        </button>
+        {group && (
+          <button type="button" className="btn" onClick={() => setGroupEditor("edit")}>
+            Edit group
+          </button>
+        )}
+      </div>
+
       <Field label="Tags (comma-separated)">
         <input
           value={tags}
@@ -462,50 +584,70 @@ function HostForm({
           className={FIELD}
         />
       </Field>
-      <Field label="Jump hosts (like ssh -J; blank inherits)">
-        <input
-          disabled={direct}
-          value={jumps}
-          onChange={(e) => setJumps(e.target.value)}
-          placeholder="user@bastion:22"
-          spellCheck={false}
-          className={`${FIELD} font-mono`}
+      <Field label="Notes">
+        <textarea
+          value={notes}
+          onChange={(event) => setNotes(event.target.value)}
+          rows={3}
+          className={FIELD}
         />
       </Field>
-      <label className="mb-3 flex items-center gap-2">
-        <input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} />
-        <span>Connect directly, without the group's jump hosts</span>
-      </label>
-      {host.settings.route && host.settings.route.kind !== "direct" && (
-        <p className="mb-3 text-xs opacity-70">
-          Connects through {describeRoute(host.settings.route)}. It came from ~/.ssh/config and is
-          kept as it is.
-        </p>
+      {protocol !== "telnet" && (
+        <>
+          <Field label="Jump hosts (like ssh -J; blank inherits)">
+            <input
+              disabled={direct}
+              value={jumps}
+              onChange={(e) => setJumps(e.target.value)}
+              placeholder="user@bastion:22"
+              spellCheck={false}
+              className={`${FIELD} font-mono`}
+            />
+            {!jumps.trim() && !direct && inherited.jumps && <small>{inherited.jumps}</small>}
+          </Field>
+          <label className="mb-3 flex items-center gap-2">
+            <input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} />
+            <span>Connect directly, without the group's jump hosts</span>
+          </label>
+          {host.settings.route && host.settings.route.kind !== "direct" && (
+            <p className="mb-3 text-xs opacity-70">
+              Connects through {describeRoute(host.settings.route)}. It came from ~/.ssh/config and
+              is kept as it is.
+            </p>
+          )}
+          <Field label="Key files (blank uses ssh-agent and ~/.ssh/id_*)">
+            <input
+              value={identityFiles}
+              onChange={(e) => setIdentityFiles(e.target.value)}
+              placeholder="~/.ssh/id_work"
+              spellCheck={false}
+              className={`${FIELD} font-mono`}
+            />
+            {!identityFiles.trim() &&
+              host.settings.identityFiles?.length !== 0 &&
+              inherited.identityFiles && <small>{inherited.identityFiles}</small>}
+          </Field>
+          <Field label="Agent socket (IdentityAgent; blank inherits, else the default agent; none turns it off)">
+            <input
+              value={identityAgent}
+              onChange={(e) => setIdentityAgent(e.target.value)}
+              placeholder="~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
+              spellCheck={false}
+              className={`${FIELD} font-mono`}
+            />
+            {!identityAgent.trim() && inherited.identityAgent && (
+              <small>{inherited.identityAgent}</small>
+            )}
+          </Field>
+          <IdentityField
+            value={identity}
+            onChange={setIdentity}
+            identities={identities}
+            inherited={inherited.identity}
+          />
+          <SessionFields value={session} onChange={setSession} forwarding={inherited.forwarding} />
+        </>
       )}
-      <Field label="Key files (blank uses ssh-agent and ~/.ssh/id_*)">
-        <input
-          value={identityFiles}
-          onChange={(e) => setIdentityFiles(e.target.value)}
-          placeholder="~/.ssh/id_work"
-          spellCheck={false}
-          className={`${FIELD} font-mono`}
-        />
-      </Field>
-      <Field label="Agent socket (IdentityAgent; blank inherits, else the default agent; none turns it off)">
-        <input
-          value={identityAgent}
-          onChange={(e) => setIdentityAgent(e.target.value)}
-          placeholder="~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
-          spellCheck={false}
-          className={`${FIELD} font-mono`}
-        />
-      </Field>
-      <IdentityField value={identity} onChange={setIdentity} identities={identities} />
-      <SessionFields
-        value={session}
-        onChange={setSession}
-        inherited={host.forwardsAgent ?? false}
-      />
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit (on when tagged prod)" />
       {highlightSets && (
         <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />
@@ -525,6 +667,8 @@ function GroupForm({
   highlightSets,
   titleId,
   onDone,
+  onSavedGroup,
+  onDirtyChange,
 }: {
   store: HostsStore;
   group: GroupView | undefined;
@@ -532,6 +676,8 @@ function GroupForm({
   highlightSets: readonly TriggerSetView[] | undefined;
   titleId: string;
   onDone: () => void;
+  onSavedGroup?: (id: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [identity, setIdentity] = useState(group?.settings.identity ?? "");
   const [triggers, setTriggers] = useState<readonly string[]>(() => group?.settings.triggers ?? []);
@@ -545,6 +691,19 @@ function GroupForm({
   const [session, setSession] = useState(() => sessionFields(group?.settings));
   const [error, setError] = useState<string | undefined>();
   const [saving, setSaving] = useState(false);
+  const draft = JSON.stringify([
+    name,
+    parent,
+    user,
+    portText,
+    jumps,
+    identity,
+    guard,
+    session,
+    triggers,
+  ]);
+  const [initialDraft] = useState(draft);
+  useEffect(() => onDirtyChange?.(draft !== initialDraft), [draft, initialDraft, onDirtyChange]);
   const excluded = group ? descendants(view.groups, group.id) : new Set<string>();
 
   const submit = async (event: FormEvent) => {
@@ -560,8 +719,9 @@ function GroupForm({
     }
     setSaving(true);
     try {
+      const id = group?.id ?? crypto.randomUUID();
       await store.saveGroup({
-        id: group?.id ?? null,
+        id,
         name,
         parent: parent || null,
         settings: withTriggers(
@@ -570,6 +730,7 @@ function GroupForm({
         ),
       });
       onDone();
+      onSavedGroup?.(id);
     } catch (failure) {
       setError(messageOf(failure));
       setSaving(false);
@@ -652,16 +813,18 @@ function IdentityField({
   value,
   onChange,
   identities,
+  inherited,
 }: {
   value: string;
   onChange: (next: string) => void;
   identities: readonly IdentityView[];
+  inherited?: string | undefined;
 }) {
   const known = identities.some((i) => i.id === value);
   return (
     <Field label="Identity from the vault">
       <select value={value} onChange={(e) => onChange(e.target.value)} className={FIELD}>
-        <option value="">None (inherit)</option>
+        <option value="">{inherited ?? "None (inherit)"}</option>
         {value && !known && <option value={value}>{`${value} (vault locked)`}</option>}
         {identities.map((identity) => (
           <option key={identity.id} value={identity.id}>
@@ -676,14 +839,15 @@ function IdentityField({
 function SessionFields({
   value,
   onChange,
-  inherited = false,
+  forwarding,
 }: {
   value: SessionFieldsState;
   onChange: (next: SessionFieldsState) => void;
   /** Forwarding is on through a group. */
-  inherited?: boolean;
+  forwarding?: { group: string; enabled: boolean } | undefined;
 }) {
-  const forwards = value.forwardAgent === "on" || (value.forwardAgent === "inherit" && inherited);
+  const forwards =
+    value.forwardAgent === "on" || (value.forwardAgent === "inherit" && forwarding?.enabled);
   const set = (patch: Partial<SessionFieldsState>) => onChange({ ...value, ...patch });
   return (
     <details className="disclosure mb-3">
@@ -695,7 +859,11 @@ function SessionFields({
             onChange={(e) => set({ forwardAgent: guardChoice(e.target.value) })}
             className={FIELD}
           >
-            <option value="inherit">Inherit (off by default)</option>
+            <option value="inherit">
+              {forwarding
+                ? `Inherited from ${forwarding.group}: ${forwarding.enabled ? "On" : "Off"}`
+                : "Inherit (off by default)"}
+            </option>
             <option value="on">On</option>
             <option value="off">Off</option>
           </select>

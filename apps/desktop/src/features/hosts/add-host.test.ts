@@ -61,6 +61,8 @@ function saved(settings: HostView["settings"] = {}): HostView {
     id: "h1",
     label: "build",
     address: "build.internal",
+    notes: "",
+    favourite: false,
     group: "ci",
     tags: ["linux"],
     settings,

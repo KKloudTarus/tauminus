@@ -24,6 +24,7 @@ import { type MoveOutcome, orderHosts } from "./reorder.ts";
 
 export interface HostsState {
   readonly view: HostsView;
+  readonly pendingDeletes: ReadonlyMap<string, Promise<void>>;
   readonly status: "loading" | "ready" | "failed";
   /** Why the list could not load; the sidebar shows it instead of hosts. */
   readonly error: string | undefined;
@@ -74,6 +75,7 @@ export class HostsStore {
   readonly #listeners = new Set<() => void>();
   #state: HostsState = {
     view: EMPTY,
+    pendingDeletes: new Map(),
     status: "loading",
     error: undefined,
     configAliases: 0,
@@ -166,9 +168,10 @@ export class HostsStore {
    * that was not listed before.
    */
   async saveHost(host: HostInput): Promise<string | undefined> {
+    const epoch = this.#epoch;
     const before = new Set(this.#hosts.keys());
     const view = await this.#client.saveHost(host);
-    this.#setView(view);
+    await this.#publish(epoch, view);
     if (host.id) return host.id;
     return view.hosts.find(
       (h) => !before.has(h.id) && h.label === host.label && h.address === host.address,
@@ -191,11 +194,44 @@ export class HostsStore {
   }
 
   async duplicateHost(id: string): Promise<void> {
-    this.#setView(await this.#client.duplicateHost(id));
+    const epoch = this.#epoch;
+    await this.#publish(epoch, await this.#client.duplicateHost(id));
   }
 
-  async deleteHost(id: string): Promise<void> {
-    this.#setView(await this.#client.deleteHost(id));
+  async setFavourite(id: string, favourite: boolean): Promise<void> {
+    const epoch = this.#epoch;
+    await this.#publish(epoch, await this.#client.setFavourite(id, favourite));
+  }
+
+  deleteHost(id: string): Promise<void> {
+    const existing = this.#state.pendingDeletes.get(id);
+    if (existing) return existing;
+    const epoch = this.#epoch;
+    const request = Promise.resolve()
+      .then(() => this.#client.deleteHost(id))
+      .then((reply) => {
+        // Another write landed. Its other hosts are newer, but this deletion is
+        // confirmed even if the inventory refresh fails or a later one wins.
+        if (epoch !== this.#epoch && this.#hosts.has(id)) {
+          const { view } = this.#state;
+          this.#setView({
+            ...view,
+            hosts: view.hosts.filter((host) => host.id !== id),
+            order: view.order.filter((hostId) => hostId !== id),
+          });
+        }
+        return this.#publish(epoch, reply);
+      })
+      .finally(() => {
+        const pendingDeletes = new Map(this.#state.pendingDeletes);
+        pendingDeletes.delete(id);
+        this.#set({ ...this.#state, pendingDeletes });
+      });
+    this.#set({
+      ...this.#state,
+      pendingDeletes: new Map(this.#state.pendingDeletes).set(id, request),
+    });
+    return request;
   }
 
   /**
@@ -205,9 +241,10 @@ export class HostsStore {
    */
   moveHost(id: string, target: HostMoveTarget): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
+      const epoch = this.#epoch;
       const fallback = this.orderedHosts().map((h) => h.id);
       const result = await this.#client.moveHost(id, target, fallback);
-      this.#setView(result.view);
+      await this.#publish(epoch, result.view);
       if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
@@ -225,10 +262,11 @@ export class HostsStore {
     return this.#enqueueMove(async () => {
       const ordered = this.orderedHosts();
       if (!ordered.some((h) => h.id === id)) return undefined;
+      const epoch = this.#epoch;
       const fallback = ordered.map((h) => h.id);
       const target: HostMoveTarget = delta < 0 ? { kind: "stepUp" } : { kind: "stepDown" };
       const result = await this.#client.moveHost(id, target, fallback);
-      this.#setView(result.view);
+      await this.#publish(epoch, result.view);
       if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
@@ -247,16 +285,19 @@ export class HostsStore {
   }
 
   async saveGroup(group: GroupInput): Promise<void> {
-    this.#setView(await this.#client.saveGroup(group));
+    const epoch = this.#epoch;
+    await this.#publish(epoch, await this.#client.saveGroup(group));
   }
 
   async deleteGroup(id: string): Promise<void> {
-    this.#setView(await this.#client.deleteGroup(id));
+    const epoch = this.#epoch;
+    await this.#publish(epoch, await this.#client.deleteGroup(id));
   }
 
   async importConfig(): Promise<void> {
+    const epoch = this.#epoch;
     const result = await this.#client.importConfig();
-    this.#setView(result.view, { notice: importNotice(result, "~/.ssh/config") });
+    await this.#publish(epoch, result.view, { notice: importNotice(result, "~/.ssh/config") });
   }
 
   /**
@@ -264,9 +305,12 @@ export class HostsStore {
    * for; picking nothing changes nothing.
    */
   async importFrom(kind: ImportKind): Promise<void> {
+    const epoch = this.#epoch;
     const result = await this.#client.importFrom(kind);
     if (!result) return;
-    this.#setView(result.view, { notice: importNotice(result, IMPORT_SOURCES[kind] ?? kind) });
+    await this.#publish(epoch, result.view, {
+      notice: importNotice(result, IMPORT_SOURCES[kind] ?? kind),
+    });
   }
 
   /** What importing a cloud account would do, as its CLI lists it now. */
@@ -276,13 +320,14 @@ export class HostsStore {
 
   /** Imports what the preview with `token` showed. */
   async cloudImport(token: number, from: string): Promise<void> {
+    const epoch = this.#epoch;
     const done = await this.#client.cloudImport(token);
     const changes = [
       done.moved > 0 ? `${done.moved} moved` : "",
       done.back > 0 ? `${done.back} back` : "",
       done.gone > 0 ? `${done.gone} gone from the account` : "",
     ].filter(Boolean);
-    this.#setView(done.result.view, {
+    await this.#publish(epoch, done.result.view, {
       notice:
         importNotice(done.result, from) + (changes.length > 0 ? `; ${changes.join(", ")}` : ""),
     });
@@ -295,6 +340,27 @@ export class HostsStore {
 
   dismissNotice(): void {
     if (this.#state.notice !== undefined) this.#set({ ...this.#state, notice: undefined });
+  }
+
+  /** Concurrent replies can arrive in a different order than their writes.
+   * Once another snapshot landed, publish the current stored inventory instead. */
+  async #publish(epoch: number, view: HostsView, extra?: Partial<HostsState>): Promise<void> {
+    if (epoch === this.#epoch) {
+      this.#setView(view, extra);
+      return;
+    }
+    const refresh = ++this.#epoch;
+    try {
+      const latest = await this.#client.list();
+      if (refresh === this.#epoch)
+        this.#setView(latest, { ...extra, status: "ready", error: undefined });
+      else if (extra) this.#set({ ...this.#state, ...extra });
+    } catch (error) {
+      // The write succeeded. A failed reread must not make the caller retry it.
+      if (refresh === this.#epoch) {
+        this.#set({ ...this.#state, ...extra, status: "failed", error: messageOf(error) });
+      }
+    }
   }
 
   #setView(view: HostsView, extra: Partial<HostsState> = {}, bumpEpoch = true): void {

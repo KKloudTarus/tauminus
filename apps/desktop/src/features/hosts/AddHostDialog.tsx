@@ -103,10 +103,20 @@ export interface AddHostDialogProps {
    * fields start filled, and an imported ProxyCommand shows read-only.
    */
   host?: HostView;
+  /** Return to the picker with the new saved host selected. */
+  onSaved?: (id: string) => void;
+  inHostTools?: boolean;
   onClose: () => void;
 }
 
-export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialogProps) {
+export function AddHostDialog({
+  shell,
+  identities,
+  host,
+  onClose,
+  onSaved,
+  inHostTools = false,
+}: AddHostDialogProps) {
   // A saved host's form as it opened: a save writes only what changed from it.
   const [saved] = useState(() => (host ? savedForm(host, identities) : undefined));
   // A new host's empty User name takes the chosen identity's user, which
@@ -171,7 +181,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
       setFailure(undefined);
       setStep("connection");
     },
-    onDone: onClose,
+    onDone: () => (added && onSaved ? onSaved(added.id) : onClose()),
   });
   const [advanced, setAdvanced] = useState(
     () => form.jump !== "" || form.options !== "" || importedCommand(host) !== undefined,
@@ -310,7 +320,10 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
       setAdded({ id, label: name, target: checkAs });
       return;
     }
-    if (mine === attempt.current) onClose();
+    if (mine === attempt.current) {
+      if (onSaved && id) onSaved(id);
+      else onClose();
+    }
   };
 
   /** {@link save}, or back on Connection saying why the save failed. */
@@ -506,11 +519,14 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   const stepsShown = environment !== undefined || step !== "connection" || failure !== undefined;
   const dirty =
     !added &&
-    (form.host !== initial.host || form.user !== initial.user || form.name !== initial.name);
+    (inHostTools
+      ? JSON.stringify(form) !== JSON.stringify(initial)
+      : form.host !== initial.host || form.user !== initial.user || form.name !== initial.name);
   return (
     <Dialog
-      size="md"
-      title={host ? `Check ${host.label}` : "Add host"}
+      size={inHostTools ? "lg" : "md"}
+      {...(inHostTools ? { className: "tm-host-tools", label: "Host tools" } : {})}
+      title={inHostTools ? "Host tools" : host ? `Check ${host.label}` : "Add host"}
       description={
         host
           ? "Connect, verify its identity, and save what you changed."
@@ -521,6 +537,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
       footer={footer}
     >
       <div ref={content} className="relative">
+        {inHostTools && <h3 className="mb-3 font-semibold">Add host</h3>}
         {/* Always there, so the first step change is read out too (4.4-R5). */}
         <output className="sr-only">
           {stepsShown
