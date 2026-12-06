@@ -181,10 +181,13 @@ pub(crate) const PROCESS_EVERY: std::time::Duration = std::time::Duration::from_
 /// wait after the host refused it.
 pub(crate) const JOURNAL_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long the launch tag of a moved pane may take to be read: well inside the
-/// 5 s a stream flagged as an agent's holds its output for a screen model, and
-/// a slow host must not stall the pane by it.
-pub(crate) const TAG_QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the launch tag of a moved pane may take to be read: the deadline of
+/// every command sent to tmux, not a shorter private one. The held tap on the
+/// stream has released the pump's 5 s hold and keeps the first screen meanwhile,
+/// the pane's output is shown at once, and the stream is protected from password
+/// fill until the tag says otherwise, so waiting costs the pane nothing and a
+/// slow but valid reply still enrols it.
+pub(crate) const TAG_QUERY_WAIT: std::time::Duration = tauminus_app::COMMAND_DEADLINE;
 
 /// Puts a [`tauminus_app::agents::HeldTap`] on `session` if it is flagged as an
 /// agent's, before anything else is asked about it. Such a stream holds its
@@ -348,8 +351,8 @@ impl AgentsState {
     /// an agent's stream, joins the record the tag names: the moved pane's stream
     /// becomes the record's current stream, the stream it had is closed, and its
     /// screen feeds the record's status like any attached agent pane's. The tag
-    /// is read within [`TAG_QUERY_WAIT`], well inside the pump's hold for a
-    /// screen model (5 s), and checked first
+    /// is read within [`TAG_QUERY_WAIT`], the command deadline (the held tap
+    /// keeps the screen meanwhile), and checked first
     /// ([`tauminus_app::TmuxSessions::pane_launch`]: the pid it names is the
     /// pane's own) and then against the records ([`AgentSessions::launch_record`]:
     /// same host, same tmux server, same launch pane). `held` is the tap the
@@ -374,10 +377,32 @@ impl AgentsState {
         size: TerminalSize,
         held: &tauminus_app::agents::HeldTap,
     ) {
-        // A tag that cannot be read in time is not enrolled: the stream stays
-        // protected (the read at registration fails closed for fill) and its
-        // status, which is advisory, is simply not read.
-        let launch = within_tag_wait(tmux.pane_launch(control, pane)).await;
+        self.enroll_after(
+            tmux.pane_launch(control, pane),
+            manager,
+            session,
+            stream,
+            size,
+            held,
+        )
+        .await;
+    }
+
+    /// Waits for `read`, the read of the pane's tag, up to the command deadline,
+    /// and then decides as [`Self::enroll_launch`] does. A reply after the
+    /// deadline, an error or an invalid reply is no read: the stream stays
+    /// protected (the read at registration fails closed for fill), the held
+    /// screen is dropped, and its status, which is advisory, is not read.
+    pub(crate) async fn enroll_after(
+        &self,
+        read: impl Future<Output = Option<tauminus_app::PaneLaunch>>,
+        manager: &tauminus_app::SessionManager,
+        session: SessionId,
+        stream: &tauminus_app::agents::StreamHandle,
+        size: TerminalSize,
+        held: &tauminus_app::agents::HeldTap,
+    ) {
+        let launch = within_tag_wait(read).await;
         self.enroll_launch(manager, launch, session, stream, size, held);
     }
 

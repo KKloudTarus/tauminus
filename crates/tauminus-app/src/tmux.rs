@@ -60,8 +60,11 @@ use pane_life::{Effect, Event, Life, Pane as LifeState, step};
 /// again below [`LOW`].
 pub(crate) const HIGH: usize = 1 << 20;
 pub(crate) const LOW: usize = 256 << 10;
-/// How long a reply to the app's own commands may take.
-const ANSWER: Duration = Duration::from_secs(15);
+/// How long a reply to the app's own commands may take: the deadline of every
+/// command the app sends to tmux. A wait on a host query that is shorter than
+/// this makes a slow but valid reply a failure.
+pub const COMMAND_DEADLINE: Duration = Duration::from_secs(15);
+const ANSWER: Duration = COMMAND_DEADLINE;
 /// Replies awaited past this means tmux stopped answering: the client ends.
 const MAX_PENDING: usize = 1 << 16;
 /// How long the client stays with no pane shown while windows remain in

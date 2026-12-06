@@ -2450,11 +2450,147 @@ mod runtime {
         let _ = started;
     }
 
-    /// The read of a tag has its own wait, shorter than the 5 s the stream holds
-    /// its output for: a read that never answers is no read.
+    /// The use case and the session manager of a test that needs no app: the
+    /// real screen model on the test's own runtime.
+    fn enrolment_world() -> (Arc<SessionManager>, AgentsState) {
+        let manager = Arc::new(SessionManager::new(SessionConfig::default()));
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::clone(&manager),
+            || HostTime(1),
+        ));
+        let screens = Arc::new(tauminus_agents::AgentScreens::new(
+            tauminus_agents::rules::RuleBook::built_in(),
+            tokio::runtime::Handle::current(),
+        ));
+        let state = AgentsState::new(
+            Arc::clone(&sessions),
+            screens,
+            Sources {
+                process: None,
+                process_every: PROCESS_EVERY,
+                helper: Arc::new(NoHelperKnown),
+                journal: None,
+                journal_retry: JOURNAL_RETRY,
+                watched: Watched::default(),
+            },
+        );
+        (manager, state)
+    }
+
+    /// The production enrolment of a moved pane (the held tap set at once, the
+    /// capture shown and kept, the tag read through `enroll_after`) with a valid
+    /// reply that comes after 2.5 s, 5.3 s and 14.5 s: each joins its record and
+    /// the stationary prompt shows in the list, though the first two are later
+    /// than the 2 s a private wait gave and the pump's 5 s hold. A reply after
+    /// the command deadline (15.5 s) is no read: nothing joins, the held screen
+    /// is dropped, and the stream is an agent's still. The clock is paused.
     #[tokio::test(start_paused = true)]
-    async fn a_tag_read_that_never_answers_is_none_within_a_wait_shorter_than_the_hold() {
-        assert!(TAG_QUERY_WAIT < std::time::Duration::from_secs(5));
+    async fn a_valid_tag_reply_up_to_the_command_deadline_enrols_the_pane_and_a_later_one_does_not()
+    {
+        use tauminus_app::ports::{TerminalEvent, TerminalStream};
+        use tauminus_domain::agent_status::Activity;
+        let (manager, state) = enrolment_world();
+        let sessions = Arc::clone(&state.sessions);
+        let host = HostRef::Saved(HostId::parse("web").unwrap());
+        let size = TerminalSize::new(100, 30).unwrap();
+        let ms = std::time::Duration::from_millis;
+        for (n, (delay, enrols)) in [(2500, true), (5300, true), (14_500, true), (15_500, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let n = u8::try_from(n).unwrap() + 1;
+            let key = SessionKey::new(
+                host.clone(),
+                RuntimeInstance::tmux(4242, 1_700_000_000),
+                RuntimeId::parse(&format!("${n}")).unwrap(),
+            );
+            let agent = LaunchToken::from_bytes([n; 16]);
+            sessions
+                .discovered(
+                    key.clone(),
+                    Some(agent.clone()),
+                    Some(AgentCli::ClaudeCode),
+                    None,
+                )
+                .unwrap();
+            let launch = tauminus_app::PaneLaunch {
+                server: key.clone(),
+                agent,
+                pane: launch_pane(u32::from(n) * 10),
+            };
+            // The pane's stream, an agent's by its tag, as `runtime_pane_attach` has it.
+            let (to_app, from_host) = tokio::sync::mpsc::channel(8);
+            let (input, _input) = tokio::sync::mpsc::channel(8);
+            let seen = Seen::default();
+            let (sink, stream_id) = sessions.sink(seen.clone());
+            let session = manager.attach(
+                manager.reserve().unwrap(),
+                TerminalStream {
+                    input,
+                    events: from_host,
+                    terminator: Box::new(Nothing),
+                },
+                sink,
+                tauminus_domain::SessionMeta {
+                    agent: true,
+                    ..tauminus_domain::SessionMeta::local()
+                },
+            );
+            stream_id.set(session).unwrap();
+            let held = hold_for_enrolment(&manager, session).unwrap();
+            to_app
+                .send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            tokio::time::sleep(ms(100)).await;
+            // Shown at once, and kept for the decision.
+            assert!(seen.text().contains("Do you want to proceed"), "{delay}");
+            assert!(held.kept() > 0, "{delay}");
+
+            // The valid reply comes `delay` ms after the question.
+            let began = tokio::time::Instant::now();
+            state
+                .enroll_after(
+                    async {
+                        tokio::time::sleep(ms(delay)).await;
+                        Some(launch)
+                    },
+                    &manager,
+                    session,
+                    &stream_id,
+                    size,
+                    &held,
+                )
+                .await;
+            assert!(
+                manager.meta(session).unwrap().agent,
+                "{delay}: fill stays denied"
+            );
+            tokio::time::sleep(ms(300)).await;
+            let row = state
+                .sessions
+                .rows()
+                .into_iter()
+                .find(|row| row.key == key)
+                .unwrap();
+            assert_eq!(held.kept(), 0, "{delay}");
+            if enrols {
+                assert_eq!(row.attached, Some(session), "{delay}");
+                assert_eq!(row.state.activity(), Activity::NeedsInput, "{delay}");
+            } else {
+                assert_eq!(row.attached, None, "{delay}");
+                assert_ne!(row.state.activity(), Activity::NeedsInput, "{delay}");
+                assert!(began.elapsed() <= TAG_QUERY_WAIT + ms(300));
+            }
+        }
+    }
+
+    /// A read that never answers is no read after the command deadline, which is
+    /// the deadline of every command sent to tmux.
+    #[tokio::test(start_paused = true)]
+    async fn a_tag_read_that_never_answers_is_none_at_the_command_deadline() {
+        assert_eq!(TAG_QUERY_WAIT, tauminus_app::COMMAND_DEADLINE);
         let began = tokio::time::Instant::now();
         let read = within_tag_wait(std::future::pending::<Option<u8>>()).await;
         assert_eq!(read, None);
