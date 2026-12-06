@@ -158,21 +158,54 @@ export function sessionFields(settings: SettingsSpec | undefined): SessionFields
   };
 }
 
-/**
- * The session fields over `base`. Returns an error message for a line that
- * is not `NAME=value`; the backend checks names and values.
- */
-export function withSession(base: SettingsSpec, fields: SessionFieldsState): SettingsSpec | string {
-  const env: EnvSpec[] = [];
-  // Values keep their spaces; only line endings and blank lines go.
-  const entries = fields.env
+/** Most variables, name length and value length the backend's `EnvVar` and `env_list` take. */
+const MAX_ENV = 32;
+const MAX_ENV_VALUE = 1024;
+/** 1 to 64 ASCII letters, digits or `_`, not starting with a digit. */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/u;
+
+/** The `NAME=value` lines of an environment field: line endings and blank lines go. */
+function envLines(text: string): string[] {
+  return text
     .split("\n")
     .map((line) => line.replace(/\r$/u, ""))
     .filter((line) => line.trim() !== "");
-  for (const line of entries) {
-    const at = line.indexOf("=");
-    if (at <= 0) return `"${line}" is not NAME=value`;
-    env.push({ name: line.slice(0, at).trim(), value: line.slice(at + 1) });
+}
+
+/**
+ * One `NAME=value` line as the backend's `EnvVar::parse` takes it, or why
+ * it does not. The name is trimmed; the value keeps its spaces and may hold
+ * a tab but no other control character. O(n) in the line.
+ */
+export function envEntry(line: string): EnvSpec | string {
+  const at = line.indexOf("=");
+  if (at < 0) return `"${line}" is not NAME=value`;
+  const name = line.slice(0, at).trim();
+  if (name === "") return `"${line}" has no name before =`;
+  if (!ENV_NAME.test(name)) {
+    return `"${name}" must be 1 to 64 letters, digits or _, not starting with a digit`;
+  }
+  const value = line.slice(at + 1);
+  // Code points, as Rust's `chars().count()` counts them.
+  if (Array.from(value).length > MAX_ENV_VALUE || /\p{Cc}/u.test(value.replaceAll("\t", ""))) {
+    return `The value of ${name} must be at most ${MAX_ENV_VALUE} characters, with no control characters but tab`;
+  }
+  return { name, value };
+}
+
+/**
+ * The session fields over `base`. Returns an error message for a line
+ * `envEntry` refuses, or for more than the backend's 32 names.
+ */
+export function withSession(base: SettingsSpec, fields: SessionFieldsState): SettingsSpec | string {
+  const env: EnvSpec[] = [];
+  for (const line of envLines(fields.env)) {
+    const entry = envEntry(line);
+    if (typeof entry === "string") return entry;
+    env.push(entry);
+  }
+  if (new Set(env.map((entry) => entry.name)).size > MAX_ENV) {
+    return `At most ${MAX_ENV} environment variables`;
   }
   return {
     ...base,
@@ -1012,24 +1045,23 @@ function hidden<T>(draft: T, saved: T, cleared: boolean): T {
   return cleared ? draft : saved;
 }
 
-/** The name a `NAME=value` line sets, or the whole line when it has no `=`. */
-function envName(line: string): string {
-  const at = line.indexOf("=");
-  return (at > 0 ? line.slice(0, at) : line).trim();
-}
-
 /**
- * The saved `NAME=value` lines whose names the draft still has. A draft with
- * an unfinished line (no `NAME=`) keeps every saved line: that line may stand
+ * The saved `NAME=value` lines whose names the draft still has. A draft
+ * with a line `envEntry` refuses keeps every saved line: that line may stand
  * where a saved one was, and the saved value wins. O(n + m).
  */
 function keptEnv(draft: string, saved: string): string {
-  const drafted = draft.split("\n").filter((line) => !blank(line));
-  if (drafted.some((line) => line.indexOf("=") <= 0)) return saved;
-  const names = new Set(drafted.map(envName));
-  return saved
-    .split("\n")
-    .filter((line) => !blank(line) && names.has(envName(line)))
+  const names = new Set<string>();
+  for (const line of envLines(draft)) {
+    const entry = envEntry(line);
+    if (typeof entry === "string") return saved;
+    names.add(entry.name);
+  }
+  return envLines(saved)
+    .filter((line) => {
+      const entry = envEntry(line);
+      return typeof entry !== "string" && names.has(entry.name);
+    })
     .join("\n");
 }
 
@@ -1037,9 +1069,9 @@ function keptEnv(draft: string, saved: string): string {
  * The draft with each field `shown` leaves out put back as saved, so a hidden
  * field saves nothing the form did not check. A field cleared before the
  * protocol changed stays cleared: a host can drop its jump hosts on its way
- * to Telnet. Entries added or edited there are dropped, and an unfinished
- * environment line keeps every saved variable. O(n + m) over the environment
- * lines and startup snippets.
+ * to Telnet. Entries added or edited there are dropped, and an environment
+ * line the backend would refuse keeps every saved variable. O(n + m) over
+ * the environment lines and startup snippets.
  */
 export function withHiddenSaved(
   draft: HostDraft,

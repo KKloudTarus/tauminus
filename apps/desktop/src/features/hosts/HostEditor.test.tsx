@@ -12,6 +12,7 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import {
   EditorDialog,
   type HostDraft,
+  envEntry,
   guardFields,
   hostFieldsFor,
   savedForwards,
@@ -25,6 +26,10 @@ import {
 import { HostsStore } from "./hosts-store.ts";
 
 const snippet = (id: string) => ({ id, name: id, folder: null, body: "true", variables: [] });
+
+/** `withSession` over nothing, with only an environment drafted. */
+const withEnv = (env: string) =>
+  withSession({}, { forwardAgent: "inherit", history: "inherit", encoding: "inherit", env });
 
 describe("withEdits", () => {
   it("keeps what the form does not show", () => {
@@ -142,7 +147,32 @@ describe("withSession", () => {
           env: "=x",
         },
       ),
-    ).toMatch(/not NAME=value/);
+    ).toBe('"=x" has no name before =');
+  });
+
+  it("refuses what the backend's EnvVar and env_list refuse, at the line", () => {
+    expect(withEnv("A-B=x")).toMatch(/^"A-B" must be 1 to 64 letters/u);
+    expect(withEnv(`V0=x\n${Array.from({ length: 32 }, (_, n) => `V${n}=x`).join("\n")}`)).toEqual(
+      expect.objectContaining({ env: expect.any(Array) }),
+    );
+    const many = Array.from({ length: 33 }, (_, n) => `V${n}=x`).join("\n");
+    expect(withEnv(many)).toBe("At most 32 environment variables");
+  });
+});
+
+describe("envEntry", () => {
+  // The cases of `environment_variables_are_validated` in tauminus-domain.
+  it("takes a line as EnvVar::parse takes its name and value", () => {
+    expect(envEntry("LC_ALL=C.UTF-8")).toEqual({ name: "LC_ALL", value: "C.UTF-8" });
+    expect(envEntry("_X1=a\tb")).toEqual({ name: "_X1", value: "a\tb" });
+    expect(envEntry(" LANG =C")).toEqual({ name: "LANG", value: "C" });
+    const names = ["", " ", "1X", "A-B", "A B", "A".repeat(65)];
+    expect(names.filter((name) => typeof envEntry(`${name}=v`) !== "string")).toEqual([]);
+    expect(envEntry(`${"A".repeat(64)}=v`)).toBeTypeOf("object");
+    const values = ["a\u001b[31m", "a\u007f", "v".repeat(1025)];
+    expect(values.filter((value) => typeof envEntry(`X=${value}`) !== "string")).toEqual([]);
+    expect(envEntry(`X=${"v".repeat(1024)}`)).toBeTypeOf("object");
+    expect(envEntry("LANG")).toBe('"LANG" is not NAME=value');
   });
 });
 
@@ -254,9 +284,10 @@ describe("withHiddenSaved", () => {
   });
 
   it("drops a hidden environment line only when every drafted line is finished", () => {
-    // LANG=C replaced by an unfinished LA: the saved value wins.
-    expect(hide("TERM=vt100\nLA")).toBe("TERM=vt100\nLANG=C");
-    expect(hide("=C\nTERM=xterm")).toBe("TERM=vt100\nLANG=C");
+    // LANG=C replaced by an unfinished LA, an empty name or a name the
+    // backend refuses: the saved value wins.
+    const drafts = ["TERM=vt100\nLA", "=C\nTERM=xterm", "TERM=vt100\n =C", "1A=x", "A-B=x"];
+    expect(drafts.map(hide)).toEqual(drafts.map(() => "TERM=vt100\nLANG=C"));
     // Every line finished: LANG was deleted, and TERM keeps its saved value.
     expect(hide("TERM=xterm\n\nFOO=1")).toBe("TERM=vt100");
     expect(hide("")).toBe("");
@@ -516,44 +547,48 @@ describe("EditorDialog", () => {
       .toHaveValue("TERM=vt100");
   });
 
-  it("keeps a saved environment line replaced by an unfinished one after a switch to Mosh", async () => {
-    const client = fakeHosts();
-    await client.saveHost({
-      label: "dev",
-      address: "dev.lan",
-      settings: { env: [{ name: "LANG", value: "C.UTF-8" }] },
-    });
-    const store = new HostsStore(client);
-    await store.load();
-    let closed = false;
-    const first = await render(
-      <EditorDialog
-        store={store}
-        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
-        onClose={() => (closed = true)}
-      />,
-    );
-    await first.getByText("Session", { exact: true }).click();
-    const env = first.getByRole("textbox", { name: /^Environment variables/u });
-    await expect.element(env).toHaveValue("LANG=C.UTF-8");
-    await env.fill("LA");
-    await first.getByRole("combobox", { name: "Protocol" }).selectOptions("mosh");
-    await first.getByRole("button", { name: "Save" }).click();
-    await expect.poll(() => closed).toBe(true);
-    const saved = store.getSnapshot().view.hosts[0]!;
-    expect(saved.protocol).toBe("mosh");
-    expect(saved.settings.env).toEqual([{ name: "LANG", value: "C.UTF-8" }]);
-    await first.unmount();
+  // Unfinished, an empty name (LANG replaced by one space), and names the backend refuses.
+  it.each(["LA", " =C.UTF-8", "1A=x", "A-B=x"])(
+    "keeps a saved environment line replaced by %j after a switch to Mosh",
+    async (draft) => {
+      const client = fakeHosts();
+      await client.saveHost({
+        label: "dev",
+        address: "dev.lan",
+        settings: { env: [{ name: "LANG", value: "C.UTF-8" }] },
+      });
+      const store = new HostsStore(client);
+      await store.load();
+      let closed = false;
+      const first = await render(
+        <EditorDialog
+          store={store}
+          editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+          onClose={() => (closed = true)}
+        />,
+      );
+      await first.getByText("Session", { exact: true }).click();
+      const env = first.getByRole("textbox", { name: /^Environment variables/u });
+      await expect.element(env).toHaveValue("LANG=C.UTF-8");
+      await env.fill(draft);
+      await first.getByRole("combobox", { name: "Protocol" }).selectOptions("mosh");
+      await first.getByRole("button", { name: "Save" }).click();
+      await expect.poll(() => closed).toBe(true);
+      const saved = store.getSnapshot().view.hosts[0]!;
+      expect(saved.protocol).toBe("mosh");
+      expect(saved.settings.env).toEqual([{ name: "LANG", value: "C.UTF-8" }]);
+      await first.unmount();
 
-    const second = await render(
-      <EditorDialog store={store} editing={{ kind: "host", host: saved }} onClose={() => {}} />,
-    );
-    await second.getByRole("combobox", { name: "Protocol" }).selectOptions("ssh");
-    await second.getByText("Session", { exact: true }).click();
-    await expect
-      .element(second.getByRole("textbox", { name: /^Environment variables/u }))
-      .toHaveValue("LANG=C.UTF-8");
-  });
+      const second = await render(
+        <EditorDialog store={store} editing={{ kind: "host", host: saved }} onClose={() => {}} />,
+      );
+      await second.getByRole("combobox", { name: "Protocol" }).selectOptions("ssh");
+      await second.getByText("Session", { exact: true }).click();
+      await expect
+        .element(second.getByRole("textbox", { name: /^Environment variables/u }))
+        .toHaveValue("LANG=C.UTF-8");
+    },
+  );
 
   it("shows a forward rule's error in its section and clears it with the rule", async () => {
     const client = fakeHosts();
