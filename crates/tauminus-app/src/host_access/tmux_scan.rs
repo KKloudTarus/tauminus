@@ -503,26 +503,30 @@ impl SshHosts {
         }
     }
 
-    /// Whether the session carries `TAUMINUS_AGENT` in its environment: it
-    /// was started as an agent's, by this app or by an earlier run of it. The
-    /// reply is one tmux invocation guarded by the identity, so only the
-    /// verified session answers. Only the length of the value is read, as a
-    /// number: a value that is `0`, holds format text, `#(command)` or line
-    /// feeds counts as present, and nothing in it reaches the reply or runs.
-    /// An absent or empty variable is not an agent's session. Nothing here
-    /// can turn the flag off for a session that carries the variable.
-    pub(crate) async fn agent_marked(
+    /// What marks the session as an agent's, read in one tmux invocation that
+    /// runs only where the identity holds: the session's `TAUMINUS_AGENT`
+    /// (started as an agent's, by this app or by an earlier run of it) and, for
+    /// each pane of the session, whether it carries `@tauminus_launch` (a pane
+    /// the launch wrapper tagged, which stays tagged wherever tmux moves it:
+    /// `move-pane`, `join-pane` and `break-pane` carry the pane's options with
+    /// it). So an agent's pane that was moved into an ordinary session marks
+    /// that session by its tag, and the session-level marker alone would miss
+    /// it. Only lengths are read, as numbers: a value that is `0`, holds
+    /// format text, `#(command)` or line feeds counts as present, and nothing in
+    /// it reaches the reply or runs. An absent or empty variable or option is
+    /// not a mark. Nothing here can turn a mark off.
+    pub(crate) async fn agent_marks(
         &self,
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
         identity: &TmuxSessionIdentity,
-    ) -> Result<bool, TmuxError> {
+    ) -> Result<AgentMarks, TmuxError> {
         let command = agent_marker_command(identity)?;
         let output = self.exec_tmux(host, connection, &command).await?;
         if output.truncated {
             return Err(unreadable());
         }
-        read_agent_marker(
+        read_agent_marks(
             output.code,
             std::str::from_utf8(&output.stdout).unwrap_or("\u{fffd}"),
         )
@@ -1769,14 +1773,42 @@ fn launch_failed(status: Option<u32>, kept: bool) -> TmuxError {
     })
 }
 
-/// The command that prints how long the session's `TAUMINUS_AGENT` is, as
-/// `A <digits>`, when the identity holds in the server's own queue.
+/// What the session says of being an agent's: its own marker, and the panes
+/// that carry a launch tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentMarks {
+    /// The session carries `TAUMINUS_AGENT`.
+    pub(crate) session: bool,
+    /// Each pane of the session and whether it carries `@tauminus_launch`.
+    pub(crate) panes: Vec<(PaneId, bool)>,
+}
+
+impl AgentMarks {
+    /// The session is an agent's when its marker is there or any pane's tag
+    /// is. A pane that carries a tag is refused a password wherever it sits,
+    /// and one terminal (tmux's own client) shows every pane of the session, so
+    /// the whole attach is an agent's then. A plain pane (no tag, in a session
+    /// with no marker) is not: an agent a user started by hand in a pane of
+    /// their own, which no launch wrapper tagged, cannot be told from a shell and
+    /// is not an agent's pane here.
+    pub(crate) fn agent(&self) -> bool {
+        self.session || self.panes.iter().any(|(_, tagged)| *tagged)
+    }
+}
+
+/// The command that prints the length of the session's `TAUMINUS_AGENT` as
+/// `A <digits>` and, one line each, the length of every pane's
+/// `@tauminus_launch` as `P %<pane> <digits>`, when the identity holds in the
+/// server's own queue.
 fn agent_marker_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxError> {
     let (id, guard) = identity_guard(identity)
         .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
     // The command names the session itself: `if-shell` runs it for the
-    // client's current session otherwise, which may be another one.
-    let then = format!("display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}}'");
+    // client's current session otherwise, which may be another one. Both reads
+    // are in the one branch, so the identity holds for both.
+    let then = format!(
+        "display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}}' ; list-panes -s -t '{id}' -F 'P #{{pane_id}} #{{n:#{{{LAUNCH_PANE_OPTION}}}}}'"
+    );
     default_tmux_command([
         "if-shell",
         "-F",
@@ -1789,24 +1821,45 @@ fn agent_marker_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxEr
     .map_err(|e| exec_failure(&e))
 }
 
-/// Reads the reply of [`agent_marker_command`]: the marker is there when its
-/// length is above zero. Anything but the documented shapes is a failed
-/// check, never "not an agent's".
-fn read_agent_marker(code: Option<i32>, text: &str) -> Result<bool, TmuxError> {
+/// Reads the reply of [`agent_marker_command`]: the session's marker is there
+/// when its length is above zero, then one line per pane, which is tagged when
+/// the tag's length is above zero. Anything but the documented shapes is a
+/// failed check, never "not an agent's". O(panes).
+fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxError> {
     match (code, text) {
-        (Some(0), "MISMATCH\n") => Err(TmuxError::Changed(Change::Mismatch)),
-        (Some(0), text) => text
-            .strip_prefix("A ")
-            .and_then(|n| n.strip_suffix('\n'))
+        (Some(0), "MISMATCH\n") => return Err(TmuxError::Changed(Change::Mismatch)),
+        (Some(0), _) => {}
+        (Some(1), text) if no_server(text.trim_end_matches('\n')) => {
+            return Err(TmuxError::Changed(Change::NotRunning));
+        }
+        _ => return Err(unreadable()),
+    }
+    let length = |n: &str| {
+        Some(n)
             .filter(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|n| n.parse::<u64>().ok())
-            .map(|n| n > 0)
-            .ok_or_else(unreadable),
-        (Some(1), text) if no_server(text.trim_end_matches('\n')) => {
-            Err(TmuxError::Changed(Change::NotRunning))
-        }
-        _ => Err(unreadable()),
+    };
+    let body = text.strip_suffix('\n').ok_or_else(unreadable)?;
+    let mut lines = body.split('\n');
+    let session = lines
+        .next()
+        .and_then(|line| line.strip_prefix("A "))
+        .and_then(length)
+        .ok_or_else(unreadable)?
+        > 0;
+    let mut panes = Vec::new();
+    for line in lines {
+        let (id, tag) = line
+            .strip_prefix("P %")
+            .and_then(|rest| rest.split_once(' '))
+            .ok_or_else(unreadable)?;
+        let id = Some(id)
+            .filter(|id| !id.is_empty() && id.len() <= 9 && id.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|id| id.parse::<u32>().ok())
+            .ok_or_else(unreadable)?;
+        panes.push((PaneId(id), length(tag).ok_or_else(unreadable)? > 0));
     }
+    Ok(AgentMarks { session, panes })
 }
 
 /// An action that runs only on the verified server and session.
@@ -2363,14 +2416,14 @@ mod tests {
             let reply = real
                 .sh(&agent_marker_command(&identity).unwrap(), &[])
                 .await;
-            assert_eq!(
-                read_agent_marker(reply.0, &reply.1).unwrap(),
-                expected,
-                "{name}: {reply:?}"
-            );
-            // The reply holds a number and nothing of the value.
+            let marks = read_agent_marks(reply.0, &reply.1).unwrap();
+            assert_eq!(marks.session, expected, "{name}: {reply:?}");
+            // The pane carries no tag: the session's marker is the whole of it.
+            assert_eq!(marks.agent(), expected, "{name}: {reply:?}");
+            assert!(marks.panes.iter().all(|(_, tagged)| !tagged), "{name}");
+            // The reply holds numbers and nothing of the value.
             assert!(
-                reply.1.starts_with("A ") && reply.1.trim_end().len() <= 5,
+                reply.1.starts_with("A ") && reply.1.lines().all(|line| line.len() <= 12),
                 "{reply:?}"
             );
         }
@@ -2398,21 +2451,28 @@ mod tests {
             .sh(&agent_marker_command(&identity).unwrap(), &[])
             .await;
         assert!(matches!(
-            read_agent_marker(reply.0, &reply.1),
+            read_agent_marks(reply.0, &reply.1),
             Err(TmuxError::Changed(Change::Mismatch))
         ));
     }
 
     #[test]
     fn the_agent_marker_reply_is_read_in_its_documented_shapes_only() {
-        assert!(read_agent_marker(Some(0), "A 32\n").unwrap());
-        assert!(!read_agent_marker(Some(0), "A 0\n").unwrap());
+        let marks = |text| read_agent_marks(Some(0), text);
+        let one = marks("A 32\nP %1 0\n").unwrap();
+        assert!(one.session && one.agent() && one.panes == [(PaneId(1), false)]);
+        let none = marks("A 0\nP %1 0\nP %7 0\n").unwrap();
+        assert!(!none.agent());
+        let tagged = marks("A 0\nP %1 0\nP %7 41\n").unwrap();
+        assert!(!tagged.session && tagged.agent());
+        assert_eq!(tagged.panes, [(PaneId(1), false), (PaneId(7), true)]);
+        assert_eq!(marks("A 0\n").unwrap().panes.len(), 0);
         assert!(matches!(
-            read_agent_marker(Some(0), "MISMATCH\n"),
+            marks("MISMATCH\n"),
             Err(TmuxError::Changed(Change::Mismatch))
         ));
         assert!(matches!(
-            read_agent_marker(Some(1), "no server running on /tmp/tmux-1000/default\n"),
+            read_agent_marks(Some(1), "no server running on /tmp/tmux-1000/default\n"),
             Err(TmuxError::Changed(Change::NotRunning))
         ));
         for text in [
@@ -2424,16 +2484,197 @@ mod tests {
             "A -1\n",
             "B 3\n",
             "A 3 \n",
+            "A 3\nP %1\n",
+            "A 3\nP %x 1\n",
+            "A 3\nP 1 1\n",
+            "A 3\nP %1 -1\n",
+            "A 3\nP %1 1 1\n",
+            "A 3\nP %1 0",
+            "A 3\nQ %1 0\n",
         ] {
             assert!(
-                matches!(
-                    read_agent_marker(Some(0), text),
-                    Err(TmuxError::CheckFailed(_))
-                ),
+                matches!(marks(text), Err(TmuxError::CheckFailed(_))),
                 "{text:?}"
             );
         }
-        assert!(read_agent_marker(Some(127), "A 3\n").is_err());
+        assert!(read_agent_marks(Some(127), "A 3\n").is_err());
+    }
+
+    /// Makes a detached session of two panes on the real server, as `name`,
+    /// and returns its identity and the id of its second pane.
+    #[cfg(unix)]
+    async fn session_of_two(real: &RealTmux, name: &str) -> (TmuxSessionIdentity, String) {
+        let session = SessionName::parse(name).unwrap();
+        let command = created_tmux_command([
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            FORMAT_CREATED,
+            "-s",
+            name,
+            "--",
+            "/bin/sleep",
+            "60",
+        ])
+        .unwrap();
+        let identity = real.identity(&session, real.sh(&command, &[]).await);
+        let made = real.tmux(&[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            name,
+            "/bin/sleep",
+            "60",
+        ]);
+        assert_eq!(made.0, Some(0), "{made:?}");
+        (identity, made.1.trim().to_owned())
+    }
+
+    /// The launch wrapper's tag stays on a pane when tmux moves it, and the
+    /// session it lands in carries no `TAUMINUS_AGENT`: `move-pane`,
+    /// `join-pane` and `break-pane` each leave the ordinary session marked by
+    /// the pane's tag alone. A plain pane marks nothing, and nothing of the tag's
+    /// text reaches the reply.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_tagged_pane_moved_into_an_ordinary_session_marks_it_on_a_real_tmux() {
+        let Some(real) = RealTmux::new("moved-in").await else {
+            return;
+        };
+        for method in ["move-pane", "join-pane", "break-pane"] {
+            let (_, agent_pane) = session_of_two(&real, &format!("agent-{method}")).await;
+            let (plain, plain_pane) = session_of_two(&real, &format!("plain-{method}")).await;
+            let tag = "fedcba9876543210fedcba9876543210:4242";
+            let set = real.tmux(&[
+                "set-option",
+                "-p",
+                "-t",
+                &agent_pane,
+                LAUNCH_PANE_OPTION,
+                tag,
+            ]);
+            assert_eq!(set.0, Some(0), "{set:?}");
+            let marks_of = async || {
+                let reply = real.sh(&agent_marker_command(&plain).unwrap(), &[]).await;
+                assert!(reply.1.lines().all(|line| line.len() <= 12), "{reply:?}");
+                read_agent_marks(reply.0, &reply.1).unwrap()
+            };
+
+            // Before the move: an ordinary session of plain panes.
+            let before = marks_of().await;
+            assert!(!before.agent(), "{method}: {before:?}");
+            assert_eq!(before.panes.len(), 2);
+
+            // The agent's pane goes into the ordinary session.
+            let target = format!("plain-{method}:");
+            let moved = real.tmux(&[method, "-d", "-s", &agent_pane, "-t", &target]);
+            assert_eq!(moved.0, Some(0), "{method}: {moved:?}");
+            let after = marks_of().await;
+            assert!(!after.session, "{method}: the session has no marker");
+            assert!(after.agent(), "{method}: {after:?}");
+            let tagged: Vec<String> = after
+                .panes
+                .iter()
+                .filter(|(_, tagged)| *tagged)
+                .map(|(id, _)| format!("%{}", id.0))
+                .collect();
+            assert_eq!(tagged.len(), 1, "{method}");
+            assert_eq!(tagged[0], agent_pane, "{method}");
+            // The plain pane stayed plain, and the pane count grew by one.
+            assert_eq!(after.panes.len(), 3);
+            assert!(
+                after
+                    .panes
+                    .iter()
+                    .any(|(id, tagged)| format!("%{}", id.0) == plain_pane && !tagged)
+            );
+        }
+    }
+
+    /// The control client reads the tag of each pane it registers, by pane id:
+    /// a pane another client moved into the attached session reads as tagged,
+    /// a plain one as not, and an agent a user started by hand in a plain pane
+    /// (no tag) reads as plain.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_pane_tag_read_follows_a_pane_moved_into_an_attached_session_on_a_real_tmux() {
+        let Some(real) = RealTmux::new("tag-read").await else {
+            return;
+        };
+        let (_, agent_pane) = session_of_two(&real, "origin").await;
+        let (_, attached_pane) = session_of_two(&real, "attached").await;
+        let tag = "fedcba9876543210fedcba9876543210:4242";
+        real.tmux(&[
+            "set-option",
+            "-p",
+            "-t",
+            &agent_pane,
+            LAUNCH_PANE_OPTION,
+            tag,
+        ]);
+        let tag_of = |pane: &str| {
+            let reply = real.tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                tauminus_domain::PANE_TAG_FORMAT,
+            ]);
+            tauminus_domain::pane_tag_length(&[reply.1.trim_end().to_owned()])
+        };
+        assert_eq!(tag_of(&agent_pane), Some(true));
+        assert_eq!(tag_of(&attached_pane), Some(false));
+        // The pane goes into the attached session, in a window of its own.
+        let moved = real.tmux(&["break-pane", "-d", "-s", &agent_pane, "-t", "attached:"]);
+        assert_eq!(moved.0, Some(0), "{moved:?}");
+        assert_eq!(tag_of(&agent_pane), Some(true), "the id and the tag moved");
+        assert_eq!(tag_of(&attached_pane), Some(false));
+        // A tag with format text or a command is a length and nothing runs.
+        for value in ["#(touch HACKED)", "#{pid}", "0", "x,y}"] {
+            real.tmux(&[
+                "set-option",
+                "-p",
+                "-t",
+                &attached_pane,
+                LAUNCH_PANE_OPTION,
+                value,
+            ]);
+            assert_eq!(tag_of(&attached_pane), Some(true), "{value:?}");
+        }
+        assert!(!real.dir.join("HACKED").exists());
+
+        // The listing the control client tracks windows from prints the same
+        // length per window, for the window's own pane, and reads back as
+        // `tagged`: the moved pane's window is tagged, the others are not.
+        real.tmux(&[
+            "set-option",
+            "-p",
+            "-t",
+            &attached_pane,
+            LAUNCH_PANE_OPTION,
+            "",
+        ]);
+        let line = tauminus_domain::TmuxCommand::ListWindows.encode().remove(0);
+        let format = line
+            .strip_prefix("list-windows -F '")
+            .and_then(|rest| rest.strip_suffix("'\n"))
+            .unwrap();
+        let listed = real.tmux(&["list-windows", "-t", "attached", "-F", format]);
+        assert_eq!(listed.0, Some(0), "{listed:?}");
+        let infos: Vec<_> = listed
+            .1
+            .lines()
+            .map(|l| tauminus_domain::WindowInfo::parse(l).unwrap())
+            .collect();
+        for info in &infos {
+            let expected = format!("%{}", info.pane.0) == agent_pane;
+            assert_eq!(info.tagged, Some(expected), "{info:?} in {listed:?}");
+        }
+        assert!(infos.iter().any(|info| info.tagged == Some(true)));
     }
 
     /// The program and folder check, run by a real shell: the executable

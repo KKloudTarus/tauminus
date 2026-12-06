@@ -351,6 +351,24 @@ pub fn layout_panes(layout: &str) -> Vec<PaneId> {
     panes
 }
 
+/// The format that prints the length of a pane's launch tag. The `n:` form
+/// counts the characters of the option's text and prints no part of it, so a
+/// value that holds format text, `#(command)` or line feeds is a number here and
+/// nothing in it is expanded or run.
+pub const PANE_TAG_FORMAT: &str = "#{n:#{@tauminus_launch}}";
+
+/// Reads the reply of [`Command::PaneTag`]: whether the pane carries a launch
+/// tag (its length is above zero). `None` for any other shape, which the caller
+/// treats as a tag, since a pane that cannot be read is not known to be plain.
+#[must_use]
+pub fn pane_tag_length(lines: &[String]) -> Option<bool> {
+    let [line] = lines else { return None };
+    (!line.is_empty() && line.len() <= 9 && line.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| line.parse::<u64>().ok())
+        .flatten()
+        .map(|length| length > 0)
+}
+
 /// A tmux version, as `#{version}` gives it: `3.2a`, `3.4`, `next-3.6`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TmuxVersion {
@@ -386,21 +404,36 @@ pub struct WindowInfo {
     /// The active pane, the one shown when the window has one.
     pub pane: PaneId,
     pub panes: u32,
+    /// Whether the active pane carries a launch tag, from the `T<length>` field
+    /// of the listing. `None` when the line has no such field.
+    pub tagged: Option<bool>,
     pub name: String,
 }
 
 impl WindowInfo {
-    /// One line of [`Command::ListWindows`]'s reply.
+    /// One line of [`Command::ListWindows`]'s reply: `@W %P PANES T<n> NAME`,
+    /// where `<n>` is the length of the active pane's launch tag (nothing of its
+    /// text is printed). A line with no `T<n>` field is read with `tagged` unset
+    /// and its whole tail as the name.
     pub fn parse(line: &str) -> Option<Self> {
         let mut parts = line.splitn(4, ' ');
         let window = window_id(parts.next()?)?;
         let pane = pane_id(parts.next()?.as_bytes())?;
         let panes = parts.next()?.parse().ok()?;
+        let rest = parts.next().unwrap_or("");
+        let (first, after) = rest.split_once(' ').unwrap_or((rest, ""));
+        let tagged = first
+            .strip_prefix('T')
+            .filter(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+            .map(|n| n > 0);
+        let name = if tagged.is_some() { after } else { rest };
         Some(Self {
             window,
             pane,
             panes,
-            name: shown_text(parts.next().unwrap_or(""), MAX_NAME_CHARS),
+            tagged,
+            name: shown_text(name, MAX_NAME_CHARS),
         })
     }
 }
@@ -473,6 +506,13 @@ pub enum Command {
     },
     /// `cursor_x cursor_y alternate_on`.
     Cursor {
+        pane: PaneId,
+    },
+    /// The length of the pane's `@tauminus_launch`, as a number: the launch
+    /// wrapper's tag, which stays on the pane wherever tmux moves it. Only the
+    /// length is printed, so the tag's text, which a program in the pane can
+    /// set, never reaches the reply. Read by [`pane_tag_length`].
+    PaneTag {
         pane: PaneId,
     },
     /// [`Command::Cursor`] then [`Command::Capture`], on one line: two
@@ -570,11 +610,11 @@ impl Command {
         match self {
             Self::Version => vec!["display-message -p '#{version}'\n".to_owned()],
             Self::ListWindows => vec![
-                "list-windows -F '#{window_id} #{pane_id} #{window_panes} #{window_name}'\n"
+                "list-windows -F '#{window_id} #{pane_id} #{window_panes} T#{n:#{@tauminus_launch}} #{window_name}'\n"
                     .to_owned(),
             ],
             Self::ListWindow { window } => vec![format!(
-                "list-windows -f '#{{==:#{{window_id}},{window}}}' -F '#{{window_id}} #{{pane_id}} #{{window_panes}} #{{window_name}}'\n"
+                "list-windows -f '#{{==:#{{window_id}},{window}}}' -F '#{{window_id}} #{{pane_id}} #{{window_panes}} T#{{n:#{{@tauminus_launch}}}} #{{window_name}}'\n"
             )],
             Self::ListPanes { window } => {
                 vec![format!("list-panes -t {window} -F '#{{pane_id}}'\n")]
@@ -590,6 +630,11 @@ impl Command {
             )],
             Self::Cursor { pane } => {
                 vec![format!("display-message -p -t {pane} '{CURSOR_FORMAT}'\n")]
+            }
+            Self::PaneTag { pane } => {
+                vec![format!(
+                    "display-message -p -t {pane} '{PANE_TAG_FORMAT}'\n"
+                )]
             }
             Self::Keys { pane, bytes } => {
                 let head = format!("send-keys -H -t {pane}");

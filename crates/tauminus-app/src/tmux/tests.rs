@@ -3,13 +3,13 @@
 
 //! Against a fake tmux that answers control mode commands as tmux does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tauminus_domain::SshTarget;
+use tauminus_domain::{PANE_TAG_FORMAT, SshTarget};
 
 use super::*;
 use crate::fakes::{login, prompter};
@@ -50,6 +50,53 @@ fn note_executed(state: &mut State, command: &str, intended: &str) {
     state
         .executed
         .push((kind, target, window, intended.to_owned()));
+}
+
+/// The reply to `list-windows`, as the host prints it: all the windows, or the
+/// one a `-f` names. Another client may split a window right after the listing.
+fn list_windows(state: &mut State, line: &str) -> Vec<String> {
+    // `-f '#{==:#{window_id},@N}'` lists that window only.
+    let only = line
+        .split("#{window_id},@")
+        .nth(1)
+        .and_then(|r| r.split('}').next())
+        .map(|n| format!("@{n} "));
+    // As the host prints it: the length of the pane's launch tag after
+    // the pane count, `T0` for none.
+    let listed = state
+        .windows
+        .iter()
+        .filter(|w| only.as_ref().is_none_or(|prefix| w.starts_with(prefix)))
+        .map(|w| {
+            let mut parts = w.splitn(4, ' ');
+            let (window, pane, panes) = (
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or(""),
+            );
+            let tag = pane
+                .trim_start_matches('%')
+                .parse::<u32>()
+                .is_ok_and(|n| state.tagged.contains(&n));
+            let length = if tag { 41 } else { 0 };
+            format!(
+                "{window} {pane} {panes} T{length} {}",
+                parts.next().unwrap_or("")
+            )
+        })
+        .collect();
+    // Another client splits this window right after the listing.
+    if only.is_none()
+        && let Some(window) = state.split_after_listing.take()
+    {
+        let prefix = format!("@{window} ");
+        if let Some(line) = state.windows.iter_mut().find(|w| w.starts_with(&prefix)) {
+            let mut parts: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            parts[2] = "2".to_owned();
+            *line = parts.join(" ");
+        }
+    }
+    listed
 }
 
 /// The reply of a guarded line's check, which has none of its own to log.
@@ -93,6 +140,10 @@ pub(super) struct State {
     pub(super) split_after_listing: Option<u32>,
     /// The panes of a window that holds several, by window number.
     pub(super) split: HashMap<u32, Vec<u32>>,
+    /// The panes that carry a launch tag, as the pane tag read answers.
+    pub(super) tagged: HashSet<u32>,
+    /// The pane tag read answers in a shape that cannot be read.
+    pub(super) tag_unreadable: bool,
     /// The window a guard named, empty for a command that had none.
     pub(super) executed: Vec<(&'static str, u32, String, String)>,
 }
@@ -256,30 +307,7 @@ impl FakeTmux {
             return (vec![state.version.clone()], true, String::new());
         }
         if line.starts_with("list-windows") {
-            // `-f '#{==:#{window_id},@N}'` lists that window only.
-            let only = line
-                .split("#{window_id},@")
-                .nth(1)
-                .and_then(|r| r.split('}').next())
-                .map(|n| format!("@{n} "));
-            let listed = state
-                .windows
-                .iter()
-                .filter(|w| only.as_ref().is_none_or(|prefix| w.starts_with(prefix)))
-                .cloned()
-                .collect();
-            // Another client splits this window right after the listing.
-            if only.is_none()
-                && let Some(window) = state.split_after_listing.take()
-            {
-                let prefix = format!("@{window} ");
-                if let Some(line) = state.windows.iter_mut().find(|w| w.starts_with(&prefix)) {
-                    let mut parts: Vec<String> = line.split(' ').map(str::to_owned).collect();
-                    parts[2] = "2".to_owned();
-                    *line = parts.join(" ");
-                }
-            }
-            return (listed, true, String::new());
+            return (list_windows(&mut state, line), true, String::new());
         }
         if let Some(window) = line
             .strip_prefix("list-panes -t @")
@@ -300,6 +328,16 @@ impl FakeTmux {
         if line.starts_with("capture-pane") {
             let screen = state.screens.get(&pane(line)).cloned().unwrap_or_default();
             return (screen, true, String::new());
+        }
+        if line.starts_with("display-message -p -t %") && line.contains(PANE_TAG_FORMAT) {
+            let reply = if state.tag_unreadable {
+                "what".to_owned()
+            } else if state.tagged.contains(&pane(line)) {
+                "41".to_owned()
+            } else {
+                "0".to_owned()
+            };
+            return (vec![reply], true, String::new());
         }
         if line.starts_with("display-message -p -t %") {
             return (vec!["3 1 0".into()], true, String::new());
@@ -1249,6 +1287,7 @@ fn window_info(window: u32, pane: u32) -> WindowInfo {
         window: WindowId(window),
         pane: PaneId(pane),
         panes: 1,
+        tagged: None,
         name: format!("w{window}"),
     }
 }
@@ -5309,4 +5348,98 @@ async fn a_split_that_comes_while_the_windows_are_tracked_is_not_lost_at_start()
     // looks once more before it starts, and does not start on a split session.
     let opened = world.open().await;
     assert!(matches!(opened, Err(TmuxError::Split)), "{opened:?}");
+}
+
+/// A pane the launch wrapper tagged keeps its tag wherever tmux moves it, and
+/// the session it lands in has no marker of its own. Every pane a control
+/// client registers is read for its tag, so the pane is an agent's, and the
+/// fill refuses it, both when it offers and when the command types: a pane
+/// that is in the session when the client attaches, and one that joins an
+/// attached session later. A plain pane stays plain.
+#[tokio::test]
+async fn a_pane_with_a_launch_tag_is_an_agent_s_wherever_it_sits_and_a_plain_one_is_not() {
+    use crate::FillError;
+    let world = world("3.4", &["@1 %1 1 shell", "@2 %2 1 moved"]);
+    world.tmux.state().tagged.insert(2);
+    let opened = world.open().await.unwrap();
+    let control = opened.control;
+    let fill = crate::fill::tests::fill_over(Arc::clone(&world.sessions)).await;
+    let attach = |window: u32, pane: u32| {
+        world.tmuxes.attach_window(
+            control,
+            WindowId(window),
+            PaneId(pane),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+    };
+
+    let plain = attach(1, 1).await.unwrap();
+    assert!(!world.sessions.meta(plain).unwrap().agent);
+    // Not an agent's: whatever else the fill says, it is not that.
+    assert!(!matches!(
+        fill.offer(plain).await,
+        Err(FillError::AgentPane)
+    ));
+    assert!(!matches!(
+        fill.type_password(plain, 0).await,
+        Err(FillError::AgentPane)
+    ));
+
+    let moved = attach(2, 2).await.unwrap();
+    assert!(world.sessions.meta(moved).unwrap().agent);
+    assert!(matches!(fill.offer(moved).await, Err(FillError::AgentPane)));
+    assert!(matches!(
+        fill.type_password(moved, 0).await,
+        Err(FillError::AgentPane)
+    ));
+
+    // A tagged pane joins the attached session after the attach: a window the
+    // client lists now. It is read at its own registration.
+    {
+        let mut state = world.tmux.state();
+        state.windows.push("@3 %3 1 joined".to_owned());
+        state.windows.push("@4 %4 1 plain".to_owned());
+        state.tagged.insert(3);
+    }
+    for (window, pane, agent) in [(3, 3, true), (4, 4, false)] {
+        let found = world
+            .tmuxes
+            .resolve_window(control, WindowId(window))
+            .await
+            .unwrap();
+        assert_eq!(found.pane, PaneId(pane));
+        let id = attach(window, pane).await.unwrap();
+        assert_eq!(world.sessions.meta(id).unwrap().agent, agent, "%{pane}");
+        assert_eq!(
+            matches!(fill.offer(id).await, Err(FillError::AgentPane)),
+            agent
+        );
+        assert_eq!(
+            matches!(fill.type_password(id, 0).await, Err(FillError::AgentPane)),
+            agent
+        );
+        world.sessions.close(id).unwrap();
+    }
+
+    // A pane no listing said anything of is asked: a tag in the reply is a tag,
+    // and a reply that cannot be read does not show the pane to be plain.
+    let known = Arc::clone(&lock(&world.tmuxes.controls)[&control]);
+    world.sessions.close(plain).unwrap();
+    lock(&known.tags).clear();
+    let asked = attach(1, 1).await.unwrap();
+    assert!(!world.sessions.meta(asked).unwrap().agent);
+    world.sessions.close(asked).unwrap();
+    lock(&known.tags).clear();
+    world.tmux.state().tagged.insert(1);
+    // The cache is empty, so the pane is asked, and the fake says tagged.
+    let asked = attach(1, 1).await.unwrap();
+    assert!(world.sessions.meta(asked).unwrap().agent);
+    world.sessions.close(asked).unwrap();
+    lock(&known.tags).clear();
+    world.tmux.state().tag_unreadable = true;
+    let unknown = attach(1, 1).await.unwrap();
+    assert!(world.sessions.meta(unknown).unwrap().agent);
+    world.sessions.close(unknown).unwrap();
+    world.sessions.close(moved).unwrap();
 }

@@ -439,18 +439,31 @@ impl TmuxSessions {
             .probe_tmux_session(&login.host, connection, &request.key, request.witness)
             .await?;
         let (key, created) = (request.key.clone(), probe.created);
-        // A session that carries the agent marker is an agent's, whether or
-        // not this run started it: the backend's records are in memory and a
-        // restart empties them.
+        // An agent's session is told by its marker and by its panes' tags, read
+        // in one listing whether or not this run started it: the backend's
+        // records are in memory and a restart empties them, and a pane that the
+        // launch wrapper tagged keeps its tag when tmux moves it into another
+        // session (`move-pane`, `join-pane`, `break-pane`), where the session's
+        // own marker is not. Any tagged pane makes the whole attach an agent's:
+        // one terminal (tmux's own client) shows every pane of the session, so a
+        // password could be typed into the tagged one, and control mode is not
+        // used for it. A pane that no launch wrapper tagged is a plain pane
+        // wherever it is, and an agent a user started in it by hand cannot be told
+        // from a shell: it gets the plain pane's rules. The read is of the panes
+        // at the attach: a pane joined into a session that a PTY client already
+        // shows is not seen until the next attach, since that client is one
+        // terminal and the app has no per-pane view of it. A control client reads
+        // each pane's tag as the pane is registered (`attach_window`), so it sees
+        // a join.
         let identity = TmuxSessionIdentity {
             key: request.key.clone(),
             created_seconds: probe.created,
         };
-        let marked = access
-            .agent_marked(&login.host, connection, &identity)
+        let marks = access
+            .agent_marks(&login.host, connection, &identity)
             .await?;
         let request = AttachRequest {
-            agent: request.agent || marked,
+            agent: request.agent || marks.agent(),
             ..request
         };
         match self

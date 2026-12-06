@@ -120,8 +120,8 @@ pub use telnet::{TELNET_PORT, TelnetTarget};
 pub use terminal::{TerminalSize, TerminalSizeError};
 pub use tmux_control::{
     Command as TmuxCommand, ControlError, ControlEvent, ControlParser, GuardRefusal, LaunchPane,
-    MAX_CONTROL_LINE, MAX_NAME_CHARS, MAX_REPLY_LINES, MAX_WINDOWS, PaneCursor, PaneId,
-    TmuxVersion, WindowId, WindowInfo, layout_panes, shown_text,
+    MAX_CONTROL_LINE, MAX_NAME_CHARS, MAX_REPLY_LINES, MAX_WINDOWS, PANE_TAG_FORMAT, PaneCursor,
+    PaneId, TmuxVersion, WindowId, WindowInfo, layout_panes, pane_tag_length, shown_text,
 };
 pub use tmux_session::{
     Acted, AttachPath, CreateError, MAX_LISTED_SESSIONS, MAX_PROBE_WINDOWS, MAX_SESSION_NAME,

@@ -103,6 +103,22 @@ struct Server {
 
 const NO_SERVER: &str = "no server running on /tmp/tmux-1000/default\n";
 
+/// The reply of the agent marker read: the length of the session's marker, then
+/// each pane's tag length, as the real listing prints them.
+fn marker_reply(session: &Sess) -> String {
+    let length = session.agent.as_deref().map_or(0, str::len);
+    let mut out = format!("A {length}\n");
+    for n in &session.pane_ids {
+        let tag = session
+            .launch_tag
+            .as_ref()
+            .filter(|(pane, _)| pane == n)
+            .map_or(0, |(_, tag)| tag.len());
+        writeln!(out, "P %{n} {tag}").unwrap();
+    }
+    out
+}
+
 impl Server {
     fn new(version: &str) -> Self {
         Self {
@@ -489,8 +505,7 @@ impl Server {
                 rest.starts_with(&format!("'${}' ", session.id)),
                 "the read names the session itself: {then}"
             );
-            let length = session.agent.as_deref().map_or(0, str::len);
-            return Outcome::exit(0, format!("A {length}\n"));
+            return Outcome::exit(0, marker_reply(&session));
         }
         // The panes of a session: one `K %N <pid> <state> <0|1>` line each.
         if then.starts_with("list-panes -s -t ") {
@@ -3567,6 +3582,9 @@ mod agent {
         // still the marker: only its being there counts.
         for value in ["0", "", "#(touch x)", "#{pid}", "two\nlines", "x,y}"] {
             rig.host.state().server.sessions[0].agent = Some(value.to_owned());
+            // The marker alone is under test: the launch's own pane tag would
+            // mark the session by itself.
+            rig.host.state().server.sessions[0].launch_tag = None;
             let attached = rig
                 .attach(&made.key, Some(made.created_seconds))
                 .await
@@ -3579,6 +3597,53 @@ mod agent {
             );
             rig.close(&attached);
         }
+    }
+
+    /// A pane the launch wrapper tagged keeps its tag when tmux moves it into
+    /// another session (`move-pane`, `join-pane`, `break-pane`), and the session
+    /// has no `TAUMINUS_AGENT`. The pane's tag marks the attach as an agent's:
+    /// tmux's own client on a PTY, forwarding off, and the fill refuses it, for
+    /// the offer and for the typing. A plain pane of the same session is not told
+    /// apart by tmux's one client, so the whole attach is the agent's; an agent a
+    /// user started by hand in a plain pane has no tag and keeps the plain rules.
+    #[tokio::test]
+    async fn a_tagged_pane_in_an_unmarked_session_makes_the_attach_an_agent_s() {
+        let mut rig = rig(Server::new("3.4"));
+        rig.login.target.session.forward_agent = true;
+        let mut server = rig.server();
+        let session = server.add("ordinary", &[1]);
+        let (key, witness) = server.key(&session);
+        rig.host.state().server = server;
+        // One plain pane: a normal attach.
+        let plain = rig.attach(&key, Some(witness)).await.unwrap();
+        assert!(is_control(&plain));
+        rig.close(&plain);
+
+        // An agent's pane is moved in: the session has no marker, the pane's tag
+        // is there.
+        {
+            let mut state = rig.host.state();
+            let pane = state.server.sessions[0].pane_ids[0];
+            state.server.sessions[0].launch_tag =
+                Some((pane, "fedcba9876543210fedcba9876543210:77".to_owned()));
+            assert!(state.server.sessions[0].agent.is_none());
+        }
+        let attached = rig.attach(&key, Some(witness)).await.unwrap();
+        let AttachedHow::Pty(session) = attached.how else {
+            panic!("a session with a tagged pane attaches on a PTY: {attached:?}");
+        };
+        assert!(rig.sessions.meta(session).unwrap().agent);
+        assert_eq!(rig.host.state().shell_forwards.last(), Some(&false));
+        let fill = crate::fill::tests::fill_over(Arc::clone(&rig.sessions)).await;
+        assert!(matches!(
+            fill.offer(session).await,
+            Err(crate::FillError::AgentPane)
+        ));
+        assert!(matches!(
+            fill.type_password(session, 0).await,
+            Err(crate::FillError::AgentPane)
+        ));
+        rig.sessions.close(session).unwrap();
     }
 
     #[tokio::test]

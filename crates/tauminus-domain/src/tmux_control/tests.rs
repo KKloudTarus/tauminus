@@ -213,9 +213,28 @@ fn window_and_cursor_lines_are_read() {
             window: WindowId(4),
             pane: PaneId(9),
             panes: 1,
+            tagged: None,
             name: "vim notes.md".into()
         })
     );
+    // With the tag length the listing prints: nothing of the tag's text.
+    for (line, tagged, name) in [
+        ("@4 %9 1 T0 vim notes.md", Some(false), "vim notes.md"),
+        ("@4 %9 1 T41 vim", Some(true), "vim"),
+        ("@4 %9 1 T0", Some(false), ""),
+        ("@4 %9 1 T0 T9 not a field", Some(false), "T9 not a field"),
+    ] {
+        let info = WindowInfo::parse(line).unwrap();
+        assert_eq!((info.tagged, info.name.as_str()), (tagged, name), "{line}");
+    }
+    for line in [
+        "@4 %9 1 Tx name",
+        "@4 %9 1 T name",
+        "@4 %9 1 T1234567890 name",
+    ] {
+        let info = WindowInfo::parse(line).unwrap();
+        assert_eq!(info.tagged, None, "{line}");
+    }
     assert_eq!(WindowInfo::parse("@4 %9"), None);
     assert_eq!(
         PaneCursor::parse("12 3 1"),
@@ -288,10 +307,15 @@ fn commands_encode_to_lines_tmux_reads() {
         .encode(),
         vec!["capture-pane -p -e -t %5 -S -2000\n".to_owned()]
     );
+    assert_eq!(
+        Command::PaneTag { pane: PaneId(9) }.encode(),
+        vec![format!("display-message -p -t %9 '{PANE_TAG_FORMAT}'\n")]
+    );
     for command in [
         Command::Version,
         Command::ListWindows,
         Command::Cursor { pane: PaneId(1) },
+        Command::PaneTag { pane: PaneId(1) },
         Command::PauseAfter { seconds: 2 },
         Command::NewWindow,
         Command::KillWindow {
@@ -451,4 +475,22 @@ fn the_panes_of_a_window_are_listed_by_id() {
         .encode(),
         vec!["list-panes -t @4 -F '#{pane_id}'\n".to_owned()]
     );
+}
+
+#[test]
+fn the_pane_tag_reply_is_a_length_and_anything_else_is_unread() {
+    let lines = |text: &[&str]| text.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+    assert_eq!(pane_tag_length(&lines(&["0"])), Some(false));
+    assert_eq!(pane_tag_length(&lines(&["41"])), Some(true));
+    for bad in [
+        lines(&[]),
+        lines(&[""]),
+        lines(&["x"]),
+        lines(&["-1"]),
+        lines(&["3 1 0"]),
+        lines(&["1", "2"]),
+        lines(&["12345678901"]),
+    ] {
+        assert_eq!(pane_tag_length(&bad), None, "{bad:?}");
+    }
 }
