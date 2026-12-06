@@ -165,7 +165,7 @@ mod sessions {
                     "attached": false,
                     "unseen": false,
                     "conversation": null,
-                    "tracked": "Hook events are read; the pane is not attached, so its screen is not read; process exits are not checked now",
+                    "tracked": "Hook events are read; its screen is read only through a pane stream (a full tmux view shows whichever window is selected); process exits are not checked now",
                 }]
             })
         );
@@ -1856,7 +1856,8 @@ mod runtime {
         (to_app, session, stream_id)
     }
 
-    /// The second half: reserves the stream of `key` and enrolls it.
+    /// The second half: reserves the stream of `key` and joins it, as the pane
+    /// stream of a control client does once its tag is vouched for.
     fn enroll_agent_stream(
         app: &tauri::App<tauri::test::MockRuntime>,
         key: &SessionKey,
@@ -1864,18 +1865,14 @@ mod runtime {
         stream_id: &tauminus_app::agents::StreamHandle,
     ) {
         let state = tauri::Manager::state::<AgentsState>(app);
-        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
         let slot = state.sessions.reserve(key).unwrap();
         state
-            .enroll_stream(
-                &manager,
-                key,
-                StreamOwner::Record {
-                    slot,
-                    verified: true,
-                },
+            .sessions
+            .stream_started(
+                slot,
                 session,
                 stream_id,
+                &*state.screens,
                 TerminalSize::new(100, 30).unwrap(),
             )
             .unwrap();
@@ -1946,7 +1943,7 @@ mod runtime {
         let tracked = working["row"]["tracked"].as_str().unwrap();
         assert!(
             tracked.starts_with(
-                "Hook events are not read: no helper on this host; the screen of the attached pane is read"
+                "Hook events are not read: no helper on this host; the screen of the pane stream is read"
             ),
             "{tracked}"
         );
@@ -1966,7 +1963,7 @@ mod runtime {
             .unwrap();
         assert!(
             detached["row"]["tracked"].as_str().unwrap().starts_with(
-                "Hook events are not read: no helper on this host; the pane is not attached"
+                "Hook events are not read: no helper on this host; its screen is read only through a pane stream"
             ),
             "{detached}"
         );
@@ -2268,384 +2265,235 @@ mod runtime {
 
     const PROMPT: &str = "\u{1b}[2J\u{1b}[HDo you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\r\n Esc to cancel\r\n";
 
-    /// The agent session A has a record R. Its pane was moved into the ordinary
-    /// session B, and B is closed and opened again: B is a protected PTY (an agent's
-    /// stream, no fill) that shows many panes, so it owns no record by B's key
-    /// and feeds none. R, which follows the live pane through the control path,
-    /// is not overwritten by B's PTY, and no row is made for B. B's output is not
-    /// held for a screen model that is not coming. A session that a start made
-    /// (it carries the marker itself) still gets its one row after a restart.
+    /// The record R of the agent session A, its launch token, and the use case.
+    struct Moved {
+        key_a: SessionKey,
+        agent: LaunchToken,
+    }
+
+    impl Moved {
+        /// The tag read of the agent's pane, as the session `server` says it.
+        fn its_pane(&self, server: &SessionKey) -> tauminus_app::PaneLaunch {
+            tauminus_app::PaneLaunch {
+                server: server.clone(),
+                agent: self.agent.clone(),
+                pane: launch_pane(10),
+            }
+        }
+
+        /// Another session on the same server.
+        fn other(&self, id: &str) -> SessionKey {
+            SessionKey::new(
+                self.key_a.host.clone(),
+                self.key_a.instance.clone(),
+                RuntimeId::parse(id).unwrap(),
+            )
+        }
+    }
+
+    fn started_agent(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        tmux: &Tmux,
+        events: &Events,
+    ) -> Moved {
+        let started = call(app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(app);
+        let key_a =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started).unwrap()).unwrap();
+        call(app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(events, |seen| !seen.is_empty());
+        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
+        Moved { key_a, agent }
+    }
+
+    /// Waits for what a sink shows to hold `text`.
+    fn shows(seen: &Seen, text: &str) {
+        for _ in 0..100 {
+            if seen.text().contains(text) {
+                return;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
+        }
+        panic!("never shown: {text}");
+    }
+
+    /// A tmux client on a PTY shows whichever window of its session is selected,
+    /// which the user can change at any time, so its screen is never the agent's
+    /// pane's. The agent waits in window 1 while a shell window is selected in the
+    /// PTY of the same session: the PTY feeds nothing, owns nothing, and what the
+    /// shell shows never becomes the record's status. Its stream is an agent's
+    /// still (no fill) and its output is shown at once.
     #[test]
-    fn a_session_protected_only_by_a_moved_pane_owns_no_record_and_a_marked_one_gets_one() {
-        let (app, _scratch, _tmux, events) = app("agent-moved-session");
+    fn a_pty_that_shows_a_shell_window_feeds_nothing_into_the_agent_record() {
+        use tauminus_domain::agent_status::Activity;
+        let (app, _scratch, tmux, events) = app("agent-pty-shell-window");
         let _inside = tauri::async_runtime::handle().inner().enter();
-        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
-        link_is_up(&app);
-        let key =
-            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
-                .unwrap();
-        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
-        wait_for(&events, |seen| !seen.is_empty());
+        let agent = started_agent(&app, &tmux, &events);
         let state = tauri::Manager::state::<AgentsState>(&app);
         let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
-        let size = TerminalSize::new(100, 30).unwrap();
-        // R follows its live pane.
-        let (_pane_feed, pane) = attach_agent_stream(&app, &key);
-        assert_eq!(state.sessions.rows()[0].attached, Some(pane));
 
-        // B: an ordinary session with the moved pane in it, opened again. It has
-        // no record and carries no marker of its own.
-        let other = SessionKey::new(
-            key.host.clone(),
-            key.instance.clone(),
-            RuntimeId::parse("$9").unwrap(),
-        );
-        assert!(!state.sessions.is_agent(&other));
-        let owner = stream_owner(&state.sessions, &other, None, false, &[]);
-        assert!(matches!(owner, StreamOwner::Neither));
+        // The session holds the agent's pane (window 1) and the PTY shows window 2.
         let seen = Seen::default();
-        let (to_app, protected, stream_id) = begin_agent_stream(&app, seen.clone());
-        assert!(manager.meta(protected).unwrap().agent);
-        state
-            .enroll_stream(&manager, &other, owner, protected, &stream_id, size)
-            .unwrap();
-        to_app
+        let (shell_feed, pty, _stream) = begin_agent_stream(&app, seen.clone());
+        state.pty_attached(
+            &manager,
+            &agent.key_a,
+            pty,
+            false,
+            &[agent.its_pane(&agent.key_a)],
+        );
+        shell_feed
             .try_send(tauminus_app::ports::TerminalEvent::Output(
                 PROMPT.as_bytes().to_vec(),
             ))
             .unwrap();
-        // Shown at once: not held for a screen model that is not coming.
-        for _ in 0..100 {
-            if seen.text().contains("Do you want to proceed") {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(10));
-        }
-        assert!(seen.text().contains("Do you want to proceed"), "held");
-        // One row, R's, still on its live pane, and the prompt B shows is not R's.
+        shows(&seen, "Do you want to proceed");
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
         let rows = state.sessions.rows();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].key, key);
-        assert_eq!(rows[0].attached, Some(pane));
+        assert_eq!(rows[0].attached, None, "the PTY joined nothing");
         assert_ne!(rows[0].state.activity(), Activity::NeedsInput);
-
-        // A session a start made: the marker is the session's own. No record is
-        // left after a restart, so it gets its one row.
-        let made = SessionKey::new(
-            key.host.clone(),
-            key.instance.clone(),
-            RuntimeId::parse("$10").unwrap(),
-        );
-        // The session holds a launch pane that no record has; without one (the
-        // agent's pane is gone) the marker alone makes no row.
-        let held_pane = [tauminus_app::PaneLaunch {
-            server: made.clone(),
-            agent: LaunchToken::from_bytes([77; 16]),
-            pane: launch_pane(90),
-        }];
-        assert!(matches!(
-            stream_owner(&state.sessions, &made, None, true, &[]),
-            StreamOwner::Neither
-        ));
-        assert!(matches!(
-            stream_owner(&state.sessions, &made, None, true, &held_pane),
-            StreamOwner::MarkedSession
-        ));
-        let (_feed, marked, marked_stream) = begin_agent_stream(&app, Quiet);
-        state
-            .enroll_stream(
-                &manager,
-                &made,
-                stream_owner(&state.sessions, &made, None, true, &held_pane),
-                marked,
-                &marked_stream,
-                size,
-            )
-            .unwrap();
-        assert_eq!(state.sessions.rows().len(), 2);
-        a_late_marked_attach_replaces_nothing(&app, &made, size);
-        assert!(state.sessions.is_agent(&made));
-        assert!(!state.sessions.is_agent(&other));
+        assert!(manager.meta(pty).unwrap().agent, "no fill into it");
     }
 
-    /// The agent's shell stays in its original session A, and its pane is moved
-    /// into the control session B and shown there: the stream of B's pane is
-    /// verified and owns the record R. A is closed and opened again as a PTY. A's
-    /// key still has a record, but its pane is not in A: the PTY owns nothing. It
-    /// replaces and closes no stream, the shell's output does not become R's
-    /// status, and it is an agent's stream still (no fill). When A holds the
-    /// agent's own pane it owns R as before, and a record that knows no pane
-    /// is owned through its key only while no verified stream owns it.
+    /// Pane-bound evidence has precedence, in either registration order, and a
+    /// window of the agent linked into another session and shown by a fresh PTY
+    /// feeds nothing and replaces nothing: the pane stream of the control client
+    /// is the record's current stream, and its prompt is the record's status.
     #[test]
-    fn a_session_that_no_longer_holds_the_agent_s_pane_owns_nothing_and_replaces_no_stream() {
-        use tauminus_app::agents::PtyOwnership;
+    fn the_pane_stream_stays_current_whatever_order_a_pty_registers_in() {
         use tauminus_app::ports::TerminalEvent;
         use tauminus_domain::agent_status::Activity;
-        let (app, _scratch, tmux, events) = app("agent-pane-left");
+        let (app, _scratch, tmux, events) = app("agent-pane-first");
         let _inside = tauri::async_runtime::handle().inner().enter();
-        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
-        link_is_up(&app);
-        let key_a =
-            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
-                .unwrap();
-        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
-        wait_for(&events, |seen| !seen.is_empty());
+        let agent = started_agent(&app, &tmux, &events);
         let state = tauri::Manager::state::<AgentsState>(&app);
         let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
         let size = TerminalSize::new(100, 30).unwrap();
-        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
-        let key_b = SessionKey::new(
-            key_a.host.clone(),
-            key_a.instance.clone(),
-            RuntimeId::parse("$9").unwrap(),
-        );
-        let its_pane = |server: &SessionKey| tauminus_app::PaneLaunch {
-            server: server.clone(),
-            agent: agent.clone(),
-            pane: launch_pane(10),
+        let (key_b, key_c) = (agent.other("$9"), agent.other("$10"));
+        let register_pty = |key: &SessionKey| {
+            let (feed, pty, _stream) = begin_agent_stream(&app, Quiet);
+            state.pty_attached(&manager, key, pty, false, &[agent.its_pane(key)]);
+            (feed, pty)
         };
 
-        // The agent's pane, moved into B and shown there: verified.
-        let (_b_feed, in_b, b_stream) = begin_agent_stream(&app, Quiet);
-        let held = hold_for_enrolment(&manager, in_b).unwrap();
+        // A PTY registers before the pane stream is there: it owns nothing.
+        let (_first_feed, first) = register_pty(&agent.key_a);
+        assert_eq!(state.sessions.rows()[0].attached, None);
+
+        // The pane stream of the control client enrols, with the prompt on it.
+        let (pane_feed, pane, pane_stream) = begin_agent_stream(&app, Quiet);
+        let held = hold_for_enrolment(&manager, pane).unwrap();
+        pane_feed
+            .try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+            .unwrap();
         state.enroll_launch(
             &manager,
-            Some(its_pane(&key_b)),
-            in_b,
-            &b_stream,
+            Some(agent.its_pane(&key_b)),
+            pane,
+            &pane_stream,
             size,
             &held,
         );
-        assert_eq!(state.sessions.rows()[0].attached, Some(in_b));
+        assert_eq!(state.sessions.rows()[0].attached, Some(pane));
+        wait_for(&events, |seen| {
+            seen.iter().any(|e| {
+                e["kind"] == "row"
+                    && e["row"]["attached"] == true
+                    && e["row"]["activity"] == "needsInput"
+            })
+        });
 
-        // A holds a shell now: opened again as a PTY, it owns nothing.
-        let slot = state.sessions.reserve(&key_a).unwrap();
-        assert_eq!(
-            state.sessions.pty_ownership(&key_a, &[]),
-            PtyOwnership::NotHere
-        );
-        let owner = stream_owner(&state.sessions, &key_a, Some(slot), false, &[]);
-        assert!(matches!(owner, StreamOwner::Neither));
-        let seen = Seen::default();
-        let (shell_feed, in_a, a_stream) = begin_agent_stream(&app, seen.clone());
-        state
-            .enroll_stream(&manager, &key_a, owner, in_a, &a_stream, size)
+        // Fresh PTYs register after it: the same session, and a session the agent's
+        // window is linked into. Neither replaces the pane stream.
+        let (c_feed, in_c) = register_pty(&key_c);
+        let (a_feed, in_a) = register_pty(&agent.key_a);
+        for feed in [&c_feed, &a_feed] {
+            feed.try_send(TerminalEvent::Output(
+                "\u{1b}[2J\u{1b}[H$ ready\r\n".as_bytes().to_vec(),
+            ))
             .unwrap();
-        shell_feed
-            .try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
-            .unwrap();
-        for _ in 0..100 {
-            if seen.text().contains("Do you want to proceed") {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(10));
         }
-        assert!(
-            seen.text().contains("Do you want to proceed"),
-            "shown at once"
-        );
-        std::thread::park_timeout(std::time::Duration::from_millis(200));
+        std::thread::park_timeout(std::time::Duration::from_millis(300));
         let row = state.sessions.rows().remove(0);
-        // R's stream is still the verified one, open, and the shell is not its status.
-        assert_eq!(row.attached, Some(in_b));
-        assert!(manager.meta(in_b).is_ok(), "the verified stream stays open");
-        assert_ne!(row.state.activity(), Activity::NeedsInput);
-        // The shell's stream is an agent's stream still: no fill.
-        assert!(manager.meta(in_a).unwrap().agent);
-        assert_eq!(state.sessions.rows().len(), 1);
-
-        // The agent's own pane in A: A owns R as before, and replaces B's stream.
-        let slot = state.sessions.reserve(&key_a).unwrap();
-        let here = [its_pane(&key_a)];
+        assert_eq!(row.attached, Some(pane), "the pane stream stays current");
+        assert!(manager.meta(pane).is_ok(), "and open");
         assert_eq!(
-            state.sessions.pty_ownership(&key_a, &here),
-            PtyOwnership::Verified
+            row.state.activity(),
+            Activity::NeedsInput,
+            "its prompt stands"
         );
-        let owner = stream_owner(&state.sessions, &key_a, Some(slot), false, &here);
-        assert!(matches!(owner, StreamOwner::Record { verified: true, .. }));
-        let (_pty_feed, pty, pty_stream) = begin_agent_stream(&app, Quiet);
-        state
-            .enroll_stream(&manager, &key_a, owner, pty, &pty_stream, size)
-            .unwrap();
-        assert_eq!(state.sessions.rows()[0].attached, Some(pty));
-
-        a_record_that_knows_no_pane_is_owned_by_key_until_a_verified_stream_owns_it(
-            &app, &key_a, size,
-        );
+        for pty in [first, in_c, in_a] {
+            assert!(manager.meta(pty).unwrap().agent, "each PTY is protected");
+        }
+        assert_eq!(state.sessions.rows().len(), 1);
     }
 
-    /// The agent pane moves from A to the control session B while A's attach
-    /// waits. A's marker read said the pane is in A (stale), B enrols the verified
-    /// pane, and then A's PTY registers with that evidence: it must not replace or
-    /// close B's stream, and A's shell must not become the agent's status. With
-    /// nothing enrolled in between, the same PTY owns the record as before.
+    /// The restart discovery: a session that carries the marker itself and holds a
+    /// launch pane that belongs to no record gets one bare row, with no tap and
+    /// not attached. Without a launch pane, or when the pane belongs to another
+    /// record, or for a plain stream, there is none.
     #[test]
-    fn a_pty_that_read_the_pane_in_its_session_before_it_moved_does_not_replace_the_verified_stream()
-     {
-        use tauminus_app::ports::TerminalEvent;
-        use tauminus_domain::agent_status::Activity;
-        let (app, _scratch, tmux, events) = app("agent-pane-moved-during-attach");
+    fn a_marked_session_with_a_launch_pane_gets_one_bare_row_and_no_stream_joins_it() {
+        let (app, _scratch, _tmux, _events) = app("agent-discovery");
         let _inside = tauri::async_runtime::handle().inner().enter();
-        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
-        link_is_up(&app);
-        let key_a =
-            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
-                .unwrap();
-        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
-        wait_for(&events, |seen| !seen.is_empty());
         let state = tauri::Manager::state::<AgentsState>(&app);
         let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
-        let size = TerminalSize::new(100, 30).unwrap();
-        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
-        let key_b = SessionKey::new(
-            key_a.host.clone(),
-            key_a.instance.clone(),
-            RuntimeId::parse("$9").unwrap(),
-        );
-        let its_pane = |server: &SessionKey| tauminus_app::PaneLaunch {
-            server: server.clone(),
-            agent: agent.clone(),
-            pane: launch_pane(10),
-        };
-
-        // A's attach reads the record and the pane's place (in A), and opens.
-        let slot = state.sessions.reserve(&key_a).unwrap();
-        let before_move = [its_pane(&key_a)];
-
-        // Meanwhile the pane moved to B, whose control stream enrols it.
-        let (_b_feed, in_b, b_stream) = begin_agent_stream(&app, Quiet);
-        let held = hold_for_enrolment(&manager, in_b).unwrap();
-        state.enroll_launch(
-            &manager,
-            Some(its_pane(&key_b)),
-            in_b,
-            &b_stream,
-            size,
-            &held,
-        );
-        assert_eq!(state.sessions.rows()[0].attached, Some(in_b));
-
-        // A's PTY registers with the stale evidence: it owns nothing.
-        let owner = stream_owner(&state.sessions, &key_a, Some(slot), false, &before_move);
-        assert!(matches!(owner, StreamOwner::Record { verified: true, .. }));
-        let seen = Seen::default();
-        let (shell_feed, in_a, a_stream) = begin_agent_stream(&app, seen.clone());
-        state
-            .enroll_stream(&manager, &key_a, owner, in_a, &a_stream, size)
-            .unwrap();
-        shell_feed
-            .try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
-            .unwrap();
-        for _ in 0..100 {
-            if seen.text().contains("Do you want to proceed") {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            seen.text().contains("Do you want to proceed"),
-            "shown at once"
-        );
-        std::thread::park_timeout(std::time::Duration::from_millis(200));
-        let row = state.sessions.rows().remove(0);
-        assert_eq!(
-            row.attached,
-            Some(in_b),
-            "the verified stream stays current"
-        );
-        assert!(manager.meta(in_b).is_ok(), "and open");
-        assert_ne!(row.state.activity(), Activity::NeedsInput);
-        assert!(
-            manager.meta(in_a).unwrap().agent,
-            "A's stream is still protected"
-        );
-        assert_eq!(state.sessions.rows().len(), 1);
-
-        // Nothing enrolled between the read and the registration: A owns R.
-        let slot = state.sessions.reserve(&key_a).unwrap();
-        let owner = stream_owner(&state.sessions, &key_a, Some(slot), false, &before_move);
-        let (_pty_feed, pty, pty_stream) = begin_agent_stream(&app, Quiet);
-        state
-            .enroll_stream(&manager, &key_a, owner, pty, &pty_stream, size)
-            .unwrap();
-        assert_eq!(state.sessions.rows()[0].attached, Some(pty));
-        assert!(manager.meta(in_b).is_err(), "B's stream was replaced");
-    }
-
-    /// A second attach that read "no record" before the first made one owns
-    /// nothing: the record may belong to a stream that is verified by now.
-    fn a_late_marked_attach_replaces_nothing(
-        app: &tauri::App<tauri::test::MockRuntime>,
-        made: &SessionKey,
-        size: TerminalSize,
-    ) {
-        let state = tauri::Manager::state::<AgentsState>(app);
-        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
-        let first_stream = state
-            .sessions
-            .rows()
-            .iter()
-            .find(|row| &row.key == made)
-            .unwrap()
-            .attached;
-        let (_late_feed, late, late_stream) = begin_agent_stream(app, Quiet);
-        state
-            .enroll_stream(
-                &manager,
-                made,
-                StreamOwner::MarkedSession,
-                late,
-                &late_stream,
-                size,
+        let key = |id: &str| {
+            SessionKey::new(
+                HostRef::Saved(HostId::parse("web").unwrap()),
+                RuntimeInstance::tmux(4242, 1_700_000_000),
+                RuntimeId::parse(id).unwrap(),
             )
-            .unwrap();
-        let after = state
+        };
+        let pane = |server: &SessionKey, byte: u8| tauminus_app::PaneLaunch {
+            server: server.clone(),
+            agent: LaunchToken::from_bytes([byte; 16]),
+            pane: launch_pane(u32::from(byte)),
+        };
+        let attach = |key: &SessionKey, marked: bool, launches: &[tauminus_app::PaneLaunch]| {
+            let (feed, session, _stream) = begin_agent_stream(&app, Quiet);
+            state.pty_attached(&manager, key, session, marked, launches);
+            (feed, session)
+        };
+        let (a, b, c) = (key("$21"), key("$22"), key("$23"));
+
+        // Marked but its agent pane is gone (a shell only): no row.
+        attach(&a, true, &[]);
+        // Launch pane but no marker of the session's own: no row.
+        attach(&b, false, &[pane(&b, 2)]);
+        assert_eq!(state.sessions.rows(), []);
+
+        // Marked with a launch pane: one row, not attached, and a second attach
+        // makes no other.
+        let (_feed, first) = attach(&c, true, &[pane(&c, 3)]);
+        let (_feed, again) = attach(&c, true, &[pane(&c, 3)]);
+        let rows = state.sessions.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, c);
+        assert_eq!(rows[0].attached, None, "a PTY is never the row's stream");
+        for session in [first, again] {
+            assert!(manager.meta(session).unwrap().agent);
+        }
+
+        // A launch pane that belongs to another record: no bare row for this session.
+        let other = state.sessions.discovered(
+            key("$24"),
+            Some(LaunchToken::from_bytes([4; 16])),
+            None,
+            None,
+        );
+        assert!(other.is_ok());
+        let d = key("$25");
+        attach(&d, true, &[pane(&key("$24"), 4)]);
+        assert!(!state.sessions.is_agent(&d));
+        let other_row = state
             .sessions
             .rows()
-            .iter()
-            .find(|row| &row.key == made)
-            .unwrap()
-            .attached;
-        assert_eq!(after, first_stream, "the late attach replaced nothing");
-        assert!(manager.meta(late).unwrap().agent);
-    }
-
-    /// A record with no launch pane (made by a discovery) is owned through its key,
-    /// and not once a verified stream owns it.
-    fn a_record_that_knows_no_pane_is_owned_by_key_until_a_verified_stream_owns_it(
-        app: &tauri::App<tauri::test::MockRuntime>,
-        key_a: &SessionKey,
-        size: TerminalSize,
-    ) {
-        use tauminus_app::agents::PtyOwnership;
-        let state = tauri::Manager::state::<AgentsState>(app);
-        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
-        let key_c = SessionKey::new(
-            key_a.host.clone(),
-            key_a.instance.clone(),
-            RuntimeId::parse("$11").unwrap(),
-        );
-        let token_c = LaunchToken::from_bytes([11; 16]);
-        state
-            .sessions
-            .discovered(key_c.clone(), Some(token_c.clone()), None, None)
+            .into_iter()
+            .find(|row| row.key == key("$24"))
             .unwrap();
-        assert_eq!(
-            state.sessions.pty_ownership(&key_c, &[]),
-            PtyOwnership::Fallback
-        );
-        let (_c_feed, in_c, c_stream) = begin_agent_stream(app, Quiet);
-        let held_c = hold_for_enrolment(&manager, in_c).unwrap();
-        let named = tauminus_app::PaneLaunch {
-            server: key_c.clone(),
-            agent: token_c,
-            pane: launch_pane(110),
-        };
-        state.enroll_launch(&manager, Some(named), in_c, &c_stream, size, &held_c);
-        assert_eq!(
-            state.sessions.pty_ownership(&key_c, &[]),
-            PtyOwnership::NotHere
-        );
+        assert_eq!(other_row.attached, None, "no PTY joined the other record");
     }
 
     /// The capture a control client sends first reaches the stream before the
@@ -2926,66 +2774,6 @@ mod runtime {
             seen.iter()
                 .any(|e| row(e) && e["row"]["attached"] == false && e["row"]["stale"] == true)
         });
-    }
-
-    /// A session that is not an agent's is no business of the records, and an
-    /// agent session found by its marker without a record gets one.
-    #[test]
-    fn a_plain_stream_joins_nothing_and_a_marked_one_without_a_record_gets_a_row() {
-        use tauminus_app::ports::TerminalStream;
-        let (app, _scratch, _tmux, _events) = app("agent-stream-marked");
-        let _inside = tauri::async_runtime::handle().inner().enter();
-        let state = tauri::Manager::state::<AgentsState>(&app);
-        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
-        let size = TerminalSize::new(100, 30).unwrap();
-        let open = |agent: bool| {
-            let (to_app, from_host) = tokio::sync::mpsc::channel(8);
-            let (input, drain) = tokio::sync::mpsc::channel(8);
-            std::mem::forget((to_app, drain));
-            manager.attach(
-                manager.reserve().unwrap(),
-                TerminalStream {
-                    input,
-                    events: from_host,
-                    terminator: Box::new(Nothing),
-                },
-                Quiet,
-                tauminus_domain::SessionMeta {
-                    agent,
-                    ..tauminus_domain::SessionMeta::local()
-                },
-            )
-        };
-        let key = SessionKey::new(
-            HostRef::Saved(HostId::parse("web").unwrap()),
-            RuntimeInstance::tmux(4242, 1_700_000_000),
-            RuntimeId::parse("$9").unwrap(),
-        );
-        state
-            .enroll_stream(
-                &manager,
-                &key,
-                StreamOwner::Neither,
-                open(false),
-                &tauminus_app::agents::StreamHandle::default(),
-                size,
-            )
-            .unwrap();
-        assert_eq!(state.sessions.rows(), []);
-        state
-            .enroll_stream(
-                &manager,
-                &key,
-                StreamOwner::MarkedSession,
-                open(true),
-                &tauminus_app::agents::StreamHandle::default(),
-                size,
-            )
-            .unwrap();
-        let rows = state.sessions.rows();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].key, key);
-        assert!(rows[0].attached.is_some());
     }
 
     #[test]

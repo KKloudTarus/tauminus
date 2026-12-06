@@ -74,6 +74,13 @@
 //! end of the stream, through [`AgentSessions::sink`], leaves the row
 //! detached and stale.
 //!
+//! Only a stream bound to the agent's own pane joins a record: a control
+//! client's pane stream whose launch tag a record vouched for. A full tmux
+//! client on a PTY shows whichever window of its session is selected, and the
+//! user can change that at any time, so nothing can show its screen to be the
+//! agent's pane: it never joins a record, replaces no stream and feeds no
+//! screen model, whatever evidence it was opened with.
+//!
 //! The invariant of streams: whatever a stream does to its record (end,
 //! exit, lost, a screen report, a gap) is checked and applied in one step
 //! under the book's lock, and it changes the record only while that stream is
@@ -141,10 +148,6 @@ pub enum AgentError {
     Cap,
     #[error("no agent session has this key")]
     NotFound,
-    /// A stream that was verified to show the agent's pane took the record after
-    /// this attach read what it went by: the attach owns nothing.
-    #[error("a verified stream took the agent record since this attach began")]
-    Superseded,
     #[error("a record for this session exists already")]
     Duplicate,
     #[error("this session has no conversation to resume")]
@@ -193,9 +196,9 @@ impl Tracking {
             "Hook events are not read on this host"
         };
         let screen = if self.screens {
-            "the screen of the attached pane is read"
+            "the screen of the pane stream is read"
         } else {
-            "the pane is not attached, so its screen is not read"
+            "its screen is read only through a pane stream (a full tmux view shows whichever window is selected)"
         };
         let process = if self.process {
             "process exits are checked"
@@ -248,18 +251,6 @@ pub enum ListEvent {
     /// Every row: first, and again after the subscriber fell behind.
     Rows(Vec<AgentRow>),
     Change(AgentChange),
-}
-
-/// What a PTY stream may do with the record of its session's key. See
-/// [`AgentSessions::pty_ownership`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PtyOwnership {
-    /// The record's own launch pane is in the session.
-    Verified,
-    /// The record knows no launch pane and no verified stream owns it.
-    Fallback,
-    /// The record's pane is elsewhere or gone, or the record is.
-    NotHere,
 }
 
 /// The most a [`HeldTap`] keeps: the capture a control client sends first holds
@@ -485,17 +476,6 @@ impl HeldHost {
 
 #[derive(Debug, Default)]
 struct Book {
-    /// Per record, how many verified streams took it: bumped in the step that
-    /// replaces the stream, and read by a slot when it was reserved, so an attach
-    /// that went by what it read before a verified stream took the record cannot
-    /// replace that stream.
-    epochs: HashMap<SessionKey, u64>,
-    /// The records whose current stream is verified to show the agent's own
-    /// pane: a control stream whose tag a record vouched for, or a PTY that
-    /// contains the record's launch pane. A stream that is not (a PTY that owns
-    /// a pane-less record by its key) can be replaced by another; a verified one
-    /// is never replaced by a stream that cannot show the pane is in it.
-    verified: HashSet<SessionKey>,
     /// Journal items for launches that have no record yet, by host. See
     /// [`AgentSessions::journal`].
     held: HashMap<HostRef, HeldHost>,
@@ -628,7 +608,6 @@ impl Book {
         }
         record.attached = None;
         record.state = record.state.mark_stale();
-        self.verified.remove(&key);
         self.by_stream.remove(&session);
         self.attached -= 1;
         Some(key)
@@ -912,7 +891,7 @@ impl AgentSessions {
             launch_known = false;
         }
         // A start that adopts a session whose key already has a bare row, one
-        // `enroll_stream` made when the stream of a marked session was
+        // the attach of a marked session made when it was
         // attached before the start's answer came, fills the row: the launch
         // key, the agent, the pane, the project, the folder and the
         // conversation it lacks. One row stays, and the retry is not refused
@@ -982,7 +961,6 @@ impl AgentSessions {
             book.attached -= 1;
         }
         book.confirmed.remove(key);
-        book.verified.remove(key);
         let _ = self.changes.send(AgentChange::Removed(key.clone()));
         Ok(())
     }
@@ -1521,8 +1499,6 @@ impl AgentSessions {
             book: Arc::clone(&self.book),
             key: key.clone(),
             counted: !held,
-            epoch: book.epochs.get(key).copied().unwrap_or(0),
-            verified: false,
         })
     }
 
@@ -1542,12 +1518,6 @@ impl AgentSessions {
             slot.counted = false;
         }
         let key = slot.key.clone();
-        // One winner: a verified stream took the record since the slot was
-        // reserved (the slot's reading of who owns it is stale), so this attach
-        // replaces and closes nothing. Read and replaced under this lock.
-        if book.epochs.get(&key).copied().unwrap_or(0) != slot.epoch {
-            return Err(AgentError::Superseded);
-        }
         let held = book
             .records
             .get(&key)
@@ -1559,14 +1529,6 @@ impl AgentSessions {
         }
         let record = book.records.get_mut(&key).ok_or(AgentError::NotFound)?;
         let before = record.attached.replace(id);
-        // This attach says whether its stream is verified; a verified one is a new
-        // owner, which the slots reserved before it can no longer replace.
-        if slot.verified {
-            book.verified.insert(key.clone());
-            *book.epochs.entry(key.clone()).or_insert(0) += 1;
-        } else {
-            book.verified.remove(&key);
-        }
         if let Some(before) = before {
             book.by_stream.remove(&before);
         } else {
@@ -1701,37 +1663,6 @@ impl AgentSessions {
         self.update(key, |record| {
             record.seen_serial = record.state.result_serial();
         })
-    }
-
-    /// Whether a PTY stream of the session `key`, whose panes that are an
-    /// agent's launch pane now are `launches`, may own the record of `key`
-    /// (replace its current stream and feed it). It may when the record's own
-    /// launch pane is one of them ([`PtyOwnership::Verified`]), and, for a record
-    /// that knows no launch pane, when no verified stream owns it
-    /// ([`PtyOwnership::Fallback`]: the key is all there is to go by). Otherwise
-    /// the record's pane is elsewhere or gone, and the PTY owns nothing: the
-    /// session's key says nothing of where the agent's pane is now. O(launches).
-    #[must_use]
-    pub fn pty_ownership(
-        &self,
-        key: &SessionKey,
-        launches: &[crate::tmux::PaneLaunch],
-    ) -> PtyOwnership {
-        let book = self.book();
-        let Some(record) = book.records.get(key) else {
-            return PtyOwnership::NotHere;
-        };
-        let here = launches.iter().any(|launch| {
-            book.by_agent.get(&launch.agent) == Some(key)
-                && record.pane.is_none_or(|launched| launched == launch.pane)
-        });
-        if here {
-            PtyOwnership::Verified
-        } else if record.pane.is_none() && !book.verified.contains(key) {
-            PtyOwnership::Fallback
-        } else {
-            PtyOwnership::NotHere
-        }
     }
 
     /// The record some launch pane of `launches` belongs to, on `key`'s host and
@@ -2021,18 +1952,6 @@ pub struct AttachSlot {
     book: Arc<Mutex<Book>>,
     key: SessionKey,
     counted: bool,
-    /// The record's owner epoch when the slot was reserved.
-    epoch: u64,
-    /// The stream this slot attaches is verified to show the agent's pane.
-    verified: bool,
-}
-
-impl AttachSlot {
-    /// Says the stream this slot attaches is verified to show the agent's own
-    /// pane (a tag a record vouched for, or a PTY that holds the record's pane).
-    pub fn set_verified(&mut self) {
-        self.verified = true;
-    }
 }
 
 impl Drop for AttachSlot {

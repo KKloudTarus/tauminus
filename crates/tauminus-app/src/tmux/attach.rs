@@ -64,12 +64,12 @@ pub struct Attached {
     /// another session) is not marked: it owns nothing, and the pane's own
     /// record, if it has one, keeps following the pane.
     pub session_marked: bool,
-    /// The panes of the session that are an agent's launch pane right now: a
+    /// The panes of the session that are an agent's launch pane at the attach: a
     /// tag `<launch key>:<pid>` whose pid is the pane's own process, with the
-    /// attached session as the server's. Read in the same listing as the tags,
-    /// at the attach. A record owns a PTY of this session only if its launch pane
-    /// is one of these: the session's key alone says nothing of where the
-    /// agent's pane is now.
+    /// attached session as the server's. Read in the same listing as the tags. A
+    /// PTY shows whichever window is selected, so this says nothing of what the
+    /// stream shows: it is used only to tell a marked session that still holds its
+    /// agent from one that holds a shell (the restart discovery).
     pub launches: Vec<PaneLaunch>,
     /// For a Herdr terminal: its name and space, from the record the check
     /// verified. None for a tmux session.
