@@ -676,6 +676,75 @@ describe("EditorDialog", () => {
     expect(closed).toBe(false);
   });
 
+  it("shows a listen address the backend refuses at the later rule's field", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "dev", address: "dev.lan" });
+    const store = new HostsStore(client);
+    await store.load();
+    let closed = false;
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => (closed = true)}
+      />,
+    );
+    await screen.getByText("Port forwarding", { exact: true }).click();
+    await screen.getByRole("button", { name: "Add SOCKS (-D)" }).click();
+    await screen.getByRole("button", { name: "Add SOCKS (-D)" }).click();
+    await screen.getByLabelText("Rule name").nth(0).fill("proxy");
+    await screen.getByLabelText("Rule name").nth(1).fill("tunnel");
+    await screen.getByLabelText("Listen on this machine").nth(1).selectOptions("custom");
+    const address = screen.getByLabelText("Listen address").nth(1);
+    await address.fill("server.example");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect
+      .element(alert)
+      .toHaveTextContent("tunnel: listen on an IP address, as 192.168.1.5, not a host name");
+    await expect.element(address).toHaveAttribute("aria-invalid", "true");
+    await expect.element(address).toHaveAttribute("aria-describedby", alert.element().id);
+    await expect.element(address).toHaveFocus();
+    expect(address.element().closest("fieldset")?.contains(alert.element())).toBe(true);
+    await expect
+      .element(screen.getByLabelText("Listen address").nth(0))
+      .not.toHaveAttribute("aria-invalid");
+
+    // localhost is one of the words the backend takes, so the rules save.
+    await address.fill("localhost");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(() => closed).toBe(true);
+    expect(store.getSnapshot().view.hosts[0]!.forwards?.map((rule) => rule.bind)).toEqual([
+      "loopback",
+      "localhost",
+    ]);
+  });
+
+  it("stops adding forward rules at the backend's 64", async () => {
+    const client = fakeHosts();
+    const forwards = Array.from({ length: 64 }, (_, n) => ({
+      ...web,
+      id: `f${n}`,
+      label: `r${n}`,
+    }));
+    await client.saveHost({ label: "dev", address: "dev.lan", forwards });
+    const store = new HostsStore(client);
+    await store.load();
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => {}}
+      />,
+    );
+    for (const name of ["Add Local (-L)", "Add Remote (-R)", "Add SOCKS (-D)"]) {
+      expect(screen.getByRole("button", { name }).element()).toHaveProperty("disabled", true);
+    }
+    await expect.element(screen.getByText(/A host keeps at most 64 rules\./u)).toBeInTheDocument();
+    await screen.getByRole("button", { name: "Remove rule" }).nth(0).click();
+    await expect.element(screen.getByRole("button", { name: "Add Local (-L)" })).toBeEnabled();
+  });
+
   it("opens the Session section at a bad environment line", async () => {
     const client = fakeHosts();
     await client.saveHost({ label: "dev", address: "dev.lan" });

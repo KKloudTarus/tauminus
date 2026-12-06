@@ -3,6 +3,15 @@
 
 import type { ForwardKindSpec, ForwardSpec } from "@/ipc/index.ts";
 
+import { isHostName, isIpAddress } from "@/features/hosts/add-host.ts";
+
+/** Most rules one host keeps, as `MAX_FORWARDS` in tauminus-domain. */
+export const MAX_FORWARDS = 64;
+/** Longest rule name, in code points, as `MAX_LABEL` in tauminus-domain. */
+const MAX_LABEL = 128;
+/** The bind words `BindAddress::parse` takes besides an IP address. */
+const BIND_WORDS = new Set(["loopback", "localhost", "any"]);
+
 /** One rule as the host editor holds it: text fields, checked on save. */
 export interface RuleRow {
   /** Keys the row in a list while it has no id. */
@@ -72,24 +81,38 @@ export interface RuleError {
 }
 
 /**
- * The rules to save, or the first problem found, naming the rule. The
- * backend checks everything again; this only catches typos before a round
- * trip. O(n) over the rules.
+ * The rules to save, or the first problem found, naming the rule and the
+ * field. It checks what the backend's `parse_rule` checks, so a rule it
+ * refuses shows at its field: the name as `Label::parse`, the listen
+ * address as `BindAddress::parse` (an IP address, `loopback`, `localhost`
+ * or `any`, never a host name), and the destination as `HostName::parse`
+ * and `Destination::new`. An empty custom listen address is refused here,
+ * though the backend reads it as loopback: the person chose One address.
+ * O(n) over the rules and their text.
  */
 export function rulesToSave(rows: readonly RuleRow[]): ForwardSpec[] | RuleError {
   const specs: ForwardSpec[] = [];
   for (const [index, row] of rows.entries()) {
     const fail = (field: RuleField, message: string): RuleError => ({ index, field, message });
-    const name = row.label.trim() || `rule ${index + 1}`;
-    if (!row.label.trim()) return fail("label", `Give ${name} a name`);
+    const label = row.label.trim();
+    if (!label) return fail("label", `Give rule ${index + 1} a name`);
+    if (Array.from(label).length > MAX_LABEL || /\p{Cc}/u.test(label)) {
+      return fail(
+        "label",
+        `Rule ${index + 1}: the name must be at most ${MAX_LABEL} characters, with no control characters`,
+      );
+    }
     const port = portOf(row.port, 0);
-    if (port === undefined) return fail("port", `${name}: the listening port must be 0 to 65535`);
+    if (port === undefined) return fail("port", `${label}: the listening port must be 0 to 65535`);
     const bind = row.bind.trim();
-    if (!bind) return fail("bind", `${name}: choose where it listens`);
+    if (!bind) return fail("bind", `${label}: choose where it listens`);
+    if (!BIND_WORDS.has(bind) && !isIpAddress(bind)) {
+      return fail("bind", `${label}: listen on an IP address, as 192.168.1.5, not a host name`);
+    }
     if (row.kind === "dynamic") {
       specs.push({
         id: row.id,
-        label: row.label.trim(),
+        label,
         kind: row.kind,
         bind,
         port,
@@ -100,14 +123,17 @@ export function rulesToSave(rows: readonly RuleRow[]): ForwardSpec[] | RuleError
       continue;
     }
     const toHost = row.toHost.trim();
-    if (!toHost) return fail("toHost", `${name}: give the destination host`);
+    if (!toHost) return fail("toHost", `${label}: give the destination host`);
+    if (!isHostName(toHost)) {
+      return fail("toHost", `${label}: the destination must be a host name or an IP address`);
+    }
     const toPort = portOf(row.toPort, 1);
     if (toPort === undefined) {
-      return fail("toPort", `${name}: the destination port must be 1 to 65535`);
+      return fail("toPort", `${label}: the destination port must be 1 to 65535`);
     }
     specs.push({
       id: row.id,
-      label: row.label.trim(),
+      label,
       kind: row.kind,
       bind,
       port,

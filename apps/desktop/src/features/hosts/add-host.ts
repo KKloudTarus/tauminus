@@ -309,7 +309,7 @@ function hostProblem(text: string): string | undefined {
  * As the backend's `HostName::parse` takes a new name: an IPv6 literal, or
  * labels of letters, digits, `-` and `_` joined by dots. O(n).
  */
-function isHostName(host: string): boolean {
+export function isHostName(host: string): boolean {
   if (host === "" || host.length > 253) return false;
   if (host.includes(":")) return isIpv6(host);
   if (!/^[\w.-]+$/.test(host)) return false;
@@ -322,6 +322,17 @@ function isHostName(host: string): boolean {
 const HEX_GROUP = /^[\dA-Fa-f]{1,4}$/;
 const OCTET = /^(0|[1-9]\d{0,2})$/;
 
+/** An IPv4 address as the standard library reads one: four octets, no leading zero. */
+function isIpv4(text: string): boolean {
+  const octets = text.split(".");
+  return octets.length === 4 && octets.every((o) => OCTET.test(o) && Number(o) <= 255);
+}
+
+/** An IP address as Rust's `IpAddr::from_str` reads one, with no brackets or zone. O(n). */
+export function isIpAddress(text: string): boolean {
+  return text.includes(":") ? isIpv6(text) : isIpv4(text);
+}
+
 /**
  * An IPv6 literal as the standard library reads one: eight groups, or
  * fewer around a single `::`, the last two maybe an IPv4 address. No zone
@@ -331,10 +342,7 @@ function isIpv6(text: string): boolean {
   let groups = text;
   const v4 = /^(.*:)([^:]*\.[^:]*)$/.exec(text);
   if (v4) {
-    const octets = (v4[2] ?? "").split(".");
-    if (octets.length !== 4 || !octets.every((o) => OCTET.test(o) && Number(o) <= 255)) {
-      return false;
-    }
+    if (!isIpv4(v4[2] ?? "")) return false;
     groups = `${v4[1] ?? ""}0:0`;
   }
   const halves = groups.split("::");

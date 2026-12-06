@@ -6,6 +6,7 @@ import { useEffect, useId, useRef } from "react";
 import type { ForwardKindSpec } from "@/ipc/index.ts";
 
 import {
+  MAX_FORWARDS,
   type RuleError,
   type RuleField,
   type RuleRow,
@@ -71,6 +72,7 @@ export function ForwardFields({
               key={kind}
               type="button"
               title={hint}
+              disabled={rows.length >= MAX_FORWARDS}
               className="btn btn-sm text-xs"
               onClick={() => onChange([...rows, newRow(kind)])}
             >
@@ -80,6 +82,7 @@ export function ForwardFields({
         </div>
         <p className="text-xs opacity-60">
           Port 0 lets the system pick one. Start and stop rules from the command palette.
+          {rows.length >= MAX_FORWARDS ? ` A host keeps at most ${MAX_FORWARDS} rules.` : ""}
         </p>
       </div>
     </details>
