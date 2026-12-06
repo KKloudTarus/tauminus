@@ -256,6 +256,11 @@ interface ShellState {
   hostLinks: ReadonlyMap<string, LinkView>;
   /** Last confirmed persistent runtime per host, kept so offline Herdr/tmux hosts show last seen. */
   lastConfirmedRuntimes: ReadonlyMap<string, LastConfirmedRuntime>;
+  /**
+   * When each host's state was last read on a live connection, kept after a
+   * disconnect so Host tools can say how old its cached facts are.
+   */
+  lastLiveMs: ReadonlyMap<string, number>;
   /** Current transfer lookup state while the Quit dialog is open. */
   quitTransfers: QuitTransfersState;
 }
@@ -552,6 +557,7 @@ export class AppShell {
       minimizeBehavior: "taskbar",
       hostLinks: new Map(),
       lastConfirmedRuntimes: new Map(),
+      lastLiveMs: new Map(),
       quitTransfers: { kind: "ready", transfers: [] },
     };
     this.settings = new SettingsHub(
@@ -3751,6 +3757,12 @@ export class AppShell {
           const next = new Map(this.#state.hostLinks);
           next.set(id, link);
           let lastConfirmedRuntimes = this.#state.lastConfirmedRuntimes;
+          let lastLiveMs = this.#state.lastLiveMs;
+          if (link.kind === "connected") {
+            const live = new Map(lastLiveMs);
+            live.set(id, link.observedMs ?? Date.now());
+            lastLiveMs = live;
+          }
           if (link.kind === "connected" && link.runtimes && link.runtimes.length > 0) {
             const runtime = link.runtimes.includes("herdr")
               ? "herdr"
@@ -3763,7 +3775,7 @@ export class AppShell {
               lastConfirmedRuntimes = updated;
             }
           }
-          this.#set({ ...this.#state, hostLinks: next, lastConfirmedRuntimes });
+          this.#set({ ...this.#state, hostLinks: next, lastConfirmedRuntimes, lastLiveMs });
         },
         () => {},
       );

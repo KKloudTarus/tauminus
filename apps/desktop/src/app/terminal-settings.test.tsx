@@ -11,6 +11,7 @@ import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
 import { AppShell } from "@/app/shell.ts";
+import { observedAt } from "@/features/hosts/host-axes.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
@@ -20,7 +21,7 @@ import { fakeInventory, fakePreflight } from "@/ipc/fake-preflight.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { HostLinkClient, SessionClient, SettingsClient } from "@/ipc/index.ts";
+import type { HostLinkClient, LinkView, SessionClient, SettingsClient } from "@/ipc/index.ts";
 
 const apps: AppShell[] = [];
 beforeEach(() => fakeInventory.reset());
@@ -623,6 +624,63 @@ describe("Terminal settings in the dialog", () => {
       );
     },
   );
+
+  it("shows connection, runtime and freshness apart across a disconnect with cached facts", async () => {
+    const listeners = new Map<string, Set<(link: LinkView) => void>>();
+    const { app, web } = await start(async () => {}, {
+      hostLinks: {
+        subscribe: (id, listener) => {
+          const set = listeners.get(id) ?? new Set();
+          listeners.set(id, set.add(listener));
+          listener({ kind: "idle" });
+          return () => set.delete(listener);
+        },
+        reconnect: async () => {},
+        cancel: async () => {},
+        disable: async () => {},
+      },
+    });
+    const now = new Date();
+    const readAt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 14, 32).getTime();
+    await fakeInventory.run(web);
+    const factsSeen = observedAt(fakeInventory.now, Date.now());
+    fakeInventory.failChecksWith = "ssh: timed out";
+    await fakeInventory.run(web);
+    const emit = (link: LinkView) => {
+      for (const listener of listeners.get(web) ?? []) listener(link);
+    };
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const status = dialog.getByRole("definition");
+    const axes = async (connection: string, runtime: string, freshness: string) => {
+      await expect.element(dialog.getByText(runtime, { exact: true })).toBeVisible();
+      const shown = status.elements().map((dd) => dd.textContent);
+      expect(shown.slice(0, 3)).toEqual([connection, runtime, freshness]);
+    };
+    await axes("Not connected", "Not checked yet", "Not read yet");
+    await expect
+      .element(
+        dialog.getByText(`tmux 3.4, seen at ${factsSeen}. Latest check failed: ssh: timed out`),
+      )
+      .toBeVisible();
+    emit({ kind: "connected", runtimes: ["tmux"], observedMs: readAt });
+    await axes("Connected", "Running tmux", "Live, read at 14:32");
+    emit({ kind: "unreachable", sinceMs: readAt + 60_000, reason: "Connection refused" });
+    await axes(
+      "Unreachable since 14:33: Connection refused",
+      "Unverifiable, last seen running tmux",
+      "Cached at 14:32",
+    );
+    await expect
+      .element(dialog.getByText("Unreachable since 14:33: Connection refused").first())
+      .toBeVisible();
+    emit({ kind: "stateUnavailable", reason: "Current remote state is unavailable." });
+    await axes(
+      "Connected",
+      "Check failed: Current remote state is unavailable.",
+      "Cached at 14:32",
+    );
+  });
 
   it("cancels a late SSH prompt when a compact page goes back to sections", async () => {
     const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});

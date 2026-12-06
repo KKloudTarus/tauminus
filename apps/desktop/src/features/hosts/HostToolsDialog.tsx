@@ -11,7 +11,7 @@ import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
 import { HostForm, inheritedConnection } from "./HostEditor.tsx";
-import { describeLink } from "./HostLinkStatus.tsx";
+import { hostAxes, observedAt } from "./host-axes.ts";
 import { isProd } from "./hosts-store.ts";
 import { rescanReason } from "./inventory-store.ts";
 
@@ -50,27 +50,51 @@ function HostEnvironment({
       current = false;
     };
   }, [client, host]);
+  // Only tells today's times from older ones; the dialog's mount time is enough.
+  const [nowMs] = useState(Date.now);
   return (
     <dl>
-      {(["shells", "runtimes"] as const).map((group) => {
-        const probe = inventory?.probes.find((item) => item.group === group);
-        const facts = probe?.data.map((fact) => fact.version || fact.name).join(", ");
-        return (
-          <div key={group}>
-            <dt>{group === "shells" ? "Shells" : "Runtimes"}</dt>
-            <dd>
-              {facts ||
-                probe?.reason ||
-                failure ||
-                (probe?.status === "found" || probe?.status === "notFound"
-                  ? "None found"
-                  : "Not checked")}
-            </dd>
-          </div>
-        );
-      })}
+      {(["shells", "runtimes"] as const).map((group) => (
+        <div key={group}>
+          <dt>{group === "shells" ? "Shells" : "Runtimes"}</dt>
+          <dd>
+            {probeText(
+              inventory?.probes.find((item) => item.group === group),
+              failure,
+              nowMs,
+            )}
+          </dd>
+        </div>
+      ))}
     </dl>
   );
+}
+
+/**
+ * A probe's facts with the time they were read. A failed check keeps the facts
+ * of the check before, so those say when they were seen and that the newest
+ * check failed.
+ */
+function probeText(
+  probe: InventoryView["probes"][number] | undefined,
+  failure: string | undefined,
+  nowMs: number,
+): string {
+  if (!probe) return failure ?? "Not checked";
+  const facts = probe.data.map((fact) => fact.version || fact.name).join(", ");
+  const failed = probe.status === "failed";
+  if (facts) {
+    const seen =
+      probe.observedMs === null ? "" : `, seen at ${observedAt(probe.observedMs, nowMs)}`;
+    const note = failed ? `. Latest check failed: ${probe.reason ?? "no reason given"}` : "";
+    return `${facts}${seen}${note}`;
+  }
+  if (failed) return probe.reason ?? "Check failed";
+  if (probe.status === "found" || probe.status === "notFound")
+    return probe.checkedMs === null
+      ? "None found"
+      : `None found, checked at ${observedAt(probe.checkedMs, nowMs)}`;
+  return probe.reason ?? "Not checked";
 }
 
 function ReconnectHost({
@@ -174,7 +198,10 @@ export function HostToolsDialog({
     shell.hosts.getSnapshot,
   );
   const { projects } = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
-  const { hostLinks } = useSyncExternalStore(shell.subscribe, shell.getState);
+  const { hostLinks, lastLiveMs, lastConfirmedRuntimes } = useSyncExternalStore(
+    shell.subscribe,
+    shell.getState,
+  );
   const [target, setTarget] = useState(initialHost ?? "");
   const selected = useRef(target);
   const [dirty, setDirty] = useState(false);
@@ -191,6 +218,8 @@ export function HostToolsDialog({
     shell.triggers?.getSnapshot(),
   );
   const [onlyFavourites, setOnlyFavourites] = useState(false);
+  // Only tells today's times from older ones; the dialog's mount time is enough.
+  const [openedMs] = useState(Date.now);
   const [savingFavourite, setSavingFavourite] = useState<string>();
   const compact = useSyncExternalStore(subscribeCompact, isCompact);
   const [level, setLevel] = useState<"sections" | "page">("page");
@@ -211,14 +240,25 @@ export function HostToolsDialog({
     .filter((item) => (!tag || item.tags.includes(tag)) && (!onlyFavourites || item.favourite));
   const tags = [...new Set(view.hosts.flatMap((item) => item.tags))].toSorted();
   const link = host ? hostLinks.get(host.id) : undefined;
-  const scanning = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
-    host ? (shell.inventory?.state(host.id).scanning ?? false) : false,
+  const hostInventory = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
+    host ? shell.inventory?.state(host.id) : undefined,
   );
+  const scanning = hostInventory?.scanning ?? false;
   const scanReason =
     shell.inventory && host?.protocol === "ssh"
       ? rescanReason(link, scanning)
       : "Available for saved SSH hosts";
-  const connection = host ? describeLink(link) : missing ? "Saved host unavailable" : "Local";
+  const axes = missing
+    ? undefined
+    : hostAxes({
+        protocol: host?.protocol ?? null,
+        link,
+        lastLiveMs: host ? lastLiveMs.get(host.id) : undefined,
+        lastConfirmed: host ? lastConfirmedRuntimes.get(host.id) : undefined,
+        inventory: hostInventory,
+        nowMs: openedMs,
+      });
+  const connection = axes?.connection ?? "Saved host unavailable";
   const nav = useRef<HTMLElement>(null);
   const page = useRef<HTMLElement>(null);
   const finishEditing = () => {
@@ -446,6 +486,16 @@ export function HostToolsDialog({
                     </button>
                   )}
                   <h3>{host?.label ?? (missing ? "Saved host unavailable" : "This computer")}</h3>
+                  {axes && (
+                    <dl aria-label="Status">
+                      <dt>Connection</dt>
+                      <dd>{axes.connection}</dd>
+                      <dt>Runtime</dt>
+                      <dd>{axes.runtime}</dd>
+                      <dt>Freshness</dt>
+                      <dd>{axes.freshness}</dd>
+                    </dl>
+                  )}
                   {host && (
                     <dl>
                       <dt>Address</dt>
