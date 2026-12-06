@@ -55,6 +55,15 @@ pub struct SessionMeta {
     /// The session runs an agent CLI: no password fill, no agent forwarding
     /// and no vault secret go to it (spec 27-R8, ADR 0038).
     pub agent: bool,
+    /// The session is tmux's own client on a PTY: it shows whichever pane of
+    /// the tmux session is active, which can change under it (`move-pane`,
+    /// `join-pane`, `break-pane`, `swap-pane`, a window switch, a respawn), and
+    /// the bytes written to it go to that pane, whichever it is when they
+    /// arrive. A typed write cannot be bound to a pane that was checked, so no
+    /// password fill goes to it, whatever was found at attach (ADR 0021, spec
+    /// 27-R8). Control mode panes are not this: each pane is its own session
+    /// and its writes name the pane.
+    pub tmux_client: bool,
 }
 
 /// A saved host as a session opened from it logged in: its id, the vault
@@ -74,6 +83,7 @@ impl SessionMeta {
             host: None,
             transfers: false,
             agent: false,
+            tmux_client: false,
         }
     }
 
@@ -84,6 +94,7 @@ impl SessionMeta {
             host: None,
             transfers: false,
             agent: false,
+            tmux_client: false,
         }
     }
 }

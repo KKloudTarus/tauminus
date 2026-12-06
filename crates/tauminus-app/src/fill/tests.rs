@@ -206,6 +206,7 @@ impl World {
             }),
             transfers: false,
             agent: false,
+            tmux_client: false,
         }
     }
 }
@@ -310,6 +311,32 @@ async fn an_agent_pane_is_offered_nothing_even_at_its_host_s_own_prompt() {
     assert!(matches!(
         world.fill.type_password(id, seen).await,
         Err(FillError::AgentPane)
+    ));
+    settle().await;
+    assert!(typed.lock().unwrap().is_empty());
+}
+
+/// tmux's own client on a PTY shows whichever pane is active, and the bytes
+/// written go to that pane when they arrive: a pane an agent runs in may have
+/// been moved in after the attach, so the attach's classification cannot be
+/// trusted and no write can be bound to a pane. Nothing is offered or typed,
+/// at the host's own prompt, whatever the session's flags say.
+#[tokio::test]
+async fn a_tmux_client_is_offered_nothing_even_at_its_host_s_own_prompt() {
+    let world = world(Some("s3cret")).await;
+    let meta = SessionMeta {
+        tmux_client: true,
+        ..world.saved(SessionKind::Ssh)
+    };
+    let (id, events, typed) = session(&world.sessions, meta);
+    let seen = show(&world, id, &events, "[sudo] password for deploy: ").await;
+    assert!(matches!(
+        world.fill.offer(id).await,
+        Err(FillError::TmuxClient)
+    ));
+    assert!(matches!(
+        world.fill.type_password(id, seen).await,
+        Err(FillError::TmuxClient)
     ));
     settle().await;
     assert!(typed.lock().unwrap().is_empty());

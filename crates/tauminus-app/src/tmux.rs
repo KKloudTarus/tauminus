@@ -979,6 +979,7 @@ impl TmuxSessions {
                 host: control.host.clone(),
                 transfers: false,
                 agent: control.agent || tagged,
+                tmux_client: false,
             },
         );
         // The sink is installed: the reader finds the pane through the map, and

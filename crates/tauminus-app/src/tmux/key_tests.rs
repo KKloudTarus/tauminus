@@ -3646,6 +3646,54 @@ mod agent {
         rig.sessions.close(session).unwrap();
     }
 
+    /// A split session attaches on tmux's own client (a PTY): it shows whichever
+    /// pane is active, and its writes go to that pane when they arrive. What the
+    /// attach found is a snapshot: an agent's pane moved in afterwards and
+    /// selected leaves the stream's `agent` flag false. The stream is a tmux
+    /// client in itself, so no password fill goes to it, before or after the
+    /// move, for the offer and for the typing.
+    #[tokio::test]
+    async fn a_tmux_client_gets_no_fill_before_or_after_an_agent_pane_moves_into_it() {
+        let rig = rig(Server::new("3.4"));
+        let mut server = rig.server();
+        let session = server.add("split", &[1, 2]);
+        let (key, witness) = server.key(&session);
+        rig.host.state().server = server;
+        let attached = rig.attach(&key, Some(witness)).await.unwrap();
+        let AttachedHow::Pty(stream) = attached.how else {
+            panic!("a split session attaches on a PTY: {attached:?}");
+        };
+        let meta = rig.sessions.meta(stream).unwrap();
+        assert!(meta.tmux_client && !meta.agent);
+        let fill = crate::fill::tests::fill_over(Arc::clone(&rig.sessions)).await;
+        let denied = async |when: &str| {
+            assert!(
+                matches!(fill.offer(stream).await, Err(crate::FillError::TmuxClient)),
+                "offer {when}"
+            );
+            assert!(
+                matches!(
+                    fill.type_password(stream, 0).await,
+                    Err(crate::FillError::TmuxClient)
+                ),
+                "type {when}"
+            );
+        };
+        denied("before the move").await;
+
+        // An agent's pane is moved into the session and selected: the stream
+        // keeps the flag it was made with, and the fill still refuses.
+        {
+            let mut state = rig.host.state();
+            let pane = *state.server.sessions[0].pane_ids.last().unwrap();
+            state.server.sessions[0].launch_tag =
+                Some((pane, "fedcba9876543210fedcba9876543210:77".to_owned()));
+        }
+        assert!(!rig.sessions.meta(stream).unwrap().agent);
+        denied("after the move").await;
+        rig.sessions.close(stream).unwrap();
+    }
+
     #[tokio::test]
     async fn a_session_without_the_marker_stays_a_normal_attach() {
         let rig = rig(Server::new("3.4"));

@@ -112,6 +112,7 @@ impl SshSessions {
                 host,
                 transfers: target.session.encoding == Encoding::Utf8,
                 agent,
+                tmux_client: false,
             },
         ))
     }

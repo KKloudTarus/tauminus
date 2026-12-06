@@ -2584,6 +2584,25 @@ mod tests {
                 .collect();
             assert_eq!(tagged.len(), 1, "{method}");
             assert_eq!(tagged[0], agent_pane, "{method}");
+            // Selected, the moved pane is the one a client of the session shows
+            // and types into: what the attach read before the move went stale.
+            // (break-pane made a window of its own: it is selected first.)
+            let window = real.tmux(&["select-window", "-t", &agent_pane]);
+            assert_eq!(window.0, Some(0), "{method}: {window:?}");
+            let selected = real.tmux(&["select-pane", "-t", &agent_pane]);
+            assert_eq!(selected.0, Some(0), "{method}: {selected:?}");
+            let active = real.tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &target,
+                tauminus_domain::PANE_TAG_FORMAT,
+            ]);
+            assert_eq!(
+                tauminus_domain::pane_tag_length(&[active.1.trim_end().to_owned()]),
+                Some(true),
+                "{method}: the active pane of the session is the tagged one"
+            );
             // The plain pane stayed plain, and the pane count grew by one.
             assert_eq!(after.panes.len(), 3);
             assert!(

@@ -99,6 +99,7 @@ impl MoshSessions {
                 host: Some(login.saved()),
                 transfers: false,
                 agent: false,
+                tmux_client: false,
             },
         ))
     }
