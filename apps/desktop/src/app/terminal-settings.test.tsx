@@ -21,7 +21,14 @@ import { fakeInventory, fakePreflight } from "@/ipc/fake-preflight.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { HostLinkClient, LinkView, SessionClient, SettingsClient } from "@/ipc/index.ts";
+import type {
+  HostLinkClient,
+  LinkView,
+  SessionClient,
+  SessionInventoryClient,
+  SessionInventoryView,
+  SettingsClient,
+} from "@/ipc/index.ts";
 
 const apps: AppShell[] = [];
 beforeEach(() => fakeInventory.reset());
@@ -40,7 +47,10 @@ interface Started {
 /** Two saved hosts, web and db, and the settings the test seeded. */
 async function start(
   seed: (settings: SettingsClient, hosts: Record<string, string>) => Promise<void>,
-  clients: Pick<ConstructorParameters<typeof AppShell>[0], "files" | "forwards" | "hostLinks"> & {
+  clients: Pick<
+    ConstructorParameters<typeof AppShell>[0],
+    "files" | "forwards" | "hostLinks" | "inventory"
+  > & {
     sessions?: SessionClient;
   } = {},
 ) {
@@ -90,6 +100,62 @@ function terminals(app: AppShell): { host: string | null; controller: TerminalCo
     out.push({ host: spec.kind === "host" ? spec.hostId : null, controller });
   });
   return out;
+}
+
+/** A session scan at `scannedMs` with tmux running and Herdr in state `herdr`. */
+function scanOf(scannedMs: number | null, herdr: string): SessionInventoryView {
+  return {
+    scanning: false,
+    scannedMs,
+    runtimes: [
+      { kind: "herdr", state: herdr, version: null, reason: null },
+      { kind: "tmux", state: "running", version: "3.4", reason: null },
+    ],
+    sessions: [],
+    skipped: 0,
+    unassigned: null,
+    new: 0,
+    failure: null,
+    spaces: [],
+  };
+}
+
+/** A host link client whose values a test sends to every subscriber of a host. */
+function linkHub() {
+  const listeners = new Map<string, Set<(link: LinkView) => void>>();
+  const client: HostLinkClient = {
+    subscribe: (id, listener) => {
+      const set = listeners.get(id) ?? new Set();
+      listeners.set(id, set.add(listener));
+      listener({ kind: "idle" });
+      return () => set.delete(listener);
+    },
+    reconnect: async () => {},
+    cancel: async () => {},
+    disable: async () => {},
+  };
+  const emit = (id: string, link: LinkView) => {
+    for (const listener of listeners.get(id) ?? []) listener(link);
+  };
+  return { client, emit };
+}
+
+/** Today at `hours:minutes`, local time, so the page prints it as `HH:MM`. */
+function todayAt(hours: number, minutes: number): number {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours, minutes).getTime();
+}
+
+/** Waits for the Hosts page's Connection, Runtime and Freshness to read these. */
+function statusAxes(dialog: ReturnType<typeof page.getByRole>) {
+  return async (connection: string, runtime: string, freshness: string) => {
+    await expect.element(dialog.getByText(runtime, { exact: true })).toBeVisible();
+    const shown = dialog
+      .getByRole("definition")
+      .elements()
+      .map((dd) => dd.textContent);
+    expect(shown.slice(0, 3)).toEqual([connection, runtime, freshness]);
+  };
 }
 
 const hostOf = (app: AppShell, label: string) => {
@@ -626,37 +692,17 @@ describe("Terminal settings in the dialog", () => {
   );
 
   it("shows connection, runtime and freshness apart across a disconnect with cached facts", async () => {
-    const listeners = new Map<string, Set<(link: LinkView) => void>>();
-    const { app, web } = await start(async () => {}, {
-      hostLinks: {
-        subscribe: (id, listener) => {
-          const set = listeners.get(id) ?? new Set();
-          listeners.set(id, set.add(listener));
-          listener({ kind: "idle" });
-          return () => set.delete(listener);
-        },
-        reconnect: async () => {},
-        cancel: async () => {},
-        disable: async () => {},
-      },
-    });
-    const now = new Date();
-    const readAt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 14, 32).getTime();
+    const links = linkHub();
+    const { app, web } = await start(async () => {}, { hostLinks: links.client });
+    const readAt = todayAt(14, 32);
     await fakeInventory.run(web);
     const factsSeen = observedAt(fakeInventory.now, Date.now());
     fakeInventory.failChecksWith = "ssh: timed out";
     await fakeInventory.run(web);
-    const emit = (link: LinkView) => {
-      for (const listener of listeners.get(web) ?? []) listener(link);
-    };
+    const emit = (link: LinkView) => links.emit(web, link);
     app.openHostTools(web);
     const dialog = page.getByRole("dialog", { name: "Host tools" });
-    const status = dialog.getByRole("definition");
-    const axes = async (connection: string, runtime: string, freshness: string) => {
-      await expect.element(dialog.getByText(runtime, { exact: true })).toBeVisible();
-      const shown = status.elements().map((dd) => dd.textContent);
-      expect(shown.slice(0, 3)).toEqual([connection, runtime, freshness]);
-    };
+    const axes = statusAxes(dialog);
     await axes("Not connected", "Not checked yet", "Not read yet");
     await expect
       .element(
@@ -680,6 +726,29 @@ describe("Terminal settings in the dialog", () => {
       "Check failed: Current remote state is unavailable.",
       "Cached at 14:32",
     );
+  });
+
+  it("keeps Connected and follows a Rescan that finds Herdr gone while tmux stays", async () => {
+    const links = linkHub();
+    const readAt = todayAt(14, 32);
+    const scan = vi
+      .fn<SessionInventoryClient["scan"]>()
+      .mockResolvedValueOnce(scanOf(readAt + 60_000, "running"))
+      .mockResolvedValueOnce(scanOf(readAt + 10 * 60_000, "absent"));
+    const { app, web } = await start(async () => {}, {
+      hostLinks: links.client,
+      inventory: { get: async () => scanOf(null, "absent"), scan },
+    });
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const axes = statusAxes(dialog);
+    links.emit(web, { kind: "connected", runtimes: ["herdr", "tmux"], observedMs: readAt });
+    // The scan after connecting confirms both.
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(1));
+    await axes("Connected", "Running Herdr and tmux", "Live, read at 14:33");
+    await dialog.getByRole("button", { name: "Rescan sessions" }).click();
+    await axes("Connected", "Running tmux", "Live, read at 14:42");
+    expect(scan).toHaveBeenCalledTimes(2);
   });
 
   it("cancels a late SSH prompt when a compact page goes back to sections", async () => {

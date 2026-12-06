@@ -4,8 +4,9 @@
 /**
  * The Hosts page status of one host on three separate axes (spec 2.4-R1).
  *
- * Connection reads the link alone. Runtime reads the live snapshot while the
- * link is up and the last known runtime otherwise, as Unverifiable. Freshness
+ * Connection reads the link alone. Runtime takes each persistent runtime
+ * from its newest observation, the link snapshot or a session scan, and
+ * while the link is down reads the last known one as Unverifiable. Freshness
  * says whether the facts are live or when they were last read, so cached
  * facts after a disconnect carry their time.
  */
@@ -24,10 +25,9 @@ export interface HostAxesInput {
   /** `null` for This computer. */
   readonly protocol: string | null;
   readonly link: LinkView | undefined;
-  /** When the host state was last read on a live connection. */
-  readonly lastLiveMs?: number | undefined;
-  /** The persistent runtime last confirmed running, and when. */
-  readonly lastConfirmed?: { readonly runtime: string; readonly observedMs: number } | undefined;
+  /** The last snapshot of a live connection, kept after it is lost. */
+  readonly lastLive?: LiveSnapshot | undefined;
+  /** The session inventory: the last scan the backend kept, on any link. */
   readonly inventory?: HostInventory | undefined;
   /** The current time, to tell today's times from older ones. */
   readonly nowMs: number;
@@ -90,28 +90,84 @@ function connectionText(link: LinkView | undefined, nowMs: number): string {
   }
 }
 
-/** The persistent runtimes last seen running, newest evidence first. */
-function lastSeenRuntimes(input: HostAxesInput): string[] {
-  const view = input.inventory?.view;
-  const scanned = view?.runtimes.filter((r) => r.state === "running").map((r) => r.kind) ?? [];
-  const confirmed = input.lastConfirmed;
-  if (!confirmed) return scanned;
-  const scanIsNewer = view?.scannedMs != null && view.scannedMs >= confirmed.observedMs;
-  return scanIsNewer ? scanned : [confirmed.runtime];
+/** What one live link snapshot said of the host's runtimes, and when. */
+export interface LiveSnapshot {
+  readonly observedMs: number | null;
+  readonly runtimes: readonly string[];
+  readonly herdrNeedsUpdate?: string | null | undefined;
 }
 
-/** The newest time any shown fact of this host was read. */
-function lastReadMs(input: HostAxesInput): number | undefined {
-  const times = [
-    input.lastLiveMs,
-    input.lastConfirmed?.observedMs,
-    input.inventory?.view?.scannedMs,
-  ].filter((ms): ms is number => typeof ms === "number");
-  return times.length === 0 ? undefined : Math.max(...times);
+/** The snapshot a connected link value carries. */
+export function snapshotOf(link: Extract<LinkView, { kind: "connected" }>): LiveSnapshot {
+  return {
+    observedMs: link.observedMs ?? null,
+    runtimes: link.runtimes ?? [],
+    herdrNeedsUpdate: link.herdrNeedsUpdate ?? null,
+  };
+}
+
+interface Evidence {
+  readonly running: string[];
+  readonly issues: string[];
+  /** The newest read time among the facts used; `undefined` when none is dated. */
+  readonly readMs: number | undefined;
+}
+
+const PERSISTENT = ["herdr", "tmux"] as const;
+
+/**
+ * Each persistent runtime from its newest observation: the session scan's fact
+ * (dated by its own read, else by the scan) when it is at or after the link
+ * snapshot, the snapshot otherwise. A Rescan that finds Herdr gone therefore
+ * overrules the snapshot that listed it, and the snapshot that came after an
+ * older scan overrules that scan. O(r) for r runtime facts.
+ */
+function runtimeEvidence(
+  snapshot: LiveSnapshot | undefined,
+  inventory: HostInventory | undefined,
+): Evidence {
+  const view = inventory?.view;
+  const running: string[] = [];
+  const issues: string[] = [];
+  const times: number[] = [];
+  const snapshotMs = snapshot?.observedMs ?? null;
+  for (const kind of PERSISTENT) {
+    const name = RUNTIME_NAMES[kind] ?? kind;
+    const fact = view?.runtimes.find((r) => r.kind === kind);
+    const factMs = fact?.observedMs ?? view?.scannedMs ?? null;
+    if (view && factMs !== null && (snapshotMs === null || factMs >= snapshotMs)) {
+      times.push(factMs);
+      const version = fact?.version ? ` ${fact.version}` : "";
+      const reason = fact?.reason ? `: ${fact.reason}` : "";
+      if (fact?.state === "running") running.push(kind);
+      else if (fact?.state === "needsUpdate")
+        issues.push(`${name}${version} needs an update${reason}`);
+      else if (fact?.state === "unconfirmed") issues.push(`${name} not confirmed${reason}`);
+    } else if (snapshot) {
+      if (snapshotMs !== null) times.push(snapshotMs);
+      if (snapshot.runtimes.includes(kind)) running.push(kind);
+      if (kind === "herdr" && snapshot.herdrNeedsUpdate) issues.push(snapshot.herdrNeedsUpdate);
+    }
+  }
+  return {
+    running: PERSISTENT.filter((kind) => running.includes(kind)),
+    issues,
+    readMs: times.length === 0 ? undefined : Math.max(...times),
+  };
+}
+
+/** What Freshness adds about a scan running now or a newer scan that failed. */
+function scanNote(inventory: HostInventory | undefined, readMs: number | undefined): string {
+  if (inventory?.scanning) return ", rescan running";
+  const failure = inventory?.error ?? inventory?.view?.failure?.message;
+  if (failure === undefined) return "";
+  const failedMs = inventory?.error === undefined ? inventory?.view?.failure?.atMs : null;
+  if (failedMs != null && readMs !== undefined && failedMs < readMs) return "";
+  return `. Latest rescan failed: ${failure}`;
 }
 
 export function hostAxes(input: HostAxesInput): HostAxes {
-  const { protocol, link, nowMs } = input;
+  const { protocol, link, nowMs, inventory } = input;
   if (protocol === null) return { connection: "Local", runtime: "Local shells", freshness: "Live" };
   if (protocol !== "ssh") {
     const name = PROTOCOL_NAMES[protocol] ?? protocol.toUpperCase();
@@ -123,25 +179,23 @@ export function hostAxes(input: HostAxesInput): HostAxes {
   }
   const connection = connectionText(link, nowMs);
   if (link?.kind === "connected") {
-    const running = link.runtimes ?? [];
-    const runtime =
-      link.herdrNeedsUpdate ??
-      (running.length > 0 ? `Running ${runtimeList(running)}` : "No tmux or Herdr running");
-    const freshness =
-      link.observedMs == null ? "Live" : `Live, read at ${observedAt(link.observedMs, nowMs)}`;
-    return { connection, runtime, freshness };
+    const { running, issues, readMs } = runtimeEvidence(snapshotOf(link), inventory);
+    const parts = running.length > 0 ? [`Running ${runtimeList(running)}`, ...issues] : issues;
+    const runtime = parts.length > 0 ? parts.join(". ") : "No tmux or Herdr running";
+    const at = readMs === undefined ? "Live" : `Live, read at ${observedAt(readMs, nowMs)}`;
+    return { connection, runtime, freshness: at + scanNote(inventory, readMs) };
   }
-  const read = lastReadMs(input);
-  const freshness = read === undefined ? "Not read yet" : `Cached at ${observedAt(read, nowMs)}`;
+  const { running, readMs } = runtimeEvidence(input.lastLive, inventory);
+  const freshness =
+    readMs === undefined ? "Not read yet" : `Cached at ${observedAt(readMs, nowMs)}`;
   if (link?.kind === "stateUnavailable") {
     return { connection, runtime: `Check failed: ${link.reason}`, freshness };
   }
   // A lost link never proves a runtime stopped: it reads Unverifiable (spec 25).
-  const seen = lastSeenRuntimes(input);
   const runtime =
-    seen.length > 0
-      ? `Unverifiable, last seen running ${runtimeList(seen)}`
-      : read === undefined
+    running.length > 0
+      ? `Unverifiable, last seen running ${runtimeList(running)}`
+      : readMs === undefined
         ? "Not checked yet"
         : "Unverifiable";
   return { connection, runtime, freshness };

@@ -3,13 +3,17 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { SessionInventoryView } from "@/ipc/index.ts";
+import type { LinkView, SessionInventoryView } from "@/ipc/index.ts";
 
 import { hostAxes, observedAt } from "./host-axes.ts";
 import type { HostInventory } from "./inventory-store.ts";
 
 const at = (hours: number, minutes: number) => new Date(2026, 11, 6, hours, minutes).getTime();
 const nowMs = at(15, 0);
+
+type Fact = SessionInventoryView["runtimes"][number];
+const tmux = (state: string): Fact => ({ kind: "tmux", state, version: "3.4", reason: null });
+const herdr = (state: string): Fact => ({ kind: "herdr", state, version: null, reason: null });
 
 function scanned(ms: number, runtimes: SessionInventoryView["runtimes"]): HostInventory {
   return {
@@ -43,7 +47,6 @@ describe("hostAxes", () => {
     const live = hostAxes({
       protocol: "ssh",
       link: { kind: "connected", runtimes: ["herdr", "tmux"], observedMs: at(14, 32) },
-      lastLiveMs: at(14, 32),
       nowMs,
     });
     expect(live).toEqual({
@@ -54,8 +57,7 @@ describe("hostAxes", () => {
     const lost = hostAxes({
       protocol: "ssh",
       link: { kind: "unreachable", sinceMs: at(14, 40), reason: "Connection refused" },
-      lastLiveMs: at(14, 32),
-      lastConfirmed: { runtime: "herdr", observedMs: at(14, 32) },
+      lastLive: { observedMs: at(14, 32), runtimes: ["herdr"] },
       nowMs,
     });
     expect(lost).toEqual({
@@ -66,7 +68,11 @@ describe("hostAxes", () => {
   });
 
   it("changes connection alone while reconnecting with the same cached facts", () => {
-    const base = { protocol: "ssh", lastLiveMs: at(14, 32), nowMs } as const;
+    const base = {
+      protocol: "ssh",
+      lastLive: { observedMs: at(14, 32), runtimes: ["tmux"] },
+      nowMs,
+    } as const;
     const first = hostAxes({
       ...base,
       link: { kind: "reconnecting", attempt: 1, retryAtMs: null },
@@ -86,7 +92,7 @@ describe("hostAxes", () => {
       hostAxes({
         protocol: "ssh",
         link: { kind: "stateUnavailable", reason: "Current remote state is unavailable." },
-        lastLiveMs: at(9, 5),
+        lastLive: { observedMs: at(9, 5), runtimes: [] },
         nowMs,
       }),
     ).toEqual({
@@ -109,17 +115,92 @@ describe("hostAxes", () => {
     });
   });
 
-  it("prefers a session scan newer than the last confirmed runtime", () => {
-    const tmux = { kind: "tmux", state: "running", version: "3.4", reason: null };
+  it("prefers a session scan newer than the last live snapshot after a disconnect", () => {
     const axes = hostAxes({
       protocol: "ssh",
       link: { kind: "idle" },
-      lastConfirmed: { runtime: "herdr", observedMs: at(10, 0) },
-      inventory: scanned(at(11, 0), [tmux]),
+      lastLive: { observedMs: at(10, 0), runtimes: ["herdr"] },
+      inventory: scanned(at(11, 0), [tmux("running"), herdr("absent")]),
       nowMs,
     });
     expect(axes.runtime).toBe("Unverifiable, last seen running tmux");
     expect(axes.freshness).toBe("Cached at 11:00");
+  });
+
+  it("prefers a live snapshot newer than an older scan after a disconnect", () => {
+    const axes = hostAxes({
+      protocol: "ssh",
+      link: { kind: "idle" },
+      lastLive: { observedMs: at(12, 0), runtimes: [] },
+      inventory: scanned(at(11, 0), [herdr("running")]),
+      nowMs,
+    });
+    expect(axes).toEqual({
+      connection: "Not connected",
+      runtime: "Unverifiable",
+      freshness: "Cached at 12:00",
+    });
+  });
+
+  it("follows a Rescan on the current link that finds Herdr gone while tmux stays", () => {
+    const link: LinkView = {
+      kind: "connected",
+      runtimes: ["herdr", "tmux"],
+      observedMs: at(14, 32),
+    };
+    const rescan = scanned(at(14, 50), [herdr("absent"), tmux("running")]);
+    expect(hostAxes({ protocol: "ssh", link, inventory: rescan, nowMs })).toEqual({
+      connection: "Connected",
+      runtime: "Running tmux",
+      freshness: "Live, read at 14:50",
+    });
+    const running = { ...rescan, scanning: true };
+    expect(hostAxes({ protocol: "ssh", link, inventory: running, nowMs }).freshness).toBe(
+      "Live, read at 14:50, rescan running",
+    );
+    const failed: HostInventory = {
+      ...rescan,
+      view: { ...rescan.view!, failure: { message: "The host did not answer", atMs: at(14, 55) } },
+    };
+    expect(hostAxes({ protocol: "ssh", link, inventory: failed, nowMs })).toEqual({
+      connection: "Connected",
+      runtime: "Running tmux",
+      freshness: "Live, read at 14:50. Latest rescan failed: The host did not answer",
+    });
+  });
+
+  it("keeps the current snapshot over a scan kept from an earlier link", () => {
+    const axes = hostAxes({
+      protocol: "ssh",
+      link: { kind: "connected", runtimes: ["tmux"], observedMs: at(14, 32) },
+      inventory: scanned(at(9, 0), [herdr("running"), tmux("running")]),
+      nowMs,
+    });
+    expect(axes.runtime).toBe("Running tmux");
+    expect(axes.freshness).toBe("Live, read at 14:32");
+  });
+
+  it("dates each runtime by its own read and reports a core that needs an update", () => {
+    const view = scanned(at(14, 0), [
+      {
+        ...herdr("needsUpdate"),
+        version: "0.1.20",
+        reason: "outside 0.1.22 or later",
+        observedMs: at(14, 40),
+      },
+      tmux("running"),
+    ]);
+    const axes = hostAxes({
+      protocol: "ssh",
+      link: { kind: "connected", runtimes: ["herdr", "tmux"], observedMs: at(14, 30) },
+      inventory: view,
+      nowMs,
+    });
+    // Herdr's own read (14:40) is newer than the snapshot; tmux's scan (14:00) is not.
+    expect(axes.runtime).toBe(
+      "Running tmux. Herdr 0.1.20 needs an update: outside 0.1.22 or later",
+    );
+    expect(axes.freshness).toBe("Live, read at 14:40");
   });
 
   it("says nothing was read for a host never connected", () => {

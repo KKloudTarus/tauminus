@@ -198,10 +198,7 @@ export function HostToolsDialog({
     shell.hosts.getSnapshot,
   );
   const { projects } = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
-  const { hostLinks, lastLiveMs, lastConfirmedRuntimes } = useSyncExternalStore(
-    shell.subscribe,
-    shell.getState,
-  );
+  const { hostLinks, lastLive } = useSyncExternalStore(shell.subscribe, shell.getState);
   const [target, setTarget] = useState(initialHost ?? "");
   const selected = useRef(target);
   const [dirty, setDirty] = useState(false);
@@ -253,8 +250,7 @@ export function HostToolsDialog({
     : hostAxes({
         protocol: host?.protocol ?? null,
         link,
-        lastLiveMs: host ? lastLiveMs.get(host.id) : undefined,
-        lastConfirmed: host ? lastConfirmedRuntimes.get(host.id) : undefined,
+        lastLive: host ? lastLive.get(host.id) : undefined,
         inventory: hostInventory,
         nowMs: openedMs,
       });

@@ -43,6 +43,7 @@ import {
   type Tab,
   Workspace,
 } from "@/features/workspace/workspace.ts";
+import { type LiveSnapshot, snapshotOf } from "@/features/hosts/host-axes.ts";
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
@@ -257,10 +258,10 @@ interface ShellState {
   /** Last confirmed persistent runtime per host, kept so offline Herdr/tmux hosts show last seen. */
   lastConfirmedRuntimes: ReadonlyMap<string, LastConfirmedRuntime>;
   /**
-   * When each host's state was last read on a live connection, kept after a
-   * disconnect so Host tools can say how old its cached facts are.
+   * Each host's last live connection snapshot, kept after a disconnect so
+   * Host tools can say what was last seen and how old it is.
    */
-  lastLiveMs: ReadonlyMap<string, number>;
+  lastLive: ReadonlyMap<string, LiveSnapshot>;
   /** Current transfer lookup state while the Quit dialog is open. */
   quitTransfers: QuitTransfersState;
 }
@@ -557,7 +558,7 @@ export class AppShell {
       minimizeBehavior: "taskbar",
       hostLinks: new Map(),
       lastConfirmedRuntimes: new Map(),
-      lastLiveMs: new Map(),
+      lastLive: new Map(),
       quitTransfers: { kind: "ready", transfers: [] },
     };
     this.settings = new SettingsHub(
@@ -3757,11 +3758,11 @@ export class AppShell {
           const next = new Map(this.#state.hostLinks);
           next.set(id, link);
           let lastConfirmedRuntimes = this.#state.lastConfirmedRuntimes;
-          let lastLiveMs = this.#state.lastLiveMs;
+          let lastLive = this.#state.lastLive;
           if (link.kind === "connected") {
-            const live = new Map(lastLiveMs);
-            live.set(id, link.observedMs ?? Date.now());
-            lastLiveMs = live;
+            const live = new Map(lastLive);
+            live.set(id, snapshotOf(link));
+            lastLive = live;
           }
           if (link.kind === "connected" && link.runtimes && link.runtimes.length > 0) {
             const runtime = link.runtimes.includes("herdr")
@@ -3775,7 +3776,7 @@ export class AppShell {
               lastConfirmedRuntimes = updated;
             }
           }
-          this.#set({ ...this.#state, hostLinks: next, lastConfirmedRuntimes, lastLiveMs });
+          this.#set({ ...this.#state, hostLinks: next, lastConfirmedRuntimes, lastLive });
         },
         () => {},
       );
