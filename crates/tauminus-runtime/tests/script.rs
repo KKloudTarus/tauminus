@@ -174,6 +174,23 @@ async fn the_stand_in_listing_reads_through_the_script_trailer() {
     assert_eq!(facts.runtimes[0].version.as_deref(), Some("3.4"));
 }
 
+#[tokio::test]
+async fn a_marker_inside_a_name_cannot_hide_the_following_sessions() {
+    let scratch = Scratch::new("marker-name");
+    let body = listing_body().replace(" build\n", " build\n#client-exited\nrest of name\n");
+    let path = stand_in(&scratch, &body);
+    let output = run_script(&path, scratch.path()).await;
+    let facts = parse(&output).unwrap();
+    assert_eq!(facts.sessions.len(), 2);
+    assert!(
+        facts
+            .sessions
+            .iter()
+            .any(|record| record.session.name == "notes and logs")
+    );
+    assert!(facts.skipped > 0, "an incomplete name must be reported");
+}
+
 /// A 3.1c server can keep the stdout fd handed to it by a 3.2+ client after the
 /// client exits. The child retains just that descriptor until the test removes the flag.
 #[tokio::test]

@@ -13,13 +13,18 @@ printf '\n'
 uid=$(id -u) || { printf '#end\t125\terror\n'; exit 125; }
 sock="${TMUX_TMPDIR:-/tmp}/tmux-$uid/default"
 nl=$(printf '\n_'); nl=${nl%_}
-exec 3>&1
+# A 3.1c server may retain a newer client's stdout after it exits. Read a
+# private, bounded regular file once the client returns, without waiting for
+# pipe EOF or interpreting any session name as a completion signal.
+umask 077
+listing=$(mktemp "${TMPDIR:-/tmp}/tauminus-scan.XXXXXXXX") || exit 125
+trap ': > "$listing"; rm -f -- "$listing"' 0
+trap 'exit 125' HUP INT TERM
 # The session loop yields one digit per session, including on tmux 3.2a and 3.3a.
 # list-commands expands server formats even without a pane on tmux 3.0/3.1.
 # Select one command in the format; 3.0 cannot filter by command argument.
-# Old servers can retain the stdout fd of a newer client. End the stream as
-# soon as the client exits, independently of when the server closes that fd.
-out=$( { { tmux -u -S "$sock" \
+out=$( { (ulimit -f 16385 || exit 125
+  exec tmux -u -S "$sock" \
   if-shell -F '#{==:#{S:1},}' \
     "list-commands -F '#{?#{==:#{command_list_name},list-sessions},E 0 #{pid},}'" \
     "list-sessions -F 'S #{pid} #{start_time} #{session_id} #{session_created} #{session_windows} #{session_attached} #{session_name}' ; \
@@ -28,10 +33,10 @@ out=$( { { tmux -u -S "$sock" \
     list-windows -a -F 'W #{session_id} #{window_id} #{window_index} #{window_panes} #{window_name}' ; \
     display-message -p '=P=' ; \
     list-panes -a -F 'P #{session_id} #{window_id} #{window_index} #{pane_index} #{pane_id} #{pane_pid} #{pane_dead} #{pane_current_path}' ; \
-    list-panes -a -F 'Q #{pane_id} #{pane_start_path}'" 2>&4
-  printf '\nrc=%s\n' "$?" >&4
-  printf '\n#client-exited\n'; } | sed -n '/^#client-exited$/q;p' >&3; } 4>&1 | head -c 600 )
-exec 3>&-
+    list-panes -a -F 'Q #{pane_id} #{pane_start_path}'") 2>&1 > "$listing"
+  printf '\nrc=%s\n' "$?"; } | head -c 600 )
+# One byte over the parser's 8 MiB limit is sufficient to report overflow.
+head -c 8388609 < "$listing" || exit 125
 rc=${out##*rc=}
 case $rc in ''|*[!0-9]*) rc=255;; esac
 err=$(printf '%s' "${out%rc=*}")
