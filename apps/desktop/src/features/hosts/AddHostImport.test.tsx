@@ -426,6 +426,77 @@ describe("An import under way", () => {
     ).toEqual(["db-1", "web-1"]);
   });
 
+  it("asks before Cancel in SSH config drops a draft", async () => {
+    const made = await setup();
+    await open(made);
+    await page.getByRole("textbox", { name: "Quick connect" }).fill("vinh@build.internal");
+    await tab("Import from SSH config").click();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect.element(page.getByText("Discard unsaved input?")).toBeVisible();
+    expect(made.closed).toEqual([]);
+    await page.getByRole("button", { name: "Keep editing" }).click();
+    await tab("Create connection").click();
+    await expect
+      .element(page.getByRole("textbox", { name: "Quick connect" }))
+      .toHaveValue("vinh@build.internal");
+    await tab("Import from SSH config").click();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByRole("button", { name: "Discard" }).click();
+    expect(made.closed).toEqual(["closed"]);
+  });
+
+  it("asks before Done in File or cloud drops a draft, a port alone counting", async () => {
+    const made = await setup();
+    await open(made);
+    await page.getByRole("textbox", { name: "Port" }).fill("2222");
+    await tab("File or cloud").click();
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    await expect.element(page.getByText("Discard unsaved input?")).toBeVisible();
+    expect(made.closed).toEqual([]);
+    await page.getByRole("button", { name: "Discard" }).click();
+    expect(made.closed).toEqual(["closed"]);
+  });
+
+  it("closes on Cancel in SSH config at once with nothing typed", async () => {
+    const made = await setup();
+    await open(made, { mode: "sshConfig" });
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    expect(made.closed).toEqual(["closed"]);
+  });
+
+  it("closes on Done in File or cloud at once with nothing typed", async () => {
+    const made = await setup();
+    await open(made, { mode: "fileOrCloud" });
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    expect(made.closed).toEqual(["closed"]);
+  });
+
+  it("leaves Escape's question to be answered when an import under way saves", async () => {
+    const release: { go?: () => void } = {};
+    const made = await setup({ wrap: gated(release) });
+    await open(made);
+    await page.getByRole("textbox", { name: "Quick connect" }).fill("vinh@build.internal");
+    await tab("Import from SSH config").click();
+    await readConfig();
+    await row("kbd → bob@kbd.test:22").click();
+    await importButton().click();
+    await expect.poll(() => release.go).toBeDefined();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByText("Discard unsaved input?")).toBeVisible();
+    release.go?.();
+    await expect.poll(() => made.toasts).toEqual(["Imported 1 host. Connect to run preflight."]);
+    // Saved, and still asking: the import's end does not answer for the user.
+    expect(savedHosts(made).map((h) => h.label)).toEqual(["kbd"]);
+    await expect.element(page.getByText("Discard unsaved input?")).toBeVisible();
+    expect(made.closed).toEqual([]);
+    await page.getByRole("button", { name: "Keep editing" }).click();
+    await expect.element(row("kbd → bob@kbd.test:22")).toHaveAttribute("aria-disabled", "true");
+    expect(made.closed).toEqual([]);
+    await userEvent.keyboard("{Escape}");
+    await page.getByRole("button", { name: "Discard" }).click();
+    expect(made.closed).toEqual(["closed"]);
+  });
+
   it("lets every skip be read, the ones past ten behind a disclosure", async () => {
     let told = 12;
     const made = await setup({

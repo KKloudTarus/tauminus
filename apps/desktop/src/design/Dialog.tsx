@@ -84,12 +84,14 @@ export function Dialog({
     setAsking(true);
   };
   const leave = (then: () => void) => {
-    if (dirty && !asking) {
-      setAfter(() => then);
-      ask();
-    } else {
+    if (!dirty) {
       then();
+      return;
     }
+    // A question already open waits for its answer, and Discard leaves this
+    // way instead: an exit never skips the question.
+    setAfter(() => then);
+    if (!asking) ask();
   };
   // The newest `leave` for whoever holds the ref; set after the render, not in it.
   useEffect(() => {

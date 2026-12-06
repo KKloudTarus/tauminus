@@ -216,12 +216,14 @@ export function AddHostDialog({
     open.current?.(CANCEL);
     onClose();
   };
-  // The one way out of a dirty dialog: an import that saved leaves through
-  // it, so a draft in Create connection asks Keep editing or Discard.
+  // The one way out of a dirty dialog. An import mode leaves through it, by
+  // its Cancel or Done or once an import saved, so a draft in Create
+  // connection, out of sight, asks Keep editing or Discard first. Create
+  // connection's own Cancel, under the draft, discards it, as any Cancel.
   const leave = useRef<((then: () => void) => void) | null>(null);
-  const imported = () => (leave.current ? leave.current(close) : close());
-  const sshConfig = useSshConfigImport({ shell, onClose: close, onImported: imported });
-  const fileOrCloud = useFileOrCloudImport({ shell, onClose: close, onImported: imported });
+  const exit = () => (leave.current ? leave.current(close) : close());
+  const sshConfig = useSshConfigImport({ shell, onClose: exit, onImported: exit });
+  const fileOrCloud = useFileOrCloudImport({ shell, onClose: exit, onImported: exit });
 
   const errors = validate(form, identities, { saved, login });
   const shown = (field: FormField) => (submitted || touched.has(field) ? errors[field] : undefined);
@@ -493,8 +495,7 @@ export function AddHostDialog({
     );
   }
 
-  const dirty =
-    form.host !== initial.host || form.user !== initial.user || form.name !== initial.name;
+  const dirty = edited(form, initial);
   // The modes are offered on Connection, before anything was tried, and
   // never for a saved host (spec 4.4: the switch shows on step 1 only).
   const switchable = host === undefined && step === "connection" && failure === undefined;
@@ -1214,6 +1215,12 @@ function signsHint(signs: SignsAs | undefined): string | undefined {
   const who = signs.inherited ? `${signs.name}, which this host inherits,` : signs.name;
   if (signs.locked) return `${who} is in the locked vault: a user it names signs in instead`;
   return signs.user === undefined ? undefined : `${who} signs in as ${signs.user}`;
+}
+
+/** Whether any field of the Connection form differs from how it opened. */
+function edited(form: HostForm, initial: HostForm) {
+  const was = new Map(Object.entries(initial));
+  return Object.entries(form).some(([field, value]) => was.get(field) !== value);
 }
 
 function Fieldset({ legend, children }: { legend: string; children: ReactNode }) {
