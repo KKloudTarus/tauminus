@@ -820,16 +820,21 @@ async fn a_configured_socket_wins_over_the_runtime_dir() {
     assert_eq!(*conn.opened.lock().unwrap(), ["/custom/herdr.sock"]);
 }
 
-#[test]
-fn desktop_listing_includes_mod_only_spaces_and_requires_a_complete_reply() {
-    let world = br#"{"spaces":[{"id":"s1","tabs":[{"terminals":[]}]}],"recent":[]}"#;
-    assert_eq!(desktop_spaces(world), Some(vec!["s1".into()]));
-    assert_eq!(desktop_spaces(br#"{"spaces":[]}"#), Some(vec![]));
-    for failed in [
-        br#"{"error":"no open window"}"#.as_slice(),
-        br#"{"spaces":[{}]}"#,
-        b"partial",
+#[tokio::test]
+async fn reads_the_verified_remote_core_layout_without_a_desktop_process() {
+    for (reply, expected) in [
+        (concat!(r#"{"jsonrpc":"2.0","id":2,"result":{"version":3,"value":{"spaces":[{"id":"mod-only","tabs":[]}]}}}"#, "\n").as_bytes(), Some(vec!["mod-only".into()])),
+        (concat!(r#"{"jsonrpc":"2.0","id":2,"result":{"version":4,"value":{"spaces":[]}}}"#, "\n").as_bytes(), Some(vec![])),
+        (concat!(r#"{"jsonrpc":"2.0","id":2,"result":{"version":0,"value":null}}"#, "\n").as_bytes(), None),
+        (concat!(r#"{"jsonrpc":"2.0","id":2,"result":{"version":5,"value":{"other":[]}}}"#, "\n").as_bytes(), None),
+        (concat!(r#"{"jsonrpc":"2.0","id":2,"result":{"version":5,"value":{"spaces":[{}]}}}"#, "\n").as_bytes(), None),
     ] {
-        assert_eq!(desktop_spaces(failed), None);
+        let conn = Conn::new(Socket::Replies(vec![HELLO_REPLY, reply]));
+        let mut files = tree();
+        files.insert(SOCKET.into(), socket(1000));
+        let connection = Arc::clone(&conn) as Arc<dyn SshConnection>;
+        let ids = space_ids(&connection, &super::super::ExecChannels::new(watch::channel(0).1).opens, &Tree(files), &env()).await;
+        assert_eq!(ids.ok(), expected);
+        assert_eq!(*conn.requests.lock().unwrap(), [HELLO.as_bytes().to_vec(), LAYOUT.as_bytes().to_vec()]);
     }
 }

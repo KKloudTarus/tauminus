@@ -645,14 +645,14 @@ export class AppShell {
             : undefined;
         const controller = new TerminalController(options.sessions, {
           restoredLocal: this.#openingSaved && spec?.kind === "local",
-          ...(chooseProjectFolder
-            ? { chooseFolder: chooseProjectFolder }
-            : (spec?.kind === "local" || spec?.kind === "host") && spec.folder !== undefined
-              ? {
-                  changeSavedFolder: (folder: string) =>
-                    this.#replaceRestoredFolder(paneId, { ...spec, folder }),
-                }
-              : {}),
+          ...(chooseProjectFolder ? { chooseFolder: chooseProjectFolder } : {}),
+          ...((spec?.kind === "host" && (spec.folder !== undefined || spec.restoreProjectFolder)) ||
+          (spec?.kind === "local" && spec.folder !== undefined && !chooseProjectFolder)
+            ? {
+                changeSavedFolder: (folder: string) =>
+                  this.#replaceRestoredFolder(paneId, { ...spec, folder }),
+              }
+            : {}),
           ...(spec?.kind === "local" &&
           spec.folder === undefined &&
           restoredProject &&
@@ -2222,7 +2222,7 @@ export class AppShell {
     pane: PaneId,
     spec: Extract<SessionSpec, { kind: "local" | "host" }> & { folder: string },
   ): void {
-    this.workspace.setPaneTabFolder(pane, spec.folder);
+    if (spec.kind === "local") this.workspace.setPaneTabFolder(pane, spec.folder);
     const opening = this.#openingSaved;
     this.#openingSaved = true;
     try {
@@ -2388,6 +2388,8 @@ export class AppShell {
                 : {}),
             };
           }
+          const folder =
+            launch.folder ?? (placement.host === launch.hostId ? tabFolder : undefined);
           const spec =
             launch.transport === "plainSsh"
               ? (plainSshSpec(host) ?? "This host has no SSH target.")
@@ -2401,15 +2403,15 @@ export class AppShell {
             return {
               ...spec,
               project: placement.project,
-              ...(tabFolder == null && placement.project !== HOME_PROJECT
+              ...(folder == null && placement.project !== HOME_PROJECT
                 ? { restoreProjectFolder: true }
                 : {}),
-              ...(tabFolder != null ? { folder: tabFolder } : {}),
+              ...(folder != null ? { folder } : {}),
             };
           }
-          if (placement.host === launch.hostId && tabFolder != null) {
+          if (folder != null) {
             return spec.kind === "host"
-              ? { ...spec, folder: tabFolder }
+              ? { ...spec, folder }
               : unavailablePane(
                   host.label,
                   "This transport cannot restore the saved working directory.",

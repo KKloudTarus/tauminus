@@ -674,8 +674,22 @@ pub(crate) fn restore_folder(login: &mut Login, folder: Option<&str>) -> Result<
     }
     if let Some(path) = folder {
         session.folder = Some(
-            tauminus_domain::HostPath::parse(OsFamily::Posix, path)
-                .map_err(|e| CommandError::new(ErrorCode::FolderUnavailable, e.to_string()))?,
+            tauminus_domain::HostPath::parse(
+                session.folder.as_ref().map_or_else(
+                    || {
+                        if path.starts_with(r"\\") {
+                            OsFamily::Windows
+                        } else if path.starts_with('/') {
+                            OsFamily::Posix
+                        } else {
+                            tauminus_domain::family_of_login_dir(path)
+                        }
+                    },
+                    tauminus_domain::HostPath::family,
+                ),
+                path,
+            )
+            .map_err(|e| CommandError::new(ErrorCode::FolderUnavailable, e.to_string()))?,
         );
     }
     if session.folder.is_none() {
@@ -702,8 +716,7 @@ pub(crate) fn login_in_project(
         ));
     }
     let mut for_shell = login.clone();
-    for_shell.target.session.folder =
-        (project.path.family() == OsFamily::Posix).then_some(project.path);
+    for_shell.target.session.folder = Some(project.path);
     Ok(for_shell)
 }
 

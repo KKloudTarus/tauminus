@@ -351,10 +351,18 @@ impl Connection {
         if self.forward_agent && options.forward_agent {
             channel.agent_forward(false).await.map_err(protocol)?;
         }
+        let windows_folder = options
+            .folder
+            .as_ref()
+            .is_some_and(|f| f.family() == tauminus_domain::OsFamily::Windows);
         match (&options.command, &options.folder) {
             // An attach the app verified: the session survives the connection.
             (Some(command), _) => channel
                 .exec(true, command.clone())
+                .await
+                .map_err(protocol)?,
+            (None, Some(folder)) if windows_folder => channel
+                .exec(true, windows_project_shell(folder, options.shell.as_ref()))
                 .await
                 .map_err(protocol)?,
             (None, _) if options.shell.is_some() => channel
@@ -372,10 +380,12 @@ impl Connection {
                 channel: Some(channel),
                 runtime: self.runtime.clone(),
             };
-            let initial =
-                tokio::time::timeout(Duration::from_secs(15), folder_reply(opening.channel()))
-                    .await
-                    .map_err(|_| protocol("timed out waiting for the working directory"))??;
+            let initial = tokio::time::timeout(
+                Duration::from_secs(15),
+                folder_reply(opening.channel(), windows_folder),
+            )
+            .await
+            .map_err(|_| protocol("timed out waiting for the working directory"))??;
             return Ok(bridge::spawn_shell(
                 opening.channel.take().expect("open shell channel"),
                 self.lease(),
@@ -612,34 +622,41 @@ pub(crate) fn encode_shell_path(path: &str) -> String {
 const FOLDER_CD: &str = r#"dir=$(printf %b "$1"); if cd -- "$dir" 2>/dev/null; then printf "\000tmdir:0\000"; else if [ ! -e "$dir" ]; then e=1; elif [ ! -d "$dir" ]; then e=2; else e=3; fi; printf "\000tmdir:%s\000" "$e"; exit 1; fi"#;
 const FOLDER_MARKER: &[u8] = b"\0tmdir:";
 
-async fn folder_reply(channel: &mut Channel<Msg>) -> Result<Vec<u8>, ConnectError> {
+async fn folder_reply(channel: &mut Channel<Msg>, windows: bool) -> Result<Vec<u8>, ConnectError> {
+    // ConPTY may discard NUL bytes. Consume a printable frame on Windows.
+    let marker = if windows {
+        b"~tauminus:cwd:".as_slice()
+    } else {
+        FOLDER_MARKER
+    };
+    let end = if windows { b'~' } else { 0 };
     let mut bytes = Vec::new();
     while let Some(message) = channel.wait().await {
         match message {
             ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                let from = bytes.len().saturating_sub(FOLDER_MARKER.len() + 1);
+                let from = bytes.len().saturating_sub(marker.len() + 1);
                 bytes.extend_from_slice(&data);
                 if let Some(offset) = bytes[from..]
-                    .windows(FOLDER_MARKER.len())
-                    .position(|w| w == FOLDER_MARKER)
+                    .windows(marker.len())
+                    .position(|w| w == marker)
                 {
                     let start = from + offset;
-                    let code = start + FOLDER_MARKER.len();
+                    let code = start + marker.len();
                     if let Some(reply) = bytes.get(code..code + 2) {
                         match reply {
-                            b"0\0" => {
+                            [b'0', n] if *n == end => {
                                 bytes.drain(start..code + 2);
                                 return Ok(bytes);
                             }
-                            b"1\0" => {
+                            [b'1', n] if *n == end => {
                                 return Err(ConnectError::FolderUnavailable(
                                     "is missing or inaccessible",
                                 ));
                             }
-                            b"2\0" => {
+                            [b'2', n] if *n == end => {
                                 return Err(ConnectError::FolderUnavailable("is not a directory"));
                             }
-                            b"3\0" => {
+                            [b'3', n] if *n == end => {
                                 return Err(ConnectError::FolderUnavailable(
                                     "could not be entered",
                                 ));
@@ -663,6 +680,71 @@ async fn folder_reply(channel: &mut Channel<Msg>) -> Result<Vec<u8>, ConnectErro
     Err(protocol(
         "the shell closed before confirming its working directory",
     ))
+}
+
+fn windows_project_shell(folder: &HostPath, selected: Option<&(String, Vec<String>)>) -> String {
+    use data_encoding::BASE64;
+    // Encode each literal independently so quote marks, spaces and PowerShell
+    // metacharacters in a path or a selected argument remain ordinary data.
+    let literal = |text: &str| format!("(Decode '{}')", BASE64.encode(text.as_bytes()));
+    let mut script = format!(
+        "function Decode($v) {{ [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($v)) }}\n$dir = {}\n",
+        literal(folder.as_str())
+    );
+    script.push_str(include_str!("connection/windows_folder.ps1"));
+    if let Some((shell, args)) = selected {
+        let _ = writeln!(script, "\n$selected = {}", literal(shell));
+        script.push_str("if ([IO.File]::Exists($selected)) { & $selected");
+        for arg in args {
+            let _ = write!(script, " {}", literal(arg));
+        }
+        script.push_str("; exit $LASTEXITCODE }\n");
+    }
+    script.push_str("\n& $loginShell\nexit $LASTEXITCODE\n");
+    let utf16: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!(
+        "powershell.exe -NoLogo -NoProfile -EncodedCommand {}",
+        BASE64.encode(&utf16)
+    )
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shell_enters_the_saved_folder_before_starting_the_selected_program() {
+    use tokio::process::Command;
+    let root = std::env::var("SystemRoot").unwrap();
+    let cmd = format!(r"{root}\System32\cmd.exe");
+    let selected = (cmd.clone(), vec!["/d".into(), "/c".into(), "cd".into()]);
+    for (dir, status) in [
+        (root.clone(), "0"),
+        (cmd, "2"),
+        (
+            format!(r"{root}\tauminus-missing-folder-{}", std::process::id()),
+            "1",
+        ),
+    ] {
+        let path = HostPath::parse(tauminus_domain::OsFamily::Windows, &dir).unwrap();
+        let command = windows_project_shell(&path, Some(&selected));
+        let output = Command::new("cmd.exe")
+            .args(["/d", "/c", &command])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.success(), status == "0");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let rest = stdout
+            .trim_end()
+            .strip_prefix(&format!("~tauminus:cwd:{status}~"))
+            .unwrap_or_else(|| panic!("unexpected output: {stdout}"));
+        assert_eq!(
+            rest.to_lowercase(),
+            if status == "0" {
+                dir.to_lowercase()
+            } else {
+                String::new()
+            }
+        );
+    }
 }
 
 fn project_shell(folder: &HostPath) -> String {

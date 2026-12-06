@@ -30,7 +30,12 @@ export function launchOf(spec: SessionSpec | undefined, detached = false): PaneL
     case "local":
       return { kind: "local", ...(spec.folder !== undefined ? { folder: spec.folder } : {}) };
     case "host":
-      return { kind: "host", hostId: spec.hostId, transport: spec.plain ? "plainSsh" : "ssh" };
+      return {
+        kind: "host",
+        hostId: spec.hostId,
+        transport: spec.plain ? "plainSsh" : "ssh",
+        ...(spec.folder !== undefined ? { folder: spec.folder } : {}),
+      };
     case "telnet":
       return { kind: "host", hostId: spec.hostId, transport: "telnet" };
     case "mosh":

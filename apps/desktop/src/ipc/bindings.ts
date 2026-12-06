@@ -29,7 +29,7 @@ export const commands = {
 	inventoryGet: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
 	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
 	/**
-	 *  Space IDs from the desktop window of one restored project's host. No window,
+	 *  Space IDs from the Core layout of one restored project's host. No window,
 	 *  no usable connection or an unreadable listing leaves existence unconfirmed.
 	 */
 	inventoryHerdrSpaces: (hostId: string) => typedError<string[] | null, CommandError>(__TAURI_INVOKE("inventory_herdr_spaces", { hostId })),
@@ -2118,7 +2118,7 @@ export type PaneDirectoryView = {
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec } | 
+export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.

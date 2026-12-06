@@ -284,8 +284,10 @@ describe("AppShell restore outcome", () => {
       path: "/fixed",
       name: "Build files",
     });
-    const check = vi.spyOn(projects, "check");
-    const checkPath = vi.spyOn(projects, "checkPath");
+    const check = vi.spyOn(projects, "check").mockRejectedValue(new Error("SFTP is disabled"));
+    const checkPath = vi
+      .spyOn(projects, "checkPath")
+      .mockRejectedValue(new Error("SFTP is disabled"));
     const store = fakeWorkspace();
     const pane = { kind: "pane", launch: { kind: "host", hostId, transport: "plainSsh" } } as const;
     await store.save({
@@ -323,17 +325,47 @@ describe("AppShell restore outcome", () => {
     ]);
     expect(check).not.toHaveBeenCalled();
     expect(checkPath).not.toHaveBeenCalled();
-    await view.getByRole("button", { name: "Choose another folder" }).first().click();
-    const save = view.getByRole("button", { name: "Save", exact: true });
-    await expect.element(save).toBeEnabled();
-    await save.click();
+    const repair = async (path: string, remaining: number) => {
+      const fields = view.getByRole("textbox", { name: "New folder" });
+      await vi.waitFor(() => expect(fields.elements()).toHaveLength(remaining));
+      await fields.first().fill(path);
+      await expect.element(fields.first()).toHaveFocus();
+      await expect.element(fields.first()).toHaveValue(path);
+      await view.getByRole("button", { name: "Open in this folder" }).first().click();
+      await vi.waitFor(() =>
+        expect(
+          open.mock.calls.some(
+            ([spec]) => spec.kind === "host" && spec.folder === path && spec.hostId === hostId,
+          ),
+        ).toBe(true),
+      );
+    };
+    await repair("/one", 2);
     await vi.waitFor(() => {
       const statuses: string[] = [];
       app.workspace.forEachTerminal((terminal) => statuses.push(terminal.getStatus().kind));
       expect(statuses.toSorted()).toEqual(["failed", "running"]);
     });
-    expect(open).toHaveBeenCalledTimes(3);
-    expect(open.mock.lastCall?.[0]).toMatchObject({ ...destination, folder: "/fixed" });
+    await repair("/two", 1);
+    await vi.waitFor(() =>
+      expect(store.saved?.tabs[0]?.tree).toMatchObject({
+        children: [{ launch: { folder: "/one" } }, { launch: { folder: "/two" } }],
+      }),
+    );
+    expect(check).not.toHaveBeenCalled();
+    expect(checkPath).not.toHaveBeenCalled();
+    app.dispose();
+    await view.unmount();
+    const next = shell(hosts, { ...fakeSessions, open }, undefined, projects, snippets);
+    await next.projects.load();
+    await next.restoreWorkspace(store);
+    await render(<Root shell={next} />);
+    await vi.waitFor(() =>
+      expect(open.mock.calls.slice(-2).map(([spec]) => spec)).toMatchObject([
+        { ...destination, folder: "/one" },
+        { ...destination, folder: "/two" },
+      ]),
+    );
     expect(startup).not.toHaveBeenCalled();
   });
 

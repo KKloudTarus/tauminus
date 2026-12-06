@@ -391,7 +391,7 @@ pub(crate) async fn inventory_sessions_get(
         .map_err(error)
 }
 
-/// Space IDs from the desktop window of one restored project's host. No window,
+/// Space IDs from the Core layout of one restored project's host. No window,
 /// no usable connection or an unreadable listing leaves existence unconfirmed.
 #[tauri::command]
 #[specta::specta]
@@ -404,7 +404,7 @@ pub(crate) async fn inventory_herdr_spaces(
     let Ok(lease) = access.preflight_lease(&host).await else {
         return Ok(None);
     };
-    Ok(lease.herdr_desktop_spaces().await)
+    Ok(lease.herdr_space_ids().await)
 }
 
 #[tauri::command]

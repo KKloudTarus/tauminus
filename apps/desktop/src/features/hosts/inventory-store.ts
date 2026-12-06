@@ -382,13 +382,13 @@ export class InventoryStore {
   /** An idle restore may need the host's first inventory. A connect or an
    * existing scan supplies it otherwise. The separate desktop read never scans sessions. */
   async checkRestoredSpaces(host: string): Promise<void> {
-    if (!this.#client.desktopSpaces || this.#spaceChecks.has(host)) return;
+    if (!this.#client.herdrSpaceIds || this.#spaceChecks.has(host)) return;
     const scanning = this.#attempted.has(host) ? this.#flights.get(host) : this.scan(host);
     const check: { names?: Set<string> } = {};
     this.#spaceChecks.set(host, check);
     await scanning;
     if (this.#spaceChecks.get(host) !== check || !this.#confirmed(host)) return;
-    const spaces = await this.#client.desktopSpaces(host).catch(() => null);
+    const spaces = await this.#client.herdrSpaceIds(host).catch(() => null);
     if (this.#spaceChecks.get(host) !== check || !spaces || !this.#confirmed(host)) return;
     check.names = new Set(spaces);
     this.#update(host, {});

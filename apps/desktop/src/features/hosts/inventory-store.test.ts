@@ -601,14 +601,14 @@ describe("sessions that left the host", () => {
   });
 });
 
-it("shares the connection's session scan and desktop listing across restored projects and revisits", async () => {
+it("shares the connection's session scan and Core layout across restored projects and revisits", async () => {
   const links = new Links();
   let scans = 0;
   let listings = 0;
   const client = {
     get: async () => listing(0),
     scan: async () => listing(++scans),
-    desktopSpaces: async () => {
+    herdrSpaceIds: async () => {
       listings++;
       return ["mod-only"];
     },
@@ -634,7 +634,7 @@ it("drops a late desktop reply after disconnect and invalidates the last confirm
       if (failed) throw new Error("offline");
       return listing(1);
     },
-    desktopSpaces: async () =>
+    herdrSpaceIds: async () =>
       new Promise<string[]>((resolve) => {
         finish = resolve;
       }),

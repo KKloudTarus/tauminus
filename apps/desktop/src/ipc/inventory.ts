@@ -14,7 +14,7 @@ export type { SessionInventoryView } from "./bindings.ts";
 export interface SessionInventoryClient {
   setMapping?(hostId: string, key: SessionKeyView, projectId: string | null): Promise<void>;
   get(hostId: string): Promise<SessionInventoryView>;
-  desktopSpaces?(hostId: string): Promise<string[] | null>;
+  herdrSpaceIds?(hostId: string): Promise<string[] | null>;
   scan(hostId: string): Promise<SessionInventoryView>;
 }
 
@@ -29,7 +29,7 @@ export function tauriSessionInventory(): SessionInventoryClient {
       if (result.status === "error") throw new SessionCommandError(result.error);
       return result.data;
     },
-    async desktopSpaces(hostId) {
+    async herdrSpaceIds(hostId) {
       const result = await commands.inventoryHerdrSpaces(hostId);
       if (result.status === "error") throw new SessionCommandError(result.error);
       return result.data;

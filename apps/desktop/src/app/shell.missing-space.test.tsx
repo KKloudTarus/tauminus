@@ -78,7 +78,7 @@ async function restored(
     await app.inventory!.scan(host);
   };
   const readHost = vi.fn<(host: string) => Promise<SessionInventoryView>>(async () => view);
-  const desktopSpaces = vi.fn<(host: string) => Promise<string[] | null>>(async () =>
+  const herdrSpaceIds = vi.fn<(host: string) => Promise<string[] | null>>(async () =>
     desktopListsSpace === null ? null : desktopListsSpace ? ["s1"] : [],
   );
   app = new AppShell({
@@ -89,7 +89,7 @@ async function restored(
     runtime: fakeRuntimeClient,
     sessions: fakeSessions,
     vault: fakeVault(),
-    inventory: { get: async () => view, scan: readHost, desktopSpaces },
+    inventory: { get: async () => view, scan: readHost, herdrSpaceIds },
     storage: localStorage,
     root: document.documentElement,
     userAgent: "test",
@@ -124,12 +124,12 @@ async function restored(
   await app.hosts.load();
   await app.inventory!.read(host);
   const screen = await render(<Root shell={app} />);
-  return { project, other, recents, screen, session, scan, readHost, desktopSpaces };
+  return { project, other, recents, screen, session, scan, readHost, herdrSpaceIds };
 }
 
 it("checks only the restored project on a cold idle link and leaves an unreadable desktop unconfirmed", async () => {
-  const { project, desktopSpaces, screen } = await restored(null);
-  await vi.waitFor(() => expect(desktopSpaces).toHaveBeenCalledWith(project.host));
+  const { project, herdrSpaceIds, screen } = await restored(null);
+  await vi.waitFor(() => expect(herdrSpaceIds).toHaveBeenCalledWith(project.host));
   expect(app.getState().hostLinks.get(project.host!)?.kind).toBe("idle");
   expect(app.missingSpaceSessions(project)).toBeUndefined();
   await expect
@@ -149,26 +149,26 @@ it("waits for the initial status and then checks an idle restored host once", as
       };
     },
   };
-  const { project, screen, readHost, desktopSpaces } = await restored(false, links);
+  const { project, screen, readHost, herdrSpaceIds } = await restored(false, links);
   expect(app.getState().hostLinks.has(project.host!)).toBe(false);
   expect(readHost).not.toHaveBeenCalled();
-  expect(desktopSpaces).not.toHaveBeenCalled();
+  expect(herdrSpaceIds).not.toHaveBeenCalled();
   for (const status of listeners) status({ kind: "idle" });
   await expect.element(screen.getByRole("region", { name: "Restore Reports" })).toBeVisible();
   expect(readHost).toHaveBeenCalledTimes(1);
-  expect(desktopSpaces).toHaveBeenCalledTimes(1);
+  expect(herdrSpaceIds).toHaveBeenCalledTimes(1);
 });
 
 it("checks a cold restored project when no link client was supplied", async () => {
-  const { screen, readHost, desktopSpaces } = await restored(false, null);
+  const { screen, readHost, herdrSpaceIds } = await restored(false, null);
   await expect.element(screen.getByRole("region", { name: "Restore Reports" })).toBeVisible();
   expect(readHost).toHaveBeenCalledTimes(1);
-  expect(desktopSpaces).toHaveBeenCalledTimes(1);
+  expect(herdrSpaceIds).toHaveBeenCalledTimes(1);
 });
 
 it("keeps a mod-only space when it exists in the desktop but has no labelled terminals", async () => {
-  const { project, desktopSpaces, screen } = await restored(true);
-  await vi.waitFor(() => expect(desktopSpaces).toHaveBeenCalledWith(project.host));
+  const { project, herdrSpaceIds, screen } = await restored(true);
+  await vi.waitFor(() => expect(herdrSpaceIds).toHaveBeenCalledWith(project.host));
   expect(app.missingSpaceSessions(project)).toBeUndefined();
   await expect
     .element(screen.getByRole("region", { name: "Restore Reports" }))
