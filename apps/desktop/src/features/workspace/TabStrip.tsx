@@ -81,6 +81,7 @@ const MARKS: Record<
 
 /** The origin marks: each kind its own shape, with its words as the name. */
 const ORIGIN_ICONS: Record<OriginKind, (props: IconProps) => React.ReactNode> = {
+  plain: (props) => <span {...{ title: props["aria-label"] }}>PTY</span>,
   tmux: (props) => <Layers {...props} />,
   herdr: (props) => <HerdrMark {...props} />,
   serial: (props) => <SerialMark {...props} />,
@@ -331,6 +332,7 @@ function TabItem({
   const agentSession = useSyncExternalStore(subscribeSpecs, () => {
     if (tab.kind !== "agent") return undefined;
     const spec = workspace.terminal(tab.focused)?.spec;
+    if (spec?.kind === "plain-agent" && spec.key) return agentKeyId(spec.key);
     return spec?.kind === "runtime" ? agentKeyId({ hostId: spec.hostId, ...spec.key }) : undefined;
   });
   const agentStatusId = `tab-agent-status-${tab.id}`;

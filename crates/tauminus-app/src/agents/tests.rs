@@ -1680,6 +1680,30 @@ mod streams {
     }
 
     #[tokio::test]
+    async fn a_plain_agent_starts_attached_and_leaves_when_its_pty_ends() {
+        let world = world();
+        let host = HostRef::Local;
+        let screens = Screens::default();
+        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token)
+            .unwrap();
+        assert_eq!(
+            row(&world.agents, &key).state.activity(),
+            Activity::Starting
+        );
+        let session = open(&world);
+        world
+            .agents
+            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+            .unwrap();
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+        world.agents.stream_ended(session);
+        assert!(world.agents.rows().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_attached_agent_shows_attached_and_its_screen_sets_its_status() {
         let world = world();
         let web = host("web");

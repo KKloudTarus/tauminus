@@ -1134,7 +1134,10 @@ impl AgentSessions {
             return Err(AgentError::Duplicate);
         }
         let at = (self.clock)();
-        record.state = if launched && book.tracking(&key.host).reports_status() {
+        record.state = if launched
+            && (book.tracking(&key.host).reports_status()
+                || key.instance.kind() == tauminus_domain::RuntimeKind::Plain)
+        {
             AgentState::launched(at)
         } else {
             AgentState::discovered(at)
@@ -1863,6 +1866,59 @@ impl AgentSessions {
         }
     }
 
+    /// Reserves the row and stream capacity before the plain process is started.
+    pub fn reserve_plain(
+        &self,
+        host: &HostRef,
+    ) -> Result<(LaunchToken, SessionKey, AttachSlot), AgentError> {
+        use rand::TryRng as _;
+        let mut bytes = [0_u8; 16];
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|error| AgentRuntimeError::Failed(error.to_string()))?;
+        let token = LaunchToken::from_bytes(bytes);
+        let key = SessionKey::new(
+            host.clone(),
+            tauminus_domain::RuntimeInstance::plain_agent(&token),
+            tauminus_domain::RuntimeId::parse("pty").expect("fixed runtime id"),
+        );
+        let mut book = self.book();
+        if book.attached + book.reserved >= MAX_ATTACHED {
+            return Err(AgentError::Cap);
+        }
+        book.reserved += 1;
+        let slot = AttachSlot {
+            book: Arc::clone(&self.book),
+            key: key.clone(),
+            counted: true,
+        };
+        Ok((token, key, slot))
+    }
+
+    /// Records a plain process only after its actual PTY opened.
+    pub fn record_plain(
+        &self,
+        request: StartRequest,
+        key: SessionKey,
+        token: LaunchToken,
+    ) -> Result<SessionKey, AgentError> {
+        self.record_started(
+            key,
+            Record {
+                agent: Some(token),
+                pane: None,
+                cli: Some(request.cli),
+                project: request.project,
+                folder: request.folder,
+                state: AgentState::launched(HostTime::default()),
+                attached: None,
+                seen_serial: 0,
+                applied_restart: 0,
+                conversation: None,
+            },
+        )
+    }
+
     /// Reserves one of the [`MAX_ATTACHED`] streams for attaching `key`,
     /// before the stream opens.
     ///
@@ -2376,6 +2432,11 @@ impl AgentSessions {
     pub fn stream_ended(&self, session: SessionId) {
         let mut book = self.book();
         if let Some(key) = book.detach_current(session) {
+            if key.instance.kind() == tauminus_domain::RuntimeKind::Plain {
+                drop(book);
+                let _ = self.remove(&key);
+                return;
+            }
             self.publish(&book, &key);
         }
     }

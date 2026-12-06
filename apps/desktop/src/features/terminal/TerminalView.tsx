@@ -169,7 +169,9 @@ export function TerminalView({
                   onReview: (retry: () => void) =>
                     onReview(
                       retry,
-                      "hostId" in controller.spec ? controller.spec.hostId : undefined,
+                      "hostId" in controller.spec
+                        ? (controller.spec.hostId ?? undefined)
+                        : undefined,
                     ),
                 }
               : {})}

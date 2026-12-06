@@ -1131,6 +1131,29 @@ impl SshHosts {
         Ok(lease)
     }
 
+    /// Opens one agent on the already-authorized saved login. The transport
+    /// checks the fence at exec, after the PTY request, and owns no mux client.
+    pub async fn open_plain_agent(
+        &self,
+        host: &HostRef,
+        expected: Option<&crate::ports::AgentLink>,
+        size: tauminus_domain::TerminalSize,
+        command: &str,
+    ) -> Result<crate::ports::TerminalStream, AgentRuntimeError> {
+        let link = self.launch_lease(host, expected).await?;
+        let admission = self
+            .agent_admission
+            .get()
+            .ok_or_else(|| AgentRuntimeError::Unavailable("host policy unavailable".into()))?;
+        let fence = admission.admit(&link.host).await?;
+        tokio::select! {
+            biased;
+            () = link.revoked() => Err(AgentRuntimeError::Unavailable("host disconnected".into())),
+            () = link.sign_in_changed() => Err(AgentRuntimeError::Unavailable("saved host login changed".into())),
+            stream = link.connection.open_agent_pty(size, command, &fence) => stream.map_err(|error| AgentRuntimeError::Failed(error.to_string())),
+        }
+    }
+
     /// Starts an agent over `link`, raced against the host being disabled
     /// and its sign-in changing, as End and rename are: once the request was
     /// sent the result is [`TmuxError::Unconfirmed`], before it the cause.

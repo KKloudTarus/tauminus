@@ -1913,6 +1913,8 @@ export class TerminalController {
   /** What to call this terminal before a program sets a title. */
   get defaultTitle(): string {
     switch (this.spec.kind) {
+      case "plain-agent":
+        return this.spec.label;
       case "host":
       case "telnet":
       case "mosh":
@@ -2275,6 +2277,14 @@ export class TerminalController {
           this.#setSpec(trial.spec);
           trial.confirmed();
           this.#specChanged?.();
+        }
+        if (this.#spec.kind === "plain-agent" && opened.agentKey) {
+          this.#setSpec({
+            kind: "plain-agent",
+            label: this.#spec.label,
+            hostId: this.#spec.hostId,
+            key: opened.agentKey,
+          });
         }
         this.#session = opened;
         void this.#drainClipboard(opened.id);
