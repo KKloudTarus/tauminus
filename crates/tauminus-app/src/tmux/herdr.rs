@@ -7,12 +7,13 @@
 //! prevents it, so both run only from a person's click. An attach reports
 //! the step that failed and never a success it did not see:
 //!
-//! First the app reads over SFTP where herdr-core would listen for this
-//! login, as the background snapshot does (its config read as TOML), and
-//! pins every command below to that socket with `HC_SOCKET`, which comes
-//! before the config. The socket's parents must be ones only this account
-//! or root can change, and the socket itself this account's, never a
-//! symlink: nothing else can be put behind the path between the steps.
+//! First the app reads where herdr-core would listen for this login, as
+//! the background snapshot does (its config read as TOML): over SFTP, or
+//! with `ls -ldn` and `cat` over exec on a host without SFTP. It pins every
+//! command below to that socket with `HC_SOCKET`, which comes before the
+//! config. The socket's parents must be ones only this account or root can
+//! change, and the socket itself this account's, never a symlink: nothing
+//! else can be put behind the path between the steps.
 //!
 //! 1. Rescan: `server status` and `get tN` in one call. The key is judged
 //!    against that answer: the core id first, then the address, `state:
@@ -23,8 +24,9 @@
 //!    `server status` on it. Only when that answer names the Rescan's core
 //!    id and process, and an uptime that grew with the time between, does
 //!    the app send the line that runs `hc attach tN` in place of the gate,
-//!    on the same socket. A restart of that core after the gate is step 3's
-//!    to find. The client writes [`ATTACHED`] once the core accepted the
+//!    on the same socket. Another core id there is a reset, another process
+//!    a restart, and either runs no client. A restart of that core after the
+//!    gate is step 3's to find. The client writes [`ATTACHED`] once the core accepted the
 //!    attach (herdr-core `attach.rs`): that is the proof it attached. A
 //!    client that exits before has failed, and the `error:` line it wrote
 //!    is the cause: nothing of the terminal's screen comes before.
@@ -103,7 +105,8 @@ pub enum HerdrError {
         "The Herdr core on this host restarted while attaching. Nothing is attached. The attach itself may have started it."
     )]
     Restarted,
-    /// Step 3 found another core id. Nothing is attached.
+    /// The gate or step 3 found another core id on the pinned socket.
+    /// Nothing is attached.
     #[error("The Herdr core on this host was reset while attaching. Nothing is attached.")]
     Reset,
 }
@@ -458,7 +461,7 @@ where
 }
 
 /// Step 2's gate: reads the core the PTY's environment selects and, when it
-/// is the Rescan's ([`judge_gate`]), sends the line that runs the client.
+/// is the Rescan's ([`judge_drift`]), sends the line that runs the client.
 /// What came before the client is dropped from `held`; `between` runs from
 /// the Rescan's answer to the PTY being asked for.
 ///
@@ -476,7 +479,7 @@ async fn pass_gate(
     loop {
         if let Some(gate) = read_gate(held) {
             let (status, end) = gate.map_err(|error| step2(&error.to_string()))?;
-            judge_gate(&status, between, rescanned)?;
+            judge_drift(&status, between, rescanned)?;
             held.drain(..end);
             break;
         }
@@ -521,24 +524,19 @@ fn judge_status(
             });
         }
     };
-    match drift(&status, between, rescanned) {
-        Some(Drift::OtherCore) => Err(HerdrError::Reset),
-        Some(Drift::Restarted) => Err(HerdrError::Restarted),
-        None => Ok(()),
-    }
+    judge_drift(&status, between, rescanned)
 }
 
-/// Judges the gate's answer as step 3's. A core with another id is not
-/// named a reset here: the PTY's environment may select another socket.
-fn judge_gate(
+/// Judges a core read again, by the gate or by step 3, on the socket the
+/// Rescan read: another core id there is a reset, another process a
+/// restart.
+fn judge_drift(
     status: &HerdrStatus,
     between: Duration,
     rescanned: &HerdrStatus,
 ) -> Result<(), HerdrError> {
     match drift(status, between, rescanned) {
-        Some(Drift::OtherCore) => Err(step2(
-            "The attach would reach another Herdr core than the Rescan read: the core was reset, or this login selects another core in a terminal.",
-        )),
+        Some(Drift::OtherCore) => Err(HerdrError::Reset),
         Some(Drift::Restarted) => Err(HerdrError::Restarted),
         None => Ok(()),
     }

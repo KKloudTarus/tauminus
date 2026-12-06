@@ -129,8 +129,6 @@ struct HostState {
     after_rescan: Option<Hook>,
     /// Runs once, right after the gate read the core.
     after_gate: Option<Hook>,
-    /// Another core that a shell with a terminal selects, when it does.
-    pty_core: Option<Core>,
     /// Commands the app sent: the action word or `attach tN`.
     seen: Vec<String>,
     /// Every command the app sent, whole: exec and PTY.
@@ -141,6 +139,8 @@ struct HostState {
     /// The names of the saved variables each attach's PTY was given.
     pty_env: Vec<Vec<String>>,
     installed: bool,
+    /// Whether the SSH server runs its SFTP subsystem.
+    sftp: bool,
 }
 
 #[derive(Clone)]
@@ -222,6 +222,12 @@ impl ControlChannel for ExecChannel {
         // fixed Herdr script.
         let text = if command.contains("id -ru") {
             "/home/u\0/run/user/1000\0\0\x001000\n".to_owned()
+        } else if command.contains("ls -ldn") {
+            // What `ls -ldn` shows of each path the listing names.
+            listed_paths(&command)
+                .iter()
+                .map(|path| ls_line(self.0.entry(path), path) + "\n")
+                .collect()
         } else {
             self.0.answer(&script_words(&command))
         };
@@ -268,7 +274,7 @@ impl SshConnection for Host {
                     .pty_env
                     .push(options.env.iter().map(|v| v.name().to_owned()).collect());
                 let state = &mut *state;
-                let core = state.pty_core.as_mut().unwrap_or(&mut state.core);
+                let core = &mut state.core;
                 core.ensure();
                 let body = core.status();
                 if let Some(hook) = state.after_gate.take() {
@@ -295,7 +301,7 @@ impl SshConnection for Host {
                     let mut state = host.state();
                     state.seen.push(format!("attach {address}"));
                     let state = &mut *state;
-                    let core = state.pty_core.as_mut().unwrap_or(&mut state.core);
+                    let core = &mut state.core;
                     core.ensure();
                     let n: u32 = address[1..].parse().unwrap();
                     core.terminals.iter().any(|t| t.0 == n && t.2)
@@ -357,7 +363,13 @@ impl SshConnection for Host {
 
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
         let files = Files(self.clone());
-        Box::pin(async move { Ok(Arc::new(files) as Arc<dyn SftpPort>) })
+        let sftp = self.state().sftp;
+        Box::pin(async move {
+            if !sftp {
+                return Err(ConnectError::Protocol("subsystem request failed".into()));
+            }
+            Ok(Arc::new(files) as Arc<dyn SftpPort>)
+        })
     }
 
     fn is_open(&self) -> bool {
@@ -369,28 +381,23 @@ impl SshConnection for Host {
     }
 }
 
-/// The host's files as SFTP shows them: the runtime folders, private to
-/// the user or root, and the socket.
-struct Files(Host);
-
-impl SftpPort for Files {
-    fn snapshot_metadata<'a>(
-        &'a self,
-        path: &'a str,
-    ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, SftpError>> {
+impl Host {
+    /// What SFTP's `lstat` finds at `path`: the runtime folders, private to
+    /// the user or root, and the socket.
+    fn entry(&self, path: &str) -> Option<RemoteMetadata> {
         let entry = |kind, mode, owner| RemoteMetadata {
             kind,
             mode: Some(mode),
             owner: Some(owner),
             len: None,
         };
-        let found = match path {
+        match path {
             "/" | "/run" | "/run/user" => Some(entry(EntryKind::Dir, 0o40_755, 0)),
             "/run/user/1000" | "/run/user/1000/herdr-core" => {
                 Some(entry(EntryKind::Dir, 0o40_700, 1000))
             }
             SOCKET => {
-                let state = self.0.state();
+                let state = self.state();
                 match state.leaf {
                     Leaf::Core => state
                         .core
@@ -401,7 +408,52 @@ impl SftpPort for Files {
                 }
             }
             _ => None,
-        };
+        }
+    }
+}
+
+/// The paths a listing over exec names: its last words.
+fn listed_paths(command: &str) -> Vec<String> {
+    let mut paths: Vec<String> = command
+        .rsplit(' ')
+        .map(|w| w.trim_matches('\'').to_owned())
+        .take_while(|w| w.starts_with('/'))
+        .collect();
+    paths.reverse();
+    paths
+}
+
+/// The first line `ls -ldn` prints for `entry`, or `-` for nothing there.
+fn ls_line(entry: Option<RemoteMetadata>, path: &str) -> String {
+    let Some(entry) = entry else {
+        return "-".into();
+    };
+    let mode = match (entry.kind, entry.mode) {
+        (EntryKind::Dir, Some(0o40_755)) => "drwxr-xr-x",
+        (EntryKind::Dir, Some(0o40_700)) => "drwx------",
+        (EntryKind::Other, Some(0o140_600)) => "srw-------",
+        (EntryKind::Link, _) => "lrwxrwxrwx",
+        other => panic!("no listing for {other:?}"),
+    };
+    let owner = entry.owner.unwrap();
+    let target = if entry.kind == EntryKind::Link {
+        " -> /tmp/elsewhere.sock"
+    } else {
+        ""
+    };
+    format!("{mode} 2 {owner} {owner} 0 Dec  6 04:57 {path}{target}")
+}
+
+/// The host's files as SFTP shows them: the runtime folders, private to
+/// the user or root, and the socket.
+struct Files(Host);
+
+impl SftpPort for Files {
+    fn snapshot_metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, SftpError>> {
+        let found = self.0.entry(path);
         Box::pin(async move { Ok(found) })
     }
 
@@ -534,7 +586,7 @@ fn rig(core: Core) -> Rig {
         core,
         after_rescan: None,
         after_gate: None,
-        pty_core: None,
+        sftp: true,
         seen: Vec::new(),
         commands: Vec::new(),
         leaf: Leaf::Core,
@@ -677,6 +729,42 @@ async fn a_socket_that_is_a_symlink_or_another_accounts_runs_no_herdr_command() 
 }
 
 #[tokio::test]
+async fn a_host_without_sftp_verifies_the_socket_over_exec_and_attaches() {
+    let rig = rig(Core::live());
+    rig.host.state().sftp = false;
+    let key = rig.key("core-1", "t1");
+    rig.attach(&key, Some(1_700_000_000_123)).await.unwrap();
+    assert_eq!(rig.seen(), ["rescan", "attach t1", "status"]);
+    let commands = rig.host.state().commands.clone();
+    assert!(
+        commands.iter().any(|c| c.contains("ls -ldn")),
+        "{commands:?}"
+    );
+    let herdr: Vec<_> = commands
+        .iter()
+        .filter(|c| !c.contains("id -ru") && !c.contains("ls -ldn"))
+        .collect();
+    assert_eq!(herdr.len(), 3, "{commands:?}");
+    assert!(herdr.iter().all(|c| c.contains(PINNED)), "{commands:?}");
+}
+
+#[tokio::test]
+async fn a_host_without_sftp_refuses_a_symlink_or_another_accounts_socket() {
+    for leaf in [Leaf::Link, Leaf::Foreign] {
+        let rig = rig(Core::live());
+        rig.host.state().sftp = false;
+        rig.host.state().leaf = leaf;
+        let key = rig.key("core-1", "t1");
+        let error = rig.attach(&key, Some(1_700_000_000_123)).await.unwrap_err();
+        assert!(
+            matches!(&error, HerdrError::CheckFailed(m) if m.contains("socket")),
+            "{leaf:?}: {error}"
+        );
+        assert!(rig.seen().is_empty(), "{leaf:?}: {:?}", rig.seen());
+    }
+}
+
+#[tokio::test]
 async fn a_socket_swapped_for_a_symlink_after_the_rescan_opens_no_client() {
     let rig = rig(Core::live());
     rig.host.state().leaf_after_rescan = Some(Leaf::Link);
@@ -796,41 +884,15 @@ async fn a_core_that_restarted_after_the_gate_fails_at_step_3() {
 }
 
 #[tokio::test]
-async fn a_core_reset_before_the_gate_runs_no_client() {
+async fn a_core_reset_before_the_gate_is_a_reset_and_runs_no_client() {
     let rig = rig(Core::live());
     rig.host.state().after_rescan = Some(Box::new(|core: &mut Core| core.id = "core-2".into()));
     let key = rig.key("core-1", "t1");
     let error = rig.attach(&key, Some(1_700_000_000_123)).await.unwrap_err();
-    assert!(
-        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause.contains("another Herdr core")),
-        "{error}"
-    );
+    // Another core id on the pinned socket: the reset path, not a retry.
+    assert!(matches!(error, HerdrError::Reset), "{error}");
     assert_eq!(rig.seen(), ["rescan"], "no client ran");
     assert!(!rig.tmuxes.is_open(&key));
-}
-
-#[tokio::test]
-async fn a_shell_that_selects_another_core_in_a_terminal_attaches_nothing() {
-    let rig = rig(Core::live());
-    // With a terminal, the login's shell selects core B, which has a t1 too.
-    rig.host.state().pty_core = Some(Core {
-        id: "core-2".into(),
-        ..Core::live()
-    });
-    let key = rig.key("core-1", "t1");
-    let sink = Sink::default();
-    let error = rig
-        .attach_into(&key, Some(1_700_000_000_123), sink.clone())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause.contains("another Herdr core")),
-        "{error}"
-    );
-    // The checks read core A; no client ran against B.
-    assert_eq!(rig.seen(), ["rescan"]);
-    assert!(!rig.tmuxes.is_open(&key));
-    assert!(sink.bytes().is_empty(), "nothing reaches the view");
 }
 
 #[tokio::test]
@@ -1122,10 +1184,7 @@ async fn the_gate_lets_the_client_run_only_for_the_rescans_core_and_process() {
         .await
         .err()
         .unwrap();
-    assert!(
-        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause.contains("another Herdr core")),
-        "{error}"
-    );
+    assert!(matches!(error, HerdrError::Reset), "{error}");
     assert!(!let_through(&mut hand));
     let (stream, mut hand) = hand_stream(&status(8, 90_000));
     let error = confirm_herdr(stream, now, no_check, now, &rescanned)

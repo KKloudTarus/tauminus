@@ -503,9 +503,12 @@ shows no kind when no source gives one.
     accepted `terminal.attach`. A client that exits before then fails step 2
     with its `error:` line, or with a generic cause when it wrote none. The PTY
     gets none of the host's saved environment variables. Before the Rescan
-    the app reads over SFTP where herdr-core would listen for the login, as
-    discovery does: `paths.rs` (the config's `socket`, read as TOML, else
-    `default.sock` in the runtime or state folder). The socket's parents
+    the app reads where herdr-core would listen for the login, as discovery
+    does: `paths.rs` (the config's `socket`, read as TOML, else
+    `default.sock` in the runtime or state folder). It reads over SFTP, or,
+    on a host whose SFTP subsystem is off, with the same checks over exec:
+    the first line of POSIX `ls -ldn` for each path (which never follows a
+    symlink operand) and the config's bytes between two listings of it. The socket's parents
     must be ones only the account or root can change, and the socket itself
     the account's own, never a symlink, or nothing yet. Every step is pinned
     to it with `HC_SOCKET`, which comes before the config, so a shell's
@@ -517,8 +520,8 @@ shows no kind when no source gives one.
     runs `hc server status --json` there, prints the answer framed on a
     fresh line, then waits for one line. The app sends `attach` only when
     that answer names the Rescan's core id and process, with an uptime that
-    grew with the time between. Another core id fails step 2 and runs no
-    client. Step 3, on the same socket,
+    grew with the time between. Another core id there is a reset
+    (`session_changed`, as at step 3) and runs no client. Step 3, on the same socket,
     finds a restart by the core's process id, and by an uptime that grew less
     than the time surely passed between the Rescan's answer and step 3's
     question. An answer slow to arrive is not taken for a restart. A client

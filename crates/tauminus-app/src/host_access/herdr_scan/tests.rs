@@ -704,13 +704,17 @@ async fn an_unverifiable_socket_or_parent_is_unavailable_and_never_opened() {
 async fn an_explicit_action_is_pinned_only_to_this_accounts_own_socket() {
     // Nothing there yet: a Rescan may start the core there.
     assert_eq!(
-        pinned_socket(&Tree(tree()), &env()).await.unwrap(),
+        pinned_socket(&SftpFiles(&Tree(tree())), &env())
+            .await
+            .unwrap(),
         (SOCKET.to_owned(), false)
     );
     let mut owned = tree();
     owned.insert(SOCKET.into(), socket(1000));
     assert_eq!(
-        pinned_socket(&Tree(owned.clone()), &env()).await.unwrap(),
+        pinned_socket(&SftpFiles(&Tree(owned.clone())), &env())
+            .await
+            .unwrap(),
         (SOCKET.to_owned(), true)
     );
     // A symlink could be retargeted after the check, another account's
@@ -731,7 +735,11 @@ async fn an_explicit_action_is_pinned_only_to_this_accounts_own_socket() {
     let mut shared = owned.clone();
     shared.insert("/run/user/1000/herdr-core".into(), dir(1000, 0o40_777));
     for files in [link, foreign, shared] {
-        assert!(pinned_socket(&Tree(files), &env()).await.is_err());
+        assert!(
+            pinned_socket(&SftpFiles(&Tree(files)), &env())
+                .await
+                .is_err()
+        );
     }
 }
 

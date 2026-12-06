@@ -302,6 +302,61 @@ fn the_gate_is_read_once_whole_after_what_a_login_printed() {
 }
 
 /// Runs the real script with fake binaries on `PATH`, as a host would.
+#[test]
+fn a_listing_reads_type_mode_owner_and_a_files_size() {
+    let entry = |line| ls_entry(line).unwrap();
+    let socket =
+        entry("srw------- 1 1000 1000 0 Dec  6 04:57 /run/user/1000/herdr-core/default.sock");
+    assert_eq!(socket.kind, EntryKind::Other);
+    assert_eq!(socket.mode, Some(0o140_600));
+    assert_eq!(socket.owner, Some(1000));
+    assert_eq!(socket.len, None);
+    let dir = entry("drwxr-xr-x. 12 0 0 4096 Jan  1  2026 /");
+    assert_eq!(
+        (dir.kind, dir.mode, dir.owner),
+        (EntryKind::Dir, Some(0o40_755), Some(0))
+    );
+    let tmp = entry("drwxrwxrwt 9 0 0 4096 Dec  6 04:57 /tmp");
+    assert_eq!(tmp.mode, Some(0o41_777));
+    let file =
+        entry("-rw-r--r--+ 1 1000 1000 42 Dec  6 04:57 /home/u/.config/herdr-core/config.toml");
+    assert_eq!(
+        (file.kind, file.mode, file.len),
+        (EntryKind::File, Some(0o100_644), Some(42))
+    );
+    let link = entry("lrwxrwxrwx 1 1000 1000 9 Dec  6 04:57 /x.sock -> /y.sock");
+    assert_eq!(link.kind, EntryKind::Link);
+    let special = entry("-rwsr-Sr-T 1 0 0 1 Dec  6 04:57 /bin/x");
+    assert_eq!(special.mode, Some(0o107_744));
+    for bad in [
+        "",
+        "-",
+        "?",
+        "drwx 1 0 0 1",
+        "zrwxrwxrwx 1 0 0 1 x",
+        "drwxr-xr-x 1 me 0 1 x",
+    ] {
+        assert_eq!(ls_entry(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_config_read_over_exec_counts_only_bytes_between_two_equal_listings() {
+    let line = "-rw------- 1 1000 1000 5 Dec  6 04:57 /c.toml";
+    let expected = ls_entry(line).unwrap();
+    let out = format!("{line}\nab\ncd{line}\n");
+    assert_eq!(
+        read_between(out.as_bytes(), expected, 5).unwrap(),
+        b"ab\ncd"
+    );
+    // Grown, shrunk, or listed otherwise the second time: nothing is read.
+    assert!(read_between(format!("{line}\nab\ncdx{line}\n").as_bytes(), expected, 5).is_none());
+    assert!(read_between(format!("{line}\nabc{line}\n").as_bytes(), expected, 5).is_none());
+    let other = "-rw-rw-rw- 1 1000 1000 5 Dec  6 04:57 /c.toml";
+    assert!(read_between(format!("{line}\nab\ncd{other}\n").as_bytes(), expected, 5).is_none());
+    assert!(read_between(format!("{line}\nab\ncd{line}").as_bytes(), expected, 5).is_none());
+}
+
 #[cfg(unix)]
 mod wire {
     use super::*;
@@ -556,6 +611,68 @@ esac"#,
             );
             assert_eq!(logged(&log), "", "{socket:?}: no Herdr command ran");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs `script` with `args` as the exec would, without the login shell.
+    async fn sh(script: &str, args: &[&std::path::Path]) -> Vec<u8> {
+        let out = tokio::process::Command::new("sh")
+            .args(["-c", script, "sh"])
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    }
+
+    #[tokio::test]
+    async fn the_listing_never_follows_a_symlink_and_says_what_is_missing() {
+        let dir = folder("list");
+        let socket = dir.join("core.sock");
+        let _core = listen(&socket);
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(dir.join("a\nb"), &link).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "socket = 'x'\n").unwrap();
+        let none = dir.join("none");
+        let out = sh(LIST_SCRIPT, &[&dir, &socket, &link, &file, &none]).await;
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            5,
+            "one line each, whatever a link points to: {text:?}"
+        );
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap());
+        let kinds: Vec<_> = lines[..4]
+            .iter()
+            .map(|line| {
+                let entry = ls_entry(line).unwrap();
+                assert_eq!(entry.owner, Some(uid), "{line}");
+                entry.kind
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                EntryKind::Dir,
+                EntryKind::Other,
+                EntryKind::Link,
+                EntryKind::File
+            ]
+        );
+        assert_eq!(
+            ls_entry(lines[1]).unwrap().mode.unwrap() & 0o170_000,
+            0o140_000
+        );
+        assert_eq!(ls_entry(lines[3]).unwrap().len, Some(13));
+        assert_eq!(lines[4], "-");
+        // The config read: its bytes between two listings of it.
+        let expected = ls_entry(lines[3]).unwrap();
+        let out = sh(READ_SCRIPT, &[&file]).await;
+        assert_eq!(read_between(&out, expected, 13).unwrap(), b"socket = 'x'\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

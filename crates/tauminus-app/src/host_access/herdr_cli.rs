@@ -31,6 +31,7 @@
 //! the schema marks required and that the check needs.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use serde::Deserialize;
 use tauminus_domain::{RuntimeId, RuntimeInstance, shown_text};
@@ -38,11 +39,12 @@ use tauminus_domain::{RuntimeId, RuntimeInstance, shown_text};
 use crate::host_links::HERDR_SPACE_LABEL;
 use crate::tmux::herdr::HerdrError;
 
-use super::herdr_scan::pinned_socket;
+use super::herdr_scan::{HostFiles, SftpFiles, pinned_socket};
 use super::{
-    Arc, ExecError, ExecOutput, ExecRequest, HostId, OpenClass, SshConnection, SshHosts,
-    remote_command, run_command, snapshot_env,
+    Arc, ExecChannels, ExecError, ExecOutput, ExecRequest, HostId, OpenClass, SshConnection,
+    SshHosts, login_env, open_sftp, remote_command, run_command, sftp_env,
 };
+use crate::ports::{BoxFuture, EntryKind, RemoteMetadata};
 
 /// The fixed script. `$1` is the action: `rescan` (status, then `get` of the
 /// terminal `$2`, in one call, so the core id and the terminal come from the
@@ -63,7 +65,7 @@ pub(crate) const SCRIPT: &str = concat!(
 ///
 /// The gate binds the attach to the core the Rescan read. The app pins
 /// the socket in `HC_SOCKET`, which herdr-core reads before its config: the
-/// one it resolved and verified over SFTP for the Rescan, so the gate, the
+/// one it resolved and verified for the Rescan, so the gate, the
 /// client and the check after it all reach one endpoint. With echo and
 /// newline translation off, the gate refuses at once, starting no core,
 /// unless a socket that is not a symlink is there. It prints `server
@@ -237,10 +239,11 @@ impl SshHosts {
 
     /// The socket an attach is pinned to, and whether a socket listens
     /// there: where herdr-core would listen for this login, read over SFTP
-    /// as the background snapshot reads it. Its parents must be ones only
-    /// this account or root can change, and the leaf a socket of this
-    /// account, never a symlink, or nothing yet: no other core can be put
-    /// behind the path between the steps.
+    /// as the background snapshot reads it, or over exec ([`ExecFiles`]) on
+    /// a host without SFTP. Its parents must be ones only this account or
+    /// root can change, and the leaf a socket of this account, never a
+    /// symlink, or nothing yet: no other core can be put behind the path
+    /// between the steps.
     ///
     /// # Errors
     /// [`HerdrError::CheckFailed`] when it cannot be read or verified.
@@ -251,8 +254,14 @@ impl SshHosts {
     ) -> Result<(String, bool), HerdrError> {
         let read = async {
             let channels = self.exec_channels(host, connection);
-            let (sftp, env) = snapshot_env(&channels, connection).await?;
-            pinned_socket(sftp.as_ref(), &env).await
+            if let Ok(sftp) = open_sftp(&channels.opens, OpenClass::Regular, connection).await {
+                let (sftp, env) = sftp_env(&channels, connection, sftp).await?;
+                pinned_socket(&SftpFiles(sftp.as_ref()), &env).await
+            } else {
+                // No SFTP subsystem: the same checks over exec.
+                let env = login_env(&channels, connection).await?;
+                pinned_socket(&ExecFiles::new(&channels, connection), &env).await
+            }
         };
         tokio::time::timeout(ACTION_TIMEOUT, read)
             .await
@@ -264,6 +273,205 @@ impl SshHosts {
                 other => exec_failure(&other),
             })
     }
+}
+
+/// Lists the attributes of each path, one line each: the first line of `ls
+/// -ldn`, which never follows a symlink operand (so a link's target, which
+/// may hold a newline, never starts a line), `-` when nothing is there, or
+/// `?` when it cannot be listed.
+const LIST_SCRIPT: &str = r#"for p; do if [ -e "$p" ] || [ -h "$p" ]; then l=$(ls -ldn -- "$p" 2>/dev/null | head -n 1); [ -n "$l" ] || l='?'; else l=-; fi; printf '%s\n' "$l"; done"#;
+
+/// Prints the attributes of the file `$1`, its bytes, then its attributes
+/// again.
+const READ_SCRIPT: &str =
+    r#"ls -ldn -- "$1" | head -n 1 && cat -- "$1" && ls -ldn -- "$1" | head -n 1"#;
+
+/// Most bytes a listing or a config read prints: the config is at most 64 KiB.
+const MAX_FILES_OUTPUT: usize = 128 * 1024;
+
+/// [`HostFiles`] over exec, for a host whose SFTP subsystem is off: the
+/// same checks as over SFTP, read with POSIX `ls -ldn` and `cat`. Each
+/// path's parents are listed in one call ([`HostFiles::prefetch`]).
+pub(crate) struct ExecFiles<'a> {
+    channels: &'a ExecChannels,
+    connection: &'a Arc<dyn SshConnection>,
+    listed: Mutex<BTreeMap<String, Option<RemoteMetadata>>>,
+}
+
+impl<'a> ExecFiles<'a> {
+    fn new(channels: &'a ExecChannels, connection: &'a Arc<dyn SshConnection>) -> Self {
+        Self {
+            channels,
+            connection,
+            listed: Mutex::default(),
+        }
+    }
+
+    async fn run(&self, script: &str, paths: &[String]) -> Result<Vec<u8>, ExecError> {
+        let mut argv: Vec<String> = ["sh", "-c", script, "sh"].map(str::to_owned).to_vec();
+        argv.extend(paths.iter().cloned());
+        let mut request = ExecRequest::new(argv);
+        request.env = vec![("LC_ALL".into(), "C".into())];
+        let output = run_command(
+            self.channels,
+            OpenClass::Regular,
+            self.connection,
+            &remote_command(&request)?,
+            MAX_FILES_OUTPUT,
+            ACTION_TIMEOUT,
+        )
+        .await?;
+        if output.code != Some(0) || output.truncated {
+            return Err(unlisted());
+        }
+        Ok(output.stdout)
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Option<RemoteMetadata>>> {
+        self.listed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl HostFiles for ExecFiles<'_> {
+    fn prefetch<'a>(&'a self, paths: &'a [String]) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async move {
+            let missing: Vec<String> = {
+                let known = self.known();
+                paths
+                    .iter()
+                    .filter(|p| !known.contains_key(*p))
+                    .cloned()
+                    .collect()
+            };
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let out = self.run(LIST_SCRIPT, &missing).await?;
+            let text = std::str::from_utf8(&out).map_err(|_| unlisted())?;
+            let lines: Vec<&str> = text
+                .strip_suffix('\n')
+                .unwrap_or(text)
+                .split('\n')
+                .collect();
+            if lines.len() != missing.len() {
+                return Err(unlisted());
+            }
+            let mut found = Vec::new();
+            for (path, line) in missing.into_iter().zip(lines) {
+                let entry = match line {
+                    "-" => None,
+                    _ => Some(ls_entry(line).ok_or_else(unlisted)?),
+                };
+                found.push((path, entry));
+            }
+            self.known().extend(found);
+            Ok(())
+        })
+    }
+
+    fn metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, ExecError>> {
+        Box::pin(async move {
+            if let Some(entry) = self.known().get(path) {
+                return Ok(*entry);
+            }
+            self.prefetch(&[path.to_owned()]).await?;
+            self.known().get(path).copied().ok_or_else(unlisted)
+        })
+    }
+
+    fn read_file<'a>(
+        &'a self,
+        path: &'a str,
+        expected: RemoteMetadata,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ExecError>> {
+        Box::pin(async move {
+            let out = self.run(READ_SCRIPT, &[path.to_owned()]).await?;
+            let len = usize::try_from(len).map_err(|_| unlisted())?;
+            read_between(&out, expected, len).ok_or_else(unlisted)
+        })
+    }
+}
+
+fn unlisted() -> ExecError {
+    ExecError::Unreachable("the Herdr socket's path could not be listed".into())
+}
+
+/// The bytes [`READ_SCRIPT`] printed between two listings of the file, when
+/// both are `expected` and exactly `len` bytes lie between them.
+fn read_between(out: &[u8], expected: RemoteMetadata, len: usize) -> Option<Vec<u8>> {
+    let first = out.iter().position(|&b| b == b'\n')?;
+    let body = out.get(first + 1..first + 1 + len)?;
+    let last = out.get(first + 1 + len..)?.strip_suffix(b"\n")?;
+    let listed = |line: &[u8]| {
+        std::str::from_utf8(line)
+            .ok()
+            .and_then(ls_entry)
+            .is_some_and(|entry| entry == expected)
+    };
+    (!last.contains(&b'\n') && listed(&out[..first]) && listed(last)).then(|| body.to_vec())
+}
+
+/// The attributes in the first line of `ls -ldn`: type and mode, the
+/// owner's id, and a file's size. O(line).
+fn ls_entry(line: &str) -> Option<RemoteMetadata> {
+    let mut words = line.split_ascii_whitespace();
+    let (mode, _links, owner, _group, size) = (
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+    );
+    let mode = mode.as_bytes().get(..10)?;
+    let (kind, kind_bits) = match mode[0] {
+        b'd' => (EntryKind::Dir, 0o040_000),
+        b'-' => (EntryKind::File, 0o100_000),
+        b'l' => (EntryKind::Link, 0o120_000),
+        b's' => (EntryKind::Other, 0o140_000),
+        b'p' => (EntryKind::Other, 0o010_000),
+        b'c' => (EntryKind::Other, 0o020_000),
+        b'b' => (EntryKind::Other, 0o060_000),
+        _ => return None,
+    };
+    // Each class: read, write, then execute with its special bit.
+    let class = |at: usize, special: u32, letter: u8| -> Option<u32> {
+        let read = match mode[at] {
+            b'r' => 4,
+            b'-' => 0,
+            _ => return None,
+        };
+        let write = match mode[at + 1] {
+            b'w' => 2,
+            b'-' => 0,
+            _ => return None,
+        };
+        let (exec, extra) = match mode[at + 2] {
+            b'-' => (0, 0),
+            b'x' => (1, 0),
+            c if c == letter => (1, special),
+            c if c == letter.to_ascii_uppercase() => (0, special),
+            _ => return None,
+        };
+        Some(((read | write | exec) << (3 * (2 - (at - 1) / 3))) | extra)
+    };
+    let bits =
+        kind_bits | class(1, 0o4000, b's')? | class(4, 0o2000, b's')? | class(7, 0o1000, b't')?;
+    Some(RemoteMetadata {
+        kind,
+        mode: Some(bits),
+        owner: Some(owner.parse().ok()?),
+        len: if kind == EntryKind::File {
+            Some(size.parse().ok()?)
+        } else {
+            None
+        },
+    })
 }
 
 /// What an action answered.

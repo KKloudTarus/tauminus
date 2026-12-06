@@ -11,8 +11,8 @@ use tokio::sync::Semaphore;
 
 use crate::host_links::{HerdrScan, HerdrSession};
 use crate::ports::{
-    EntryKind, ExecError, RemoteMetadata, RemoteRead, SftpPort, SshConnection, TerminalEvent,
-    TerminalInput, TerminalStream,
+    BoxFuture, EntryKind, ExecError, RemoteMetadata, RemoteRead, SftpPort, SshConnection,
+    TerminalEvent, TerminalInput, TerminalStream,
 };
 
 use super::{ExecStream, OpenClass, SnapshotEnv, open_owned};
@@ -52,8 +52,9 @@ async fn scan(
     sftp: &dyn SftpPort,
     env: &SnapshotEnv,
 ) -> Result<HerdrScan, ExecError> {
-    let socket = socket_path(sftp, env).await?;
-    match endpoint_metadata(sftp, &socket, env.uid).await? {
+    let files = SftpFiles(sftp);
+    let socket = socket_path(&files, env).await?;
+    match endpoint_metadata(&files, &socket, env.uid).await? {
         None => return Ok(HerdrScan::Absent),
         Some(entry) if owned_socket(&entry, env.uid) => {}
         Some(_) => {
@@ -105,11 +106,11 @@ async fn scan(
 /// the path, and the leaf (by lstat, so never a symlink) a socket owned by
 /// this user, or nothing yet.
 pub(super) async fn pinned_socket(
-    sftp: &dyn SftpPort,
+    files: &dyn HostFiles,
     env: &SnapshotEnv,
 ) -> Result<(String, bool), ExecError> {
-    let socket = socket_path(sftp, env).await?;
-    match endpoint_metadata(sftp, &socket, env.uid).await? {
+    let socket = socket_path(files, env).await?;
+    match endpoint_metadata(files, &socket, env.uid).await? {
         None => Ok((socket, false)),
         Some(entry) if owned_socket(&entry, env.uid) => Ok((socket, true)),
         Some(_) => Err(unavailable(
@@ -118,18 +119,77 @@ pub(super) async fn pinned_socket(
     }
 }
 
-async fn socket_path(sftp: &dyn SftpPort, env: &SnapshotEnv) -> Result<String, ExecError> {
+/// What the socket checks read on the host: a path's own attributes, never
+/// those of a symlink's target, and a small file whose attributes were read.
+pub(super) trait HostFiles: Send + Sync {
+    /// Reads `paths` ahead, which the checks then ask for one by one.
+    fn prefetch<'a>(&'a self, _paths: &'a [String]) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The attributes of `path`, or `None` when nothing is there.
+    fn metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, ExecError>>;
+
+    /// The `len` bytes of the file at `path`, whose attributes are still
+    /// `expected` before and after they are read.
+    fn read_file<'a>(
+        &'a self,
+        path: &'a str,
+        expected: RemoteMetadata,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ExecError>>;
+}
+
+/// [`HostFiles`] over SFTP: `lstat` and an open file.
+pub(super) struct SftpFiles<'a>(pub(super) &'a dyn SftpPort);
+
+impl HostFiles for SftpFiles<'_> {
+    fn metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, ExecError>> {
+        Box::pin(async move {
+            self.0
+                .snapshot_metadata(path)
+                .await
+                .map_err(|e| unavailable(&e.to_string()))
+        })
+    }
+
+    fn read_file<'a>(
+        &'a self,
+        path: &'a str,
+        expected: RemoteMetadata,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ExecError>> {
+        Box::pin(async move {
+            let file = self
+                .0
+                .open_read(path)
+                .await
+                .map_err(|_| unavailable("the Herdr socket configuration could not be read"))?;
+            let bytes = config_bytes(file.as_ref(), expected, len).await;
+            file.close().await;
+            bytes
+        })
+    }
+}
+
+async fn socket_path(files: &dyn HostFiles, env: &SnapshotEnv) -> Result<String, ExecError> {
     let config_path = format!(
         "{}/herdr-core/config.toml",
         env.config_home.trim_end_matches('/')
     );
-    let socket = if let Some(socket) = config_socket(sftp, &config_path, env.uid).await? {
+    let socket = if let Some(socket) = config_socket(files, &config_path, env.uid).await? {
         socket
     } else if let Some(runtime) = &env.runtime_dir {
         format!("{}/herdr-core/default.sock", runtime.trim_end_matches('/'))
     } else {
         let runtime = format!("/run/user/{}", env.uid);
-        match endpoint_metadata(sftp, &runtime, env.uid).await? {
+        match endpoint_metadata(files, &runtime, env.uid).await? {
             Some(entry) if entry.kind == EntryKind::Dir => {
                 format!("{runtime}/herdr-core/default.sock")
             }
@@ -162,7 +222,7 @@ async fn socket_path(sftp: &dyn SftpPort, env: &SnapshotEnv) -> Result<String, E
 /// socket by pathname, so a parent writable by another account could let
 /// that account substitute a socket after the ownership check.
 async fn endpoint_metadata(
-    sftp: &dyn SftpPort,
+    files: &dyn HostFiles,
     path: &str,
     uid: u32,
 ) -> Result<Option<RemoteMetadata>, ExecError> {
@@ -176,8 +236,14 @@ async fn endpoint_metadata(
         return Err(untrusted());
     }
     let (leaf, parents) = parts.split_last().ok_or_else(untrusted)?;
-    if !sftp
-        .snapshot_metadata("/")
+    let mut walk = vec!["/".to_owned()];
+    for part in &parts {
+        let parent = walk.last().map_or("", |p| p.trim_end_matches('/'));
+        walk.push(format!("{parent}/{part}"));
+    }
+    files.prefetch(&walk).await.map_err(|_| untrusted())?;
+    if !files
+        .metadata("/")
         .await
         .map_err(|_| untrusted())?
         .is_some_and(|entry| trusted_directory(&entry, uid))
@@ -188,11 +254,7 @@ async fn endpoint_metadata(
     for part in parents {
         current.push('/');
         current.push_str(part);
-        match sftp
-            .snapshot_metadata(&current)
-            .await
-            .map_err(|_| untrusted())?
-        {
+        match files.metadata(&current).await.map_err(|_| untrusted())? {
             None => return Ok(None),
             Some(entry) if trusted_directory(&entry, uid) => {}
             Some(_) => return Err(untrusted()),
@@ -200,9 +262,7 @@ async fn endpoint_metadata(
     }
     current.push('/');
     current.push_str(leaf);
-    sftp.snapshot_metadata(&current)
-        .await
-        .map_err(|_| untrusted())
+    files.metadata(&current).await.map_err(|_| untrusted())
 }
 
 fn trusted_directory(entry: &RemoteMetadata, uid: u32) -> bool {
@@ -218,12 +278,12 @@ fn trusted_owner(entry: &RemoteMetadata, uid: u32) -> bool {
 }
 
 async fn config_socket(
-    sftp: &dyn SftpPort,
+    files: &dyn HostFiles,
     path: &str,
     uid: u32,
 ) -> Result<Option<String>, ExecError> {
     let invalid = || unavailable("the Herdr socket configuration could not be read");
-    let Some(entry) = endpoint_metadata(sftp, path, uid).await? else {
+    let Some(entry) = endpoint_metadata(files, path, uid).await? else {
         return Ok(None);
     };
     if !trusted_owner(&entry, uid) || entry.mode.is_none_or(|mode| mode & 0o022 != 0) {
@@ -233,10 +293,7 @@ async fn config_socket(
         .len
         .filter(|len| *len <= MAX_CONFIG && entry.kind == EntryKind::File)
         .ok_or_else(invalid)?;
-    let file = sftp.open_read(path).await.map_err(|_| invalid())?;
-    let bytes = config_bytes(file.as_ref(), entry, len).await;
-    file.close().await;
-    let bytes = bytes?;
+    let bytes = files.read_file(path, entry, len).await?;
     let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
     parse_config(text)
 }
