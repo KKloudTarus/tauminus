@@ -243,6 +243,9 @@ impl HelperLocator for NoHelperKnown {
 pub(crate) struct Feeds {
     process: Option<tokio::task::JoinHandle<()>>,
     journal: Option<tokio::task::JoinHandle<()>>,
+    /// Wakes the journal reader out of its wait between two streams: the link
+    /// came back, so the stream is opened now.
+    nudge: Arc<tokio::sync::Notify>,
 }
 
 impl AgentsState {
@@ -325,16 +328,29 @@ impl AgentsState {
         // is still waiting at a prompt is not Unknown until another event comes.
         // The numbers of a restored row start from its first report.
         let early = self.sources.watched.watch_and_take(&key.host, &token);
-        self.watch_host(hosts, links, &key.host).await;
+        let status = self.track_host(hosts, links, &key.host).await;
         if self.discover(key, marker, launches)
-            && let HostRef::Saved(id) = &key.host
-            && links
-                .status(id)
+            && status
+                .as_ref()
                 .is_some_and(|status| status.borrow().is_lost())
         {
             self.sessions.link_lost(&key.host);
         }
         self.sessions.replay(&key.host, &token, early);
+        // The host's helper is looked for, which can take as long as the host
+        // takes to answer, after the row and its key exist: the terminal that is
+        // being attached does not wait for it.
+        if let Some(status) = status {
+            let (sessions, sources, feeds) = (
+                Arc::clone(&self.sessions),
+                Arc::clone(&self.sources),
+                Arc::clone(&self.feeds),
+            );
+            let host = key.host.clone();
+            tokio::spawn(async move {
+                start_feeds(&sessions, &sources, &feeds, &host, status).await;
+            });
+        }
     }
 
     /// Makes the bare row of the restart discovery, if it applies: see
@@ -401,22 +417,35 @@ impl AgentsState {
     /// Makes the records of `host` follow its link. An agent starts over the
     /// shared connection of the host, so the host monitor is started for it
     /// (it does not prompt or reset a link in use), and a drop of that
-    /// connection is then seen: the records stay and go stale (9.2-R13).
+    /// connection is then seen: the records stay and go stale (9.2-R13). The
+    /// helper is looked for and the feeds are started before this returns.
     pub(crate) async fn watch_host(
         &self,
         hosts: &crate::hosts::Hosts,
         links: &crate::host_links::SavedLinks,
         host: &HostRef,
     ) {
-        let HostRef::Saved(id) = host else {
-            return;
-        };
-        if let Some(monitor) = crate::host_links::start_after_open(hosts, links, id).await {
-            tauri::async_runtime::spawn(monitor);
+        if let Some(status) = self.track_host(hosts, links, host).await {
+            start_feeds(&self.sessions, &self.sources, &self.feeds, host, status).await;
         }
-        let Some(status) = links.status(id) else {
-            return;
+    }
+
+    /// The part of [`Self::watch_host`] that does not wait for the host: starts the
+    /// monitor, puts the host's records and feeds on its link, and gives the
+    /// link's status. `None` for a host that is not a saved one (this computer,
+    /// or one the book does not hold): nothing is watched or started for it.
+    async fn track_host(
+        &self,
+        hosts: &crate::hosts::Hosts,
+        links: &crate::host_links::SavedLinks,
+        host: &HostRef,
+    ) -> Option<tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>> {
+        let HostRef::Saved(id) = host else {
+            return None;
         };
+        let monitor = crate::host_links::start_after_open(hosts, links, id).await?;
+        tauri::async_runtime::spawn(monitor);
+        let status = links.status(id)?;
         {
             let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
             watching.retain(|_, task| !task.is_finished());
@@ -449,7 +478,7 @@ impl AgentsState {
                 );
             }
         }
-        start_feeds(&self.sessions, &self.sources, &self.feeds, host, status).await;
+        Some(status)
     }
 
     /// Ends every list subscription, as when the view reloads.
@@ -564,6 +593,7 @@ async fn read_journal(
     source: Arc<dyn AgentEventSource>,
     watched: Watched,
     retry: std::time::Duration,
+    nudge: Arc<tokio::sync::Notify>,
 ) {
     let mut reader = JournalReader::new(host.clone(), watched, None);
     let announcing = Announcing::new(source, sessions.clone(), host);
@@ -596,8 +626,18 @@ async fn read_journal(
             ReadEnd::Ended | ReadEnd::Failed(_) => delay,
         }
         .min(cap);
-        tokio::time::sleep(wait).await;
-        delay = (delay * 2).min(cap);
+        // The link coming back ends the wait: the stream opens at once.
+        let nudged = tokio::select! {
+            () = tokio::time::sleep(wait) => false,
+            () = nudge.notified() => true,
+        };
+        if nudged {
+            delay = retry;
+        } else if !matches!(ended, ReadEnd::Failed(EventSourceError::NotConnected)) {
+            // A link that is down is no reason to wait longer next time: nothing
+            // was asked of the host, and the wait must not outlast the outage.
+            delay = (delay * 2).min(cap);
+        }
     }
 }
 
@@ -636,20 +676,25 @@ pub(crate) async fn start_feeds(
         feed.process =
             Some(sessions.follow_processes(host.clone(), Arc::clone(check), sources.process_every));
     }
-    if let Some(source) = reader
-        && feed
+    if let Some(source) = reader {
+        let running = feed
             .journal
             .as_ref()
-            .is_none_or(tokio::task::JoinHandle::is_finished)
-    {
-        started = true;
-        feed.journal = Some(tokio::spawn(read_journal(
-            Arc::downgrade(sessions),
-            host.clone(),
-            source,
-            sources.watched.clone(),
-            sources.journal_retry,
-        )));
+            .is_some_and(|task| !task.is_finished());
+        if running {
+            // A reader that runs is left alone, and told the link is up.
+            feed.nudge.notify_one();
+        } else {
+            started = true;
+            feed.journal = Some(tokio::spawn(read_journal(
+                Arc::downgrade(sessions),
+                host.clone(),
+                source,
+                sources.watched.clone(),
+                sources.journal_retry,
+                Arc::clone(&feed.nudge),
+            )));
+        }
     }
     // The tasks go with the host.
     if started {
@@ -692,11 +737,23 @@ pub(crate) fn spawn_relink(
     tokio::spawn(async move {
         let mut was_usable = link_usable(&status.borrow_and_update());
         while status.changed().await.is_ok() {
-            let usable = link_usable(&status.borrow_and_update());
-            if usable && !was_usable {
+            // Judged again until the link is stable under the probe: a link
+            // that dropped and came back while the probe ran is a connection
+            // the probe did not see, and the watch has coalesced the two
+            // changes into one.
+            loop {
+                let usable = link_usable(&status.borrow_and_update());
+                let rose = usable && !was_usable;
+                was_usable = usable;
+                if !rose {
+                    break;
+                }
                 start_feeds(&sessions, &sources, &feeds, &host, status.clone()).await;
+                if !status.has_changed().unwrap_or(false) {
+                    break;
+                }
+                was_usable = false;
             }
-            was_usable = usable;
         }
     })
 }

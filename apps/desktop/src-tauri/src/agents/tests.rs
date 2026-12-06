@@ -1319,6 +1319,7 @@ mod runtime {
             Arc::clone(&source) as Arc<dyn AgentEventSource>,
             Watched::default(),
             JOURNAL_RETRY,
+            Arc::default(),
         ));
         pass(std::time::Duration::ZERO).await;
         assert_eq!(opens(), 1);
@@ -1345,6 +1346,7 @@ mod runtime {
             Arc::clone(&source) as Arc<dyn AgentEventSource>,
             Watched::default(),
             JOURNAL_RETRY,
+            Arc::default(),
         ));
         pass(std::time::Duration::ZERO).await;
         assert_eq!(source.opens.load(Ordering::SeqCst), 1);
@@ -1460,6 +1462,7 @@ mod runtime {
             Arc::clone(source) as Arc<dyn AgentEventSource>,
             watched,
             JOURNAL_RETRY,
+            Arc::default(),
         ));
         (sessions, agent, task)
     }
@@ -2655,8 +2658,6 @@ mod runtime {
         }
     }
 
-    /// A cold restore has no shared connection yet: the restore finds no usable
-    /// link and the helper locator finds no helper, so no journal reader starts.
     /// An agent runtime whose start gives the session and the launch it was
     /// told: the retry of a start that finds the session a restart restored.
     struct Fixed(AgentStarted);
@@ -2801,6 +2802,348 @@ mod runtime {
         assert!(manager.meta(session).is_ok(), "and open");
     }
 
+    /// A helper probe that is running when the link drops and returns: the first
+    /// connection's probe finds nothing, the second one's finds the helper.
+    struct SlowHelper {
+        release: tokio::sync::Notify,
+        up: std::sync::atomic::AtomicBool,
+        probes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HelperLocator for SlowHelper {
+        fn path<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+            let n = self.probes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 1 {
+                    // The probe of the first usable connection: that connection
+                    // dies under it, so it finds nothing.
+                    self.release.notified().await;
+                    return None;
+                }
+                self.up
+                    .load(Ordering::SeqCst)
+                    .then(|| "/home/me/guard".to_owned())
+            })
+        }
+    }
+
+    /// The probe of a connection that dies under it is not the last word: the
+    /// link that drops and returns while it runs is probed again, though the watch
+    /// coalesces the two changes into one.
+    #[tokio::test]
+    async fn a_link_that_drops_and_returns_during_the_probe_is_probed_again() {
+        use tauminus_app::host_links::{IncompleteState, LinkStatus};
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1),
+        ));
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let helper = Arc::new(SlowHelper {
+            release: tokio::sync::Notify::new(),
+            up: std::sync::atomic::AtomicBool::new(false),
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let source = Arc::new(Scripted::default());
+        let sources = Arc::new(Sources {
+            process: None,
+            process_every: PROCESS_EVERY,
+            helper: Arc::clone(&helper) as Arc<dyn HelperLocator>,
+            journal: Some(Arc::clone(&source) as Arc<dyn AgentEventSource>),
+            journal_retry: JOURNAL_RETRY,
+            watched: Watched::default(),
+        });
+        let feeds = Arc::default();
+        let (link, status) = tokio::sync::watch::channel(LinkStatus::Connecting);
+        let usable = || {
+            LinkStatus::StateUnavailable(IncompleteState {
+                reason: "state is being read".into(),
+                tmux: None,
+            })
+        };
+        let relink = spawn_relink(
+            Arc::clone(&sessions),
+            Arc::clone(&sources),
+            Arc::clone(&feeds),
+            web.clone(),
+            status.clone(),
+        );
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        start_feeds(&sessions, &sources, &feeds, &web, status.clone()).await;
+        assert_eq!(helper.probes.load(Ordering::SeqCst), 1);
+        // Connection 1 comes up: the relink task probes (blocked).
+        link.send(usable()).unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(helper.probes.load(Ordering::SeqCst), 2);
+        // While that probe is running the link drops and a second connection comes up.
+        link.send(LinkStatus::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 0,
+        })
+        .unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        link.send(usable()).unwrap();
+        helper.up.store(true, Ordering::SeqCst);
+        helper.release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            helper.probes.load(Ordering::SeqCst),
+            3,
+            "the second connection is probed (helper is there now)"
+        );
+        relink.abort();
+    }
+
+    /// A source that cannot be opened until the link is up.
+    struct Linked {
+        up: std::sync::atomic::AtomicBool,
+        opens: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AgentEventSource for Linked {
+        fn open<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            _from: Option<tauminus_domain::agent_journal::Position>,
+        ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>>
+        {
+            let up = self.up.load(Ordering::SeqCst);
+            if up {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                if up {
+                    Ok(Box::new(ScriptedStream(vec![]))
+                        as Box<dyn tauminus_app::ports::JournalStream>)
+                } else {
+                    Err(EventSourceError::NotConnected)
+                }
+            })
+        }
+    }
+
+    /// A journal reader that waited out a long outage opens its stream soon after
+    /// the link returns: a link that is down is not a failure that lengthens the
+    /// wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_opens_soon_after_a_long_outage_ends() {
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1),
+        ));
+        let source = Arc::new(Linked {
+            up: std::sync::atomic::AtomicBool::new(false),
+            opens: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let task = tokio::spawn(read_journal(
+            Arc::downgrade(&sessions),
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            Arc::clone(&source) as Arc<dyn AgentEventSource>,
+            Watched::default(),
+            JOURNAL_RETRY,
+            Arc::default(),
+        ));
+        pass(std::time::Duration::ZERO).await;
+        // The link is down for 40 minutes.
+        for _ in 0..8 {
+            pass(std::time::Duration::from_secs(300)).await;
+        }
+        source.up.store(true, Ordering::SeqCst);
+        // The link is back (the relink task would call start_feeds, which leaves a
+        // running reader alone). How long until the stream is open?
+        let mut waited = 0;
+        while source.opens.load(Ordering::SeqCst) == 0 && waited < 400 {
+            pass(std::time::Duration::from_secs(1)).await;
+            waited += 1;
+        }
+        assert!(waited <= 30, "opened {waited} s after the link returned");
+        task.abort();
+    }
+
+    /// A reader that waits long between two streams (the host refused the last
+    /// one) opens at once when the link comes up and the feeds are driven again.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_reader_opens_when_the_feeds_are_driven_again() {
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1),
+        ));
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let source = Arc::new(Ends {
+            opens: std::sync::atomic::AtomicUsize::new(0),
+            lasts: std::time::Duration::ZERO,
+        });
+        let sources = Arc::new(Sources {
+            process: None,
+            process_every: PROCESS_EVERY,
+            helper: Arc::new(GatedHelper {
+                up: std::sync::atomic::AtomicBool::new(true),
+                probes: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            journal: Some(Arc::clone(&source) as Arc<dyn AgentEventSource>),
+            journal_retry: JOURNAL_RETRY,
+            watched: Watched::default(),
+        });
+        let feeds = Arc::default();
+        let (_link, status) =
+            tokio::sync::watch::channel(tauminus_app::host_links::LinkStatus::Idle);
+        start_feeds(&sessions, &sources, &feeds, &web, status.clone()).await;
+        pass(std::time::Duration::ZERO).await;
+        assert_eq!(source.opens.load(Ordering::SeqCst), 1);
+        // The stream ended at once: the reader waits for its next one.
+        pass(std::time::Duration::from_secs(1)).await;
+        assert_eq!(source.opens.load(Ordering::SeqCst), 1);
+        // The link is up again: the feeds are driven, the reader is told.
+        start_feeds(&sessions, &sources, &feeds, &web, status).await;
+        pass(std::time::Duration::from_secs(1)).await;
+        assert_eq!(source.opens.load(Ordering::SeqCst), 2, "no 5 s wait");
+    }
+
+    /// A locator that does not answer until it is told to.
+    struct Held {
+        release: tokio::sync::Notify,
+        probes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HelperLocator for Held {
+        fn path<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                self.release.notified().await;
+                Some("/home/me/guard".to_owned())
+            })
+        }
+    }
+
+    /// The restore of a session does not wait for the host: with a locator that
+    /// does not answer, it returns at once, the row exists and its key is watched;
+    /// the feeds start when the locator answers.
+    #[test]
+    fn the_restore_does_not_wait_for_the_helper_probe() {
+        let (app, _scratch, _tmux, _events) = app("agent-restore-no-wait");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let helper = Arc::new(Held {
+            release: tokio::sync::Notify::new(),
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let source = Arc::new(Scripted::default());
+        let watched = Watched::default();
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1),
+        ));
+        let state = AgentsState::new(
+            Arc::clone(&sessions),
+            Arc::new(tauminus_agents::AgentScreens::new(
+                tauminus_agents::rules::RuleBook::built_in(),
+                tauri::async_runtime::handle().inner().clone(),
+            )),
+            Sources {
+                process: None,
+                process_every: PROCESS_EVERY,
+                helper: Arc::clone(&helper) as Arc<dyn HelperLocator>,
+                journal: Some(Arc::clone(&source) as Arc<dyn AgentEventSource>),
+                journal_retry: JOURNAL_RETRY,
+                watched: watched.clone(),
+            },
+        );
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let key = SessionKey::new(
+            web,
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$51").unwrap(),
+        );
+        let agent = LaunchToken::from_bytes([51; 16]);
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: agent.clone(),
+            pane: launch_pane(510),
+        };
+        tauri::async_runtime::block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                state.restore(
+                    &hosts,
+                    &links,
+                    &key,
+                    Some(&agent),
+                    std::slice::from_ref(&launch),
+                ),
+            )
+            .await
+            .expect("the restore waits for the locator");
+        });
+        assert_eq!(sessions.rows().len(), 1, "the row exists");
+        assert!(watched.contains(&agent), "and its key is watched");
+        // The locator is asked, and has not answered: no reader yet.
+        for _ in 0..80 {
+            if helper.probes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(helper.probes.load(Ordering::SeqCst), 1);
+        assert_eq!(source.froms.lock().unwrap().len(), 0);
+        helper.release.notify_one();
+        for _ in 0..80 {
+            if !source.froms.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(source.froms.lock().unwrap().len(), 1, "the feed started");
+    }
+
+    /// A host the book does not hold gets no link entry, watcher, relink task or
+    /// feed from a restore.
+    #[test]
+    fn a_host_that_is_not_saved_gets_no_watcher_and_no_feed() {
+        let (app, _scratch, _tmux, _events) = app("agent-ghost-host");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let ghost = HostId::parse("ghost").unwrap();
+        let key = SessionKey::new(
+            HostRef::Saved(ghost.clone()),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$41").unwrap(),
+        );
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: LaunchToken::from_bytes([41; 16]),
+            pane: launch_pane(410),
+        };
+        tauri::async_runtime::block_on(state.restore(
+            &hosts,
+            &links,
+            &key,
+            Some(&launch.agent),
+            std::slice::from_ref(&launch),
+        ));
+        let watching = state.watching.lock().unwrap().len();
+        let relinking = state.relinking.lock().unwrap().len();
+        let feeds = state.feeds.lock().unwrap().len();
+        assert_eq!(
+            (watching, relinking, feeds),
+            (0, 0, 0),
+            "a host that is not saved has tasks"
+        );
+    }
+
+    /// A cold restore has no shared connection yet: the restore finds no usable
+    /// link and the helper locator finds no helper, so no journal reader starts.
     /// The feeds are driven again when the link comes up: the locator probes the
     /// host on the new connection, the reader starts, and a hook line updates the
     /// restored row. A link that never comes up starts nothing.
