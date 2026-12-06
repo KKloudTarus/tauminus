@@ -4,7 +4,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauminus_app::ports::{BoxFuture, ConfigHost, HostStore, SshConfigSource, StoreError};
+use tauminus_app::ports::{
+    BoxFuture, ConfigHost, ConfigListing, HostStore, Resolved, SshConfigSource, StoreError,
+};
 use tauminus_app::{HostBook, IMPORT_GROUP};
 use tauminus_domain::{Host, HostName, Inventory, Label, MAX_HOSTS, UserName};
 use tokio::sync::Notify;
@@ -49,6 +51,10 @@ struct Config {
     /// Held until notified, when set: a reading that takes a while.
     hold: Option<Arc<Notify>>,
     fails: bool,
+    /// How many aliases it names, when it lists only the first ones.
+    named: Option<usize>,
+    /// The deadline each reading was given.
+    deadlines: Mutex<Vec<Instant>>,
 }
 
 impl SshConfigSource for Config {
@@ -62,6 +68,17 @@ impl SshConfigSource for Config {
                 return Err(std::io::Error::other("ssh -G refused the config"));
             }
             Ok(self.entries.clone())
+        })
+    }
+
+    fn listing(&self, deadline: Instant) -> BoxFuture<'_, Result<ConfigListing, std::io::Error>> {
+        self.deadlines.lock().unwrap().push(deadline);
+        Box::pin(async move {
+            let hosts = self.hosts().await?;
+            Ok(ConfigListing {
+                total: self.named.unwrap_or(hosts.len()),
+                hosts,
+            })
         })
     }
 }
@@ -104,7 +121,16 @@ fn config() -> Config {
                 identity_files: vec!["~/.ssh/nas_rsa".into(), "~/.ssh/id_ed25519".into()],
                 ..alias("nas", "admin", "192.168.1.20", Some(2222))
             },
-            alias("db", "ops", "DB.internal", None),
+            // Its user and keys are the defaults, which a saved host
+            // inherits: shown as resolved all the same.
+            ConfigHost {
+                user: None,
+                resolved: Resolved {
+                    user: Some("me".into()),
+                    identity_files: vec!["~/.ssh/id_rsa".into(), "~/.ssh/id_ed25519".into()],
+                },
+                ..alias("db", "ops", "DB.internal", None)
+            },
             ConfigHost {
                 problem: Some("Bad configuration option: compresion".into()),
                 ..alias("broken", "vinh", "broken.test", None)
@@ -125,8 +151,9 @@ fn states(preview: &SshConfigPreview) -> Vec<(&str, &SshConfigState)> {
 #[tokio::test]
 async fn a_preview_shows_each_alias_with_what_an_import_would_do_and_saves_nothing() {
     let book = book().await;
-    // Saved before, under another name: it connects as `db` would.
-    save(&book, "database", "db.internal", "ops").await;
+    // Saved before at db's address, under another name and as another
+    // user: the address is what counts (spec 4.4-R2).
+    save(&book, "database", "db.internal", "deploy").await;
     let source = config();
     let import = ConfigImport::default();
 
@@ -149,7 +176,10 @@ async fn a_preview_shows_each_alias_with_what_an_import_would_do_and_saves_nothi
     assert_eq!(nas.port, 2222);
     assert_eq!(nas.identity_file.as_deref(), Some("~/.ssh/nas_rsa"));
     assert_eq!(nas.more_identity_files, 1);
-    assert_eq!(shown.hosts[2].identity_file, None);
+    let db = &shown.hosts[2];
+    assert_eq!(db.user.as_deref(), Some("me"));
+    assert_eq!(db.identity_file.as_deref(), Some("~/.ssh/id_rsa"));
+    assert_eq!(db.more_identity_files, 1);
     assert_eq!(
         states(&shown),
         [
@@ -221,8 +251,8 @@ async fn an_alias_saved_since_the_preview_is_skipped_with_its_reason() {
     let import = ConfigImport::default();
     let shown = preview(&import, &book, &source).await.unwrap();
     assert_eq!(shown.hosts[0].state, SshConfigState::New);
-    // Another window saves dev-box's address, as its user, meanwhile.
-    save(&book, "dev", "10.24.0.8", "vinh").await;
+    // Another window saves dev-box's address, as another user, meanwhile.
+    save(&book, "dev", "10.24.0.8", "root").await;
 
     let done = import_chosen(&import, &book, shown.token, vec![0, 1, 3])
         .await
@@ -289,6 +319,49 @@ async fn only_the_first_ten_thousand_aliases_are_shown_and_can_be_chosen() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn aliases_past_the_listed_ones_are_counted_and_the_reading_has_a_deadline() {
+    let book = book().await;
+    let source = Config {
+        named: Some(MAX_HOSTS + 7),
+        ..config()
+    };
+    let import = ConfigImport::default();
+    let started = Instant::now();
+
+    let shown = preview(&import, &book, &source).await.unwrap();
+
+    assert_eq!(shown.hosts.len(), 4);
+    assert_eq!(shown.total, u32::try_from(MAX_HOSTS + 7).unwrap());
+    // The source has the limit, less the time kept for marking.
+    let deadlines = source.deadlines.lock().unwrap().clone();
+    assert_eq!(deadlines.len(), 1);
+    // Measured from before the preview started, so a little more.
+    let given = deadlines[0].duration_since(started);
+    let budget = READ_LIMIT.checked_sub(MARK_TIME).unwrap();
+    assert!(given >= budget, "{given:?}");
+    assert!(given <= budget + Duration::from_secs(1), "{given:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reading_that_outlasts_the_limit_fails_and_frees_the_next() {
+    let book = book().await;
+    // A source that never answers, as a config on a stalled mount.
+    let stalled = Config {
+        hold: Some(Arc::new(Notify::new())),
+        ..config()
+    };
+    let import = ConfigImport::default();
+    let started = tokio::time::Instant::now();
+
+    let error = preview(&import, &book, &stalled).await.unwrap_err();
+
+    assert_eq!(started.elapsed(), READ_LIMIT);
+    assert_eq!(error.code, ErrorCode::TimedOut);
+    assert_eq!(error.message, "reading ~/.ssh/config took longer than 30 s");
+    assert_eq!(preview(&import, &book, &config()).await.unwrap().total, 4);
 }
 
 #[tokio::test]

@@ -112,10 +112,11 @@ test("a saved host's environment is checked from its menu, with its entries fill
 test("Import from SSH config marks a host already added and imports the chosen ones without connecting", async ({
   page,
 }) => {
-  // Saved first, at prompt's address and user, under another name.
-  await frame(page).addHost({ name: "prompt-box", address: "prompt.test", user: "alice" });
+  // Saved first, at prompt's address, under another name and user.
+  await frame(page).addHost({ name: "prompt-box", address: "prompt.test", user: "carol" });
   await frame(page).addHostButton.click();
   await dialog(page).getByRole("tab", { name: "Import from SSH config" }).click();
+  await button(page, "Read ~/.ssh/config").click();
   await expect(dialog(page).getByText("4 hosts in ~/.ssh/config on This computer")).toBeVisible();
   const list = dialog(page).getByRole("list", { name: "Hosts in ~/.ssh/config" });
   const row = (target: string) =>
@@ -124,7 +125,7 @@ test("Import from SSH config marks a host already added and imports the chosen o
   await expect(list.getByText("Already added as prompt-box")).toBeVisible();
   await expect(list.getByText("IdentityFile ~/.ssh/kbd_ed25519 and 1 more")).toBeVisible();
   await row("kbd → bob@kbd.test:22").check();
-  await row("changed → changed.test:22").check();
+  await row("changed → me@changed.test:22").check();
   await button(page, "Import selected (2)").click();
   await expect(dialog(page)).toHaveCount(0);
   await expect(page.getByText("Imported 2 hosts. Connect to run preflight.")).toBeVisible();
@@ -134,7 +135,7 @@ test("Import from SSH config marks a host already added and imports the chosen o
   await expect(frame(page).tab({ name: /^kbd/ })).toHaveCount(0);
 });
 
-test("the palette's Import hosts from ~/.ssh/config opens Add host on its list", async ({
+test("the palette's Import hosts from ~/.ssh/config opens Add host on its mode, read on request", async ({
   page,
 }) => {
   await page.keyboard.press("Control+Shift+P");
@@ -145,5 +146,9 @@ test("the palette's Import hosts from ~/.ssh/config opens Add host on its list",
     "aria-selected",
     "true",
   );
-  await expect(dialog(page).getByRole("list", { name: "Hosts in ~/.ssh/config" })).toBeVisible();
+  const list = dialog(page).getByRole("list", { name: "Hosts in ~/.ssh/config" });
+  // Nothing runs before the warning about Match exec was shown.
+  await expect(list).toHaveCount(0);
+  await button(page, "Read ~/.ssh/config").click();
+  await expect(list).toBeVisible();
 });

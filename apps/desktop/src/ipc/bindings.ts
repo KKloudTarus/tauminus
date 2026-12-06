@@ -2958,13 +2958,14 @@ export type SplitDirectionSpec = "row" | "column";
 /**  One alias of the config, as the user chooses it. */
 export type SshConfigHost = {
 	alias: string,
+	/**  The user it resolves to: the local one when the config names none. */
 	user: string | null,
 	/**  `HostName`, or the alias when none is set. */
 	address: string,
 	port: number,
 	/**
-	 *  The first `IdentityFile` the config names; none when OpenSSH's own
-	 *  defaults apply.
+	 *  The first `IdentityFile` it resolves to, OpenSSH's default keys when
+	 *  the config names none.
 	 */
 	identityFile: string | null,
 	/**  How many more it names. */

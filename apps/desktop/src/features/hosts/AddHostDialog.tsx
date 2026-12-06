@@ -216,8 +216,12 @@ export function AddHostDialog({
     open.current?.(CANCEL);
     onClose();
   };
-  const sshConfig = useSshConfigImport({ shell, shown: mode === "sshConfig", onClose: close });
-  const fileOrCloud = useFileOrCloudImport({ shell, onClose: close });
+  // The one way out of a dirty dialog: an import that saved leaves through
+  // it, so a draft in Create connection asks Keep editing or Discard.
+  const leave = useRef<((then: () => void) => void) | null>(null);
+  const imported = () => (leave.current ? leave.current(close) : close());
+  const sshConfig = useSshConfigImport({ shell, onClose: close, onImported: imported });
+  const fileOrCloud = useFileOrCloudImport({ shell, onClose: close, onImported: imported });
 
   const errors = validate(form, identities, { saved, login });
   const shown = (field: FormField) => (submitted || touched.has(field) ? errors[field] : undefined);
@@ -504,12 +508,19 @@ export function AddHostDialog({
           : "Connect over SSH, check the environment, then open it as a host."
       }
       dirty={dirty && !replacing}
+      leaveRef={leave}
       onClose={close}
       footer={footer}
     >
       <div ref={content} className="relative">
         {switchable && (
-          <ModeTabs id={tabsId} mode={mode} onMode={setMode} disabled={busy !== undefined} />
+          <ModeTabs
+            id={tabsId}
+            mode={mode}
+            onMode={setMode}
+            // An import that is saving ends on the mode that started it.
+            disabled={busy !== undefined || sshConfig.saving || fileOrCloud.saving}
+          />
         )}
         {mode === "create" && (step !== "connection" || failure) && (
           <Steps now={step} failed={failure !== undefined && step === "connection"} />

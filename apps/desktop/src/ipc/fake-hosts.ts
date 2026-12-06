@@ -72,6 +72,9 @@ const CONFIG: readonly {
   },
 ];
 
+/** The keys OpenSSH tries when a config names none, as `ssh -G` lists them. */
+const DEFAULT_KEYS = ["~/.ssh/id_rsa", "~/.ssh/id_ecdsa", "~/.ssh/id_ed25519"];
+
 /** The address of each fake host, for the fake sessions. */
 const addresses = new Map<string, string>();
 
@@ -178,31 +181,34 @@ export function fakeHosts(storage?: Storage): HostsClient {
 
   /**
    * What importing `entry` would do, as the backend says: a saved host with
-   * its name, or at its address, port and user, already has it.
+   * its name, or at its address whatever its user or port, already has it.
    */
   const configState = (entry: (typeof CONFIG)[number]): SshConfigState => {
     if (entry.problem !== undefined) return { kind: "problem", reason: entry.problem };
-    const same = hosts.find(
-      (h) =>
-        h.label === entry.label ||
-        (h.address.toLowerCase() === entry.address.toLowerCase() &&
-          (h.settings.port ?? 22) === entry.port &&
-          (h.settings.user ?? null) === entry.user),
-    );
+    const same =
+      hosts.find((h) => h.label === entry.label) ??
+      hosts.find((h) => h.address.toLowerCase() === entry.address.toLowerCase());
     return same ? { kind: "added", label: same.label } : { kind: "new" };
   };
   const configPreview = (token: number): SshConfigPreview => ({
     token,
     total: CONFIG.length,
-    hosts: CONFIG.map((entry) => ({
-      alias: entry.label,
-      user: entry.user,
-      address: entry.address,
-      port: entry.port,
-      identityFile: entry.identityFiles[0] ?? null,
-      moreIdentityFiles: Math.max(entry.identityFiles.length - 1, 0),
-      state: configState(entry),
-    })),
+    // As ssh -G resolves them: the local user and OpenSSH's default keys
+    // when the config names none.
+    hosts: CONFIG.map((entry) => {
+      // An alias ssh -G refused resolved nothing.
+      const read = entry.problem === undefined;
+      const keys = entry.identityFiles.length > 0 || !read ? entry.identityFiles : DEFAULT_KEYS;
+      return {
+        alias: entry.label,
+        user: read ? (entry.user ?? ME) : entry.user,
+        address: entry.address,
+        port: entry.port,
+        identityFile: keys[0] ?? null,
+        moreIdentityFiles: Math.max(keys.length - 1, 0),
+        state: configState(entry),
+      };
+    }),
   });
   const saveHost = (input: HostInput, prependNew: boolean) => {
     const existing = input.id ? hosts.find((h) => h.id === input.id) : undefined;

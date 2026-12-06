@@ -1248,12 +1248,50 @@ pub struct ConfigHost {
     /// The folder the other client kept it in, outermost first: it becomes
     /// groups inside the import's group.
     pub folder: Vec<String>,
+    /// What the config resolved, for showing. [`Self::user`] and
+    /// [`Self::identity_files`] leave out what equals a default, so the
+    /// saved host inherits it; this keeps it.
+    pub resolved: Resolved,
+}
+
+/// The `User` and `IdentityFile` list a config resolved for a host, defaults
+/// included: the local user when it names none, and the keys OpenSSH tries
+/// when it names none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resolved {
+    pub user: Option<String>,
+    pub identity_files: Vec<std::path::PathBuf>,
+}
+
+/// A source's hosts, with how many it names in all: a source that lists
+/// only the first ones counts the rest here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigListing {
+    pub hosts: Vec<ConfigHost>,
+    pub total: usize,
 }
 
 /// Reads the hosts another client keeps: an OpenSSH config, or a file
 /// another SSH client wrote.
 pub trait SshConfigSource: Send + Sync + 'static {
     fn hosts(&self) -> BoxFuture<'_, Result<Vec<ConfigHost>, std::io::Error>>;
+
+    /// The hosts, read by `deadline`, and how many the source names in all.
+    /// A source that reads only files it was given ignores the deadline and
+    /// lists every host.
+    fn listing(
+        &self,
+        deadline: std::time::Instant,
+    ) -> BoxFuture<'_, Result<ConfigListing, std::io::Error>> {
+        let _ = deadline;
+        Box::pin(async move {
+            let hosts = self.hosts().await?;
+            Ok(ConfigListing {
+                total: hosts.len(),
+                hosts,
+            })
+        })
+    }
 
     /// The group its hosts go into.
     #[expect(

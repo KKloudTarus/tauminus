@@ -89,11 +89,12 @@ export class FramePage {
     await this.importListedSshConfig();
   }
   /**
-   * In Add host's Import from SSH config, imports every alias not added
-   * yet, and waits for the dialog to close.
+   * In Add host's Import from SSH config, reads ~/.ssh/config, imports
+   * every alias not added yet, and waits for the dialog to close.
    */
   async importListedSshConfig(): Promise<void> {
     const dialog = this.addHostDialog;
+    await dialog.getByRole("button", { name: "Read ~/.ssh/config", exact: true }).click();
     const list = dialog.getByRole("list", { name: "Hosts in ~/.ssh/config" });
     await expect(list).toBeVisible();
     const open = list.getByRole("checkbox").and(this.page.locator(':not([aria-disabled="true"])'));

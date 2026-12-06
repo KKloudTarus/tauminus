@@ -9,6 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use specta::Type;
@@ -23,14 +24,29 @@ use crate::ipc::{CommandError, ErrorCode};
 /// The longest alias, user or address shown, and the longest path or reason.
 const MAX_NAME: usize = 255;
 const MAX_TEXT: usize = 512;
+/// A whole reading, from the first file read to the list shown (ADR 0005):
+/// past it the reading fails and another may start.
+const READ_LIMIT: Duration = Duration::from_secs(30);
+/// What is kept of it for marking the aliases against the saved hosts: the
+/// files and `ssh -G` runs get the rest.
+const MARK_TIME: Duration = Duration::from_secs(2);
 
 /// The reading of `~/.ssh/config` the user last saw.
 #[derive(Default)]
 pub(crate) struct ConfigImport {
     next: AtomicU32,
-    pending: Mutex<Option<(u32, Arc<Vec<ConfigHost>>)>>,
+    pending: Mutex<Option<Pending>>,
     /// One reading at a time: each runs `ssh -G` for every alias.
     reading: AtomicBool,
+}
+
+/// The reading shown last, which an import must name by its token.
+struct Pending {
+    token: u32,
+    /// The aliases listed.
+    entries: Arc<Vec<ConfigHost>>,
+    /// How many aliases the config names, listed or not.
+    total: usize,
 }
 
 /// Clears [`ConfigImport::reading`] however the reading ends.
@@ -47,12 +63,13 @@ impl Drop for Reading<'_> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SshConfigHost {
     pub(crate) alias: String,
+    /// The user it resolves to: the local one when the config names none.
     pub(crate) user: Option<String>,
     /// `HostName`, or the alias when none is set.
     pub(crate) address: String,
     pub(crate) port: u16,
-    /// The first `IdentityFile` the config names; none when OpenSSH's own
-    /// defaults apply.
+    /// The first `IdentityFile` it resolves to, OpenSSH's default keys when
+    /// the config names none.
     pub(crate) identity_file: Option<String>,
     /// How many more it names.
     pub(crate) more_identity_files: u32,
@@ -134,21 +151,41 @@ pub(crate) async fn preview(
         ));
     }
     let _reading = Reading(&import.reading);
-    let entries = source
-        .hosts()
+    let started = Instant::now();
+    let reading = async {
+        let listing = source
+            .listing(started + READ_LIMIT.saturating_sub(MARK_TIME))
+            .await
+            .map_err(|error| HostBookError::Config {
+                what: source.what().to_owned(),
+                error,
+            })?;
+        let entries = Arc::new(listing.hosts);
+        let token = import.next.fetch_add(1, Ordering::Relaxed);
+        let shown = shown(token, book, &entries, listing.total).await;
+        *import
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Pending {
+            token,
+            entries,
+            total: listing.total,
+        });
+        Ok::<_, CommandError>(shown)
+    };
+    // Whatever holds the reading, the busy mark goes with the limit.
+    tokio::time::timeout(READ_LIMIT, reading)
         .await
-        .map_err(|error| HostBookError::Config {
-            what: source.what().to_owned(),
-            error,
-        })?;
-    let entries = Arc::new(entries);
-    let token = import.next.fetch_add(1, Ordering::Relaxed);
-    let shown = shown(token, book, &entries).await;
-    *import
-        .pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((token, entries));
-    Ok(shown)
+        .map_err(|_| {
+            CommandError::new(
+                ErrorCode::TimedOut,
+                format!(
+                    "reading {} took longer than {} s",
+                    source.what(),
+                    READ_LIMIT.as_secs()
+                ),
+            )
+        })?
 }
 
 pub(crate) async fn import_chosen(
@@ -163,13 +200,13 @@ pub(crate) async fn import_chosen(
             format!("at most {MAX_HOSTS} hosts are imported at once"),
         ));
     }
-    let entries = import
+    let (entries, total) = import
         .pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .filter(|(shown, _)| *shown == token)
-        .map(|(_, entries)| Arc::clone(entries))
+        .filter(|pending| pending.token == token)
+        .map(|pending| (Arc::clone(&pending.entries), pending.total))
         .ok_or_else(|| {
             CommandError::new(
                 ErrorCode::NotFound,
@@ -200,29 +237,43 @@ pub(crate) async fn import_chosen(
         .map_err(CommandError::from)?;
     Ok(SshConfigImported {
         result: import_result(report, &inventory),
-        preview: self::shown(token, book, &entries).await,
+        preview: self::shown(token, book, &entries, total).await,
     })
 }
 
 /// The first [`MAX_HOSTS`] of `entries`, each with what importing it would
-/// do now.
-async fn shown(token: u32, book: &HostBook, entries: &[ConfigHost]) -> SshConfigPreview {
+/// do now, of `total` the config names.
+async fn shown(
+    token: u32,
+    book: &HostBook,
+    entries: &[ConfigHost],
+    total: usize,
+) -> SshConfigPreview {
     let listed = &entries[..entries.len().min(MAX_HOSTS)];
     let states = book.config_states(listed).await;
     let hosts = listed
         .iter()
         .zip(states)
-        .map(|(entry, state)| SshConfigHost {
+        .map(|(entry, state)| {
+            // As resolved, defaults included; a source that keeps no
+            // resolved values shows what it would save.
+            let user = entry.resolved.user.as_ref().or(entry.user.as_ref());
+            let keys = if entry.resolved.identity_files.is_empty() {
+                &entry.identity_files
+            } else {
+                &entry.resolved.identity_files
+            };
+            (entry, state, user, keys)
+        })
+        .map(|(entry, state, user, keys)| SshConfigHost {
             alias: printable(&entry.alias, MAX_NAME),
-            user: entry.user.as_deref().map(|u| printable(u, MAX_NAME)),
+            user: user.map(|u| printable(u, MAX_NAME)),
             address: printable(&entry.hostname, MAX_NAME),
             port: entry.port.unwrap_or(22),
-            identity_file: entry
-                .identity_files
+            identity_file: keys
                 .first()
                 .map(|path| printable(&path.to_string_lossy(), MAX_TEXT)),
-            more_identity_files: u32::try_from(entry.identity_files.len().saturating_sub(1))
-                .unwrap_or(u32::MAX),
+            more_identity_files: u32::try_from(keys.len().saturating_sub(1)).unwrap_or(u32::MAX),
             state: match state {
                 ConfigState::New => SshConfigState::New,
                 ConfigState::Added(label) => SshConfigState::Added { label },
@@ -235,7 +286,7 @@ async fn shown(token: u32, book: &HostBook, entries: &[ConfigHost]) -> SshConfig
     SshConfigPreview {
         token,
         hosts,
-        total: u32::try_from(entries.len()).unwrap_or(u32::MAX),
+        total: u32::try_from(total.max(entries.len())).unwrap_or(u32::MAX),
     }
 }
 

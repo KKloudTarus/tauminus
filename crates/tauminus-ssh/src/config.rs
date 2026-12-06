@@ -20,7 +20,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauminus_app::ports::{BoxFuture, ConfigHost, SshConfigSource};
+use tauminus_app::ports::{BoxFuture, ConfigHost, ConfigListing, Resolved, SshConfigSource};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
@@ -28,8 +28,9 @@ use tokio::sync::Semaphore;
 const PARALLEL: usize = 8;
 /// One `ssh -G` should take milliseconds; a `Match exec` that hangs is cut off.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
-/// The whole import: after this, aliases not resolved yet use the built-in
-/// resolver. 1000 aliases at 8 in parallel would otherwise take up to 625 s.
+/// The whole reading, files and `ssh -G` runs together, when the caller sets
+/// no deadline of its own: past it, aliases not resolved yet are reported.
+/// 10 000 aliases at 8 in parallel could otherwise take hours.
 const IMPORT_DEADLINE: Duration = Duration::from_secs(30);
 /// `IdentityFile` values OpenSSH uses, and `ssh -G` prints, when none is
 /// configured.
@@ -82,22 +83,45 @@ impl OpenSshConfig {
     /// How many hosts the config names, reading files only.
     pub async fn alias_count(&self) -> usize {
         let (file, home) = (self.file.clone(), self.home.clone());
-        tokio::task::spawn_blocking(move || parse::aliases(&parse::read(&file, &home)).len())
+        tokio::task::spawn_blocking(move || parse::named(&parse::read(&file, &home)).1)
             .await
             .unwrap_or(0)
     }
 
     async fn read(&self) -> std::io::Result<Vec<ConfigHost>> {
+        Ok(self
+            .read_by(std::time::Instant::now() + IMPORT_DEADLINE)
+            .await?
+            .hosts)
+    }
+
+    /// Reads the config and the files it includes, then resolves its first
+    /// [`parse::MAX_ALIASES`] aliases, all by `deadline`. Files still being
+    /// read then fail the reading; an alias `ssh -G` has not answered for by
+    /// then is reported with that problem.
+    async fn read_by(&self, deadline: std::time::Instant) -> std::io::Result<ConfigListing> {
+        let deadline = tokio::time::Instant::from_std(deadline);
         let (file, home) = (self.file.clone(), self.home.clone());
-        let lines = tokio::task::spawn_blocking(move || parse::read(&file, &home))
+        // A file on a slow mount can hold the blocking read: past the
+        // deadline it is left to finish, bounded by the read's budget, and
+        // its answer is dropped.
+        let reading = tokio::task::spawn_blocking(move || parse::read(&file, &home));
+        let lines = tokio::time::timeout_at(deadline, reading)
             .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the config and the files it includes took longer to read than the import allows",
+                )
+            })?
             .map_err(std::io::Error::other)?;
-        let aliases = parse::aliases(&lines);
+        let (aliases, total) = parse::named(&lines);
         let Some(ssh) = &self.ssh else {
-            return Ok(aliases
+            let hosts = aliases
                 .iter()
                 .map(|alias| self.tidy(parse::resolve(&lines, alias)))
-                .collect());
+                .collect();
+            return Ok(ConfigListing { hosts, total });
         };
         let permits = Arc::new(Semaphore::new(PARALLEL));
         let mut tasks = tokio::task::JoinSet::new();
@@ -137,10 +161,7 @@ impl OpenSshConfig {
                 }
             }
         };
-        if tokio::time::timeout(IMPORT_DEADLINE, collect)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout_at(deadline, collect).await.is_err() {
             tracing::warn!("ssh -G took longer than the import allows");
         }
         // Dropping the set kills what still runs.
@@ -150,20 +171,35 @@ impl OpenSshConfig {
         let hosts = hosts.into_iter().zip(&aliases).map(|(host, alias)| {
             host.unwrap_or_else(|| ConfigHost {
                 alias: alias.clone(),
-                problem: Some(format!(
-                    "ssh -G did not answer within {} s",
-                    IMPORT_DEADLINE.as_secs()
-                )),
+                problem: Some("ssh -G did not answer in the time the import allows".to_owned()),
                 ..ConfigHost::default()
             })
         });
-        Ok(hosts.map(|h| self.tidy(h)).collect())
+        Ok(ConfigListing {
+            hosts: hosts.map(|h| self.tidy(h)).collect(),
+            total,
+        })
     }
 
     /// Drops what equals the default, so the saved host inherits it: the
     /// local user, port 22, and the default key list `ssh -G` prints when no
-    /// `IdentityFile` is set.
+    /// `IdentityFile` is set. [`ConfigHost::resolved`] keeps the user and
+    /// keys as resolved, for showing: the local user when the config names
+    /// none, and OpenSSH's default keys when it names none.
     fn tidy(&self, mut host: ConfigHost) -> ConfigHost {
+        if host.problem.is_none() {
+            host.resolved = Resolved {
+                user: Some(host.user.clone().unwrap_or_else(|| self.local_user.clone())),
+                identity_files: if host.identity_files.is_empty() {
+                    DEFAULT_IDENTITIES
+                        .iter()
+                        .map(|name| PathBuf::from(format!("~/.ssh/{name}")))
+                        .collect()
+                } else {
+                    host.identity_files.clone()
+                },
+            };
+        }
         if host.user.as_deref() == Some(self.local_user.as_str()) {
             host.user = None;
         }
@@ -182,6 +218,13 @@ impl OpenSshConfig {
 impl SshConfigSource for OpenSshConfig {
     fn hosts(&self) -> BoxFuture<'_, Result<Vec<ConfigHost>, std::io::Error>> {
         Box::pin(self.read())
+    }
+
+    fn listing(
+        &self,
+        deadline: std::time::Instant,
+    ) -> BoxFuture<'_, Result<ConfigListing, std::io::Error>> {
+        Box::pin(self.read_by(deadline))
     }
 }
 

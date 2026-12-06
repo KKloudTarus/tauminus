@@ -46,9 +46,13 @@ type FileOutcome =
 export function useFileOrCloudImport({
   shell,
   onClose,
+  onImported,
 }: {
   shell: AppShell;
+  /** Done. */
   onClose: () => void;
+  /** Leaves the dialog after a cloud import was saved. */
+  onImported: () => void;
 }): ModeView {
   const store = shell.hosts;
   const providerId = useId();
@@ -124,7 +128,10 @@ export function useFileOrCloudImport({
     store
       .cloudImport(preview.token, chosen.label)
       .then(() => {
-        if (alive.current) onClose();
+        if (!alive.current) return;
+        // Its token is spent: a dialog kept open for a draft lists again.
+        changed();
+        onImported();
       })
       .catch((failure: unknown) => setCloudError(messageOf(failure)))
       .finally(() => setBusy(undefined));
@@ -313,7 +320,8 @@ export function useFileOrCloudImport({
       Done
     </Button>
   );
-  return { body, footer };
+  // Listing only reads; a file or cloud import saves.
+  return { body, footer, saving: busy !== undefined && busy !== "Listing…" };
 }
 
 function Listed({ title, items, more }: { title: string; items: string[]; more: number }) {

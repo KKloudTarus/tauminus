@@ -1337,6 +1337,7 @@ async fn a_config_preview_marks_what_an_import_would_skip_and_saves_nothing() {
         reached("db-root", "root", "db.internal", 22),
         reached("db-2222", "vinh", "db.internal", 2222),
         jumped,
+        reached("web", "vinh", "web.internal", 22),
         refused,
         entry("bad", "bad host"),
     ];
@@ -1345,22 +1346,24 @@ async fn a_config_preview_marks_what_an_import_would_skip_and_saves_nothing() {
 
     assert_eq!(
         [
-            // The same user, address and port: the host saved as db.
+            // At the address of the host saved as db, in any case.
             ConfigState::Added("db".into()),
             // The name is taken.
             ConfigState::Added("db".into()),
-            // Another user, another port, or another way there: new.
-            ConfigState::New,
-            ConfigState::New,
+            // At db's address as another user, on another port, or through
+            // a jump host: the address is what counts (spec 4.4-R2).
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db".into()),
             ConfigState::New,
             ConfigState::Problem("ssh -G failed".into()),
         ],
-        states[..6]
+        states[..7]
     );
     assert!(
-        matches!(&states[6], ConfigState::Problem(reason) if reason.contains("bad host")),
+        matches!(&states[7], ConfigState::Problem(reason) if reason.contains("bad host")),
         "{:?}",
-        states[6]
+        states[7]
     );
     let saved = store.saved.lock().unwrap().clone().unwrap();
     assert_eq!(saved.hosts().count(), 1, "a preview saves nothing");
@@ -1368,40 +1371,70 @@ async fn a_config_preview_marks_what_an_import_would_skip_and_saves_nothing() {
 }
 
 #[tokio::test]
-async fn an_import_skips_a_host_saved_before_that_connects_the_same_way() {
+async fn a_config_import_skips_an_alias_at_an_address_saved_before() {
     let (_, book) = book().await;
     let db = saved(&book, "db", "db.internal", "vinh", None);
     book.edit(|i| i.put_host(db)).await.unwrap();
-    let config = Config(vec![
+    let entries = vec![
         reached("db-alias", "vinh", "db.internal", 22),
-        reached("db-root", "root", "db.internal", 22),
-        // Two aliases alike in one config are both kept.
+        reached("db-root", "root", "DB.internal", 2222),
+        // Two aliases at one address in one config are both kept.
         reached("pair-a", "vinh", "pair.internal", 22),
-        reached("pair-b", "vinh", "pair.internal", 22),
-    ]);
+        reached("pair-b", "root", "pair.internal", 22),
+    ];
 
-    let (report, inventory) = book.import(&config).await.unwrap();
+    let (report, inventory) = book
+        .import_entries(IMPORT_GROUP, entries.clone())
+        .await
+        .unwrap();
 
     let added: Vec<_> = report
         .added
         .iter()
         .map(|id| inventory.host(id).unwrap().label.as_str())
         .collect();
-    assert_eq!(added, ["db-root", "pair-a", "pair-b"]);
+    assert_eq!(added, ["pair-a", "pair-b"]);
     assert_eq!(
         report.skipped,
-        [("db-alias".to_owned(), "already added as db".to_owned())]
+        [
+            ("db-alias".to_owned(), "already added as db".to_owned()),
+            ("db-root".to_owned(), "already added as db".to_owned()),
+        ]
     );
     // What the import skipped, a preview now marks; the rest is saved.
-    let entries = config.0.clone();
     let states = book.config_states(&entries).await;
     assert_eq!(
         states,
         [
             ConfigState::Added("db".into()),
-            ConfigState::Added("db-root".into()),
+            ConfigState::Added("db".into()),
             ConfigState::Added("pair-a".into()),
             ConfigState::Added("pair-b".into()),
         ]
+    );
+}
+
+#[tokio::test]
+async fn another_clients_import_skips_only_a_name_saved_before() {
+    let (_, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", None);
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    // The same endpoint under another name, with its own key: kept, as
+    // imports from other clients always kept it (ADR 0029).
+    let mut keyed = reached("db-deploy", "vinh", "db.internal", 22);
+    keyed.identity_files = vec!["/keys/deploy".into()];
+    let putty = Putty(vec![keyed, reached("db", "root", "elsewhere.internal", 22)]);
+
+    let (report, inventory) = book.import(&putty).await.unwrap();
+
+    let added: Vec<_> = report
+        .added
+        .iter()
+        .map(|id| inventory.host(id).unwrap().label.as_str())
+        .collect();
+    assert_eq!(added, ["db-deploy"]);
+    assert_eq!(
+        report.skipped,
+        [("db".to_owned(), "already saved".to_owned())]
     );
 }

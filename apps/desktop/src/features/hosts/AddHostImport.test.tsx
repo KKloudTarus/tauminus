@@ -96,11 +96,26 @@ const tabs = () => page.getByRole("tablist", { name: "Add host mode" });
 const row = (target: string) =>
   page.getByRole("listitem").filter({ hasText: target }).getByRole("checkbox");
 const importButton = () => page.getByRole("button", { name: /^Import selected/ });
+const readButton = () => page.getByRole("button", { name: "Read ~/.ssh/config" });
+/** Reads ~/.ssh/config, as its button asks, and waits for the list. */
+async function readConfig(): Promise<void> {
+  await readButton().click();
+  await expect.element(page.getByRole("list", { name: "Hosts in ~/.ssh/config" })).toBeVisible();
+}
+/** A client whose `sshConfigPreview` calls are counted in `reads`. */
+const countingReads = (reads: number[]) => (client: HostsClient) => ({
+  ...client,
+  sshConfigPreview: () => {
+    reads.push(1);
+    return client.sshConfigPreview();
+  },
+});
 const savedHosts = (made: Setup) => made.app.hosts.getSnapshot().view.hosts;
 
 describe("Add host modes", () => {
   it("offers Create connection and the imports on Connection, and keeps each mode's entries", async () => {
-    const made = await setup();
+    const reads: number[] = [];
+    const made = await setup({ wrap: countingReads(reads) });
     await open(made);
     await expect.element(tab("Create connection")).toHaveAttribute("aria-selected", "true");
     await page.getByRole("textbox", { name: "Quick connect" }).fill("vinh@build.internal");
@@ -109,7 +124,12 @@ describe("Add host modes", () => {
     await userEvent.keyboard("{ArrowRight}");
     await expect.element(tab("Import from SSH config")).toHaveAttribute("aria-selected", "true");
     await expect.element(tab("Import from SSH config")).toHaveFocus();
-    await expect.element(row("prompt → alice@prompt.test:22")).toBeVisible();
+    // Passing through runs nothing: ssh -G waits for the Read button, below
+    // the warning that it runs Match exec lines.
+    await expect.element(readButton()).toHaveAccessibleDescription(/Match exec lines/);
+    await expect
+      .element(page.getByRole("list", { name: "Hosts in ~/.ssh/config" }))
+      .not.toBeInTheDocument();
     await userEvent.keyboard("{End}");
     await expect.element(tab("File or cloud")).toHaveAttribute("aria-selected", "true");
     await expect.element(page.getByRole("button", { name: "List" })).toBeVisible();
@@ -118,6 +138,7 @@ describe("Add host modes", () => {
       .element(page.getByRole("textbox", { name: "Quick connect" }))
       .toHaveValue("vinh@build.internal");
     await expect.element(page.getByRole("tabpanel")).toBeVisible();
+    expect(reads).toEqual([]);
   });
 
   it("hides the switch when a try failed", async () => {
@@ -153,25 +174,31 @@ describe("Add host modes", () => {
 });
 
 describe("Import from SSH config", () => {
-  it("reads the list when it opens in Strict Mode, which mounts it twice", async () => {
-    const made = await setup();
+  it("reads the list once, when asked, in Strict Mode, which mounts it twice", async () => {
+    const reads: number[] = [];
+    const made = await setup({ wrap: countingReads(reads) });
     await render(
       <StrictMode>
         <AddHostDialog shell={made.app} identities={[]} mode="sshConfig" onClose={() => {}} />
       </StrictMode>,
     );
+    await expect.element(readButton()).toBeVisible();
+    expect(reads).toEqual([]);
+    await readConfig();
     await expect.element(row("prompt → alice@prompt.test:22")).toBeVisible();
+    expect(reads).toEqual([1]);
   });
 
   it("lists each alias with user@host:port and IdentityFile, and an added one disabled", async () => {
     const made = await setup({
       saved: [
-        // At kbd's address, port and user, under another name.
-        { label: "keyboard", address: "KBD.test", tags: [], settings: { user: "bob" } },
+        // At kbd's address, under another name and as another user.
+        { label: "keyboard", address: "KBD.test", tags: [], settings: { user: "carol" } },
         { label: "changed", address: "elsewhere.test", tags: [], settings: {} },
       ],
     });
     await open(made, { mode: "sshConfig" });
+    await readConfig();
     await expect.element(page.getByText("4 hosts in ~/.ssh/config on This computer")).toBeVisible();
     await expect.element(row("prompt → alice@prompt.test:22")).not.toBeDisabled();
     await expect
@@ -184,7 +211,16 @@ describe("Import from SSH config", () => {
     await expect.element(kbd).toHaveAttribute("aria-disabled", "true");
     await expect.element(kbd).toHaveAccessibleDescription("Already added as keyboard");
     await expect.element(page.getByText("Already added as keyboard")).toBeVisible();
-    const changed = row("changed → changed.test:22");
+    // Its user and keys are the defaults, shown as ssh -G resolved them.
+    const changed = row("changed → me@changed.test:22");
+    await expect
+      .element(
+        page
+          .getByRole("listitem")
+          .filter({ hasText: "changed → me@changed.test:22" })
+          .getByText("IdentityFile ~/.ssh/id_rsa and 2 more", { exact: true }),
+      )
+      .toBeVisible();
     await expect.element(changed).toHaveAttribute("aria-disabled", "true");
     await expect.element(changed).toHaveAccessibleDescription("Already added");
     const legacy = row("legacy → root@legacy.test:22");
@@ -207,10 +243,11 @@ describe("Import from SSH config", () => {
   it("imports 3 hosts without connecting, and says to connect to run preflight", async () => {
     const made = await setup();
     await open(made, { mode: "sshConfig" });
+    await readConfig();
     for (const target of [
       "prompt → alice@prompt.test:22",
       "kbd → bob@kbd.test:22",
-      "changed → changed.test:22",
+      "changed → me@changed.test:22",
     ]) {
       // oxlint-disable-next-line no-await-in-loop -- one row after another
       await row(target).click();
@@ -235,6 +272,7 @@ describe("Import from SSH config", () => {
   it("reports a partial import with each skip and why, and never as a full success", async () => {
     const made = await setup();
     await open(made, { mode: "sshConfig" });
+    await readConfig();
     await row("prompt → alice@prompt.test:22").click();
     await row("kbd → bob@kbd.test:22").click();
     // Another window saves a host named prompt after the list was read.
@@ -277,11 +315,148 @@ describe("Import from SSH config", () => {
       }),
     });
     await open(made, { mode: "sshConfig" });
+    await readButton().click();
     await expect.element(page.getByText("Could not read ~/.ssh/config")).toBeVisible();
     await expect.element(page.getByText(/line 3: Bad Match/)).toBeVisible();
     fails = false;
     await page.getByRole("button", { name: "Read again" }).click();
     await expect.element(row("prompt → alice@prompt.test:22")).toBeVisible();
+  });
+});
+
+/** A client whose SSH config import waits until `release` is called. */
+const gated = (release: { go?: () => void }) => (client: HostsClient) => ({
+  ...client,
+  importSshConfig: async (token: number, chosen: readonly number[]) => {
+    await new Promise<void>((resolve) => {
+      release.go = resolve;
+    });
+    return client.importSshConfig(token, chosen);
+  },
+});
+
+/** `n` skips, `h1: reason 1` on. */
+const skips = (n: number) =>
+  Array.from({ length: n }, (_, at) => ({ alias: `h${at + 1}`, reason: `reason ${at + 1}` }));
+
+describe("An import under way", () => {
+  it("keeps the dialog on its mode until the import ends", async () => {
+    const release: { go?: () => void } = {};
+    const made = await setup({ wrap: gated(release) });
+    await open(made, { mode: "sshConfig" });
+    await readConfig();
+    await row("kbd → bob@kbd.test:22").click();
+    await importButton().click();
+    await expect.poll(() => release.go).toBeDefined();
+    // Neither a click nor the arrows leave it while it saves.
+    await expect.element(tab("Create connection")).toHaveAttribute("aria-disabled", "true");
+    await tab("Create connection").click({ force: true });
+    await tab("Import from SSH config").click({ force: true });
+    await userEvent.keyboard("{Home}");
+    await expect.element(tab("Import from SSH config")).toHaveAttribute("aria-selected", "true");
+    await expect
+      .element(page.getByRole("textbox", { name: "Quick connect" }))
+      .not.toBeInTheDocument();
+    release.go?.();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    expect(made.toasts).toEqual(["Imported 1 host. Connect to run preflight."]);
+  });
+
+  it("keeps the dialog on File or cloud while a cloud import saves", async () => {
+    const release: { go?: () => void } = {};
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        cloudImport: async (token) => {
+          await new Promise<void>((resolve) => {
+            release.go = resolve;
+          });
+          return client.cloudImport(token);
+        },
+      }),
+    });
+    await open(made, { mode: "fileOrCloud" });
+    await page.getByRole("button", { name: "List" }).click();
+    await page.getByRole("button", { name: "Import", exact: true }).click();
+    await expect.poll(() => release.go).toBeDefined();
+    await expect.element(tab("Create connection")).toHaveAttribute("aria-disabled", "true");
+    await tab("Import from SSH config").click({ force: true });
+    await expect.element(tab("File or cloud")).toHaveAttribute("aria-selected", "true");
+    release.go?.();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+  });
+
+  it("asks before an import that saved drops a draft in Create connection", async () => {
+    const made = await setup();
+    await open(made);
+    await page.getByRole("textbox", { name: "Quick connect" }).fill("vinh@build.internal");
+    await tab("Import from SSH config").click();
+    await readConfig();
+    await row("kbd → bob@kbd.test:22").click();
+    await importButton().click();
+    await expect.element(page.getByText("Discard unsaved input?")).toBeVisible();
+    expect(made.toasts).toEqual(["Imported 1 host. Connect to run preflight."]);
+    expect(made.closed).toEqual([]);
+    // Keep editing goes back to the list as it is now, and the draft stays.
+    await page.getByRole("button", { name: "Keep editing" }).click();
+    await expect.element(row("kbd → bob@kbd.test:22")).toHaveAttribute("aria-disabled", "true");
+    await tab("Create connection").click();
+    await expect
+      .element(page.getByRole("textbox", { name: "Quick connect" }))
+      .toHaveValue("vinh@build.internal");
+    expect(made.closed).toEqual([]);
+  });
+
+  it("asks before a cloud import drops a draft, and closes on Discard", async () => {
+    const made = await setup();
+    await open(made);
+    await page.getByRole("textbox", { name: "Quick connect" }).fill("vinh@build.internal");
+    await tab("File or cloud").click();
+    await page.getByRole("button", { name: "List" }).click();
+    await expect.element(page.getByText("web-1 203.0.113.7 (nyc3)")).toBeVisible();
+    await page.getByRole("button", { name: "Import", exact: true }).click();
+    await expect.element(page.getByText("Discard unsaved input?")).toBeVisible();
+    expect(made.closed).toEqual([]);
+    await page.getByRole("button", { name: "Discard" }).click();
+    expect(made.closed).toEqual(["closed"]);
+    expect(
+      savedHosts(made)
+        .map((h) => h.label)
+        .toSorted(),
+    ).toEqual(["db-1", "web-1"]);
+  });
+
+  it("lets every skip it was told of be read, the ones past ten behind a disclosure", async () => {
+    let told = { listed: 12, count: 12 };
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        importSshConfig: async (token, chosen) => {
+          const done = await client.importSshConfig(token, chosen);
+          return {
+            ...done,
+            result: { ...done.result, skipped: skips(told.listed), skippedCount: told.count },
+          };
+        },
+      }),
+    });
+    await open(made, { mode: "sshConfig" });
+    await readConfig();
+    await row("kbd → bob@kbd.test:22").click();
+    await importButton().click();
+    const report = page.getByRole("alert");
+    const listed = report.getByRole("list", { name: "Skipped hosts" }).getByRole("listitem");
+    await expect.poll(() => listed.elements()).toHaveLength(10);
+    const more = report.getByText("2 more skipped", { exact: true });
+    await more.click();
+    await expect.element(report.getByText("h11: reason 11")).toBeVisible();
+    await expect.element(report.getByText("h12: reason 12")).toBeVisible();
+    await expect.element(report.getByText(/not listed/)).not.toBeInTheDocument();
+    // Past the 50 the backend lists, the rest are counted.
+    told = { listed: 50, count: 55 };
+    await row("prompt → alice@prompt.test:22").click();
+    await importButton().click();
+    await expect.element(report.getByText("5 more skipped, not listed")).toBeVisible();
   });
 });
 

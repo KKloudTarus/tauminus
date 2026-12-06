@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Add host's Import from SSH config mode (spec 4.4-R2): the aliases of
-// `~/.ssh/config`, read once with `ssh -G`, each with what importing it
-// would do. The user chooses some; the import saves them without
-// connecting (spec 20-R5), from the reading the user saw.
+// `~/.ssh/config`, read with `ssh -G` once the user asks, each with what
+// importing it would do. The user chooses some; the import saves them
+// without connecting (spec 20-R5), from the reading the user saw.
 
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
@@ -24,37 +24,45 @@ import {
 } from "./add-host.ts";
 import { messageOf } from "./hosts-store.ts";
 
-/** Skips an import lists by name; the rest are counted. */
+/** Skips a report shows at once; the rest it lists behind a disclosure. */
 const LISTED_SKIPS = 10;
 
 /** What the mode shows: its body and its footer's buttons. */
 export interface ModeView {
   body: ReactNode;
   footer: ReactNode;
+  /** An import is saving: the dialog stays on this mode until it ends. */
+  saving: boolean;
 }
 
-/** Absent while the config is being read. */
-type Reading = { kind: "read"; preview: SshConfigPreview } | { kind: "failed"; message: string };
+/** Absent until the user asks for the config to be read. */
+type Reading =
+  | { kind: "reading" }
+  | { kind: "read"; preview: SshConfigPreview }
+  | { kind: "failed"; message: string };
 
 /**
- * The mode's state and view. It reads the config the first time the mode
- * shows, and keeps the reading and the choice while another mode shows.
+ * The mode's state and view. It reads the config only when the user asks,
+ * after the warning about `Match exec` shows, and keeps the reading and the
+ * choice while another mode shows.
  */
 export function useSshConfigImport({
   shell,
-  shown,
   onClose,
+  onImported,
 }: {
   shell: AppShell;
-  /** Whether this mode is the one shown. */
-  shown: boolean;
+  /** Cancel. */
   onClose: () => void;
+  /** Leaves the dialog after an import that saved every chosen host. */
+  onImported: () => void;
 }): ModeView {
   const [reading, setReading] = useState<Reading>();
   const [chosen, setChosen] = useState<ReadonlySet<number>>(new Set());
   const [importing, setImporting] = useState(false);
   const [report, setReport] = useState<{ result: ImportResult; chosen: number }>();
   const rowId = useId();
+  const warningId = useId();
   // The reading asked last: an answer to an earlier one changes nothing.
   const asked = useRef(0);
   // Whether the dialog is still open: an answer that comes after it closed
@@ -68,26 +76,18 @@ export function useSshConfigImport({
     };
   }, []);
 
-  const start = useCallback(() => {
+  // `ssh -G` runs the config's Match exec lines: it runs only from here,
+  // which the Read button calls, never as the mode shows.
+  const read = () => {
     const mine = ++asked.current;
+    setReading({ kind: "reading" });
+    setChosen(new Set());
+    setReport(undefined);
     shell.hosts.sshConfigPreview().then(
       (preview) => mine === asked.current && setReading({ kind: "read", preview }),
       (error: unknown) =>
         mine === asked.current && setReading({ kind: "failed", message: messageOf(error) }),
     );
-  }, [shell]);
-  // Read the first time the mode shows, and not again until asked.
-  const started = useRef(false);
-  useEffect(() => {
-    if (!shown || started.current) return;
-    started.current = true;
-    start();
-  }, [shown, start]);
-  const readAgain = () => {
-    setReading(undefined);
-    setChosen(new Set());
-    setReport(undefined);
-    start();
   };
 
   const preview = reading?.kind === "read" ? reading.preview : undefined;
@@ -102,14 +102,15 @@ export function useSshConfigImport({
     try {
       const done = await shell.hosts.importSshConfig(preview.token, picked);
       if (!alive.current || mine !== asked.current) return;
+      // The list as it is now, which a dialog kept open for a draft shows.
+      setReading({ kind: "read", preview: done.preview });
+      setChosen(new Set());
       if (done.result.skippedCount === 0) {
         shell.toast(importedMessage(done.result.added));
-        onClose();
+        onImported();
         return;
       }
       // Some were not saved: the dialog stays and says which, and why.
-      setReading({ kind: "read", preview: done.preview });
-      setChosen(new Set());
       setReport({ result: done.result, chosen: picked.length });
     } catch (error) {
       if (mine === asked.current) setReading({ kind: "failed", message: messageOf(error) });
@@ -128,12 +129,17 @@ export function useSshConfigImport({
 
   const body = (
     <div>
-      <p className="m-0 text-xs text-muted">
+      <p id={warningId} className="m-0 text-xs text-muted">
         Each alias is read with <code>ssh -G</code>, as ssh reads it: Match exec lines in your
         config run too. Nothing connects, and an import only saves.
       </p>
       {report && <Report result={report.result} chosen={report.chosen} />}
       {reading === undefined && (
+        <Button size="sm" className="mt-3" aria-describedby={warningId} onClick={read}>
+          Read ~/.ssh/config
+        </Button>
+      )}
+      {reading?.kind === "reading" && (
         <output className="mt-3 block text-sm text-muted">Reading ~/.ssh/config…</output>
       )}
       {reading?.kind === "failed" && (
@@ -145,7 +151,7 @@ export function useSshConfigImport({
           <div className="min-w-0">
             <strong>Could not read ~/.ssh/config</strong>
             <p className="mt-1 mb-0 break-words">{reading.message}</p>
-            <Button size="sm" className="mt-2" onClick={readAgain}>
+            <Button size="sm" className="mt-2" onClick={read}>
               Read again
             </Button>
           </div>
@@ -227,12 +233,15 @@ export function useSshConfigImport({
       </Button>
     </>
   );
-  return { body, footer };
+  return { body, footer, saving: importing };
 }
 
 /** What an import that skipped some of the chosen hosts did, and why each was skipped. */
 function Report({ result, chosen }: { result: ImportResult; chosen: number }) {
-  const unlisted = result.skippedCount - Math.min(result.skipped.length, LISTED_SKIPS);
+  const shown = result.skipped.slice(0, LISTED_SKIPS);
+  const folded = result.skipped.slice(LISTED_SKIPS);
+  // The backend lists the first skips it made; the rest are counted.
+  const unlisted = result.skippedCount - result.skipped.length;
   return (
     <div
       role="alert"
@@ -242,15 +251,34 @@ function Report({ result, chosen }: { result: ImportResult; chosen: number }) {
       <div className="min-w-0">
         <strong>{partialImport(result, chosen)}</strong>
         <ul aria-label="Skipped hosts" className="mt-1 mb-0 pl-4">
-          {result.skipped.slice(0, LISTED_SKIPS).map((skip, at) => (
+          {shown.map((skip, at) => (
             // oxlint-disable-next-line react/no-array-index-key -- aliases may repeat
-            <li key={at} className="break-words">
-              <span className="font-mono">{skip.alias}</span>: {skip.reason}
-            </li>
+            <Skip key={at} alias={skip.alias} reason={skip.reason} />
           ))}
-          {unlisted > 0 && <li>and {unlisted} more</li>}
         </ul>
+        {folded.length > 0 && (
+          <details className="mt-1">
+            <summary>{`${folded.length} more skipped`}</summary>
+            <ul aria-label="More skipped hosts" className="mt-1 mb-0 pl-4">
+              {folded.map((skip, at) => (
+                // oxlint-disable-next-line react/no-array-index-key -- aliases may repeat
+                <Skip key={at} alias={skip.alias} reason={skip.reason} />
+              ))}
+            </ul>
+          </details>
+        )}
+        {unlisted > 0 && (
+          <p className="mt-1 mb-0">{`${unlisted.toLocaleString("en")} more skipped, not listed`}</p>
+        )}
       </div>
     </div>
+  );
+}
+
+function Skip({ alias, reason }: { alias: string; reason: string }) {
+  return (
+    <li className="break-words">
+      <span className="font-mono">{alias}</span>: {reason}
+    </li>
   );
 }

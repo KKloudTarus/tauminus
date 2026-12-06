@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 use tauminus_domain::{
     EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId,
     HostMoveTarget, HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label,
-    LinkSettings, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, Policy, PolicyRevision, Protocol, Route,
-    Settings, SnippetId, SshTarget, TelnetTarget, TriggerSetId, UserName, env_list,
+    LinkSettings, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, Policy, PolicyRevision, Route, Settings,
+    SnippetId, SshTarget, TelnetTarget, TriggerSetId, UserName, env_list,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
@@ -50,68 +50,48 @@ pub enum ConfigState {
     /// No saved host repeats it: an import adds it.
     New,
     /// The name of the saved host it repeats: one named as its alias, or
-    /// one that connects the same way. An import skips it.
+    /// one at its address. An import skips it.
     Added(String),
     /// Why it cannot be saved. An import skips it with this reason.
     Problem(String),
 }
 
-/// Where a host connects, and as whom: its address in lower case, its
-/// port and its user.
-type Target = (String, u16, Option<UserName>);
-
-/// The hosts saved before an import, by where each connects. An entry that
-/// reaches the same address, port and user by the same jump hosts or route
-/// is a saved host imported again. Entries of one import never repeat each
-/// other this way: aliases sharing an address stay apart.
-struct Saved {
-    by_target: HashMap<Target, Vec<Way>>,
+/// Which saved hosts an imported entry repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeats {
+    /// One with its name: another client's file (ADR 0029).
+    Name,
+    /// One with its name, or one at its address (spec 4.4-R2): an alias of
+    /// `~/.ssh/config`.
+    NameOrAddress,
 }
 
-/// How a saved host at a target is reached, and its name.
-struct Way {
-    protocol: Protocol,
-    jumps: Option<Vec<Hop>>,
-    route: Option<Route>,
-    label: String,
+/// The saved hosts by address in lower case, each with the name of the
+/// first one there. Entries of one import never repeat each other this
+/// way: aliases sharing an address stay apart.
+struct Saved {
+    by_address: HashMap<String, String>,
 }
 
 impl Saved {
     /// O(H).
     fn of(inventory: &Inventory) -> Self {
-        let mut by_target: HashMap<Target, Vec<Way>> = HashMap::new();
+        let mut by_address = HashMap::new();
         for host in inventory.hosts() {
-            by_target.entry(target_of(host)).or_default().push(Way {
-                protocol: host.protocol,
-                jumps: host.settings.jumps.clone(),
-                route: host.settings.route.clone(),
-                label: host.label.as_str().to_owned(),
-            });
+            by_address
+                .entry(host.address.as_str().to_ascii_lowercase())
+                .or_insert_with(|| host.label.as_str().to_owned());
         }
-        Self { by_target }
+        Self { by_address }
     }
 
-    /// The name of the saved host that connects as `host` does. O(k) for
-    /// the k saved hosts at its address, port and user.
+    /// The name of a saved host at `host`'s address, whatever its user,
+    /// port or route. O(1).
     fn find(&self, host: &Host) -> Option<&str> {
-        self.by_target
-            .get(&target_of(host))?
-            .iter()
-            .find(|way| {
-                way.protocol == host.protocol
-                    && way.jumps == host.settings.jumps
-                    && way.route == host.settings.route
-            })
-            .map(|way| way.label.as_str())
+        self.by_address
+            .get(&host.address.as_str().to_ascii_lowercase())
+            .map(String::as_str)
     }
-}
-
-fn target_of(host: &Host) -> Target {
-    (
-        host.address.as_str().to_ascii_lowercase(),
-        host.settings.port.unwrap_or(22),
-        host.settings.user.clone(),
-    )
 }
 
 /// A book's contents, read under its lock, never written through.
@@ -583,8 +563,11 @@ impl HostBook {
         self.inventory.lock().await.policy_revision(id)
     }
 
-    /// Adds the hosts `source` defines to its group (`source.group()`); see
-    /// [`HostBook::import_entries`].
+    /// Adds the hosts `source` defines to its group (`source.group()`), in
+    /// one save, each in groups for the folder it was kept in. A host whose
+    /// name is already saved is skipped, so importing twice adds nothing;
+    /// hosts at a saved address are added, as other clients' profiles often
+    /// differ in key or user. O(H + G + n·d) for n entries d folders deep.
     pub async fn import(
         &self,
         source: &dyn SshConfigSource,
@@ -596,7 +579,8 @@ impl HostBook {
                 what: source.what().to_owned(),
                 error,
             })?;
-        self.import_entries(source.group(), entries).await
+        self.add_entries(source.group(), entries, Repeats::Name)
+            .await
     }
 
     /// What importing each of `entries` would do, in their order (spec
@@ -631,16 +615,26 @@ impl HostBook {
             .collect()
     }
 
-    /// Adds `entries` to the group named `group`, in one save, each in
-    /// groups for the folder it was kept in. An entry is skipped when its
-    /// alias is already a saved name, so importing twice adds nothing, or
-    /// when a host saved before connects the same way (`Saved`). Aliases
-    /// sharing an address stay apart: they often differ in user or jump
-    /// host. O(H + G + n·d) for n entries d folders deep.
+    /// Adds `entries`, aliases of `~/.ssh/config`, to the group named
+    /// `group`, in one save. An entry is skipped when its alias is already a
+    /// saved name, so importing twice adds nothing, or when a host saved
+    /// before is at its address (spec 4.4-R2), whatever its user, port or
+    /// jump host. Aliases of one import sharing an address stay apart.
+    /// O(H + G + n·d) for n entries d folders deep.
     pub async fn import_entries(
         &self,
         group: &str,
         entries: Vec<ConfigHost>,
+    ) -> Result<(ImportReport, Inventory), HostBookError> {
+        self.add_entries(group, entries, Repeats::NameOrAddress)
+            .await
+    }
+
+    async fn add_entries(
+        &self,
+        group: &str,
+        entries: Vec<ConfigHost>,
+        repeats: Repeats,
     ) -> Result<(ImportReport, Inventory), HostBookError> {
         let mut ids = Vec::with_capacity(entries.len() + 1);
         for _ in 0..=entries.len() {
@@ -675,7 +669,7 @@ impl HostBook {
                     .hosts()
                     .map(|h| h.label.as_str().to_owned())
                     .collect();
-                let saved = Saved::of(inventory);
+                let saved = (repeats == Repeats::NameOrAddress).then(|| Saved::of(inventory));
                 for (mut entry, id) in entries.into_iter().zip(ids) {
                     let alias = entry.alias.clone();
                     if let Some(problem) = entry.problem {
@@ -694,7 +688,7 @@ impl HostBook {
                         report.skipped.push((alias, "already saved".into()));
                         continue;
                     }
-                    if let Some(label) = saved.find(&host) {
+                    if let Some(label) = saved.as_ref().and_then(|saved| saved.find(&host)) {
                         report
                             .skipped
                             .push((alias, format!("already added as {label}")));
