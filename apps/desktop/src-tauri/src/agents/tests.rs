@@ -2188,7 +2188,6 @@ mod runtime {
             let (feed, stray, stream_id) = begin_agent_stream(&app, Quiet);
             let held = hold_for_enrolment(&manager, stray).unwrap();
             state.enroll_launch(
-                &manager,
                 bad,
                 stray,
                 &stream_id,
@@ -2216,7 +2215,6 @@ mod runtime {
         .unwrap();
         std::thread::park_timeout(std::time::Duration::from_millis(200));
         state.enroll_launch(
-            &manager,
             Some(launch),
             moved,
             &stream_id,
@@ -2353,6 +2351,12 @@ mod runtime {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].attached, None, "the PTY joined nothing");
         assert_ne!(rows[0].state.activity(), Activity::NeedsInput);
+        // The row says so: the screen is read only through a pane stream.
+        let tracked = rows[0].tracking.describe();
+        assert!(
+            tracked.contains("its screen is read only through a pane stream"),
+            "{tracked}"
+        );
         assert!(manager.meta(pty).unwrap().agent, "no fill into it");
     }
 
@@ -2388,7 +2392,6 @@ mod runtime {
             .try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
             .unwrap();
         state.enroll_launch(
-            &manager,
             Some(agent.its_pane(&key_b)),
             pane,
             &pane_stream,
@@ -2427,6 +2430,108 @@ mod runtime {
             assert!(manager.meta(pty).unwrap().agent, "each PTY is protected");
         }
         assert_eq!(state.sessions.rows().len(), 1);
+    }
+
+    /// The agent's own created-by-start session attaches in control mode, and each
+    /// pane it shows is a stream of its own. The agent's pane, told by its launch
+    /// tag, joins the record through the held tap: the screen it showed first is
+    /// replayed and its prompt shows in the list with no journal helper. A shell
+    /// window of the same session is not the agent's pane (no tag): it joins
+    /// nothing, and what it shows never becomes the record's status. Both streams are
+    /// agent streams, so no fill goes into either.
+    #[test]
+    fn the_agent_s_own_session_joins_through_its_pane_stream_and_a_shell_window_does_not() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, tmux, events) = app("agent-own-session");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let agent = started_agent(&app, &tmux, &events);
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let size = TerminalSize::new(100, 30).unwrap();
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["attached"] == true;
+
+        // Window 1: the agent's pane, with a prompt already up when it is shown.
+        let (pane_feed, pane, pane_stream) = begin_agent_stream(&app, Quiet);
+        let held = hold_for_enrolment(&manager, pane).unwrap();
+        pane_feed
+            .try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+            .unwrap();
+        std::thread::park_timeout(std::time::Duration::from_millis(100));
+        state.enroll_launch(
+            Some(agent.its_pane(&agent.key_a)),
+            pane,
+            &pane_stream,
+            size,
+            &held,
+        );
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "needsInput")
+        });
+        assert_eq!(state.sessions.rows()[0].attached, Some(pane));
+
+        // Window 2: a shell. No tag, so no record: nothing joins, and its output is
+        // not the status.
+        let (shell_feed, shell, shell_stream) = begin_agent_stream(&app, Quiet);
+        let shell_held = hold_for_enrolment(&manager, shell).unwrap();
+        shell_feed
+            .try_send(TerminalEvent::Output(
+                "\u{1b}[2J\u{1b}[H\u{2733} Thinking\u{2026} (esc to interrupt)\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            ))
+            .unwrap();
+        state.enroll_launch(None, shell, &shell_stream, size, &shell_held);
+        std::thread::park_timeout(std::time::Duration::from_millis(300));
+        let rows = state.sessions.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].attached,
+            Some(pane),
+            "the pane stream stays the row's"
+        );
+        assert_eq!(rows[0].state.activity(), Activity::NeedsInput);
+        assert!(manager.meta(pane).unwrap().agent && manager.meta(shell).unwrap().agent);
+    }
+
+    /// The restart discovery, then the attach: a marked session with no record and a
+    /// launch pane gets one bare row that has the pane's launch key, and the
+    /// control client's stream of that pane joins it.
+    #[test]
+    fn a_discovered_row_is_joined_by_the_stream_of_its_launch_pane() {
+        let (app, _scratch, _tmux, _events) = app("agent-discovered-then-attached");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let key = SessionKey::new(
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$31").unwrap(),
+        );
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: LaunchToken::from_bytes([31; 16]),
+            pane: launch_pane(310),
+        };
+        // The attach found the marker and the pane; the discovery makes the row.
+        state.discover(&key, true, std::slice::from_ref(&launch));
+        assert_eq!(state.sessions.rows().len(), 1);
+        assert_eq!(state.sessions.rows()[0].attached, None);
+
+        // The pane's own stream, found by its tag, joins that row and makes no other.
+        let (_feed, pane, pane_stream) = begin_agent_stream(&app, Quiet);
+        let held = hold_for_enrolment(&manager, pane).unwrap();
+        state.enroll_launch(
+            Some(launch),
+            pane,
+            &pane_stream,
+            TerminalSize::new(100, 30).unwrap(),
+            &held,
+        );
+        let rows = state.sessions.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, key);
+        assert_eq!(rows[0].attached, Some(pane));
     }
 
     /// The restart discovery: a session that carries the marker itself and holds a
@@ -2544,7 +2649,6 @@ mod runtime {
         // down again in the wait: what is under test is the screen, not the link.
         link_is_up(&app);
         state.enroll_launch(
-            &manager,
             Some(launch),
             moved,
             &stream_id,
@@ -2579,7 +2683,6 @@ mod runtime {
         std::thread::park_timeout(std::time::Duration::from_millis(100));
         assert!(held.kept() > 0);
         state.enroll_launch(
-            &manager,
             None,
             moved,
             &stream_id,
@@ -2699,7 +2802,6 @@ mod runtime {
                         tokio::time::sleep(ms(delay)).await;
                         Some(launch)
                     },
-                    &manager,
                     session,
                     &stream_id,
                     size,

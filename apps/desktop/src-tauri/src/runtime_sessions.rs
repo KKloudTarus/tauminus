@@ -561,14 +561,19 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
     // for a screen model for 5 s. A PTY joins no record (it shows whichever window
     // is selected), so that hold is released at once, and only the restart
     // discovery of a marked session that holds a launch pane may make a row.
-    if let AttachedHow::Pty(session) = &attached.how {
-        agents.pty_attached(
+    match &attached.how {
+        AttachedHow::Pty(session) => agents.pty_attached(
             &sessions,
             &record_key,
             *session,
             attached.session_marked,
             &attached.launches,
-        );
+        ),
+        // Each pane of a control client is a stream of its own and joins its record
+        // by its launch tag when it is shown: only the discovery is made here.
+        AttachedHow::Control(_) => {
+            agents.discover(&record_key, attached.session_marked, &attached.launches);
+        }
     }
     if let Some(monitor) = monitor {
         let _ = monitor.await;
@@ -738,7 +743,6 @@ fn ssh_hosts<R: tauri::Runtime>(
 )]
 pub(crate) async fn runtime_pane_attach(
     tmux: State<'_, Arc<TmuxSessions>>,
-    sessions: State<'_, Arc<tauminus_app::SessionManager>>,
     agents: State<'_, crate::agents::AgentsState>,
     control: u32,
     window: u32,
@@ -747,45 +751,22 @@ pub(crate) async fn runtime_pane_attach(
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<SessionHandle, CommandError> {
-    // The sink tells the record when this stream ends, if the stream joins one.
-    let (sink, stream_id) = agents.sessions.sink(ChannelSink {
-        output: on_output,
-        exit: on_exit,
-    });
-    let size = size.try_into()?;
-    let session = tmux
-        .attach_window(
+    // One path for a pane's stream: wrap the sink, show the pane, set the held tap
+    // before anything is asked, read the pane's tag and enrol it. See
+    // `AgentSessions::show_pane`.
+    let session = agents
+        .show_pane(
+            &tmux,
             control_id(control),
             WindowId(window),
             PaneId(pane),
-            size,
-            sink,
+            size.try_into()?,
+            ChannelSink {
+                output: on_output,
+                exit: on_exit,
+            },
         )
         .await?;
-    let _ = stream_id.set(session);
-    // A stream flagged as an agent's holds its output until a tap is set, so the
-    // first screen (the capture the client sends) cannot be shown before this
-    // one. It keeps what the pump hands it until the tag is checked.
-    let held = crate::agents::hold_for_enrolment(&sessions, session);
-    // A pane an agent was launched in can come into this session by tmux
-    // (`break-pane`, `move-pane`, `join-pane`): the pane's tag makes its stream
-    // an agent's (no password fill, whatever record there is), and the same tag,
-    // checked against the records, says whose status it feeds. The two are
-    // separate: a tag no record vouches for protects the pane and joins nothing.
-    if let Some(held) = &held {
-        agents
-            .enroll_pane(
-                &sessions,
-                &tmux,
-                control_id(control),
-                PaneId(pane),
-                session,
-                &stream_id,
-                size,
-                held,
-            )
-            .await;
-    }
     SessionHandle::try_from(session)
 }
 

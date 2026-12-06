@@ -686,6 +686,8 @@ struct HostState {
     garble_after_create: Option<(Option<u32>, String)>,
     /// Whether each shell channel opened asked for agent forwarding.
     shell_forwards: Vec<bool>,
+    /// The fake tmux behind each control stream opened, to script its panes.
+    controls: Vec<FakeTmux>,
     /// Programs and folders the host does not have.
     absent_paths: Vec<String>,
     /// Becomes the next exec's answer once a probe (`display-message`) ran.
@@ -751,6 +753,7 @@ impl Host {
             garble_after_create: None,
             garble_after_probe: None,
             shell_forwards: Vec::new(),
+            controls: Vec::new(),
             absent_paths: Vec::new(),
             garble_pane_lists: 0,
             lose_create_reply: false,
@@ -1197,6 +1200,7 @@ impl SshConnection for Host {
             };
             let windows: Vec<&str> = windows.iter().map(String::as_str).collect();
             let tmux = FakeTmux::new(&version, &windows);
+            self.state().controls.push(tmux.clone());
             match outcome {
                 Outcome::Attach(_) => tmux.state().guarded = Some(true),
                 Outcome::Mismatch => tmux.state().guarded = Some(false),
@@ -3488,8 +3492,188 @@ mod agent {
         }
     }
 
+    /// An agent runtime that starts nothing: only the records and the streams of
+    /// the use case are under test.
+    struct NoRuntime;
+
+    impl crate::ports::AgentRuntime for NoRuntime {
+        fn start<'a>(
+            &'a self,
+            _: &'a crate::ports::AgentStart,
+        ) -> BoxFuture<'a, Result<crate::ports::AgentStarted, AgentRuntimeError>> {
+            Box::pin(async { Err(AgentRuntimeError::Unavailable("no runtime".into())) })
+        }
+        fn cancel<'a>(
+            &'a self,
+            _: &'a SessionKey,
+            _: Option<tauminus_domain::agent_launch::AgentCli>,
+            _: Option<LaunchPane>,
+            _: Option<&'a LaunchToken>,
+        ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+            Box::pin(async { Err(AgentRuntimeError::Unavailable("no runtime".into())) })
+        }
+        fn reconcile_one<'a>(
+            &'a self,
+            _: &'a HostRef,
+        ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, AgentRuntimeError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn host_removed(&self, _: &HostRef) {}
+        fn locate_pane<'a>(
+            &'a self,
+            _: &'a SessionKey,
+            _: Option<&'a LaunchToken>,
+        ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// A screen model that reads two screens: "Thinking" is Working, and a
+    /// "Do you want to proceed" prompt needs input. It stands for the real model,
+    /// which the desktop tests run, so that the path under test here is the attach.
+    struct Reads;
+
+    struct ReadsTap(mpsc::Sender<crate::ports::PaneSignal>);
+
+    impl crate::ports::OutputTap for ReadsTap {
+        fn output(&self, bytes: &[u8]) {
+            use tauminus_domain::agent_status::{
+                Evidence, HostTime, InputKind, ScreenReport, Stamp,
+            };
+            let text = String::from_utf8_lossy(bytes);
+            let report = if text.contains("Do you want to proceed") {
+                ScreenReport::NeedsInput(Some(InputKind::Permission))
+            } else if text.contains("Thinking") {
+                ScreenReport::Working
+            } else {
+                return;
+            };
+            let _ = self.0.try_send(crate::ports::PaneSignal::Evidence {
+                evidence: Evidence::Screen(
+                    Stamp {
+                        seq: 1,
+                        at: HostTime(1),
+                    },
+                    report,
+                ),
+                rule: None,
+            });
+        }
+        fn resize(&self, _: TerminalSize) {}
+        fn end(&self) {}
+    }
+
+    impl crate::ports::ScreenModel for Reads {
+        fn watch(
+            &self,
+            _: &HostRef,
+            _: &str,
+            _: TerminalSize,
+            signals: mpsc::Sender<crate::ports::PaneSignal>,
+        ) -> Arc<dyn crate::ports::OutputTap> {
+            Arc::new(ReadsTap(signals))
+        }
+    }
+
+    /// The production path of an agent started by the app and shown with no journal
+    /// helper on the host: the attach takes control mode (agent flag, `-E`, no
+    /// forwarding), the control client registers each pane by its own launch tag,
+    /// and `show_pane` (what the pane command calls) holds the first screen, reads
+    /// the tag, joins the agent's pane to its record and replays the screen. The
+    /// permission prompt shows as the record's status and no fill goes into the
+    /// pane. A shell window of the same session has no tag: it joins nothing, and
+    /// the screen it shows is not the status.
     #[tokio::test]
-    async fn an_agent_session_attaches_on_a_pty_flagged_with_no_agent_forwarding() {
+    async fn an_agent_prompt_shows_in_the_list_through_the_control_attach_with_no_helper() {
+        use tauminus_domain::agent_status::Activity;
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let agents = Arc::new(crate::agents::AgentSessions::new(
+            Arc::new(NoRuntime),
+            Arc::clone(&rig.sessions),
+            || tauminus_domain::agent_status::HostTime(1),
+        ));
+        agents
+            .discovered(
+                made.key.clone(),
+                Some(LaunchToken::parse(AGENT).unwrap()),
+                Some(tauminus_domain::agent_launch::AgentCli::ClaudeCode),
+                None,
+            )
+            .unwrap();
+        // Window 1 holds the agent, window 2 a shell.
+        rig.host.state().server.sessions[0].windows = vec![1, 1];
+        let attached = rig
+            .attach_agent(&made.key, made.created_seconds)
+            .await
+            .unwrap();
+        let AttachedHow::Control(opened) = &attached.how else {
+            panic!("an agent session of single panes takes control mode: {attached:?}");
+        };
+        // What the control client sees of each pane: the agent's carries the tag.
+        let tmux = rig.host.state().controls.last().unwrap().clone();
+        {
+            let mut state = tmux.state();
+            state.tagged.insert(0);
+            state.launch_replies.insert(0, format!("{AGENT}4242 4242"));
+            state
+                .screens
+                .insert(0, vec!["Do you want to proceed?".to_owned()]);
+            state.screens.insert(1, vec!["Thinking".to_owned()]);
+        }
+        let size = TerminalSize::default();
+        let mut shown = Vec::new();
+        for window in &opened.windows {
+            let session = agents
+                .show_pane(
+                    &rig.tmuxes,
+                    &Reads,
+                    opened.control,
+                    window.window,
+                    window.pane,
+                    size,
+                    Sink::default(),
+                )
+                .await
+                .unwrap();
+            shown.push(session);
+        }
+        for _ in 0..200 {
+            if agents.rows()[0].state.activity() == Activity::NeedsInput {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let rows = agents.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].state.activity(),
+            Activity::NeedsInput,
+            "the prompt of the agent's pane, not the shell's screen, is the status"
+        );
+        assert_eq!(rows[0].attached, Some(shown[0]), "the agent's pane stream");
+        // Both streams are agent streams (the session is): no fill goes into either.
+        let fill = crate::fill::tests::fill_over(Arc::clone(&rig.sessions)).await;
+        for session in &shown {
+            assert!(rig.sessions.meta(*session).unwrap().agent);
+            assert!(matches!(
+                fill.offer(*session).await,
+                Err(crate::FillError::AgentPane)
+            ));
+            assert!(matches!(
+                fill.type_password(*session, 0).await,
+                Err(crate::FillError::AgentPane)
+            ));
+        }
+        rig.close(&attached);
+    }
+
+    #[tokio::test]
+    async fn an_agent_session_attaches_in_control_mode_and_on_a_flagged_pty_where_it_cannot() {
         let mut rig = rig(Server::new("3.4"));
         // The host setting is on: a plain session forwards the agent.
         rig.login.target.session.forward_agent = true;
@@ -3500,13 +3684,43 @@ mod agent {
         // Starting opened no shell channel, so asked for no forwarding.
         assert_eq!(rig.host.state().shell_forwards, Vec::<bool>::new());
 
-        // The backend's own record says so: the request carries the flag.
+        // The backend's own record says so: the request carries the flag. A
+        // session of one window and one pane takes control mode, so the agent's
+        // pane is a stream of its own, with the attach not applying tmux's
+        // update-environment list (`-E`) and no shell channel opened at all, so
+        // nothing forwards the agent.
+        let agent = rig
+            .attach_agent(&made.key, made.created_seconds)
+            .await
+            .unwrap();
+        assert!(is_control(&agent), "{agent:?}");
+        let control = rig
+            .host
+            .seen()
+            .into_iter()
+            .find_map(|seen| match seen {
+                Seen::Control(args) => Some(args),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            control
+                .iter()
+                .any(|word| word.starts_with("attach-session -E -t ")),
+            "{control:?}"
+        );
+        assert_eq!(rig.host.state().shell_forwards, Vec::<bool>::new());
+        rig.close(&agent);
+
+        // Where control mode is not possible (a split window) tmux's own client on
+        // a PTY carries it, flagged, with forwarding off.
+        rig.host.state().server.sessions[0].windows = vec![1, 2];
         let agent = rig
             .attach_agent(&made.key, made.created_seconds)
             .await
             .unwrap();
         let AttachedHow::Pty(session) = agent.how else {
-            panic!("an agent attaches on a PTY: {agent:?}");
+            panic!("an agent in a split window attaches on a PTY: {agent:?}");
         };
         assert!(rig.sessions.meta(session).unwrap().agent);
         // The attach does not let tmux apply its update-environment list to
@@ -3560,13 +3774,23 @@ mod agent {
             .start_agent(&start_of(&["/usr/bin/claude"]))
             .await
             .unwrap();
-        // A fresh run: the request is the plain one the view makes.
+        // A fresh run: the request is the plain one the view makes. The marker
+        // reaches the attach, which takes control mode for a session of one pane.
+        let attached = rig
+            .attach(&made.key, Some(made.created_seconds))
+            .await
+            .unwrap();
+        assert!(is_control(&attached), "{attached:?}");
+        assert!(attached.session_marked);
+        rig.close(&attached);
+        // In a split window it takes a PTY.
+        rig.host.state().server.sessions[0].windows = vec![1, 2];
         let attached = rig
             .attach(&made.key, Some(made.created_seconds))
             .await
             .unwrap();
         let AttachedHow::Pty(session) = attached.how else {
-            panic!("a marked session attaches on a PTY, never in control mode: {attached:?}");
+            panic!("a marked split session attaches on a PTY: {attached:?}");
         };
         assert!(rig.sessions.meta(session).unwrap().agent);
         // The session itself carries the marker: a start made it.
@@ -3597,11 +3821,7 @@ mod agent {
                 .await
                 .unwrap();
             let marked = !value.is_empty();
-            assert_eq!(
-                matches!(attached.how, AttachedHow::Pty(_)),
-                marked,
-                "{value:?}"
-            );
+            assert_eq!(attached.session_marked, marked, "{value:?}");
             rig.close(&attached);
         }
     }
@@ -3652,13 +3872,18 @@ mod agent {
                 },
             }]
         );
+        // Protected by the pane's tag only: the session carries no marker.
+        assert!(!attached.session_marked);
+        // Control mode carries it, and the tagged pane is told by its tag.
+        assert!(is_control(&attached), "{attached:?}");
+        rig.close(&attached);
+        // Where control mode cannot, a PTY does, flagged.
+        rig.host.state().server.sessions[0].windows = vec![1, 2];
+        let attached = rig.attach(&key, Some(witness)).await.unwrap();
         let AttachedHow::Pty(session) = attached.how else {
-            panic!("a session with a tagged pane attaches on a PTY: {attached:?}");
+            panic!("a split session with a tagged pane attaches on a PTY: {attached:?}");
         };
         assert!(rig.sessions.meta(session).unwrap().agent);
-        // Protected by the pane's tag only: the session carries no marker, so it
-        // owns no record.
-        assert!(!attached.session_marked);
         assert_eq!(rig.host.state().shell_forwards.last(), Some(&false));
         let fill = crate::fill::tests::fill_over(Arc::clone(&rig.sessions)).await;
         assert!(matches!(

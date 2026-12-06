@@ -253,6 +253,38 @@ pub enum ListEvent {
     Change(AgentChange),
 }
 
+/// How long the launch tag of a pane may take to be read: the deadline of every
+/// command sent to tmux, not a shorter private one. The held tap on the stream
+/// has released the pump's 5 s hold and keeps the first screen meanwhile, the
+/// pane's output is shown at once, and the stream is protected from password
+/// fill until the tag says otherwise, so waiting costs the pane nothing and a
+/// slow but valid reply still enrols it.
+pub const TAG_QUERY_WAIT: Duration = crate::tmux::COMMAND_DEADLINE;
+
+/// Puts a [`HeldTap`] on `session` if it is flagged as an agent's, before
+/// anything else is asked about it. Such a stream holds its output until a tap
+/// is set (5 s at most), so this is what makes the order structural: the first
+/// screen reaches the held tap, whatever the decision to enrol takes, and is
+/// handed to the record's screen model or dropped with it.
+pub fn hold_for_enrolment(manager: &SessionManager, session: SessionId) -> Option<Arc<HeldTap>> {
+    if !manager.meta(session).is_ok_and(|meta| meta.agent) {
+        return None;
+    }
+    let held = HeldTap::new();
+    manager
+        .set_tap(session, TapKind::Agent, Some(held.clone()))
+        .ok()?;
+    Some(held)
+}
+
+/// Waits for a read of a pane's launch tag for [`TAG_QUERY_WAIT`]: a slow read is
+/// no read.
+pub async fn within_tag_wait<T>(read: impl Future<Output = Option<T>>) -> Option<T> {
+    tokio::time::timeout(TAG_QUERY_WAIT, read)
+        .await
+        .unwrap_or(None)
+}
+
 /// The most a [`HeldTap`] keeps: the capture a control client sends first holds
 /// a screen and its history, and a flood after it must not grow the buffer.
 pub const HELD_TAP_BYTES: usize = 256 * 1024;
@@ -1677,6 +1709,110 @@ impl AgentSessions {
         launches.iter().find_map(|launch| {
             self.launch_record(&key.host, &key.instance, &launch.agent, launch.pane)
         })
+    }
+
+    /// Shows `pane` of `window` of the control client `control` in a stream of its
+    /// own, which streams to `sink`, and enrols it where its tag says it belongs.
+    /// This is the one path a pane's stream takes (the command only calls it):
+    ///
+    /// 1. The sink is wrapped so the stream's end reaches the record it joins.
+    /// 2. The control client shows the pane. A pane that carries a launch tag, or
+    ///    any pane of a session flagged as an agent's, is an agent's stream: no
+    ///    password fill, and its output waits for a screen model.
+    /// 3. A held tap is set at once, which ends that wait and keeps the first
+    ///    screen (the capture the client sends) until the decision.
+    /// 4. The tag is read within [`TAG_QUERY_WAIT`] and the record it names is
+    ///    looked up ([`Self::enroll_launch`]).
+    ///
+    /// A stream that joins nothing stays protected and shows its pane.
+    ///
+    /// # Errors
+    /// Those of the control client's `attach_window`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one pane of one client, its stream and the screen model"
+    )]
+    pub async fn show_pane(
+        self: &Arc<Self>,
+        tmux: &crate::tmux::TmuxSessions,
+        screens: &dyn ScreenModel,
+        control: crate::tmux::ControlId,
+        window: tauminus_domain::WindowId,
+        pane: tauminus_domain::PaneId,
+        size: TerminalSize,
+        sink: impl OutputSink,
+    ) -> Result<SessionId, crate::tmux::TmuxError> {
+        let (sink, stream) = self.sink(sink);
+        let session = tmux
+            .attach_window(control, window, pane, size, sink)
+            .await?;
+        let _ = stream.set(session);
+        if let Some(held) = hold_for_enrolment(&self.sessions, session) {
+            self.enroll_after(
+                tmux.pane_launch(control, pane),
+                session,
+                &stream,
+                screens,
+                size,
+                &held,
+            )
+            .await;
+        }
+        Ok(session)
+    }
+
+    /// Waits for `read`, the read of the pane's tag, up to the command deadline,
+    /// and then decides as [`Self::enroll_launch`] does. A reply after the
+    /// deadline, an error or an invalid reply is no read: the stream stays
+    /// protected (the read at registration fails closed for fill), the held screen
+    /// is dropped, and its status, which is advisory, is not read.
+    pub async fn enroll_after(
+        self: &Arc<Self>,
+        read: impl Future<Output = Option<crate::tmux::PaneLaunch>>,
+        session: SessionId,
+        stream: &StreamHandle,
+        screens: &dyn ScreenModel,
+        size: TerminalSize,
+        held: &HeldTap,
+    ) {
+        let launch = within_tag_wait(read).await;
+        self.enroll_launch(launch, session, stream, screens, size, held);
+    }
+
+    /// The stream of a pane of a control client joins the record its tag names if
+    /// the records vouch for it (the same host, the same tmux server, the same
+    /// launch pane where the record knows it), and joins nothing otherwise, in
+    /// which case the held tap is emptied and taken off. The moved or own pane's
+    /// stream becomes the record's current stream, the stream it had is closed, and
+    /// what the held tap kept goes to the screen model first. No record is made
+    /// from a tag.
+    pub fn enroll_launch(
+        self: &Arc<Self>,
+        launch: Option<crate::tmux::PaneLaunch>,
+        session: SessionId,
+        stream: &StreamHandle,
+        screens: &dyn ScreenModel,
+        size: TerminalSize,
+        held: &HeldTap,
+    ) {
+        let record = launch.and_then(|launch| {
+            self.launch_record(
+                &launch.server.host,
+                &launch.server.instance,
+                &launch.agent,
+                launch.pane,
+            )
+        });
+        let joined = record
+            .and_then(|key| self.reserve(&key).ok())
+            .is_some_and(|slot| {
+                self.stream_started_replaying(slot, session, stream, screens, size, Some(held))
+                    .is_ok()
+            });
+        if !joined {
+            held.discard();
+            let _ = self.sessions.set_tap(session, TapKind::Agent, None);
+        }
     }
 
     /// The record a pane's launch tag names, if the tag can be trusted to name

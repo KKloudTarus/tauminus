@@ -33,11 +33,12 @@ pub struct AttachRequest {
     /// this run created.
     pub witness: Option<u64>,
     pub size: TerminalSize,
-    /// The session runs an agent: tmux's own client on a PTY carries it, never
-    /// control mode, with agent forwarding off whatever the host's setting and
-    /// the session flagged, so no password is filled into it (spec 27-R8,
-    /// ADR 0038). The backend decides this from its records of agent
-    /// sessions, never from the view.
+    /// The session runs an agent: it attaches with agent forwarding off whatever
+    /// the host's setting, and every stream of it is flagged so no password is
+    /// filled into it (spec 27-R8, ADR 0038). Control mode carries it where it
+    /// can (the agent's pane is a stream of its own, told by its launch tag),
+    /// and tmux's own client on a PTY where it cannot. The backend decides this
+    /// from its records of agent sessions, never from the view.
     pub agent: bool,
 }
 
@@ -470,10 +471,9 @@ impl TmuxSessions {
         // records are in memory and a restart empties them, and a pane that the
         // launch wrapper tagged keeps its tag when tmux moves it into another
         // session (`move-pane`, `join-pane`, `break-pane`), where the session's
-        // own marker is not. Any tagged pane makes the whole attach an agent's:
-        // one terminal (tmux's own client) shows every pane of the session, so a
-        // password could be typed into the tagged one, and control mode is not
-        // used for it. A pane that no launch wrapper tagged is a plain pane
+        // own marker is not. Any tagged pane makes the whole attach an agent's
+        // (no fill into any pane of the session, and the agent flag on every
+        // stream), whichever way it is carried. A pane that no launch wrapper tagged is a plain pane
         // wherever it is, and an agent a user started in it by hand cannot be told
         // from a shell: it gets the plain pane's rules. The read is of the panes
         // at the attach: a pane joined into a session that a PTY client already
@@ -563,10 +563,14 @@ impl TmuxSessions {
                 .collect(),
             origin: None,
         };
-        // An agent session is one terminal: tmux's own client carries it.
-        if !request.agent
-            && choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control
-        {
+        // Control mode when the session allows it, an agent's session too: each pane
+        // a control client shows is a stream of its own, bound to that pane, so
+        // the agent's pane can be told by its launch tag and joins its record, and
+        // an agent session is not one full tmux view that shows whichever window
+        // is selected. Where control mode is not possible (tmux before 3.2, a
+        // character set that is not UTF-8, a window split in panes) tmux's own
+        // client on a PTY carries it, protected and with no screen status.
+        if choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control {
             let command = verified_tmux_attach(
                 &identity,
                 Attach::Control {

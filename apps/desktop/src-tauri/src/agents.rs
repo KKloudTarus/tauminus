@@ -181,40 +181,8 @@ pub(crate) const PROCESS_EVERY: std::time::Duration = std::time::Duration::from_
 /// wait after the host refused it.
 pub(crate) const JOURNAL_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long the launch tag of a moved pane may take to be read: the deadline of
-/// every command sent to tmux, not a shorter private one. The held tap on the
-/// stream has released the pump's 5 s hold and keeps the first screen meanwhile,
-/// the pane's output is shown at once, and the stream is protected from password
-/// fill until the tag says otherwise, so waiting costs the pane nothing and a
-/// slow but valid reply still enrols it.
-pub(crate) const TAG_QUERY_WAIT: std::time::Duration = tauminus_app::COMMAND_DEADLINE;
-
-/// Puts a [`tauminus_app::agents::HeldTap`] on `session` if it is flagged as an
-/// agent's, before anything else is asked about it. Such a stream holds its
-/// output until a tap is set (5 s at most), so this is what makes the order
-/// structural: the first screen reaches the held tap, whatever the decision to
-/// enrol takes, and is handed to the record's screen model or dropped with it.
-pub(crate) fn hold_for_enrolment(
-    manager: &tauminus_app::SessionManager,
-    session: SessionId,
-) -> Option<Arc<tauminus_app::agents::HeldTap>> {
-    if !manager.meta(session).is_ok_and(|meta| meta.agent) {
-        return None;
-    }
-    let held = tauminus_app::agents::HeldTap::new();
-    manager
-        .set_tap(session, tauminus_app::TapKind::Agent, Some(held.clone()))
-        .ok()?;
-    Some(held)
-}
-
-/// Waits for a read of a pane's launch tag for [`TAG_QUERY_WAIT`]: a slow read
-/// is no read.
-pub(crate) async fn within_tag_wait<T>(read: impl Future<Output = Option<T>>) -> Option<T> {
-    tokio::time::timeout(TAG_QUERY_WAIT, read)
-        .await
-        .unwrap_or(None)
-}
+#[cfg(test)]
+pub(crate) use tauminus_app::agents::{TAG_QUERY_WAIT, hold_for_enrolment, within_tag_wait};
 
 /// A host that refused the stream (no verified helper) is asked this many times
 /// more rarely than one whose link dropped.
@@ -301,116 +269,79 @@ impl AgentsState {
         if manager.meta(session).is_ok_and(|meta| meta.agent) {
             let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
         }
+        self.discover(key, marked, launches);
+    }
+
+    /// The restart discovery, for a PTY and for a control client: a session that
+    /// carries `TAUMINUS_AGENT` itself and holds a launch pane that belongs to no
+    /// record gets one bare row, which has the launch key of that pane so the
+    /// pane's own stream can find it (`launch_record`), and no pane known. The
+    /// session's panes are shown by streams of their own after this, and the one
+    /// whose tag names the key joins the row.
+    pub(crate) fn discover(
+        &self,
+        key: &SessionKey,
+        marked: bool,
+        launches: &[tauminus_app::PaneLaunch],
+    ) {
         if marked
-            && !launches.is_empty()
+            && let Some(first) = launches.first()
             && self
                 .sessions
                 .launches_owner(key, launches)
                 .is_none_or(|owner| &owner == key)
         {
             // A record that is there already (Duplicate) keeps what it has.
-            let _ = self.sessions.discovered(key.clone(), None, None, None);
+            let _ = self
+                .sessions
+                .discovered(key.clone(), Some(first.agent.clone()), None, None);
         }
     }
 
-    /// The stream of a pane of a control client, which the pane's launch tag made
-    /// an agent's stream, joins the record the tag names: the moved pane's stream
-    /// becomes the record's current stream, the stream it had is closed, and its
-    /// screen feeds the record's status like any attached agent pane's. The tag
-    /// is read within [`TAG_QUERY_WAIT`], the command deadline (the held tap
-    /// keeps the screen meanwhile), and checked first
-    /// ([`tauminus_app::TmuxSessions::pane_launch`]: the pid it names is the
-    /// pane's own) and then against the records ([`AgentSessions::launch_record`]:
-    /// same host, same tmux server, same launch pane). `held` is the tap the
-    /// caller set on the stream before anything was asked: what it kept (the
-    /// capture the client sent first) goes to the record's screen model in order
-    /// when the stream joins, and is dropped when it does not. A tag that fails
-    /// a check, cannot be read or is slow leaves the stream as it is, protected
-    /// from password fill and joined to nothing, and no record is made from a
-    /// tag. Failures to join are not errors of the attach.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one stream, the client it came from and the records"
-    )]
-    pub(crate) async fn enroll_pane(
+    /// Shows `pane` of `window` of the control client `control` and enrols its
+    /// stream where its launch tag says it belongs: see
+    /// [`AgentSessions::show_pane`], the one path a pane's stream takes.
+    pub(crate) async fn show_pane(
         &self,
-        manager: &tauminus_app::SessionManager,
         tmux: &tauminus_app::TmuxSessions,
         control: tauminus_app::ControlId,
+        window: tauminus_domain::WindowId,
         pane: tauminus_domain::PaneId,
-        session: SessionId,
-        stream: &tauminus_app::agents::StreamHandle,
         size: TerminalSize,
-        held: &tauminus_app::agents::HeldTap,
-    ) {
-        self.enroll_after(
-            tmux.pane_launch(control, pane),
-            manager,
-            session,
-            stream,
-            size,
-            held,
-        )
-        .await;
+        sink: impl tauminus_app::ports::OutputSink,
+    ) -> Result<SessionId, tauminus_app::TmuxError> {
+        self.sessions
+            .show_pane(tmux, &*self.screens, control, window, pane, size, sink)
+            .await
     }
 
-    /// Waits for `read`, the read of the pane's tag, up to the command deadline,
-    /// and then decides as [`Self::enroll_launch`] does. A reply after the
-    /// deadline, an error or an invalid reply is no read: the stream stays
-    /// protected (the read at registration fails closed for fill), the held
-    /// screen is dropped, and its status, which is advisory, is not read.
+    /// [`AgentSessions::enroll_after`] with this state's screen model.
+    #[cfg(test)]
     pub(crate) async fn enroll_after(
         &self,
         read: impl Future<Output = Option<tauminus_app::PaneLaunch>>,
-        manager: &tauminus_app::SessionManager,
         session: SessionId,
         stream: &tauminus_app::agents::StreamHandle,
         size: TerminalSize,
         held: &tauminus_app::agents::HeldTap,
     ) {
-        let launch = within_tag_wait(read).await;
-        self.enroll_launch(manager, launch, session, stream, size, held);
+        self.sessions
+            .enroll_after(read, session, stream, &*self.screens, size, held)
+            .await;
     }
 
-    /// The second half of [`Self::enroll_pane`], with what the pane's tag said:
-    /// the stream joins the record the launch names if the records vouch for it,
-    /// and joins nothing otherwise, in which case the held tap is emptied and
-    /// taken off.
+    /// [`AgentSessions::enroll_launch`] with this state's screen model.
+    #[cfg(test)]
     pub(crate) fn enroll_launch(
         &self,
-        manager: &tauminus_app::SessionManager,
         launch: Option<tauminus_app::PaneLaunch>,
         session: SessionId,
         stream: &tauminus_app::agents::StreamHandle,
         size: TerminalSize,
         held: &tauminus_app::agents::HeldTap,
     ) {
-        let record = launch.and_then(|launch| {
-            self.sessions.launch_record(
-                &launch.server.host,
-                &launch.server.instance,
-                &launch.agent,
-                launch.pane,
-            )
-        });
-        let joined = record
-            .and_then(|key| self.sessions.reserve(&key).ok())
-            .is_some_and(|slot| {
-                self.sessions
-                    .stream_started_replaying(
-                        slot,
-                        session,
-                        stream,
-                        &*self.screens,
-                        size,
-                        Some(held),
-                    )
-                    .is_ok()
-            });
-        if !joined {
-            held.discard();
-            let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
-        }
+        self.sessions
+            .enroll_launch(launch, session, stream, &*self.screens, size, held);
     }
 
     /// Makes the records of `host` follow its link. An agent starts over the
