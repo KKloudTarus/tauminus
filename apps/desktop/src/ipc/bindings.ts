@@ -2310,6 +2310,7 @@ export type ReadDone = {
 export type ReadyUpdateView = {
 	version: string,
 	current: string,
+	postponed: boolean,
 	error: string | null,
 };
 

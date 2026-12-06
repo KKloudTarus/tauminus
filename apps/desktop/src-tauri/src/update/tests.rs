@@ -606,8 +606,26 @@ mod signed {
             other => panic!("expected LaunchFailed, got {other:?}"),
         }
         let state = updates.0.lock().unwrap();
-        assert!(matches!(state.ready, Some(ReadyUpdate::Recovered { .. })));
+        match &state.ready {
+            Some(ReadyUpdate::Recovered { manifest, .. }) => {
+                assert!(
+                    manifest.postponed,
+                    "postponed flag must remain true when disarm write fails"
+                );
+            }
+            _ => panic!("expected Recovered update"),
+        }
+        drop(state);
         let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[test]
+    fn http_error_variant_maps_to_protocol_error_not_offline() {
+        let err = super::super::failed(&tauri_plugin_updater::Error::Network(
+            "Download request failed with status: 404 Not Found".to_owned(),
+        ));
+        assert_eq!(err.code, ErrorCode::ProtocolError);
+        assert!(err.message.contains("404"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

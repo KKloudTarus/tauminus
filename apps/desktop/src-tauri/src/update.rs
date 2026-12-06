@@ -142,6 +142,7 @@ pub(crate) struct UpdateView {
 pub(crate) struct ReadyUpdateView {
     pub(crate) version: String,
     pub(crate) current: String,
+    pub(crate) postponed: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -195,11 +196,13 @@ fn view(update: &Update) -> UpdateView {
 }
 
 fn failed(error: &tauri_plugin_updater::Error) -> CommandError {
+    // Only genuine connection/DNS/timeout errors map to ConnectFailed (Offline).
+    // `Error::Network` is used by tauri-plugin-updater for HTTP 4xx/5xx responses
+    // where the server answered, so those map to ProtocolError (Failed).
     let code = match error {
         tauri_plugin_updater::Error::Reqwest(err) if err.is_connect() || err.is_timeout() => {
             ErrorCode::ConnectFailed
         }
-        tauri_plugin_updater::Error::Network(_) => ErrorCode::ConnectFailed,
         _ => ErrorCode::ProtocolError,
     };
     CommandError::new(code, error.to_string())
@@ -408,9 +411,11 @@ where
     // launch failure or crash never traps the app in an auto-launch loop,
     // while keeping `staged.bin` on disk until launch succeeds. If disarming
     // cannot be persisted, do NOT launch (otherwise a failed/canceled install
-    // would loop on the next start); keep the verified package recoverable.
+    // would loop on the next start); restore `manifest.postponed = true` so
+    // Settings accurately reflects that the on-disk flag is still armed.
     manifest.postponed = false;
     if let Err(err) = persist_manifest_only(staging_dir, &manifest) {
+        manifest.postponed = true;
         let reason = format!(
             "could not disarm postponed update before launch: {}",
             err.message
@@ -538,6 +543,7 @@ pub(crate) fn update_version<R: tauri::Runtime>(
             }) => Some(ReadyUpdateView {
                 version: shown(&manifest.version, MAX_FIELD),
                 current: current.clone(),
+                postponed: manifest.postponed,
                 error: error.clone(),
             }),
             _ => None,

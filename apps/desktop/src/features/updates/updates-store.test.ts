@@ -101,7 +101,12 @@ describe("UpdatesStore", () => {
       {
         version: async () => ({
           current: "0.14.0",
-          ready: { version: "0.15.0", current: "0.14.0", error: "temp dir unavailable" },
+          ready: {
+            version: "0.15.0",
+            current: "0.14.0",
+            postponed: true,
+            error: "temp dir unavailable",
+          },
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},
@@ -118,6 +123,7 @@ describe("UpdatesStore", () => {
     await store.loadVersion();
     expect(store.getSnapshot().phase).toBe("ready");
     expect(store.getSnapshot().update?.version).toBe("0.15.0");
+    expect(store.getSnapshot().postponed).toBe(true);
     expect(store.getSnapshot().error).toBe("temp dir unavailable");
 
     await store.restart();
@@ -128,7 +134,12 @@ describe("UpdatesStore", () => {
     let resolveVersion:
       | ((value: {
           current: string;
-          ready: { version: string; current: string; error: string | null } | null;
+          ready: {
+            version: string;
+            current: string;
+            postponed: boolean;
+            error: string | null;
+          } | null;
         }) => void)
       | undefined;
     let checkCalls = 0;
@@ -155,7 +166,12 @@ describe("UpdatesStore", () => {
     const manual = store.check(true);
     resolveVersion?.({
       current: "0.14.0",
-      ready: { version: "0.15.0", current: "0.14.0", error: "temp dir unavailable" },
+      ready: {
+        version: "0.15.0",
+        current: "0.14.0",
+        postponed: false,
+        error: "temp dir unavailable",
+      },
     });
     await Promise.all([boot, manual]);
 
@@ -304,7 +320,7 @@ describe("UpdatesStore", () => {
       {
         version: async () => ({
           current: "0.14.0",
-          ready: { version: "0.15.0", current: "0.14.0", error: null },
+          ready: { version: "0.15.0", current: "0.14.0", postponed: false, error: null },
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},
@@ -380,7 +396,7 @@ describe("UpdatesStore", () => {
       {
         version: async () => ({
           current: "0.14.0",
-          ready: { version: "0.15.0", current: "0.14.0", error: null },
+          ready: { version: "0.15.0", current: "0.14.0", postponed: false, error: null },
         }),
         check: async () => ({ current: "0.14.0", update: null }),
         install: async () => {},

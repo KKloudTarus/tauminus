@@ -107,7 +107,7 @@ export class UpdatesStore {
               notes: "",
             },
             progress: 100,
-            postponed: false,
+            postponed: status.ready.postponed,
             error: status.ready.error ?? undefined,
           });
         } else if (current && !this.#state.current) {
