@@ -4243,10 +4243,7 @@ export class AppShell {
       if (this.#latched(targetPaneId) || paneController.atSecretPrompt) {
         return "the terminal is asking for a password or another secret";
       }
-      if (!paneController.terminal.modes.bracketedPasteMode) {
-        return "Bracketed paste is not active in the target terminal, so multi-line notes cannot be pasted without pressing Enter.";
-      }
-      return undefined;
+      return paneController.diffNotePasteProblem;
     };
     const initialProblem = verifyTarget();
     if (initialProblem) {

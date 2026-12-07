@@ -1431,6 +1431,23 @@ export class TerminalController {
     return acknowledgement;
   }
 
+  /** Why multiline diff notes cannot safely be inserted into this agent. */
+  get diffNotePasteProblem(): string | undefined {
+    const tmux = this.#spec.kind === "runtime" && this.#spec.key.instance.startsWith("tmux:");
+    if (tmux && !this.#controlPane) {
+      // The ordinary tmux client enables paste on its outer PTY independently of the pane.
+      return "This tmux attachment cannot verify the agent pane’s paste mode. Your notes are saved. Copy the preview or choose another agent.";
+    }
+    if (this.terminal.modes.bracketedPasteMode) return undefined;
+    const hint = tmux
+      ? " Stock tmux 3.7 or later can report the pane’s existing mode on reattach."
+      : "";
+    return (
+      "Could not verify bracketed paste. Your notes are saved. Enable bracketed paste in this agent while the tab is open, or choose another agent." +
+      hint
+    );
+  }
+
   /** Whether the shell is asking for a password or another secret now. */
   get atSecretPrompt(): boolean {
     return atSecretPrompt(this.terminal.buffer.active);

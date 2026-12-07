@@ -253,10 +253,17 @@ fn window_and_cursor_lines_are_read() {
     let vim = PaneCursor::parse("0 5 1 1 0 1 0 1").unwrap();
     assert!(!vim.bracket_paste);
     assert!(
-        PaneCursor::parse("0 5 1 1 0 1 0 1 1")
+        PaneCursor::parse("0 5 1 1 0 1 0 1 3.7c:1")
             .unwrap()
             .bracket_paste
     );
+    for field in ["3.6a:", "3.6a:1", "3.7c:0", "3.7c:", "1", "unknown:1"] {
+        assert!(
+            !PaneCursor::parse(&format!("0 5 1 1 0 1 0 1 {field}"))
+                .unwrap()
+                .bracket_paste
+        );
+    }
     assert!(vim.keypad && vim.mouse_button && vim.mouse_sgr && !vim.mouse_any);
 }
 

@@ -1392,7 +1392,7 @@ describe("GitDiffTab diff line notes", () => {
     await expect
       .element(view.getByTestId("send-notes-error"))
       .toHaveTextContent(
-        "Bracketed paste is not active in the target terminal, so multi-line notes cannot be pasted without pressing Enter.",
+        "Could not verify bracketed paste. Your notes are saved. Enable bracketed paste in this agent while the tab is open, or choose another agent.",
       );
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
     expect(await harness.diffNotes.list(projectId)).toHaveLength(1);
@@ -1473,7 +1473,7 @@ describe("GitDiffTab diff line notes", () => {
     await expect
       .element(view.getByTestId("send-notes-error"))
       .toHaveTextContent(
-        "Bracketed paste is not active in the target terminal, so multi-line notes cannot be pasted without pressing Enter.",
+        "Could not verify bracketed paste. Your notes are saved. Enable bracketed paste in this agent while the tab is open, or choose another agent.",
       );
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
     expect(await harness.diffNotes.list(project.id)).toHaveLength(1);

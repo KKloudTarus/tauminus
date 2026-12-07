@@ -2351,6 +2351,16 @@ describe("a cached runtime pane on a host link", () => {
       ...(checkScreen ? { checkScreen } : {}),
     });
 
+  it("refuses diff notes when an ordinary tmux client enables paste on its outer PTY", async () => {
+    const pane = await cachedPane();
+    pane.links.publish(FRESH);
+    attachedAs(pane.sessions, 1, true);
+    pane.sessions.resolveOpen();
+    pane.sessions.events.onOutput(bytesOf("\u001b[?2004h"));
+    await vi.waitFor(() => expect(pane.controller.terminal.modes.bracketedPasteMode).toBe(true));
+    expect(pane.controller.diffNotePasteProblem).toContain("cannot verify the agent pane");
+  });
+
   /** A pane cached over "cached top", attached again by a client that marks no first screen. */
   const markerless = async () => {
     const pane = await cachedPane("cached top\r\n");

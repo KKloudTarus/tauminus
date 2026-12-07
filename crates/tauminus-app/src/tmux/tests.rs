@@ -369,12 +369,16 @@ impl FakeTmux {
             return (vec![reply], true, String::new());
         }
         if line.starts_with("display-message -p -t %") {
-            let cursor = if state.bracket_paste && line.contains("#{bracket_paste_flag}") {
-                "3 1 0 0 0 0 0 0 1"
+            let field = if TmuxVersion::reports_bracket_paste(&state.version) {
+                if state.bracket_paste { "1" } else { "0" }
             } else {
-                "3 1 0"
+                ""
             };
-            return (vec![cursor.into()], true, String::new());
+            return (
+                vec![format!("3 1 0 0 0 0 0 0 {}:{field}", state.version)],
+                true,
+                String::new(),
+            );
         }
         if line.starts_with("send-keys -H -t %") {
             let target = pane(line);
@@ -3260,7 +3264,7 @@ mod real {
             });
             tokio::spawn(async move {
                 while let Some(input) = inputs.recv().await {
-                    let Some((input, _delivery)) = input.at_writer() else {
+                    let Some((input, delivery)) = input.at_writer() else {
                         continue;
                     };
                     let bytes = match input {
@@ -3272,7 +3276,13 @@ mod real {
                         _ => continue,
                     };
                     if stdin.write_all(&bytes).await.is_err() {
+                        if let Some(delivery) = delivery {
+                            delivery.failed_tail();
+                        }
                         return;
+                    }
+                    if let Some(delivery) = delivery {
+                        delivery.finished();
                     }
                 }
             });
@@ -3565,6 +3575,104 @@ mod real {
         match attached.how {
             AttachedHow::Control(opened) => opened,
             other @ AttachedHow::Pty(_) => panic!("expected control mode: {other:?}"),
+        }
+    }
+
+    /// The receiver establishes its mode before a control client attaches and reads
+    /// the terminal's DECRQM reply independently of the application's snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "uses tmux and python3 on a private server"]
+    async fn real_tmux_cold_diff_note_paste_obeys_the_pane_mode() {
+        const RECEIVER: &str = r#"import os, pathlib, select, sys, time, tty
+root = pathlib.Path(sys.argv[1])
+tty.setraw(0)
+os.write(1, b"note receiver" + b"\x1b[?2004" + sys.argv[2].encode() + b"\x1b[?2004$p")
+reply = b""
+while not reply.endswith(b"$y"):
+    reply += os.read(0, 64)
+(root / "mode").write_bytes(reply)
+received = bytearray()
+while True:
+    if select.select([0], [], [], 0.03)[0]:
+        received.extend(os.read(0, 4096))
+        (root / "received").write_bytes(received)
+    elif (root / "finish").exists():
+        (root / "final").write_bytes(received)
+        break
+time.sleep(10)
+"#;
+        const NOTE: &[u8] = b"\x1b[200~file.txt:1\nannotation\x1b[201~";
+        for enabled in [false, true] {
+            let rig = rig("tauminus-cold-note");
+            let dir = &rig.server.0;
+            rig.server
+                .tmux(&[
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "notes",
+                    "python3",
+                    "-c",
+                    RECEIVER,
+                    dir.to_str().unwrap(),
+                    if enabled { "h" } else { "l" },
+                ])
+                .await;
+            let mode = if enabled {
+                b"\x1b[?2004;1$y"
+            } else {
+                b"\x1b[?2004;2$y"
+            };
+            until("receiver confirmed its own mode", || {
+                std::fs::read(dir.join("mode")).is_ok_and(|reply| reply == mode)
+            })
+            .await;
+            let version = rig
+                .server
+                .tmux(&["display-message", "-p", "#{version}"])
+                .await;
+            let reports =
+                TmuxVersion::parse(&version).unwrap() >= TmuxVersion { major: 3, minor: 7 };
+            let identity = rig.server.identity("notes").await;
+            let opened = control(
+                rig.attach(&identity, &Topology::default(), &Sink::default())
+                    .await
+                    .unwrap(),
+            );
+            let sink = Sink::default();
+            let window = &opened.windows[0];
+            let id = rig
+                .tmuxes
+                .attach_window(
+                    opened.control,
+                    window.window,
+                    window.pane,
+                    TerminalSize::default(),
+                    sink.clone(),
+                )
+                .await
+                .unwrap();
+            until("cold redraw completed", || !sink.drawn().is_empty()).await;
+            let verified = sink.text().contains("\x1b[?2004h");
+            assert_eq!(
+                verified,
+                enabled && reports,
+                "server {version}, enabled {enabled}"
+            );
+            if verified {
+                assert!(
+                    send_and_confirm(&rig.sessions, id, String::from_utf8(NOTE.to_vec()).unwrap())
+                        .await
+                );
+                until("receiver got exactly one complete paste", || {
+                    std::fs::read(dir.join("received")).is_ok_and(|bytes| bytes == NOTE)
+                })
+                .await;
+            }
+            std::fs::write(dir.join("finish"), []).unwrap();
+            until("receiver drained its input", || dir.join("final").exists()).await;
+            let wanted = if verified { NOTE } else { &[] };
+            assert_eq!(std::fs::read(dir.join("final")).unwrap(), wanted);
         }
     }
 
@@ -4125,33 +4233,35 @@ async fn a_swap_before_the_layout_update_refuses_the_capture_and_the_keys_and_th
     assert!(executed(&world, "capture").iter().all(|(_, w)| w == "@1"));
 }
 
+async fn send_and_confirm(sessions: &SessionManager, id: SessionId, text: String) -> bool {
+    let permit = sessions.try_reserve_input(id).unwrap().unwrap();
+    let (reply, result) = oneshot::channel();
+    assert!(
+        sessions
+            .admit_text(
+                id,
+                permit,
+                text,
+                false,
+                (
+                    Box::new(|start| matches!(start(), std::task::Poll::Ready(true))),
+                    Box::new(|_| {})
+                ),
+                Some(Box::new(move |ok| {
+                    let _ = reply.send(ok);
+                }))
+            )
+            .unwrap()
+    );
+    tokio::time::timeout(Duration::from_secs(5), result)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keys_typed_after_a_swap_and_before_the_layout_update_are_refused() {
-    async fn send(world: &World, id: SessionId, text: String) -> bool {
-        let permit = world.sessions.try_reserve_input(id).unwrap().unwrap();
-        let (reply, result) = oneshot::channel();
-        assert!(
-            world
-                .sessions
-                .admit_text(
-                    id,
-                    permit,
-                    text,
-                    false,
-                    (
-                        Box::new(|start| matches!(start(), std::task::Poll::Ready(true))),
-                        Box::new(|_| {})
-                    ),
-                    Some(Box::new(move |ok| {
-                        let _ = reply.send(ok);
-                    }))
-                )
-                .unwrap()
-        );
-        result.await.unwrap()
-    }
     let world = two_windows();
-    world.tmux.state().bracket_paste = true;
     let opened = world.open().await.unwrap();
     let sink = Sink::default();
     let id = world
@@ -4166,14 +4276,13 @@ async fn keys_typed_after_a_swap_and_before_the_layout_update_are_refused() {
         .await
         .unwrap();
     until("the screen", || sink.text().contains("screen of 1")).await;
-    assert!(sink.text().contains("\x1b[?2004h"));
     // Every guarded send-keys reply must succeed, including a multi-line encoding.
-    assert!(send(&world, id, "x".repeat(2048)).await);
+    assert!(send_and_confirm(&world.sessions, id, "x".repeat(2048)).await);
     world.tmux.state().keys.clear();
     world.tmux.state().executed.clear();
     // Confirmed and live. Then the swap, with its layout notification held.
     swap_host_panes(&world, 1, 2);
-    assert!(!send(&world, id, "undelivered".into()).await);
+    assert!(!send_and_confirm(&world.sessions, id, "undelivered".into()).await);
     until("the refusal ends the session", || {
         !lock(&sink.exits).is_empty()
     })
