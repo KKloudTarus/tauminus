@@ -612,6 +612,16 @@ fn text_from_the_host_is_made_visible_before_a_view_sees_it() {
     // Two different commands never look alike: the escape of one is not the
     // text of the other.
     assert_ne!(visible("rm\n-rf"), visible("rm -rf"));
+    for (control, marker) in [
+        ("\n", "␊"),
+        ("\t", "␉"),
+        ("\u{7f}", "␡"),
+        ("\u{200b}", "⟨U+200B⟩"),
+    ] {
+        assert_ne!(visible(control), visible(marker));
+    }
+    assert_eq!(visible("left␊right"), "left⟨U+240A⟩right");
+    assert_eq!(visible("⟨U+240A⟩"), "⟨U+27E8⟩U+240A⟩");
     // The approval a view receives carries the visible text.
     let (mut core, _) = live_core(1);
     let json = held_json(1, 1, AGENT).replace("rm -rf build", "rm \\u001b[31m x \u{202e}");
