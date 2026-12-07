@@ -611,7 +611,7 @@ impl SessionManager {
         target: SessionId,
         guards: &[crate::agents::InputGuard],
         source_echo: &[u8],
-        start: impl FnOnce() -> bool,
+        start: impl FnOnce() -> std::task::Poll<bool>,
     ) -> Result<(), Refusal> {
         let mut panes = Vec::with_capacity(guards.len() + 1);
         panes.push((target, None));
@@ -639,7 +639,11 @@ impl SessionManager {
         {
             return Err(Refusal::SecretPrompt);
         }
-        if start() { Ok(()) } else { Err(Refusal::Busy) }
+        match start() {
+            std::task::Poll::Ready(true) => Ok(()),
+            std::task::Poll::Ready(false) => Err(Refusal::Failed),
+            std::task::Poll::Pending => Err(Refusal::Busy),
+        }
     }
 
     /// The last [`RECENT_OUTPUT`] bytes of output, kept in memory only.

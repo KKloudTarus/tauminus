@@ -1641,6 +1641,25 @@ async fn a_busy_confirmed_answer_keeps_its_confirmation_for_one_retry() {
     );
     assert_eq!(result.unwrap().unwrap_err().skip.refusal, Refusal::Busy);
     assert_eq!(world.agents.gate_input(id, Some(&offer)), Ok(()));
+    // A writer can be ready without sending a byte. Its error still
+    // reaches the adapter and the same live prompt can be retried.
+    for attempt in [Ok(0usize), Err(())] {
+        let (result, first) = tokio::join!(
+            world
+                .agents
+                .write_input(id, "yes\r".into(), Some(&offer), Vec::new()),
+            async {
+                let (_, delivery) = input.recv().await.unwrap().split_delivery();
+                delivery.unwrap().poll_start(
+                    || std::task::Poll::Ready(attempt),
+                    |n| matches!(n, Ok(n) if *n > 0),
+                )
+            }
+        );
+        assert_eq!(first, std::task::Poll::Ready(Some(attempt)));
+        assert_eq!(result.unwrap().unwrap_err().skip.refusal, Refusal::Failed);
+        assert_eq!(world.agents.gate_input(id, Some(&offer)), Ok(()));
+    }
     let (result, sent) = tokio::join!(
         world
             .agents

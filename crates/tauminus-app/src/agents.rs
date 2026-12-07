@@ -2160,7 +2160,7 @@ impl AgentSessions {
             let agents = Arc::downgrade(self);
             let decide = answer.clone();
             let check: crate::ports::BeginWrite =
-                Box::new(move |start: &mut dyn FnMut() -> bool| {
+                Box::new(move |start: &mut dyn FnMut() -> std::task::Poll<bool>| {
                     let Some(agents) = agents.upgrade() else {
                         return false;
                     };
@@ -2190,7 +2190,13 @@ impl AgentSessions {
                         id,
                         &guards,
                         source_echo.as_deref().unwrap_or_default(),
-                        || admitted.elapsed() <= HANDOFF && start(),
+                        || {
+                            if admitted.elapsed() <= HANDOFF {
+                                start()
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        },
                     ) {
                         decide(Err(refused(None, reason)));
                         return false;

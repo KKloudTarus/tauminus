@@ -69,13 +69,11 @@ impl fmt::Debug for TerminalInput {
 #[derive(Clone)]
 pub struct InputDelivery(Arc<DeliveryState>);
 
-/// The check runs once, with the agent record lock held. `start` tries the
-/// first write and says whether the transport took it, failed or not; false
-/// means the transport cannot take it now. The check returns false once it
-/// has refused and answered (a transport that cannot take the write is a
-/// busy refusal), and true once the write started; the outcome then goes to
-/// the [`ReportWrite`].
-pub(crate) type BeginWrite = Box<dyn FnOnce(&mut dyn FnMut() -> bool) -> bool + Send>;
+/// The check runs once under the agent record lock. The first write
+/// returns Pending when busy, or Ready with whether it sent anything.
+/// The check answers refusals and returns true for an admitted delivery.
+pub(crate) type BeginWrite =
+    Box<dyn FnOnce(&mut dyn FnMut() -> std::task::Poll<bool>) -> bool + Send>;
 
 /// Receives whether the first write of an allowed delivery reached the
 /// transport. Called at most once; a delivery dropped undecided reports false.
@@ -93,6 +91,10 @@ impl WriteDecision {
     }
 
     fn report(&self, sent: bool) {
+        // The gate already reported the reason for a refused handoff.
+        if self.refused() {
+            return;
+        }
         let report = self
             .report
             .lock()
@@ -219,20 +221,28 @@ impl InputDelivery {
                 Poll::Ready(None)
             };
         }
-        let mut write = Some(write);
+        let mut attempt = Some((write, sent));
         let mut result = Poll::Pending;
         let allowed = check.take().expect("pending write check")(&mut || {
-            result = write.take().expect("one writer poll")().map(Some);
-            result.is_ready()
+            let (write, sent) = attempt.take().expect("one writer poll");
+            write().map(|first| {
+                let delivered = sent(&first);
+                result = Poll::Ready(Some(first));
+                delivered
+            })
         });
         let _ = decision.allowed.set(allowed);
         drop(check);
         if !allowed {
-            return Poll::Ready(None);
+            // Preserve a ready error or zero-byte result for the adapter.
+            // A refused delivery cannot start another chunk.
+            return if result.is_ready() {
+                result
+            } else {
+                Poll::Ready(None)
+            };
         }
-        if let Poll::Ready(Some(first)) = &result {
-            decision.report(sent(first));
-        }
+        decision.report(true);
         result
     }
 
@@ -267,7 +277,13 @@ impl InputDelivery {
         if let Some(allowed) = decision.allowed.get() {
             return *allowed;
         }
-        let allowed = check.take().expect("pending write check")(&mut || ready);
+        let allowed = check.take().expect("pending write check")(&mut || {
+            if ready {
+                std::task::Poll::Ready(true)
+            } else {
+                std::task::Poll::Pending
+            }
+        });
         let _ = decision.allowed.set(allowed);
         allowed
     }
@@ -320,10 +336,12 @@ impl InputDelivery {
                 let _ = refused.send(TestOutcome::Refused);
                 return false;
             }
-            if start() {
-                return true;
-            }
-            let _ = refused.send(TestOutcome::Busy);
+            let outcome = match start() {
+                std::task::Poll::Ready(true) => return true,
+                std::task::Poll::Ready(false) => TestOutcome::Failed,
+                std::task::Poll::Pending => TestOutcome::Busy,
+            };
+            let _ = refused.send(outcome);
             false
         });
         let report: ReportWrite = Box::new(move |sent| {

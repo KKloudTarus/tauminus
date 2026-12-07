@@ -694,7 +694,8 @@ async fn a_refused_write_at_the_tmux_transport_preserves_the_next_reply() {
                 false,
                 (
                     Box::new(move |start| {
-                        let allowed = prompt.load(Ordering::Acquire) && start();
+                        let allowed = prompt.load(Ordering::Acquire)
+                            && start() == std::task::Poll::Ready(true);
                         refused.take().unwrap().send(!allowed).unwrap();
                         allowed
                     }),
@@ -5607,7 +5608,7 @@ fn admit_interrupt(world: &World, id: SessionId) -> oneshot::Receiver<&'static s
                 true,
                 (
                     Box::new(move |start| {
-                        let started = start();
+                        let started = start() == std::task::Poll::Ready(true);
                         tell.take()
                             .unwrap()
                             .send(if started { "sent" } else { "busy" })
