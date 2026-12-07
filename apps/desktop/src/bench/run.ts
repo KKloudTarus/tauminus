@@ -78,8 +78,11 @@ async function waitFor(check: () => boolean, timeoutMs: number): Promise<boolean
  * erases it with a backspace, which every shell takes; cmd.exe has no
  * Ctrl+U to clear a line.
  */
-function probe(controller: TerminalController): Promise<number> {
-  const { terminal } = controller;
+export function probe(terminal: TerminalController["terminal"]): Promise<number> {
+  const buffer = terminal.buffer.active;
+  const wrap = buffer.cursorX >= terminal.cols;
+  const x = wrap ? 0 : buffer.cursorX;
+  const y = buffer.baseY + buffer.cursorY + Number(wrap);
   return new Promise((resolve) => {
     const started = performance.now();
     let parsed = false;
@@ -91,12 +94,17 @@ function probe(controller: TerminalController): Promise<number> {
       resolve(value);
     };
     const written = terminal.onWriteParsed(() => {
-      parsed = true;
+      parsed =
+        buffer.getLine(y)?.getCell(x)?.getChars() === "x" &&
+        buffer.baseY + buffer.cursorY === y &&
+        buffer.cursorX === x + 1;
     });
-    const rendered = terminal.onRender(() => {
-      if (parsed) finish(performance.now() - started);
+    const rendered = terminal.onRender(({ start, end }) => {
+      const row = y - buffer.viewportY;
+      if (parsed && start <= row && row <= end) finish(performance.now() - started);
     });
-    const timer = setTimeout(() => finish(2000), 2000);
+    // A missed echo still counts against the latency budget.
+    const timer = setTimeout(() => finish(performance.now() - started), 2000);
     terminal.input("x");
   });
 }
@@ -110,10 +118,10 @@ function note(controller: TerminalController, text: string): void {
   type(controller, `xtask flood note ${toHex(`${new Date().toISOString()} ${text}`)}`);
 }
 
-async function scenario(
+export async function scenario(
   name: string,
   quiet: TerminalController | undefined,
-  watched: TerminalController,
+  watched: TerminalController | undefined,
   start: () => void,
   done: () => boolean,
   timeoutMs: number,
@@ -125,15 +133,17 @@ async function scenario(
     counter.tick(at);
     requestAnimationFrame(frame);
   };
+  const firstFrame = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+  counter.tick(firstFrame);
   requestAnimationFrame(frame);
-  const startedAt = epoch();
+  const startedAt = performance.timeOrigin + firstFrame;
   start();
   const latencies: number[] = [];
   const until = performance.now() + timeoutMs;
   let completed = false;
   let nextNote = performance.now() + 60_000;
   while (performance.now() < until) {
-    if (quiet && performance.now() > nextNote) {
+    if (quiet && watched && performance.now() > nextNote) {
       nextNote += 60_000;
       const last = tail(watched, 1).slice(0, 60);
       note(
@@ -142,7 +152,7 @@ async function scenario(
       );
     }
     // oxlint-disable-next-line no-await-in-loop -- one probe at a time, 250 ms apart
-    if (quiet) latencies.push(await probe(quiet));
+    if (quiet) latencies.push(await probe(quiet.terminal));
     if (done()) {
       completed = true;
       break;
@@ -151,10 +161,12 @@ async function scenario(
     await sleep(250);
   }
   running = false;
+  const lastFrame = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+  counter.tick(lastFrame);
   return {
     name,
     startedAt,
-    endedAt: epoch(),
+    endedAt: performance.timeOrigin + lastFrame,
     frames: counter.frames,
     droppedShare: counter.droppedShare,
     maxGapMs: counter.maxGapMs,
@@ -254,7 +266,7 @@ export async function runBenchmark(shell: AppShell): Promise<void> {
     await scenario(
       "blank page for 10 s",
       undefined,
-      floods[0]!,
+      floods[0],
       () => {},
       () => performance.now() > blankUntil,
       12_000,
@@ -276,7 +288,7 @@ export async function runBenchmark(shell: AppShell): Promise<void> {
     await scenario(
       "full shell idle for 10 s",
       undefined,
-      floods[0]!,
+      floods[0],
       () => {},
       () => performance.now() > idleUntilAt,
       12_000,
@@ -293,7 +305,7 @@ export async function runBenchmark(shell: AppShell): Promise<void> {
     await scenario(
       "text 500 MiB in one pane",
       quiet,
-      floods[0]!,
+      floods[0],
       () => type(floods[0]!, "xtask flood text 500 plain"),
       () => finished(floods[0]!, "plain"),
       900_000,
@@ -314,7 +326,7 @@ export async function runBenchmark(shell: AppShell): Promise<void> {
       await scenario(
         "text 500 MiB with busy spinner",
         quiet,
-        floods[0]!,
+        floods[0],
         () => type(floods[0]!, "xtask flood text 500 spinner"),
         () => finished(floods[0]!, "spinner"),
         900_000,
@@ -332,7 +344,7 @@ export async function runBenchmark(shell: AppShell): Promise<void> {
       await scenario(
         `yes for 60 s in three panes, round ${round}`,
         quiet,
-        floods[0]!,
+        floods[0],
         () => {
           for (const pane of floods) type(pane, `xtask flood yes 60 ${marker}`);
         },
