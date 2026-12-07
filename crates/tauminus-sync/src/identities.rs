@@ -18,7 +18,7 @@ pub(crate) const SECRET_FIELDS: [&str; 2] = ["password", "key"];
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Key {
+struct KeyMaterial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     certificate: Option<String>,
     private_key: String,
@@ -36,7 +36,7 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    key: Option<Key>,
+    key: Option<KeyMaterial>,
 }
 
 /// The list as JSON, in a buffer wiped when dropped. O(n).
@@ -48,7 +48,7 @@ pub(crate) fn to_json(identities: &[SyncedIdentity]) -> Result<Zeroizing<Vec<u8>
             name: i.name.clone(),
             user: i.user.clone(),
             password: i.password.as_deref().cloned(),
-            key: i.private_key.as_ref().map(|k| Key {
+            key: i.private_key.as_ref().map(|k| KeyMaterial {
                 private_key: k.as_str().to_owned(),
                 certificate: i.certificate.clone(),
                 passphrase: i.passphrase.as_deref().cloned(),

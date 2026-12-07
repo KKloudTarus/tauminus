@@ -676,6 +676,90 @@ async fn a_snapshot_is_written_at_the_hosts_version_older_peers_read() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn a_schema_one_peer_keeps_shared_certificates_intact_until_it_upgrades() {
+    use tauminus_app::ports::{Secret, SyncedIdentity};
+
+    let (a, mut b, root) = pair("certificate-schema").await;
+    let target = Folder::new(root.join("target"));
+    let key = join(&target, "correct horse").unwrap();
+    Arc::get_mut(&mut b.remote.inner).unwrap().max_schema = BASE_SCHEMA;
+    let mut local = SyncData {
+        identities: vec![SyncedIdentity {
+            id: "shared-key".into(),
+            name: "Shared key".into(),
+            user: None,
+            password: None,
+            private_key: Some(Secret::new("key".into())),
+            passphrase: None,
+            certificate: None,
+        }],
+        ..SyncData::default()
+    };
+    sync_projects(&a.remote, local.clone()).await;
+    let original = sync_projects(&b.remote, SyncData::default()).await.data;
+    assert_eq!(original.identities, local.identities);
+    assert!(
+        objects(&target, &key)
+            .iter()
+            .all(|(_, p)| p["schema"] == BASE_SCHEMA)
+    );
+
+    local.identities[0].certificate = Some("user certificate".into());
+    let staged = a.remote.merge(local.clone()).await.unwrap();
+    assert_eq!(staged.data.identities, local.identities);
+    let local_header = || {
+        a.remote
+            .inner
+            .read_local(&a.remote.inner.state_path, "state")
+            .unwrap()
+            .unwrap()
+    };
+    // This is the actual schema-one local decoder. A downgrade cannot use
+    // a staged or published base without first reading its metadata.
+    assert!(serde_json::from_slice::<State>(&local_header()).is_err());
+    for part in [
+        SyncPart::Identities,
+        SyncPart::Hosts,
+        SyncPart::Projects,
+        SyncPart::Snippets,
+    ] {
+        a.remote.adopt(part).await.unwrap();
+    }
+    a.remote.publish().await.unwrap();
+    assert!(serde_json::from_slice::<State>(&local_header()).is_err());
+    let before = objects(&target, &key);
+    assert!(
+        before
+            .iter()
+            .any(|(_, p)| p["schema"] == CERTIFICATE_SCHEMA)
+    );
+    let seen = std::fs::read(&b.remote.inner.state_path).unwrap();
+    assert!(matches!(
+        b.remote.merge(original.clone()).await,
+        Err(SyncError::Newer(_))
+    ));
+    b.remote.publish().await.unwrap();
+    assert_eq!(std::fs::read(&b.remote.inner.state_path).unwrap(), seen);
+    assert_eq!(objects(&target, &key), before);
+
+    Arc::get_mut(&mut b.remote.inner).unwrap().max_schema = SCHEMA;
+    let restored = sync_projects(&b.remote, original).await.data;
+    assert_eq!(restored.identities, local.identities);
+    local.identities.clear();
+    sync_projects(&a.remote, local).await;
+    let (state, _) = a.remote.inner.load().unwrap();
+    assert!(
+        objects(&target, &key)
+            .iter()
+            .any(|(_, p)| p["device"] == state.device
+                && p["seq"] == state.seq
+                && p["schema"] == BASE_SCHEMA)
+    );
+    assert!(serde_json::from_slice::<State>(&local_header()).is_ok());
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Every object on the target that opens, with its name and payload JSON.
 fn objects(target: &Folder, key: &SyncKey) -> Vec<(String, Value)> {
     target

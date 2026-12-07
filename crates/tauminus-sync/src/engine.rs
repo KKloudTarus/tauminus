@@ -36,8 +36,10 @@ use crate::target::{KEY, MAX_KEY_FILE, MAX_OBJECT, Target, object_name, parse_ob
 
 mod projects;
 
-/// The payload format this build writes and the newest it reads.
-const SCHEMA: u32 = 1;
+const BASE_SCHEMA: u32 = 1;
+/// First reader that preserves certificates paired with a shared private key.
+const CERTIFICATE_SCHEMA: u32 = 2;
+const SCHEMA: u32 = CERTIFICATE_SCHEMA;
 /// Largest object once inflated: about 7 MB at 10 000 hosts with ten
 /// fields each; the rest is room for hosts at their list limits.
 const MAX_PLAIN: u64 = 512 * 1024 * 1024;
@@ -88,6 +90,21 @@ const SNIPPET_KINDS: [(&str, &str); 1] = [("snippets", "snippet")];
 /// The parts a sync saves and adopts one by one: the identities, the
 /// hosts, the projects, the snippets.
 const PARTS: usize = 4;
+
+fn wire_schema(doc: &Doc) -> u32 {
+    if doc.records.iter().any(|(id, record)| {
+        id.starts_with("identity:")
+            && record.alive()
+            && record
+                .fields
+                .get("key")
+                .is_some_and(|cell| cell.value.get("certificate").is_some())
+    }) {
+        CERTIFICATE_SCHEMA
+    } else {
+        BASE_SCHEMA
+    }
+}
 
 /// The lowest hosts version that holds the document (ADR 0030). A clear
 /// still needs the host-order version so older writers cannot delete it.
@@ -167,7 +184,7 @@ struct PayloadOut<'a> {
 impl<'a> PayloadOut<'a> {
     fn of(state: &'a State, now: u64) -> Self {
         Self {
-            schema: SCHEMA,
+            schema: wire_schema(&state.doc),
             hosts_version: hosts_wire_version(&state.doc),
             snippets_version: interchange::SNIPPETS_VERSION,
             device: &state.device,
@@ -200,6 +217,9 @@ struct Payload {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct State {
+    /// The installed header also protects any staged document until adoption finishes.
+    #[serde(skip)]
+    local_schema: u32,
     device: String,
     seq: u64,
     clock: Clock,
@@ -286,6 +306,7 @@ impl State {
             hex
         });
         Ok(Self {
+            local_schema: BASE_SCHEMA,
             clock: Clock::new(device.clone()),
             device,
             seq: 0,
@@ -361,6 +382,7 @@ impl std::fmt::Debug for Inner {
 }
 
 struct Inner {
+    max_schema: u32,
     target: Arc<dyn Target>,
     key: SyncKey,
     state_path: PathBuf,
@@ -380,6 +402,7 @@ impl Remote {
     pub fn new(target: Arc<dyn Target>, key: SyncKey, state_path: PathBuf) -> Self {
         Self {
             inner: Arc::new(Inner {
+                max_schema: SCHEMA,
                 target,
                 key,
                 state_path,
@@ -398,6 +421,7 @@ impl Remote {
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                max_schema: SCHEMA,
                 target,
                 key,
                 state_path,
@@ -744,9 +768,27 @@ impl Inner {
     /// again as a first sync.
     fn load(&self) -> Result<(State, bool), SyncError> {
         match self.read_local(&self.state_path, "state")? {
-            Some(plain) => serde_json::from_slice(&plain)
-                .map(|state| (state, true))
-                .map_err(|e| SyncError::Invalid(format!("the sync state: {e}"))),
+            Some(plain) => {
+                #[derive(Deserialize)]
+                struct LocalHeader {
+                    schema: Option<u32>,
+                }
+                let invalid = |e| SyncError::Invalid(format!("the sync state: {e}"));
+                let header: LocalHeader = serde_json::from_slice(&plain).map_err(invalid)?;
+                if let Some(schema) = header.schema {
+                    if schema > self.max_schema {
+                        return Err(SyncError::Newer(format!("local sync format {schema}")));
+                    }
+                    let mut saved: VersionedState<State> =
+                        serde_json::from_slice(&plain).map_err(invalid)?;
+                    saved.state.local_schema = schema;
+                    Ok((saved.state, true))
+                } else {
+                    serde_json::from_slice(&plain)
+                        .map(|state| (state, true))
+                        .map_err(invalid)
+                }
+            }
             None => Ok((State::new()?, false)),
         }
     }
@@ -808,6 +850,22 @@ impl Inner {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(SyncError::Target(format!("the sync state: {e}"))),
+        }
+    }
+
+    // A downgraded client may have already seen every remote object and rely
+    // solely on its local base. It must fail to deserialize its state before
+    // merging or publishing, including while a certificate is only staged.
+    fn save_state(&self, state: &mut State, staged: Option<&Doc>) -> Result<(), SyncError> {
+        let mut schema = wire_schema(&state.doc).max(staged.map_or(BASE_SCHEMA, wire_schema));
+        if state.staged {
+            schema = schema.max(state.local_schema);
+        }
+        state.local_schema = schema;
+        if schema > BASE_SCHEMA {
+            self.save_local(&self.state_path, "state", &VersionedState { schema, state })
+        } else {
+            self.save_local(&self.state_path, "state", state)
         }
     }
 
@@ -884,7 +942,7 @@ impl Inner {
                     own_seq = own_seq.max(seq);
                     found = true;
                 }
-                Err(error @ SyncError::Target(_)) => return Err(error),
+                Err(error @ (SyncError::Target(_) | SyncError::Newer(_))) => return Err(error),
                 Err(_) => forged.push(name.clone()),
             }
         }
@@ -1017,7 +1075,7 @@ impl Inner {
         if pending.own {
             pending.state.published = false;
         }
-        self.save_local(&self.state_path, "state", &pending.state)?;
+        self.save_state(&mut pending.state, Some(&pending.base))?;
         *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(pending);
         Ok(())
     }
@@ -1165,7 +1223,7 @@ impl Inner {
         };
         // The versions first: a newer format's doc may not parse here.
         let header: Header = serde_json::from_slice(&plain).map_err(invalid)?;
-        if header.schema > SCHEMA
+        if header.schema > self.max_schema
             || header.hosts_version > interchange::HOSTS_VERSION
             || header.snippets_version > interchange::SNIPPETS_VERSION
         {
@@ -1322,7 +1380,7 @@ impl Inner {
         if doc_changed || (whole && !self.doc_path().is_file()) {
             self.save_local(&self.doc_path(), "doc", &pending.state.doc)?;
         }
-        self.save_local(&self.state_path, "state", &pending.state)?;
+        self.save_state(&mut pending.state, Some(&pending.base))?;
         if whole {
             let _ = std::fs::remove_file(self.staged_path());
             if pending.projects.is_some() {
@@ -1435,8 +1493,14 @@ impl Inner {
         state.written = now;
         state.untold.clear();
         state.echo_due = None;
-        self.save_local(&self.state_path, "state", &state)
+        self.save_state(&mut state, None)
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct VersionedState<T> {
+    schema: u32,
+    state: T,
 }
 
 /// The versions an object says it holds, read ahead of the rest.
