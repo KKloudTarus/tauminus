@@ -74,6 +74,37 @@ export function rememberPaneConversation(
   }
 }
 
+/** Read the CLI's last diagnostic after xterm has joined split chunks and interpreted styling. */
+function rejectedReference(
+  terminal: TerminalController,
+  ref: ConversationSpec,
+): string | undefined {
+  const screen = terminal.terminal.buffer.active;
+  const lines: string[] = [];
+  for (
+    let i = Math.max(0, screen.baseY + screen.cursorY - 32);
+    i <= screen.baseY + screen.cursorY;
+    i++
+  ) {
+    const line = screen.getLine(i);
+    if (!line) continue;
+    const value = line.translateToString(true);
+    if (line.isWrapped && lines.length) lines[lines.length - 1] += value;
+    else lines.push(value);
+  }
+  const prefix =
+    ref.cli === "codex"
+      ? /^no saved session found with id\s*:?\s*/iu
+      : /^no conversation found with (?:session )?id\s*:?\s*/iu;
+  for (const line of lines.toReversed()) {
+    const diagnostic = line.trim().replace(/^error:\s*/iu, "");
+    if (!prefix.test(diagnostic)) continue;
+    const idAndHelp = diagnostic.replace(prefix, "");
+    if (idAndHelp === ref.id || idAndHelp.startsWith(ref.id + ".")) return diagnostic;
+  }
+  return undefined;
+}
+
 /** Replace only the lost pane. Split siblings, tab placement and focus survive the resume. */
 export function resumeLostPane(shell: AppShell, pane: PaneId): void {
   const original = shell.workspace.terminal(pane);
@@ -143,18 +174,23 @@ export function resumeLostPane(shell: AppShell, pane: PaneId): void {
       return;
     }
     if (state.kind !== "exited" && state.kind !== "failed" && state.kind !== "cached") return;
-    stop();
     // Loss of a connection says nothing about whether the resumed process failed.
     if (
       state.kind === "cached" ||
       (state.kind === "failed" && state.agentLost) ||
       (state.kind === "exited" && (state.lost || state.code === 0 || state.code === null))
-    )
+    ) {
+      stop();
       return;
+    }
+    if (state.kind === "exited" && !terminal.outputSettled) return;
+    stop();
+    const rejection = state.kind === "exited" ? rejectedReference(terminal, ref) : undefined;
+    if (state.kind === "exited" && terminal.agentResponded && !rejection) return;
     const cause =
       state.kind === "failed"
         ? state.message
-        : cliName(ref.cli) + " exited with code " + String(state.code);
+        : (rejection ?? cliName(ref.cli) + " exited with code " + String(state.code));
     queueMicrotask(() => {
       if (shell.workspace.terminal(resumed) === terminal) fallback(resumed, cause);
     });

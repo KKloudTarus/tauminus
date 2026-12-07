@@ -727,6 +727,14 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
+          // A short-lived process can report exit before xterm finishes its diagnostic.
+          if (
+            this.#status.kind === "exited" &&
+            this.#spec.kind === "plain-agent" &&
+            this.outputSettled
+          ) {
+            this.#notify();
+          }
         }
         if (first) {
           first.bytes -= bytes;
@@ -1335,9 +1343,14 @@ export class TerminalController {
     );
   }
 
-  /** A status report or an interactive exchange established the resumed CLI. */
+  /** The CLI supplied a recognized prompt, turn or result. */
   agentReady = false;
+  agentResponded = false;
   #awaitingAgentResponse = false;
+
+  get outputSettled(): boolean {
+    return this.#sessionWritten === this.#sessionParsed;
+  }
 
   rememberConversation(conversation: ConversationSpec): void {
     const spec = this.#spec;
@@ -2974,6 +2987,7 @@ export class TerminalController {
     // may be parsed before `open` returns.
     this.#parsedBytes = 0;
     this.agentReady = false;
+    this.agentResponded = false;
     this.#awaitingAgentResponse = false;
     // The new session's first screen is its own to mark.
     this.#sessionWritten = 0;
@@ -3339,7 +3353,7 @@ export class TerminalController {
       return;
     }
     if (this.#awaitingAgentResponse) {
-      this.agentReady = true;
+      this.agentResponded = true;
       this.#awaitingAgentResponse = false;
     }
     this.#sessionWritten += data.byteLength;

@@ -68,8 +68,12 @@ async function restored({
   const { added: project } = await projects.add({ host, name: "Reports", path: FOLDER });
   const sessions = fakeSessionsOver(projects);
   let finishAgent: ((code: number) => void) | undefined;
+  let agentOutput: ((text: string) => void) | undefined;
   const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
-    if (spec.kind === "plain-agent") finishAgent = (code) => events.onExit(code, false);
+    if (spec.kind === "plain-agent") {
+      finishAgent = (code) => events.onExit(code, false);
+      agentOutput = (text) => events.onOutput(new TextEncoder().encode(text));
+    }
     if (spec.kind === "plain-agent" && launchGate) await launchGate;
     if (reject && spec.kind === "plain-agent") {
       throw new SessionCommandError({ code: "not_found", message: MISSING_CLI });
@@ -141,6 +145,10 @@ async function restored({
     project,
     tab,
     store,
+    printAgent: (text: string) => {
+      if (!agentOutput) throw new Error("Expected an opened agent PTY");
+      agentOutput(text);
+    },
     exitAgent: (code: number) => {
       if (!finishAgent) throw new Error("Expected an opened agent PTY");
       finishAgent(code);
@@ -309,6 +317,32 @@ it.each(["typed input", "agent prompt"] as const)(
     expect(store.saved?.tabs[0]?.tree).toMatchObject({
       launch: { reason: "plainAgentExited", conversation: { cli: "codex", id: ID, hostId: null } },
     });
+  },
+);
+
+it.each(["codex", "claude-code"] as const)(
+  "retains an explicit %s rejection that arrives after a banner and typed input",
+  async (cli) => {
+    const { resume, opened, project, printAgent, exitAgent } = await restored({ cli });
+    await resume.click();
+    await vi.waitFor(() => expect(terminal().getStatus().kind).toBe("running"));
+    printAgent("\r\nWelcome to the project host\r\n");
+    await vi.waitFor(() => expect(screenText()).toContain("Welcome to the project host"));
+    terminal().terminal.input("hello", true);
+    const prefix =
+      cli === "codex"
+        ? "No saved session found with ID "
+        : "No conversation found with session ID: ";
+    printAgent("\r\n" + prefix.slice(0, 7));
+    printAgent(prefix.slice(7) + ID + "\r\n");
+    exitAgent(1);
+    await vi.waitFor(() =>
+      expect(terminal().spec).toMatchObject({ kind: "host", project: project.id, folder: FOLDER }),
+    );
+    await vi.waitFor(() => expect(screenText()).toContain(prefix + ID));
+    expect(opened()).toEqual(["runtime", "plain-agent", "host"]);
+    terminal().terminal.input("echo usable-again\r", true);
+    await vi.waitFor(() => expect(screenText()).toMatch(/(?:^|\n)usable-again(?:\n|$)/u));
   },
 );
 
