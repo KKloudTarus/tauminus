@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { connectedLink, reconnectingLink } from "@/features/hosts/test-support.ts";
+import { connectedLink, reconnectingLink, unreachableLink } from "@/features/hosts/test-support.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -310,7 +310,7 @@ it.each(["ssh", "telnet", "mosh"] as const)(
       // oxlint-disable-next-line no-await-in-loop -- mount each tab while it is active
       await mount(shell);
     }
-    publish(primary.id, { kind: "connected" });
+    publish(primary.id, connectedLink());
     const send = vi.spyOn(shell, "sendSnippet");
     const panel = await openSnippets(shell, primary);
     await panel.getByRole("button", { name: "Run on sessions" }).click();
@@ -324,11 +324,12 @@ it.each(["ssh", "telnet", "mosh"] as const)(
           : "Mosh client running with 1 session. Remote health unknown";
     await expect.element(panel.getByRole("group", { name: `Secondary · ${before}` })).toBeVisible();
     loseSecondary();
-    if (protocol === "ssh")
-      publish(secondary.id, { kind: "unreachable", sinceMs: null, reason: "Offline" });
+    if (protocol === "ssh") publish(secondary.id, unreachableLink(Date.now(), "Offline"));
     const after =
-      protocol === "ssh" ? "Unreachable: Offline" : "Disconnected: the connection was lost";
-    const cached = panel.getByRole("group", { name: `Secondary · ${after}` }).getByRole("checkbox");
+      protocol === "ssh"
+        ? /^Secondary · Unreachable since .+: Offline$/u
+        : "Secondary · Disconnected: the connection was lost";
+    const cached = panel.getByRole("group", { name: after }).getByRole("checkbox");
     await cached.click();
     await expect.element(cached).toBeChecked();
     await expect
