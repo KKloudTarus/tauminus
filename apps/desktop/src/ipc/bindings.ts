@@ -671,7 +671,7 @@ export const commands = {
 	 *  Opens SFTP to a saved host, on the connection its forwards share, with
 	 *  any question on `on_prompt`.
 	 */
-	sftpOpen: (host: string, onPrompt: Channel<PromptRequest>) => typedError<SftpHandle, CommandError>(__TAURI_INVOKE("sftp_open", { host, onPrompt })),
+	sftpOpen: (host: string, onPrompt: Channel<PromptRequest>, onClosed: Channel<null>) => typedError<SftpHandle, CommandError>(__TAURI_INVOKE("sftp_open", { host, onPrompt, onClosed })),
 	sftpClose: (id: number) => __TAURI_INVOKE<void>("sftp_close", { id }),
 	/**  A remote folder's entries, at most 100 000. */
 	sftpList: (id: number, path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),

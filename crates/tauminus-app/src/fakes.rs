@@ -202,6 +202,7 @@ impl FakeConnector {
 #[derive(Default)]
 pub(crate) struct FakeConnection {
     pub(crate) closed: AtomicBool,
+    closed_event: watch::Sender<bool>,
     pub(crate) next_port: AtomicUsize,
     /// Forwards started, kept so a test can end them.
     pub(crate) forwards: Mutex<Vec<Arc<watch::Sender<ForwardStatus>>>>,
@@ -1023,6 +1024,7 @@ impl FakeConnection {
     /// Ends every forward this connection runs, as a dropped link does.
     pub(crate) fn drop_link(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.closed_event.send_replace(true);
         for status in self.forwards.lock().unwrap().iter() {
             status.send_modify(|s| s.ended = Some("the connection closed".into()));
         }
@@ -1148,7 +1150,10 @@ impl SshConnection for FakeConnection {
     }
 
     fn closed(&self) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::pending())
+        let mut closed = self.closed_event.subscribe();
+        Box::pin(async move {
+            let _ = closed.wait_for(|v| *v).await;
+        })
     }
 }
 

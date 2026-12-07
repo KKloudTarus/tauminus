@@ -132,6 +132,7 @@ pub struct TransferState {
 }
 
 struct Session {
+    _browse_lifetime: tokio::sync::oneshot::Sender<()>,
     host: HostId,
     sftp: Arc<dyn SftpPort>,
     login: Login,
@@ -452,6 +453,17 @@ impl Files {
         login: &Login,
         prompter: Arc<dyn Prompter>,
     ) -> Result<u64, FilesError> {
+        self.open_observed(login, prompter, None).await
+    }
+
+    /// Opens a browse session and optionally notifies its view when that SSH transport closes.
+    /// Closing the browse session releases the observer independently of queued transfers.
+    pub async fn open_observed(
+        &self,
+        login: &Login,
+        prompter: Arc<dyn Prompter>,
+        on_closed: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<u64, FilesError> {
         if self.inner.lock().sessions.len() >= MAX_SESSIONS {
             return Err(FilesError::TooManySessions);
         }
@@ -470,9 +482,11 @@ impl Files {
         let session = Arc::clone(&sftp);
         state.next_session += 1;
         let id = state.next_session;
+        let (lifetime, ended) = tokio::sync::oneshot::channel();
         state.sessions.insert(
             id,
             Session {
+                _browse_lifetime: lifetime,
                 host: login.host.clone(),
                 sftp,
                 login: login.clone(),
@@ -480,6 +494,11 @@ impl Files {
             },
         );
         drop(state);
+        if let Some(on_closed) = on_closed {
+            tokio::spawn(async move {
+                tokio::select! { biased; _ = ended => {}, () = connection.closed() => on_closed() }
+            });
+        }
         retry_discards(&self.inner, login, session);
         Ok(id)
     }

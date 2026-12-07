@@ -424,6 +424,41 @@ it.each(["retry", "resume"] as const)(
   },
 );
 
+it("invalidates an idle standalone pane on transport closure without a refresh", async () => {
+  const client = fakeFiles();
+  const original = client.open.bind(client);
+  let disconnected: (() => void) | undefined;
+  vi.spyOn(client, "open").mockImplementation((host, ask, closed) => {
+    disconnected = closed;
+    return original(host, ask, closed);
+  });
+  const page = await render(
+    <SftpPage
+      client={client}
+      shell={shell}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const pane = page.getByRole("region", { name: "Destination", exact: true });
+  await pane.getByRole("button", { name: "Connect to browse" }).click();
+  await pane.getByRole("row").filter({ hasText: "app.log" }).click();
+  const copy = page.getByRole("button", { name: "Copy selected to Source" });
+  await expect.element(copy).toBeEnabled();
+  if (!disconnected) throw new Error("missing connection observer");
+  const prior = disconnected;
+  prior();
+  await expect.element(pane.getByText("Not connected", { exact: true })).toBeVisible();
+  await expect.element(pane.getByRole("grid")).not.toBeInTheDocument();
+  await expect.element(copy).toBeDisabled();
+  await pane.getByRole("button", { name: "Connect to browse" }).click();
+  await expect.element(pane.getByRole("grid")).toBeVisible();
+  prior();
+  await expect.element(pane.getByText("Connected", { exact: true })).toBeVisible();
+});
+
 it("clears a lost standalone browse session and reconnects from the same pane", async () => {
   const client = fakeFiles(),
     close = vi.spyOn(client, "close"),

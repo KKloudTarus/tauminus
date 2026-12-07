@@ -278,10 +278,14 @@ pub(crate) async fn sftp_open(
     files: State<'_, Arc<Files>>,
     host: String,
     on_prompt: Channel<PromptRequest>,
+    on_closed: Channel<()>,
 ) -> Result<SftpHandle, CommandError> {
     let login = crate::ssh::login(&hosts, &vault, &gate, &host).await?;
     let prompter = crate::ssh::prompter(&broker, on_prompt);
-    let id = files.open(&login, prompter).await?;
+    let notify = Box::new(move || {
+        let _ = on_closed.send(());
+    });
+    let id = files.open_observed(&login, prompter, Some(notify)).await?;
     let home = match files.sftp(id)?.canonicalize(".").await {
         Ok(home) => home,
         Err(error) => {

@@ -25,7 +25,7 @@ export interface TransferAck {
 
 /** Files on saved hosts and on this machine, and the transfers between them. */
 export interface FilesClient {
-  open(host: string, onPrompt: PromptHandler): Promise<SftpHandle>;
+  open(host: string, onPrompt: PromptHandler, onClosed?: () => void): Promise<SftpHandle>;
   close(id: number): Promise<void>;
   list(id: number, path: string): Promise<Listing>;
   change(id: number, change: ChangeSpec): Promise<void | number | { id: number; workPath: string }>;
@@ -81,9 +81,10 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 }
 
 export const tauriFiles: FilesClient = {
-  open: (host, onPrompt) => {
+  open: (host, onPrompt, onClosed) => {
     const prompts = promptChannel(onPrompt);
-    return unwrap(commands.sftpOpen(host, prompts));
+    const closed = new Channel<null>(() => onClosed?.());
+    return unwrap(commands.sftpOpen(host, prompts, closed));
   },
   close: (id) => commands.sftpClose(id).then(() => {}),
   list: (id, path) => unwrap(commands.sftpList(id, path)),

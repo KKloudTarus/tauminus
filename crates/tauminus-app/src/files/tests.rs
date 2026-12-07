@@ -30,6 +30,28 @@ async fn open(files: &Files) -> u64 {
         .unwrap()
 }
 
+#[tokio::test]
+async fn standalone_browse_observes_its_transport_ending_without_a_request() {
+    let (connector, files) = files();
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let id = files
+        .open_observed(
+            &login("db", "db.internal"),
+            prompter(),
+            Some(Box::new(move || {
+                let _ = send.send(());
+            })),
+        )
+        .await
+        .unwrap();
+    connector.made.lock().unwrap()[0].drop_link();
+    tokio::time::timeout(Duration::from_secs(2), recv)
+        .await
+        .unwrap()
+        .unwrap();
+    files.close(id);
+}
+
 fn limits(concurrent: usize) -> TransferLimits {
     TransferLimits {
         concurrent,

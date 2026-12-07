@@ -184,7 +184,13 @@ export class FilesStore {
     this.#set({ ...this.#state, status: "opening", error: undefined });
     try {
       const [handle, home] = await Promise.all([
-        this.#client.open(this.#host, (prompt, withdrawn) => this.#ask(prompt, withdrawn)),
+        this.#client.open(
+          this.#host,
+          (prompt, withdrawn) => this.#ask(prompt, withdrawn),
+          () => {
+            if (this.#openVersion === version) this.#disconnected("The SFTP connection closed");
+          },
+        ),
         this.#client.localHome(),
       ]);
       if (version !== this.#openVersion || this.#state.status === "closed") {
@@ -194,6 +200,7 @@ export class FilesStore {
       this.#session = handle.id;
       this.#set({ ...this.#state, status: "open" });
       await Promise.all([this.goLocal(home), this.goRemote(handle.home)]);
+      if (version !== this.#openVersion) return;
       // The queue lives in the backend: show what an earlier view left in it,
       // and keep reading while any of it runs.
       this.#watch();
@@ -205,6 +212,11 @@ export class FilesStore {
       }
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
     }
+  }
+
+  #disconnected(error: string): void {
+    this.close();
+    this.#set({ ...this.#state, status: "failed", error });
   }
 
   close(): void {
@@ -410,8 +422,7 @@ export class FilesStore {
         error instanceof SessionCommandError &&
         (error.code === "connect_failed" || error.code === "not_found")
       ) {
-        this.close();
-        this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
+        this.#disconnected(messageOf(error));
       } else {
         this.#setSide(side, { loading: false, error: messageOf(error) });
       }
