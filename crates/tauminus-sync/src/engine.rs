@@ -35,6 +35,7 @@ use crate::stamp::Clock;
 use crate::target::{KEY, MAX_KEY_FILE, MAX_OBJECT, Target, object_name, parse_object};
 
 mod projects;
+mod snippet_profile;
 
 const BASE_SCHEMA: u32 = 1;
 /// First reader that preserves certificates paired with a shared private key.
@@ -457,6 +458,7 @@ struct Inner {
     target: Arc<dyn Target>,
     key: SyncKey,
     state_path: PathBuf,
+    legacy_path: Option<PathBuf>,
     pending: Mutex<Option<Pending>>,
     /// Wall-clock milliseconds; a test moves it.
     now: fn() -> u64,
@@ -467,20 +469,29 @@ fn target_error(error: &std::io::Error) -> SyncError {
 }
 
 impl Remote {
-    /// Syncs through `target` with `key`, keeping the base at
-    /// `state_path`.
+    /// Syncs through `target` with `key`. On first use, fork the base at
+    /// `state_path` for the independently editable v2 snippet library.
     #[must_use]
     pub fn new(target: Arc<dyn Target>, key: SyncKey, state_path: PathBuf) -> Self {
+        let mut dir = state_path.as_os_str().to_owned();
+        dir.push(".snippets-v2");
         Self {
             inner: Arc::new(Inner {
                 max_schema: SCHEMA,
                 target,
                 key,
-                state_path,
+                state_path: PathBuf::from(dir).join("state"),
+                legacy_path: Some(state_path),
                 pending: Mutex::new(None),
                 now: now_ms,
             }),
         }
+    }
+
+    /// Most engine tests exercise one already-selected storage generation.
+    #[cfg(test)]
+    fn at_profile(target: Arc<dyn Target>, key: SyncKey, state_path: PathBuf) -> Self {
+        Self::with_clock(target, key, state_path, now_ms)
     }
 
     #[cfg(test)]
@@ -496,6 +507,7 @@ impl Remote {
                 target,
                 key,
                 state_path,
+                legacy_path: None,
                 pending: Mutex::new(None),
                 now,
             }),
@@ -843,20 +855,26 @@ impl Inner {
     /// state was sealed, or damaged) counts as none: this device syncs
     /// again as a first sync.
     fn load(&self) -> Result<(State, bool), SyncError> {
-        match self.read_local(&self.state_path, "state")? {
+        self.prepare_snippet_profile()?;
+        let header = self.read_local(&self.state_path, "state")?;
+        self.decode_header(header.as_deref().map(Vec::as_slice))
+    }
+
+    fn decode_header(&self, header: Option<&[u8]>) -> Result<(State, bool), SyncError> {
+        match header {
             Some(plain) => {
                 #[derive(Deserialize)]
                 struct LocalHeader {
                     schema: Option<u32>,
                 }
                 let invalid = |e| SyncError::Invalid(format!("the sync state: {e}"));
-                let header: LocalHeader = serde_json::from_slice(&plain).map_err(invalid)?;
+                let header: LocalHeader = serde_json::from_slice(plain).map_err(invalid)?;
                 if let Some(schema) = header.schema {
                     if schema > self.max_schema {
                         return Err(SyncError::Newer(format!("local sync format {schema}")));
                     }
                     let mut saved: VersionedState<State> =
-                        serde_json::from_slice(&plain).map_err(invalid)?;
+                        serde_json::from_slice(plain).map_err(invalid)?;
                     saved.state.local_schema = schema;
                     // Earlier certificate builds recorded only the immediate
                     // predecessor. Its observed watermark is an upper bound;
@@ -870,7 +888,7 @@ impl Inner {
                     }
                     Ok((saved.state, true))
                 } else {
-                    serde_json::from_slice(&plain)
+                    serde_json::from_slice(plain)
                         .map(|state| (state, true))
                         .map_err(invalid)
                 }

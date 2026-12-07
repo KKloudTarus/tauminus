@@ -50,9 +50,10 @@ tree editor for no workload that needs them.
 
 The library lives in `snippets-v2.json`, written whole and atomically with
 the same writer conflict check as `hosts.json`. On first open it takes a
-copy of the previous `snippets.json`. Older clients continue to edit their
-own copy. Edits made after the two libraries split stay with the version
-that made them.
+copy of the previous `snippets.json`. Older clients continue to edit their own local copy.
+Sync opens a separate base and publisher for the upgraded library. Compatible
+snapshots can still move between clients through sync. A client that cannot
+read a description refuses that sync and can still edit its local file.
 
 A host lists up to eight startup selections in `hosts.json`. An upgraded
 selection contains hashes of the snippet ID and the exact body the user
