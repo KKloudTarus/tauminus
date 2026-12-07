@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { AboutDiagnostics } from "./AboutDiagnostics.tsx";
-import { HighlightSettings } from "@/features/triggers/HighlightSettings.tsx";
+import {
+  HighlightSettings,
+  type HighlightDraft,
+  hasHighlightEdits,
+} from "@/features/triggers/HighlightSettings.tsx";
 import { HistoryStorage } from "./HistoryStorage.tsx";
 import type { AppShell } from "@/app/shell.ts";
 import { HookEntries } from "./HookEntries.tsx";
@@ -183,6 +187,8 @@ export function SettingsDialog({
   const [group, setGroup] = useState<GroupId>(initialGroup ?? "appearance");
   const [hostId, setHostId] = useState<string | undefined>(initialHost);
   const [query, setQuery] = useState("");
+  const [highlightDraft, setHighlightDraft] = useState<HighlightDraft>();
+  const highlightDirty = hasHighlightEdits(highlightDraft);
   const [loaded, setLoaded] = useState<{ host: string | undefined; list: SettingView[] }>();
   const [failed, setFailed] = useState<{ host: string | undefined; why: string }>();
   const [pending, setPending] = useState<Record<string, Pend>>({});
@@ -751,6 +757,12 @@ export function SettingsDialog({
             store={historyShell.triggers}
             hosts={historyShell.hosts}
             hostId={hostId}
+            draft={highlightDraft}
+            setDraft={setHighlightDraft}
+            leaveEditor={(then) => {
+              if (highlightDirty) leave.current?.(then);
+              else then();
+            }}
           />
         )}
         {group === "history" && historyShell && (
@@ -870,7 +882,7 @@ export function SettingsDialog({
       size="lg"
       title="Settings"
       className="tm-settings"
-      dirty={dirty}
+      dirty={dirty || highlightDirty}
       leaveRef={leave}
       onClose={onClose}
       footer={
