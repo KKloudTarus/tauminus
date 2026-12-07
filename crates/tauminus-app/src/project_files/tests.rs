@@ -686,7 +686,7 @@ async fn agent_upload_reports_a_private_sanitized_destination_in_the_transfer_qu
     assert_eq!(row.status, TransferStatus::Completed, "{:?}", row.cause);
     assert_eq!(row.destination, path);
     assert_eq!(row.source, "flight_plan_.txt");
-    assert_eq!(row.hosts, [host]);
+    assert_eq!(row.hosts.as_slice(), std::slice::from_ref(&host));
     assert!(path.starts_with("/tmp/tauminus-agent-"));
     assert!(path.ends_with("/flight_plan_.txt"));
     let (parent, _) = path.rsplit_once('/').unwrap();
@@ -707,6 +707,34 @@ async fn agent_upload_reports_a_private_sanitized_destination_in_the_transfer_qu
             .is_err()
     );
     assert_eq!(queue.transfers().len(), 1);
+
+    let (pending, unpublished) = queue
+        .upload_for_agent(
+            &project,
+            &target,
+            tempfile::tempfile().unwrap(),
+            "pending.txt",
+            "/tmp",
+        )
+        .await
+        .unwrap();
+    let other = tauminus_domain::HostId::parse("another-target").unwrap();
+    assert_eq!(queue.cancel_host(&other), 0);
+    assert_eq!(queue.cancel_host(&host), 1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !queue
+            .transfers()
+            .iter()
+            .any(|row| row.id == pending && row.status == TransferStatus::Cancelled)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let storage = state.lock().unwrap();
+    assert!(storage.entries.contains_key(&path));
+    assert!(!storage.entries.contains_key(&unpublished));
 }
 
 struct GitMetadata {
