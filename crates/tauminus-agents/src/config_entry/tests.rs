@@ -402,13 +402,36 @@ fn removal_preserves_a_concurrent_save_and_can_be_retried() {
     assert_eq!(run(), None);
     assert_eq!(std::fs::read(&file).unwrap(), b"original\nowned\n");
     std::fs::remove_file(&publish).unwrap();
+    let edited = dir.join("edited");
+    std::fs::write(&edited, b"original\nowned\neditor save\n").unwrap();
+    std::fs::rename(&edited, &file).unwrap();
     assert_eq!(
         run(),
         Some(0),
         "a dead owner's unclaimed sentinel permits retry"
     );
-    assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\neditor save\n");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::write(&file, b"original\nowned\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(
+        &publish,
+        b"#!/bin/sh\nchmod 0600 ./hooks && exec /bin/mv \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&publish, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(run(), Some(6));
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\nowned\n");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::remove_file(&publish).unwrap();
+    assert_eq!(run(), Some(0));
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     std::fs::write(&file, b"original\nowned\n").unwrap();
     std::fs::write(
         &publish,

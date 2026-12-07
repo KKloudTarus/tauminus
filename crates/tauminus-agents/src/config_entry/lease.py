@@ -4,6 +4,7 @@
 import errno
 import fcntl
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,15 @@ with open(held, "rb") as original, open(base, "rb") as snapshot:
             sys.exit(6)
         if not chunk:
             break
+    # Never publish permissions or ownership copied before a user's change.
+    # Recheck after the byte comparison, on the captured inode and the actual
+    # replacement, even when the edit left all file bytes untouched.
+    current = os.fstat(original.fileno())
+    replacement = os.stat(staged, follow_symlinks=False)
+    if (stat.S_IMODE(current.st_mode), current.st_uid, current.st_gid) != (
+        stat.S_IMODE(replacement.st_mode), replacement.st_uid, replacement.st_gid
+    ):
+        sys.exit(6)
     try:
         os.link(staged, target)
     except FileExistsError:

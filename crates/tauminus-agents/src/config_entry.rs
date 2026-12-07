@@ -76,8 +76,9 @@ for previous in "./.tauminus-hook-$receipt-"????????; do
     kill -0 "$pid" 2>/dev/null && exit 7
     [ ! -L "$previous/held" ] && [ ! -L "$previous/new" ] && [ ! -L "$previous/original" ] || exit 7
     if [ "$old" -ef "$previous/sentinel" ]; then
-        # The owner stopped before claiming the public config.
-        [ ! -L "$previous/sentinel" ] && [ "$f" -ef "$previous/original" ] || exit 7
+        # Nothing was displaced. An editor may have replaced or removed the
+        # public name since then; inspect that current name from scratch.
+        [ ! -L "$previous/sentinel" ] || exit 7
     elif [ ! "$old" -ef "$previous/original" ]; then
         exit 7
     elif [ -e "$f" ]; then
