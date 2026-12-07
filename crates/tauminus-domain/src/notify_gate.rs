@@ -138,14 +138,18 @@ impl NotifyGate {
         if self.shown.as_ref() == Some(key) || s.muted || s.cancelled || !enabled(kind) {
             return None;
         }
-        while self.expiry.front().is_some_and(|(until, _)| *until <= now) {
-            if let Some((_, id)) = self.expiry.pop_front() {
-                self.projects.remove(&id);
-            }
+        // Each successful dispatch enqueues at most one deadline. Retire at most one
+        // here too, even when a burst of projects expired at the same instant.
+        if let Some((until, id)) = self.expiry.pop_front_if(|(until, _)| *until <= now)
+            && self.projects.get(&id) == Some(&until)
+        {
+            self.projects.remove(&id);
         }
         if s.last
             .is_some_and(|last| now.saturating_sub(last) < INTERVAL)
-            || project.is_some_and(|id| self.projects.contains_key(id))
+            || project
+                .and_then(|id| self.projects.get(id))
+                .is_some_and(|until| now < *until)
         {
             return None;
         }
@@ -194,6 +198,31 @@ mod tests {
             }
             assert_eq!(gate.take(HOLD, &key, None, |_| true), None);
         }
+    }
+
+    #[test]
+    fn renewing_a_project_in_a_backlog_keeps_its_new_deadline() {
+        let mut gate = NotifyGate::default();
+        let target = ProjectId::parse("project-63").unwrap();
+        let send =
+            |gate: &mut NotifyGate, now, session: &SessionKey, project: Option<&ProjectId>| {
+                gate.report(now, session, Notice::NeedsInput);
+                gate.take(now, session, project, |_| true)
+            };
+        for i in 0..64 {
+            let id = ProjectId::parse(&format!("project-{i}")).unwrap();
+            assert!(send(&mut gate, Duration::ZERO, &key(&i.to_string()), Some(&id)).is_some());
+        }
+        assert!(send(&mut gate, INTERVAL, &key("renew"), Some(&target)).is_some());
+        // Exactly one retired and one added on renewal. The old deadline is still queued.
+        assert_eq!(gate.expiry.len(), 64);
+        let before = INTERVAL + Duration::from_secs(4);
+        for _ in 0..63 {
+            assert_eq!(send(&mut gate, before, &key("other"), Some(&target)), None);
+        }
+        assert_eq!(gate.expiry.len(), 1);
+        assert_eq!(gate.projects.get(&target), Some(&(INTERVAL * 2)));
+        assert!(send(&mut gate, INTERVAL * 2, &key("other"), Some(&target)).is_some());
     }
 
     #[test]
