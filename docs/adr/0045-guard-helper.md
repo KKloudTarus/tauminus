@@ -1005,10 +1005,20 @@ another way, the code's way is recorded here.
   host's saved login once more: when that is no longer the lease's login, the
   verdict is `unchecked`, with no offer and no `rm` step, since advice about
   one server followed on another could remove a working helper. The status
-  names the login it read (its binding and `user@host:port`), and the `rm`
-  step names that `user@host:port`. Host tools drops a status whose
-  `user@host:port` is not the host's current one, and mounts the section
-  again when the host's target changes, which clears what it showed.
+  names the login it read: its binding, its `user@host:port` and its jump
+  hosts. The binding hashes the resolved target (every jump host, the route,
+  the destination with the user an identity sets in place of the saved one,
+  and the port) and the identity, so the same address behind another bastion
+  is another binding. `guard_helper_login` gives the login the host resolves
+  to now, without connecting. Host tools and the launcher's dialog read it
+  again when the host's entry, its link state or the vault's identities
+  change, and show a status, its offer or its `rm` step only while the
+  status's binding equals the current one. A change of route, user or
+  identity drops the advice as soon as the new login is read, before any new
+  status. The frontend never derives a login from the host list. The `rm`
+  step names the login's `user@host:port` and its jump hosts. The binding
+  holds no host key: it is fixed before a connection exists, and the
+  known-hosts check refuses a server whose key is not the saved one.
 - Every negative verdict rests on facts the server reported. `unsafe-folder`
   needs a reported kind, owner or mode that rules the folder out. The SFTP
   adapter keeps each attribute the server left out as absent: no

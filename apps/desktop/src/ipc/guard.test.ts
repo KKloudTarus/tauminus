@@ -14,6 +14,7 @@ import type {
 
 const commands = vi.hoisted(() => ({
   guardHelperStatus: vi.fn<typeof wireCommands.guardHelperStatus>(),
+  guardHelperLogin: vi.fn<typeof wireCommands.guardHelperLogin>(),
   guardHelperInstall: vi.fn<typeof wireCommands.guardHelperInstall>(),
   guardReply: vi.fn<typeof wireCommands.guardReply>(),
   guardApprovals: vi.fn<typeof wireCommands.guardApprovals>(),
@@ -116,7 +117,7 @@ describe("tauriGuard", () => {
   it("reads the helper status and installs through the backend, as it answers", async () => {
     const status: GuardHelperStatusView = {
       hostId: "web",
-      login: { binding: "b1", endpoint: "dev@web.lan:22" },
+      login: { binding: "b1", endpoint: "dev@web.lan:22", via: ["jump@bastion.lan:22"] },
       helper: {
         state: "unavailable",
         code: "not-installed",
@@ -130,6 +131,10 @@ describe("tauriGuard", () => {
     commands.guardHelperStatus.mockResolvedValueOnce({ status: "ok", data: status });
     await expect(tauriGuard.helperStatus("web")).resolves.toEqual(status);
     expect(commands.guardHelperStatus).toHaveBeenCalledWith("web");
+
+    commands.guardHelperLogin.mockResolvedValueOnce({ status: "ok", data: status.login });
+    await expect(tauriGuard.helperLogin("web")).resolves.toEqual(status.login);
+    expect(commands.guardHelperLogin).toHaveBeenCalledWith("web");
 
     const result: GuardInstallResultView = {
       installed: true,

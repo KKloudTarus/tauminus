@@ -16,11 +16,13 @@ import {
   type InstallOfferView,
   type InstallRequestView,
   type RemoveStepView,
+  type CheckedLoginView,
 } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
 export type {
   ApprovalView,
+  CheckedLoginView,
   GuardApprovalEventView,
   GuardDecisionView,
   GuardHelperStatusView,
@@ -46,6 +48,12 @@ export interface GuardClient {
    * action confirms.
    */
   helperStatus(hostId: string): Promise<GuardHelperStatusView>;
+  /**
+   * The login `hostId` resolves to now, read without connecting and without
+   * reading the host; `null` when it resolves to none. A view shows a status
+   * only while its `login.binding` is this one's.
+   */
+  helperLogin(hostId: string): Promise<CheckedLoginView | null>;
   /**
    * Installs the helper after the user's yes. `request` carries the digest of
    * the offer as it was shown, and the host name typed when the offer asks for it
@@ -163,6 +171,7 @@ function share(): Shared {
 
 export const tauriGuard: GuardClient = {
   helperStatus: (hostId) => unwrap(commands.guardHelperStatus(hostId)),
+  helperLogin: (hostId) => unwrap(commands.guardHelperLogin(hostId)),
   installHelper: (request) => unwrap(commands.guardHelperInstall(request)),
   reply: async (reply) => {
     await unwrap(commands.guardReply(reply));

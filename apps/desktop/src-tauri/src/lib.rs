@@ -172,6 +172,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         agents::agent_input_changed,
         agents::agent_seen,
         guard::guard_helper_status,
+        guard::guard_helper_login,
         guard::guard_helper_install,
         guard::guard_reply,
         guard::guard_approvals,

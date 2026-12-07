@@ -241,6 +241,8 @@ pub struct PreflightLease {
     pub binding: String,
     /// `user@host:port` of the login the link was made for. No secret is in it.
     pub endpoint: String,
+    /// `user@host:port` of each jump host of that login, in order.
+    pub via: Vec<String>,
 }
 impl std::fmt::Debug for PreflightLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -478,6 +480,10 @@ impl crate::guard_broker::InstallLink for PreflightLease {
         &self.endpoint
     }
 
+    fn via(&self) -> &[String] {
+        &self.via
+    }
+
     fn family(&self) -> OsFamily {
         self.family
     }
@@ -541,6 +547,16 @@ impl crate::guard_broker::InstallLinks for SshHosts {
                 .await
                 .ok()?;
             Some(Arc::new(lease) as Arc<dyn crate::guard_broker::InstallLink>)
+        })
+    }
+
+    fn login<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> BoxFuture<'a, Option<crate::guard_broker::CheckedLogin>> {
+        Box::pin(async move {
+            let login = self.logins.login(host).await.ok()?;
+            Some(crate::guard_broker::CheckedLogin::of(&login))
         })
     }
 }
@@ -802,12 +818,11 @@ impl SshHosts {
             .login(id)
             .await
             .map_err(|_| crate::preflight::Reason::Unreachable)?;
-        let binding = crate::preflight::login_binding(&login);
-        let destination = &login.target.destination;
-        let endpoint = format!(
-            "{}@{}:{}",
-            destination.user, destination.host, destination.port
-        );
+        let crate::guard_broker::CheckedLogin {
+            binding,
+            endpoint,
+            via,
+        } = crate::guard_broker::CheckedLogin::of(&login);
         *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(binding.clone());
         let connection = if live_only {
             // The connection of the login resolved above, never of one looked
@@ -838,6 +853,7 @@ impl SshHosts {
             family,
             binding,
             endpoint,
+            via,
         })
     }
 

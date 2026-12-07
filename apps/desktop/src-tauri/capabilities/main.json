@@ -85,6 +85,7 @@
     "allow-agent-input-changed",
     "allow-agent-seen",
     "allow-guard-helper-status",
+    "allow-guard-helper-login",
     "allow-guard-helper-install",
     "allow-guard-reply",
     "allow-guard-approvals",

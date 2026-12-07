@@ -389,6 +389,16 @@ export const commands = {
 	 */
 	guardHelperStatus: (hostId: string) => typedError<GuardHelperStatusView, CommandError>(__TAURI_INVOKE("guard_helper_status", { hostId })),
 	/**
+	 *  The login the host resolves to now, read without connecting and without
+	 *  reading the host: what a view compares the login of a shown status with.
+	 *  `null` when the host does not resolve to a login.
+	 */
+	guardHelperLogin: (hostId: string) => typedError<{
+	binding: string,
+	endpoint: string,
+	via: string[],
+} | null, CommandError>(__TAURI_INVOKE("guard_helper_login", { hostId })),
+	/**
 	 *  Installs the helper on the host, after the user's yes. The dialog's offer
 	 *  comes back as the request: the host and the account are read again and the
 	 *  install runs only if they are what the user saw.
@@ -1241,13 +1251,16 @@ export type CheckFor =
 { kind: "project"; id: string };
 
 /**
- *  The login a status was read under. `binding` is opaque: equal bindings
- *  are the same login. `endpoint` is its `user@host:port`; a view drops a
- *  status whose endpoint is not the host's current one.
+ *  A login: the one a status was read under, or the one a host resolves to
+ *  now. `binding` is opaque: equal bindings are the same route, effective
+ *  user and identity. A view shows a status only while its binding is the
+ *  host's current one. `endpoint` is the destination's `user@host:port` after
+ *  any identity override, and `via` the jump hosts in order.
  */
 export type CheckedLoginView = {
 	binding: string,
 	endpoint: string,
+	via: string[],
 };
 
 export type ClashView = {
@@ -2992,11 +3005,13 @@ export type RefusalView = {
 
 /**
  *  The manual step that clears the helper's path: the login it applies to
- *  as `user@host:port`, the file, and the command that removes it, quoted
- *  for a POSIX shell.
+ *  as `user@host:port` with the jump hosts it goes through, the file, and the
+ *  command that removes it, quoted for a POSIX shell.
  */
 export type RemoveStepView = {
 	target: string,
+	/**  `user@host:port` of each jump host, in order; empty for a direct login. */
+	via: string[],
 	path: string,
 	command: string,
 };

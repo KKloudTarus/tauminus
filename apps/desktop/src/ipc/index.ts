@@ -243,6 +243,7 @@ export {
 } from "./agents.ts";
 export {
   type ApprovalView,
+  type CheckedLoginView,
   type GuardApprovalEventView,
   type GuardClient,
   type GuardDecisionView,

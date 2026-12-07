@@ -742,6 +742,7 @@ pub(super) struct Server {
     pub(super) commands: Arc<Commands>,
     pub(super) binding: String,
     pub(super) endpoint: String,
+    pub(super) via: Vec<String>,
 }
 
 /// The host's open connection: the server it reaches now. A host whose saved
@@ -764,6 +765,20 @@ impl InstallLinks for Links {
         *self.given.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         Box::pin(async move { Some(Arc::new(Link(server)) as Arc<dyn InstallLink>) })
     }
+
+    fn login<'a>(
+        &'a self,
+        _host: &'a HostId,
+    ) -> BoxFuture<'a, Option<crate::guard_broker::CheckedLogin>> {
+        let server = Arc::clone(&self.server.lock().unwrap_or_else(PoisonError::into_inner));
+        Box::pin(async move {
+            Some(crate::guard_broker::CheckedLogin {
+                binding: server.binding.clone(),
+                endpoint: server.endpoint.clone(),
+                via: server.via.clone(),
+            })
+        })
+    }
 }
 
 struct Link(Arc<Server>);
@@ -775,6 +790,10 @@ impl InstallLink for Link {
 
     fn endpoint(&self) -> &str {
         &self.0.endpoint
+    }
+
+    fn via(&self) -> &[String] {
+        &self.0.via
     }
 
     fn family(&self) -> OsFamily {
@@ -843,6 +862,7 @@ pub(super) fn server(fs: &FakeFs, binding: &str) -> Server {
         }),
         binding: binding.to_owned(),
         endpoint: format!("dev@{binding}.example:22"),
+        via: vec![format!("jump@{binding}.bastion:22")],
     }
 }
 

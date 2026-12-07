@@ -9,6 +9,7 @@ fn login() -> CheckedLogin {
     CheckedLogin {
         binding: "b1".into(),
         endpoint: "dev@web.example:22".into(),
+        via: vec!["jump@bastion.example:22".into()],
     }
 }
 
@@ -73,6 +74,7 @@ fn a_failed_file_at_the_helper_path_carries_the_manual_step_and_no_action() {
         remove,
         Some(RemoveStepView {
             target: "dev@web.example:22".into(),
+            via: vec!["jump@bastion.example:22".into()],
             path: path.into(),
             command: format!("rm '{path}'"),
         })

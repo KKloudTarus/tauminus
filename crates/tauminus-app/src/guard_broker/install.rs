@@ -751,14 +751,32 @@ pub enum HelperStatus {
     },
 }
 
-/// The login a status was read under: its binding
-/// (`preflight::login_binding`, the one the offer digest holds) and its
-/// `user@host:port`. A view drops a status whose login is not the host's
-/// current one, and names this endpoint in a manual step.
+/// The login a status was read under, or the one a host resolves to now: its
+/// binding (`preflight::login_binding`, the one the offer digest holds), its
+/// `user@host:port` after the identity's user name replaced the saved one, and
+/// each jump host in order. The binding hashes the whole resolved target
+/// (every hop, the route, the destination with its effective user and port)
+/// and the identity, so two servers reached through different jump hosts
+/// differ even at one address. A view shows a status only while its binding is
+/// the host's current one, and names this endpoint and route in a manual step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedLogin {
     pub binding: String,
     pub endpoint: String,
+    pub via: Vec<String>,
+}
+
+impl CheckedLogin {
+    /// What `login` is named by. O(J) in its jump hosts.
+    pub fn of(login: &crate::Login) -> Self {
+        let name =
+            |hop: &tauminus_domain::Endpoint| format!("{}@{}:{}", hop.user, hop.host, hop.port);
+        Self {
+            binding: crate::preflight::login_binding(login),
+            endpoint: name(&login.target.destination),
+            via: login.target.jumps.iter().map(name).collect(),
+        }
+    }
 }
 
 /// A status and the login it was read under, `None` when no lease was taken.
@@ -1067,6 +1085,13 @@ impl HelperInstaller {
         self.checked_status(host).await.status
     }
 
+    /// The login `host` resolves to now, read without connecting: a view
+    /// compares it with the login of the status it shows and drops that
+    /// status when they differ.
+    pub async fn current_login(&self, host: &HostId) -> Option<CheckedLogin> {
+        self.links.login(host).await
+    }
+
     /// [`Self::status`] with the login it was read under. The host's saved
     /// login is read again last, after every look and run: when it is no
     /// longer the lease's, the host was retargeted meanwhile and the verdict
@@ -1115,6 +1140,7 @@ impl HelperInstaller {
             login: Some(CheckedLogin {
                 binding: seen.plan.binding.clone(),
                 endpoint: seen.link.endpoint().to_owned(),
+                via: seen.link.via().to_vec(),
             }),
             status,
         }

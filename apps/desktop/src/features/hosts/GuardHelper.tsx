@@ -8,22 +8,32 @@
 // (and types the host name when the offer asks for it). A file that fails its
 // check at the helper's path is never replaced: the dialog shows the command
 // that removes it by hand.
+//
+// A status is about the server the host's login reached when it was read.
+// The backend names that login (its binding covers every jump host, the
+// destination with the user after any identity override, and the identity)
+// and names the login the host resolves to now. A status shows only while the
+// two bindings are equal: a change of route, user or identity drops its
+// advice the moment the new login is read, before any new status arrives.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button, Dialog, Field, TextInput } from "@/design/index.ts";
 import {
+  type CheckedLoginView,
   type GuardClient,
   type GuardHelperStatusView,
   type GuardInstallResultView,
   type HostActionView,
   type HostView,
   type InstallOfferView,
+  type LinkView,
   type RemoveStepView,
   installRequest,
   textClipboard,
 } from "@/ipc/index.ts";
 
+import { connectionOf } from "./host-status.ts";
 import { messageOf } from "./hosts-store.ts";
 
 import "./guard-helper.css";
@@ -58,35 +68,81 @@ export function helperAction(helper: HelperState): HelperAction {
   return null;
 }
 
-/** What shows when the host's login changed while it was read. */
-export const RETARGETED_REASON = "The host's address changed while it was read. Check again.";
+/** What shows when the host's login is not the one a status was read under. */
+export const RETARGETED_REASON =
+  "The host's login changed since it was read: its route, user or identity is another one. Check again.";
+
+const RETARGETED: HelperState = {
+  state: "unavailable",
+  code: "unchecked",
+  reason: RETARGETED_REASON,
+  action: "retry",
+  offer: null,
+  remove: null,
+};
 
 /**
- * The helper of a status read for the host at `endpoint` (`user@host:port`,
- * `null` when the host has no target): a status read under another login is
- * about another server, so its advice is dropped and the user checks again.
+ * The helper of `status` under the host's `current` login, as the backend
+ * gives both: a status read under another binding is about another server,
+ * so its advice is dropped and the user checks again. A status that names no
+ * login carries no advice and shows as it is.
  */
-export function helperFor(status: GuardHelperStatusView, endpoint: string | null): HelperState {
-  if (endpoint === null || status.login === null || status.login.endpoint === endpoint) {
-    return status.helper;
-  }
-  return {
-    state: "unavailable",
-    code: "unchecked",
-    reason: RETARGETED_REASON,
-    action: "retry",
-    offer: null,
-    remove: null,
-  };
+export function helperFor(
+  status: GuardHelperStatusView,
+  current: CheckedLoginView | null,
+): HelperState {
+  if (status.login === null || status.login.binding === current?.binding) return status.helper;
+  return RETARGETED;
 }
 
-/** `user@host:port` of a host's target, as the backend names a login. */
-export function endpointOf(
-  target: { readonly destination: { user: string; host: string; port: number } } | null,
-): string | null {
-  if (!target) return null;
-  const { user, host, port } = target.destination;
-  return `${user}@${host}:${port}`;
+/**
+ * When the host's login may have changed: the host as the list shows it (its
+ * address, route and identity), whether its link is up, and the vault's
+ * identities (a user name edited in one). A new value reads the login again;
+ * the binding the backend gives decides, never these fields.
+ */
+export function loginRevision(
+  host: HostView | undefined,
+  link: LinkView | undefined,
+  identities: readonly unknown[],
+): string {
+  return JSON.stringify([host ?? null, connectionOf(link)?.kind ?? null, identities]);
+}
+
+/**
+ * The login `hostId` resolves to now, as the backend gives it, read again on
+ * each new `revision`. `undefined` until the first answer; `null` when the
+ * host resolves to no login or the read failed. Only the newest answer is
+ * kept: one that arrives after a newer read started is dropped.
+ */
+export function useHostLogin(
+  client: () => Promise<GuardClient>,
+  hostId: string,
+  revision: string,
+): CheckedLoginView | null | undefined {
+  // The answer keeps the host and the revision it was read for.
+  const [read, setRead] = useState<{
+    host: string;
+    revision: string;
+    login: CheckedLoginView | null;
+  }>();
+  const reads = useRef(0);
+  useEffect(() => {
+    const id = ++reads.current;
+    void client()
+      .then((guard) => guard.helperLogin(hostId))
+      .then(
+        (login) => login,
+        () => null,
+      )
+      .then((login) => {
+        if (id === reads.current) setRead({ host: hostId, revision, login });
+      });
+    return () => {
+      reads.current += 1;
+    };
+  }, [client, hostId, revision]);
+  return read?.host === hostId ? read.login : undefined;
 }
 
 /** The step that clears the helper's path, when a file there fails its check. */
@@ -131,6 +187,14 @@ export function ManualStep({
         <dd>
           <code className="tm-guard-mono">{step.target}</code>
         </dd>
+        {step.via.length > 0 ? (
+          <>
+            <dt>Through</dt>
+            <dd>
+              <code className="tm-guard-mono">{step.via.join(", ")}</code>
+            </dd>
+          </>
+        ) : null}
         <dt>Path</dt>
         <dd>
           <code className="tm-guard-mono">{step.path}</code>
@@ -160,18 +224,61 @@ export function helperSize(bytes: number): string {
   return `${(bytes / 1_048_576).toFixed(2)} MiB (${bytes} bytes)`;
 }
 
+// A step that shows a status keeps the status: what it offers is decided
+// when it renders, under the host's login then.
 type View =
   | { readonly step: "loading" }
-  | { readonly step: "shown"; readonly helper: HelperState }
-  | { readonly step: "review"; readonly offer: InstallOfferView; readonly reason: string }
+  | { readonly step: "shown"; readonly status: GuardHelperStatusView }
+  | {
+      readonly step: "review";
+      readonly status: GuardHelperStatusView;
+      readonly offer: InstallOfferView;
+      readonly reason: string;
+    }
   | { readonly step: "running"; readonly offer: InstallOfferView }
   | {
       readonly step: "ended";
       readonly offer: InstallOfferView;
       readonly result: GuardInstallResultView;
-      readonly after: HelperState | undefined;
+      readonly after: GuardHelperStatusView | undefined;
     }
   | { readonly step: "failed"; readonly message: string; readonly offer?: InstallOfferView };
+
+/** What a step shows under the host's `current` login. */
+type Shown =
+  | Exclude<View, { step: "shown" } | { step: "ended" }>
+  | { readonly step: "shown"; readonly helper: HelperState }
+  | {
+      readonly step: "ended";
+      readonly offer: InstallOfferView;
+      readonly result: GuardInstallResultView;
+      readonly after: HelperState | undefined;
+    };
+
+/**
+ * `view` under the host's `current` login (`undefined` while it is read): a
+ * status of another login shows Check again in place of its offer or its
+ * manual step, and a status shows only once the current login is known.
+ */
+function shownUnder(view: View, current: CheckedLoginView | null | undefined): Shown {
+  switch (view.step) {
+    case "shown":
+    case "review": {
+      if (current === undefined) return { step: "loading" };
+      const helper = helperFor(view.status, current);
+      return view.step === "review" && helper === view.status.helper
+        ? view
+        : { step: "shown", helper };
+    }
+    case "ended":
+      return {
+        ...view,
+        after: view.after && current !== undefined ? helperFor(view.after, current) : undefined,
+      };
+    default:
+      return view;
+  }
+}
 
 /**
  * The install of the guard helper on one host. It reads the host, shows the
@@ -184,22 +291,26 @@ type View =
 export function GuardHelperDialog({
   client,
   hostId,
-  endpoint = null,
+  current,
   label,
   onClose,
   onChanged,
 }: {
   client: () => Promise<GuardClient>;
   hostId: string;
-  /** `user@host:port` of the host's target: a status of another login is dropped. */
-  endpoint?: string | null;
+  /**
+   * The login the host resolves to now (`useHostLogin`), `undefined` while it
+   * is read: a status of another login shows no advice.
+   */
+  current: CheckedLoginView | null | undefined;
   /** The host's name, which a guarded install asks the user to type. */
   label: string;
   onClose: () => void;
   /** An install ran, whatever its outcome: what shows the status reads it again. */
   onChanged: () => void;
 }) {
-  const [view, setView] = useState<View>({ step: "loading" });
+  const [stored, setView] = useState<View>({ step: "loading" });
+  const view = shownUnder(stored, current);
   const [typed, setTyped] = useState("");
   const alive = useRef(true);
   const onChangedRef = useRef(onChanged);
@@ -215,19 +326,19 @@ export function GuardHelperDialog({
       .then(
         (status) => {
           if (!alive.current) return;
-          const helper = helperFor(status, endpoint);
+          const helper = status.helper;
           const action = helperAction(helper);
           setView(
             action?.kind === "offer" && helper.state === "unavailable"
-              ? { step: "review", offer: action.offer, reason: helper.reason }
-              : { step: "shown", helper },
+              ? { step: "review", status, offer: action.offer, reason: helper.reason }
+              : { step: "shown", status },
           );
         },
         (error: unknown) => {
           if (alive.current) setView({ step: "failed", message: messageOf(error) });
         },
       );
-  }, [client, hostId, endpoint]);
+  }, [client, hostId]);
   const load = () => {
     setView({ step: "loading" });
     setTyped("");
@@ -263,7 +374,7 @@ export function GuardHelperDialog({
       onChangedRef.current();
       // What the host has now: the installed helper, or the offer to review again.
       const after = await guard.helperStatus(hostId).then(
-        (status) => helperFor(status, endpoint),
+        (status) => status,
         () => undefined,
       );
       if (alive.current) setView({ step: "ended", offer, result, after });
@@ -464,30 +575,31 @@ function Review({
 }
 
 /**
- * The helper dialog the launcher opens for a saved host: the dialog for
- * `host` now. A status read under another login shows Check again, and a new
- * target mounts the dialog again, so nothing shown for the old one stays.
+ * The helper dialog the launcher opens for a saved host. It reads the host's
+ * login again on each new `revision` ([`loginRevision`]) and shows a status
+ * only while that login is the one it was read under.
  */
 export function HostGuardHelperDialog({
   client,
   hostId,
-  host,
+  label,
+  revision,
   onClose,
 }: {
   client: () => Promise<GuardClient>;
   hostId: string;
-  /** The host as the list shows it now, `undefined` while it is not listed. */
-  host: Pick<HostView, "label" | "target"> | undefined;
+  /** The host's name as the list shows it now. */
+  label: string;
+  revision: string;
   onClose: () => void;
 }) {
-  const target = host?.target ?? null;
+  const current = useHostLogin(client, hostId, revision);
   return (
     <GuardHelperDialog
-      key={`${hostId} ${JSON.stringify(target)}`}
       client={client}
       hostId={hostId}
-      endpoint={endpointOf(target)}
-      label={host?.label ?? ""}
+      current={current}
+      label={label}
       onChanged={() => {}}
       onClose={onClose}
     />
@@ -497,25 +609,23 @@ export function HostGuardHelperDialog({
 /**
  * The guard helper of a guarded host in Host tools: its state in words and
  * the action that state offers. Reads the host when it mounts and again after
- * the dialog closes or an install runs.
+ * the dialog closes or an install runs. It reads the host's login again on
+ * each new `revision` ([`loginRevision`]); a status of another login shows
+ * Check again in place of its offer or its manual step.
  */
 export function GuardHelperSection({
   client,
   hostId,
-  endpoint = null,
   label,
+  revision,
 }: {
   client: () => Promise<GuardClient>;
   hostId: string;
-  /**
-   * `user@host:port` of the host's target now. A status read under another
-   * login shows no advice; Host tools mounts the section again when the
-   * target changes, which clears what was shown.
-   */
-  endpoint?: string | null;
   label: string;
+  revision: string;
 }) {
-  const [helper, setHelper] = useState<HelperState>();
+  const current = useHostLogin(client, hostId, revision);
+  const [status, setStatus] = useState<GuardHelperStatusView>();
   const [failure, setFailure] = useState<string>();
   const [open, setOpen] = useState(false);
   const reads = useRef(0);
@@ -525,16 +635,16 @@ export function GuardHelperSection({
     client()
       .then((guard) => guard.helperStatus(hostId))
       .then(
-        (status) => {
+        (read) => {
           if (id !== reads.current) return;
           setFailure(undefined);
-          setHelper(helperFor(status, endpoint));
+          setStatus(read);
         },
         (error: unknown) => {
           if (id === reads.current) setFailure(messageOf(error));
         },
       );
-  }, [client, hostId, endpoint]);
+  }, [client, hostId]);
   useEffect(() => {
     fetchStatus();
     return () => {
@@ -542,6 +652,7 @@ export function GuardHelperSection({
     };
   }, [fetchStatus]);
   const read = fetchStatus;
+  const helper = status && current !== undefined ? helperFor(status, current) : undefined;
   const action = helper ? helperAction(helper) : null;
   const manual = failure === undefined ? removeStep(helper) : null;
   return (
@@ -568,7 +679,7 @@ export function GuardHelperSection({
         <GuardHelperDialog
           client={client}
           hostId={hostId}
-          endpoint={endpoint}
+          current={current}
           label={label}
           onChanged={read}
           onClose={() => {

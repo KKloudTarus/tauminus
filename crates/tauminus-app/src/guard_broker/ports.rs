@@ -263,6 +263,9 @@ pub trait InstallLink: Send + Sync {
     /// `user@host:port` of the login the connection was made for, to name
     /// where a manual step applies. No secret is in it.
     fn endpoint(&self) -> &str;
+    /// `user@host:port` of each jump host the connection went through, in
+    /// order; empty for a direct one.
+    fn via(&self) -> &[String];
     /// The family of the system at the other end.
     fn family(&self) -> OsFamily;
     /// Runs a command that reads the host over this connection.
@@ -293,6 +296,10 @@ pub trait InstallLink: Send + Sync {
 pub trait InstallLinks: Send + Sync + 'static {
     /// `None` when the host has no open, authorized connection.
     fn link<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Option<Arc<dyn InstallLink>>>;
+    /// The login a link to `host` is made under now, resolved without
+    /// connecting: the one a status read now would name. `None` when the host
+    /// does not resolve to a login.
+    fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Option<super::CheckedLogin>>;
 }
 
 /// A home that cannot run the helper, as an install observed it: bound to the

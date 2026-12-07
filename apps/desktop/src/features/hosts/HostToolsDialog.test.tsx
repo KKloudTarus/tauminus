@@ -9,7 +9,8 @@ import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
 import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
-import { FakeGuard, VERSION } from "@/ipc/fake-guard.ts";
+import { FakeGuard, VERSION, loginAt } from "@/ipc/fake-guard.ts";
+import { fakeHostLinks } from "@/ipc/fake-host-links.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
@@ -1571,6 +1572,27 @@ describe("Host tools group form", () => {
   });
 });
 
+async function guardedTools(settings: { user?: string } = {}) {
+  const client = fakeHosts();
+  await client.saveHost({ label: "prod-web", address: "10.0.0.5", tags: ["prod"], settings });
+  const guard = new FakeGuard();
+  const app = new AppShell({
+    sessions: fakeSessions,
+    hosts: client,
+    hostLinks: fakeHostLinks,
+    vault: fakeVault(),
+    guard: () => Promise.resolve(guard),
+    userAgent: "test",
+    storage: undefined,
+    root: document.documentElement,
+    clipboard: undefined,
+  });
+  shells.push(app);
+  await app.hosts.load();
+  const shown = app.hosts.getSnapshot().view.hosts[0]!;
+  return { app, guard, shown };
+}
+
 describe("Host tools guard helper", () => {
   it("installs the helper of a guarded host from its page, and shows nothing for an unguarded one", async () => {
     const client = fakeHosts();
@@ -1609,37 +1631,46 @@ describe("Host tools guard helper", () => {
     expect(part.elements()).toHaveLength(0);
   });
 
-  it("clears the manual step shown for a host when its target changes", async () => {
-    const client = fakeHosts();
-    await client.saveHost({ label: "prod-web", address: "a.lan", tags: ["prod"] });
-    const guard = new FakeGuard();
-    const app = new AppShell({
-      sessions: fakeSessions,
-      hosts: client,
-      vault: fakeVault(),
-      guard: () => Promise.resolve(guard),
-      userAgent: "test",
-      storage: undefined,
-      root: document.documentElement,
-      clipboard: undefined,
+  it("clears a manual step when a reconnect goes through another jump host", async () => {
+    const { app, guard, shown } = await guardedTools();
+    guard.setHost(shown.id, {
+      checkFailed: true,
+      login: loginAt("me@10.0.0.5:22", ["j@a.lan:22"]),
     });
-    shells.push(app);
-    await app.hosts.load();
-    const shown = app.hosts.getSnapshot().view.hosts[0]!;
-    guard.setHost(shown.id, { checkFailed: true, endpoint: "me@a.lan:22" });
     await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
     const part = page.getByRole("region", { name: "Guard helper" });
     const manual = part.getByRole("group", { name: "Remove the file by hand" });
-    await expect.element(manual).toMatchTextContent("me@a.lan:22");
-    // Sync points the host at B, whose helper works; its status is slow.
+    await expect.element(manual).toMatchTextContent("me@10.0.0.5:22");
+    await expect.element(manual).toMatchTextContent("Throughj@a.lan:22");
+    // A settings save routes the host through bastion B, which reaches
+    // another server at the same address; B's status is slow. The host list
+    // does not change.
     const release = guard.holdStatus();
-    guard.setHost(shown.id, { checkFailed: false, installed: true, endpoint: "me@b.lan:22" });
-    await app.hosts.saveHost({ id: shown.id, label: "prod-web", address: "b.lan", tags: ["prod"] });
-    // The advice about A is gone before anything is read from B.
-    await expect.element(part).toMatchTextContent("Reading the host...");
+    guard.setHost(shown.id, {
+      checkFailed: false,
+      installed: true,
+      login: loginAt("me@10.0.0.5:22", ["j@b.lan:22"]),
+    });
+    await page.getByRole("button", { name: "Reconnect" }).click();
+    // A's step is gone before anything is read from B.
+    await expect.element(part).toMatchTextContent("The host's login changed");
     expect(manual.elements()).toHaveLength(0);
+    await part.getByRole("button", { name: "Check again" }).click();
     release();
     await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
     expect(manual.elements()).toHaveLength(0);
+  });
+
+  it("keeps the offer for the user a vault identity logs in as", async () => {
+    // The list says ops; the host's identity logs in as deploy, without a helper.
+    const { app, guard, shown } = await guardedTools({ user: "ops" });
+    expect(shown.target?.destination.user).toBe("ops");
+    guard.setHost(shown.id, { login: loginAt("deploy@10.0.0.5:22") });
+    await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
+    const part = page.getByRole("region", { name: "Guard helper" });
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = page.getByRole("dialog", { name: "Install guard helper on prod-web" });
+    await dialog.getByRole("button", { name: "Install helper" }).click();
+    await expect.element(dialog).toMatchTextContent(`Guard helper ${VERSION} is installed.`);
   });
 });

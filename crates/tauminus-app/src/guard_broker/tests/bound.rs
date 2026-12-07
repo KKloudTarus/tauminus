@@ -616,8 +616,76 @@ async fn a_status_names_the_login_it_read() {
         Some(crate::guard_broker::CheckedLogin {
             binding: "login-a".to_owned(),
             endpoint: "dev@login-a.example:22".to_owned(),
+            via: vec!["jump@login-a.bastion:22".to_owned()],
         })
     );
+}
+
+/// The host's current login is read without a link, and it is the one a
+/// status read now names: after a retarget it is the new login.
+#[tokio::test]
+async fn the_current_login_is_the_one_a_status_reads_now() {
+    let rig = rig();
+    damaged(&rig);
+    let given = *rig.links.given.lock().unwrap();
+    let current = rig.installer.current_login(&host()).await;
+    assert_eq!(*rig.links.given.lock().unwrap(), given, "a link was taken");
+    let checked = rig.installer.checked_status(&host()).await;
+    assert_eq!(current, checked.login);
+    rig.links
+        .reach(super::fake_host::server(&rig.fs, "login-b"));
+    let moved = rig
+        .installer
+        .current_login(&host())
+        .await
+        .expect("no login");
+    assert_eq!(moved.binding, "login-b");
+    assert_eq!(moved.via, ["jump@login-b.bastion:22"]);
+}
+
+/// A login is named by its whole route: the same destination through
+/// another jump host, as another user, or with another identity is another
+/// binding, and the endpoint and route name what the login reaches.
+#[test]
+fn a_login_binding_covers_the_route_the_user_and_the_identity() {
+    use tauminus_domain::{
+        AuthOptions, Endpoint, HostId, HostName, IdentityId, Route, SshTarget, UserName,
+    };
+    let hop = |user: &str, host: &str| {
+        Endpoint::new(
+            UserName::parse(user).unwrap(),
+            HostName::parse(host).unwrap(),
+            22,
+        )
+        .unwrap()
+    };
+    let login = |user: &str, jump: &str, identity: Option<&str>| {
+        crate::Login::new(
+            HostId::parse("db").unwrap(),
+            SshTarget::new(
+                hop(user, "10.0.0.5"),
+                vec![hop("jump", jump)],
+                Route::Direct,
+                AuthOptions::default(),
+            )
+            .unwrap(),
+            identity.map(|id| IdentityId::parse(id).unwrap()),
+            Arc::default(),
+        )
+    };
+    let named = |l: &crate::Login| crate::guard_broker::CheckedLogin::of(l);
+    let a = named(&login("ops", "bastion-a", None));
+    assert_eq!(a.endpoint, "ops@10.0.0.5:22");
+    assert_eq!(a.via, ["jump@bastion-a:22"]);
+    assert_eq!(a, named(&login("ops", "bastion-a", None)), "not stable");
+    let b = named(&login("ops", "bastion-b", None));
+    assert_eq!(b.endpoint, a.endpoint);
+    assert_ne!(b.binding, a.binding, "another jump host");
+    let deploy = named(&login("deploy", "bastion-a", None));
+    assert_eq!(deploy.endpoint, "deploy@10.0.0.5:22");
+    assert_ne!(deploy.binding, a.binding, "another user");
+    let keyed = named(&login("ops", "bastion-a", Some("ops-key")));
+    assert_ne!(keyed.binding, a.binding, "another identity");
 }
 
 /// A folder on the way is unsafe only by what the server reported: owner,

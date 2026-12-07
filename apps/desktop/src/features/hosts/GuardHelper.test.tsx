@@ -11,6 +11,7 @@ import {
   CHECK_FAILED_REASON,
   ENDPOINT,
   FakeGuard,
+  loginAt,
   NOEXEC_REASON,
   OS_LOOKUP,
   PUBLISH_UNSUPPORTED_REASON,
@@ -35,21 +36,18 @@ const PATH = `/home/dev/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
 
 async function section(guard: FakeGuard, label = "web") {
   const view = await render(
-    <GuardHelperSection client={() => Promise.resolve(guard)} hostId={HOST} label={label} />,
+    <GuardHelperSection
+      client={() => Promise.resolve(guard)}
+      hostId={HOST}
+      label={label}
+      revision=""
+    />,
   );
   return { view, part: view.getByRole("region", { name: "Guard helper" }) };
 }
 
 async function helper(guard: FakeGuard) {
   return (await guard.helperStatus(HOST)).helper;
-}
-
-/** A listed host whose target is `dev@<host>:22`. */
-function listedAt(host: string) {
-  return {
-    label: "web",
-    target: { destination: { user: "dev", host, port: 22 }, route: { kind: "direct" as const } },
-  };
 }
 
 describe("GuardHelperSection", () => {
@@ -192,52 +190,109 @@ describe("GuardHelperSection", () => {
 
   it("ignores a status read under a login that is not the host's current one", async () => {
     const guard = new FakeGuard();
-    // The backend read host B's file, but the view still shows host A.
-    guard.setHost(HOST, { checkFailed: true, endpoint: "dev@b.lan:22" });
-    const props = { client: () => Promise.resolve(guard), hostId: HOST, label: "web" };
-    const view = await render(<GuardHelperSection {...props} endpoint="dev@a.lan:22" />);
+    const client = () => Promise.resolve(guard);
+    // Host A's file fails its check; A's status is read.
+    guard.setHost(HOST, {
+      checkFailed: true,
+      login: loginAt("dev@10.0.0.5:22", ["jump@a.lan:22"]),
+    });
+    const view = await render(
+      <GuardHelperSection client={client} hostId={HOST} label="web" revision="1" />,
+    );
+    const part = view.getByRole("region", { name: "Guard helper" });
+    const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual).toMatchTextContent("dev@10.0.0.5:22");
+    await expect.element(manual).toMatchTextContent("Throughjump@a.lan:22");
+    // The host now goes through bastion B to the same address, where the
+    // helper works; B's status is slow. A's step goes once the new login is
+    // read, before anything is read from B.
+    const release = guard.holdStatus();
+    guard.setHost(HOST, {
+      checkFailed: false,
+      installed: true,
+      login: loginAt("dev@10.0.0.5:22", ["jump@b.lan:22"]),
+    });
+    await view.rerender(
+      <GuardHelperSection client={client} hostId={HOST} label="web" revision="2" />,
+    );
+    await expect.element(part).toMatchTextContent(RETARGETED_REASON);
+    expect(manual.elements()).toEqual([]);
+    expect(part.getByText("rm ").elements()).toEqual([]);
+    await part.getByRole("button", { name: "Check again" }).click();
+    release();
+    await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
+    expect(manual.elements()).toEqual([]);
+  });
+
+  it("drops a status whose login changed while it was read", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    guard.setHost(HOST, { checkFailed: true, login: loginAt("dev@a.lan:22") });
+    const release = guard.holdStatus();
+    const view = await render(
+      <GuardHelperSection client={client} hostId={HOST} label="web" revision="1" />,
+    );
+    // The status started under A; the host resolves to B before it ends.
+    guard.setHost(HOST, { login: loginAt("dev@b.lan:22") });
+    await view.rerender(
+      <GuardHelperSection client={client} hostId={HOST} label="web" revision="2" />,
+    );
+    await expect.poll(() => guard.loginReads).toBe(2);
+    release();
     const part = view.getByRole("region", { name: "Guard helper" });
     await expect.element(part).toMatchTextContent(RETARGETED_REASON);
     expect(part.getByRole("group", { name: "Remove the file by hand" }).elements()).toEqual([]);
-    expect(part.getByText("rm ").elements()).toEqual([]);
-    await expect.element(part.getByRole("button", { name: "Check again" })).toBeVisible();
-    // Once the view shows B, B's status and its step show, naming B.
-    await view.rerender(<GuardHelperSection {...props} endpoint="dev@b.lan:22" />);
-    const manual = part.getByRole("group", { name: "Remove the file by hand" });
-    await expect.element(manual).toMatchTextContent("dev@b.lan:22");
-    await expect.element(manual.getByLabelText("Command")).toHaveTextContent(`rm '${PATH}'`);
+  });
+
+  it("keeps the offer for a vault identity's user, which the host list does not name", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    // The list says ops; the identity edited to deploy logs in as deploy,
+    // which has no helper. The backend's login is deploy's.
+    guard.setHost(HOST, { login: loginAt("deploy@web.lan:22") });
+    const view = await render(
+      <GuardHelperSection client={client} hostId={HOST} label="web" revision="ops" />,
+    );
+    const part = view.getByRole("region", { name: "Guard helper" });
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
+    await dialog.getByRole("button", { name: "Install helper" }).click();
+    await expect.element(dialog).toMatchTextContent(`Guard helper ${VERSION} is installed.`);
   });
 
   it("keeps the launcher's dialog to the host's current login", async () => {
     const guard = new FakeGuard();
-    const dialog = (host: string) => (
+    const client = () => Promise.resolve(guard);
+    const dialog = (revision: string) => (
       <HostGuardHelperDialog
-        client={() => Promise.resolve(guard)}
+        client={client}
         hostId={HOST}
-        host={listedAt(host)}
+        label="web"
+        revision={revision}
         onClose={() => {}}
       />
     );
-    // The backend read host B while the list still shows A: no step shows.
-    guard.setHost(HOST, { checkFailed: true, endpoint: "dev@b.lan:22" });
-    const view = await render(dialog("a.lan"));
+    // An identity's user, deploy, has no helper: its offer shows.
+    guard.setHost(HOST, { login: loginAt("deploy@10.0.0.5:22", ["jump@a.lan:22"]) });
+    const view = await render(dialog("1"));
+    const offered = view.getByRole("dialog", { name: "Install guard helper on web" });
+    await expect.element(offered.getByRole("button", { name: "Install helper" })).toBeEnabled();
+    // Through bastion B the same address is another server: the offer goes
+    // once the new login is read, before any status of B arrives.
+    const release = guard.holdStatus();
+    guard.setHost(HOST, {
+      checkFailed: true,
+      login: loginAt("deploy@10.0.0.5:22", ["jump@b.lan:22"]),
+    });
+    await view.rerender(dialog("2"));
     const shown = view.getByRole("dialog", { name: "Guard helper on web" });
     await expect.element(shown).toMatchTextContent(RETARGETED_REASON);
-    const manual = shown.getByRole("group", { name: "Remove the file by hand" });
-    expect(manual.elements()).toEqual([]);
-    await expect.element(shown.getByRole("button", { name: "Check again" })).toBeVisible();
-    // The list shows B: B's step shows, naming B.
-    await view.rerender(dialog("b.lan"));
-    await expect.element(manual).toMatchTextContent("dev@b.lan:22");
-    // The host moves to C, whose status is slow: B's step goes at once.
-    const release = guard.holdStatus();
-    guard.setHost(HOST, { checkFailed: false, installed: true, endpoint: "dev@c.lan:22" });
-    await view.rerender(dialog("c.lan"));
-    await expect.element(shown).toMatchTextContent("Reading the host...");
-    expect(manual.elements()).toEqual([]);
+    expect(shown.getByRole("button", { name: "Install helper" }).elements()).toEqual([]);
+    await shown.getByRole("button", { name: "Check again" }).click();
     release();
-    await expect.element(shown).toMatchTextContent(`Version ${VERSION} is installed`);
-    expect(manual.elements()).toEqual([]);
+    const manual = shown.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual).toMatchTextContent("deploy@10.0.0.5:22");
+    await expect.element(manual).toMatchTextContent("Throughjump@b.lan:22");
   });
 
   it("refuses an install confirmed before a failed file arrived and shows the manual step", async () => {
@@ -362,7 +417,7 @@ describe("GuardHelperSection", () => {
 const label = (state: GuardHelperStatusView["helper"]) => helperAction(state)?.label ?? null;
 
 describe("ManualStep", () => {
-  const step = { target: ENDPOINT, path: PATH, command: `rm '${PATH}'` };
+  const step = { target: ENDPOINT, via: [], path: PATH, command: `rm '${PATH}'` };
 
   it("copies the exact command and says so", async () => {
     const copied: string[] = [];
@@ -425,7 +480,7 @@ describe("helperAction", () => {
         reason: "check-failed",
         action: null,
         offer: null,
-        remove: { target: ENDPOINT, path: PATH, command: `rm '${PATH}'` },
+        remove: { target: ENDPOINT, via: [], path: PATH, command: `rm '${PATH}'` },
       }),
     ).toBe("Check again");
     expect(label(unavailable("publish-unsupported", null, false))).toBeNull();

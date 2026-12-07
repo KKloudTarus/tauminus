@@ -8,7 +8,8 @@
 //! The commands are `guard_helper_status`, `guard_helper_install` and
 //! `guard_reply`. The stream of approvals is `guard_approvals`: a Tauri channel
 //! is opened by a command, so the stream has one of its own beside the three the
-//! issue names. Nothing here starts a broker: `M6-06` does that when it wires
+//! issue names. `guard_helper_login` gives the login a host resolves to now, so
+//! a view shows a status only under the login it was read for. Nothing here starts a broker: `M6-06` does that when it wires
 //! the guard into the launch plan, and until then agents stay refused on a
 //! guarded host (`GuardedHostGate`).
 
@@ -374,24 +375,39 @@ pub(crate) enum HelperStateView {
 }
 
 /// The manual step that clears the helper's path: the login it applies to
-/// as `user@host:port`, the file, and the command that removes it, quoted
-/// for a POSIX shell.
+/// as `user@host:port` with the jump hosts it goes through, the file, and the
+/// command that removes it, quoted for a POSIX shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoveStepView {
     target: String,
+    /// `user@host:port` of each jump host, in order; empty for a direct login.
+    via: Vec<String>,
     path: String,
     command: String,
 }
 
-/// The login a status was read under. `binding` is opaque: equal bindings
-/// are the same login. `endpoint` is its `user@host:port`; a view drops a
-/// status whose endpoint is not the host's current one.
+/// A login: the one a status was read under, or the one a host resolves to
+/// now. `binding` is opaque: equal bindings are the same route, effective
+/// user and identity. A view shows a status only while its binding is the
+/// host's current one. `endpoint` is the destination's `user@host:port` after
+/// any identity override, and `via` the jump hosts in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CheckedLoginView {
     binding: String,
     endpoint: String,
+    via: Vec<String>,
+}
+
+impl From<CheckedLogin> for CheckedLoginView {
+    fn from(login: CheckedLogin) -> Self {
+        Self {
+            binding: login.binding,
+            endpoint: login.endpoint,
+            via: login.via,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
@@ -454,6 +470,7 @@ fn helper_view(status: HelperStatus, login: Option<&CheckedLogin>) -> HelperStat
             offer: offer.map(|offer| Box::new((*offer).into())),
             remove: remove.zip(login).map(|(path, login)| RemoveStepView {
                 target: login.endpoint.clone(),
+                via: login.via.clone(),
                 command: remove_command(&path),
                 path,
             }),
@@ -703,12 +720,23 @@ pub(crate) async fn guard_helper_status(
     Ok(GuardHelperStatusView {
         host_id,
         helper: helper_view(checked.status, checked.login.as_ref()),
-        login: checked.login.map(|login| CheckedLoginView {
-            binding: login.binding,
-            endpoint: login.endpoint,
-        }),
+        login: checked.login.map(Into::into),
         broker: broker_view(guard.broker.state(&id)),
     })
+}
+
+/// The login the host resolves to now, read without connecting and without
+/// reading the host: what a view compares the login of a shown status with.
+/// `null` when the host does not resolve to a login.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn guard_helper_login(
+    state: State<'_, GuardState>,
+    host_id: String,
+) -> Result<Option<CheckedLoginView>, CommandError> {
+    let guard = state.ready()?;
+    let id = self::host_id(&host_id)?;
+    Ok(guard.installer.current_login(&id).await.map(Into::into))
 }
 
 /// Installs the helper on the host, after the user's yes. The dialog's offer

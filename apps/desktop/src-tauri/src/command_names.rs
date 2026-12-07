@@ -94,6 +94,7 @@ const COMMANDS: &[&str] = &[
     "agent_input_changed",
     "agent_seen",
     "guard_helper_status",
+    "guard_helper_login",
     "guard_helper_install",
     "guard_reply",
     "guard_approvals",

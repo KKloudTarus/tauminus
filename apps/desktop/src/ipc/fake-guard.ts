@@ -19,6 +19,7 @@
 import type { ErrorCode } from "./bindings.ts";
 import {
   type ApprovalView,
+  type CheckedLoginView,
   type GuardApprovalEventView,
   type GuardClient,
   type GuardHelperStatusView,
@@ -61,8 +62,17 @@ export const PUBLISH_UNSUPPORTED_REASON =
   "Agents are unavailable on this guarded host: its SFTP server does not support hardlink@openssh.com, which puts the helper in place without replacing a file. OpenSSH 5.7 and later support it.";
 /** The helper's path on every fake host. */
 export const HELPER_PATH = `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
-/** The login a manual step names when the host sets no endpoint. */
+/** The login a manual step names when the host sets no login. */
 export const ENDPOINT = "dev@web.lan:22";
+
+/**
+ * A login as the backend names it: reaching `endpoint` through the jump
+ * hosts `via`. Its binding differs for another route, user or host, as the
+ * backend's does.
+ */
+export function loginAt(endpoint: string, via: readonly string[] = []): CheckedLoginView {
+  return { binding: [...via, endpoint].join(" > "), endpoint, via: [...via] };
+}
 /** What a host whose files could not be read says: nothing is known. */
 export const UNCHECKED_REASON =
   "The guard helper on this host could not be checked. Tauminus tries again.";
@@ -101,10 +111,11 @@ interface HostState {
   /** The host's files cannot be read now. */
   unchecked: boolean;
   /**
-   * `user@host:port` of the login a status reads the host under, `null` for a
-   * status that names no login.
+   * The login the host resolves to now: the one a status names, taken when
+   * the status starts reading. `null` for a host that resolves to none, whose
+   * status names no login.
    */
-  endpoint: string | null;
+  login: CheckedLoginView | null;
   /** An older version is on the host. */
   older: string | null;
   installed: boolean;
@@ -133,6 +144,8 @@ export class FakeGuard implements GuardClient {
   readonly answers: GuardReplyView[] = [];
   /** Whether `consents` had the install's record when its file was written. */
   readonly consentedBeforeWrite: boolean[] = [];
+  /** How many times a host's current login was read. */
+  loginReads = 0;
 
   reset(): void {
     this.#hosts.clear();
@@ -143,6 +156,7 @@ export class FakeGuard implements GuardClient {
     this.written.length = 0;
     this.answers.length = 0;
     this.consentedBeforeWrite.length = 0;
+    this.loginReads = 0;
   }
 
   #host(hostId: string): HostState {
@@ -155,7 +169,7 @@ export class FakeGuard implements GuardClient {
         checkFailed: false,
         hardlink: true,
         unchecked: false,
-        endpoint: null,
+        login: null,
         older: null,
         installed: false,
         confirmName: null,
@@ -191,7 +205,7 @@ export class FakeGuard implements GuardClient {
         | "hardlink"
         | "unchecked"
         | "installed"
-        | "endpoint"
+        | "login"
       >
     >,
   ): void {
@@ -347,14 +361,22 @@ export class FakeGuard implements GuardClient {
   }
 
   async helperStatus(hostId: string): Promise<GuardHelperStatusView> {
+    // The backend resolves the login first and names it, even when the host
+    // is retargeted while it reads.
+    const login = this.#host(hostId).login;
     await this.#held;
-    const state = this.#host(hostId);
-    const login =
-      state.endpoint === null ? null : { binding: state.endpoint, endpoint: state.endpoint };
-    return { ...(await this.#status(hostId)), login };
+    return { ...(await this.#status(hostId, login)), login };
   }
 
-  #status(hostId: string): Promise<Omit<GuardHelperStatusView, "login">> {
+  helperLogin(hostId: string): Promise<CheckedLoginView | null> {
+    this.loginReads += 1;
+    return Promise.resolve(this.#host(hostId).login);
+  }
+
+  #status(
+    hostId: string,
+    login: CheckedLoginView | null,
+  ): Promise<Omit<GuardHelperStatusView, "login">> {
     const state = this.#host(hostId);
     const broker = state.live ? ({ state: "live" } as const) : ({ state: "none" } as const);
     if (state.windows) {
@@ -415,7 +437,8 @@ export class FakeGuard implements GuardClient {
           action: null,
           offer: null,
           remove: {
-            target: state.endpoint ?? ENDPOINT,
+            target: login?.endpoint ?? ENDPOINT,
+            via: login?.via ?? [],
             path: HELPER_PATH,
             command: `rm '${HELPER_PATH}'`,
           },

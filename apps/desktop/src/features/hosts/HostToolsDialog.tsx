@@ -13,7 +13,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
-import { GuardHelperSection, endpointOf } from "./GuardHelper.tsx";
+import { GuardHelperSection, loginRevision } from "./GuardHelper.tsx";
 import { useEditorRun } from "./editor-run.ts";
 import { GroupForm, HostForm } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
@@ -709,13 +709,11 @@ export function HostToolsDialog({
                       />
                       {host?.guarded ? (
                         <GuardHelperSection
-                          // A new target mounts it again: nothing shown for
-                          // the old one stays.
-                          key={`${host.id} ${JSON.stringify(host.target)}`}
+                          key={host.id}
                           client={shell.guard}
                           hostId={host.id}
-                          endpoint={endpointOf(host.target)}
                           label={host.label}
+                          revision={loginRevision(host, link, vault.identities)}
                         />
                       ) : null}
                       <h4>Projects</h4>
