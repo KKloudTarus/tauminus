@@ -16,6 +16,7 @@ import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/ke
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ringBell } from "@/features/terminal/bell.ts";
+import { connectionOf, linkReason, liveState } from "@/features/hosts/host-status.ts";
 import { RestoreFolderError, TerminalController } from "@/features/terminal/controller.ts";
 import type { RecordedCommand } from "@/features/terminal/recorder.ts";
 import { ZmodemHub } from "@/features/terminal/zmodem.ts";
@@ -81,6 +82,7 @@ import { visibleText } from "@/features/terminal/visible-text.ts";
 import type { HighlightSource } from "@/features/terminal/highlighter.ts";
 import type {
   AnswerSpec,
+  ConnectionView,
   FilesClient,
   ForwardsClient,
   HistoryClient,
@@ -206,7 +208,13 @@ interface ShellState {
    * form; `group` opens the group form, a group's id or `null` for a new one.
    */
   hostTools?:
-    | { host: string | null; edit: boolean; group?: string | null; section?: "Tunnels" }
+    | {
+        host: string | null;
+        edit: boolean;
+        group?: string | null;
+        section?: "Tunnels";
+        tunnelProject?: string;
+      }
     | undefined;
   /** The guard helper dialog, on this saved host: Install helper or Update helper. */
   guardHelper?: string | undefined;
@@ -1064,7 +1072,9 @@ export class AppShell {
     )
       return false;
     const link = this.#state.hostLinks.get(project.host);
-    return !this.hostLinks || link?.kind === "idle" || link?.kind === "connected";
+    // A cold link reads as connecting: the check opens it.
+    const connection = connectionOf(link)?.kind;
+    return !this.hostLinks || connection === "connected" || connection === "connecting";
   }
 
   checkRestoredSpace(project: ProjectView): void {
@@ -3568,8 +3578,17 @@ export class AppShell {
     };
   }
 
-  /** A live pane outweighs a failed one; an ordinary exit gives no connection evidence. */
+  /**
+   * Why a saved host is not connected. The host link decides when a pane
+   * watches it; otherwise a live pane outweighs a failed one, and an
+   * ordinary exit gives no connection evidence.
+   */
   disconnectedReason(hostId: string): string | undefined {
+    let link: ConnectionView | undefined;
+    this.workspace.forEachTerminal((terminal) => {
+      if (savedHostId(terminal.spec) === hostId) link ??= connectionOf(terminal.hostLink);
+    });
+    if (link) return linkReason(link);
     let connected = false;
     let reason: string | undefined;
     this.workspace.forEachTerminal((terminal) => {
@@ -3577,13 +3596,14 @@ export class AppShell {
       const status = terminal.getStatus();
       if (status.kind === "running") connected = true;
       if (status.kind === "cached") {
-        const link = status.link;
-        if (link?.kind === "connected" || link?.kind === "stateUnavailable") {
+        const connection = connectionOf(status.link);
+        if (connection?.kind === "connected") {
           connected = true;
-        } else if (link?.kind === "connecting" || link?.kind === "reconnecting") {
+        } else if (connection?.kind === "connecting" || connection?.kind === "reconnecting") {
           reason = "disconnected, reconnecting";
         } else {
-          reason ??= link?.kind === "disabled" ? "the host is disabled" : "the connection was lost";
+          reason ??=
+            connection?.kind === "disabled" ? "the host is disabled" : "the connection was lost";
         }
       }
       if (status.kind === "exited" && status.lost) reason ??= "the connection was lost";
@@ -3844,10 +3864,23 @@ export class AppShell {
     });
   }
 
-  openHostTools(id: string | null, edit = false, section?: "Tunnels"): void {
+  openHostTools(
+    id: string | null,
+    edit = false,
+    section?: "Tunnels",
+    tunnelProject?: string,
+  ): void {
     if (id !== null && !this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
     this.settings.controller.close();
-    this.#set({ ...this.#state, hostTools: { host: id, edit, ...(section && { section }) } });
+    this.#set({
+      ...this.#state,
+      hostTools: {
+        host: id,
+        edit,
+        ...(section && { section }),
+        ...(tunnelProject && { tunnelProject }),
+      },
+    });
   }
 
   /**
@@ -4112,20 +4145,22 @@ export class AppShell {
           next.set(id, link);
           let lastConfirmedRuntimes = this.#state.lastConfirmedRuntimes;
           let lastLive = this.#state.lastLive;
-          if (link.kind === "connected") {
-            const live = new Map(lastLive);
-            live.set(id, snapshotOf(link));
-            lastLive = live;
+          const snapshot = snapshotOf(link);
+          if (snapshot) {
+            const kept = new Map(lastLive);
+            kept.set(id, snapshot);
+            lastLive = kept;
           }
-          if (link.kind === "connected" && link.runtimes && link.runtimes.length > 0) {
-            const runtime = link.runtimes.includes("herdr")
+          const live = liveState(link);
+          if (live && live.runtimes.length > 0) {
+            const runtime = live.runtimes.includes("herdr")
               ? "herdr"
-              : link.runtimes.includes("tmux")
+              : live.runtimes.includes("tmux")
                 ? "tmux"
                 : undefined;
             if (runtime) {
               const updated = new Map(lastConfirmedRuntimes);
-              updated.set(id, { runtime, observedMs: link.observedMs ?? Date.now() });
+              updated.set(id, { runtime, observedMs: live.atMs ?? Date.now() });
               lastConfirmedRuntimes = updated;
             }
           }

@@ -739,6 +739,9 @@ impl<'a> Driver<'a> {
                     }
                 }
             }
+            // A first-screen marker carries no bytes; the broker's channel
+            // is an exec stream, so there is nothing to read from it.
+            Some(TerminalEvent::Drawn) => {}
             Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed | TerminalEvent::Lost)
             | None => {
                 let out = core.step(In::Lost, now);

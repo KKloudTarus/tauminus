@@ -3082,6 +3082,8 @@ mod runtime {
         link.send(LinkStatus::Reconnecting {
             attempt: 1,
             retry_at_ms: 0,
+            reason: "the link stopped answering".into(),
+            class: tauminus_domain::ConnectionErrorClass::Timeout,
         })
         .unwrap();
         for _ in 0..5 {
@@ -3521,6 +3523,8 @@ mod runtime {
         tauminus_app::host_links::LinkStatus::Reconnecting {
             attempt: 1,
             retry_at_ms: 0,
+            reason: "the link stopped answering".into(),
+            class: tauminus_domain::ConnectionErrorClass::Timeout,
         }
     }
 
@@ -3922,6 +3926,8 @@ mod runtime {
         link.send(LinkStatus::Reconnecting {
             attempt: 1,
             retry_at_ms: 0,
+            reason: "the link stopped answering".into(),
+            class: tauminus_domain::ConnectionErrorClass::Timeout,
         })
         .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

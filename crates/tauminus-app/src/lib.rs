@@ -29,6 +29,7 @@ pub mod host_install;
 pub mod host_links;
 mod hosts;
 pub mod inventory;
+pub mod listeners;
 pub mod layout;
 pub mod link_settings;
 mod local;
@@ -100,10 +101,10 @@ pub use snippets::{Skipped, SnippetBook, SnippetBookError, startup_text};
 pub use ssh::{SshOpenError, SshSessions};
 pub use sync::{SyncRunError, SyncService, SyncServiceError, Syncer};
 pub use telnet::TelnetSessions;
-pub use tmux::herdr::{HerdrChange, HerdrError};
+pub use tmux::herdr::{HerdrChange, HerdrError, HerdrScreen};
 pub use tmux::{
     AttachRequest, Attached, AttachedHow, COMMAND_DEADLINE, Change, ControlId, CreateProgress,
-    EndOutcome, HerdrOrigin, MAX_PAGE, Opened, PaneLaunch, TabWindow, TmuxError, TmuxSessions,
-    TopologyEvent, TopologySink, WindowPage,
+    EndOutcome, HerdrOrigin, MAX_PAGE, Opened, PaneLaunch, ScreenProof, TabWindow, TmuxError,
+    TmuxSessions, TopologyEvent, TopologySink, WindowPage,
 };
 pub use triggers::{Prepared, TriggerBook, TriggerBookError};
