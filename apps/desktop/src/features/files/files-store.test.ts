@@ -499,6 +499,7 @@ describe("the queue from the store", () => {
     vi.useFakeTimers();
     try {
       const store = await queued({ steps: 4, historyKeep: 0 });
+      store.watchQueue(true);
       // The transfer finishes between two reads; the next read delivers it.
       await vi.advanceTimersByTimeAsync(1200);
       expect(store.getSnapshot().local.entries.map((e) => e.name)).toContain("app.log");
@@ -506,7 +507,6 @@ describe("the queue from the store", () => {
       expect(kinds(store)).toEqual(["completed"]);
       // The setting applies from the next read on.
       await vi.advanceTimersByTimeAsync(3000);
-      await store.clearHistory();
       expect(store.getSnapshot().transfers).toEqual([]);
     } finally {
       vi.useRealTimers();
@@ -519,6 +519,7 @@ describe("the queue from the store", () => {
       const client = fakeFiles({ failOnce: ["app.log"], historyKeep: 0 });
       const store = new FilesStore(client, "db", () => {});
       await store.open();
+      store.watchQueue(true);
       store.select("remote", "app.log");
       await store.download();
       await vi.advanceTimersByTimeAsync(1500);
@@ -566,13 +567,14 @@ describe("the queue from the store", () => {
       };
       const first = new FilesStore(client, "db", () => {});
       await first.open();
+      const hide = first.watchQueue(true);
       first.select("remote", "app.log");
       await first.download();
       // The transfer completes. The next poll is held while the view closes.
       hold = true;
       await vi.advanceTimersByTimeAsync(1100);
       expect(release).toBeDefined();
-      first.close();
+      hide();
       hold = false;
       release?.();
       await vi.advanceTimersByTimeAsync(100);
@@ -580,6 +582,7 @@ describe("the queue from the store", () => {
       // A reopened view reads the same row and refreshes the destination.
       const second = new FilesStore(client, "db", () => {});
       await second.open();
+      second.watchQueue(true);
       await vi.advanceTimersByTimeAsync(100);
       expect(kinds(second)).toEqual(["completed"]);
       expect(second.getSnapshot().local.entries.map((e) => e.name)).toContain("app.log");
@@ -609,6 +612,7 @@ describe("the queue from the store", () => {
       };
       store = new FilesStore(client, "db", () => {});
       await store.open();
+      store.watchQueue(true);
       store.select("remote", "app.log");
       await store.download();
       await vi.advanceTimersByTimeAsync(5000);
@@ -644,6 +648,7 @@ describe("the queue from the store", () => {
       };
       store = new FilesStore(client, "db", () => {});
       await store.open();
+      store.watchQueue(true);
       store.select("remote", "app.log");
       await store.download();
       await vi.advanceTimersByTimeAsync(200);
@@ -699,6 +704,7 @@ describe("the queue from the store", () => {
     vi.useFakeTimers();
     try {
       const store = await queued({ failAlways: ["app.log"], steps: 4 });
+      store.watchQueue(true);
       await vi.advanceTimersByTimeAsync(1500);
       const id = store.getSnapshot().transfers[0]?.id ?? 0;
       expect(kinds(store)).toEqual(["failed"]);
@@ -748,6 +754,7 @@ describe("the queue from the store", () => {
       };
       const store = new FilesStore(client, "db", () => {});
       await store.open();
+      store.watchQueue(true);
       store.select("remote", "app.log");
       await store.download();
       await vi.advanceTimersByTimeAsync(1500);

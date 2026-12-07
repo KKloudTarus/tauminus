@@ -605,7 +605,8 @@ export class FilesStore {
       this.#stopWatching();
     }
     for (const side of landed) this.#reloadSoon(side);
-    if (!this.#queueObservers || this.#queueDetails) this.#acknowledge(all);
+    // Browsing panes and the collapsed summary read outcomes without consuming history.
+    if (this.#queueDetails > 0) this.#acknowledge(all);
   }
 
   /**
