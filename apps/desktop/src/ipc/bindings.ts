@@ -1901,6 +1901,8 @@ export type HistoryHitSpec = {
 	/**  Pass to `history_output` for the full output. */
 	id: number,
 	host: string | null,
+	project: string | null,
+	session: string | null,
 	label: string,
 	/**  Seconds since the Unix epoch. */
 	at: number,
@@ -1914,6 +1916,8 @@ export type HistoryQuerySpec = {
 	text?: string,
 	/**  A saved host's id; `""` for local and ad hoc sessions; `null` for all. */
 	host?: string | null,
+	project?: string | null,
+	session?: string | null,
 	fromMs?: number | null,
 	toMs?: number | null,
 	exit?: ExitFilterSpec,
@@ -1924,6 +1928,8 @@ export type HistoryQuerySpec = {
 export type HistoryRecordSpec = {
 	/**  The saved host, or `null` for a local shell or an ad hoc connect. */
 	host?: string | null,
+	project?: string | null,
+	session?: string | null,
 	label: string,
 	command: string,
 	output?: string,

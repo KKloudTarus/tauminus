@@ -48,8 +48,10 @@ export function fakeHistory(): HistoryClient {
       rows.push({
         id: next++,
         host: entry.host ?? null,
+        project: entry.project ?? null,
+        session: entry.session ?? null,
         label: entry.label,
-        at: Math.floor(Date.now() / 1000),
+        at: entry.started ?? Math.floor(Date.now() / 1000),
         exit: entry.exit ?? null,
         command: entry.command.trim(),
         output: entry.output ?? "",
@@ -62,6 +64,10 @@ export function fakeHistory(): HistoryClient {
       const words = (query.text ?? "").toLowerCase().split(/\s+/u).filter(Boolean);
       return rows
         .filter((r) => words.every((w) => `${r.command}\n${r.output}`.toLowerCase().includes(w)))
+        .filter((r) => query.project == null || r.project === query.project)
+        .filter((r) => query.session == null || r.session === query.session)
+        .filter((r) => query.fromMs == null || r.at * 1000 >= query.fromMs)
+        .filter((r) => query.toMs == null || r.at * 1000 <= query.toMs)
         .filter((r) => query.host == null || (r.host ?? "") === query.host)
         .filter(
           (r) =>
@@ -74,6 +80,8 @@ export function fakeHistory(): HistoryClient {
         .map((row): HistoryHitSpec => ({
           id: row.id,
           host: row.host,
+          project: row.project,
+          session: row.session,
           label: row.label,
           at: row.at,
           exit: row.exit,

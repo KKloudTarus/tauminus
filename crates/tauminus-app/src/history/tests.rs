@@ -60,6 +60,8 @@ impl HistoryStore for Rows {
             .map(|(id, e)| HistoryHit {
                 id: i64::try_from(id).unwrap(),
                 host: e.host.clone(),
+                project: e.project.clone(),
+                session: e.session.clone(),
                 label: e.label.clone(),
                 at_ms: e.at_ms,
                 exit: e.exit,
@@ -144,6 +146,8 @@ impl HistoryBackend for Arc<Memory> {
 fn entry(command: &str) -> HistoryEntry {
     HistoryEntry {
         host: Some("web".into()),
+        project: None,
+        session: None,
         label: "web".into(),
         at_ms: 1,
         command: command.into(),

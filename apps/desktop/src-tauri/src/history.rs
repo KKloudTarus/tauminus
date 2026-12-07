@@ -35,6 +35,10 @@ pub(crate) struct HistoryRecordSpec {
     /// The saved host, or `null` for a local shell or an ad hoc connect.
     #[serde(default)]
     pub(crate) host: Option<String>,
+    #[serde(default)]
+    pub(crate) project: Option<String>,
+    #[serde(default)]
+    pub(crate) session: Option<String>,
     pub(crate) label: String,
     pub(crate) command: String,
     #[serde(default)]
@@ -74,6 +78,10 @@ pub(crate) struct HistoryQuerySpec {
     #[serde(default)]
     pub(crate) host: Option<String>,
     #[serde(default)]
+    pub(crate) project: Option<String>,
+    #[serde(default)]
+    pub(crate) session: Option<String>,
+    #[serde(default)]
     pub(crate) from_ms: Option<f64>,
     #[serde(default)]
     pub(crate) to_ms: Option<f64>,
@@ -88,6 +96,8 @@ pub(crate) struct HistoryHitSpec {
     /// Pass to `history_output` for the full output.
     pub(crate) id: u32,
     pub(crate) host: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) session: Option<String>,
     pub(crate) label: String,
     /// Seconds since the Unix epoch.
     pub(crate) at: u32,
@@ -104,6 +114,8 @@ impl From<HistoryHit> for HistoryHitSpec {
             // of commands at any typing speed.
             id: u32::try_from(hit.id).unwrap_or(u32::MAX),
             host: hit.host,
+            project: hit.project,
+            session: hit.session,
             label: hit.label,
             at: u32::try_from(hit.at_ms / 1000).unwrap_or(u32::MAX),
             exit: hit.exit,
@@ -163,6 +175,8 @@ pub(crate) async fn history_record(
     let recorded = history
         .record(HistoryEntry {
             host: entry.host,
+            project: entry.project,
+            session: entry.session,
             label: entry.label,
             at_ms,
             command: entry.command,
@@ -197,6 +211,8 @@ pub(crate) async fn history_search(
     let query = HistoryQuery {
         text: query.text,
         host: query.host,
+        project: query.project,
+        session: query.session,
         from_ms: millis(query.from_ms),
         to_ms: millis(query.to_ms),
         exit: match query.exit {

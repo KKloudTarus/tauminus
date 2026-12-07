@@ -769,7 +769,7 @@ export class AppShell {
             : {}),
           ...(spec ? { spec } : {}),
           ...(savedHostId(spec) ? { guard: this.hosts.guardFor(savedHostId(spec) ?? "") } : {}),
-          ...(this.#history ? { record: this.#recorderFor(spec) } : {}),
+          ...(this.#history ? { record: this.#recorderFor(paneId, spec) } : {}),
           ...(this.triggers
             ? {
                 highlights: this.#highlightsFor(spec),
@@ -4342,8 +4342,21 @@ export class AppShell {
     };
   }
 
-  /** Where one terminal's commands go: the saved host's id, or none. */
-  #recorderFor(spec: SessionSpec | undefined): (entry: RecordedCommand) => void {
+  readonly #historyWindow = crypto.randomUUID();
+
+  /** Scope ordinary PTYs to this app instance and persistent runtimes to their canonical key. */
+  async historySession(paneId: PaneId): Promise<string | null> {
+    const runtime = this.runtimeTabs.sessionKeyOf(paneId);
+    if (runtime !== undefined) {
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(runtime));
+      return `runtime-${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    }
+    const id = this.workspace.terminal(paneId)?.sessionId;
+    return id === undefined ? null : `${this.#historyWindow}-${id}`;
+  }
+
+  /** Records against the pane that ran the command, even when another project has focus. */
+  #recorderFor(paneId: PaneId, spec: SessionSpec | undefined): (entry: RecordedCommand) => void {
     const host = savedHostId(spec) ?? null;
     const label =
       spec?.kind === "host" ||
@@ -4354,15 +4367,22 @@ export class AppShell {
         ? spec.label
         : "Local";
     return (entry) => {
-      this.#history
-        ?.record({
-          host,
-          label,
-          command: entry.command,
-          output: entry.output,
-          exit: entry.exit,
-          started: Math.floor(entry.startedMs / 1000),
-        })
+      const project =
+        this.workspace.getSharedSnapshot().tabs.find((tab) => paneIds(tab.root).includes(paneId))
+          ?.project ?? null;
+      this.historySession(paneId)
+        .then((session) =>
+          this.#history?.record({
+            host,
+            project,
+            session,
+            label,
+            command: entry.command,
+            output: entry.output,
+            exit: entry.exit,
+            started: Math.floor(entry.startedMs / 1000),
+          }),
+        )
         .catch((error: unknown) => console.warn("history record failed", error));
     };
   }
