@@ -27,18 +27,27 @@
 //!    [`Origin::Background`] ends at once.
 //! 3. The file goes to `tauminus-guard.partial-<16 random hex>`, mode 0700 and
 //!    created exclusively. It is read back and its SHA-256 compared with the
-//!    bundled digest. A difference removes it and nothing is renamed.
+//!    bundled digest. A difference removes it and nothing is published.
 //! 4. The verified partial is run once (`<partial> version`) before it is
 //!    published: a home folder mounted `noexec` ends the install there, with
 //!    nothing left on the host.
-//! 5. The rename replaces a file only if the target is a regular file of the
-//!    account with no group or other write bit, and only under the user's
-//!    install, and only the file the offer named: its identity ([`FileId`])
-//!    is in the offer's digest, and right before the rename it is looked at
-//!    again, its check run again under the install's fence, and looked at
-//!    once more. A file that passes its check now, another file, or a file
-//!    where the offer saw none ends the install with the file left as it is
-//!    ([`Rejected::TargetChanged`]). Every folder from the home down is checked with `lstat`
+//! 5. The helper is published with `hardlink@openssh.com`, one `link(2)`
+//!    that the server refuses while anything is at the target, so a file that
+//!    arrives at any moment before it is never replaced; then the staged name
+//!    is removed. A file is replaced only under the user's install, and only
+//!    the file the offer named: a regular file of the account with no group
+//!    or other write bit whose identity ([`FileId`]) is in the offer's digest.
+//!    Right before, it is looked at again and its check run again under the
+//!    install's fence; then whatever is at the target is moved with one
+//!    `rename(2)` (`posix-rename@openssh.com`) to a new name in the same
+//!    folder, `tauminus-guard.failed-<seconds>-<16 random hex>`, which nobody
+//!    else writes, and looked at there: only the named file, failing its check
+//!    there too, makes way for the link. Any other file is linked back while
+//!    the target is empty, the same file, and its moved-aside name removed; a
+//!    file that cannot go back stays at the moved-aside name, and the install
+//!    names it ([`InstallOutcome::Aside`]). A file that passes its check now,
+//!    another file, or a file where the offer saw none ends the install with
+//!    that file kept ([`Rejected::TargetChanged`]). Every folder from the home down is checked with `lstat`
 //!    (a link, another owner or a group or other write bit refuses the install),
 //!    and is created only when missing. No link is followed.
 //! 6. An older version's folder is never touched: a new version is a new folder.
@@ -77,7 +86,7 @@ use super::ports::{
 use crate::host_install::InstallGuard;
 use crate::ports::{
     BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator,
-    HostAction, Located, ProjectFs, ProjectStage, PublishTarget, QueueFence, Transport, Withheld,
+    HostAction, Located, ProjectFs, ProjectStage, QueueFence, Transport, Withheld,
 };
 
 /// The mode of the helper file.
@@ -104,8 +113,14 @@ const ID: [&str; 2] = ["id", "-u"];
 const NEW_PARTIAL: &str = "<16 random hex>";
 /// How the steps shown name a partial file an earlier install left.
 const OLD_PARTIAL: &str = "<16 hex>";
-/// The random lower-case hex digits that end a partial file's name: one
-/// random `u64`. The generator and the sweep's matcher both use it.
+/// How the steps shown name the file a replacement moves aside, whose time
+/// and 16 random hex digits are picked when it runs.
+const NEW_ASIDE: &str = "<seconds since the epoch>-<16 random hex>";
+/// How the steps shown name a file an earlier replacement moved aside.
+const OLD_ASIDE: &str = "<seconds>-<16 hex>";
+/// The random lower-case hex digits that end a partial file's name and a
+/// moved-aside file's name: one random `u64`. The generators and the sweep's
+/// matchers use it.
 const PARTIAL_DIGITS: usize = 16;
 const _: () = assert!(PARTIAL_DIGITS == 2 * size_of::<u64>());
 
@@ -114,7 +129,8 @@ const fn version_argv(path: &str) -> [&str; 2] {
     [path, "version"]
 }
 
-/// `rm -f -- <path>`: removes a partial file an earlier install left.
+/// `rm -f -- <path>`: removes a partial file an earlier install left, or a
+/// moved-aside name.
 const fn sweep_argv(path: &str) -> [&str; 4] {
     ["rm", "-f", "--", path]
 }
@@ -131,18 +147,48 @@ pub(crate) fn new_partial_name() -> String {
     partial_name(&random_hex())
 }
 
+/// The name of a file moved aside with this stamp.
+fn aside_name(stamp: &str) -> String {
+    format!("{HELPER_FILE}.failed-{stamp}")
+}
+
+/// A name to move the file at the helper's path aside to, at `now` (seconds
+/// since the epoch): [`aside_name`] of `now` in decimal, a dash and
+/// [`PARTIAL_DIGITS`] random lower-case hex digits. A rename keeps a file's
+/// modification time, so the time it was moved is in the name.
+#[must_use]
+pub(crate) fn new_aside_name(now: u64) -> String {
+    aside_name(&format!("{now}-{}", random_hex()))
+}
+
+/// The time in `name` when it is exactly a name [`new_aside_name`] makes:
+/// the prefix, the seconds in decimal as it writes them, a dash, then
+/// [`PARTIAL_DIGITS`] lower-case hex digits and nothing else. The sweep
+/// removes only such files. O(length of the name).
+#[must_use]
+pub(crate) fn aside_time(name: &str) -> Option<u64> {
+    let (seconds, digits) = name
+        .strip_prefix(aside_name("").as_str())?
+        .split_once('-')?;
+    let time: u64 = seconds.parse().ok()?;
+    (time.to_string() == seconds && is_random_hex(digits)).then_some(time)
+}
+
+/// [`PARTIAL_DIGITS`] lower-case hex digits and nothing else.
+fn is_random_hex(digits: &str) -> bool {
+    digits.len() == PARTIAL_DIGITS
+        && digits
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Whether `name` is exactly a name [`new_partial_name`] makes: the partial
 /// prefix, then [`PARTIAL_DIGITS`] lower-case hex digits, and nothing else.
 /// The sweep removes only such files. O(length of the name).
 #[must_use]
 pub(crate) fn is_partial_name(name: &str) -> bool {
     name.strip_prefix(partial_name("").as_str())
-        .is_some_and(|digits| {
-            digits.len() == PARTIAL_DIGITS
-                && digits
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        .is_some_and(is_random_hex)
 }
 
 /// Who asked for the install.
@@ -232,10 +278,15 @@ pub enum Step {
     Inspect,
     /// Run `<partial> version`.
     Exec,
-    /// Rename the partial onto the target.
-    Publish {
-        replace: bool,
-    },
+    /// Move the file at the target aside to a new name, then look at it there.
+    MoveAside,
+    /// Link the partial to the target, only while nothing is there.
+    Publish,
+    /// Link the file moved aside back to the target, only while nothing is
+    /// there.
+    PutBack,
+    /// Remove the moved-aside name.
+    Clear,
     /// Remove the partial.
     Discard,
     /// Run `<path> version`.
@@ -262,7 +313,15 @@ pub enum Event {
     },
     Target(TargetFile),
     Exec(ExecVerdict),
+    /// The move aside to `to` is over, and this is what is there.
+    MovedAside {
+        to: String,
+        found: Aside,
+    },
     Published(Published),
+    PutBack(PutBack),
+    /// The moved-aside name was removed (`true`) or could not be.
+    Cleared(bool),
     /// The partial was removed (`true`) or could not be.
     Discarded(bool),
     Final(ExecVerdict),
@@ -287,11 +346,44 @@ impl Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Published {
     Done,
+    /// Something was at the target when the link ran, and it was left. `left`:
+    /// the staged file may remain at its path.
+    Taken {
+        left: bool,
+    },
     /// It failed. `left`: the adapter's own cleanup failed too, so the staged
     /// file may remain at its path.
     Failed {
         left: bool,
     },
+}
+
+/// What the move of the file at the target to its moved-aside name found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aside {
+    /// The file moved is the one the offer named: the same identity, a
+    /// regular file of the account, and its check fails there too.
+    Named,
+    /// Another file was moved: it goes back.
+    Other,
+    /// Nothing was at the target, or the moved file is gone: nothing moved
+    /// that can go back.
+    Gone,
+    /// The move was refused, and nothing is at the moved-aside name.
+    Failed,
+    /// What is at the moved-aside name could not be looked at.
+    Unknown,
+}
+
+/// How linking the moved-aside file back to the target came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutBack {
+    /// It is at the target again, the same file.
+    Back,
+    /// Something was at the target by then, and it was left.
+    Taken,
+    /// It failed otherwise: the file stays at the moved-aside name.
+    Failed,
 }
 
 /// What the look at the target file right before the publish found.
@@ -365,6 +457,12 @@ pub enum InstallOutcome {
         path: String,
         cause: Box<InstallOutcome>,
     },
+    /// A file moved aside from the helper's path remains at `path`: it could
+    /// not be put back or removed. `cause` is how the install ended.
+    Aside {
+        path: String,
+        cause: Box<InstallOutcome>,
+    },
     /// The read-back differs from the bundled bytes: the partial was removed.
     Corrupted,
     /// The home folder does not allow running programs.
@@ -392,6 +490,10 @@ impl InstallOutcome {
             }
             Self::Left { path, cause } => format!(
                 "{} The partial file could not be removed and may remain at {path}.",
+                cause.reason()
+            ),
+            Self::Aside { path, cause } => format!(
+                "{} A file moved aside from the helper's path remains at {path}.",
                 cause.reason()
             ),
             Self::Rejected(Rejected::Differs) => {
@@ -443,9 +545,14 @@ impl InstallOutcome {
         }
     }
 
+    /// The helper is in place, whatever else is said.
     #[must_use]
-    pub const fn installed(&self) -> bool {
-        matches!(self, Self::Installed { .. })
+    pub fn installed(&self) -> bool {
+        match self {
+            Self::Installed { .. } => true,
+            Self::Aside { cause, .. } => cause.installed(),
+            _ => false,
+        }
     }
 }
 
@@ -458,7 +565,17 @@ enum Stage {
     Uploading,
     Inspecting,
     Running,
+    MovingAside,
     Publishing,
+    /// The moved-aside file goes back to the target, then the install ends
+    /// with `cause`. `named`: it is the failed file the offer named.
+    PuttingBack {
+        cause: Box<InstallOutcome>,
+        named: bool,
+    },
+    /// The moved-aside name is removed, then the final check runs (`None`) or
+    /// the install ends with this.
+    Clearing(Option<Box<InstallOutcome>>),
     /// The partial is being removed, then the install ends with this.
     Discarding(Box<InstallOutcome>),
     Finishing,
@@ -471,6 +588,11 @@ pub struct Install {
     plan: Plan,
     origin: Origin,
     stage: Stage,
+    /// Where the file moved aside from the target is, from the move until
+    /// its name is removed.
+    aside: Option<String>,
+    /// The partial is written and neither published nor discarded.
+    staged: bool,
 }
 
 impl Install {
@@ -480,18 +602,71 @@ impl Install {
             plan,
             origin,
             stage: Stage::New,
+            aside: None,
+            staged: false,
         }
     }
 
+    /// Where a file moved aside from the target still is, if one is.
+    #[must_use]
+    pub fn aside(&self) -> Option<&str> {
+        self.aside.as_deref()
+    }
+
+    /// Ends with `outcome`, naming a moved-aside file that remains.
     fn end(&mut self, outcome: InstallOutcome) -> Step {
         self.stage = Stage::Over;
-        Step::Done(outcome)
+        Step::Done(with_aside(self.aside.as_deref(), outcome))
+    }
+
+    /// Removes the moved-aside name, then ends with `outcome` (or runs the
+    /// final check for `None`).
+    fn clear_then(&mut self, outcome: Option<InstallOutcome>) -> Step {
+        self.stage = Stage::Clearing(outcome.map(Box::new));
+        Step::Clear
+    }
+
+    /// Links the moved-aside file back to the target, then ends with `cause`.
+    fn put_back_then(&mut self, cause: InstallOutcome, named: bool) -> Step {
+        self.stage = Stage::PuttingBack {
+            cause: Box::new(cause),
+            named,
+        };
+        Step::PutBack
+    }
+
+    /// `outcome`, naming the partial when `left`.
+    fn partial_left(&self, left: bool, outcome: InstallOutcome) -> InstallOutcome {
+        if left {
+            InstallOutcome::Left {
+                path: self.plan.partial.clone(),
+                cause: Box::new(outcome),
+            }
+        } else {
+            outcome
+        }
     }
 
     /// Discards the partial and then ends with `outcome`.
     fn discard_then(&mut self, outcome: InstallOutcome) -> Step {
+        self.staged = false;
         self.stage = Stage::Discarding(Box::new(outcome));
         Step::Discard
+    }
+
+    /// Ends with `outcome`, discarding the partial first if it is still held.
+    fn stop(&mut self, outcome: InstallOutcome) -> Step {
+        if self.staged {
+            self.discard_then(outcome)
+        } else {
+            self.end(outcome)
+        }
+    }
+
+    fn publish(&mut self) -> Step {
+        self.staged = false;
+        self.stage = Stage::Publishing;
+        Step::Publish
     }
 
     fn folder_step(&mut self, index: usize) -> Step {
@@ -531,6 +706,7 @@ impl Install {
                 Step::Upload
             }
             (Stage::Uploading, Event::Uploaded(digest)) => {
+                self.staged = true;
                 if digest == self.plan.sha256 {
                     self.stage = Stage::Running;
                     Step::Exec
@@ -561,41 +737,93 @@ impl Install {
             }
             (Stage::Inspecting, Event::Target(found)) => match found {
                 // Created only where the offer saw nothing.
-                TargetFile::Absent if self.plan.replaces.is_none() => {
-                    self.stage = Stage::Publishing;
-                    Step::Publish { replace: false }
-                }
+                TargetFile::Absent if self.plan.replaces.is_none() => self.publish(),
                 // The user's own install replaces the file of the same version
                 // the offer named as failed, while it is still that file and
-                // still fails: nothing else ever does.
+                // still fails: nothing else ever does. It is moved aside first,
+                // and looked at again where nobody else writes.
                 TargetFile::Failed(id)
                     if self.origin == Origin::User && self.plan.replaces == Some(id) =>
                 {
-                    self.stage = Stage::Publishing;
-                    Step::Publish { replace: true }
+                    self.stage = Stage::MovingAside;
+                    Step::MoveAside
                 }
                 TargetFile::Unsafe => self.discard_then(InstallOutcome::Unsafe),
                 TargetFile::Absent | TargetFile::Failed(_) | TargetFile::Changed => {
                     self.discard_then(InstallOutcome::Rejected(Rejected::TargetChanged))
                 }
             },
+            (Stage::MovingAside, Event::MovedAside { to, found }) => {
+                let changed = InstallOutcome::Rejected(Rejected::TargetChanged);
+                match found {
+                    Aside::Named => {
+                        self.aside = Some(to);
+                        self.publish()
+                    }
+                    // Another file, or one that could not be looked at: it was
+                    // at the target, and it goes back while nothing is there.
+                    Aside::Other => {
+                        self.aside = Some(to);
+                        self.put_back_then(changed, false)
+                    }
+                    Aside::Unknown => {
+                        self.aside = Some(to);
+                        self.put_back_then(InstallOutcome::Failed(FailedAt::Rename), false)
+                    }
+                    Aside::Gone => self.discard_then(changed),
+                    Aside::Failed => self.discard_then(InstallOutcome::Failed(FailedAt::Rename)),
+                }
+            }
             (Stage::Publishing, Event::Published(Published::Done)) => {
-                self.stage = Stage::Finishing;
-                Step::Final
+                if self.aside.is_some() {
+                    self.clear_then(None)
+                } else {
+                    self.stage = Stage::Finishing;
+                    Step::Final
+                }
+            }
+            (Stage::Publishing, Event::Published(Published::Taken { left })) => {
+                // Another install published first: its file stays, and the
+                // failed file moved aside is not needed any more.
+                let changed =
+                    self.partial_left(left, InstallOutcome::Rejected(Rejected::TargetChanged));
+                if self.aside.is_some() {
+                    self.clear_then(Some(changed))
+                } else {
+                    self.end(changed)
+                }
             }
             (Stage::Publishing, Event::Published(Published::Failed { left })) => {
                 // A failed publish removes the staged file itself and leaves
                 // the target untouched (`ProjectStage::publish_*`), unless that
-                // removal failed too: then the file is named.
-                let failed = InstallOutcome::Failed(FailedAt::Rename);
-                self.end(if left {
-                    InstallOutcome::Left {
-                        path: self.plan.partial.clone(),
-                        cause: Box::new(failed),
-                    }
+                // removal failed too: then the file is named. A failed file
+                // moved aside goes back.
+                let failed = self.partial_left(left, InstallOutcome::Failed(FailedAt::Rename));
+                if self.aside.is_some() {
+                    self.put_back_then(failed, true)
                 } else {
-                    failed
-                })
+                    self.end(failed)
+                }
+            }
+            (Stage::PuttingBack { cause, named }, Event::PutBack(back)) => match back {
+                PutBack::Back => self.clear_then(Some(*cause)),
+                // The failed file is not needed where another file stands.
+                PutBack::Taken if named => self.clear_then(Some(*cause)),
+                // Another's file that cannot go back stays where it is, and
+                // the end names it.
+                PutBack::Taken | PutBack::Failed => self.stop(*cause),
+            },
+            (Stage::Clearing(next), Event::Cleared(removed)) => {
+                if removed {
+                    self.aside = None;
+                }
+                match next {
+                    None => {
+                        self.stage = Stage::Finishing;
+                        Step::Final
+                    }
+                    Some(outcome) => self.stop(*outcome),
+                }
             }
             (Stage::Discarding(outcome), Event::Discarded(true)) => self.end(*outcome),
             (Stage::Discarding(outcome), Event::Discarded(false)) => {
@@ -616,6 +844,18 @@ impl Install {
             // exist is removed by the executor's guard.
             (_, _) => self.end(InstallOutcome::Failed(FailedAt::Upload)),
         }
+    }
+}
+
+/// `outcome`, naming the file moved aside to `aside` when one remains.
+#[must_use]
+pub fn with_aside(aside: Option<&str>, outcome: InstallOutcome) -> InstallOutcome {
+    match aside {
+        Some(path) if !matches!(outcome, InstallOutcome::Aside { .. }) => InstallOutcome::Aside {
+            path: path.to_owned(),
+            cause: Box::new(outcome),
+        },
+        _ => outcome,
     }
 }
 
@@ -1286,14 +1526,21 @@ impl HelperInstaller {
             // a host retargeted meanwhile, or a policy saved while the consent
             // record was being stored, is refused, and nothing more is written.
             // Removing this install's own partial is not refused: it goes over
-            // the same connection to the same host. Neither is the final run:
-            // the helper is published by then, and the run writes nothing.
+            // the same connection to the same host. Neither is putting back a
+            // file this install moved aside, nor removing the name it moved a
+            // file to: they undo its own change. Nor is the final run: the
+            // helper is published by then, and the run writes nothing.
             let reaches_host = !matches!(
                 step,
-                Step::Done(_) | Step::Consent | Step::Discard | Step::Final
+                Step::Done(_)
+                    | Step::Consent
+                    | Step::Discard
+                    | Step::PutBack
+                    | Step::Clear
+                    | Step::Final
             );
             if reaches_host && let Err(why) = self.still_confirmed(&confirmed).await {
-                break InstallOutcome::Rejected(why);
+                break with_aside(machine.aside(), InstallOutcome::Rejected(why));
             }
             let event = match step {
                 Step::Done(outcome) => break outcome,
@@ -1306,8 +1553,13 @@ impl HelperInstaller {
                 Step::Upload => self.upload(&seen, &mut stage).await,
                 Step::Inspect => Event::Target(self.inspect(&seen).await),
                 Step::Exec => Event::Exec(self.verdict(&seen, &plan.partial, true).await),
-                Step::Publish { replace } => {
-                    Event::Published(self.publish(&seen, &mut stage, replace).await)
+                Step::MoveAside => self.move_aside(&seen).await,
+                Step::Publish => Event::Published(self.publish(&seen, &mut stage).await),
+                Step::PutBack => {
+                    Event::PutBack(Self::put_back(&seen, machine.aside().unwrap_or_default()).await)
+                }
+                Step::Clear => {
+                    Event::Cleared(Self::clear(&seen, machine.aside().unwrap_or_default()).await)
                 }
                 Step::Discard => {
                     let removed = match stage.take() {
@@ -1321,12 +1573,24 @@ impl HelperInstaller {
             // A change the fence withheld: the policy was saved during the
             // step, and the withheld change did not reach the host. A step
             // that consumed the stage and could not take the file back still
-            // says so: the policy change is the cause, and the file is named.
+            // says so: the policy change is the cause, and the file is named,
+            // as is a file moved aside from the target that remains.
             if seen.fence.withheld() {
-                break left_behind(
-                    &event,
-                    &plan.partial,
-                    InstallOutcome::Rejected(Rejected::PolicyChanged),
+                let aside = match &event {
+                    Event::MovedAside {
+                        to,
+                        found: Aside::Named | Aside::Other | Aside::Unknown,
+                    } => Some(to.as_str()),
+                    Event::Cleared(true) => None,
+                    _ => machine.aside(),
+                };
+                break with_aside(
+                    aside,
+                    left_behind(
+                        &event,
+                        &plan.partial,
+                        InstallOutcome::Rejected(Rejected::PolicyChanged),
+                    ),
                 );
             }
             step = machine.next(event);
@@ -1365,7 +1629,11 @@ impl HelperInstaller {
             if self.records.finish(host, &id, run).await.is_err() {
                 // The row stays open and reads as an install that did not end.
                 tracing::warn!("a guard helper install record could not be closed");
-                if let InstallOutcome::Installed { recorded, .. } = &mut outcome {
+                let installed = match &mut outcome {
+                    InstallOutcome::Aside { cause, .. } => cause.as_mut(),
+                    other => other,
+                };
+                if let InstallOutcome::Installed { recorded, .. } = installed {
                     *recorded = false;
                 }
             }
@@ -1517,11 +1785,12 @@ impl HelperInstaller {
         Event::Uploaded(digest)
     }
 
-    /// Removes the partial files of earlier installs that are over an hour
-    /// old, in the version folder: regular files of the account whose name is
-    /// exactly a partial name ([`is_partial_name`]), each looked at with
-    /// `lstat` first and never followed. A
-    /// failure leaves the file for the next install. Best effort.
+    /// Removes the partial files and moved-aside files of earlier installs
+    /// that are over an hour old, in the version folder: regular files of the
+    /// account whose name is exactly a partial name ([`is_partial_name`]) or a
+    /// moved-aside name ([`aside_time`], aged by the time in its name), each
+    /// looked at with `lstat` first and never followed. A failure leaves the
+    /// file for the next install. Best effort.
     async fn sweep(&self, seen: &Seen, confirmed: &Confirmed) {
         let plan = &seen.plan;
         let Some(version_dir) = plan.folders.last() else {
@@ -1533,8 +1802,10 @@ impl HelperInstaller {
         let now = self.clock.unix_ms() / 1000;
         for entry in entries.into_iter().take(SWEEP_LOOK) {
             // Only a name an install makes: no other file of the folder,
-            // whatever it starts with.
-            if !is_partial_name(&entry.name) {
+            // whatever it starts with. A moved-aside file is as old as the
+            // time in its name, since a rename keeps the modification time.
+            let aside = aside_time(&entry.name);
+            if aside.is_none() && !is_partial_name(&entry.name) {
                 continue;
             }
             let path = format!("{version_dir}/{}", entry.name);
@@ -1544,10 +1815,10 @@ impl HelperInstaller {
             let Ok(stat) = seen.fs.lstat(&path).await else {
                 continue;
             };
-            let old = stat
-                .entry
-                .modified
-                .is_some_and(|modified| now.saturating_sub(modified) >= PARTIAL_AGE_SECS);
+            // A time ahead of now is never old.
+            let old = aside
+                .or(stat.entry.modified)
+                .is_some_and(|since| now.saturating_sub(since) >= PARTIAL_AGE_SECS);
             // The removal goes over the connection the file was looked at on,
             // and only while what the user confirmed holds: the same login and
             // the same guard.
@@ -1594,7 +1865,7 @@ impl HelperInstaller {
             Ok(Some(found)) => found,
             Err(()) => return TargetFile::Unsafe,
         };
-        if seen.plan.replaces != Some(found) || !self.fails_again(seen).await {
+        if seen.plan.replaces != Some(found) || !self.fails_again(seen, &seen.plan.path).await {
             return TargetFile::Changed;
         }
         match Self::look_target(seen).await {
@@ -1607,8 +1878,8 @@ impl HelperInstaller {
     /// Whether `<path> version` fails now, as the check that found it failed
     /// did: it ran, and did not print this app's version and protocol. A run
     /// that could not reach the host is not a failed check.
-    async fn fails_again(&self, seen: &Seen) -> bool {
-        match Self::run_fenced(seen, &version_argv(&seen.plan.path)).await {
+    async fn fails_again(&self, seen: &Seen, path: &str) -> bool {
+        match Self::run_fenced(seen, &version_argv(path)).await {
             Ok(output) => {
                 output.truncated
                     || exec_verdict(&self.version, output.code, &output.stdout, &output.stderr)
@@ -1638,36 +1909,94 @@ impl HelperInstaller {
         }
     }
 
-    async fn publish(
-        &self,
-        seen: &Seen,
-        stage: &mut Option<Box<dyn ProjectStage>>,
-        replace: bool,
-    ) -> Published {
+    /// Moves the file at the target to a new name in its folder with one
+    /// `rename(2)`, then looks at what moved: only the failed file the offer
+    /// named, still failing its check there, is replaced. Nobody else writes
+    /// that name, so what is seen there stays what was moved. O(1) requests.
+    async fn move_aside(&self, seen: &Seen) -> Event {
+        let plan = &seen.plan;
+        let version_dir = plan.folders.last().unwrap_or(&plan.home);
+        let to = format!(
+            "{version_dir}/{}",
+            new_aside_name(self.clock.unix_ms() / 1000)
+        );
+        let found = match seen.fs.move_to_new(&plan.path, &to).await {
+            Ok(()) => self.look_aside(seen, &to).await,
+            Err(FsError::NotFound(_)) => Aside::Gone,
+            // A reply lost after the server moved it leaves the file there.
+            Err(_) => match seen.fs.lstat(&to).await {
+                Err(FsError::NotFound(_)) => Aside::Failed,
+                Ok(_) | Err(_) => Aside::Unknown,
+            },
+        };
+        Event::MovedAside { to, found }
+    }
+
+    /// What the file moved aside to `at` is: the named failed file, or
+    /// another. O(1) requests and one command.
+    async fn look_aside(&self, seen: &Seen, at: &str) -> Aside {
+        match seen.fs.lstat(at).await {
+            Ok(stat)
+                if stat.entry.kind == EntryKind::File
+                    && file_trusted(&stat, &seen.plan.account)
+                    && seen.plan.replaces == Some(FileId::of(&stat)) =>
+            {
+                if self.fails_again(seen, at).await {
+                    Aside::Named
+                } else {
+                    Aside::Other
+                }
+            }
+            Ok(_) => Aside::Other,
+            Err(FsError::NotFound(_)) => Aside::Gone,
+            Err(_) => Aside::Unknown,
+        }
+    }
+
+    /// Links the partial to the target, which the server refuses while
+    /// anything is there. O(1) requests.
+    async fn publish(&self, seen: &Seen, stage: &mut Option<Box<dyn ProjectStage>>) -> Published {
         let Some(held) = stage.take() else {
             return Published::Failed { left: false };
         };
-        let to = seen.plan.path.as_str();
-        let result = if replace {
-            held.publish_replace(
-                to,
-                PublishTarget {
-                    kind: EntryKind::File,
-                    mode: Some(FILE_MODE),
-                },
-            )
-            .await
-        } else {
-            held.publish_no_replace(to).await
-        };
-        match result {
-            Ok(()) => Published::Done,
+        match held.publish_linked(&seen.plan.path).await {
+            Ok(removed) => {
+                if !removed {
+                    // A second name of the published helper: a later sweep
+                    // removes it once it is old.
+                    tracing::warn!("the staged name of a published guard helper remains");
+                }
+                Published::Done
+            }
+            // The adapter says in its error when it could not remove the
+            // staged file, and where it is.
+            Err(error @ FsError::AlreadyExists(_)) => Published::Taken {
+                left: may_remain(&error),
+            },
             Err(error) => Published::Failed {
-                // The adapter says in its error when it could not remove the
-                // staged file, and where it is.
                 left: may_remain(&error),
             },
         }
+    }
+
+    /// Links the file moved aside to `aside` back to the target, which the
+    /// server refuses while anything is there: a file that arrived meanwhile
+    /// is never replaced. O(1) requests.
+    async fn put_back(seen: &Seen, aside: &str) -> PutBack {
+        match seen.fs.link_no_replace(aside, &seen.plan.path).await {
+            Ok(()) => PutBack::Back,
+            Err(FsError::AlreadyExists(_)) => PutBack::Taken,
+            Err(_) => PutBack::Failed,
+        }
+    }
+
+    /// Removes the moved-aside name `aside`, which only this install uses.
+    /// The file stays where another name holds it. One command.
+    async fn clear(seen: &Seen, aside: &str) -> bool {
+        matches!(
+            Self::run_fenced(seen, &sweep_argv(aside)).await,
+            Ok(output) if output.code == Some(0)
+        )
     }
 }
 
@@ -1702,12 +2031,14 @@ fn noexec_mark(plan: &Plan) -> Unsupported {
 /// lists it and the record keeps it: every request that changes the host and
 /// every command, from the same words and constants the steps run, with the
 /// staged write as the file adapter says it runs. The partial file is named by
-/// [`NEW_PARTIAL`]. O(folders + length of the paths).
+/// [`NEW_PARTIAL`], and the moved-aside file by [`NEW_ASIDE`]. O(folders +
+/// length of the paths).
 fn steps(seen: &Seen) -> Vec<HostAction> {
     let plan = &seen.plan;
     let version_dir = plan.folders.last().unwrap_or(&plan.home);
     let partial = format!("{version_dir}/{}", partial_name(NEW_PARTIAL));
     let old = format!("{version_dir}/{}", partial_name(OLD_PARTIAL));
+    let old_aside = format!("{version_dir}/{}", aside_name(OLD_ASIDE));
     let path = &plan.path;
     let mut steps: Vec<HostAction> = plan
         .folders
@@ -1725,6 +2056,15 @@ fn steps(seen: &Seen) -> Vec<HostAction> {
             "for each file an earlier install left whose name is exactly that, with \
              {PARTIAL_DIGITS} lower-case hex digits and nothing after them, at least {} minutes \
              old, a regular file of the account, never a link",
+            PARTIAL_AGE_SECS / 60
+        )),
+    );
+    steps.push(
+        HostAction::new(Transport::Exec, sweep_argv(&old_aside).join(" ")).when(format!(
+            "for each file an earlier install moved aside whose name is exactly that, the \
+             seconds in decimal and {PARTIAL_DIGITS} lower-case hex digits and nothing after \
+             them, at least {} minutes after the time in its name, a regular file of the \
+             account, never a link",
             PARTIAL_AGE_SECS / 60
         )),
     );
@@ -1747,31 +2087,69 @@ fn steps(seen: &Seen) -> Vec<HostAction> {
         ),
         HostAction::new(Transport::Exec, version_argv(&partial).join(" ")),
     ]);
+    let link = |from: &str, why: String| {
+        HostAction::new(
+            Transport::Sftp,
+            format!("hardlink@openssh.com {from} {path}"),
+        )
+        .when(why)
+    };
+    let unlink_partial = HostAction::new(Transport::Sftp, format!("remove {partial}")).when(
+        format!("right after the link, while {partial} and {path} still show the same file"),
+    );
     match plan.replaces {
-        None => steps.push(
-            HostAction::new(Transport::Sftp, format!("rename {partial} {path}")).when(format!(
-                "only if nothing is at {path}; if a file is there by then, the install stops \
-                 and leaves it"
-            )),
-        ),
+        None => steps.extend([
+            link(
+                &partial,
+                format!(
+                    "only if nothing is at {path}: the server refuses the link if anything is \
+                     there by then, and the install stops and leaves it"
+                ),
+            ),
+            unlink_partial,
+        ]),
         Some(id) => {
+            let aside = format!("{version_dir}/{}", aside_name(NEW_ASIDE));
             let that = format!(
-                "the file at {path} that failed its check ({}), a regular file of the account \
-                 with no group or other write bit",
+                "the file that failed its check ({}), a regular file of the account with no \
+                 group or other write bit",
                 id.describe()
             );
             steps.extend([
                 HostAction::new(Transport::Exec, version_argv(path).join(" ")).when(format!(
-                    "right before the rename, only while {path} is still {that}"
+                    "right before the move, only while {path} is still {that}"
                 )),
                 HostAction::new(
                     Transport::Sftp,
-                    format!("posix-rename@openssh.com {partial} {path}"),
+                    format!("posix-rename@openssh.com {path} {aside}"),
                 )
                 .when(format!(
-                    "only if {path} is still {that}, and its check failed again just before; \
-                     if it passes its check now or is another file, the install stops and \
-                     leaves it"
+                    "only if {path} is still {that} and its check failed again just before, \
+                     and nothing is at {aside}; this moves whatever is at {path} when it runs"
+                )),
+                HostAction::new(Transport::Exec, version_argv(&aside).join(" "))
+                    .when(format!("only if what moved is still {that}")),
+                link(
+                    &partial,
+                    format!(
+                        "only if what moved is {that} and its check failed again there: the \
+                         server refuses the link if anything is at {path} by then, and the \
+                         install stops and leaves it"
+                    ),
+                ),
+                unlink_partial,
+                link(
+                    &aside,
+                    format!(
+                        "only if what moved is another file, or the link of {partial} failed: \
+                         it goes back, the same file; the server refuses the link if anything \
+                         is at {path} by then, and then another file stays at {aside} and the \
+                         install names it"
+                    ),
+                ),
+                HostAction::new(Transport::Exec, sweep_argv(&aside).join(" ")).when(format!(
+                    "after the helper is linked, or after another install's file was found \
+                     at {path}, or after what moved went back; a file another name holds stays"
                 )),
             ]);
         }
@@ -1814,15 +2192,17 @@ fn lookups(plan: &Plan) -> Vec<HostAction> {
         HostAction::new(
             Transport::Sftp,
             format!(
-                "list {guard} for older versions, and {version_dir} for earlier partial files, \
-                 each looked at with lstat"
+                "list {guard} for older versions, and {version_dir} for earlier partial and \
+                 moved-aside files, each looked at with lstat"
             ),
         ),
         HostAction::new(
             Transport::Sftp,
             format!(
-                "stat {partial} while it is written, and lstat {path} before the rename, and \
-                 again after its check when the install replaces it"
+                "stat {partial} while it is written, lstat {path} before the link, and again \
+                 after its check when the install replaces it, lstat {partial} and {path} after \
+                 the link, and when the install replaces, lstat the moved-aside name before \
+                 and after the move"
             ),
         ),
         HostAction::new(Transport::Exec, version_argv(path).join(" ")).when(format!(

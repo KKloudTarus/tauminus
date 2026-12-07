@@ -475,7 +475,9 @@ impl TryFrom<InstallRequestView> for InstallRequest {
 pub(crate) struct GuardInstallResultView {
     installed: bool,
     /// A fixed id: `installed`, `rejected`, `left` (the partial file may remain
-    /// at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
+    /// at the path `message` names), `aside` (a file moved aside from the
+    /// helper's path remains at the path `message` names; `installed` says
+    /// whether the helper is in place), `corrupted`, `noExec`, `checkFailed`,
     /// `unsafe` or `failed`.
     kind: String,
     message: String,
@@ -486,6 +488,7 @@ fn install_view(outcome: &InstallOutcome) -> GuardInstallResultView {
         InstallOutcome::Installed { .. } => "installed",
         InstallOutcome::Rejected(_) => "rejected",
         InstallOutcome::Left { .. } => "left",
+        InstallOutcome::Aside { .. } => "aside",
         InstallOutcome::Corrupted => "corrupted",
         InstallOutcome::NoExec => "noExec",
         InstallOutcome::CheckFailed => "checkFailed",

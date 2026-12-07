@@ -56,10 +56,14 @@ pub(super) enum Node {
     Link,
 }
 
+/// What runs right after a move, with the path the file moved to.
+pub(super) type OnMove = Box<dyn FnOnce(&str) + Send>;
+
 #[derive(Default)]
 pub(super) struct FsState {
     pub(super) nodes: BTreeMap<String, Node>,
-    /// Every write: `mkdir`, `write`, `publish`, `discard`.
+    /// Every write: `mkdir`, `write`, `link`, `unlink`, `move`, `sweep`,
+    /// `discard`.
     pub(super) writes: Vec<String>,
     /// The faults the files show: each makes one kind of request fail.
     pub(super) faults: BTreeSet<Fault>,
@@ -75,9 +79,86 @@ pub(super) struct FsState {
     pub(super) on_lstat: Option<(String, Box<dyn FnOnce() + Send>)>,
     /// Runs once, right after a staged file is published.
     pub(super) on_publish: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs once, when `move_to_new` is asked, before anything moves: after
+    /// the install's last look at the helper's path.
+    pub(super) before_move: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs once, right after a file is moved with `move_to_new`, with the
+    /// path it moved to.
+    pub(super) on_move: Option<OnMove>,
+    /// The inode of each path, given on the first ask: a move carries it, a
+    /// link shares it, and a new file at a path gets a new one.
+    pub(super) inodes: BTreeMap<String, u64>,
+    pub(super) last_inode: u64,
     /// The looks (`lstat`, `list`) at a path that fail with a dropped link
     /// before it answers again: the count left for each path.
     pub(super) drop_looks: BTreeMap<String, usize>,
+}
+
+impl FsState {
+    /// The inode of the file at `path`, if one is there.
+    pub(super) fn inode(&mut self, path: &str) -> Option<u64> {
+        if !self.nodes.contains_key(path) {
+            return None;
+        }
+        let last = &mut self.last_inode;
+        Some(*self.inodes.entry(path.to_owned()).or_insert_with(|| {
+            *last += 1;
+            *last
+        }))
+    }
+
+    /// Puts a new file at `path`, with a new inode.
+    pub(super) fn insert(&mut self, path: &str, node: Node) {
+        self.inodes.remove(path);
+        self.nodes.insert(path.to_owned(), node);
+    }
+
+    /// Removes the name `path`.
+    pub(super) fn remove(&mut self, path: &str) -> Option<Node> {
+        self.inodes.remove(path);
+        self.nodes.remove(path)
+    }
+
+    /// The modification time of `from` given to `to`, or the default.
+    fn carry_mtime(&mut self, from: &str, to: &str) {
+        match self.mtimes.get(from).copied() {
+            Some(seconds) => self.mtimes.insert(to.to_owned(), seconds),
+            None => self.mtimes.remove(to),
+        };
+    }
+
+    /// `rename(2)` of `from` to a free `to`: the same file, inode and time.
+    fn move_entry(&mut self, from: &str, to: &str) -> Result<(), FsError> {
+        let inode = self.inode(from);
+        let node = self
+            .nodes
+            .remove(from)
+            .ok_or_else(|| FsError::NotFound(from.to_owned()))?;
+        self.inodes.remove(from);
+        self.carry_mtime(from, to);
+        self.nodes.insert(to.to_owned(), node);
+        if let Some(inode) = inode {
+            self.inodes.insert(to.to_owned(), inode);
+        }
+        Ok(())
+    }
+
+    /// `link(2)`: `to` becomes a second name of `from`'s file, or nothing
+    /// changes. The file's bytes and mode are copied, as nothing here
+    /// changes a published file through one name.
+    fn link_entry(&mut self, from: &str, to: &str) -> Result<(), FsError> {
+        if self.nodes.contains_key(to) {
+            return Err(FsError::AlreadyExists(to.to_owned()));
+        }
+        let inode = self
+            .inode(from)
+            .ok_or_else(|| FsError::NotFound(from.to_owned()))?;
+        let node = self.nodes[from].clone();
+        self.carry_mtime(from, to);
+        self.nodes.insert(to.to_owned(), node);
+        self.inodes.insert(to.to_owned(), inode);
+        Ok(())
+    }
 }
 
 /// A fault of the files.
@@ -85,8 +166,12 @@ pub(super) struct FsState {
 pub(super) enum Fault {
     /// The read-back of a written file differs.
     CorruptRead,
-    /// The rename that publishes a staged file fails.
+    /// The link that publishes a staged file fails.
     Publish,
+    /// The move of the file at the helper's path aside fails.
+    Move,
+    /// A link that puts a moved-aside file back fails.
+    PutBack,
     /// Removing a staged file fails.
     Discard,
     /// The upload's write fails after the file is created, as a link that
@@ -135,11 +220,22 @@ impl FakeFs {
     }
 
     pub(super) fn set(&self, path: &str, node: Node) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.state().insert(path, node);
+    }
+
+    /// The inode of the file at `path`.
+    pub(super) fn inode(&self, path: &str) -> Option<u64> {
+        self.state().inode(path)
+    }
+
+    /// The paths of the moved-aside files left.
+    pub(super) fn asides(&self) -> Vec<String> {
+        self.state()
             .nodes
-            .insert(path.to_owned(), node);
+            .keys()
+            .filter(|path| path.contains(".failed-"))
+            .cloned()
+            .collect()
     }
 
     pub(super) fn node(&self, path: &str) -> Option<Node> {
@@ -205,7 +301,7 @@ impl FakeFs {
                     crate::ports::STAGE_MAY_REMAIN
                 )));
             }
-            state.nodes.remove(path);
+            state.remove(path);
         }
         self.note(format!("discard {path}"));
         Err(failed)
@@ -324,68 +420,42 @@ struct Stage {
 }
 
 impl Stage {
-    /// Looks at the target, as the adapter does before the rename, then
-    /// renames under the fence. A rename the fence withholds leaves the target
-    /// as it was, and the staged file is taken back, unfenced.
-    fn published(self, to: &str, replace: bool) -> Result<(), FsError> {
+    /// Looks at the target, as the adapter does before the link, then links
+    /// under the fence, which the host refuses while anything is at `to`.
+    /// After the link, the staged name is removed past the fence, as the
+    /// adapter does. A link that fails or that the fence withholds leaves the
+    /// target as it was, and the staged file is taken back, unfenced.
+    fn linked(self, to: &str) -> Result<bool, FsError> {
         self.fs.look_hook(to);
         let fs = self.fs.clone();
         let path = self.path.clone();
-        match fs.sent(|| self.finish(to, replace)) {
+        let link = || {
+            let mut state = fs.state();
+            state.open_writers.remove(&path);
+            if state.faults.contains(&Fault::Publish) {
+                return Err(FsError::Io("link refused".into()));
+            }
+            state.link_entry(&path, to)?;
+            drop(state);
+            fs.note(format!("link {path} {to}"));
+            Ok(())
+        };
+        match fs.sent(link) {
             Ok(Ok(())) => {
-                // After the rename's reply, past the fence: a save here is one
+                // After the link's reply, past the fence: a save here is one
                 // that came after the publish.
                 let hook = fs.state().on_publish.take();
                 if let Some(hook) = hook {
                     hook();
                 }
-                Ok(())
+                fs.state().remove(&path);
+                fs.note(format!("unlink {path}"));
+                Ok(true)
             }
-            Ok(failed) => failed,
             // The adapter takes the staged file back past the fence; when that
             // fails too, its error names the file.
-            Err(withheld) => fs.take_back(&path, withheld),
+            Ok(Err(failed)) | Err(failed) => fs.take_back(&path, failed).map(|()| false),
         }
-    }
-
-    fn finish(self, to: &str, replace: bool) -> Result<(), FsError> {
-        let mut state = self.fs.state();
-        let exists = state.nodes.contains_key(to);
-        let refuse = state.faults.contains(&Fault::Publish) || (exists && !replace);
-        let node = state.nodes.remove(&self.path);
-        state.open_writers.remove(&self.path);
-        if refuse && state.faults.contains(&Fault::Discard) {
-            // The publish failed and so did the removal: the file stays, and the
-            // error says so the way the adapter does.
-            if let Some(node) = node {
-                state.nodes.insert(self.path.clone(), node);
-            }
-            return Err(FsError::Io(format!(
-                "rename refused; {} {}: the link dropped",
-                crate::ports::STAGE_MAY_REMAIN,
-                self.path
-            )));
-        }
-        if refuse {
-            // A failed publish removes the staged file itself.
-            drop(state);
-            self.fs.note(format!("discard {}", self.path));
-            return Err(if exists && !replace {
-                FsError::AlreadyExists(to.to_owned())
-            } else {
-                FsError::CannotReplace {
-                    path: to.to_owned(),
-                    reason: "refused".into(),
-                }
-            });
-        }
-        state.nodes.insert(to.to_owned(), node.expect("staged"));
-        drop(state);
-        self.fs.note(format!(
-            "{} {to}",
-            if replace { "replace" } else { "publish" }
-        ));
-        Ok(())
     }
 }
 
@@ -394,19 +464,23 @@ impl ProjectStage for Stage {
         &self.stat
     }
 
+    /// The install publishes only by a link: a rename here is a regression.
     fn publish_replace_if(
         self: Box<Self>,
-        to: &str,
+        _to: &str,
         _expected: PublishTarget,
         _admit: Option<crate::ports::Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>> {
-        let to = to.to_owned();
-        Box::pin(async move { (*self).published(&to, true) })
+        Box::pin(async { Err(FsError::Unsupported("rename over a file".into())) })
     }
 
-    fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
+    fn publish_no_replace(self: Box<Self>, _to: &str) -> BoxFuture<'static, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported("rename".into())) })
+    }
+
+    fn publish_linked(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<bool, FsError>> {
         let to = to.to_owned();
-        Box::pin(async move { (*self).published(&to, false) })
+        Box::pin(async move { (*self).linked(&to) })
     }
 
     fn finish_writing(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
@@ -436,7 +510,7 @@ impl ProjectStage for Stage {
             if self.fs.state().faults.contains(&Fault::Discard) {
                 return Err(FsError::Unsupported("link dropped".into()));
             }
-            self.fs.state().nodes.remove(&self.path);
+            self.fs.state().remove(&self.path);
             self.fs.state().open_writers.remove(&self.path);
             self.fs.note(format!("discard {}", self.path));
             Ok(())
@@ -612,6 +686,54 @@ impl ProjectFs for FakeFs {
         _to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async { Err(FsError::Unsupported("rename".into())) })
+    }
+
+    /// `rename(2)` to a free name under the fence, then the `on_move` hook.
+    fn move_to_new<'a>(&'a self, from: &'a str, to: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            let hook = self.state().before_move.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if self.node(to).is_some() {
+                return Err(FsError::AlreadyExists(to.to_owned()));
+            }
+            self.sent(|| {
+                let mut state = self.state();
+                if state.faults.contains(&Fault::Move) {
+                    return Err(FsError::Io("rename refused".into()));
+                }
+                state.move_entry(from, to)?;
+                drop(state);
+                self.note(format!("move {from} {to}"));
+                Ok(())
+            })??;
+            let hook = self.state().on_move.take();
+            if let Some(hook) = hook {
+                hook(to);
+            }
+            Ok(())
+        })
+    }
+
+    /// `link(2)` under the fence: refused while anything is at `to`.
+    fn link_no_replace<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            self.sent(|| {
+                let mut state = self.state();
+                if state.faults.contains(&Fault::PutBack) {
+                    return Err(FsError::Io("link refused".into()));
+                }
+                state.link_entry(from, to)?;
+                drop(state);
+                self.note(format!("link {from} {to}"));
+                Ok(())
+            })?
+        })
     }
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
@@ -819,7 +941,7 @@ impl HostExec for Commands {
                 }
                 ["rm", "-f", "--", path] => {
                     self.fs.log_only(&format!("exec rm -f -- {path}"));
-                    if self.fs.state().nodes.remove(path).is_some() {
+                    if self.fs.state().remove(path).is_some() {
                         self.fs.note(format!("sweep {path}"));
                     }
                     Ok(out(0, "", ""))
@@ -1209,6 +1331,21 @@ pub(super) fn rig() -> Rig {
 }
 
 impl Rig {
+    /// Another desktop's installer of the same host: the same host, records
+    /// and guard, and its own installs.
+    pub(super) fn another_installer(&self) -> Arc<HelperInstaller> {
+        Arc::new(HelperInstaller::new(InstallerDeps {
+            version: VERSION.to_owned(),
+            links: Arc::clone(&self.links) as _,
+            source: Arc::clone(&self.source) as _,
+            locator: Arc::clone(&self.locator) as _,
+            records: Arc::clone(&self.records) as _,
+            guard: Arc::clone(&self.guard) as _,
+            clock: Arc::new(FixedClock),
+            bindings: Arc::clone(&self.bindings) as _,
+        }))
+    }
+
     /// The saved address now resolves to `server`: the next look at the host
     /// reaches it, and the host resolves to its login.
     pub(super) fn retarget(&self, server: Server) {

@@ -84,19 +84,26 @@ describe("GuardHelperSection", () => {
     }
     const texts = items.elements().map((item) => item.textContent ?? "");
     const partial = `${PATH}.partial-<16 random hex>`;
-    // The SSH exec lines: the conditional removal of an earlier partial, the
-    // adapter's system lookup, the run of the partial before the rename and
-    // the run of the published file after it.
+    // The SSH exec lines: the conditional removal of an earlier partial and of
+    // a file an earlier install moved aside, the adapter's system lookup, the
+    // run of the partial before the link and the run of the published file
+    // after it.
     const rm = texts.findIndex((text) => text.startsWith("SSH exec rm -f -- "));
     expect(texts[rm]).toContain("an earlier install left");
+    expect(texts[rm + 1]).toMatch(/^SSH exec rm -f -- \S+\.failed-<seconds>-<16 hex>/);
+    expect(texts[rm + 1]).toContain("an earlier install moved aside");
     const lookup = texts.indexOf(`SSH exec ${OS_LOOKUP}`);
     const create = texts.findIndex((text) => text.startsWith("SFTP create "));
     const first = texts.indexOf(`SSH exec ${partial} version`);
-    const rename = texts.findIndex((text) => text.startsWith(`SFTP rename ${partial} ${PATH}`));
+    // The publish is a link the server refuses while anything is at the path.
+    const link = texts.findIndex((text) =>
+      text.startsWith(`SFTP hardlink@openssh.com ${partial} ${PATH}`),
+    );
+    expect(texts[link + 1]?.startsWith(`SFTP remove ${partial}right after the link`)).toBe(true);
     const last = texts.indexOf(`SSH exec ${PATH} version`);
-    expect([rm, lookup, create, first, rename, last].every((at) => at >= 0)).toBe(true);
-    expect(rm < lookup && lookup < create && create < first).toBe(true);
-    expect(first < rename && rename < last).toBe(true);
+    expect([rm, lookup, create, first, link, last].every((at) => at >= 0)).toBe(true);
+    expect(rm + 1 < lookup && lookup < create && create < first).toBe(true);
+    expect(first < link && link < last).toBe(true);
     // The read-only lookups are listed apart, and said to be a summary.
     await expect.element(dialog).toMatchTextContent("These lookups change nothing");
     const lookups = dialog.getByRole("list", { name: "Read-only lookups" }).getByRole("listitem");

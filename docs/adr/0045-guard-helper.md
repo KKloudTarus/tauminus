@@ -941,10 +941,10 @@ another way, the code's way is recorded here.
   folder is made and closed with the outcome.
 - The partial file is created private (an SFTP stage is 0600) and gets its 0700
   mode before it is run, through the stage, not by a command. The version is
-  then run once on the verified partial before the rename. A home folder mounted
-  `noexec` ends the install there with nothing left on the host, and the host
-  shows agents as unavailable with that reason. The run of `<path> version`
-  after the rename stays.
+  then run once on the verified partial before it is published. A home folder
+  mounted `noexec` ends the install there with nothing left on the host, and
+  the host shows agents as unavailable with that reason. The run of
+  `<path> version` after the publish stays.
 - A folder this install creates is made with mode 0700. Every folder from the
   home down must be a real directory of the account with no group or other write
   bit, the rule `HelperLocator` applies, and the install is refused otherwise.
@@ -955,28 +955,77 @@ another way, the code's way is recorded here.
   makes the name and one matches it, from one constant, and a file with any
   other name stays (`tauminus-guard.partial-backup`, 15 or 17 digits, upper
   case, a suffix). The removal is `rm -f -- <path>` over SSH exec. A partial
-  that could not be removed is named in the result, with its path.
+  that could not be removed is named in the result, with its path. The same
+  sweep removes files an earlier install moved aside (below), named exactly
+  `tauminus-guard.failed-`, the seconds since the epoch in decimal with no
+  leading zero, `-` and 16 lower-case hex digits, when the time in the name is
+  at least an hour ago. The name carries the time because a rename keeps the
+  modification time of the file it moves and SFTP v3 shows no change time. A
+  time ahead of now is never old.
+- The helper is published with the `hardlink@openssh.com` SFTP extension, one
+  `link(2)` on the server, which fails while anything is at the path. OpenSSH
+  `sftp-server` runs it with no fallback (`process_extended_hardlink`, lines
+  1431 to 1447 in `V_9_6_P1`, 1427 to 1443 in `V_10_2_P1`). The plain SFTP v3
+  `rename` is not used: OpenSSH runs it as `link` then `unlink` of the old
+  name, and where `link` fails with `EOPNOTSUPP`, `ENOSYS` or `EXDEV`, or for a
+  file that is not regular, it falls back to `stat` then `rename(2)`, which
+  replaces a file that arrives in between (`process_rename`, lines 1268 to
+  1325 in `V_9_6_P1`); the client cannot tell which ran. A server without the
+  `hardlink@openssh.com` extension, or a file system where `link` fails, gets
+  no install: the partial is removed and the dialog shows why. After the link
+  the install looks at both names and removes the partial's name while both
+  show the same file; a name it cannot remove is logged and the sweep removes
+  it once it is old. Two installs over an empty path publish at most one
+  helper, and a file that arrives at any moment before the link stays, the
+  same inode, whatever time either install paused.
 - A file at the helper's path is replaced only when the offer named it. The
   offer binds the file it replaces: a regular file of the account with no group
   or other write bit, at the path where no verified helper is, by its size,
   modification time, owner and mode from one `lstat` (SFTP v3 carries no inode
   number). The identity is in the offer digest and in the case of the
-  replacement step. An offer made where nothing is at the path shows the plain
-  `rename`, and one made over a failed file shows the `posix-rename` and the
-  run of `<path> version` before it. Right before the rename, after the policy
-  and login checks, the install looks at the file, runs `<path> version` under
-  the install's fence, and looks again. It replaces the file only when both
-  looks show the bound identity and the run ended without this app's version
-  line. A file that passes its check, another file, a file where the offer saw
-  none, a removed file, or a run that could not reach the host ends the
-  install with the file as it was and asks for a new review. An offer
-  confirmed after the file changed fails its digest before anything is written.
+  replacement steps. An offer made where nothing is at the path shows the link
+  alone. One made over a failed file shows, in order: the run of
+  `<path> version`; `posix-rename@openssh.com <path> <aside>`, where `<aside>`
+  is `tauminus-guard.failed-<seconds>-<16 random hex>` in the same folder; the
+  run of `<aside> version`; the link of the partial; the removal of the
+  partial's name; the link of `<aside>` back to `<path>`; and
+  `rm -f -- <aside>`, each with the case it runs in. Right before the move,
+  after the policy and login checks, the install looks at the file, runs
+  `<path> version` under the install's fence, and looks again; it moves the
+  file only when both looks show the bound identity and the run ended without
+  this app's version line, and only after an `lstat` finds nothing at the new
+  name. The move takes whatever is at the path when it runs, so the install
+  looks at what moved: it publishes only when that is a regular file of the
+  account with the bound identity whose `<aside> version` run fails again.
+  Anything else goes back with a link, which keeps its inode, and the install
+  stops with a new review. A link back that finds a file at the path leaves
+  that file and the moved one where they are, and the result names the moved
+  file's path. The moved-aside name is removed once the helper is linked, or
+  once another install's helper is found at the path, or once what moved is
+  back; it is a second name, and the file another name holds stays. A failed
+  link of the partial puts the moved file back the same way. A file that
+  passes its check, a file where the offer saw none, a removed file, or a run
+  that could not reach the host ends the install with the file as it was. An
+  offer confirmed after the file changed fails its digest before anything is
+  written.
+- What this leaves. A broker whose helper is moved aside, between the move and
+  the link back, sees a changed file at its heartbeat if one falls in that
+  window, and ends with `helper-changed`; it fails closed and the next call
+  starts a new one. An install paused for over an hour can have its
+  moved-aside file removed by another install's sweep; the file at the path is
+  never touched by that, and the paused install's link back then fails and
+  names the path. A policy or login change found before the move or the link
+  stops the install; putting the moved file back and removing the moved-aside
+  name are not refused for one, since they undo the install's own change. A
+  policy saved while a step runs, which the fence withholds, stops the install,
+  and the result names the moved file's path when one remains.
 - The install is SFTP requests and SSH exec commands, and the step list says
   which is which. It replaces the base text above ("SFTP steps and no shell
   argv"). The backend builds the list from the constants and paths the
   installer runs: each step has its transport, its action with the path, and
   the case it runs in when it does not always run. SSH exec carries the sweep's
-  `rm`, the `version` run of the partial and of the published file, and the
+  `rm` and the removal of the moved-aside name, the `version` run of the
+  partial, of a moved file and of the published file, and the
   SFTP adapter's `uname -s` lookup before its first new file. On a macOS host,
   or for a mode with group or other bits, the adapter also runs a `python3`
   ACL check of the folder and of the new file over SSH exec. The offer also

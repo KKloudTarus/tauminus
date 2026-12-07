@@ -7,7 +7,8 @@ use rand::{TryRng as _, rngs::SysRng};
 use russh_sftp::protocol::{OpenFlags, Packet};
 use tauminus_app::ports::{
     Admission, BoxFuture, EntryKind, FsError, FsStat, HostAction, ProjectFs, ProjectReadHandle,
-    ProjectStage, PublishTarget, QueueFence, RemoteEntry, SftpError, Transport, submit,
+    ProjectStage, PublishTarget, QueueFence, RemoteEntry, STAGE_MAY_REMAIN, SftpError, Transport,
+    submit,
 };
 use tauminus_domain::{HostPath, OsFamily, family_of_login_dir, from_sftp_path, remote_join};
 
@@ -22,6 +23,18 @@ use stage_privacy::{StageExec, StagePrivacy};
 mod tests;
 
 const PRIVATE_STAGE_MODE: u32 = 0o600;
+
+/// How a stage is published.
+#[derive(Clone, Copy)]
+enum Publication {
+    /// `posix-rename@openssh.com` over a file that meets the target policy.
+    Replace(PublishTarget),
+    /// SFTP v3 `rename`, after `lstat` finds nothing at the target.
+    NoReplace,
+    /// `hardlink@openssh.com`, which refuses any existing target in the same
+    /// `link(2)` that publishes, then removal of the staged name.
+    Link,
+}
 const CLEANUP_TOKEN_LEN: usize = 32;
 /// The filesystem operations used by the project tree and editor over SFTP.
 ///
@@ -1101,12 +1114,17 @@ impl SftpStage {
             .unfenced()
             .cleanup_stage(&self.path, self.pending.clone())
             .await;
+        self.forget_pending();
+        result
+    }
+
+    /// Nothing more for a cleanup or a drop to take back.
+    fn forget_pending(&mut self) {
         self.pending.handle.take();
         self.pending.stat.take();
         self.pending.written_range.take();
         self.pending.verify_nonce.take();
         self.pending.alternate_mode = None;
-        result
     }
 
     async fn cleanup_after_error(&mut self, mut primary: FsError) -> FsError {
@@ -1165,13 +1183,8 @@ impl SftpStage {
         check_replacement_owner(&source, &target, to)
     }
 
-    async fn check_publish(
-        &self,
-        from: &str,
-        to: &str,
-        expected: Option<PublishTarget>,
-    ) -> Result<(), FsError> {
-        if let Some(expected) = expected {
+    async fn check_publish(&self, from: &str, to: &str, how: Publication) -> Result<(), FsError> {
+        if let Publication::Replace(expected) = how {
             self.check_publish_replace(from, to, expected).await
         } else {
             self.fs.ensure_absent(to).await?;
@@ -1180,19 +1193,60 @@ impl SftpStage {
         }
     }
 
+    /// After a link published the stage, `from` and `to` name one file: the
+    /// staged name is removed while both still show the same file, and its
+    /// permissions stay as published (the stage's cleanup would make them
+    /// private again). `false` when the name stays. Not fenced, as cleanup.
+    async fn unlink_staged_name(&mut self, from: &str, to: &str) -> bool {
+        let fs = self.fs.unfenced();
+        let same = match (fs.lstat_wire(from).await, fs.lstat_wire(to).await) {
+            (Ok(staged), Ok(published)) => {
+                let (staged, published) =
+                    (Self::published_id(&staged), Self::published_id(&published));
+                staged.is_some() && staged == published
+            }
+            _ => false,
+        };
+        // Published: nothing is left for a cleanup, which would roll the
+        // permissions of the published file back.
+        self.forget_pending();
+        same && matches!(fs.sent(fs.sftp.raw.remove(from)).await, Ok(Ok(_)))
+    }
+
+    /// What `lstat` shows of a regular file, to tell two names of one file
+    /// from two files: size, modification time, permissions and owner.
+    fn published_id(attrs: &FileAttributes) -> Option<(u64, u32, u32, u32, u32)> {
+        if super::kind(attrs) != EntryKind::File {
+            return None;
+        }
+        Some((
+            attrs.size?,
+            attrs.mtime?,
+            attrs.permissions?,
+            attrs.uid?,
+            attrs.gid?,
+        ))
+    }
+
     fn publish(
         mut self: Box<Self>,
         to: &str,
-        expected: Option<PublishTarget>,
+        how: Publication,
         admit: Option<Admission>,
-    ) -> BoxFuture<'static, Result<(), FsError>> {
+    ) -> BoxFuture<'static, Result<bool, FsError>> {
         let to = to.to_owned();
         Box::pin(async move {
+            let mut linked = None;
             let result = async {
                 let from = self.fs.checked_entry(&self.path).await?;
                 let to = self.fs.checked_entry(&to).await?;
-                let replace = expected.is_some();
-                self.check_publish(&from, &to, expected).await?;
+                if matches!(how, Publication::Link) && !self.fs.sftp.hardlink {
+                    return Err(FsError::Unsupported(
+                        "server does not support hardlink@openssh.com".into(),
+                    ));
+                }
+                let replace = matches!(how, Publication::Replace(_));
+                self.check_publish(&from, &to, how).await?;
                 self.apply_desired_mode(&from).await?;
                 // CLOSE can report deferred write failures. Once publication
                 // begins, cleanup must only address the unpublished pathname.
@@ -1200,35 +1254,57 @@ impl SftpStage {
                 if let Some(handle) = self.pending.handle.take() {
                     self.fs.close(&self.path, handle).await?;
                 }
-                self.check_publish(&from, &to, expected).await?;
+                self.check_publish(&from, &to, how).await?;
                 // The last word, with nothing awaited between it and the
                 // rename: a host guarded since the policy was read keeps the
                 // original, and the staged file is removed.
                 if let Some(admit) = admit {
                     admit().map_err(FsError::NotAdmitted)?;
                 }
-                let renamed = if replace {
-                    self.fs.sent(self.fs.sftp.posix_rename(&from, &to)).await?
-                } else {
-                    self.fs
+                let renamed = match how {
+                    Publication::Replace(_) => {
+                        self.fs.sent(self.fs.sftp.posix_rename(&from, &to)).await?
+                    }
+                    Publication::NoReplace => self
+                        .fs
                         .sent(self.fs.sftp.raw.rename(&from, &to))
                         .await?
-                        .map(drop)
+                        .map(drop),
+                    Publication::Link => self.fs.sent(self.fs.sftp.hardlink(&from, &to)).await?,
                 };
-                if let Err(error) = renamed {
-                    return Err(if replace {
-                        self.fs.raw_error(&to, error)
-                    } else {
-                        self.fs.create_error(&to, error).await
-                    });
+                match renamed {
+                    Ok(()) => {
+                        if matches!(how, Publication::Link) {
+                            linked = Some((from, to));
+                        }
+                        Ok(())
+                    }
+                    // A link the server answered did not happen; one whose
+                    // reply was lost may have, and then the staged name is a
+                    // name of the published file: no cleanup touches it.
+                    Err(error)
+                        if matches!(how, Publication::Link)
+                            && !matches!(error, RawError::Status(_)) =>
+                    {
+                        self.forget_pending();
+                        Err(FsError::Io(format!(
+                            "{}; {STAGE_MAY_REMAIN} {from}",
+                            self.fs.raw_error(&to, error)
+                        )))
+                    }
+                    Err(error) if replace => Err(self.fs.raw_error(&to, error)),
+                    Err(error) => Err(self.fs.create_error(&to, error).await),
                 }
-                Ok(())
             }
             .await;
             match result {
                 Ok(()) => {
-                    self.pending.stat.take();
-                    Ok(())
+                    if let Some((from, to)) = linked {
+                        Ok(self.unlink_staged_name(&from, &to).await)
+                    } else {
+                        self.pending.stat.take();
+                        Ok(true)
+                    }
                 }
                 Err(primary) => Err(self.cleanup_after_error(primary).await),
             }
@@ -1263,11 +1339,17 @@ impl ProjectStage for SftpStage {
         expected: PublishTarget,
         admit: Option<Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>> {
-        self.publish(to, Some(expected), admit)
+        let published = self.publish(to, Publication::Replace(expected), admit);
+        Box::pin(async move { published.await.map(drop) })
     }
 
     fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
-        self.publish(to, None, None)
+        let published = self.publish(to, Publication::NoReplace, None);
+        Box::pin(async move { published.await.map(drop) })
+    }
+
+    fn publish_linked(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<bool, FsError>> {
+        self.publish(to, Publication::Link, None)
     }
 
     fn apply_permissions(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
@@ -1576,6 +1658,47 @@ impl ProjectFs for SftpProjectFs {
             let from = self.checked_entry(from).await?;
             let to = self.checked_entry(to).await?;
             self.replace(&from, &to).await
+        })
+    }
+
+    fn move_to_new<'a>(&'a self, from: &'a str, to: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            self.ensure_supported()?;
+            // SFTP v3's own rename is `link` then `unlink(from)` in OpenSSH:
+            // the unlink removes whatever is at `from` by then. Only
+            // `rename(2)` moves the one entry it finds.
+            if !self.sftp.posix_rename {
+                return Err(FsError::Unsupported(
+                    "server does not support posix-rename@openssh.com".into(),
+                ));
+            }
+            let from = &self.checked_entry(from).await?;
+            let to = &self.checked_entry(to).await?;
+            self.ensure_absent(to).await?;
+            self.sent(self.sftp.posix_rename(from, to))
+                .await?
+                .map_err(|error| self.raw_error(from, error))
+        })
+    }
+
+    fn link_no_replace<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            self.ensure_supported()?;
+            if !self.sftp.hardlink {
+                return Err(FsError::Unsupported(
+                    "server does not support hardlink@openssh.com".into(),
+                ));
+            }
+            let from = &self.checked_entry(from).await?;
+            let to = &self.checked_entry(to).await?;
+            match self.sent(self.sftp.hardlink(from, to)).await? {
+                Ok(()) => Ok(()),
+                Err(error) => Err(self.create_error(to, error).await),
+            }
         })
     }
 

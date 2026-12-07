@@ -65,12 +65,20 @@ const POSIX_RENAME: &str = "posix-rename@openssh.com";
 /// One SFTP session. It holds a lease on its connection. Cloning shares
 /// the session: the ends of a host-to-host copy hold one each.
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per SFTP extension the server advertised"
+)]
 pub(crate) struct Sftp {
     raw: Arc<RawSftpSession>,
     invalid_names: InvalidNames,
     closed_tx: watch::Sender<bool>,
     closed_rx: watch::Receiver<bool>,
     posix_rename: bool,
+    /// `hardlink@openssh.com`: one `link(2)` on the server, which refuses an
+    /// existing name and has no fallback (OpenSSH `sftp-server.c`,
+    /// `process_extended_hardlink`).
+    hardlink: bool,
     fsync: bool,
     copy_data: bool,
     /// The read and write sizes the server allows, at most [`MAX_CHUNK`].
@@ -524,6 +532,7 @@ impl Sftp {
             closed_tx,
             closed_rx,
             posix_rename: has(POSIX_RENAME, "1"),
+            hardlink: has(russh_sftp::extensions::HARDLINK, "1"),
             copy_data: has("copy-data", "1"),
             fsync: has(russh_sftp::extensions::FSYNC, "1"),
             read_len: read_len.max(MIN_CHUNK),
@@ -684,6 +693,12 @@ impl Sftp {
         }
         self.raw.rename(from, to).await.map_err(server_error)?;
         Ok(())
+    }
+
+    /// `link(from, to)` on the server: `to` becomes a second name of `from`'s
+    /// file, or the request fails and nothing changes.
+    async fn hardlink(&self, from: &str, to: &str) -> Result<(), RawError> {
+        self.raw.hardlink(from, to).await.map(drop)
     }
 
     async fn posix_rename(&self, from: &str, to: &str) -> Result<(), RawError> {

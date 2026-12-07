@@ -267,6 +267,10 @@ export class FakeGuard implements GuardClient {
           `rm -f -- ${folder}/tauminus-guard.partial-<16 hex>`,
           "for each file an earlier install left whose name is exactly that, with 16 lower-case hex digits and nothing after them, at least 60 minutes old, a regular file of the account, never a link",
         ),
+        exec(
+          `rm -f -- ${folder}/tauminus-guard.failed-<seconds>-<16 hex>`,
+          "for each file an earlier install moved aside whose name is exactly that, the seconds in decimal and 16 lower-case hex digits and nothing after them, at least 60 minutes after the time in its name, a regular file of the account, never a link",
+        ),
         exec(OS_LOOKUP),
         sftp(`create ${partial}, exclusive, mode 0600`),
         sftp(`write 2000000 bytes to ${partial}`),
@@ -275,8 +279,12 @@ export class FakeGuard implements GuardClient {
         sftp(`read ${partial} back and compare its SHA-256 with sha256:${SHA256}`),
         exec(`${partial} version`),
         sftp(
-          `rename ${partial} ${path}`,
-          `only if nothing is at ${path}; if a file is there by then, the install stops and leaves it`,
+          `hardlink@openssh.com ${partial} ${path}`,
+          `only if nothing is at ${path}: the server refuses the link if anything is there by then, and the install stops and leaves it`,
+        ),
+        sftp(
+          `remove ${partial}`,
+          `right after the link, while ${partial} and ${path} still show the same file`,
         ),
         exec(`${path} version`),
         sftp(

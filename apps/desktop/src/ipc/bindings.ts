@@ -1885,7 +1885,9 @@ export type GuardInstallResultView = {
 	installed: boolean,
 	/**
 	 *  A fixed id: `installed`, `rejected`, `left` (the partial file may remain
-	 *  at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
+	 *  at the path `message` names), `aside` (a file moved aside from the
+	 *  helper's path remains at the path `message` names; `installed` says
+	 *  whether the helper is in place), `corrupted`, `noExec`, `checkFailed`,
 	 *  `unsafe` or `failed`.
 	 */
 	kind: string,

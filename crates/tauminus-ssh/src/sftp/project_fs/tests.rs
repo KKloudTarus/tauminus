@@ -700,6 +700,141 @@ async fn no_replace_rename_keeps_a_destination_that_appears_during_publication()
 }
 
 #[tokio::test]
+async fn linked_publish_creates_the_file_and_removes_the_staged_name() {
+    let mut peer = acl_peer();
+    peer.extensions.hardlink = true;
+    let removes = Arc::clone(&peer.remove_calls);
+    let renames = Arc::clone(&peer.rename_calls);
+    let modes = Arc::clone(&peer.mode_changes);
+    let fs = connect(peer).await;
+    let stage = fs
+        .write_staged("/project/staged", b"private", Some(0o700))
+        .await
+        .unwrap();
+    let before = removes.load(Ordering::SeqCst);
+    assert!(stage.publish_linked("/project/new").await.unwrap());
+    // The staged name is removed before the publish returns, and nothing is
+    // left for a cleanup, which would reset the mode of the published file
+    // through its other name.
+    assert_eq!(removes.load(Ordering::SeqCst), before + 1);
+    let changed = modes.lock().unwrap().len();
+    tokio::task::yield_now().await;
+    assert_eq!(read_file(&fs, "/project/new").await, b"private");
+    assert_eq!(removes.load(Ordering::SeqCst), before + 1);
+    assert_eq!(modes.lock().unwrap().len(), changed);
+    assert_eq!(
+        fs.lstat("/project/new").await.unwrap().entry.mode,
+        Some(0o700)
+    );
+    assert!(matches!(
+        fs.lstat("/project/staged").await,
+        Err(FsError::NotFound(_))
+    ));
+    // Published by the link alone: no rename, whose OpenSSH fallback checks
+    // and renames in two steps.
+    assert_eq!(renames.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn linked_publish_keeps_a_destination_that_appears_and_removes_the_stage() {
+    let mut peer = acl_peer();
+    peer.extensions.hardlink = true;
+    peer.failure = Some(PeerFailure::DestinationAppears);
+    let fs = connect(peer).await;
+    let stage = fs
+        .write_staged("/project/staged", b"private", None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stage.publish_linked("/project/new").await,
+        Err(FsError::AlreadyExists(_))
+    ));
+    assert_eq!(
+        read_file(&fs, "/project/new").await,
+        b"existing destination"
+    );
+    assert!(matches!(
+        fs.lstat("/project/staged").await,
+        Err(FsError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn linked_publish_without_hardlink_is_refused_and_removes_the_stage() {
+    let fs = connect(acl_peer()).await;
+    let stage = fs
+        .write_staged("/project/staged", b"private", None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stage.publish_linked("/project/new").await,
+        Err(FsError::Unsupported(_))
+    ));
+    for path in ["/project/new", "/project/staged"] {
+        assert!(matches!(fs.lstat(path).await, Err(FsError::NotFound(_))));
+    }
+}
+
+#[tokio::test]
+async fn move_to_new_moves_by_posix_rename_only_to_a_free_name() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let fs = connect(peer).await;
+    fs.move_to_new("/project/original", "/project/aside")
+        .await
+        .unwrap();
+    assert!(matches!(
+        fs.lstat("/project/original").await,
+        Err(FsError::NotFound(_))
+    ));
+    assert_eq!(read_file(&fs, "/project/aside").await, b"original bytes");
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    peer.files
+        .insert("/project/aside".into(), Node::new(0o100_644));
+    let fs = connect(peer).await;
+    assert!(matches!(
+        fs.move_to_new("/project/original", "/project/aside").await,
+        Err(FsError::AlreadyExists(_))
+    ));
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+    // SFTP v3 rename is `link` then `unlink(from)` in OpenSSH: never used.
+    let mut peer = Peer::new(false, false);
+    peer.original();
+    let fs = connect(peer).await;
+    assert!(matches!(
+        fs.move_to_new("/project/original", "/project/aside").await,
+        Err(FsError::Unsupported(_))
+    ));
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+}
+
+#[tokio::test]
+async fn link_no_replace_refuses_any_existing_name() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    peer.extensions.hardlink = true;
+    let fs = connect(peer).await;
+    fs.link_no_replace("/project/original", "/project/back")
+        .await
+        .unwrap();
+    assert_eq!(read_file(&fs, "/project/back").await, b"original bytes");
+    assert!(matches!(
+        fs.link_no_replace("/project/original", "/project/back")
+            .await,
+        Err(FsError::AlreadyExists(_))
+    ));
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let fs = connect(peer).await;
+    assert!(matches!(
+        fs.link_no_replace("/project/original", "/project/back")
+            .await,
+        Err(FsError::Unsupported(_))
+    ));
+}
+
+#[tokio::test]
 async fn publish_refuses_permissions_tightened_after_staging() {
     let mut peer = Peer::new(true, false);
     peer.original();
@@ -1663,10 +1798,7 @@ async fn failed_rename_leaves_a_replacement_at_the_staged_path_untouched() {
         };
         let error = result.unwrap_err().to_string();
         assert!(
-            error.contains(&format!(
-                "{} {staged}",
-                tauminus_app::ports::STAGE_MAY_REMAIN
-            )),
+            error.contains(&format!("{STAGE_MAY_REMAIN} {staged}")),
             "{error}"
         );
         assert_eq!(*mode_changes.lock().unwrap(), [0o644]);
@@ -2343,6 +2475,9 @@ struct PeerExtensions {
     copy_data: Option<bool>,
     posix_rename: bool,
     fsync: bool,
+    /// `hardlink@openssh.com`, as OpenSSH runs it: one `link(2)`, refused
+    /// when anything is at the new name. A link here copies the node.
+    hardlink: bool,
 }
 
 struct Peer {
@@ -2394,6 +2529,7 @@ impl Peer {
                 copy_data: None,
                 posix_rename,
                 fsync,
+                hardlink: false,
             },
             syncs: Arc::default(),
             failure: None,
@@ -2559,6 +2695,11 @@ impl Handler for Peer {
         }
         if self.extensions.posix_rename {
             version.extensions.insert(POSIX_RENAME.into(), "1".into());
+        }
+        if self.extensions.hardlink {
+            version
+                .extensions
+                .insert(russh_sftp::extensions::HARDLINK.into(), "1".into());
         }
         if self.extensions.fsync {
             version
@@ -3078,6 +3219,20 @@ impl Handler for Peer {
                     applied.notify_one();
                     release.notified().await;
                 }
+            }
+            russh_sftp::extensions::HARDLINK if self.extensions.hardlink => {
+                let from = take_string(&mut data);
+                let to = take_string(&mut data);
+                if self.failure == Some(PeerFailure::DestinationAppears) {
+                    let mut destination = Node::new(0o100_640);
+                    destination.data = b"existing destination".to_vec();
+                    self.files.insert(to.clone(), destination);
+                }
+                if self.files.contains_key(&to) {
+                    return Err(StatusCode::Failure.into());
+                }
+                let node = self.files.get(&from).ok_or(StatusCode::NoSuchFile)?.clone();
+                self.files.insert(to, node);
             }
             russh_sftp::extensions::FSYNC if self.extensions.fsync => {
                 let handle = take_string(&mut data);

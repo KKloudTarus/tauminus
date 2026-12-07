@@ -156,6 +156,26 @@ fn an_install_result_has_a_fixed_kind_and_a_message() {
     });
     assert!(done.installed);
     assert_eq!(done.kind, "installed");
+    // A file moved aside from the helper's path that remains is named, and
+    // the helper is in place only when the install under it was.
+    let aside = "/h/tauminus-guard.failed-1700000000-0123456789abcdef";
+    let kept = install_view(&InstallOutcome::Aside {
+        path: aside.into(),
+        cause: Box::new(InstallOutcome::Corrupted),
+    });
+    assert_eq!(kept.kind, "aside");
+    assert!(!kept.installed);
+    assert!(kept.message.contains(aside), "{}", kept.message);
+    let cleared = install_view(&InstallOutcome::Aside {
+        path: aside.into(),
+        cause: Box::new(InstallOutcome::Installed {
+            path: "/x".into(),
+            version: "1.2.3".into(),
+            recorded: true,
+        }),
+    });
+    assert!(cleared.installed);
+    assert_eq!(cleared.kind, "aside");
 }
 
 #[test]

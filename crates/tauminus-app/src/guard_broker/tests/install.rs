@@ -83,11 +83,14 @@ async fn the_helper_is_installed_after_the_consent_record_and_checked() {
     assert!(rig.fs.partials().is_empty(), "expected nothing");
     // The folders were made outermost first, then the file, then published.
     let writes = rig.fs.writes();
-    assert_eq!(writes.len(), 5 + 2, "{writes:?}");
+    assert_eq!(writes.len(), 5 + 3, "{writes:?}");
     assert!(writes[0].starts_with("mkdir ") && writes[0].contains("/.local"));
     assert!(writes[4].ends_with(VERSION));
     assert!(writes[5].starts_with("write "));
-    assert!(writes[6].starts_with("publish "));
+    // Linked to the path, then the staged name removed.
+    let partial = writes[5].split(' ').nth(1).unwrap();
+    assert_eq!(writes[6], format!("link {partial} {}", helper_path()));
+    assert_eq!(writes[7], format!("unlink {partial}"));
     // The record came first, names what was installed, and was closed.
     let log = rig.log.lock().unwrap().clone();
     assert_eq!(log[0], "record:begin");
@@ -250,7 +253,7 @@ async fn an_upload_whose_checksum_differs_is_removed_and_reported() {
         let writes = rig.fs.writes();
         assert!(writes.iter().any(|w| w.starts_with("write ")));
         assert!(writes.iter().any(|w| w.starts_with("discard ")));
-        assert!(!writes.iter().any(|w| w.starts_with("publish ")));
+        assert!(!writes.iter().any(|w| w.starts_with("link ")));
         assert!(
             rig.commands
                 .ran
@@ -384,7 +387,7 @@ async fn only_the_users_install_replaces_a_file_of_the_same_version() {
         panic!();
     };
     assert_eq!(bytes, rig.bytes);
-    assert!(rig.fs.writes().iter().any(|w| w.starts_with("replace ")));
+    assert!(rig.fs.writes().iter().any(|w| w.starts_with("move ")));
 }
 
 #[tokio::test]
@@ -419,8 +422,8 @@ async fn a_target_that_is_a_link_or_another_accounts_is_never_replaced() {
         let outcome = install(&rig).await;
         assert_eq!(outcome, InstallOutcome::Unsafe);
         assert!(rig.fs.partials().is_empty(), "expected nothing");
-        assert!(!rig.fs.writes().iter().any(|w| w.starts_with("replace ")));
-        assert!(!rig.fs.writes().iter().any(|w| w.starts_with("publish ")));
+        assert!(!rig.fs.writes().iter().any(|w| w.starts_with("move ")));
+        assert!(!rig.fs.writes().iter().any(|w| w.starts_with("link ")));
     }
 }
 
@@ -495,7 +498,7 @@ async fn a_home_that_does_not_allow_running_programs_is_unsupported_with_nothing
     assert!(outcome.message().contains("noexec"));
     assert!(rig.fs.partials().is_empty(), "expected nothing");
     assert!(rig.fs.node(&helper_path()).is_none());
-    assert!(!rig.fs.writes().iter().any(|w| w.starts_with("publish ")));
+    assert!(!rig.fs.writes().iter().any(|w| w.starts_with("link ")));
 }
 
 #[tokio::test]
@@ -1365,7 +1368,7 @@ async fn a_policy_saved_during_the_install_stops_it_before_the_next_write() {
         !rig.fs
             .writes()
             .iter()
-            .any(|write| write.starts_with("publish")),
+            .any(|write| write.starts_with("link")),
         "{:?}",
         rig.fs.writes()
     );
@@ -1439,7 +1442,7 @@ async fn a_policy_saved_while_the_publish_looks_at_the_target_renames_nothing() 
         !rig.fs
             .writes()
             .iter()
-            .any(|write| write.starts_with("publish") || write.starts_with("replace")),
+            .any(|write| write.starts_with("link") || write.starts_with("move")),
         "{:?}",
         rig.fs.writes()
     );
