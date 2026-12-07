@@ -16,9 +16,12 @@ import type { TerminalController } from "@/features/terminal/controller.ts";
 import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { fakeForwards } from "@/ipc/fake-forwards.ts";
+import { FakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { FakeSessionInventory } from "@/ipc/fake-inventory.ts";
 import { fakeInventory, fakePreflight } from "@/ipc/fake-preflight.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
+import { createFakeAgentSession } from "@/ipc/fake-runtime.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type {
@@ -49,7 +52,7 @@ async function start(
   seed: (settings: SettingsClient, hosts: Record<string, string>) => Promise<void>,
   clients: Pick<
     ConstructorParameters<typeof AppShell>[0],
-    "files" | "forwards" | "hostLinks" | "inventory"
+    "agents" | "files" | "forwards" | "hostLinks" | "inventory"
   > & {
     sessions?: SessionClient;
   } = {},
@@ -306,16 +309,47 @@ describe("Terminal settings in the dialog", () => {
     );
   });
 
-  it("keeps the active pane when changing targets or editing inside Host tools", async () => {
-    const files = fakeFiles();
+  it("keeps the active pane and running work when changing targets or editing inside Host tools", async () => {
+    // Slow ticks keep the transfer running for the whole test.
+    const files = fakeFiles({ tickMs: 60_000 });
     const forwards = fakeForwards((_host, rule) => rule);
+    const agents = new FakeAgents(createFakeAgentSession);
     const stopTunnel = vi.spyOn(forwards, "stop");
     const stopTransfer = vi.spyOn(files, "cancel");
-    const { app, web } = await start(async () => {}, { files, forwards });
+    const stopTransfers = vi.spyOn(files, "cancelGroup");
+    const startAgent = vi.spyOn(agents, "start");
+    const cancelAgent = vi.spyOn(agents, "cancel");
+    const { app, web } = await start(async () => {}, {
+      files,
+      forwards,
+      agents: async () => agents,
+      inventory: new FakeSessionInventory(),
+    });
+
+    // A transfer, a tunnel and a managed agent run before Host tools opens.
+    const sftp = await files.open(web, () => Promise.reject(new Error("no prompt")));
+    const transfer = await files.download(sftp.id, "/home/ops/app.log", "/home/me", false);
+    const running = async () =>
+      (await files.transfers()).find((t) => t.id === transfer)?.status.kind;
+    expect(await running()).toBe("transferring");
+    await app.forwards!.start(web, "db-tunnel");
+    expect(app.forwards!.isRunning(web, "db-tunnel")).toBe(true);
+    // The agent runs on a host the fake session reaches.
+    await app.hosts.saveHost({ label: "build", address: "reconnect.test", tags: [] });
+    await fakePreflight().run(hostOf(app, "build").id);
+    app.connectHost(hostOf(app, "build"));
+    await page.getByLabelText("New tab", { exact: true }).click();
+    await page.getByRole("menuitem", { name: "Codex", exact: true }).click();
+    const agentPane = () => terminals(app).find((t) => t.controller.spec.kind === "runtime");
+    await vi.waitFor(() => expect(agentPane()).toBeDefined());
+    expect(startAgent).toHaveBeenCalledOnce();
+    const agent = await startAgent.mock.results[0]!.value;
+
     expect((await app.newLocalTerminal()).ok).toBe(true);
     const active = app.workspace.activeTab;
     const pane = active?.focused;
-    const terminal = terminals(app)[0]!.controller.terminal;
+    const terminal = terminals(app).find((t) => t.controller.spec.kind === "local")!.controller
+      .terminal;
     await new Promise<void>((done) => terminal.write("line\r\n".repeat(150), done));
     terminal.scrollToLine(3);
     expect(terminal.buffer.active.viewportY).toBe(3);
@@ -335,11 +369,30 @@ describe("Terminal settings in the dialog", () => {
     expect(page.getByRole("dialog").elements()).toHaveLength(1);
     await tools.getByRole("button", { name: "Cancel" }).click();
     await tools.getByRole("button", { name: "Close", exact: true }).click();
+    await expect.element(tools).not.toBeInTheDocument();
     expect(app.workspace.activeTab).toBe(active);
     expect(app.workspace.activeTab?.focused).toBe(pane);
     expect(terminal.buffer.active.viewportY).toBe(3);
+
+    // Closing Host tools stopped none of the work.
+    await app.forwards!.refresh();
     expect(stopTransfer).not.toHaveBeenCalled();
+    expect(stopTransfers).not.toHaveBeenCalled();
+    expect(await running()).toBe("transferring");
     expect(stopTunnel).not.toHaveBeenCalled();
+    expect(app.forwards!.isRunning(web, "db-tunnel")).toBe(true);
+    expect(cancelAgent).not.toHaveBeenCalled();
+    expect(agents.cancels).toEqual([]);
+    expect(agentPane()).toBeDefined();
+
+    // Control: each spy sees a stop when one happens.
+    await files.cancel(transfer);
+    expect(stopTransfer).toHaveBeenCalledExactlyOnceWith(transfer);
+    await app.forwards!.stop(web, "db-tunnel");
+    expect(stopTunnel).toHaveBeenCalledExactlyOnceWith(web, "db-tunnel");
+    await agents.cancel(agent);
+    expect(cancelAgent).toHaveBeenCalledExactlyOnceWith(agent);
+    expect(agents.cancels).toEqual([agent]);
   });
 
   it("verifies a new host inside Host tools and selects it after an explicit save", async () => {
