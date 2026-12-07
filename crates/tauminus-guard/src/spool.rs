@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The spool of denials made without a broker (ADR 0045). The check appends
-//! a record for each denial no `call` record holds; the broker drains them
-//! to the desktop and removes what the desktop acknowledged.
+//! The host spool of ADR 0045. The check appends denials whose recording
+//! was unconfirmed and receipts for authorized allows it received. The
+//! broker replays both and removes what the desktop acknowledged.
 //!
 //! A record holds the epoch, a sequence number, the available request, session
 //! and agent keys, the time, reason and SHA-256 of the command: never the command, its
@@ -13,7 +13,7 @@
 //! 320 bytes including the newline (1.25 MiB altogether).
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +34,9 @@ pub(crate) const FRAME_RECORDS: usize = 1024;
 /// dropped rather than read.
 const MAX_FILE: u64 = 4 << 20;
 
-/// One digest-only denial. Older spools omit the request and session keys.
+pub(crate) const ALLOW_RECEIVED: &str = "allow-received";
+
+/// One hook delivery receipt or digest-only denial. Older spools omit the request and session keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
@@ -58,7 +60,11 @@ impl Record {
     fn valid(&self) -> bool {
         (1..=MAX_NUMBER).contains(&self.n)
             && self.t <= MAX_NUMBER
-            && Reason::from_id(&self.r).is_some()
+            && (Reason::from_id(&self.r).is_some()
+                || (self.r == ALLOW_RECEIVED
+                    && self.q.is_some()
+                    && self.a.is_some()
+                    && self.d.is_none()))
             && self.d.as_ref().is_none_or(|d| {
                 d.len() == 64
                     && d.bytes()
@@ -71,10 +77,20 @@ impl Record {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Counter {
+    /// Fast path for appends. A partial append, rewrite or legacy counter
+    /// falls back to counting the actual lines under the same lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contents: Option<FileSize>,
     epoch: Key,
     next: u64,
     low: u64,
     dropped: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct FileSize {
+    bytes: u64,
+    records: usize,
 }
 
 impl Counter {
@@ -85,6 +101,7 @@ impl Counter {
             next: 1,
             low: 1,
             dropped: 0,
+            contents: None,
         })
     }
 
@@ -176,13 +193,111 @@ impl Spool {
         command: Option<&str>,
         deadline: Instant,
     ) -> io::Result<()> {
+        self.append_record(agent, session, request, reason.id(), command, deadline)
+    }
+
+    /// The check has received an authorized allow. Commit its receipt before
+    /// returning success even if the broker or desktop disconnects.
+    pub(crate) fn allow_received(
+        &self,
+        agent: &Key,
+        session: Option<&Key>,
+        request: &Key,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        self.append_record(
+            Some(agent),
+            session,
+            Some(request),
+            ALLOW_RECEIVED,
+            None,
+            deadline,
+        )
+    }
+
+    fn append_record(
+        &self,
+        agent: Option<&Key>,
+        session: Option<&Key>,
+        request: Option<&Key>,
+        reason: &str,
+        command: Option<&str>,
+        deadline: Instant,
+    ) -> io::Result<()> {
         let _lock = self
             .lock(deadline)
             .ok_or_else(|| io::Error::other("lock"))?;
         let mut counter = self.read_counter()?;
+        let length = match fs::symlink_metadata(&self.data) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::InvalidData)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        let records = match counter.contents {
+            Some(size)
+                if size.bytes == length && length <= MAX_FILE && size.records < MAX_RECORDS =>
+            {
+                size.records
+            }
+            _ => self.room_for_append(&mut counter)?,
+        };
+        let number = counter.next;
+        counter.next += 1;
+        let record = Record {
+            e: counter.epoch.clone(),
+            n: number,
+            a: agent.cloned(),
+            s: session.cloned(),
+            q: request.cloned(),
+            t: now_ms(),
+            r: reason.to_owned(),
+            d: command.map(digest),
+        };
+        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        line.push(b'\n');
+        let mut data = sys::open_private(&self.data, true)?;
+        let end = data.seek(SeekFrom::End(0))?;
+        if end > 0 {
+            let mut last = [0_u8];
+            data.seek(SeekFrom::End(-1))?;
+            data.read_exact(&mut last)?;
+            if last != [b'\n'] {
+                line.insert(0, b'\n');
+            }
+        }
+        counter.contents = Some(FileSize {
+            records: records + 1,
+            bytes: end + u64::try_from(line.len()).map_err(io::Error::other)?,
+        });
+        self.write_counter(&counter)?;
+        if reason == ALLOW_RECEIVED {
+            // Persist both directory entries before publishing the record.
+            // The final successful data sync is the hook's commit point.
+            fs::File::open(&self.folder)?.sync_all()?;
+            if let Err(error) = data.write_all(&line).and_then(|()| data.sync_data()) {
+                data.set_len(end)?;
+                data.sync_data()?;
+                return Err(error);
+            }
+        } else {
+            data.write_all(&line)?;
+        }
+        Ok(())
+    }
+
+    fn room_for_append(&self, counter: &mut Counter) -> io::Result<usize> {
         let mut lines = self.read_lines()?;
         if lines.len() >= MAX_RECORDS {
             let removed = lines.len() - KEEP_RECORDS;
+            // Only the durable desktop acknowledgement may consume positive
+            // delivery evidence. Refuse a new append if trimming would lose it.
+            if lines[..removed]
+                .iter()
+                .any(|(_, record)| record.as_ref().is_some_and(|r| r.r == ALLOW_RECEIVED))
+            {
+                return Err(io::Error::other("unacknowledged delivery receipts"));
+            }
             let mut highest = None;
             for record in lines[..removed].iter().filter_map(|(_, r)| r.as_ref()) {
                 if record.e == counter.epoch && record.n >= counter.low {
@@ -193,26 +308,11 @@ impl Spool {
             if let Some(highest) = highest {
                 counter.low = counter.low.max(highest + 1);
             }
-            self.write_counter(&counter)?;
+            self.write_counter(counter)?;
             lines.drain(..removed);
             self.rewrite(lines.iter().map(|(line, _)| line.as_str()))?;
         }
-        let number = counter.next;
-        counter.next += 1;
-        self.write_counter(&counter)?;
-        let record = Record {
-            e: counter.epoch,
-            n: number,
-            a: agent.cloned(),
-            s: session.cloned(),
-            q: request.cloned(),
-            t: now_ms(),
-            r: reason.id().to_owned(),
-            d: command.map(digest),
-        };
-        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        line.push(b'\n');
-        sys::open_private(&self.data, true)?.write_all(&line)
+        Ok(lines.len())
     }
 
     /// The next batch to send: the first older epoch in file order when one

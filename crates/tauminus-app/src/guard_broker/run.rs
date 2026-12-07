@@ -666,6 +666,8 @@ struct Driver<'a> {
     completion: tokio::sync::mpsc::UnboundedSender<Completion>,
     completed: tokio::sync::mpsc::UnboundedReceiver<Completion>,
     scopes: HashMap<Key, Scope>,
+    scope_writes: HashMap<Key, u64>,
+    next_scope_write: u64,
     broker: &'a GuardBroker,
     host: &'a HostId,
     task: u64,
@@ -700,6 +702,8 @@ impl<'a> Driver<'a> {
             completion,
             completed,
             scopes: HashMap::new(),
+            scope_writes: HashMap::new(),
+            next_scope_write: 0,
             broker,
             host,
             task,
@@ -755,12 +759,14 @@ impl<'a> Driver<'a> {
                     let input = if matches!(&done, (Receipt::Call { outcome: Outcome::Allowed, .. }, RecordStatus::Recorded))
                         && matches!(self.fence(&mut core).await, Fence::Slow | Fence::Ended)
                     {
-                        In::PolicyUnavailable
+                        Some(In::PolicyUnavailable)
                     } else {
-                        Self::result(done)
+                        self.result(done)
                     };
-                    let out = core.step(input, self.now());
-                    self.apply(&mut core, out, None);
+                    if let Some(input) = input {
+                        let out = core.step(input, self.now());
+                        self.apply(&mut core, out, None);
+                    }
                 }
                 event = self.events.recv() => {
                     self.on_event(&mut core, event);
@@ -957,6 +963,10 @@ impl<'a> Driver<'a> {
                     if core.is_registered(&agent) {
                         self.remember_scope(&agent);
                     }
+                    self.scope_writes.remove(&agent);
+                    if let Some(waiter) = self.waiters.remove(&agent) {
+                        let _ = waiter.send(false);
+                    }
                     self.scopes.remove(&agent);
                     let out = core.step(In::Unregister { agent }, now);
                     self.apply(core, out, None);
@@ -1017,9 +1027,9 @@ impl<'a> Driver<'a> {
         scope.filter(|s| token.is_none_or(|token| s.token.as_ref() == Some(token)))
     }
 
-    fn result(done: Completion) -> In {
+    fn result(&mut self, done: Completion) -> Option<In> {
         let (receipt, status) = done;
-        match receipt {
+        Some(match receipt {
             Receipt::Call {
                 id,
                 revision,
@@ -1037,11 +1047,25 @@ impl<'a> Driver<'a> {
             },
             Receipt::Finished(finished) => In::Finalized { finished, status },
             Receipt::Forget => unreachable!("host deletion awaits its own completion"),
-        }
+            Receipt::Registration { agent, ticket } => {
+                if self.scope_writes.get(&agent) != Some(&ticket) {
+                    return None;
+                }
+                self.scope_writes.remove(&agent);
+                let durable = status == RecordStatus::Recorded;
+                if durable {
+                    self.remember_scope(&agent);
+                }
+                if let Some(waiter) = self.waiters.remove(&agent) {
+                    let _ = waiter.send(durable);
+                }
+                return (!durable).then_some(In::RecordingError(status));
+            }
+        })
     }
 
     fn record(
-        &self,
+        &mut self,
         batch: GuardBatch,
         receipt: Receipt,
         core: &mut Core,
@@ -1054,7 +1078,9 @@ impl<'a> Driver<'a> {
             &self.completion,
             || self.broker.hub.is_current(self.host, self.task, self.run),
         ) {
-            queue.extend(core.step(Self::result(done), self.now()));
+            if let Some(input) = self.result(done) {
+                queue.extend(core.step(input, self.now()));
+            }
         }
     }
 
@@ -1180,7 +1206,12 @@ impl<'a> Driver<'a> {
                                         .or_else(|| r.s.map(|key| key.as_str().to_owned())),
                                     agent: r.a.map(|k| k.as_str().to_owned()),
                                     command_class: Vec::new(),
-                                    decision: "denied".to_owned(),
+                                    decision: if r.r.as_str() == "allow-received" {
+                                        "allowed"
+                                    } else {
+                                        "denied"
+                                    }
+                                    .to_owned(),
                                     policy_revision: None,
                                     decided_by: "guard-helper".to_owned(),
                                     reason: r.r.into_string(),
@@ -1213,8 +1244,24 @@ impl<'a> Driver<'a> {
                     self.ready = Some(ready);
                 }
                 Out::Registered(agent) => {
-                    self.remember_scope(&agent);
-                    if let Some(waiter) = self.waiters.remove(&agent) {
+                    if let Some(scope) = self.scopes.get(&agent) {
+                        self.next_scope_write += 1;
+                        let ticket = self.next_scope_write;
+                        self.scope_writes.insert(agent.clone(), ticket);
+                        let mapping = GuardBatch::RegisterScope {
+                            host: self.host.as_str().to_owned(),
+                            agent: agent.as_str().to_owned(),
+                            token: scope.token.as_ref().map(|key| key.as_str().to_owned()),
+                            session: scope.session.clone(),
+                            project: scope.project.clone(),
+                        };
+                        self.record(
+                            mapping,
+                            Receipt::Registration { agent, ticket },
+                            core,
+                            &mut queue,
+                        );
+                    } else if let Some(waiter) = self.waiters.remove(&agent) {
                         let _ = waiter.send(true);
                     }
                 }

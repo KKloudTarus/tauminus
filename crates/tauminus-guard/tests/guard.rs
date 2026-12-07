@@ -511,9 +511,37 @@ fn a_clean_command_waits_for_its_own_durable_acknowledgement() {
     assert_eq!(call["outcome"], "allowed");
     assert_eq!(call["command"], CLEAN);
     assert_eq!(broker.expect("call-finished")["outcome"], "allowed");
+    let raw = fs::read_to_string(&broker.spool).unwrap();
+    assert!(!raw.contains(CLEAN));
+    let receipt: Value = serde_json::from_str(raw.trim_end()).unwrap();
+    assert_eq!(receipt["r"], "allow-received");
+    assert_eq!(receipt["q"], call["request"]);
+    assert_eq!(receipt["a"], call["agent"]);
+    assert!(receipt["d"].is_null());
     assert!(broker.drain(Duration::from_millis(200)).is_empty());
     let (output, _dir) = broker.finish();
     assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn an_authorized_hook_denies_if_its_durable_delivery_receipt_cannot_be_written() {
+    let broker = Broker::start(1);
+    let lock = hold_spool_lock(&broker.spool);
+    let child = broker.check(1, CLEAN);
+    let proposal = broker.expect("call");
+    assert_eq!(proposal["outcome"], "allowed");
+    let finished = broker.expect("call-finished");
+    assert_eq!(finished["outcome"], "denied");
+    assert_eq!(finished["reason"], "recording-failed");
+    drop(lock);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).starts_with("recording-failed: "));
+    let raw = fs::read_to_string(&broker.spool).unwrap();
+    let denial: Value = serde_json::from_str(raw.trim_end()).unwrap();
+    assert_eq!(denial["q"], proposal["request"]);
+    assert_eq!(denial["r"], "recording-failed");
+    broker.finish();
 }
 
 #[test]

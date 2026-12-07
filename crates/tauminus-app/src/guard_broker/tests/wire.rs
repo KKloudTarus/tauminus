@@ -249,3 +249,22 @@ fn spool_ack_range_must_match_the_validated_records_before_storage() {
         );
     }
 }
+
+#[test]
+fn a_positive_replay_requires_a_hook_request_and_agent_and_carries_no_command_digest() {
+    let valid = serde_json::json!({"e":AGENT,"n":1,"t":1,"a":AGENT,"q":OTHER,"r":"allow-received","d":null});
+    let frame = |record| {
+        serde_json::json!({"type":"spooled","epoch":AGENT,"records":[record],"dropped":0,"upto":1})
+            .to_string()
+    };
+    assert!(parse(frame(valid.clone()).as_bytes()).is_ok());
+    for (field, value) in [
+        ("q", serde_json::Value::Null),
+        ("a", serde_json::Value::Null),
+        ("d", serde_json::Value::String("a".repeat(64))),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[field] = value;
+        assert_eq!(parse(frame(invalid).as_bytes()), Err(WireError::Invalid));
+    }
+}

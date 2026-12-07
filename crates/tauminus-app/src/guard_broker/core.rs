@@ -350,6 +350,7 @@ pub enum In {
         finished: FinishedCall,
         status: RecordStatus,
     },
+    RecordingError(RecordStatus),
     SpoolRecorded {
         epoch: Key,
         upto: u64,
@@ -664,6 +665,14 @@ impl Core {
                     }
                 }
             }
+            In::RecordingError(status) => self.close(
+                if status == RecordStatus::RecordingBacklog {
+                    Close::RecordingBacklog
+                } else {
+                    Close::RecordingFailed
+                },
+                &mut out,
+            ),
             In::SpoolRecorded {
                 epoch,
                 upto,

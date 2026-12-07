@@ -48,6 +48,15 @@ pub(crate) const MAX_AGENTS: usize = 256;
 /// Heartbeats between two drains of the spool: every 60 s at one per 5 s.
 pub(crate) const DRAIN_EVERY: u64 = 12;
 
+/// What the socket worker knows about receipt of the verdict by the hook.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DeliveryReport {
+    Received,
+    ClientGone,
+    RecordingFailed,
+    Unknown,
+}
+
 /// One accepted connection.
 pub(crate) type ConnId = u64;
 
@@ -785,12 +794,15 @@ impl Core {
     }
 
     /// Confirm delivery to the desktop only after the socket write returns.
-    pub(crate) fn replied(&mut self, conn: ConnId, written: bool) {
+    pub(crate) fn replied(&mut self, conn: ConnId, report: DeliveryReport) {
         if let Some(call) = self.delivering.remove(&conn) {
-            let reason = if written {
-                call.reason
-            } else {
-                Some(Reason::ClientGone)
+            let reason = match report {
+                DeliveryReport::Received => call.reason,
+                DeliveryReport::RecordingFailed => Some(Reason::RecordingFailed),
+                DeliveryReport::ClientGone => Some(Reason::ClientGone),
+                // The authorized verdict reached the socket. Its hook may have
+                // committed a receipt before the acknowledgement was lost.
+                DeliveryReport::Unknown => return,
             };
             self.out.push(Output::Desktop(ToDesktop::CallFinished {
                 id: call.id,

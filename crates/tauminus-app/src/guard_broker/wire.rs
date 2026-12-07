@@ -542,7 +542,9 @@ impl TryFrom<Raw> for FromBroker {
                 let mut previous = 0;
                 if records.len() > MAX_SPOOLED
                     || !records.iter().all(|record| {
-                        let valid = record.e == epoch
+                        let valid = (record.r.as_str() != "allow-received"
+                            || (record.q.is_some() && record.a.is_some() && record.d.is_none()))
+                            && record.e == epoch
                             && record.n.0 > previous
                             && record.d.as_ref().is_none_or(|digest| {
                                 let value = digest.as_str().as_bytes();

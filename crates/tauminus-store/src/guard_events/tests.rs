@@ -374,19 +374,16 @@ fn earlier_unconfirmed_allows_reopen_as_legacy_proposals() {
     let dir = Dir::new();
     let secret = [13; 32];
     let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
-    let store = FileGuardEventStore::new(dir.0.clone());
     // The old on-disk payload had neither a phase nor a hook request ID.
     let old = br#"{"time_ms":3,"host":"build","project":null,"session":"one","agent":"old","command_class":[],"decision":"allowed","policy_revision":1,"decided_by":"guard-helper","reason":"clean","command":"pwd","command_sha256":null}"#;
-    store
-        .write(|tx| {
-            let id = format!("{}/1", identity(tx)?);
-            let sealed = seal_event(&id, &public, old).unwrap();
-            tx.execute("INSERT INTO events (id, sealed) VALUES (1, ?1)", [sealed])
-                .unwrap();
-            Ok(())
-        })
+    let db = Connection::open(dir.0.join(FILE)).unwrap();
+    db.execute_batch(INIT).unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+    let id = format!("{}/1", identity(&db).unwrap());
+    let sealed = seal_event(&id, &public, old).unwrap();
+    db.execute("INSERT INTO events (id, sealed) VALUES (1, ?1)", [sealed])
         .unwrap();
-    drop(store);
+    drop(db);
     let store = FileGuardEventStore::new(dir.0.clone());
     let rows = store.read_session(&secret, "one").unwrap();
     assert_eq!(rows.len(), 1);
@@ -394,6 +391,16 @@ fn earlier_unconfirmed_allows_reopen_as_legacy_proposals() {
     assert_eq!(rows[0].decision, "proposed-allow");
     assert_eq!(rows[0].call_id, None);
     assert_eq!(rows[0].command.as_deref(), Some("pwd"));
+    store
+        .append(&public, &GuardBatch::Call(event(4, "one", "denied")))
+        .unwrap();
+    let migrated = store.read_session(&secret, "one").unwrap();
+    assert_eq!(migrated.len(), 2);
+    assert_eq!(migrated[0], rows[0]);
+    assert_eq!(
+        version(&Connection::open(dir.0.join(FILE)).unwrap()).unwrap(),
+        2
+    );
 }
 
 #[test]
@@ -452,4 +459,161 @@ fn replay_enriches_the_first_matching_final_and_preserves_other_calls_and_outcom
         5,
         "raw sealed observations are preserved"
     );
+}
+
+#[test]
+fn a_new_offline_request_uses_its_durable_launch_scope_after_reopen() {
+    let dir = Dir::new();
+    let secret = [15; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let first_session = "build/first/canonical-runtime";
+    let second_session = "build/second/canonical-runtime";
+    let registration = |session: &str, token: Option<&str>| GuardBatch::RegisterScope {
+        host: "build".into(),
+        agent: "agent-a".into(),
+        token: token.map(str::to_owned),
+        session: session.into(),
+        project: Some("local-project-canary".into()),
+    };
+    let store = FileGuardEventStore::new(dir.0.clone());
+    // A verified launch can have no helper session token. An idempotent
+    // registration is accepted; the same tuple cannot be retargeted.
+    store
+        .append(&public, &registration(first_session, None))
+        .unwrap();
+    store
+        .append(&public, &registration(first_session, None))
+        .unwrap();
+    assert!(
+        store
+            .append(&public, &registration(second_session, None))
+            .is_err()
+    );
+    drop(store);
+    let replay = |seq: u64, token: Option<&str>| {
+        let mut denial = event(seq, "unused", "no-broker");
+        denial.call_id = Some(format!("{seq:032x}"));
+        denial.session = token.map(str::to_owned);
+        denial.project = None;
+        denial.command = None;
+        denial.command_class.clear();
+        denial.policy_revision = None;
+        denial.command_sha256 = Some("cd".repeat(32));
+        GuardBatch::Spool {
+            host: "build".into(),
+            epoch: "a".into(),
+            records: vec![(seq, denial)],
+            dropped: None,
+            time_ms: 100,
+        }
+    };
+    // Fresh adapter and only the recordings public key. No proposal ever
+    // reached a broker for any of these requests.
+    let store = FileGuardEventStore::new(dir.0.clone());
+    store.append(&public, &replay(1, None)).unwrap();
+    store
+        .append(&public, &replay(2, Some("unmatched-token")))
+        .unwrap();
+    store.forget_host("build").unwrap();
+    store
+        .append(
+            &public,
+            &registration(second_session, Some("replacement-token")),
+        )
+        .unwrap();
+    store
+        .append(&public, &replay(3, Some("replacement-token")))
+        .unwrap();
+    drop(store);
+    for entry in fs::read_dir(&dir.0).unwrap() {
+        let raw = fs::read(entry.unwrap().path()).unwrap();
+        for canary in [first_session, second_session, "local-project-canary"] {
+            assert!(
+                !raw.windows(canary.len())
+                    .any(|bytes| bytes == canary.as_bytes())
+            );
+        }
+    }
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let rows = store.read_session(&secret, first_session).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].time_ms, 1);
+    assert_eq!(rows[0].reason, "no-broker");
+    assert_eq!(rows[0].project.as_deref(), Some("local-project-canary"));
+    assert!(rows[0].command.is_none());
+    assert!(rows[0].command_sha256.is_some());
+    let other = store.read_session(&secret, "unmatched-token").unwrap();
+    assert_eq!(other.len(), 1);
+    assert!(other[0].project.is_none());
+    let replacement = store.read_session(&secret, second_session).unwrap();
+    assert_eq!(replacement.len(), 1);
+    assert_eq!(replacement[0].time_ms, 3);
+}
+
+#[test]
+fn a_positive_hook_receipt_requires_its_local_authorization_after_restart() {
+    let dir = Dir::new();
+    let secret = [16; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let mut authorization = event(1, "one", "clean");
+    authorization.call_id = Some("01".repeat(16));
+    authorization.phase = GuardEventPhase::Authorization;
+    authorization.decision = "authorized-allow".into();
+    store
+        .append(&public, &GuardBatch::Call(authorization.clone()))
+        .unwrap();
+    drop(store);
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let mut receipt = authorization.clone();
+    receipt.phase = GuardEventPhase::Final;
+    receipt.decision = "allowed".into();
+    receipt.reason = "allow-received".into();
+    receipt.command = None;
+    receipt.command_sha256 = None;
+    let mut another_agent = receipt.clone();
+    another_agent.agent = Some("other-agent".into());
+    let mut another_request = receipt.clone();
+    another_request.call_id = Some("02".repeat(16));
+    let mut wrong_digest = receipt.clone();
+    wrong_digest.command_sha256 = Some("55".repeat(32));
+    store
+        .append(
+            &public,
+            &GuardBatch::Spool {
+                host: "build".into(),
+                epoch: "receipt-epoch".into(),
+                records: vec![
+                    (1, another_agent),
+                    (2, another_request),
+                    (3, wrong_digest),
+                    (4, receipt.clone()),
+                ],
+                dropped: None,
+                time_ms: 50,
+            },
+        )
+        .unwrap();
+    let mut raw = Vec::new();
+    store
+        .for_each(&secret, |row| raw.push(row.decision))
+        .unwrap();
+    assert_eq!(
+        raw,
+        [
+            "authorized-allow",
+            "unverified",
+            "unverified",
+            "unverified",
+            "allowed"
+        ]
+    );
+    receipt.reason.clear();
+    store.append(&public, &GuardBatch::Call(receipt)).unwrap();
+    let session = store.read_session(&secret, "one").unwrap();
+    assert_eq!(
+        session.iter().filter(|r| r.decision == "allowed").count(),
+        1
+    );
+    assert_eq!(session[0], authorization);
 }

@@ -16,6 +16,8 @@ use parking_lot::Mutex;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tauminus_app::guard_broker::audit::{
     AuditError, GuardAudit, GuardBatch, GuardEvent, GuardEventPhase,
 };
@@ -24,6 +26,23 @@ use tauminus_app::vault::Vault;
 use zeroize::Zeroizing;
 
 use crate::sealed_stream::{Ending, Kind, read_from, seal_event};
+
+mod scope;
+
+// An opaque lookup only. The command, identities, and decision details remain
+// inside the sealed authorization record. Both writes share one transaction.
+const AUTHORIZATIONS: &str = "CREATE TABLE authorized_calls (
+    binding BLOB PRIMARY KEY
+) WITHOUT ROWID;";
+
+#[derive(Serialize, Deserialize)]
+struct StoredEvent<E> {
+    #[serde(flatten)]
+    event: E,
+    /// A snapshot of the verified binding, copied without a private key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_scope: Option<Vec<u8>>,
+}
 
 const FILE: &str = "guard-events.db";
 // More than the largest accepted wire call, including JSON escaping.
@@ -158,7 +177,7 @@ impl FileGuardEventStore {
         conn.execute_batch("PRAGMA trusted_schema=OFF;")
             .map_err(db_error)?;
         let tx = conn.unchecked_transaction().map_err(db_error)?;
-        if version(&tx)? != 1 {
+        if !matches!(version(&tx)?, 1 | 2) {
             return Err("unsupported guard event database version".to_owned());
         }
         let id = identity(&tx)?;
@@ -173,27 +192,15 @@ impl FileGuardEventStore {
                 .map_err(db_error)?
                 .as_blob()
                 .map_err(|_| "invalid guard event")?;
-            let mut plain = Zeroizing::new(Vec::new());
-            let mut within_limit = true;
-            let ending = read_from(
-                raw,
-                Kind::GuardEvent,
-                &format!("{id}/{seq}"),
-                secret,
-                &mut |chunk| {
-                    within_limit = chunk.len() <= MAX_EVENT - plain.len();
-                    if within_limit {
-                        plain.extend_from_slice(chunk);
-                    }
-                    within_limit
-                },
-            )
-            .map_err(|_| "could not open sealed guard event")?;
-            if !within_limit || ending != Ending::Complete {
-                return Err("incomplete or oversized guard event".to_owned());
-            }
-            let mut event: GuardEvent =
+            let plain = open_sealed(raw, &format!("{id}/{seq}"), secret, MAX_EVENT)?;
+            let StoredEvent {
+                mut event,
+                launch_scope,
+            }: StoredEvent<GuardEvent> =
                 serde_json::from_slice(&plain).map_err(|_| "invalid guard event")?;
+            if let Some(sealed) = launch_scope {
+                scope::apply(&id, &mut event, &sealed, secret)?;
+            }
             // Earlier writers recorded an allow before the helper sent the
             // verdict. Its delivery cannot be established from that row.
             if event.phase == GuardEventPhase::Legacy && event.decision == "allowed" {
@@ -222,6 +229,14 @@ impl FileGuardEventStore {
         let mut calls: HashMap<(String, String), usize> = HashMap::new();
         let mut finals = HashMap::new();
         self.for_each(secret, |mut event| {
+            if event.decision == "unverified" {
+                // An unmatched remote request cannot borrow metadata from a
+                // local call just because it names that request ID.
+                if event.session.as_deref() == Some(session) {
+                    events.push(event);
+                }
+                return;
+            }
             if event
                 .session
                 .as_deref()
@@ -244,7 +259,15 @@ impl FileGuardEventStore {
             if let Some(key) = key {
                 calls.entry(key.clone()).or_insert(events.len());
                 if event.phase == GuardEventPhase::Final {
-                    let outcome = (key, event.decision.clone(), event.reason.clone());
+                    // The hook receipt corroborates the live successful final.
+                    // Its distinct wire reason is still present in the raw rows.
+                    let reason = if event.decision == "allowed" && event.reason == "allow-received"
+                    {
+                        String::new()
+                    } else {
+                        event.reason.clone()
+                    };
+                    let outcome = (key, event.decision.clone(), reason);
                     match finals.entry(outcome) {
                         std::collections::hash_map::Entry::Occupied(entry) => {
                             inherit_call_fields(&mut events[*entry.get()], &event);
@@ -260,6 +283,28 @@ impl FileGuardEventStore {
         })?;
         Ok(events)
     }
+}
+
+fn open_sealed(
+    raw: &[u8],
+    id: &str,
+    secret: &[u8; 32],
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut plain = Zeroizing::new(Vec::new());
+    let mut within_limit = true;
+    let ending = read_from(raw, Kind::GuardEvent, id, secret, &mut |chunk| {
+        within_limit = chunk.len() <= limit - plain.len();
+        if within_limit {
+            plain.extend_from_slice(chunk);
+        }
+        within_limit
+    })
+    .map_err(|_| "could not open sealed guard record")?;
+    if !within_limit || ending != Ending::Complete {
+        return Err("incomplete or oversized guard record".to_owned());
+    }
+    Ok(plain)
 }
 
 fn inherit_call_fields(event: &mut GuardEvent, proposal: &GuardEvent) {
@@ -289,7 +334,21 @@ fn inherit_call_fields(event: &mut GuardEvent, proposal: &GuardEvent) {
 fn append_batch(tx: &Transaction<'_>, public: &[u8; 32], batch: &GuardBatch) -> Result<(), String> {
     let id = identity(tx)?;
     match batch {
-        GuardBatch::Call(event) => insert(tx, &id, public, event)?,
+        GuardBatch::Call(event) => insert(tx, &id, public, event, None)?,
+        GuardBatch::RegisterScope {
+            host,
+            agent,
+            token,
+            session,
+            project,
+        } => {
+            let scope = scope::LaunchScope {
+                token: token.clone(),
+                session: session.clone(),
+                project: project.clone(),
+            };
+            scope::register(tx, &id, public, host, agent, &scope)?;
+        }
         GuardBatch::ForgetHost(host) => delete_cursors(tx, host)?,
         GuardBatch::Spool {
             host,
@@ -307,7 +366,17 @@ fn append_batch(tx: &Transaction<'_>, public: &[u8; 32], batch: &GuardBatch) -> 
                 }
                 seen = *seq;
                 if *seq > upto {
-                    insert(tx, &id, public, event)?;
+                    let launch_scope = scope::find(tx, event)?;
+                    let mut unverified;
+                    let observed =
+                        if event.decision == "allowed" && !authorized_receipt(tx, &id, event)? {
+                            unverified = event.clone();
+                            unverified.decision = "unverified".into();
+                            &unverified
+                        } else {
+                            event
+                        };
+                    insert(tx, &id, public, observed, launch_scope)?;
                     upto = *seq;
                 }
             }
@@ -332,7 +401,7 @@ fn append_batch(tx: &Transaction<'_>, public: &[u8; 32], batch: &GuardBatch) -> 
                     command: None,
                     command_sha256: None,
                 };
-                insert(tx, &id, public, &event)?;
+                insert(tx, &id, public, &event, None)?;
             }
             if previous != upto || last_dropped != total {
                 tx.execute(
@@ -353,6 +422,8 @@ fn append_batch(tx: &Transaction<'_>, public: &[u8; 32], batch: &GuardBatch) -> 
 }
 
 fn delete_cursors(tx: &Transaction<'_>, host: &str) -> Result<(), String> {
+    tx.execute("DELETE FROM launch_scopes WHERE host=?1", [host])
+        .map_err(db_error)?;
     tx.execute("DELETE FROM cursors WHERE host=?1", [host])
         .map_err(db_error)?;
     Ok(())
@@ -389,14 +460,18 @@ fn open_writer(dir: &Path) -> Result<Connection, String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
-    match version(&tx)? {
-        0 => {
-            tx.execute_batch(INIT).map_err(db_error)?;
-            tx.pragma_update(None, "user_version", 1)
-                .map_err(db_error)?;
-        }
-        1 => {}
-        _ => return Err("unsupported guard event database version".to_owned()),
+    let schema = version(&tx)?;
+    if !(0..=2).contains(&schema) {
+        return Err("unsupported guard event database version".to_owned());
+    }
+    if schema == 0 {
+        tx.execute_batch(INIT).map_err(db_error)?;
+    }
+    if schema < 2 {
+        tx.execute_batch(scope::SCHEMA).map_err(db_error)?;
+        tx.execute_batch(AUTHORIZATIONS).map_err(db_error)?;
+        tx.pragma_update(None, "user_version", 2)
+            .map_err(db_error)?;
     }
     tx.commit().map_err(db_error)?;
     Ok(conn)
@@ -433,16 +508,53 @@ fn cursor(tx: &Transaction<'_>, host: &str, epoch: &str) -> Result<(u64, u64), S
 fn check_outcome(event: &GuardEvent) -> Result<(), String> {
     match (event.phase, event.decision.as_str()) {
         (GuardEventPhase::Proposal, "proposed-allow" | "proposed-deny")
+        | (GuardEventPhase::Authorization, "authorized-allow" | "authorized-deny")
         | (GuardEventPhase::Final, "allowed")
             if event.call_id.is_some() =>
         {
             Ok(())
         }
-        (GuardEventPhase::Proposal, _) | (_, "allowed") => {
+        (GuardEventPhase::Proposal | GuardEventPhase::Authorization, _) | (_, "allowed") => {
             Err("invalid guard event outcome".to_owned())
         }
         _ => Ok(()),
     }
+}
+
+fn binding(database: &str, event: &GuardEvent) -> Result<[u8; 32], String> {
+    let agent = event
+        .agent
+        .as_deref()
+        .ok_or("guard authorization is missing its agent")?;
+    let call = event
+        .call_id
+        .as_deref()
+        .ok_or("guard authorization is missing its request")?;
+    let identity = serde_json::to_vec(&(database, &event.host, agent, call))
+        .map_err(|_| "invalid guard authorization identity")?;
+    Ok(Sha256::digest(identity).into())
+}
+
+fn authorized_receipt(
+    tx: &Transaction<'_>,
+    database: &str,
+    event: &GuardEvent,
+) -> Result<bool, String> {
+    if event.phase != GuardEventPhase::Final
+        || event.reason != "allow-received"
+        || event.command.is_some()
+        || event.command_sha256.is_some()
+        || event.agent.is_none()
+        || event.call_id.is_none()
+    {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM authorized_calls WHERE binding=?1)",
+        [binding(database, event)?],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
 }
 
 fn insert(
@@ -450,10 +562,23 @@ fn insert(
     id: &str,
     public: &[u8; 32],
     event: &GuardEvent,
+    launch_scope: Option<Vec<u8>>,
 ) -> Result<(), String> {
     check_outcome(event)?;
-    let plain =
-        Zeroizing::new(serde_json::to_vec(event).map_err(|_| "could not encode guard event")?);
+    if event.phase == GuardEventPhase::Authorization && event.decision == "authorized-allow" {
+        tx.execute(
+            "INSERT OR IGNORE INTO authorized_calls(binding) VALUES (?1)",
+            [binding(id, event)?],
+        )
+        .map_err(db_error)?;
+    }
+    let plain = Zeroizing::new(
+        serde_json::to_vec(&StoredEvent {
+            event,
+            launch_scope,
+        })
+        .map_err(|_| "could not encode guard event")?,
+    );
     if plain.len() > MAX_EVENT {
         return Err("guard event exceeds the size limit".to_owned());
     }

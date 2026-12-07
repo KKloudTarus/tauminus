@@ -244,3 +244,6 @@ Amended 2026-12-02 for [ADR 0045](0045-guard-helper.md).
   lets a second broker replay a batch after a lost acknowledgement without
   duplicating or skipping events. Deleting a host removes its marks and
   preserves its recorded history.
+- A verified agent registration persists its launch session and project
+  sealed to the recordings key. Replay can attach that registration to
+  an offline denial while locked, including after a desktop restart.

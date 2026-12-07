@@ -44,6 +44,71 @@ fn seed(spool: &Spool, epoch: &Key, first: u64, count: u64, counter: &Counter) {
 }
 
 #[test]
+fn an_allow_receipt_survives_restart_and_trim_until_acknowledged() {
+    let dir = TestDir::new();
+    let spool = spool(&dir);
+    let agent = agent();
+    let request = Key::new("0123456789abcdef0000000000000000").unwrap();
+    spool
+        .allow_received(&agent, None, &request, soon())
+        .unwrap();
+    let raw = fs::read_to_string(spool.data()).unwrap();
+    let receipt: Record = serde_json::from_str(raw.trim_end()).unwrap();
+    assert!(receipt.valid());
+    assert_eq!(receipt.q.as_ref(), Some(&request));
+    assert!(receipt.d.is_none());
+    let mut counter = spool.read_counter().unwrap();
+    counter.next = u64::try_from(MAX_RECORDS + 1).unwrap();
+    seed(&spool, &counter.epoch, 1, counter.next - 1, &counter);
+    let all = fs::read_to_string(spool.data()).unwrap();
+    fs::write(
+        spool.data(),
+        format!("{raw}{}", all.split_once('\n').unwrap().1),
+    )
+    .unwrap();
+    let reopened = Spool::new(spool.data()).unwrap();
+    assert!(
+        reopened
+            .allow_received(&agent, None, &request, soon())
+            .is_err()
+    );
+    let batch = reopened.drain(soon()).unwrap();
+    assert_eq!(batch.records[0], receipt);
+    assert_eq!(
+        reopened.acknowledge(&batch.epoch, batch.upto, soon()),
+        Some(true)
+    );
+    assert!(
+        reopened
+            .drain(soon())
+            .unwrap()
+            .records
+            .iter()
+            .all(|r| r.q.as_ref() != Some(&request))
+    );
+}
+
+#[test]
+fn a_partial_previous_append_cannot_swallow_a_positive_receipt() {
+    let dir = TestDir::new();
+    let spool = spool(&dir);
+    spool
+        .append(None, None, None, Reason::NoBroker, None, soon())
+        .unwrap();
+    sys::open_private(spool.data(), true)
+        .unwrap()
+        .write_all(b"{\"e\":")
+        .unwrap();
+    spool
+        .allow_received(&agent(), None, &agent(), soon())
+        .unwrap();
+    let rows = spool.drain(soon()).unwrap().records;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].r, ALLOW_RECEIVED);
+    assert_eq!(rows[1].q, Some(agent()));
+}
+
+#[test]
 fn names_must_be_absolute_hex_stems() {
     assert!(Spool::new(Path::new("/s/ab-01.jsonl")).is_some());
     for bad in [
@@ -187,6 +252,7 @@ fn the_4097th_record_trims_to_2048_and_counts_the_drop() {
     let spool = spool(&dir);
     let epoch = agent();
     let counter = Counter {
+        contents: None,
         epoch: epoch.clone(),
         next: 4097,
         low: 1,
@@ -210,6 +276,7 @@ fn four_thousand_records_do_not_trim() {
     let spool = spool(&dir);
     let epoch = agent();
     let counter = Counter {
+        contents: None,
         epoch: epoch.clone(),
         next: 4096,
         low: 1,
@@ -231,6 +298,7 @@ fn an_older_epoch_drains_first_without_a_drop_count() {
     let old = Key::new("ffffffffffffffffffffffffffffffff").unwrap();
     let current = agent();
     let counter = Counter {
+        contents: None,
         epoch: current.clone(),
         next: 1,
         low: 1,
@@ -333,27 +401,34 @@ fn links_and_open_folders_are_refused() {
 fn concurrent_appends_number_every_record_once() {
     let dir = TestDir::new();
     let spool = spool(&dir);
+    let round = std::sync::Arc::new(std::sync::Barrier::new(8));
     let threads: Vec<_> = (0..8)
         .map(|_| {
             let spool = spool.clone();
+            let round = std::sync::Arc::clone(&round);
             std::thread::spawn(move || {
-                for _ in 0..25 {
-                    spool
-                        .append(
+                // Every writer contends in every round. A fast writer cannot
+                // retake the lock for all 25 writes while another waits.
+                (0..25)
+                    .map(|_| {
+                        round.wait();
+                        spool.append(
                             None,
                             None,
                             None,
                             Reason::NoBroker,
                             None,
-                            Instant::now() + Duration::from_secs(5),
+                            Instant::now() + Duration::from_secs(30),
                         )
-                        .unwrap();
-                }
+                    })
+                    .collect::<Vec<_>>()
             })
         })
         .collect();
     for thread in threads {
-        thread.join().unwrap();
+        for result in thread.join().unwrap() {
+            result.unwrap();
+        }
     }
     let batch = spool.drain(soon()).unwrap();
     let numbers: Vec<u64> = batch.records.iter().map(|r| r.n).collect();

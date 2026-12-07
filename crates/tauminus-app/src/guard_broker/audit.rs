@@ -18,6 +18,7 @@ pub enum GuardEventPhase {
     #[default]
     Legacy,
     Proposal,
+    Authorization,
     Final,
 }
 
@@ -55,6 +56,13 @@ impl std::fmt::Debug for GuardEvent {
 pub enum GuardBatch {
     Call(GuardEvent),
     ForgetHost(String),
+    RegisterScope {
+        host: String,
+        agent: String,
+        token: Option<String>,
+        session: String,
+        project: Option<String>,
+    },
     Spool {
         host: String,
         epoch: String,
@@ -78,6 +86,10 @@ pub const MAX_PENDING_BYTES: usize = 16 << 20;
 
 pub(super) enum Receipt {
     Finished(super::wire::FinishedCall),
+    Registration {
+        agent: Key,
+        ticket: u64,
+    },
     Forget,
     Call {
         id: u64,
@@ -93,6 +105,7 @@ pub(super) enum Receipt {
 pub(super) type Completion = (Receipt, RecordStatus);
 struct Job {
     batch: GuardBatch,
+    authorization: Option<GuardBatch>,
     bytes: usize,
     receipt: Receipt,
     completion: mpsc::UnboundedSender<Completion>,
@@ -131,8 +144,26 @@ impl Writer {
                 Ok(())
             }
         }
+        // Both records must fit the shared budget before either is accepted.
+        let authorization = match (&receipt, &batch) {
+            (Receipt::Call { outcome, .. }, GuardBatch::Call(proposal)) => {
+                let mut authorization = proposal.clone();
+                authorization.phase = GuardEventPhase::Authorization;
+                authorization.decision = match outcome {
+                    Outcome::Allowed => "authorized-allow",
+                    Outcome::Denied => "authorized-deny",
+                }
+                .to_owned();
+                Some(GuardBatch::Call(authorization))
+            }
+            _ => None,
+        };
         let mut count = Count(0);
-        if serde_json::to_writer(&mut count, &batch).is_err() {
+        if serde_json::to_writer(&mut count, &batch).is_err()
+            || authorization
+                .as_ref()
+                .is_some_and(|record| serde_json::to_writer(&mut count, record).is_err())
+        {
             return Some((receipt, RecordStatus::RecordingFailed));
         }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
@@ -150,6 +181,7 @@ impl Writer {
         pending.bytes += count.0;
         pending.queue.push_back(Job {
             batch,
+            authorization,
             bytes: count.0,
             receipt,
             completion: completion.clone(),
@@ -171,7 +203,14 @@ impl Writer {
                 };
                 job
             };
-            let status = match store.append(job.batch).await {
+            let written = match store.append(job.batch).await {
+                Ok(()) => match job.authorization {
+                    Some(batch) => store.append(batch).await,
+                    None => Ok(()),
+                },
+                Err(error) => Err(error),
+            };
+            let status = match written {
                 Ok(()) => RecordStatus::Recorded,
                 Err(_) => RecordStatus::RecordingFailed,
             };

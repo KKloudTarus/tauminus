@@ -169,7 +169,7 @@ fn acknowledged(core: &mut Core, now: Instant) -> Vec<Output> {
                     },
                 );
             }
-            Output::Reply(conn, _) => core.replied(*conn, true),
+            Output::Reply(conn, _) => core.replied(*conn, DeliveryReport::Received),
             _ => {}
         }
         outputs.extend(core.take());
@@ -288,7 +288,7 @@ fn a_pending_allow_revoked_by_policy_requires_its_own_denial_receipt() {
         );
         assert_eq!(reply(&rig.core.take(), conn), expected);
     }
-    rig.core.replied(conn, false);
+    rig.core.replied(conn, DeliveryReport::ClientGone);
     assert!(matches!(
         rig.core.take().as_slice(),
         [Output::Desktop(ToDesktop::CallFinished {

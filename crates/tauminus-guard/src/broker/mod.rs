@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tauminus_domain::{CheckFailure, Policy, Verdict};
 
-use self::core::{ConnId, Core, Exit, Output};
+use self::core::{ConnId, Core, DeliveryReport, Exit, Output};
 use crate::check::Deadline;
 use crate::reason::Reason;
 use crate::spool::{Batch, Spool};
@@ -77,7 +77,7 @@ enum Event {
         reply: SyncSender<Reply>,
     },
     Closed(ConnId),
-    Replied(ConnId, bool),
+    Replied(ConnId, DeliveryReport),
     Evaluated {
         id: u64,
         revision: u64,
@@ -431,7 +431,7 @@ impl Runtime {
                             sender.try_send(after_loss(reply, self.link_lost)).is_ok()
                         });
                         if !sent {
-                            self.core.replied(conn, false);
+                            self.core.replied(conn, DeliveryReport::ClientGone);
                         }
                     }
                     Output::Evaluate {
@@ -801,8 +801,27 @@ fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>, spool: O
                         SOCKET_FRAME,
                     )
                     .is_ok();
-                let _ = events.send(Event::Replied(conn, written));
                 let Reply::Verdict { decision, reason } = reply;
+                let report = if !written {
+                    DeliveryReport::ClientGone
+                } else if decision == Choice::Allow
+                    && let Some((request, ..)) = &fallback
+                {
+                    let deadline = Instant::now() + REQUEST_READ;
+                    let receipt =
+                        wire::read_frame(&mut Deadline::new(stream, deadline), SOCKET_FRAME)
+                            .and_then(|body| wire::parse::<wire::HookReceipt>(&body));
+                    match receipt {
+                        Ok(receipt) if receipt.request == *request => match receipt.decision {
+                            Choice::Allow => DeliveryReport::Received,
+                            Choice::Deny => DeliveryReport::RecordingFailed,
+                        },
+                        _ => DeliveryReport::Unknown,
+                    }
+                } else {
+                    DeliveryReport::Received
+                };
+                let _ = events.send(Event::Replied(conn, report));
                 // Persist the actual detached denial when the recorded proposal
                 // allowed, or the writer never persisted a decision.
                 if !written

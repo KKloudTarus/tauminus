@@ -252,7 +252,7 @@ fn decide(
             session,
         },
     };
-    let asked = ask(&args.socket, &request, connect, total, find);
+    let asked = ask(&args.socket, &args.spool, &request, connect, total, find);
     // Anything that came from the verdict wait, a broker's verdict or none,
     // has the `TOTAL` for its wait and a spool budget of its own: the window
     // may be long gone when a `broker-full` or a `bad-request` arrives.
@@ -308,6 +308,7 @@ fn lookup(socket: &Path, uid: u32) -> Result<(), Reason> {
 /// write share the `connect` deadline; the verdict read ends at `total`.
 fn ask(
     socket: &Path,
+    spool_path: &Path,
     request: &Request,
     connect: Instant,
     total: Instant,
@@ -339,7 +340,42 @@ fn ask(
         Reply::Verdict {
             decision: Choice::Allow,
             reason,
-        } if reason.as_str().is_empty() => Ok(Outcome::Allow),
+        } if reason.as_str().is_empty() => {
+            let Request::Check {
+                agent,
+                session,
+                request,
+                ..
+            } = request
+            else {
+                return Ok(Outcome::Allow);
+            };
+            let committed = Spool::new(spool_path).is_some_and(|spool| {
+                spool
+                    .allow_received(
+                        agent,
+                        session.as_ref(),
+                        request,
+                        (Instant::now() + SPOOL_WRITE).min(total),
+                    )
+                    .is_ok()
+            });
+            // A lost acknowledgement leaves the durable receipt for replay.
+            let receipt = wire::HookReceipt {
+                request: request.clone(),
+                decision: if committed {
+                    Choice::Allow
+                } else {
+                    Choice::Deny
+                },
+            };
+            let _ = wire::write_frame(&mut Deadline::new(&stream, total), &receipt, SOCKET_FRAME);
+            Ok(if committed {
+                Outcome::Allow
+            } else {
+                Outcome::Deny(Reason::RecordingFailed)
+            })
+        }
         Reply::Verdict {
             decision: Choice::Deny,
             reason,

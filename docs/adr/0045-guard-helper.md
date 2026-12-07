@@ -229,7 +229,7 @@ any language reads them exactly.
 | `register` | `agent`, `session` (or `null`), `name` | Adds the agent and answers `registered`, or `register-refused` past 256 agents. |
 | `unregister` | `agent` | Removes the agent and denies its held calls with `agent-ended`. |
 | `answer` | `id`, `revision`, `decision` (`allow` or `deny`) | See "Held calls". An `id` the broker does not hold is dropped, since the call may have ended already. |
-| `call-ack` | `id`, `revision`, `outcome`, `status` | A receipt for the proposed decision on this run. Only `recorded` permits an allow, after the sealed write commits. Both `recording-failed` and `recording-backlog` require a denial. |
+| `call-ack` | `id`, `revision`, `outcome`, `status` | A receipt for the proposal and authorization on this run. Only `recorded` permits an allow, after both sealed writes commit. Both `recording-failed` and `recording-backlog` require a denial. |
 | `spool-ack` | `epoch`, `upto` | Answers one `spooled` frame with the same `epoch` and `upto`. The desktop recorded the records of that epoch numbered up to `upto`; the broker removes them (see "The spool of denials made without a broker"). An ack that names an epoch with no record left in the file changes nothing. |
 
 `revision` is the host's `PolicyRevision` of `M6-02`. It changes whenever the
@@ -302,8 +302,12 @@ issue #165).
 
 ### Messages from the check to the broker
 
-One request and one reply per connection. The broker closes the connection
-after the reply.
+The check sends one request per connection. On receiving an allowed tool
+verdict, it commits an `allow-received` spool record before returning success.
+It sends a final socket frame containing the request ID and its decision.
+A failed receipt write makes the check deny with `recording-failed`. If the
+link closes, the spool preserves the positive receipt until the desktop
+commits it. A probe still needs only its request and reply.
 
 | `type` | Fields | Sent by |
 |---|---|---|
@@ -490,8 +494,15 @@ folder". The spool survives a reboot, which `XDG_RUNTIME_DIR` does not.
   only then appends the record with the old `next`. A crash between the two
   leaves an unused number and loses that one record uncounted. A number is
   never used twice.
+- A positive receipt holds the request and agent IDs, the optional session
+  token and no command or digest. The desktop matches it to a sealed
+  authorization for the same host, agent and request before recording a
+  delivered allow. An unmatched receipt remains unverified.
 - Trim: an append that would pass 4096 records (up to 1.25 MiB)
   trims first. The check writes the newest 2048 records to
+  the replacement file only if every row it would trim is a denial. An
+  unacknowledged positive receipt in that prefix makes the append fail.
+  The replacement is
   `<device>-<host>.jsonl.new`. Of the removed records, those of the current
   epoch numbered at or above `low` are added to `dropped`, and `low` becomes
   the larger of `low` and one above the highest current-epoch number

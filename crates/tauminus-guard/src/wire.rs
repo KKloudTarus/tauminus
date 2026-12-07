@@ -297,6 +297,8 @@ pub(crate) enum FromDesktop {
         revision: Num,
         decision: Choice,
     },
+    /// A recorded receipt covers both the proposal and the subsequent sealed
+    /// authorization for this outcome. Only then may the hook receive an allow.
     CallAck {
         id: Num,
         revision: Num,
@@ -480,6 +482,14 @@ pub(crate) enum Request {
         #[serde(deserialize_with = "nullable")]
         session: Option<Key>,
     },
+}
+
+/// Sent by a real check after it attempts to commit its allow receipt.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HookReceipt {
+    pub(crate) request: Key,
+    pub(crate) decision: Choice,
 }
 
 /// The broker's answer to a check.

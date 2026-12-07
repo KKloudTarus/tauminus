@@ -1634,6 +1634,24 @@ impl super::super::audit::GuardAudit for ControlledAudit {
     }
 }
 
+pub(super) async fn authorization(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<(
+        super::super::audit::GuardBatch,
+        tokio::sync::oneshot::Sender<bool>,
+    )>,
+    success: bool,
+) -> super::super::audit::GuardEvent {
+    let (super::super::audit::GuardBatch::Call(event), done) = events.recv().await.unwrap() else {
+        panic!("expected authorization")
+    };
+    assert_eq!(
+        event.phase,
+        super::super::audit::GuardEventPhase::Authorization
+    );
+    done.send(success).unwrap();
+    event
+}
+
 fn plain_call(id: u64, revision: u64, outcome: &str, reason: &str) -> String {
     serde_json::json!({"type":"call","id":id,"request":format!("{id:032x}"),"revision":revision,"agent":AGENT,"session":OTHER,"cwd":"/work",
         "command":"echo guard-fixture","findings":[],"outcome":outcome,"reason":reason}).to_string()
@@ -1661,6 +1679,7 @@ async fn records_each_policy_unavailable_denial_before_ack_and_keeps_session_ord
     assert!(events.try_recv().is_err());
     assert!(peer.try_recv().is_none());
     done.send(true).unwrap();
+    authorization(&mut events, true).await;
     assert_eq!(
         peer.recv().await,
         serde_json::json!({"type":"call-ack","id":1,"revision":0,"outcome":"denied","status":"recorded"})
@@ -1728,13 +1747,13 @@ async fn a_full_recording_queue_immediately_denies_new_calls_and_resumes_after_d
     let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
     let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
     let mut peer = live(&rig).await;
-    // Exactly 256 maximum-sized commands contain 16 MiB of command text.
-    // Their charged metadata makes the last command exceed the shared limit.
+    // Each call queues a proposal and its authorization. Together, 128 pairs
+    // contain 16 MiB of command text plus their structured metadata.
     let command = "x".repeat(super::super::wire::MAX_COMMAND);
     let mut frame: serde_json::Value =
         serde_json::from_str(&plain_call(1, 1, "allowed", "")).unwrap();
     frame["command"] = serde_json::Value::String(command);
-    for id in 1..=256 {
+    for id in 1..=128 {
         frame["id"] = id.into();
         peer.send(&frame.to_string()).await;
     }
@@ -1742,13 +1761,14 @@ async fn a_full_recording_queue_immediately_denies_new_calls_and_resumes_after_d
     assert_eq!(refusal["type"], "call-ack");
     assert_eq!(refusal["status"], "recording-backlog");
     let first_refused = refusal["id"].as_u64().unwrap();
-    assert!((250..=256).contains(&first_refused));
+    assert!((124..=128).contains(&first_refused));
     let mut peer_count = 0;
     for _ in 1..first_refused {
         let (GuardBatch::Call(_), done) = events.recv().await.unwrap() else {
             panic!("expected call")
         };
         done.send(true).unwrap();
+        authorization(&mut events, true).await;
         loop {
             let ack = peer.recv().await;
             if ack["status"] == "recorded" {
@@ -1759,11 +1779,12 @@ async fn a_full_recording_queue_immediately_denies_new_calls_and_resumes_after_d
             assert_eq!(ack["status"], "recording-backlog");
         }
     }
-    peer.send(&plain_call(257, 1, "allowed", "")).await;
+    peer.send(&plain_call(129, 1, "allowed", "")).await;
     let (_, done) = events.recv().await.unwrap();
     done.send(true).unwrap();
+    authorization(&mut events, true).await;
     let ack = peer.recv().await;
-    assert_eq!(ack["id"], 257);
+    assert_eq!(ack["id"], 129);
     assert_eq!(ack["status"], "recorded");
 }
 
@@ -1776,6 +1797,7 @@ async fn a_policy_edit_during_a_sealed_append_precedes_the_receipt_that_could_al
     let (_, done) = events.recv().await.unwrap();
     rig.policy.set(Ok(snapshot(2)));
     done.send(true).unwrap();
+    authorization(&mut events, true).await;
     let policy = peer.recv().await;
     assert_eq!(policy["type"], "policy");
     assert_eq!(policy["revision"], 2);
@@ -1805,6 +1827,7 @@ async fn a_lost_link_after_recording_and_enqueuing_its_ack_never_confirms_a_user
     };
     assert_eq!(event.decided_by, "user");
     done.send(true).unwrap();
+    authorization(&mut events, true).await;
     assert_eq!(peer.recv().await["status"], "recorded");
     assert!(!answered.is_finished());
     peer.events.send(TerminalEvent::Lost).await.unwrap();
@@ -1827,6 +1850,7 @@ async fn deletion_enqueues_cursor_cleanup_before_the_returned_future_is_polled()
     let mut replacement = live(&rig).await;
     replacement.send(&plain_call(2, 1, "allowed", "")).await;
     old.send(true).unwrap();
+    authorization(&mut events, true).await;
     let (GuardBatch::ForgetHost(deleted), done) = events.recv().await.unwrap() else {
         panic!("expected cleanup")
     };
@@ -1836,6 +1860,7 @@ async fn deletion_enqueues_cursor_cleanup_before_the_returned_future_is_polled()
         panic!("expected replacement event")
     };
     new.send(true).unwrap();
+    authorization(&mut events, true).await;
     cleanup.await.unwrap();
     assert_eq!(replacement.recv().await["id"], 2);
 }
@@ -1868,6 +1893,7 @@ async fn a_user_answer_is_confirmed_only_by_a_durably_recorded_terminal_outcome(
     assert_eq!(proposal.decision, "proposed-allow");
     assert!(peer.try_recv().is_none());
     write.send(true).unwrap();
+    authorization(&mut events, true).await;
     assert_eq!(peer.recv().await["status"], "recorded");
     assert!(!answer.is_finished());
     peer.send(&serde_json::json!({"type":"call-finished","id":1,"request":request,"revision":1,"agent":AGENT,"session":OTHER,"outcome":"allowed","reason":""}).to_string()).await;
@@ -1880,4 +1906,97 @@ async fn a_user_answer_is_confirmed_only_by_a_durably_recorded_terminal_outcome(
     assert!(!answer.is_finished());
     written.send(true).unwrap();
     assert_eq!(answer.await.unwrap(), Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_committed_proposal_and_failed_authorization_never_return_a_positive_receipt() {
+    use super::super::audit::{GuardBatch, GuardEventPhase};
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut peer = live(&rig).await;
+    peer.send(&plain_call(5, 1, "allowed", "")).await;
+    let (GuardBatch::Call(proposal), done) = events.recv().await.unwrap() else {
+        panic!("expected proposal")
+    };
+    assert_eq!(proposal.phase, GuardEventPhase::Proposal);
+    done.send(true).unwrap();
+    let (GuardBatch::Call(authorization), durable) = events.recv().await.unwrap() else {
+        panic!("expected authorization")
+    };
+    assert_eq!(authorization.phase, GuardEventPhase::Authorization);
+    assert_eq!(authorization.decision, "authorized-allow");
+    assert_eq!(authorization.call_id, proposal.call_id);
+    assert!(peer.try_recv().is_none());
+    durable.send(false).unwrap();
+    assert_eq!(peer.recv().await["status"], "recording-failed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verified_registration_is_refused_when_its_launch_mapping_cannot_be_saved() {
+    use super::super::audit::GuardBatch;
+    use super::super::run::Scope;
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut peer = live(&rig).await;
+    let broker = rig.broker.clone();
+    let registered = tokio::spawn(async move {
+        broker
+            .register_scoped(
+                &host(),
+                AGENT,
+                None,
+                "example",
+                Some(Scope {
+                    token: None,
+                    session: "web/tmux:1:2/$1".into(),
+                    project: Some("project".into()),
+                }),
+            )
+            .await
+    });
+    assert_eq!(peer.recv().await["type"], "register");
+    peer.send(&serde_json::json!({"type":"registered","agent":AGENT}).to_string())
+        .await;
+    let (
+        GuardBatch::RegisterScope {
+            session, project, ..
+        },
+        durable,
+    ) = events.recv().await.unwrap()
+    else {
+        panic!("expected verified launch mapping")
+    };
+    assert_eq!(session, "web/tmux:1:2/$1");
+    assert_eq!(project.as_deref(), Some("project"));
+    assert!(!registered.is_finished());
+    durable.send(false).unwrap();
+    assert_eq!(registered.await.unwrap(), Err(RegisterError::Refused));
+    until(|| {
+        matches!(
+            rig.broker.availability(&host()),
+            Availability::Unavailable(Unavailable::BrokerLost("recording failed"))
+        )
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovered_positive_hook_receipt_is_submitted_as_final_allow_before_spool_ack() {
+    use super::super::audit::{GuardBatch, GuardEventPhase};
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut peer = live(&rig).await;
+    let request = "00112233445566778899aabbccddeeff";
+    let frame = serde_json::json!({"type":"spooled", "epoch":OTHER,"records":[{"e":OTHER,"n":1,"t":5,"a":AGENT,"q":request,"r":"allow-received","d":null}],"dropped":0,"upto":1});
+    peer.send(&frame.to_string()).await;
+    let (GuardBatch::Spool { records, .. }, durable) = events.recv().await.unwrap() else {
+        panic!("expected hook receipt")
+    };
+    let event = &records[0].1;
+    assert_eq!(event.phase, GuardEventPhase::Final);
+    assert_eq!(event.decision, "allowed");
+    assert_eq!(event.call_id.as_deref(), Some(request));
+    assert!(peer.try_recv().is_none());
+    durable.send(true).unwrap();
+    assert_eq!(peer.recv().await["type"], "spool-ack");
 }

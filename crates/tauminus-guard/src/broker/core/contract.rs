@@ -45,6 +45,7 @@ struct Pair {
     replies: Vec<(ConnId, Reply)>,
     next_conn: ConnId,
     record_status: desktop_wire::RecordStatus,
+    final_status: desktop_wire::RecordStatus,
 }
 
 impl Pair {
@@ -92,6 +93,7 @@ impl Pair {
             replies: Vec::new(),
             next_conn: 1,
             record_status: desktop_wire::RecordStatus::Recorded,
+            final_status: desktop_wire::RecordStatus::Recorded,
         };
         pair.desktop_out(out);
         pair.pump();
@@ -141,7 +143,7 @@ impl Pair {
                 }
                 Out::RecordFinished { finished, .. } => self.desktop_in(In::Finalized {
                     finished,
-                    status: self.record_status,
+                    status: self.final_status,
                 }),
                 other => self.events.push(other),
             }
@@ -161,7 +163,7 @@ impl Pair {
                         .push_back(wire::encode(&frame, wire::DESKTOP_FRAME).unwrap()),
                     Output::Reply(conn, reply) => {
                         self.replies.push((conn, reply));
-                        self.helper.replied(conn, true);
+                        self.helper.replied(conn, DeliveryReport::Received);
                     }
                     Output::Evaluate {
                         id,
@@ -381,6 +383,25 @@ fn an_approval_whose_recording_failed_is_denied_and_never_reported_delivered() {
             [Out::Undelivered { .. }]
         ));
     }
+}
+
+#[test]
+fn a_persistent_recording_failure_denies_the_hook_and_closes_delivery() {
+    let mut pair = Pair::live();
+    pair.record_status = desktop_wire::RecordStatus::RecordingFailed;
+    pair.final_status = desktop_wire::RecordStatus::RecordingFailed;
+    let (conn, id, revision) = pair.hold();
+    pair.answer(id, revision, desktop_wire::Choice::Allow);
+    pair.pump();
+    assert_eq!(
+        pair.reply_of(conn),
+        Some(Reply::deny(Reason::RecordingFailed))
+    );
+    assert!(pair.settled(id).is_empty());
+    assert!(pair.events.iter().any(|out| matches!(
+        out,
+        Out::Close(tauminus_app::guard_broker::core::Close::RecordingFailed)
+    )));
 }
 
 #[test]

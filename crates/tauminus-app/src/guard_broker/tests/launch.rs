@@ -504,6 +504,21 @@ async fn a_sealed_call_belongs_to_the_launch_project_and_runtime_session_after_t
     });
     peer.handshake(1).await;
     accept(&mut peer, &agent(7)).await;
+    let (
+        GuardBatch::RegisterScope {
+            session: recorded_session,
+            project,
+            ..
+        },
+        durable,
+    ) = events.recv().await.unwrap()
+    else {
+        panic!("expected verified mapping")
+    };
+    assert_eq!(recorded_session, "web/tmux:4242:1700000000/$7");
+    assert_eq!(project.as_deref(), Some("example"));
+    assert!(!task.is_finished());
+    durable.send(true).unwrap();
     task.await.unwrap().unwrap();
     peer.send(&serde_json::json!({"type":"call","id":1,"request":"00112233445566778899aabbccddeeff","revision":1,"agent":agent(7),"session":null,"cwd":"/work",
         "command":"echo guard-fixture","findings":[],"outcome":"allowed","reason":""}).to_string()).await;
@@ -513,6 +528,7 @@ async fn a_sealed_call_belongs_to_the_launch_project_and_runtime_session_after_t
     rig.guard.session_ended(&session(7));
     until(|| peer.terminated()).await;
     done.send(true).unwrap();
+    super::run::authorization(&mut events, true).await;
     assert_eq!(event.project.as_deref(), Some("example"));
     assert_eq!(
         event.session.as_deref(),
@@ -542,6 +558,17 @@ async fn replay_and_a_departing_agents_outstanding_denial_keep_their_own_session
             peer.handshake(1).await;
         }
         accept(&mut peer, &agent(n)).await;
+        let (
+            GuardBatch::RegisterScope {
+                agent: registered, ..
+            },
+            durable,
+        ) = events.recv().await.unwrap()
+        else {
+            panic!("expected registration")
+        };
+        assert_eq!(registered, agent(n));
+        durable.send(true).unwrap();
         launch.await.unwrap().unwrap();
     }
     let request = "0123456789abcdef0123456789abcdef";
@@ -570,6 +597,7 @@ async fn replay_and_a_departing_agents_outstanding_denial_keep_their_own_session
     );
     assert_eq!(departed.project.as_deref(), Some("first"));
     done.send(true).unwrap();
+    super::run::authorization(&mut events, true).await;
     assert_eq!(peer.recv().await["status"], "recorded");
     peer.send(&serde_json::json!({"type":"call-finished","id":1,"request":request,"revision":1,"agent":agent(1),"session":null,"outcome":"denied","reason":"agent-ended"}).to_string()).await;
     let (GuardBatch::Call(finalized), done) = events.recv().await.unwrap() else {

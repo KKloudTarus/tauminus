@@ -35,16 +35,42 @@ const HELPER: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const SESSION: &str = "10000000000000000000000000000001";
 const AGENT: &str = "20000000000000000000000000000002";
 const DELAYED: &str = "printf sealedfixturelate";
+const FAIL_AUTHORIZATION: &str = "printf sealedfixtureauthorization";
+const FAIL_CONFIRMATION: &str = "printf sealedfixtureconfirmation";
 
 struct PausedWriter {
     writer: SealedGuardAudit,
     entered: Notify,
     resume: Notify,
+    confirmation_id: std::sync::Mutex<Option<String>>,
+    confirmation_failed: Notify,
 }
 
 impl GuardAudit for PausedWriter {
     fn append(&self, batch: GuardBatch) -> BoxFuture<'_, Result<(), AuditError>> {
         Box::pin(async move {
+            if let GuardBatch::Call(event) = &batch {
+                if event.phase == GuardEventPhase::Authorization
+                    && event.command.as_deref() == Some(FAIL_AUTHORIZATION)
+                {
+                    return Err(AuditError::Failed);
+                }
+                if event.phase == GuardEventPhase::Proposal
+                    && event.command.as_deref() == Some(FAIL_CONFIRMATION)
+                {
+                    self.confirmation_id
+                        .lock()
+                        .unwrap()
+                        .clone_from(&event.call_id);
+                }
+                if event.phase == GuardEventPhase::Final
+                    && event.call_id.is_some()
+                    && *self.confirmation_id.lock().unwrap() == event.call_id
+                {
+                    self.confirmation_failed.notify_one();
+                    return Err(AuditError::Failed);
+                }
+            }
             if matches!(&batch, GuardBatch::Call(event) if event.phase == GuardEventPhase::Proposal && event.command.as_deref() == Some(DELAYED))
             {
                 self.entered.notify_one();
@@ -153,6 +179,20 @@ impl BrokerTransport for LocalHelper {
     }
 }
 
+fn fixture_broker(remote: &Arc<LocalHelper>, audit: Arc<dyn GuardAudit>) -> Arc<GuardBroker> {
+    GuardBroker::new(
+        GuardDeps {
+            audit,
+            transport: Arc::clone(remote) as _,
+            helper: Arc::clone(remote) as _,
+            policy: Arc::clone(remote) as _,
+            jitter: Arc::new(|| 0.5),
+            stable: Duration::from_secs(10),
+        },
+        0,
+    )
+}
+
 async fn registered(broker: &Arc<GuardBroker>, host: &HostId, incarnation: u64) -> LiveInfo {
     broker.start(host, incarnation);
     let live = timeout(Duration::from_secs(15), async {
@@ -173,11 +213,24 @@ async fn registered(broker: &Arc<GuardBroker>, host: &HostId, incarnation: u64) 
 }
 
 async fn hook(live: &LiveInfo, command: &str) -> std::process::Output {
-    let mut child = Command::new(HELPER)
+    hook_for(live, command, AGENT, Some(SESSION)).await
+}
+
+async fn hook_for(
+    live: &LiveInfo,
+    command: &str,
+    agent: &str,
+    token: Option<&str>,
+) -> std::process::Output {
+    let mut check = Command::new(HELPER);
+    check
         .args(["check", "--socket", &live.socket, "--spool", &live.spool])
         .env_clear()
-        .env("TAUMINUS_AGENT", AGENT)
-        .env("TAUMINUS_SESSION", SESSION)
+        .env("TAUMINUS_AGENT", agent);
+    if let Some(token) = token {
+        check.env("TAUMINUS_SESSION", token);
+    }
+    let mut child = check
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -232,18 +285,10 @@ async fn a_real_hook_waits_for_the_locked_vault_writer_and_denies_when_the_write
         writer: SealedGuardAudit::new(Arc::clone(&vault), Arc::clone(&store)),
         entered: Notify::new(),
         resume: Notify::new(),
+        confirmation_id: Default::default(),
+        confirmation_failed: Notify::new(),
     });
-    let broker = GuardBroker::new(
-        GuardDeps {
-            audit: audit.clone(),
-            transport: remote.clone(),
-            helper: remote.clone(),
-            policy: remote.clone(),
-            jitter: Arc::new(|| 0.5),
-            stable: Duration::from_secs(10),
-        },
-        0,
-    );
+    let broker = fixture_broker(&remote, audit.clone());
     let host = HostId::parse("fixture").unwrap();
     let live = registered(&broker, &host, 1).await;
     let denied = hook(&live, "printf first").await;
@@ -271,10 +316,29 @@ async fn a_real_hook_waits_for_the_locked_vault_writer_and_denies_when_the_write
             .contains("recording-failed")
     );
     audit.resume.notify_one();
+    let denied = hook(&live, FAIL_AUTHORIZATION).await;
+    assert_eq!(denied.status.code(), Some(2));
+    assert!(
+        String::from_utf8(denied.stderr)
+            .unwrap()
+            .contains("recording-failed")
+    );
     for command in ["printf sealedfixtureone", "printf sealedfixturetwo"] {
         let accepted = hook(&live, command).await;
         assert!(accepted.status.success(), "{:?}", accepted.stderr);
     }
+    let delivered = hook(&live, FAIL_CONFIRMATION).await;
+    assert!(delivered.status.success(), "{:?}", delivered.stderr);
+    timeout(
+        Duration::from_secs(10),
+        audit.confirmation_failed.notified(),
+    )
+    .await
+    .unwrap();
+    // The failed post-delivery write closes this run. A fresh driver must
+    // recover the hook's own durable receipt without resending the command.
+    broker.stop(&host, None);
+    broker.start(&host, 3);
     let locked = fs::read_dir(&dir).unwrap();
     for file in locked {
         let bytes = fs::read(file.unwrap().path()).unwrap();
@@ -293,7 +357,8 @@ async fn a_real_hook_waits_for_the_locked_vault_writer_and_denies_when_the_write
             let rows = store.read_session(&keys.secret, SESSION).unwrap();
             if rows.iter().any(|e| {
                 e.phase == GuardEventPhase::Final
-                    && e.command.as_deref() == Some("printf sealedfixturetwo")
+                    && e.command.as_deref() == Some(FAIL_CONFIRMATION)
+                    && e.decision == "allowed"
             }) {
                 break rows;
             }
@@ -314,15 +379,160 @@ async fn a_real_hook_waits_for_the_locked_vault_writer_and_denies_when_the_write
         && e.decision == "denied"
         && e.reason == "recording-failed"));
     assert!(same_call().all(|e| e.decision != "allowed"));
+    let authorization_failure = rows
+        .iter()
+        .find(|e| {
+            e.phase == GuardEventPhase::Proposal && e.command.as_deref() == Some(FAIL_AUTHORIZATION)
+        })
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|e| e.call_id == authorization_failure.call_id
+                && e.phase == GuardEventPhase::Final
+                && e.decision == "denied")
+    );
+    assert!(rows.iter().all(|e| e.call_id != authorization_failure.call_id || e.decision != "authorized-allow"));
+    let authorize = rows
+        .iter()
+        .position(|e| {
+            e.phase == GuardEventPhase::Authorization
+                && e.command.as_deref() == Some(FAIL_CONFIRMATION)
+        })
+        .unwrap();
+    let recovered = rows
+        .iter()
+        .position(|e| {
+            e.phase == GuardEventPhase::Final
+                && e.command.as_deref() == Some(FAIL_CONFIRMATION)
+                && e.decision == "allowed"
+        })
+        .unwrap();
+    assert!(authorize < recovered);
+    assert_eq!(rows[authorize].call_id, rows[recovered].call_id);
     assert_eq!(
         rows.iter()
             .filter(|r| r.phase == GuardEventPhase::Final && r.decision == "allowed")
             .filter_map(|r| r.command.as_deref())
             .collect::<Vec<_>>(),
-        ["printf sealedfixtureone", "printf sealedfixturetwo"]
+        [
+            "printf sealedfixtureone",
+            "printf sealedfixturetwo",
+            FAIL_CONFIRMATION
+        ]
     );
     assert!(
         rows.iter()
             .all(|e| e.host == "fixture" && e.agent.as_deref() == Some(AGENT))
     );
+}
+
+#[tokio::test]
+async fn an_offline_call_replays_into_its_project_before_reregistration() {
+    use tauminus_app::guard_broker::{LaunchGuard, LinkIncarnations};
+    use tauminus_app::ports::AgentStarted;
+    use tauminus_domain::agent_launch::LaunchToken;
+    use tauminus_domain::{HostRef, ProjectId, RuntimeId, RuntimeInstance, SessionKey};
+
+    struct Link;
+    impl LinkIncarnations for Link {
+        fn incarnation(&self, _: &HostId) -> Option<u64> {
+            Some(1)
+        }
+    }
+
+    let root = Path::new("/tmp").join(format!("tg-offline-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let remote = Arc::new(LocalHelper(root.clone()));
+    let open_vault = || {
+        Vault::new(
+            Arc::new(
+                FileVaultBackend::new(
+                    VaultFile::new(root.join("vault.json")),
+                    Arc::new(OsKeychain::new()),
+                )
+                .with_kdf(Kdf {
+                    memory_kib: 19 * 1024,
+                    iterations: 2,
+                    parallelism: 1,
+                }),
+            ),
+            DEFAULT_IDLE,
+        )
+    };
+    let password = || Secret::new("offline fixture".to_owned());
+    let vault = open_vault();
+    vault.create(password()).await.unwrap();
+    vault.recording_public_key().await.unwrap();
+    vault.lock().await;
+    let host = HostId::parse("fixture").unwrap();
+    let project = ProjectId::parse("project-one").unwrap();
+    let store_dir = root.join("audit");
+    let start = |vault: Arc<Vault>, store: Arc<FileGuardEventStore>| {
+        fixture_broker(&remote, Arc::new(SealedGuardAudit::new(vault, store)))
+    };
+    let live = {
+        let broker = start(vault, Arc::new(FileGuardEventStore::new(store_dir.clone())));
+        let launch = LaunchGuard::new(Arc::clone(&broker), Arc::new(Link), true);
+        let started = AgentStarted {
+            key: SessionKey::new(
+                HostRef::Saved(host.clone()),
+                RuntimeInstance::tmux(123, 234),
+                RuntimeId::parse("$7").unwrap(),
+            ),
+            agent: LaunchToken::parse(AGENT).unwrap(),
+            conversation: None,
+            pane: None,
+            witness: 0,
+            created_millis: 0,
+        };
+        launch
+            .start_guarded(&host, Some(&project), "fixture", async { Ok(started) })
+            .await
+            .unwrap();
+        let Availability::Live(live) = broker.availability(&host) else {
+            panic!("registration lost its broker")
+        };
+        broker.stop(&host, None);
+        live
+    };
+    timeout(Duration::from_secs(10), async {
+        while Path::new(&live.socket).exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let denied = hook_for(&live, "printf offline", AGENT, None).await;
+    assert_eq!(denied.status.code(), Some(2));
+    assert!(
+        String::from_utf8(denied.stderr)
+            .unwrap()
+            .contains("no-broker")
+    );
+    let vault = open_vault();
+    let store = Arc::new(FileGuardEventStore::new(store_dir));
+    let fresh = start(Arc::clone(&vault), Arc::clone(&store));
+    fresh.start(&host, 2);
+    vault.unlock(password()).await.unwrap();
+    let keys = vault.recording_keys().await.unwrap();
+    let history = timeout(Duration::from_secs(15), async {
+        loop {
+            let rows = store
+                .read_session(&keys.secret, "fixture/tmux:123:234/$7")
+                .unwrap();
+            if !rows.is_empty() {
+                return rows;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].phase, GuardEventPhase::Final);
+    assert_eq!(history[0].reason, "no-broker");
+    assert_eq!(history[0].project.as_deref(), Some("project-one"));
+    assert!(history[0].command.is_none());
+    assert!(history[0].command_sha256.is_some());
+    fresh.stop(&host, None);
 }

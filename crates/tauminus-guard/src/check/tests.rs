@@ -282,7 +282,7 @@ fn an_allow_verdict_allows_and_the_request_carries_the_call() {
     assert_eq!(agent, Key::new(AGENT).unwrap());
     assert_eq!(session, Key::new(SESSION));
     assert_eq!((cwd.as_str(), command.as_str()), ("/srv/app", "git status"));
-    assert!(setup.spooled().is_empty());
+    assert!(setup.spooled()[0].contains(crate::spool::ALLOW_RECEIVED));
 }
 
 #[test]
@@ -366,6 +366,7 @@ fn a_silent_broker_denies_at_the_total_deadline() {
     let start = Instant::now();
     let outcome = ask(
         &setup.args.socket,
+        &setup.args.spool,
         &request,
         start + CONNECT,
         start + Duration::from_millis(300),
