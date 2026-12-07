@@ -161,6 +161,33 @@ fn input(sym: Sym, core: &Core, shadow: &mut Shadow) -> In {
     }
 }
 
+/// An answer written to the broker: for a call held under the current
+/// policy, once, and named where the host asks for it.
+fn check_answer(
+    core: &Core,
+    shadow: &mut Shadow,
+    (id, revision, decision): (u64, u64, Choice),
+    path: &[Sym],
+) {
+    assert!(!shadow.closed, "answer after close {path:?}");
+    assert!(core.live(), "answer while not live {path:?}");
+    assert_eq!(
+        shadow.held.remove(&id),
+        Some(revision),
+        "answer for a call not held under that revision {path:?}"
+    );
+    assert_eq!(
+        revision,
+        core.revision(),
+        "answer under an old policy {path:?}"
+    );
+    // An Allow where the host asks for its name carries the name.
+    if shadow.name_required && decision == Choice::Allow {
+        assert_eq!(shadow.given.as_deref(), Some("n"), "unnamed Allow {path:?}");
+    }
+    assert!(shadow.answered.insert(id), "answered twice {path:?}");
+}
+
 fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path: &[Sym]) {
     let mut answers = 0;
     let mut replied_ok = 0;
@@ -199,23 +226,8 @@ fn check(core: &Core, shadow: &mut Shadow, outs: &[Out], was_closed: bool, path:
                 revision,
                 decision,
             }) => {
-                assert!(!was_closed && !shadow.closed, "answer after close {path:?}");
-                assert!(core.live(), "answer while not live {path:?}");
-                assert_eq!(
-                    shadow.held.remove(id),
-                    Some(*revision),
-                    "answer for a call not held under that revision {path:?}"
-                );
-                assert_eq!(
-                    *revision,
-                    core.revision(),
-                    "answer under an old policy {path:?}"
-                );
-                // An Allow where the host asks for its name carries the name.
-                if shadow.name_required && *decision == Choice::Allow {
-                    assert_eq!(shadow.given.as_deref(), Some("n"), "unnamed Allow {path:?}");
-                }
-                assert!(shadow.answered.insert(*id), "answered twice {path:?}");
+                assert!(!was_closed, "answer after close {path:?}");
+                check_answer(core, shadow, (*id, *revision, *decision), path);
                 answers += 1;
             }
             Out::Write(_) => assert!(!was_closed && !shadow.closed, "write after close {path:?}"),
