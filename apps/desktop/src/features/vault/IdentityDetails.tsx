@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useState } from "react";
-import type { IdentityView, HostView, SettingsSpec } from "@/ipc/index.ts";
+import type { IdentityView, SettingsSpec } from "@/ipc/index.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { authSettings, formFrom, withIdentity } from "@/features/hosts/add-host.ts";
+import type { indexAssignments } from "./assignments.ts";
 import { managerName } from "./references.ts";
 import { PublicKey, type KeyTools } from "./PublicKey.tsx";
 import type { VaultStore } from "./vault-store.ts";
@@ -15,25 +16,6 @@ export function keyType(identity: IdentityView) {
     identity.publicKey?.split(" ")[0] ??
     (identity.hasKey ? "SSH key" : identity.hasPassword ? "Password" : "Username")
   );
-}
-
-function assigned(host: HostView, tools: KeyTools): string | undefined {
-  if (host.settings.identity) return host.settings.identity;
-  const seen = new Set<string>();
-  let id = host.group;
-  while (id && !seen.has(id)) {
-    seen.add(id);
-    const group = tools.groups.find((candidate) => candidate.id === id);
-    if (group?.settings.identity) return group.settings.identity;
-    id = group?.parent ?? null;
-  }
-  return tools.shell.settings.connectionIdentity(host.id);
-}
-
-export function usedBy(identity: string, tools: KeyTools) {
-  return tools.hosts
-    .filter((host) => host.protocol !== "telnet" && assigned(host, tools) === identity)
-    .map((host) => host.label);
 }
 
 export function Fingerprint({ line, short = false }: { line: string | null; short?: boolean }) {
@@ -69,12 +51,14 @@ function validity(seconds: string): string {
 
 export function IdentityDetails({
   identity,
+  assignments,
   tools,
   store,
   onBack,
   onEdit,
 }: {
   identity: IdentityView;
+  assignments: ReturnType<typeof indexAssignments>;
   tools: KeyTools;
   store: VaultStore;
   onBack: () => void;
@@ -83,7 +67,7 @@ export function IdentityDetails({
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const names = usedBy(identity.id, tools);
+  const names = assignments.labelsByIdentity.get(identity.id) ?? [];
   const host = tools.host;
   const [reviewed, setReviewed] = useState<string>();
   const login: SettingsSpec =
@@ -193,7 +177,7 @@ export function IdentityDetails({
             className="btn"
             disabled={
               busy ||
-              (assigned(host, tools) === identity.id && !policyChanges) ||
+              (assignments.identityByHost.get(host.id) === identity.id && !policyChanges) ||
               reviewed === reviewKey
             }
             onClick={() => {

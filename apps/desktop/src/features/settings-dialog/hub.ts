@@ -72,6 +72,9 @@ export class SettingsHub {
   readonly #watches = new Set<Watch>();
   /** Told after every change of the App scope, its first read included. */
   readonly #appChanged = new Set<() => void>();
+  #appIdentity: string | undefined;
+  #identityLookup: (host: string) => string | undefined = () => undefined;
+  readonly #identityListeners = new Set<() => void>();
   readonly #connectionWatches = new Set<{
     host: string | null;
     last: string;
@@ -163,6 +166,7 @@ export class SettingsHub {
     }
     this.#overrides = next;
     this.#overridesRead = true;
+    this.#refreshIdentityLookup();
     this.#tellTerminals(undefined);
   }
 
@@ -195,12 +199,23 @@ export class SettingsHub {
     });
   }
 
-  /** Connections identity for a host without an identity on its host or group. */
-  connectionIdentity(host: string): string | undefined {
-    const value =
-      this.#overrides.get(host)?.get("connections.identity") ??
-      this.#views.find((item) => item.id === "connections.identity")?.value.text;
-    return typeof value === "string" && value ? value : undefined;
+  /** A stable lookup for all hosts until Connections identity settings change. */
+  getIdentityLookup = () => this.#identityLookup;
+
+  subscribeIdentities = (listener: () => void) => {
+    this.#identityListeners.add(listener);
+    return () => this.#identityListeners.delete(listener);
+  };
+
+  #refreshIdentityLookup(): void {
+    const app = this.#appIdentity;
+    const byHost = new Map<string, string>();
+    for (const [host, settings] of this.#overrides) {
+      const value = settings.get("connections.identity");
+      if (typeof value === "string") byHost.set(host, value);
+    }
+    this.#identityLookup = (host) => (byHost.get(host) ?? app) || undefined;
+    for (const listener of this.#identityListeners) listener();
   }
 
   /** Metadata-only invalidation for consumers of the effective next connection. */
@@ -246,6 +261,7 @@ export class SettingsHub {
    */
   take(views: readonly SettingView[], host?: string): void {
     if (host !== undefined) {
+      const previousIdentity = this.#overrides.get(host)?.get("connections.identity");
       this.#changedAt.set(host, ++this.#tick);
       this.#overrides.set(
         host,
@@ -255,10 +271,18 @@ export class SettingsHub {
             .map((v) => [v.id, settingFromSpec(v.value)] as const),
         ),
       );
+      if (this.#overrides.get(host)?.get("connections.identity") !== previousIdentity) {
+        this.#refreshIdentityLookup();
+      }
       this.#tellTerminals(host);
       return;
     }
     this.#views = views;
+    const identity = views.find((view) => view.id === "connections.identity")?.value.text;
+    if (this.#appIdentity !== identity) {
+      this.#appIdentity = identity;
+      this.#refreshIdentityLookup();
+    }
     this.#read = true;
     applyAppearance(this.#root, readAppearance(views), osPrefersReducedMotion());
     // Terminals re-read their colors from the root element's theme.

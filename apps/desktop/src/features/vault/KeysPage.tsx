@@ -6,6 +6,7 @@ import {
   type ReactNode,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -13,7 +14,8 @@ import {
 
 import type { AppShell } from "@/app/shell.ts";
 import { KnownHosts } from "./KnownHosts.tsx";
-import { IdentityDetails, usedBy, keyType, Fingerprint } from "./IdentityDetails.tsx";
+import { IdentityDetails, keyType, Fingerprint } from "./IdentityDetails.tsx";
+import { indexAssignments } from "./assignments.ts";
 import type { KeyTools } from "./PublicKey.tsx";
 import type {
   HostView,
@@ -268,6 +270,15 @@ function Unlocked({
 }) {
   const [edit, setEdit] = useState<"generate" | "import" | "edit">();
   const [selected, setSelected] = useState<string>();
+  const { hosts, groups, shell } = tools;
+  const connectionIdentity = useSyncExternalStore(
+    shell.settings.subscribeIdentities,
+    shell.settings.getIdentityLookup,
+  );
+  const assignments = useMemo(
+    () => indexAssignments(hosts, groups, connectionIdentity),
+    [hosts, groups, connectionIdentity],
+  );
   const identity = identities.find((item) => item.id === selected);
   const { status } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   if (edit)
@@ -286,6 +297,7 @@ function Unlocked({
     return (
       <IdentityDetails
         identity={identity}
+        assignments={assignments}
         tools={tools}
         store={store}
         onBack={() => setSelected(undefined)}
@@ -323,7 +335,7 @@ function Unlocked({
                     ]
                       .filter(Boolean)
                       .join(" \u00b7 ")}{" "}
-                    {"\u00b7"} {usedBy(item.id, tools).join(", ") || "Not used"}
+                    {"\u00b7"} {assignments.labelsByIdentity.get(item.id)?.join(", ") || "Not used"}
                   </small>
                 </span>
                 <code>
