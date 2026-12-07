@@ -91,6 +91,7 @@ export class ShellMarks {
  * completed command and a new primary prompt from continuation and redraw. */
 export class SnippetPromptMarks extends ShellMarks {
   #phase: "idle" | "running" | "ended" | "prompt" = "idle";
+  #origin633: "unknown" | "prompt" | "marked" | "unmarked" = "unknown";
   #revision = 0;
   // Once another shell may own the pane, its prompt marks cannot identify
   // the original shell. Only explicit recovery or a new session clears this.
@@ -98,7 +99,19 @@ export class SnippetPromptMarks extends ShellMarks {
 
   reset(): void {
     this.#ambiguous = false;
+    this.#origin633 = "unknown";
     this.submitted();
+  }
+
+  /** Capture at dispatch: the receiver may reply before the write is acknowledged. */
+  get original633Prompt(): boolean {
+    return this.#origin633 === "marked";
+  }
+
+  unmarkedSubmission(): void {
+    // An early reply may already have supplied another shell's first prompt.
+    if (this.original633Prompt) this.submitted();
+    this.#origin633 = "unmarked";
   }
 
   get revision(): number {
@@ -128,8 +141,15 @@ export class SnippetPromptMarks extends ShellMarks {
 
   handle633(data: string): void {
     if (!/^(?:[ABCFG]|D(?:;-?\d+)?)$/u.test(data)) return;
+    if (this.#origin633 === "unmarked") return;
     this.#revision += 1;
     if (this.#ambiguous) return;
+    if (!this.original633Prompt) {
+      if (data === "B" && this.#origin633 === "prompt") this.#origin633 = "marked";
+      else if (data === "C") this.#origin633 = "unmarked";
+      else this.#origin633 = data === "A" ? "prompt" : "unknown";
+      return;
+    }
     // Bash can open a nested shell with A/B alone. A second start or a
     // prompt before the running command ends cannot identify our shell.
     if (this.#phase === "running" && ["A", "B", "C", "D"].includes(data)) {

@@ -617,11 +617,13 @@ it("a clean production run asks for its host name, and declining writes no bytes
 const osc633 = (mark: string) => "\x1b]633;" + mark + "\x07";
 
 it.each([
-  ["Bash", ""],
-  ["zsh", osc633("D")],
-])(
-  "requires completion at the original prompt after a nested %s shell",
-  async (_shell, startupMark) => {
+  ["Bash", "", true],
+  ["zsh", osc633("D"), true],
+  ["Bash", "", false],
+  ["zsh", osc633("D"), false],
+] as const)(
+  "requires completion at the original prompt after a nested %s shell (startup %j, marked origin %s)",
+  async (_shell, startupMark, markedOrigin) => {
     const hosts = fakeHosts();
     const {
       hosts: [host],
@@ -664,8 +666,19 @@ it.each([
       expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "skipped" }));
       expect(writes).toEqual(["pwd\r"]);
     };
-    await show("\r\n" + osc633("A") + "$ " + osc633("B"));
     const primary = osc633("C") + osc633("D;0") + "\r\n" + osc633("A") + "$ " + osc633("B");
+    if (!markedOrigin) {
+      await show("\r\n$ ");
+      replyBeforeAck = () => show(startupMark + "\r\n" + osc633("A") + "$ " + osc633("B"));
+      await run("pwd");
+      replyBeforeAck = undefined;
+      await refused();
+      await show(primary);
+      await refused();
+      expect(confirm).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await show("\r\n" + osc633("A") + "$ " + osc633("B"));
     replyBeforeAck = () => show(primary);
     await run("pwd");
     replyBeforeAck = undefined;
@@ -713,6 +726,7 @@ it.each([
     expect(writes).toEqual(["pwd\r", "hostname\r"]);
 
     pane!.interrupt();
+    await show("\r\n" + osc633("A") + "$ " + osc633("B"));
     await run("date");
     await show(primary);
     expect(pane!.snippetLineUnknown).toBe(false);

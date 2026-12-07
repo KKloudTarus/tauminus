@@ -1720,9 +1720,14 @@ export class TerminalController {
    * Keys on their way to the shell, past the guard: a line sent leaves the
    * prompt until the shell marks another, for a shell that sends no C mark.
    */
-  #sent(data: string, promptRevision = this.#snippetMarks.revision): void {
+  #sent(
+    data: string,
+    promptRevision = this.#snippetMarks.revision,
+    original633Prompt = this.#snippetMarks.original633Prompt,
+  ): void {
     if (/[\r\n]/u.test(data)) {
       this.#marks.submitted();
+      if (!original633Prompt) this.#snippetMarks.unmarkedSubmission();
       // A fast shell may already have started or completed this command
       // before the native write acknowledgement reached the pane.
       if (promptRevision === this.#snippetMarks.revision) this.#snippetMarks.localInput();
@@ -1931,12 +1936,13 @@ export class TerminalController {
               )
                 return false;
               const promptRevision = this.#snippetMarks.revision;
+              const original633Prompt = this.#snippetMarks.original633Prompt;
               const sent = await admission.write(session, data);
               if (sent && this.#session === session && !this.#disposed) {
                 // Keys typed while the write waited describe the newer line.
                 if (this.#typingRevision === typingRevision) this.#noteTyping(data);
                 this.#checkFill();
-                this.#sent(data, promptRevision);
+                this.#sent(data, promptRevision, original633Prompt);
                 this.#recorder?.input(data);
               }
               return sent;
