@@ -424,6 +424,72 @@ it.each(["retry", "resume"] as const)(
   },
 );
 
+it.each(["Permissions", "Rename", "Delete", "New folder"])(
+  "discards a pending %s action when the remote session ends",
+  async (action) => {
+    const client = fakeFiles();
+    const open = client.open.bind(client);
+    let disconnected: (() => void) | undefined;
+    vi.spyOn(client, "open").mockImplementation((host, ask, closed) => {
+      disconnected = closed;
+      return open(host, ask, closed);
+    });
+    const list = client.list.bind(client);
+    vi.spyOn(client, "list").mockImplementation(async (session, path) => {
+      const listing = await list(session, path);
+      const config = {
+        name: "config",
+        kind: "file" as const,
+        mode: path.endsWith("/deploy") ? 0o644 : 0o600,
+        size: 8,
+        modified: null,
+      };
+      return { ...listing, entries: [...listing.entries, config] };
+    });
+    const mutate = vi.spyOn(client, "change");
+    const view = await render(
+      <SftpPage
+        client={client}
+        shell={shell}
+        target="db"
+        hosts={hosts}
+        links={new Map()}
+        compact={false}
+      />,
+    );
+    const pane = view.getByRole("region", { name: "Destination", exact: true });
+    const connect = pane.getByRole("button", { name: "Connect to browse" });
+    await connect.click();
+    await pane.getByRole("row").filter({ hasText: "deploy" }).dblClick();
+    await pane.getByRole("row").filter({ hasText: "config" }).click();
+    if (action === "New folder") {
+      await pane.getByRole("button", { name: action, exact: true }).click();
+      await pane.getByLabelText("New folder name").fill("output");
+    } else {
+      await pane.getByText("Row actions").click();
+      await pane.getByRole("group").getByRole("button", { name: action, exact: true }).click();
+    }
+    const form = pane.getByRole("form", {
+      name: action === "Permissions" ? "Change permissions" : "File action",
+    });
+    await expect.element(form).toBeVisible();
+    const octal = pane.getByLabelText("Octal permissions").query();
+    expect(octal instanceof HTMLInputElement ? octal.value : undefined).toBe(
+      action === "Permissions" ? "644" : undefined,
+    );
+    if (!disconnected) throw new Error("missing browse observer");
+    disconnected();
+    await connect.click();
+    await expect.element(pane.getByRole("row").filter({ hasText: "config" })).toBeVisible();
+    const submit = form.getByRole("button", {
+      name: action === "Delete" ? "Confirm delete" : "Apply",
+    });
+    if (submit.query()) await submit.click();
+    expect(mutate).not.toHaveBeenCalled();
+    await expect.element(form).not.toBeInTheDocument();
+  },
+);
+
 it("invalidates an idle standalone pane on transport closure without a refresh", async () => {
   const client = fakeFiles();
   const original = client.open.bind(client);

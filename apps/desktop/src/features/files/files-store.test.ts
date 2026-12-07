@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { fakeFiles } from "@/ipc/fake-files.ts";
+import { SessionCommandError } from "@/ipc/sessions.ts";
 import type { TransferAck, TransferView } from "@/ipc/index.ts";
 
 import { FilesStore, joinPath, modeText, parseMode, sorted } from "./files-store.ts";
@@ -15,6 +16,41 @@ async function opened(): Promise<FilesStore> {
 }
 
 describe("FilesStore", () => {
+  it("keeps the remote session usable when this computer has no home folder", async () => {
+    const client = fakeFiles();
+    vi.spyOn(client, "localHome").mockRejectedValue(new Error("no home folder"));
+    const close = vi.spyOn(client, "close");
+    const store = new FilesStore(client, "db", () => {});
+    try {
+      await store.open();
+      expect(store.getSnapshot()).toMatchObject({
+        status: "open",
+        remote: { path: "/home/ops" },
+        local: { error: "no home folder" },
+      });
+      expect(store.session).toBeDefined();
+    } finally {
+      store.close();
+    }
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("ignores a deferred vault unlock after the user leaves the pane", async () => {
+    const client = fakeFiles();
+    const open = vi
+      .spyOn(client, "open")
+      .mockRejectedValueOnce(
+        new SessionCommandError({ code: "vault_locked", message: "Vault locked" }),
+      );
+    const unlock = vi.fn<(retry: () => void) => void>();
+    const store = new FilesStore(client, "db", unlock);
+    await store.open();
+    expect(unlock).toHaveBeenCalledOnce();
+    store.close();
+    unlock.mock.calls[0]![0]();
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps simultaneous MFA retries independent, including withdrawal and closing", async () => {
     const client = fakeFiles({ tickMs: 10, steps: 2, failOnce: ["app.log", "notes.txt"] });
     const session = await client.open("db", async () => ({ kind: "cancel" }));

@@ -240,7 +240,7 @@ export function SftpPage({
       .find((status) => status?.kind === "failed");
     return (
       <FilePane
-        key={name + model.host}
+        key={JSON.stringify([name, model.host, model.location.session])}
         name={name}
         model={model}
         hosts={hosts}

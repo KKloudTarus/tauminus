@@ -11,6 +11,11 @@ import { sizeText } from "./transfer-text.ts";
 
 const columns = ["name", "size", "modified", "mode"] as const;
 type Column = (typeof columns)[number];
+type FileEdit = {
+  kind: "mkdir" | "chmod" | "rename" | "delete";
+  entry?: EntryView;
+  text: string;
+};
 const labels = { name: "Name", size: "Size", modified: "Modified", mode: "Permissions" };
 export function sortEntries(entries: readonly EntryView[], key: Column, asc: boolean) {
   return entries.toSorted(
@@ -62,11 +67,9 @@ export function FilePane({
   const [sort, setSort] = useState<{ key: Column; asc: boolean }>({ key: "name", asc: true });
   const rows = useMemo(() => sortEntries(side.entries, sort.key, sort.asc), [side.entries, sort]);
   const [typed, setTyped] = useState<string>();
-  const [edit, setEdit] = useState<{
-    kind: "mkdir" | "chmod" | "rename" | "delete";
-    entry?: EntryView;
-    text: string;
-  }>();
+  const [edit, setEdit] = useState<FileEdit & { directory: string }>();
+  const beginEdit = (action: FileEdit) => setEdit({ ...action, directory: side.path });
+  if (edit && edit.directory !== side.path) setEdit(undefined);
   const anchor = useRef<string | undefined>(undefined);
   const [active, setActive] = useState<string>();
   const grid = useRef<HTMLDivElement>(null);
@@ -134,7 +137,13 @@ export function FilePane({
     }
   };
   const submit = async () => {
-    if (!edit) return;
+    if (
+      !edit ||
+      store.session !== model.location.session ||
+      store.getSnapshot().status !== "open" ||
+      store.getSnapshot()[which].path !== edit.directory
+    )
+      return;
     const current = store.currentFolder(which);
     const item = edit.entry;
     let change: ChangeSpec;
@@ -165,7 +174,8 @@ export function FilePane({
           : { kind: "mkdir", path: joinPath(side.path, edit.text) };
     }
     try {
-      if (model.host && store.session !== undefined) await client.change(store.session, change);
+      if (model.host && model.location.session !== undefined)
+        await client.change(model.location.session, change);
       else if (!model.host) await client.localChange(change);
       else return;
       if (current()) {
@@ -365,7 +375,7 @@ export function FilePane({
             <button
               className="btn"
               type="button"
-              onClick={() => setEdit({ kind: "mkdir", text: "" })}
+              onClick={() => beginEdit({ kind: "mkdir", text: "" })}
             >
               New folder
             </button>
@@ -382,7 +392,7 @@ export function FilePane({
                   type="button"
                   disabled={one.mode === null || one.kind === "link"}
                   onClick={() =>
-                    setEdit({
+                    beginEdit({
                       kind: "chmod",
                       entry: one,
                       text: ((one.mode ?? 0) & 0o7777).toString(8),
@@ -393,13 +403,13 @@ export function FilePane({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setEdit({ kind: "rename", entry: one, text: one.name })}
+                  onClick={() => beginEdit({ kind: "rename", entry: one, text: one.name })}
                 >
                   Rename
                 </button>
                 <button
                   type="button"
-                  onClick={() => setEdit({ kind: "delete", entry: one, text: "" })}
+                  onClick={() => beginEdit({ kind: "delete", entry: one, text: "" })}
                 >
                   Delete
                 </button>

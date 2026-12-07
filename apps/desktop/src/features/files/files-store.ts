@@ -139,12 +139,22 @@ export class FilesStore {
   }
 
   async openLocal(): Promise<void> {
+    const version = ++this.#openVersion;
     this.#set({ ...this.#state, status: "open" });
+    await this.#loadLocalHome(version);
+    if (version === this.#openVersion) {
+      await this.refreshQueue().catch((error: unknown) => {
+        if (version === this.#openVersion) this.setPaneError("local", messageOf(error));
+      });
+    }
+  }
+
+  async #loadLocalHome(version: number): Promise<void> {
     try {
-      await this.goLocal(await this.#client.localHome());
-      await this.refreshQueue();
+      const path = await this.#client.localHome();
+      if (version === this.#openVersion) await this.goLocal(path);
     } catch (error) {
-      this.setPaneError("local", messageOf(error));
+      if (version === this.#openVersion) this.setPaneError("local", messageOf(error));
     }
   }
 
@@ -183,32 +193,34 @@ export class FilesStore {
     const version = ++this.#openVersion;
     this.#set({ ...this.#state, status: "opening", error: undefined });
     try {
-      const [handle, home] = await Promise.all([
-        this.#client.open(
-          this.#host,
-          (prompt, withdrawn) => this.#ask(prompt, withdrawn),
-          () => {
-            if (this.#openVersion === version) this.#disconnected("The SFTP connection closed");
-          },
-        ),
-        this.#client.localHome(),
-      ]);
+      const handle = await this.#client.open(
+        this.#host,
+        (prompt, withdrawn) =>
+          version === this.#openVersion ? this.#ask(prompt, withdrawn) : Promise.resolve(CANCEL),
+        () => {
+          if (this.#openVersion === version) this.#disconnected("The SFTP connection closed");
+        },
+      );
       if (version !== this.#openVersion || this.#state.status === "closed") {
         await this.#client.close(handle.id);
         return;
       }
       this.#session = handle.id;
       this.#set({ ...this.#state, status: "open" });
-      await Promise.all([this.goLocal(home), this.goRemote(handle.home)]);
+      await Promise.all([this.#loadLocalHome(version), this.goRemote(handle.home)]);
       if (version !== this.#openVersion) return;
       // The queue lives in the backend: show what an earlier view left in it,
       // and keep reading while any of it runs.
       this.#watch();
-      await this.#readTransfers();
+      await this.#readTransfers().catch((error: unknown) => {
+        if (version === this.#openVersion) this.#set({ ...this.#state, error: messageOf(error) });
+      });
     } catch (error) {
       if (version !== this.#openVersion) return;
       if (error instanceof SessionCommandError && error.code === "vault_locked") {
-        this.#unlock(() => void this.open());
+        this.#unlock(() => {
+          if (version === this.#openVersion) void this.open();
+        });
       }
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
     }
