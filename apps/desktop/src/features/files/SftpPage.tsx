@@ -68,6 +68,24 @@ function useLocation(
 }
 export type PaneModel = ReturnType<typeof useLocation>;
 
+function useReplaceConfirmation() {
+  const [target, setTarget] = useState<string>();
+  const pending = useRef<((allow: boolean) => void) | undefined>(undefined);
+  useEffect(() => () => pending.current?.(false), []);
+
+  const request = (location: string) =>
+    new Promise<boolean>((resolve) => {
+      pending.current = resolve;
+      setTarget(location);
+    });
+  const answer = (allow: boolean) => {
+    pending.current?.(allow);
+    pending.current = undefined;
+    setTarget(undefined);
+  };
+  return { target, request, answer };
+}
+
 export function SftpPage({
   client,
   shell,
@@ -100,14 +118,11 @@ export function SftpPage({
     shell.settings?.fileSettings.destination,
   );
   const [step, setStep] = useState<PaneName>("Source");
-  const [confirmTarget, setConfirmTarget] = useState<string>();
-  const pendingReplace = useRef<((allow: boolean) => void) | undefined>(undefined);
-  useEffect(() => () => pendingReplace.current?.(false), []);
-  const answerReplace = (allow: boolean) => {
-    pendingReplace.current?.(allow);
-    pendingReplace.current = undefined;
-    setConfirmTarget(undefined);
-  };
+  const {
+    target: confirmTarget,
+    request: askReplace,
+    answer: answerReplace,
+  } = useReplaceConfirmation();
   const [replace, setReplace] = useState(false);
   const registry = copyRegistry(client);
   const { groups, errors, working } = useSyncExternalStore(
@@ -153,10 +168,7 @@ export function SftpPage({
       }
       if (mayReplace && replace && shell.settings?.fileSettings.confirmDuplicate !== false) {
         const label = hosts.find((host) => host.id === to.host)?.label ?? "This computer";
-        const allowed = await new Promise<boolean>((resolve) => {
-          pendingReplace.current = resolve;
-          setConfirmTarget(label + " · " + to.side.path);
-        });
+        const allowed = await askReplace(label + " · " + to.side.path);
         if (!allowed || !current()) return;
       }
       await run(to.location, ids, () => {
