@@ -136,9 +136,9 @@ export function resumeLostPane(shell: AppShell, pane: PaneId): void {
   const check = () => {
     const state = terminal.getStatus();
     // An opened PTY can still be about to reject the reference. Once the
-    // agent presents an evidenced prompt/turn or the person uses the pane,
+    // agent presents an evidenced prompt or turn,
     // its eventual exit belongs to that conversation. Keep the transcript.
-    if (terminal.agentReady || terminal.used) {
+    if (terminal.agentReady) {
       stop();
       return;
     }

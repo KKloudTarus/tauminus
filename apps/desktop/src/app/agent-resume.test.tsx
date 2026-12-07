@@ -43,6 +43,7 @@ async function restored({
   transient = false,
   retained = true,
   earlyExit = false,
+  launchGate,
   plainRemote,
   id: conversationId = ID,
 }: {
@@ -52,6 +53,7 @@ async function restored({
   transient?: boolean;
   retained?: boolean;
   earlyExit?: boolean;
+  launchGate?: Promise<void>;
   plainRemote?: "plainAgent" | "plainAgentExited";
   id?: string;
 } = {}) {
@@ -68,6 +70,7 @@ async function restored({
   let finishAgent: ((code: number) => void) | undefined;
   const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
     if (spec.kind === "plain-agent") finishAgent = (code) => events.onExit(code, false);
+    if (spec.kind === "plain-agent" && launchGate) await launchGate;
     if (reject && spec.kind === "plain-agent") {
       throw new SessionCommandError({ code: "not_found", message: MISSING_CLI });
     }
@@ -284,14 +287,12 @@ it.each(["typed input", "agent prompt"] as const)(
     await resume.click();
     await vi.waitFor(() => expect(terminal().getStatus().kind).toBe("running"));
     const original = terminal();
+    const spec = original.spec;
+    if (spec.kind !== "plain-agent" || !spec.key) throw new Error("Expected the resumed agent key");
+    fakeAgents.report(spec.key, { source: "screen", activity: "idle" });
     if (ready === "typed input") {
       original.terminal.input("echo retained-transcript\r", true);
       await vi.waitUntil(() => screenText().includes("retained-transcript"));
-    } else {
-      const spec = original.spec;
-      if (spec.kind !== "plain-agent" || !spec.key)
-        throw new Error("Expected the resumed agent key");
-      fakeAgents.report(spec.key, { source: "screen", activity: "idle" });
     }
     const beforeExit = screenText();
     exitAgent(23);
@@ -307,8 +308,16 @@ it.each(["typed input", "agent prompt"] as const)(
 );
 
 it("shows the rejected launch reason in a usable plain shell in the same remote project", async () => {
-  const { resume, opened, host, project, tab } = await restored({ reject: true });
+  let release!: () => void;
+  const launchGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { resume, opened, host, project, tab } = await restored({ reject: true, launchGate });
   await resume.click();
+  await vi.waitFor(() => expect(opened()).toEqual(["runtime", "plain-agent"]));
+  expect(terminal().getStatus().kind).toBe("starting");
+  terminal().terminal.input("typed-before-start\r", true);
+  release();
   await vi.waitFor(() =>
     expect(terminal().spec).toMatchObject({
       kind: "host",
@@ -319,6 +328,7 @@ it("shows the rejected launch reason in a usable plain shell in the same remote 
   );
   await vi.waitFor(() => expect(terminal().getStatus().kind).toBe("running"));
   await vi.waitFor(() => expect(screenText()).toContain(MISSING_CLI));
+  expect(screenText()).not.toContain("typed-before-start");
   terminal().terminal.input("echo fallback-usable\r", true);
   await vi.waitFor(() => expect(screenText()).toMatch(/(?:^|\n)fallback-usable(?:\n|$)/u));
   expect(opened()).toEqual(["runtime", "plain-agent", "host"]);
