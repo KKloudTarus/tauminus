@@ -2579,7 +2579,7 @@ async fn host_metadata_merges_independent_edits_and_propagates_clears() {
     a.sync().await;
     b.sync().await;
     let h = b.host("h1").await.unwrap();
-    assert!(h.notes.is_empty());
+    assert_eq!(h.notes, "");
     assert!(!h.favourite);
     let base = b
         .remote

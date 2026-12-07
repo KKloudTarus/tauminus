@@ -753,11 +753,10 @@ fn put_host(inventory: &mut Inventory, mut host: Host, keep: Keep<'_>) -> Result
             host.startup.clone_from(&stored.startup);
         }
     }
-    host.notes = keep
-        .notes
+    keep.notes
         .or_else(|| stored.map(|h| h.notes.as_str()))
         .unwrap_or_default()
-        .to_owned();
+        .clone_into(&mut host.notes);
     host.favourite = keep
         .favourite
         .or_else(|| stored.map(|h| h.favourite))
