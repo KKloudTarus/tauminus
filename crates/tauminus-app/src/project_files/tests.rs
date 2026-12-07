@@ -460,6 +460,14 @@ impl ProjectFs for FakeFs {
     }
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
+        self.mkdir_with_mode(path, 0o755)
+    }
+
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        path: &'a str,
+        mode: u32,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let mut guard = state.lock().unwrap();
@@ -468,7 +476,7 @@ impl ProjectFs for FakeFs {
             }
             guard
                 .entries
-                .insert(path.to_owned(), (EntryKind::Dir, Vec::new(), Some(0o755)));
+                .insert(path.to_owned(), (EntryKind::Dir, Vec::new(), Some(mode)));
             guard.connection.finish_mutation();
             Ok(())
         })
@@ -640,6 +648,61 @@ fn scope() -> ProjectScope {
         host: HostRef::Local,
         root: HostPath::parse(OsFamily::Posix, "/srv/project").unwrap(),
     }
+}
+
+#[tokio::test]
+async fn agent_upload_reports_a_private_sanitized_destination_in_the_transfer_queue() {
+    use crate::fakes::FakeConnector;
+    use crate::{Connections, Files, TransferStatus};
+    use std::io::Write as _;
+    let (fs, state) = FakeFs::new();
+    let project = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    let queue = Files::new(Arc::new(Connections::new(Arc::new(
+        FakeConnector::default(),
+    ))));
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(b"fixture").unwrap();
+    let (id, path) = queue
+        .upload_for_agent(&project, &scope(), source, "flight plan!.txt", "/tmp")
+        .await
+        .unwrap();
+    let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let row = queue.transfers().into_iter().find(|r| r.id == id).unwrap();
+            if !matches!(
+                row.status,
+                TransferStatus::Queued | TransferStatus::Transferring
+            ) {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(row.status, TransferStatus::Completed, "{:?}", row.cause);
+    assert_eq!(row.destination, path);
+    assert_eq!(row.source, "flight_plan_.txt");
+    assert!(path.starts_with("/tmp/tauminus-agent-"));
+    assert!(path.ends_with("/flight_plan_.txt"));
+    let (parent, _) = path.rsplit_once('/').unwrap();
+    {
+        let storage = state.lock().unwrap();
+        assert_eq!(storage.entries[parent].2, Some(0o700));
+        assert_eq!(
+            storage.entries[&path],
+            (EntryKind::File, b"fixture".to_vec(), Some(0o600))
+        );
+    }
+    let large = tempfile::tempfile().unwrap();
+    large.set_len(100 * 1024 * 1024 + 1).unwrap();
+    assert!(
+        queue
+            .upload_for_agent(&project, &scope(), large, "large.txt", "/tmp")
+            .await
+            .is_err()
+    );
+    assert_eq!(queue.transfers().len(), 1);
 }
 
 struct GitMetadata {

@@ -6,6 +6,9 @@ import "./inspector.css";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { AppShell } from "@/app/shell.ts";
+import { Root } from "@/app/Root.tsx";
+import { fakeFiles } from "@/ipc/fake-files.ts";
+import type { FilesClient, TransferView } from "@/ipc/files.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
@@ -52,7 +55,7 @@ interface AgentHarness {
   }): { tabId: string; paneId: string; getKey: () => AgentKeyView };
 }
 
-function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
+function createHarness(options?: { guardedHost?: boolean; files?: FilesClient }): AgentHarness {
   const agents = new FakeAgents();
   const diffNotes = fakeDiffNotes();
   const git = new FakeGitClient();
@@ -143,6 +146,7 @@ function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
     gateInput: () => agents.gateInput(),
     gateUserSend: (session) => agents.gateUserSend(session),
     diffNotes,
+    ...(options?.files ? { files: options.files } : {}),
     hosts,
     projects,
     vault: fakeVault(),
@@ -298,6 +302,78 @@ const SAMPLE_HUNKS: Record<string, GitDiffHunkView[]> = {
 };
 
 describe("GitDiffTab diff line notes", () => {
+  it("pastes the relative path and the reported upload destination into only the selected agent", async () => {
+    const files = fakeFiles();
+    const remote = "/tmp/tauminus-agent-fixture/flight_plan.txt";
+    const row: TransferView = {
+      id: 42,
+      session: 0,
+      direction: "upload",
+      name: "flight_plan.txt",
+      source: "flight_plan.txt",
+      destination: remote,
+      done: 7,
+      total: 7,
+      resumedFrom: 0,
+      status: { kind: "failed", reason: "Disk full" },
+      note: null,
+      stopping: false,
+      resume: null,
+      speed: null,
+      secondsLeft: null,
+      leftover: null,
+      cleaning: false,
+      revision: 1,
+    };
+    const pick = vi.fn<NonNullable<FilesClient["uploadForAgent"]>>(async () => [42, remote]);
+    files.uploadForAgent = pick;
+    files.transfers = vi.fn<FilesClient["transfers"]>(async () => [row]);
+    const harness = createHarness({ files });
+    const { shell, projects, writesBySession } = harness;
+    const { added } = await projects.add({
+      host: null,
+      path: "/home/me/app",
+      name: "app",
+      origin: "manual",
+    });
+    await shell.projects.load();
+    const agent = harness.openAgent({
+      hostId: null,
+      hostLabel: "This computer",
+      projectId: added.id,
+      label: "Claude Code",
+    });
+    const controller = shell.workspace.terminal(agent.paneId)!;
+    const view = await render(<Root shell={shell} />);
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+    const writes = () => writesBySession.get(controller.sessionId!);
+    shell.showAgentPath(added.id, "src/main.rs");
+    const send = view.getByRole("dialog", { name: "Send path to agent" });
+    await expect.element(send.getByText("src/main.rs")).toBeVisible();
+    await send.getByRole("button", { name: "Send to agent" }).click();
+    await vi.waitFor(() => expect(writes()).toEqual(["\u001b[200~src/main.rs\u001b[201~"]));
+    const [target] = shell.projectAgentTargets(added.id);
+    shell.showAgentUpload(added.id, target!);
+    const dialog = view.getByRole("dialog", { name: "Upload file for agent" });
+    await dialog.getByRole("button", { name: "Choose file" }).click();
+    await expect.element(dialog.getByRole("alert")).toHaveTextContent("Disk full");
+    expect(writes()).toHaveLength(1);
+    row.status = { kind: "completed" };
+    await dialog.getByRole("button", { name: "Choose file" }).click();
+    await expect.element(dialog.getByText(remote)).toBeVisible();
+    await dialog.getByRole("button", { name: "Paste path" }).click();
+    await vi.waitFor(() =>
+      expect(writes()).toEqual([
+        "\u001b[200~src/main.rs\u001b[201~",
+        "\u001b[200~" + remote + "\u001b[201~",
+      ]),
+    );
+    expect(pick).toHaveBeenCalledWith(added.id, null);
+    const replacement = { ...target!, sessionId: target!.sessionId! + 1 };
+    expect((await shell.sendAgentContext(added.id, replacement, "src/main.rs")).ok).toBe(false);
+    expect(writes()).toHaveLength(2);
+  });
+
   it("sends a note to the project agent in one paste with path and line and no trailing newline (AC #1, AC #6)", async () => {
     const harness = createHarness();
     const added = await harness.projects.add({
@@ -767,6 +843,7 @@ describe("GitDiffTab diff line notes", () => {
   it("supports adding a multi-line range note from a diff selection", async () => {
     const harness = createHarness();
     mockPatch(harness.git, SAMPLE_HUNKS);
+    const sendSelection = vi.fn<(payload: string) => void>();
 
     const view = await render(
       <div style={{ width: 680, height: 500 }}>
@@ -775,6 +852,7 @@ describe("GitDiffTab diff line notes", () => {
           project="proj-range"
           path="src/auth.ts"
           diffNotes={harness.diffNotes}
+          sendSelection={sendSelection}
         />
       </div>,
     );
@@ -800,6 +878,10 @@ describe("GitDiffTab diff line notes", () => {
     document.dispatchEvent(new Event("selectionchange"));
 
     await expect.element(view.getByRole("button", { name: "Add note" })).toBeVisible();
+    await view.getByRole("button", { name: "Send to agent" }).click();
+    expect(sendSelection).toHaveBeenCalledWith(
+      "src/auth.ts\n> L10:   if (!token) return false;\n> L11:   return checkSignature(token);",
+    );
     await view.getByRole("button", { name: "Add note" }).click();
     await expect.element(view.getByText("src/auth.ts:L10-L11")).toBeVisible();
 

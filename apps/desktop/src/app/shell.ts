@@ -16,6 +16,7 @@ import {
   applyAgentEvent,
   tauriAgents,
   type AgentInputGateView,
+  type AgentInputConfirmationView,
   type AgentRowView,
   type AgentKeyView,
   type AgentsClient,
@@ -303,6 +304,15 @@ interface ShellState {
   maximized: string | undefined;
   /** The tab whose Session info shows. */
   sessionInfo: string | undefined;
+  agentContext?:
+    | {
+        project: string;
+        title: string;
+        payload: string;
+        targets: readonly ProjectAgentTarget[];
+        upload?: { host: string | null; root: string };
+      }
+    | undefined;
   /**
    * The key bindings in effect: the defaults with the overrides saved in
    * the settings store. A new object after each change, so a view that
@@ -3448,6 +3458,62 @@ export class AppShell {
     if (tabId === undefined) this.focusActivePane();
   }
 
+  showAgentContext(project: string, title: string, payload: string): void {
+    const targets = this.projectAgentTargets(project);
+    this.#set({ ...this.#state, agentContext: { project, title, payload, targets } });
+  }
+
+  showAgentPath(project: string, path: string): void {
+    if (/\p{Cc}/u.test(path)) {
+      this.toast("The path contains control characters and cannot be pasted into the agent.");
+      return;
+    }
+    this.showAgentContext(project, "Send path to agent", path);
+  }
+
+  closeAgentContext(): void {
+    this.#set({ ...this.#state, agentContext: undefined });
+  }
+
+  showAgentUpload(project: string, target: ProjectAgentTarget): void {
+    const place = this.#resolveTargetProject(project);
+    if (!place?.path || target.sessionId === undefined) {
+      this.toast("Open an agent in a saved project first.");
+      return;
+    }
+    this.#set({
+      ...this.#state,
+      agentContext: {
+        project,
+        title: "Upload file for agent",
+        payload: "",
+        targets: [target],
+        upload: { host: place.host, root: place.path },
+      },
+    });
+  }
+
+  async sendAgentContext(
+    project: string,
+    target: ProjectAgentTarget,
+    payload: string,
+    confirmed?: AgentInputConfirmationView,
+  ): Promise<UserSendOutcome> {
+    if (
+      target.sessionId === undefined ||
+      this.workspace.terminal(target.paneId)?.sessionId !== target.sessionId
+    ) {
+      return Promise.resolve({ ok: false, reason: "The selected agent session changed." });
+    }
+    const outcome = await this.sendDiffNotes(project, target.paneId, payload, [], confirmed);
+    if (!outcome.ok && !confirmed && outcome.reason === "the agent is waiting for your input") {
+      const offer = await (await this.agents()).gateInput(target.sessionId, null);
+      if (offer.kind === "skipped" && offer.confirmation)
+        return { ...outcome, confirmation: offer.confirmation };
+    }
+    return outcome;
+  }
+
   /**
    * Opens a terminal tab in a project: a shell of This computer in its
    * folder, or a connection to its saved host. `shell`, a path
@@ -4366,6 +4432,7 @@ export class AppShell {
     targetPaneId: string,
     payload: string,
     sentNotes?: readonly DiffNoteVersionSpec[],
+    confirmed?: AgentInputConfirmationView,
   ): Promise<UserSendOutcome> {
     if (payload.length === 0) {
       return { ok: false, reason: "No notes to send" };
@@ -4422,13 +4489,17 @@ export class AppShell {
     const guards: AgentInputGuardView[] = [{ session, epoch: controller.inputEpoch, seen: null }];
     const outcome = await this.automaticInput.sendUser(
       controller,
-      (sessionId) => this.#gateUserSend(sessionId),
+      (sessionId) =>
+        confirmed
+          ? this.agents().then((agents) => agents.gateInput(sessionId, confirmed))
+          : this.#gateUserSend(sessionId),
       () => {
         const pasted = defusePaste(asPaste(cleanPayload, true));
         controller.type(pasted, { paste: true, pasteConfirmed: true });
       },
       () => (controller.sessionId === session ? verifyTarget() : "Session unavailable"),
       guards,
+      confirmed,
     );
     if (outcome.ok && this.diffNotes && notesToConsume.length > 0) {
       try {

@@ -380,7 +380,7 @@ export const commands = {
 	/**  Checks a live agent before a user-requested send. */
 	agentGateUserSend: (session: SessionHandle) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session })),
 	/**  Writes an explicit send only while the target and pane guards still hold. */
-	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards })),
+	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[], confirmed: AgentInputConfirmationView | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards, confirmed })),
 	/**
 	 *  The pane of `session` left or joined a broadcast, or its sign-in state
 	 *  changed: an automatic write the view decided before `epoch` is refused
@@ -975,6 +975,7 @@ export const commands = {
 	 *  is never overwritten, including when two jobs select the same name.
 	 */
 	inspectorDownload: (projectId: string, scope: InspectorReadScope, path: string) => typedError<number | null, CommandError>(__TAURI_INVOKE("inspector_download", { projectId, scope, path })),
+	agentUploadFile: (projectId: string, host: string | null) => typedError<[number, string] | null, CommandError>(__TAURI_INVOKE("agent_upload_file", { projectId, host })),
 	/**  Prepares the fixed, read-only pager helper for the currently selected project. */
 	inspectorPreparePager: (projectId: string, scope: InspectorReadScope) => typedError<string | null, CommandError>(__TAURI_INVOKE("inspector_prepare_pager", { projectId, scope })),
 	inspectorGitStatus: (projectId: string) => typedError<InspectorGitView, CommandError>(__TAURI_INVOKE("inspector_git_status", { projectId })),

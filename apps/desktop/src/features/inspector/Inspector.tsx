@@ -543,6 +543,10 @@ function TreePane({
     "sep",
     { label: "Copy relative path", run: () => shell.copyText(row.path) },
     {
+      label: "Send path to agent",
+      run: () => shell.showAgentPath(projectId, row.path),
+    },
+    {
       label: "Copy absolute path",
       run: () =>
         shell.copyText(

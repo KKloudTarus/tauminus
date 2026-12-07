@@ -18,6 +18,10 @@ export interface DiffNoteAnchor {
   readonly quoted: string;
 }
 
+export interface DiffSelection extends DiffNoteAnchor {
+  readonly context: string;
+}
+
 function cleanQuotedLine(text: string): string {
   return text.replaceAll("\r\n", "\n").replaceAll("\r", "");
 }
@@ -162,7 +166,7 @@ export async function mountDiff(
   signal: AbortSignal,
   options?: {
     readonly onAddNote?: ((anchor: DiffNoteAnchor) => void) | undefined;
-    readonly onSelectRange?: ((anchor: DiffNoteAnchor | null) => void) | undefined;
+    readonly onSelectRange?: ((anchor: DiffSelection | null) => void) | undefined;
   },
 ) {
   const { languageExtension } = await import("@/features/editor/codemirror.ts");
@@ -376,7 +380,7 @@ export async function mountDiff(
     },
     { capture: true, signal },
   );
-  function selectedNoteRange(range: Range): DiffNoteAnchor | null {
+  function selectedNoteRange(range: Range): DiffSelection | null {
     if (!hunks.length || !range.intersectsNode(parent)) return null;
     const from = endpoint(range.startContainer, range.startOffset);
     const rawTo = endpoint(range.endContainer, range.endOffset);
@@ -428,6 +432,14 @@ export async function mountDiff(
       startLine: Math.min(...linesOnSide),
       endLine: Math.max(...linesOnSide),
       quoted: collected.map((line) => cleanQuotedLine(line.text)).join("\n"),
+      context: [
+        path,
+        ...collected.map((line) => {
+          const old = side === "old" || line.newLine === null;
+          const number = old ? line.oldLine : line.newLine;
+          return `> ${old ? "old " : ""}L${String(number)}: ${cleanQuotedLine(line.text)}`;
+        }),
+      ].join("\n"),
     };
   }
 

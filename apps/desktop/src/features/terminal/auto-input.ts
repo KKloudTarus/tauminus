@@ -28,7 +28,11 @@ export type InputDecision<Key> =
 
 export type UserSendOutcome =
   | { readonly ok: true; readonly cleanupError?: string }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly confirmation?: AgentInputConfirmationView;
+    };
 
 export interface SendReport {
   outcome: "skipped" | "sent";
@@ -313,6 +317,7 @@ export class AutomaticInput {
     deliver: () => void,
     valid: () => string | undefined = () => undefined,
     guards: readonly AgentInputGuardView[] = [],
+    confirmed?: AgentInputConfirmationView,
   ): Promise<UserSendOutcome> {
     const session = controller.sessionId;
     const epoch = this.#epochs.get(controller);
@@ -366,8 +371,11 @@ export class AutomaticInput {
               }
               let verdict: AgentInputGateView;
               try {
+                const pending = confirmed
+                  ? stream.writeUserSend(data, guards, confirmed)
+                  : stream.writeUserSend(data, guards);
                 // oxlint-disable-next-line no-await-in-loop -- a retry follows a busy answer
-                verdict = await stream.writeUserSend(data, guards);
+                verdict = await pending;
               } catch (error) {
                 failureReason =
                   error instanceof Error ? error.message : "Automatic write could not be verified";

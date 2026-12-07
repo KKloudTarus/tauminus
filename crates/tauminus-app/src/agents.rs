@@ -517,6 +517,7 @@ pub struct InputRefused {
 enum GateMode<'a> {
     Automatic(Option<&'a InputConfirmation>),
     UserSend,
+    ConfirmedUserSend(&'a InputConfirmation),
 }
 
 /// What to start: an agent CLI on a host, for a project.
@@ -2287,6 +2288,20 @@ impl AgentSessions {
         self.write_gated(id, text, GateMode::UserSend, guards).await
     }
 
+    /// Send context after the user confirms this exact Needs input prompt.
+    /// Admission rechecks its ticket at the transport, and success waits for
+    /// the receiving transport to acknowledge the whole paste.
+    pub async fn write_confirmed_user_send(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        confirmed: &InputConfirmation,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        self.write_gated(id, text, GateMode::ConfirmedUserSend(confirmed), guards)
+            .await
+    }
+
     async fn write_gated(
         self: &Arc<Self>,
         id: SessionId,
@@ -2306,7 +2321,7 @@ impl AgentSessions {
         let nonblocking = text.contains(char::from(3));
         let admitted = Instant::now();
         let (reply, written) = tokio::sync::oneshot::channel();
-        let (complete, completed) = if matches!(mode, GateMode::UserSend) {
+        let (complete, completed) = if !matches!(mode, GateMode::Automatic(_)) {
             let (reply, completed) = tokio::sync::oneshot::channel();
             let complete: crate::ports::ReportComplete = Box::new(move |sent| {
                 let _ = reply.send(sent);
@@ -2350,6 +2365,10 @@ impl AgentSessions {
                     GateMode::Automatic(None),
                 ),
                 GateMode::UserSend => (None, GateMode::UserSend),
+                GateMode::ConfirmedUserSend(_) => (
+                    book.prompt_tickets.get(&id).cloned(),
+                    GateMode::Automatic(None),
+                ),
             };
             let agents = Arc::downgrade(self);
             let decide = answer.clone();
@@ -2446,7 +2465,8 @@ impl AgentSessions {
             && self.sessions.meta(id).is_ok()
             && book.records.get(&ticket.offer.key).is_some_and(|record| {
                 let state = record.state;
-                agent_gate::check(&state) == Err(Refusal::NeedsInput)
+                !state.is_stale()
+                    && agent_gate::check(&state) == Err(Refusal::NeedsInput)
                     && ticket.revision == state.prompt_revision()
                     && ticket.changed_at == state.changed_at()
                     && ticket.kind == state.input_kind()
@@ -2477,6 +2497,7 @@ impl AgentSessions {
         let confirmed = match mode {
             GateMode::Automatic(confirmed) => confirmed,
             GateMode::UserSend => None,
+            GateMode::ConfirmedUserSend(confirmed) => Some(confirmed),
         };
         let key = book.current_stream_key(id);
         let Some(key) = key else {

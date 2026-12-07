@@ -1782,17 +1782,27 @@ pub(crate) async fn agent_write_user_send(
     session: SessionHandle,
     data: String,
     guards: Vec<AgentInputGuardSpec>,
+    confirmed: Option<AgentInputConfirmationView>,
 ) -> Result<AgentInputGateView, CommandError> {
+    let confirmed = input_confirmation(confirmed)?;
     let guards = guards
         .into_iter()
         .map(TryInto::try_into)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(input_verdict(
-        agents
-            .sessions
-            .write_user_send(session.into(), data, guards)
-            .await?,
-    ))
+    Ok(input_verdict(match confirmed.as_ref() {
+        Some(ticket) => {
+            agents
+                .sessions
+                .write_confirmed_user_send(session.into(), data, ticket, guards)
+                .await?
+        }
+        None => {
+            agents
+                .sessions
+                .write_user_send(session.into(), data, guards)
+                .await?
+        }
+    }))
 }
 
 /// The pane of `session` left or joined a broadcast, or its sign-in state

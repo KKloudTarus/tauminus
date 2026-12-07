@@ -26,6 +26,9 @@ export function tabActions(
   onRename: () => void,
 ): MenuEntry[] {
   const split = tab.root.kind === "split";
+  const uploadTarget = shell
+    .projectAgentTargets(tab.project)
+    .find((agent) => agent.paneId === tab.focused);
   const chord = (action: Action) => {
     const first = keymap.chords(action)[0];
     return first ? displayChord(first, shell.platform) : undefined;
@@ -65,6 +68,16 @@ export function tabActions(
         ]
       : []),
     { label: "Session info", icon: <Info />, run: () => shell.showSessionInfo(tab.id) },
+    ...(uploadTarget
+      ? [
+          {
+            label: "Upload file for agent",
+            ...(shell.files?.uploadForAgent
+              ? { run: () => shell.showAgentUpload(tab.project, uploadTarget) }
+              : { reason: "The native file picker is unavailable" }),
+          },
+        ]
+      : []),
     { label: "Rename tab", icon: <Pencil />, hint: "F2", run: onRename },
     "sep",
     {

@@ -48,6 +48,8 @@ use crate::ports::{
 /// Most SFTP sessions open at once.
 pub const MAX_SESSIONS: usize = 16;
 
+mod agent_upload;
+
 #[derive(Debug, Error)]
 pub enum FilesError {
     #[error(transparent)]
@@ -299,7 +301,22 @@ struct ProjectDownload {
 enum QueuedTarget {
     Remote(Box<Target>),
     Directory(Option<Arc<dyn crate::ports::CopyDirectory>>),
-    Project(ProjectDownload),
+    Project(ProjectTransfer),
+}
+
+#[derive(Clone)]
+enum ProjectTransfer {
+    Download(ProjectDownload),
+    Upload(agent_upload::AgentUpload),
+    FinishedUpload,
+}
+
+impl ProjectTransfer {
+    fn release_upload(&mut self) {
+        if matches!(self, Self::Upload(_)) {
+            *self = Self::FinishedUpload;
+        }
+    }
 }
 
 impl QueuedTarget {
@@ -597,12 +614,12 @@ impl Files {
             format!("{}/{}", scope.root.as_str().trim_end_matches('/'), path),
             label.clone(),
             target_key(&label),
-            QueuedTarget::Project(ProjectDownload {
+            QueuedTarget::Project(ProjectTransfer::Download(ProjectDownload {
                 files,
                 scope,
                 path: path.to_owned(),
                 destination,
-            }),
+            })),
         )
     }
 
@@ -1555,6 +1572,9 @@ type Discard = (Target, String, Option<Arc<dyn SftpPort>>);
 /// another transfer uses the same files now.
 fn take_for_discard(state: &mut State, id: u64) -> Option<Discard> {
     let item = state.items.get_mut(&id)?;
+    if let QueuedTarget::Project(transfer) = &mut item.target {
+        transfer.release_upload();
+    }
     item.note = None;
     let (ran, key) = (item.ran && !item.retired, item.key.clone());
     let Some(remote) = item.target.remote().cloned() else {
@@ -1872,7 +1892,7 @@ fn pump(inner: &Arc<Inner>) {
         start_directory_publication(Arc::clone(inner), id, handle, cancel);
     }
     for (id, project, key, progress, cancel) in project_runs {
-        start_project_download(Arc::clone(inner), id, project, key, progress, cancel);
+        start_project_transfer(Arc::clone(inner), id, project, key, progress, cancel);
     }
     for run in runs {
         let inner = Arc::clone(inner);
@@ -1983,25 +2003,31 @@ fn start_directory_publication(
     });
 }
 
-fn start_project_download(
+fn start_project_transfer(
     inner: Arc<Inner>,
     id: u64,
-    project: ProjectDownload,
+    project: ProjectTransfer,
     key: String,
     progress: watch::Sender<TransferProgress>,
     mut cancel: watch::Receiver<()>,
 ) {
     let worker = tokio::spawn(async move {
-        project
-            .files
-            .download_to(
-                &project.scope,
-                &project.path,
-                &project.destination,
-                &progress,
-                &mut cancel,
-            )
-            .await
+        match project {
+            ProjectTransfer::FinishedUpload => Err("This upload has already ended".into()),
+            ProjectTransfer::Upload(upload) => upload.run(&progress, &mut cancel).await,
+            ProjectTransfer::Download(project) => {
+                project
+                    .files
+                    .download_to(
+                        &project.scope,
+                        &project.path,
+                        &project.destination,
+                        &progress,
+                        &mut cancel,
+                    )
+                    .await
+            }
+        }
     });
     tokio::spawn(async move {
         let result = worker.await;
@@ -2017,6 +2043,13 @@ fn start_project_download(
             if let Some(item) = state.items.get_mut(&id) {
                 item.stop = None;
                 item.resume = Some(Start::Fresh);
+                if matches!(
+                    status,
+                    Ok(TransferStatus::Completed | TransferStatus::Cancelled)
+                ) && let QueuedTarget::Project(transfer) = &mut item.target
+                {
+                    transfer.release_upload();
+                }
             }
             if status != Ok(TransferStatus::Paused) {
                 release_key(&mut state, &key, id);

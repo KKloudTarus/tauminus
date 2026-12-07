@@ -326,6 +326,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         inspector::inspector_read_range::<tauri::Wry>,
         inspector::inspector_search_range::<tauri::Wry>,
         inspector::inspector_download::<tauri::Wry>,
+        inspector::agent_upload_file::<tauri::Wry>,
         inspector::pager::inspector_prepare_pager::<tauri::Wry>,
         inspector::inspector_git_status,
         inspector::inspector_git_diff,
