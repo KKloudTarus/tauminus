@@ -23,6 +23,7 @@ import type { GuardHelperStatusView } from "@/ipc/index.ts";
 
 import {
   GuardHelperSection,
+  HostGuardHelperDialog,
   ManualStep,
   RETARGETED_REASON,
   helperAction,
@@ -41,6 +42,14 @@ async function section(guard: FakeGuard, label = "web") {
 
 async function helper(guard: FakeGuard) {
   return (await guard.helperStatus(HOST)).helper;
+}
+
+/** A listed host whose target is `dev@<host>:22`. */
+function listedAt(host: string) {
+  return {
+    label: "web",
+    target: { destination: { user: "dev", host, port: 22 }, route: { kind: "direct" as const } },
+  };
 }
 
 describe("GuardHelperSection", () => {
@@ -197,6 +206,38 @@ describe("GuardHelperSection", () => {
     const manual = part.getByRole("group", { name: "Remove the file by hand" });
     await expect.element(manual).toMatchTextContent("dev@b.lan:22");
     await expect.element(manual.getByLabelText("Command")).toHaveTextContent(`rm '${PATH}'`);
+  });
+
+  it("keeps the launcher's dialog to the host's current login", async () => {
+    const guard = new FakeGuard();
+    const dialog = (host: string) => (
+      <HostGuardHelperDialog
+        client={() => Promise.resolve(guard)}
+        hostId={HOST}
+        host={listedAt(host)}
+        onClose={() => {}}
+      />
+    );
+    // The backend read host B while the list still shows A: no step shows.
+    guard.setHost(HOST, { checkFailed: true, endpoint: "dev@b.lan:22" });
+    const view = await render(dialog("a.lan"));
+    const shown = view.getByRole("dialog", { name: "Guard helper on web" });
+    await expect.element(shown).toMatchTextContent(RETARGETED_REASON);
+    const manual = shown.getByRole("group", { name: "Remove the file by hand" });
+    expect(manual.elements()).toEqual([]);
+    await expect.element(shown.getByRole("button", { name: "Check again" })).toBeVisible();
+    // The list shows B: B's step shows, naming B.
+    await view.rerender(dialog("b.lan"));
+    await expect.element(manual).toMatchTextContent("dev@b.lan:22");
+    // The host moves to C, whose status is slow: B's step goes at once.
+    const release = guard.holdStatus();
+    guard.setHost(HOST, { checkFailed: false, installed: true, endpoint: "dev@c.lan:22" });
+    await view.rerender(dialog("c.lan"));
+    await expect.element(shown).toMatchTextContent("Reading the host...");
+    expect(manual.elements()).toEqual([]);
+    release();
+    await expect.element(shown).toMatchTextContent(`Version ${VERSION} is installed`);
+    expect(manual.elements()).toEqual([]);
   });
 
   it("refuses an install confirmed before a failed file arrived and shows the manual step", async () => {

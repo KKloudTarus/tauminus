@@ -17,6 +17,7 @@ import {
   type GuardHelperStatusView,
   type GuardInstallResultView,
   type HostActionView,
+  type HostView,
   type InstallOfferView,
   type RemoveStepView,
   installRequest,
@@ -459,6 +460,37 @@ function Review({
         </Field>
       ) : null}
     </>
+  );
+}
+
+/**
+ * The helper dialog the launcher opens for a saved host: the dialog for
+ * `host` now. A status read under another login shows Check again, and a new
+ * target mounts the dialog again, so nothing shown for the old one stays.
+ */
+export function HostGuardHelperDialog({
+  client,
+  hostId,
+  host,
+  onClose,
+}: {
+  client: () => Promise<GuardClient>;
+  hostId: string;
+  /** The host as the list shows it now, `undefined` while it is not listed. */
+  host: Pick<HostView, "label" | "target"> | undefined;
+  onClose: () => void;
+}) {
+  const target = host?.target ?? null;
+  return (
+    <GuardHelperDialog
+      key={`${hostId} ${JSON.stringify(target)}`}
+      client={client}
+      hostId={hostId}
+      endpoint={endpointOf(target)}
+      label={host?.label ?? ""}
+      onChanged={() => {}}
+      onClose={onClose}
+    />
   );
 }
 
