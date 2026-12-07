@@ -102,6 +102,97 @@ fn identity_delete_checks_effective_assignments_and_requires_the_current_labels(
     assert_eq!(call(&app, "identities_list", json!({})).unwrap(), json!([]));
 }
 
+#[test]
+fn identity_delete_refreshes_independent_host_and_settings_books_for_retry() {
+    use tauminus_app::{HostBook, settings::SettingsBook};
+    use tauminus_domain::IdentityId;
+    use tauminus_domain::settings::{Registry, Scope, Value as SettingValue};
+    use tauminus_store::{JsonHostStore, JsonSettingsStore};
+
+    let (app, dir) = app("delete-independent-books");
+    let id = create_identity(&app);
+    let key = id.as_str().unwrap();
+    let delete = |expected: Value| {
+        call(
+            &app,
+            "identity_delete",
+            json!({"id": id, "expectedHosts": expected}),
+        )
+    };
+    assert_eq!(
+        call(&app, "hosts_list", json!({})).unwrap()["hosts"],
+        json!([])
+    );
+    tauri::async_runtime::block_on(async {
+        let hosts = HostBook::open(Arc::new(JsonHostStore::new(
+            dir.0.join("config/hosts.json"),
+        )))
+        .await
+        .unwrap();
+        hosts
+            .edit(|inventory| {
+                for (name, label) in [
+                    ("direct", "Direct"),
+                    ("default", "Default"),
+                    ("override", "Override"),
+                ] {
+                    let mut host = Host::new(
+                        HostId::parse(name).unwrap(),
+                        Label::parse(label).unwrap(),
+                        HostName::parse("example.test").unwrap(),
+                    );
+                    if name == "direct" {
+                        host.settings.identity = Some(IdentityId::parse(key).unwrap());
+                    }
+                    inventory.put_host(host)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let settings = SettingsBook::open_without_device(
+            Registry::builtin(),
+            Arc::new(JsonSettingsStore::new(dir.0.join("config/settings.json"))),
+            "unused".into(),
+        )
+        .await
+        .unwrap();
+        settings
+            .write(
+                &Scope::App,
+                "connections.identity",
+                SettingValue::Text(key.into()),
+            )
+            .await
+            .unwrap();
+        settings
+            .write(
+                &Scope::Host(HostId::parse("override").unwrap()),
+                "connections.identity",
+                SettingValue::Text(String::new()),
+            )
+            .await
+            .unwrap();
+    });
+    assert_eq!(delete(json!([])).unwrap_err()["code"], "needs_review");
+    assert_eq!(
+        call(&app, "identities_list", json!({})).unwrap()[0]["id"],
+        id
+    );
+    let listed = call(&app, "hosts_list", json!({})).unwrap();
+    assert_eq!(listed["hosts"].as_array().unwrap().len(), 3);
+    let settings = call(&app, "settings_list", json!({"host":null})).unwrap();
+    assert_eq!(
+        super::setting(&settings, "connections.identity")["value"],
+        json!({"text":key})
+    );
+    let overrides = call(&app, "settings_overrides", json!({})).unwrap();
+    assert_eq!(overrides[0]["host"], "override");
+    assert_eq!(overrides[0]["values"][0]["value"], json!({"text":""}));
+    delete(json!([["default", "Default"], ["direct", "Direct"]])).unwrap();
+    assert_eq!(call(&app, "identities_list", json!({})).unwrap(), json!([]));
+}
+
 /// Adds a host at merge and pauses publication after all the local saves.
 #[derive(Default)]
 struct PausedPublish {

@@ -571,7 +571,7 @@ pub(crate) async fn identity_delete<R: tauri::Runtime>(
         let settings = app.state::<crate::settings::Settings>();
         let vault = app.state::<Arc<Vault>>();
         let (before, after) = {
-            let inventory = book.reading().await;
+            let (inventory, _host_writers) = book.reading_saved().await?;
             let mut settings_guard = None;
             let mut actual = Vec::new();
             for host in inventory
@@ -585,7 +585,7 @@ pub(crate) async fn identity_delete<R: tauri::Runtime>(
                     Some(identity) => Some(identity),
                     None => {
                         if settings_guard.is_none() {
-                            settings_guard = Some(settings.book()?.hold_changes().await?);
+                            settings_guard = Some(settings.book()?.hold_saved_settings().await?);
                         }
                         book.link_settings(&host.id).identity
                     }

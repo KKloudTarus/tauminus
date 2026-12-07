@@ -1448,6 +1448,10 @@ impl From<tokio::time::Instant> for ImportDeadline {
 /// a load the caller read but did not take in cannot let its next save
 /// replace what that load found.
 pub trait HostStore: Send + Sync + 'static {
+    /// Excludes every writer of this store, including other processes, until dropped.
+    fn hold_writers(&self) -> BoxFuture<'_, Result<StoreLock, StoreError>> {
+        unsupported_store_lock()
+    }
     /// An empty inventory when nothing was saved yet, and the version read.
     fn load(&self)
     -> BoxFuture<'_, Result<(tauminus_domain::Inventory, StoreVersion), StoreError>>;
@@ -1665,6 +1669,18 @@ pub trait TrustStore: Send + Sync + 'static {
 /// of the bytes, or `None` when nothing was saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreVersion(pub Option<u64>);
+
+/// An owned writer lock on a backing store. Its lifetime can span a vault commit.
+pub type StoreLock = Box<dyn Send + Sync>;
+
+pub(crate) fn unsupported_store_lock<'a>() -> BoxFuture<'a, Result<StoreLock, StoreError>> {
+    Box::pin(async {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the backing store cannot exclude other writers",
+        )))
+    })
+}
 
 /// One of the lists a sync saves on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
