@@ -51,6 +51,32 @@ impl HostExec for FakeExec {
     }
 }
 
+struct TestLeases(Arc<FakeExec>, Mutex<String>);
+impl tauminus_app::host_install::InstallLeases for TestLeases {
+    fn lease<'a>(
+        &'a self,
+        _: &'a HostRef,
+    ) -> BoxFuture<
+        'a,
+        Result<tauminus_app::host_install::InstallLease, tauminus_domain::host_install::Refusal>,
+    > {
+        Box::pin(async {
+            Ok(tauminus_app::host_install::InstallLease {
+                exec: self.0.clone(),
+                family: tauminus_domain::OsFamily::Posix,
+                binding: Some(self.1.lock().unwrap().clone()),
+                endpoint: "test".into(),
+            })
+        })
+    }
+}
+fn entries_for_test(exec: Arc<FakeExec>) -> ConfigEntries {
+    ConfigEntries::new(
+        Arc::new(TestLeases(exec, Mutex::new("test".into()))),
+        std::env::temp_dir().join(format!("tauminus-receipts-{:032x}", rand::random::<u128>())),
+    )
+}
+
 fn host(name: &str) -> HostRef {
     HostRef::Saved(HostId::parse(name).unwrap())
 }
@@ -76,7 +102,7 @@ fn consent(host: HostRef, entry: ConfigEntry, answer: Answer) -> Consent {
 #[tokio::test]
 async fn no_user_config_changes_without_a_yes_to_that_entry_on_that_host() {
     let exec = FakeExec::new(Some(0));
-    let entries = ConfigEntries::new(exec.clone());
+    let entries = entries_for_test(exec.clone());
     let web = host("web-1");
     let mut other_line = entry();
     other_line.line.push_str(" --x");
@@ -102,10 +128,11 @@ async fn no_user_config_changes_without_a_yes_to_that_entry_on_that_host() {
 #[tokio::test]
 async fn a_yes_adds_the_entry_once_through_a_fixed_script_and_remove_takes_it_out() {
     let exec = FakeExec::new(Some(0));
-    let entries = ConfigEntries::new(exec.clone());
+    let entries = entries_for_test(exec.clone());
     let web = host("web-1");
     let yes = consent(web.clone(), entry(), Answer::Yes);
     let added = entries.add(&web, &entry(), Some(&yes)).await.unwrap();
+    let id = entries.list(&web).unwrap().pop().unwrap().id;
     assert_eq!(
         added,
         AddedEntry {
@@ -115,23 +142,23 @@ async fn a_yes_adds_the_entry_once_through_a_fixed_script_and_remove_takes_it_ou
         }
     );
     assert_eq!(
-        entries.remove(&added, None).await,
+        entries.remove(&web, &id, None).await,
         Err(EntryError::NoConsent)
     );
     let wrong = consent(host("other"), entry(), Answer::Yes);
     assert_eq!(
-        entries.remove(&added, Some(&wrong)).await,
+        entries.remove(&web, &id, Some(&wrong)).await,
         Err(EntryError::NoConsent)
     );
     assert_eq!(
-        entries.remove(&added, Some(&yes)).await,
+        entries.remove(&web, &id, Some(&yes)).await,
         Err(EntryError::NoConsent)
     );
     let confirmed = Consent {
         change: Change::Remove,
         ..consent(web.clone(), entry(), Answer::Yes)
     };
-    entries.remove(&added, Some(&confirmed)).await.unwrap();
+    entries.remove(&web, &id, Some(&confirmed)).await.unwrap();
     let calls = exec.calls();
     assert_eq!(calls.len(), 2);
     for ((on, argv), script) in calls.iter().zip([ADD, REMOVE]) {
@@ -155,7 +182,7 @@ async fn a_yes_adds_the_entry_once_through_a_fixed_script_and_remove_takes_it_ou
 async fn a_malformed_entry_or_a_failed_write_is_reported() {
     let web = host("web-1");
     let exec = FakeExec::new(Some(0));
-    let entries = ConfigEntries::new(exec.clone());
+    let entries = entries_for_test(exec.clone());
     let mut two_lines = entry();
     two_lines.line.push_str("\nrm -rf ~");
     let mut relative = entry();
@@ -169,13 +196,13 @@ async fn a_malformed_entry_or_a_failed_write_is_reported() {
     }
     assert_eq!(exec.calls(), []);
 
-    let existing = ConfigEntries::new(FakeExec::new(Some(3)));
+    let existing = entries_for_test(FakeExec::new(Some(3)));
     let yes = consent(web.clone(), entry(), Answer::Yes);
     assert_eq!(
         existing.add(&web, &entry(), Some(&yes)).await,
         Err(EntryError::AlreadyPresent)
     );
-    let failing = ConfigEntries::new(FakeExec::new(Some(1)));
+    let failing = entries_for_test(FakeExec::new(Some(1)));
     let yes = consent(web.clone(), entry(), Answer::Yes);
     assert_eq!(
         failing.add(&web, &entry(), Some(&yes)).await,
@@ -220,4 +247,45 @@ fn a_preexisting_or_ambiguous_line_stays_in_the_file() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+#[tokio::test]
+async fn reopening_receipts_preserves_host_identity_and_rejects_reassignment() {
+    let dir = std::env::temp_dir().join(format!(
+        "tauminus-hook-reopen-{:032x}",
+        rand::random::<u128>()
+    ));
+    let exec = FakeExec::new(Some(0));
+    let leases = Arc::new(TestLeases(exec.clone(), Mutex::new("account-at-a".into())));
+    let origin = host("original");
+    let yes = consent(origin.clone(), entry(), Answer::Yes);
+    ConfigEntries::new(leases.clone(), dir.clone())
+        .add(&origin, &entry(), Some(&yes))
+        .await
+        .unwrap();
+    let entries = ConfigEntries::new(leases.clone(), dir.clone());
+    let row = entries.list(&origin).unwrap().pop().unwrap();
+    assert!(entries.list(&host("other")).unwrap().is_empty());
+    let remove = Consent {
+        change: Change::Remove,
+        ..yes
+    };
+    assert_eq!(
+        entries.remove(&host("other"), &row.id, Some(&remove)).await,
+        Err(EntryError::Unknown)
+    );
+    *leases.1.lock().unwrap() = "account-at-b".into();
+    assert_eq!(
+        entries.remove(&origin, &row.id, Some(&remove)).await,
+        Err(EntryError::Replaced)
+    );
+    assert_eq!(exec.calls().len(), 1);
+    assert_eq!(entries.list(&origin).unwrap().len(), 1);
+    *leases.1.lock().unwrap() = "account-at-a".into();
+    entries
+        .remove(&origin, &row.id, Some(&remove))
+        .await
+        .unwrap();
+    assert!(entries.list(&origin).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }

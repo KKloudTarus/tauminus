@@ -332,6 +332,8 @@ export const commands = {
 	 *  a capability that depends on it is `limited` with the condition.
 	 */
 	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
+	agentHookEntries: (hostId: string | null) => typedError<HookEntryView[], CommandError>(__TAURI_INVOKE("agent_hook_entries", { hostId })),
+	agentHookRemove: (hostId: string | null, id: string, confirmed: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("agent_hook_remove", { hostId, id, confirmed })),
 	/**
 	 *  Starts an agent in a new runtime session and answers with its key. The
 	 *  session opens without agent forwarding and gets no password fill or
@@ -1941,6 +1943,13 @@ export type HitView = {
 	style: number,
 	start: number,
 	end: number,
+};
+
+export type HookEntryView = {
+	id: string,
+	agent: string,
+	file: string,
+	line: string,
 };
 
 export type HostDependenciesView = {

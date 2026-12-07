@@ -16,6 +16,7 @@
 //! script text.
 
 use std::sync::Arc;
+pub mod registry;
 use std::time::Duration;
 
 use tauminus_app::ports::{ExecError, ExecRequest, HostExec};
@@ -50,9 +51,16 @@ case $? in 1) exit 0;; 0) ;; *) exit 1;; esac
 [ "$count" = 1 ] || exit 4
 t=$(mktemp "${f}.tauminus.XXXXXXXX") || exit 1
 trap 'rm -f "$t"' 0
-grep -vxF -- "$l" "$f" > "$t"
-s=$?
-if [ "$s" -gt 1 ]; then rm -f "$t"; exit "$s"; fi
+while :; do
+    IFS= read -r current
+    s=$?
+    if [ "$s" -ne 0 ] && [ -z "$current" ]; then break; fi
+    if [ "$current" != "$l" ]; then
+        printf '%s' "$current" || exit 1
+        if [ "$s" -eq 0 ]; then printf '\n' || exit 1; fi
+    fi
+    if [ "$s" -ne 0 ]; then break; fi
+done < "$f" > "$t" || exit 1
 cat "$t" > "$f" && rm -f "$t""#;
 
 /// One line for one CLI's user config file.
@@ -108,6 +116,14 @@ pub enum EntryError {
     AlreadyPresent,
     #[error("the config file contains multiple matching entries")]
     Ambiguous,
+    #[error("the recorded hook entry was not found on this host")]
+    Unknown,
+    #[error("the saved host now points to a different login")]
+    Replaced,
+    #[error("open a connection to the recorded host first")]
+    Offline,
+    #[error("cannot access the hook receipt: {0}")]
+    Receipt(String),
     #[error(transparent)]
     Exec(#[from] ExecError),
     #[error("the host could not change the file (status {0:?})")]
@@ -117,7 +133,8 @@ pub enum EntryError {
 /// Adds and removes hook entries through the host's exec channel.
 #[derive(Clone)]
 pub struct ConfigEntries {
-    exec: Arc<dyn HostExec>,
+    leases: Arc<dyn tauminus_app::host_install::InstallLeases>,
+    registry: registry::Registry,
 }
 
 impl std::fmt::Debug for ConfigEntries {
@@ -128,8 +145,19 @@ impl std::fmt::Debug for ConfigEntries {
 
 impl ConfigEntries {
     #[must_use]
-    pub fn new(exec: Arc<dyn HostExec>) -> Self {
-        Self { exec }
+    pub fn new(
+        leases: Arc<dyn tauminus_app::host_install::InstallLeases>,
+        directory: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            leases,
+            registry: registry::Registry::new(directory),
+        }
+    }
+
+    /// Reads only local ownership receipts. Listing never connects to the host.
+    pub fn list(&self, host: &HostRef) -> Result<Vec<registry::Receipt>, EntryError> {
+        self.registry.list(host)
     }
 
     /// Adds `entry` on `host` if `consent` is a yes to exactly it there.
@@ -149,10 +177,19 @@ impl ConfigEntries {
             })
             .ok_or(EntryError::NoConsent)?;
         check(entry)?;
-        match self.run(host, ADD, entry).await {
+        let lease = self
+            .leases
+            .lease(host)
+            .await
+            .map_err(|_| EntryError::Offline)?;
+        let pending =
+            self.registry
+                .reserve(host, entry, consent.at_ms, lease.binding.as_deref())?;
+        match Self::run(lease.exec.as_ref(), host, ADD, entry).await {
             Err(EntryError::Failed(Some(3))) => return Err(EntryError::AlreadyPresent),
             result => result?,
         }
+        pending.commit()?;
         Ok(AddedEntry {
             host: host.clone(),
             entry: entry.clone(),
@@ -164,9 +201,12 @@ impl ConfigEntries {
     /// settings.
     pub async fn remove(
         &self,
-        added: &AddedEntry,
+        host: &HostRef,
+        receipt: &str,
         confirmation: Option<&Consent>,
     ) -> Result<(), EntryError> {
+        let owned = self.registry.claim(host, receipt)?;
+        let added = &owned.receipt.added;
         confirmation
             .filter(|c| {
                 c.change == Change::Remove
@@ -176,14 +216,23 @@ impl ConfigEntries {
             })
             .ok_or(EntryError::NoConsent)?;
         check(&added.entry)?;
-        match self.run(&added.host, REMOVE, &added.entry).await {
+        let lease = self
+            .leases
+            .lease(host)
+            .await
+            .map_err(|_| EntryError::Offline)?;
+        if lease.binding != owned.receipt.binding {
+            return Err(EntryError::Replaced);
+        }
+        match Self::run(lease.exec.as_ref(), host, REMOVE, &added.entry).await {
             Err(EntryError::Failed(Some(4))) => Err(EntryError::Ambiguous),
-            result => result,
+            Ok(()) => owned.retire(),
+            Err(error) => Err(error),
         }
     }
 
     async fn run(
-        &self,
+        exec: &dyn HostExec,
         host: &HostRef,
         script: &str,
         entry: &ConfigEntry,
@@ -197,7 +246,7 @@ impl ConfigEntries {
             entry.line.clone(),
         ])
         .limited(4096, WRITE_TIMEOUT);
-        let output = self.exec.run(host, request).await?;
+        let output = exec.run(host, request).await?;
         if output.code == Some(0) {
             Ok(())
         } else {

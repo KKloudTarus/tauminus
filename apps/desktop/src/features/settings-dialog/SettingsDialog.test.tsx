@@ -530,3 +530,35 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   await screen.getByRole("button", { name: "Rescan" }).click();
   expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
 });
+
+it("requires a separate confirmation to remove the selected host's recorded hook", async () => {
+  const agents = new FakeAgents();
+  const list = vi
+    .spyOn(agents, "hookEntries")
+    .mockResolvedValue([
+      { id: "receipt-1", agent: "Gemini CLI", file: "/fixture/hooks", line: "on_status = test" },
+    ]);
+  const remove = vi.spyOn(agents, "removeHook").mockResolvedValue();
+  const screen = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      group="agents"
+      host="h1"
+      onClose={() => {}}
+      agents={async () => agents}
+    />,
+  );
+  const region = screen.getByRole("region", { name: "Hook entries" });
+  await expect.element(region.getByText("on_status = test")).toBeVisible();
+  expect(list).toHaveBeenCalledWith("h1");
+  await region.getByRole("button", { name: "Remove", exact: true }).click();
+  await region.getByRole("button", { name: "Cancel" }).click();
+  expect(remove).not.toHaveBeenCalled();
+  await region.getByRole("button", { name: "Remove", exact: true }).click();
+  await region.getByRole("button", { name: "Confirm removal" }).click();
+  expect(remove).toHaveBeenCalledWith("h1", "receipt-1");
+  await expect
+    .element(region.getByText("No entries added. The supported agents use per-run settings."))
+    .toBeVisible();
+});
