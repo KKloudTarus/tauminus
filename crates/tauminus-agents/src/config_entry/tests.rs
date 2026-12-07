@@ -164,17 +164,18 @@ async fn a_yes_adds_the_entry_once_through_a_fixed_script_and_remove_takes_it_ou
     for ((on, argv), script) in calls.iter().zip([ADD, REMOVE]) {
         assert_eq!(on, &web);
         // The path and the line are arguments, never script text.
-        assert_eq!(
-            argv,
-            &[
-                "sh".to_owned(),
-                "-c".into(),
-                script.into(),
-                "sh".into(),
-                entry().file,
-                entry().line
-            ]
-        );
+        let mut expected = vec![
+            "sh".to_owned(),
+            "-c".into(),
+            script.into(),
+            "sh".into(),
+            entry().file,
+            entry().line,
+        ];
+        if script == REMOVE {
+            expected.push(id.clone());
+        }
+        assert_eq!(argv, &expected);
     }
 }
 
@@ -260,16 +261,18 @@ fn removal_preserves_a_concurrent_save_and_can_be_retried() {
     ));
     std::fs::create_dir(&dir).unwrap();
     let file = dir.join("hooks");
-    let run = || {
+    let run_as = |receipt: &str| {
         Command::new("sh")
             .args(["-c", REMOVE, "sh"])
             .arg(&file)
             .arg("owned")
+            .arg(receipt)
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
             .status()
             .unwrap()
             .code()
     };
+    let run = || run_as("12345678123456781234567812345678");
     for (command, behavior) in [
         (
             "cmp",
@@ -307,13 +310,20 @@ fn removal_preserves_a_concurrent_save_and_can_be_retried() {
     std::fs::set_permissions(&publish, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(run(), None);
     std::fs::remove_file(publish).unwrap();
-    assert_eq!(run(), Some(7), "interruption must not validate absence");
     let backup = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().path().join("held/hooks"))
         .find(|backup| backup.is_file())
         .unwrap();
     assert_eq!(std::fs::read(backup).unwrap(), b"original\nowned\n");
+    assert_eq!(run_as("abcdef0123456789abcdef0123456789"), Some(7));
+    assert_eq!(
+        run(),
+        Some(0),
+        "a retry recovers the captured config and removes the hook"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

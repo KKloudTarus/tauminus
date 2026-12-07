@@ -45,7 +45,7 @@ printf '%s\n' "$l" >> "$f""#;
 
 /// Removes the recorded line only if it is unambiguous, keeping the file and its mode.
 const REMOVE: &str = r#"umask 077
-f=$1 l=$2
+f=$1 l=$2 receipt=$3
 # Walk the parent before treating a missing name as absent. A refused
 # traversal or directory read keeps the receipt for another attempt.
 parent=${f%/*}; name=${f##*/}
@@ -53,10 +53,30 @@ cd "${parent:-/}" || exit 1
 [ -x . ] || exit 1
 f=./$name
 [ ! -L "$f" ] || exit 1
+if [ ! -e "$f" ]; then
+    # A killed remover may have captured the file without publishing yet.
+    # Restore only this receipt's verified regular inode, without replacing
+    # any newer public file. A still-running remover owns its transaction.
+    for previous in "./.tauminus-hook-$receipt-"????????; do
+        [ -d "$previous" ] && [ ! -L "$previous" ] || continue
+        old=$previous/held/$name
+        [ -f "$old" ] && [ ! -L "$old" ] || exit 7
+        IFS= read -r pid < "$previous/pid" || exit 7
+        case $pid in ''|*[!0-9]*) exit 7;; esac
+        kill -0 "$pid" 2>/dev/null && exit 7
+        [ ! -L "$previous/held" ] && [ ! -L "$previous/new" ] && [ ! -L "$previous/original" ] &&
+            [ "$old" -ef "$previous/original" ] || exit 7
+        ln -P "$old" . || exit 7
+        rm -f "$old" "$previous/original" "$previous/base" "$previous/sentinel" \
+            "$previous/new/$name" "$previous/pid"
+        rmdir "$previous/held" "$previous/new" "$previous" || exit 7
+        break
+    done
+fi
 if [ ! -f "$f" ]; then
     # An abrupt host shutdown can interrupt publication after the name was
     # claimed. Keep the receipt and the captured config available for recovery.
-    for held in "$f".tauminus.????????/held/"$name"; do
+    for held in ./.tauminus-hook-*/held/"$name" "$f".tauminus.????????/held/"$name"; do
         if [ -e "$held" ] || [ -L "$held" ]; then exit 7; fi
     done
     # The recorded path has no control characters. A complete, successful
@@ -66,7 +86,7 @@ if [ ! -f "$f" ]; then
     case $? in 1) exit 0;; *) exit 1;; esac
 fi
 [ -r "$f" ] && [ -w "$f" ] || exit 1
-work=$(mktemp -d "${f}.tauminus.XXXXXXXX") || exit 1
+work=$(mktemp -d "./.tauminus-hook-$receipt-XXXXXXXX") || exit 1
 held=$work/held/$name
 next=$work/new/$name
 cleanup() {
@@ -78,12 +98,13 @@ cleanup() {
             rm -f "$held"
         fi
     fi
-    rm -f "$work/original" "$work/base" "$work/sentinel" "$next"
+    rm -f "$work/original" "$work/base" "$work/sentinel" "$work/pid" "$next"
     rmdir "$work/held" "$work/new" "$work" 2>/dev/null || :
 }
 published=no
 trap cleanup 0
 trap 'exit 1' HUP INT TERM
+printf '%s\n' "$$" > "$work/pid" || exit 1
 mkdir "$work/held" "$work/new" || exit 1
 # Retain the original inode and a byte snapshot. A writer may change the
 # existing inode or publish an entirely new one while the removal is staged.
@@ -176,7 +197,7 @@ pub enum EntryError {
     #[error("the config file changed during removal; inspect it and retry")]
     Changed,
     #[error(
-        "hook removal was interrupted; the captured config is in the sibling .tauminus directory under held"
+        "hook removal is incomplete; inspect the sibling Tauminus recovery directory under held and try again"
     )]
     Interrupted,
     #[error("the recorded hook entry was not found on this host")]
@@ -250,7 +271,7 @@ impl ConfigEntries {
         let pending =
             self.registry
                 .reserve(host, entry, consent.at_ms, lease.binding.as_deref())?;
-        match Self::run(lease.exec.as_ref(), host, ADD, entry).await {
+        match Self::run(lease.exec.as_ref(), host, ADD, entry, None).await {
             Err(EntryError::Failed(Some(3))) => {
                 pending.discard()?;
                 return Err(EntryError::AlreadyPresent);
@@ -296,7 +317,15 @@ impl ConfigEntries {
         if lease.binding != owned.receipt.binding {
             return Err(EntryError::Replaced);
         }
-        match Self::run(lease.exec.as_ref(), host, REMOVE, &added.entry).await {
+        match Self::run(
+            lease.exec.as_ref(),
+            host,
+            REMOVE,
+            &added.entry,
+            Some(receipt),
+        )
+        .await
+        {
             Err(EntryError::Failed(Some(4))) => Err(EntryError::Ambiguous),
             Err(EntryError::Failed(Some(5))) => Err(EntryError::Symlink),
             Err(EntryError::Failed(Some(6))) => Err(EntryError::Changed),
@@ -311,16 +340,18 @@ impl ConfigEntries {
         host: &HostRef,
         script: &str,
         entry: &ConfigEntry,
+        receipt: Option<&str>,
     ) -> Result<(), EntryError> {
-        let request = ExecRequest::new(vec![
+        let mut argv = vec![
             "sh".into(),
             "-c".into(),
             script.into(),
             "sh".into(),
             entry.file.clone(),
             entry.line.clone(),
-        ])
-        .limited(4096, WRITE_TIMEOUT);
+        ];
+        argv.extend(receipt.map(str::to_owned));
+        let request = ExecRequest::new(argv).limited(4096, WRITE_TIMEOUT);
         let output = exec.run(host, request).await?;
         if output.code == Some(0) {
             Ok(())
