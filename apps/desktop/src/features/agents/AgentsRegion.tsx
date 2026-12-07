@@ -422,6 +422,22 @@ function AgentRow({
   menuId?: string;
 }) {
   const menu = useMenu();
+  const [muted, setMuted] = useState(store.noticesMuted(row.key));
+  useEffect(() => {
+    if (!menu.at) return undefined;
+    let active = true;
+    void store.muteNotices(row.key, null).then(
+      (value) => {
+        if (active) setMuted(value);
+      },
+      (error: unknown) => {
+        if (active) shell.toast(messageOf(error));
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [menu.at, row.key, shell, store]);
   const host = labels.host(row.key.hostId);
   const listed = labels.session(row);
   const project = labels.project(row, listed);
@@ -485,6 +501,16 @@ function AgentRow({
 
   const entries: MenuEntry[] = [
     { label: "Open", icon: <TerminalMark />, run: activate },
+    {
+      label: muted ? "Unmute session notifications" : "Mute session notifications",
+      icon: <Info />,
+      run: () => {
+        void store.muteNotices(row.key, !muted).then(
+          (actual) => setMuted(actual),
+          (error: unknown) => shell.toast(messageOf(error)),
+        );
+      },
+    },
     finished
       ? {
           label: row.unseen ? "Mark as read" : "Mark as unread",

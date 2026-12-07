@@ -44,6 +44,7 @@ pub mod recents;
 pub mod recording;
 mod serial;
 mod session;
+pub mod notify;
 pub mod settings;
 mod snippets;
 mod ssh;
