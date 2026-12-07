@@ -521,6 +521,41 @@ it("opens a pane for a supervised connection and clears the listing after link r
   await expect.element(pane.getByRole("grid")).not.toBeInTheDocument();
 });
 
+it("preserves a permission change made in the other pane when applying the original mode", async () => {
+  const client = fakeFiles();
+  const change = vi.spyOn(client, "change");
+  const view = await render(
+    <SftpPage
+      client={client}
+      shell={shell}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const source = view.getByRole("region", { name: "Source", exact: true });
+  const dest = view.getByRole("region", { name: "Destination", exact: true });
+  await source.getByRole("combobox").selectOptions("db");
+  const openPermissions = async (pane: typeof source) => {
+    await pane.getByRole("button", { name: "Connect to browse" }).click();
+    await pane.getByRole("row").filter({ hasText: "app.log" }).click();
+    await pane.getByText("Row actions").click();
+    await pane.getByRole("group").getByRole("button", { name: "Permissions", exact: true }).click();
+  };
+  await openPermissions(source);
+  await openPermissions(dest);
+  await expect.element(source.getByLabelText("Octal permissions")).toHaveValue("644");
+  await dest.getByLabelText("Octal permissions").fill("600");
+  await dest.getByRole("button", { name: "Apply" }).click();
+  await expect.element(dest.getByRole("gridcell", { name: "rw-------", exact: true })).toBeVisible();
+  await source.getByRole("button", { name: "Apply" }).click();
+  await expect.element(source.getByLabelText("Octal permissions")).not.toBeInTheDocument();
+  expect(change).toHaveBeenCalledTimes(1);
+  await source.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(source.getByRole("gridcell", { name: "rw-------", exact: true })).toBeVisible();
+});
+
 it("invalidates an idle standalone pane on transport closure without a refresh", async () => {
   const client = fakeFiles();
   const original = client.open.bind(client);

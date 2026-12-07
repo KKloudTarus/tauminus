@@ -154,6 +154,14 @@ export function FilePane({
         store.setPaneError(which, "Enter permissions in octal (0000–7777).");
         return;
       }
+      // Another pane can change this file while the form is open. An
+      // unchanged field authorizes no write, even if the listing is stale.
+      if (item.mode !== null && mode === (item.mode & 0o7777)) {
+        setEdit(undefined);
+        if (which === "local") await store.goLocal(side.path);
+        else await store.goRemote(side.path);
+        return;
+      }
       change = { kind: "chmod", path: joinPath(side.path, item.name), mode };
     } else if (edit.kind === "delete" && item)
       change = {
