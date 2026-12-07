@@ -1058,6 +1058,30 @@ describe("Host tools edit form", () => {
     },
   );
 
+  it("closes the host form when a failed delete's list drops the host, and says why on the Hosts page", async () => {
+    const base = fakeHosts();
+    await base.saveHost({ label: "db", address: "db.lan" });
+    await base.saveHost({ label: "web", address: "web.lan" });
+    const client: HostsClient = {
+      ...base,
+      // The rename lands, the directory flush fails.
+      async deleteHost(id) {
+        await base.deleteHost(id);
+        throw new Error("the host list was saved, but the folder could not be flushed");
+      },
+    };
+    const { screen } = await open(client, { host: "db" });
+    await expect.element(screen.getByRole("heading", { name: "Edit db" })).toBeVisible();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.element(screen.getByText(/the folder could not be flushed/u)).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Edit db" }).elements()).toHaveLength(0);
+    const picker = screen.getByRole("combobox", { name: "Target host" });
+    await expect.element(picker).toBeEnabled();
+    await picker.selectOptions("web");
+    await expect.element(screen.getByRole("heading", { name: "web" })).toBeVisible();
+  });
+
   it("keeps the parent a deleted child group moved the host to, and its user", async () => {
     const { base, parent } = await nested();
     const { screen, hosts, left } = await open(base, { host: "db" });

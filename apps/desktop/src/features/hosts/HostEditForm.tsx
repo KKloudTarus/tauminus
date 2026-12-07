@@ -121,6 +121,7 @@ export function HostForm({
   onDone,
   onCancel,
   onDirtyChange,
+  onDeleteFailed,
 }: {
   store: HostsStore;
   host: HostView;
@@ -131,6 +132,8 @@ export function HostForm({
   onDone: () => void;
   onCancel?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  /** A delete of this host failed, with its message; the form shows it too while open. */
+  onDeleteFailed?: (message: string) => void;
 }) {
   // The host as the draft last met it. Deleting a group saves the host
   // again behind the form; the draft then merges onto the new copy.
@@ -398,7 +401,12 @@ export function HostForm({
       }}
       onCancel={onCancel ?? onDone}
       target={host.id}
-      onDelete={() => store.deleteHost(host.id).then(onDone)}
+      onDelete={() =>
+        store.deleteHost(host.id).then(onDone, (failure: unknown) => {
+          onDeleteFailed?.(messageOf(failure));
+          throw failure;
+        })
+      }
     >
       <Field label="Name" {...check.error("label")}>
         <input
