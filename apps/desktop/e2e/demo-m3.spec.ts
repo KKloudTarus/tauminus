@@ -131,6 +131,7 @@ test("M3 demo adds a host and keeps its selected terminal through a 30-second ou
   await page.evaluate(() => window.tauminusFakeRuntime?.releaseMarks());
   await page.clock.resume();
   await expect(cached).toHaveCount(0);
+  await expect(ui.focusedScreen).toContainText("before-cut$");
   await expect(originalTab).toHaveAttribute("aria-selected", "true");
   expect(await ui.focusedPaneId()).toBe(paneId);
   await ui.terminalInput.focus();
