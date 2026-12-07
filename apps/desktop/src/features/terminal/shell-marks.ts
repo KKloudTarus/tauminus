@@ -123,14 +123,20 @@ export class SnippetPromptMarks extends ShellMarks {
     if (!/^(?:[ABCFG]|D(?:;-?\d+)?)$/u.test(data)) return;
     this.#revision += 1;
     if (this.#ambiguous) return;
+    // Bash can open a nested shell with A/B alone. A second start or a
+    // prompt before the running command ends cannot identify our shell.
+    if (this.#phase === "running" && ["A", "B", "C", "D"].includes(data)) {
+      this.#ambiguous = true;
+      this.submitted();
+      return;
+    }
     if (data === "C") {
       this.submitted();
       this.#phase = "running";
     } else if (data === "D" || /^D;-?\d+$/u.test(data)) {
       // A shell's first prompt can begin with bare D, including when a
       // foreground process opens another shell on this same terminal.
-      this.#ambiguous = data === "D" && this.#phase === "running";
-      const completed = this.#phase === "running" && !this.#ambiguous;
+      const completed = this.#phase === "running" && data !== "D";
       this.submitted();
       if (completed) this.#phase = "ended";
     } else if (data === "A") {

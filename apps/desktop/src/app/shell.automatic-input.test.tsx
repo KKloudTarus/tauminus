@@ -616,103 +616,109 @@ it("a clean production run asks for its host name, and declining writes no bytes
 
 const osc633 = (mark: string) => "\x1b]633;" + mark + "\x07";
 
-it("requires a completed command and an empty primary prompt for a second OSC 633 production run", async () => {
-  const hosts = fakeHosts();
-  const {
-    hosts: [host],
-  } = await hosts.saveHost({
-    label: "db-prod",
-    address: "reconnect.test",
-    tags: ["prod"],
-  });
-  const writes: string[] = [];
-  let replyBeforeAck: (() => Promise<void>) | undefined;
-  const shell = make(
-    () => allowed,
-    hosts,
-    fakeSnippets(() => []),
-    {
-      async open(spec, size, events) {
-        const stream = await fakeSessions.open(spec, size, events);
-        stream.writeAutomatic = async (data) => {
-          writes.push(data);
-          await replyBeforeAck?.();
-          return allowed;
-        };
-        return stream;
+it.each([
+  ["Bash", ""],
+  ["zsh", osc633("D")],
+])(
+  "requires completion at the original prompt after a nested %s shell",
+  async (_shell, startupMark) => {
+    const hosts = fakeHosts();
+    const {
+      hosts: [host],
+    } = await hosts.saveHost({
+      label: "db-prod",
+      address: "reconnect.test",
+      tags: ["prod"],
+    });
+    const writes: string[] = [];
+    let replyBeforeAck: (() => Promise<void>) | undefined;
+    const shell = make(
+      () => allowed,
+      hosts,
+      fakeSnippets(() => []),
+      {
+        async open(spec, size, events) {
+          const stream = await fakeSessions.open(spec, size, events);
+          stream.writeAutomatic = async (data) => {
+            writes.push(data);
+            await replyBeforeAck?.();
+            return allowed;
+          };
+          return stream;
+        },
       },
-    },
-  );
-  await shell.hosts.load();
-  const spec = specFor(host!);
-  if (typeof spec === "string") throw Error(spec);
-  shell.workspace.newTab(HOME_TERMINAL, spec);
-  const [pane] = await mount(shell);
-  const target = shell.snippetTargets()[0]!;
-  const show = (text: string) => new Promise<void>((done) => pane!.terminal.write(text, done));
-  const confirm = vi.fn<Parameters<AppShell["sendSnippet"]>[3]>(async () => true);
-  const report = vi.fn<Parameters<AppShell["sendSnippet"]>[4]>();
-  const run = (cmd: string) =>
-    shell.sendSnippet(target, cmd + "\r", false, confirm, report, () => true);
-  const refused = async () => {
-    await run("hostname");
-    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "skipped" }));
-    expect(writes).toEqual(["pwd\r"]);
-  };
-  await show("\r\n" + osc633("A") + "$ " + osc633("B"));
-  const primary = osc633("C") + osc633("D;0") + "\r\n" + osc633("A") + "$ " + osc633("B");
-  replyBeforeAck = () => show(primary);
-  await run("pwd");
-  replyBeforeAck = undefined;
-  expect(pane!.snippetLineUnknown).toBe(false);
-  confirm.mockImplementationOnce(async () => {
+    );
+    await shell.hosts.load();
+    const spec = specFor(host!);
+    if (typeof spec === "string") throw Error(spec);
+    shell.workspace.newTab(HOME_TERMINAL, spec);
+    const [pane] = await mount(shell);
+    const target = shell.snippetTargets()[0]!;
+    const show = (text: string) => new Promise<void>((done) => pane!.terminal.write(text, done));
+    const confirm = vi.fn<Parameters<AppShell["sendSnippet"]>[3]>(async () => true);
+    const report = vi.fn<Parameters<AppShell["sendSnippet"]>[4]>();
+    const run = (cmd: string) =>
+      shell.sendSnippet(target, cmd + "\r", false, confirm, report, () => true);
+    const refused = async () => {
+      await run("hostname");
+      expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "skipped" }));
+      expect(writes).toEqual(["pwd\r"]);
+    };
+    await show("\r\n" + osc633("A") + "$ " + osc633("B"));
+    const primary = osc633("C") + osc633("D;0") + "\r\n" + osc633("A") + "$ " + osc633("B");
+    replyBeforeAck = () => show(primary);
+    await run("pwd");
+    replyBeforeAck = undefined;
+    expect(pane!.snippetLineUnknown).toBe(false);
+    confirm.mockImplementationOnce(async () => {
+      await show(primary);
+      return true;
+    });
+    await refused();
+    await show("pwd\r\n" + osc633("C") + "/srv\r\n$ ");
+    await refused();
+    await show(osc633("F") + "> " + osc633("G"));
+    await refused();
+    await show(osc633("C") + osc633("D;0"));
+    await refused();
+    await show("\r\n" + osc633("A") + "$ " + osc633("B") + "pending");
+    await refused();
+    await show("\x1b[7D\x1b[K");
+    expect(pane!.snippetLineUnknown).toBe(false);
+    // While confirmation is open the shell moves off the empty primary prompt.
+    confirm.mockImplementationOnce(async () => {
+      await show("\r\n" + osc633("F") + "> " + osc633("G"));
+      return true;
+    });
+    await refused();
+    expect(confirm).toHaveBeenCalledTimes(3);
     await show(primary);
-    return true;
-  });
-  await refused();
-  await show("pwd\r\n" + osc633("C") + "/srv\r\n$ ");
-  await refused();
-  await show(osc633("F") + "> " + osc633("G"));
-  await refused();
-  await show(osc633("C") + osc633("D;0"));
-  await refused();
-  await show("\r\n" + osc633("A") + "$ " + osc633("B") + "pending");
-  await refused();
-  await show("\x1b[7D\x1b[K");
-  expect(pane!.snippetLineUnknown).toBe(false);
-  // While confirmation is open the shell moves off the empty primary prompt.
-  confirm.mockImplementationOnce(async () => {
-    await show("\r\n" + osc633("F") + "> " + osc633("G"));
-    return true;
-  });
-  await refused();
-  expect(confirm).toHaveBeenCalledTimes(3);
-  await show(primary);
-  await run("hostname");
-  expect(confirm).toHaveBeenLastCalledWith(
-    expect.objectContaining({ typed: true, host: "db-prod", text: "hostname\n" }),
-  );
-  expect(confirm).toHaveBeenCalledTimes(4);
-  expect(writes).toEqual(["pwd\r", "hostname\r"]);
-  // A nested shell can finish its own commands. Its later primary prompt
-  // cannot identify the shell against which the user confirmed this run.
-  await show(osc633("C") + osc633("D") + "\r\n" + osc633("A") + "$ " + osc633("B"));
-  await run("date");
-  await show(primary);
-  await run("date");
-  expect(confirm).toHaveBeenCalledTimes(4);
-  expect(writes).toEqual(["pwd\r", "hostname\r"]);
+    await run("hostname");
+    expect(confirm).toHaveBeenLastCalledWith(
+      expect.objectContaining({ typed: true, host: "db-prod", text: "hostname\n" }),
+    );
+    expect(confirm).toHaveBeenCalledTimes(4);
+    expect(writes).toEqual(["pwd\r", "hostname\r"]);
+    // A nested shell can finish its own commands. Its later primary prompt
+    // cannot identify the shell against which the user confirmed this run.
+    await show(osc633("C") + startupMark + "\r\n" + osc633("A") + "$ " + osc633("B"));
+    await run("date");
+    await show(primary);
+    await run("date");
+    expect(confirm).toHaveBeenCalledTimes(4);
+    expect(writes).toEqual(["pwd\r", "hostname\r"]);
 
-  pane!.interrupt();
-  await run("date");
-  await show(primary);
-  expect(pane!.snippetLineUnknown).toBe(false);
-  // Keep the key echo off screen while trying a recovered production run.
-  pane!.type("x");
-  await run("whoami");
-  expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "skipped" }));
-  expect(writes).toEqual(["pwd\r", "hostname\r", "date\r"]);
-});
+    pane!.interrupt();
+    await run("date");
+    await show(primary);
+    expect(pane!.snippetLineUnknown).toBe(false);
+    // Keep the key echo off screen while trying a recovered production run.
+    pane!.type("x");
+    await run("whoami");
+    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "skipped" }));
+    expect(writes).toEqual(["pwd\r", "hostname\r", "date\r"]);
+  },
+);
 
 it("pastes printable text with no Enter and rejects multiline or control bytes at the send boundary", async () => {
   const chunks: string[] = [];
