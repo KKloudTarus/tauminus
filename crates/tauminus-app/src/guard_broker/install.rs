@@ -1034,7 +1034,7 @@ impl HelperInstaller {
         let mut stage: Option<Box<dyn ProjectStage>> = None;
         let mut record: Option<String> = None;
         let mut step = machine.next(Event::Start);
-        let mut outcome = loop {
+        let outcome = loop {
             // Every step goes over the connection `see` took. Before each one
             // that reaches the host, the host still resolves to the login the
             // offer was for and its guard is the one the user confirmed under:
@@ -1071,6 +1071,19 @@ impl HelperInstaller {
             };
             step = machine.next(event);
         };
+        self.settle(&plan, stage, record, outcome).await
+    }
+
+    /// After the steps: removes a partial still held, closes the consent
+    /// record, and keeps or clears what is known of the host.
+    async fn settle(
+        &self,
+        plan: &Plan,
+        mut stage: Option<Box<dyn ProjectStage>>,
+        record: Option<String>,
+        mut outcome: InstallOutcome,
+    ) -> InstallOutcome {
+        let host = &plan.host;
         // Whatever ended the install, a partial still held is removed, and a
         // removal that fails is said.
         if let Some(stage) = stage.take()
@@ -1089,7 +1102,7 @@ impl HelperInstaller {
             } else {
                 RunOutcome::Failed
             };
-            if self.records.finish(&request.host, &id, run).await.is_err() {
+            if self.records.finish(host, &id, run).await.is_err() {
                 // The row stays open and reads as an install that did not end.
                 tracing::warn!("a guard helper install record could not be closed");
                 if let InstallOutcome::Installed { recorded, .. } = &mut outcome {
@@ -1100,13 +1113,13 @@ impl HelperInstaller {
         if outcome.installed() {
             // A verdict of "no helper" kept for the host is stale now, and so is
             // a noexec home observed before.
-            self.locator.forget(&at);
-            let _ = self.records.clear_unsupported(&request.host).await;
+            self.locator.forget(&HostRef::Saved(host.clone()));
+            let _ = self.records.clear_unsupported(host).await;
         } else if (matches!(&outcome, InstallOutcome::NoExec)
             || matches!(&outcome, InstallOutcome::Left { cause, .. } if **cause == InstallOutcome::NoExec))
             && self
                 .records
-                .mark_unsupported(&request.host, noexec_mark(&plan))
+                .mark_unsupported(host, noexec_mark(plan))
                 .await
                 .is_err()
         {
