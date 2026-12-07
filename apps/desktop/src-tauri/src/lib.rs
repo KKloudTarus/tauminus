@@ -540,6 +540,31 @@ impl tauminus_app::ports::HostFs for LocalOnlyHostFs {
     }
 }
 
+/// The state of every command that needs the saved hosts, when they could not
+/// be read: this computer only, and the reason for the rest.
+fn manage_projects_unavailable<R: tauri::Runtime>(app: &tauri::App<R>, reason: &str) {
+    app.manage(inspector::GitState(None));
+    app.manage(projects::ProjectLogins(None));
+    app.manage(preflight::PreflightState(None, None));
+    app.manage(runtime_install::InstallState(None));
+    app.manage(guard::GuardState(None));
+    app.manage(inventory::InventoryState {
+        inventory: None,
+        assignments: None,
+        access: None,
+    });
+    app.manage(projects::ProjectsState::Unavailable(format!(
+        "the saved hosts could not be read: {reason}"
+    )));
+    app.manage(Arc::new(tauminus_app::ProjectFiles::new(
+        Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
+        Arc::new(fs::CharsetFileCodec),
+    )));
+    app.manage(Arc::new(tauminus_app::GitChanges::new(Arc::new(
+        LocalHost::new(),
+    ))));
+}
+
 fn manage_projects<R: tauri::Runtime>(
     app: &tauri::App<R>,
     config_dir: &std::path::Path,
@@ -550,26 +575,7 @@ fn manage_projects<R: tauri::Runtime>(
     let hosts = match &*app.state::<hosts::Hosts>() {
         hosts::Hosts::Ready(book) => Arc::clone(book),
         hosts::Hosts::Unavailable(reason) => {
-            app.manage(inspector::GitState(None));
-            app.manage(projects::ProjectLogins(None));
-            app.manage(preflight::PreflightState(None, None));
-            app.manage(runtime_install::InstallState(None));
-            app.manage(guard::GuardState(None));
-            app.manage(inventory::InventoryState {
-                inventory: None,
-                assignments: None,
-                access: None,
-            });
-            app.manage(projects::ProjectsState::Unavailable(format!(
-                "the saved hosts could not be read: {reason}"
-            )));
-            app.manage(Arc::new(tauminus_app::ProjectFiles::new(
-                Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
-                Arc::new(fs::CharsetFileCodec),
-            )));
-            app.manage(Arc::new(tauminus_app::GitChanges::new(Arc::new(
-                LocalHost::new(),
-            ))));
+            manage_projects_unavailable(app, reason);
             return None;
         }
     };
