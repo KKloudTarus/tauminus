@@ -1029,9 +1029,14 @@ export class TerminalController {
   }
 
   /** Raises {@link inputEpoch} and tells the backend. O(1). */
-  invalidateInput(): void {
+  invalidateInput(): void | Promise<void> {
     this.#inputEpoch += 1;
-    this.#session?.inputChanged?.(this.#inputEpoch);
+    const acknowledgement = this.#session?.inputChanged?.(this.#inputEpoch);
+    // Prompt changes also invalidate input without awaiting a UI transition.
+    acknowledgement?.catch((error: unknown) =>
+      console.warn("Could not report an input change", error),
+    );
+    return acknowledgement;
   }
 
   /** Whether the shell is asking for a password or another secret now. */

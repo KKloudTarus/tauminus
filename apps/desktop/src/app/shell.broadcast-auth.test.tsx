@@ -90,7 +90,7 @@ const ghost = () => document.querySelector(".terminal-history-suggestion")?.text
  * transport takes is refused, as the backend refuses it, when a pane it was
  * decided on reported a newer input epoch first.
  */
-function heldWrites() {
+function heldWrites(invalidate?: (apply: () => void) => void | Promise<void>) {
   const writes = new Map<number, string[]>();
   const calls = new Map<number, number>();
   const guarded = new Map<number, (readonly AgentInputGuardView[])[]>();
@@ -105,7 +105,10 @@ function heldWrites() {
         bytes.push(data);
       };
       stream.inputChanged = (epoch) => {
-        epochs.set(stream.id, Math.max(epochs.get(stream.id) ?? 0, epoch));
+        const apply = () => {
+          epochs.set(stream.id, Math.max(epochs.get(stream.id) ?? 0, epoch));
+        };
+        return invalidate ? invalidate(apply) : apply();
       };
       stream.writeAutomatic = (data, _confirmed, guards) => {
         calls.set(stream.id, (calls.get(stream.id) ?? 0) + 1);
@@ -694,6 +697,43 @@ describe("broadcast at authentication prompts", () => {
       );
       expect(calls.get(two.sessionId!)).toBe(1);
       expect(writes.get(two.sessionId!)).toEqual([]);
+    },
+  );
+
+  it.each(["writer first", "removal first"])(
+    "publishes removal after the native broadcast handoff has decided: %s",
+    async (order) => {
+      let delay = false;
+      let acknowledge: (() => void) | undefined;
+      const { sessions, writes, held } = heldWrites((apply) => {
+        if (!delay) return apply();
+        return new Promise<void>((resolve) => {
+          acknowledge = () => {
+            apply();
+            resolve();
+          };
+        });
+      });
+      const { app, one, two } = await twoPanes(undefined, { sessions });
+      const [, peer] = paneIds(app.workspace.activeTab!.root);
+      broadcastTab(app);
+      one.terminal.input("x");
+      await vi.waitFor(() => expect(held.has(two.sessionId!)).toBe(true));
+      delay = true;
+      app.broadcast.remove(peer!);
+      expect(acknowledge).toBeTypeOf("function");
+      expect(app.broadcast.getSnapshot().has(peer!)).toBe(true);
+      expect(app.broadcast.targets(paneIds(app.workspace.activeTab!.root)[0]!)).not.toContain(peer);
+      one.terminal.input("y");
+      expect(document.querySelectorAll('[data-testid="broadcast-badge"]')).toHaveLength(2);
+      if (order === "writer first") held.get(two.sessionId!)!.answer(true);
+      acknowledge!();
+      await vi.waitFor(() => expect(app.broadcast.getSnapshot().has(peer!)).toBe(false));
+      if (order === "removal first") held.get(two.sessionId!)!.answer(true);
+      expect(writes.get(two.sessionId!)).toEqual(order === "writer first" ? ["x"] : []);
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll('[data-testid="broadcast-badge"]')).toHaveLength(1),
+      );
     },
   );
 

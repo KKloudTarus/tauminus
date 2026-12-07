@@ -358,7 +358,10 @@ export class AppShell {
   /** As the backend limits system notifications, so most calls are not made. */
   readonly #systemNotices = new SendLimiter(30_000, Number.POSITIVE_INFINITY, false);
   /** The panes that type together. */
-  readonly broadcast = new Broadcast();
+  readonly broadcast = new Broadcast(
+    (pane) => this.workspace.terminal(pane)?.invalidateInput(),
+    (error) => this.hosts.notify(`Broadcast selection could not be updated: ${messageOf(error)}`),
+  );
   readonly automaticInput: AutomaticInput;
   /** Stops saving the open tabs, once restoring started it. */
   #workspaceClient: WorkspacesClient | undefined;
@@ -795,7 +798,7 @@ export class AppShell {
         controller.terminal.onWriteParsed(() => {
           if (this.broadcast.has(paneId) && controller.atSecretPrompt) {
             this.#authRevision.set(controller, (this.#authRevision.get(controller) ?? 0) + 1);
-            controller.invalidateInput();
+            void controller.invalidateInput();
           }
         });
         controller.setInputListener(
@@ -868,26 +871,11 @@ export class AppShell {
     void this.migration?.load();
     this.tabNames = new TabNames(this.workspace);
     this.workspace.subscribe(() => this.#syncWatched());
-    // A pane that leaves or joins a broadcast changes what its automatic
-    // input was decided on: the backend is told before any later handoff.
-    // O(P), P ≤ 64.
-    let members = new Map<PaneId, number | undefined>();
-    this.broadcast.subscribe(() => {
-      const now = new Map(
-        [...this.broadcast.getSnapshot()].map((pane) => [pane, this.broadcast.membership(pane)]),
-      );
-      for (const pane of new Set([...members.keys(), ...now.keys()]))
-        if (members.get(pane) !== now.get(pane)) this.workspace.terminal(pane)?.invalidateInput();
-      members = now;
-    });
     // A closed pane leaves the broadcast. Read from the layout, which
     // changes before the pane is disposed. O(P), P ≤ 64.
     this.workspace.subscribe(() => {
-      if (this.broadcast.getSnapshot().size === 0) return;
       const open = new Set(this.workspace.getSnapshot().tabs.flatMap((t) => paneIds(t.root)));
-      for (const pane of this.broadcast.getSnapshot()) {
-        if (!open.has(pane)) this.broadcast.remove(pane);
-      }
+      this.broadcast.retain(open);
       for (const pane of this.#secret.keys()) if (!open.has(pane)) this.#secret.delete(pane);
     });
     // The tab each project showed last, and a picked project gives way to
@@ -2068,7 +2056,7 @@ export class AppShell {
     const row = this.#cursorRow(pane);
     if (row === undefined) return;
     this.#secret.set(pane, row);
-    this.workspace.terminal(pane)?.invalidateInput();
+    void this.workspace.terminal(pane)?.invalidateInput();
   }
 
   /** Whether `pane` is still in the secret it started: same row, not ended. */
