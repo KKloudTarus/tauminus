@@ -355,6 +355,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
 }
 
 /// Where the app keeps its files and finds the user's.
+#[derive(Clone)]
 pub(crate) struct Paths {
     pub(crate) config_dir: std::path::PathBuf,
     /// Data that belongs to this machine and run, such as the preview
@@ -1018,6 +1019,7 @@ fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<S
 /// app and the IPC tests share it, so a command never asks for state the
 /// app does not manage.
 pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
+    app.manage(paths.clone());
     let Paths {
         config_dir,
         local_data_dir,
@@ -1063,7 +1065,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(Arc::new(tauminus_app::Files::new(Arc::clone(&connections))));
     app.manage(files::UploadState(config_dir.join("transfers")));
     app.manage(files::Home(home.clone()));
-    app.manage(drops::Drops::default());
+    drops::install(app);
     let forwards = Arc::new(tauminus_app::Forwards::new(
         Arc::clone(&connections),
         Arc::new(tauminus_ssh::OsPorts),
@@ -1160,12 +1162,12 @@ fn open_vault<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Pa
     {
         presence.set_window(hwnd.0 as isize);
     }
+    let idle = app
+        .state::<settings::Settings>()
+        .book()
+        .map_or(tauminus_app::vault::DEFAULT_IDLE, vault::idle_duration);
     let vault = tauri::async_runtime::block_on(async {
-        Vault::with_presence(
-            Arc::new(backend),
-            tauminus_app::vault::DEFAULT_IDLE,
-            presence,
-        )
+        Vault::with_presence(Arc::new(backend), idle, presence)
     });
     // Secrets from password managers (ADR 0035): read through their own
     // CLIs, and a new reference only once the user allows it. A consent
@@ -1359,19 +1361,6 @@ pub fn run() -> anyhow::Result<()> {
                         handle
                             .state::<Arc<host_links::SavedLinks>>()
                             .focus(*focused);
-                    }
-                    if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
-                        paths,
-                        position,
-                    }) = event
-                    {
-                        // Per drop: the window may have moved to another screen.
-                        let scale = this.scale_factor().unwrap_or(1.0);
-                        handle.state::<drops::Drops>().dropped(
-                            paths,
-                            position.x / scale,
-                            position.y / scale,
-                        );
                     }
                 });
             }
