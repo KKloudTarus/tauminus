@@ -1008,6 +1008,81 @@ async fn set_limits_never_stops_the_queue() {
     until(&files, transfer, |t| t.status == TransferStatus::Completed).await;
 }
 
+#[tokio::test]
+async fn a_transfer_names_the_saved_host_it_reaches() {
+    let (_connector, files) = files();
+    let id = open(&files).await;
+    let transfer = download(&files, id, "a");
+    let state = until(&files, transfer, |_| true).await;
+    assert_eq!(state.hosts, vec![login("db", "db.internal").host]);
+}
+
+#[tokio::test]
+async fn cancelling_a_host_lets_go_of_the_session_its_last_transfer_left() {
+    let (connector, files) = files();
+    files.set_limits(limits(1));
+    let id = open(&files).await;
+    let transfer = download(&files, id, "a");
+    until(&files, transfer, |t| t.status == TransferStatus::Completed).await;
+    let opens = || {
+        connector.made.lock().unwrap()[0]
+            .sftp_opens
+            .load(Ordering::SeqCst)
+    };
+    // One for browsing, one left idle by the transfer.
+    assert_eq!(opens(), 2);
+    assert_eq!(files.cancel_host(&login("db", "db.internal").host), 0);
+    let id = open(&files).await;
+    assert_eq!(opens(), 3);
+    let transfer = download(&files, id, "b");
+    until(&files, transfer, |t| t.status == TransferStatus::Completed).await;
+    // The idle one went with the host, so this transfer opened its own.
+    assert_eq!(opens(), 4);
+}
+
+#[tokio::test]
+async fn cancelling_a_host_stops_its_unfinished_transfers_and_nothing_else() {
+    let (connector, files) = files();
+    files.set_limits(limits(1));
+    let db = open(&files).await;
+    let web = files
+        .open(&login("web", "web.internal"), prompter())
+        .await
+        .unwrap();
+    let done = download(&files, web, "done");
+    until(&files, done, |t| t.status == TransferStatus::Completed).await;
+    let fake = sftp(&connector);
+    fake.size.store(100, Ordering::SeqCst);
+    *fake.delay.lock().unwrap() = Duration::from_secs(60);
+    let running = download(&files, db, "big");
+    let waiting = download(&files, db, "next");
+    let held = download(&files, db, "held");
+    let parked = download(&files, web, "later");
+    until(&files, running, |t| t.progress.done >= 1).await;
+    files.pause(held).unwrap();
+    files.pause(parked).unwrap();
+    let db_host = login("db", "db.internal").host;
+    assert_eq!(
+        files.cancel_host(&db_host),
+        3,
+        "running, waiting and paused"
+    );
+    let rows = settle(&files).await;
+    let state_of = |id: u64| rows.iter().find(|t| t.id == id).unwrap().status;
+    assert_eq!(state_of(running), TransferStatus::Cancelled);
+    assert_eq!(state_of(waiting), TransferStatus::Cancelled);
+    assert_eq!(state_of(held), TransferStatus::Cancelled);
+    assert_eq!(state_of(parked), TransferStatus::Paused, "another host's");
+    assert_eq!(
+        state_of(done),
+        TransferStatus::Completed,
+        "finished rows stay"
+    );
+    assert!(files.sftp(db).is_err(), "its browse session is closed");
+    assert!(files.sftp(web).is_ok(), "another host's is not");
+    assert_eq!(files.cancel_host(&db_host), 0, "nothing is left to cancel");
+}
+
 mod host_to_host {
     use super::*;
     use crate::fakes::FakeFile;
@@ -1143,6 +1218,30 @@ mod host_to_host {
         );
         assert!(dst.sftp.store.parts.lock().unwrap().is_empty());
         assert_eq!(src.sftp.store.closed_reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_copy_reaches_both_hosts_and_cancelling_either_stops_it() {
+        let size = 6 * 1024 * 1024;
+        let (connector, files, from, to) = two_hosts(size).await;
+        let dst = side(&connector, 1);
+        dst.sftp.size.store(size as u64, Ordering::SeqCst);
+        *dst.sftp.store.write_delay.lock().unwrap() = Duration::from_millis(40);
+        let id = files
+            .copy(from, "/srv/a.bin", to, "/out", false, "/tmp/s".into())
+            .unwrap();
+        let running = until(&files, id, |t| t.progress.done >= 512 * 1024).await;
+        assert_eq!(
+            running.hosts,
+            vec![
+                login("web", "web.internal").host,
+                login("db", "db.internal").host
+            ],
+            "the destination first, then the source"
+        );
+        // The source host alone is enough to stop it.
+        assert_eq!(files.cancel_host(&login("db", "db.internal").host), 1);
+        until(&files, id, |t| t.status == TransferStatus::Cancelled).await;
     }
 
     #[tokio::test]

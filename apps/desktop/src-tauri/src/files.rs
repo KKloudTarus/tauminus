@@ -146,6 +146,9 @@ pub(crate) struct TransferView {
     /// Where the bytes come from, and where they go.
     pub(crate) source: String,
     pub(crate) destination: String,
+    /// The ids of the saved hosts it reaches: its own and, for a host-to-host
+    /// copy, the source's.
+    pub(crate) hosts: Vec<String>,
     pub(crate) done: f64,
     pub(crate) total: f64,
     pub(crate) resumed_from: f64,
@@ -180,6 +183,11 @@ impl From<TransferState> for TransferView {
             name: state.name,
             source: state.source,
             destination: state.destination,
+            hosts: state
+                .hosts
+                .iter()
+                .map(|host| host.as_str().to_owned())
+                .collect(),
             done: as_number(state.progress.done),
             total: as_number(state.progress.total),
             resumed_from: as_number(state.progress.resumed_from),

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauminus_app::{Forwards, HostBook, HostBookError, ImportReport};
+use tauminus_app::{Files, Forwards, HostBook, HostBookError, ImportReport};
 use tauminus_domain::{
     Decision, Encoding, EnvError, EnvVar, Group, GroupId, GuardSettings, Hop, Host, HostId,
     HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_HOSTS,
@@ -1226,6 +1226,7 @@ pub(crate) async fn host_duplicate(
 pub(crate) async fn host_delete(
     hosts: State<'_, Hosts>,
     forwards: State<'_, Arc<Forwards>>,
+    files: State<'_, Arc<Files>>,
     settings: State<'_, crate::settings::Settings>,
     installs: State<'_, crate::runtime_install::InstallState>,
     id: String,
@@ -1235,6 +1236,9 @@ pub(crate) async fn host_delete(
     book.edit(|inventory| inventory.remove_host(&id).map(drop))
         .await?;
     forwards.stop_host(&id);
+    // Its transfers stop and its file sessions close: nothing keeps working
+    // for a host that is gone.
+    files.cancel_host(&id);
     // The host's install rows and slot go with it (ADR 0042).
     if let Some(installs) = &installs.0 {
         installs

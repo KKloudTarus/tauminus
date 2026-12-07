@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_domain::{
-    HostId, LocalOs, Start, TransferLimits, TransferMachine, TransferOutcome, TransferStop,
-    TransferTransitionError, local_name, remote_join,
+    HostId, HostRef, LocalOs, Start, TransferLimits, TransferMachine, TransferOutcome,
+    TransferStop, TransferTransitionError, local_name, remote_join,
 };
 pub use tauminus_domain::{MAX_LIVE_TRANSFERS as MAX_QUEUED, TransferEffect, TransferStatus};
 use thiserror::Error;
@@ -103,6 +103,9 @@ pub struct TransferState {
     pub source: String,
     /// Where they go.
     pub destination: String,
+    /// The saved hosts it reaches: its own and, for a host-to-host copy, the
+    /// source's. None for a project download that stays on this machine.
+    pub hosts: Vec<HostId>,
     pub progress: TransferProgress,
     pub status: TransferStatus,
     /// Why it failed.
@@ -727,6 +730,41 @@ impl Files {
             .count()
     }
 
+    /// Cancels every transfer of `host` that has not finished, waiting, running
+    /// or paused, on either side of a copy, and lets go of the host's file
+    /// sessions and idle connections. Finished rows stay as they are. Returns
+    /// how many transfers it cancelled.
+    pub fn cancel_host(&self, host: &HostId) -> usize {
+        let ids: Vec<u64> = {
+            let state = self.inner.lock();
+            state
+                .machine
+                .list()
+                .into_iter()
+                .filter(|shown| {
+                    matches!(
+                        shown.status,
+                        TransferStatus::Queued
+                            | TransferStatus::Transferring
+                            | TransferStatus::Paused
+                    )
+                })
+                .filter(|shown| {
+                    state
+                        .items
+                        .get(&shown.id)
+                        .is_some_and(|item| hosts_of(&item.target).contains(host))
+                })
+                .map(|shown| shown.id)
+                .collect()
+        };
+        let cancelled = self.cancel_many(&ids);
+        let mut state = self.inner.lock();
+        state.sessions.retain(|_, session| session.host != *host);
+        state.idle.remove(host);
+        cancelled
+    }
+
     /// Removes the finished rows: Completed, Failed and Cancelled. It
     /// names no file and deletes none, so what was transferred stays. A
     /// part file a Failed item left stays too, and adding the same file
@@ -763,6 +801,7 @@ impl Files {
                     name: item.name.clone(),
                     source: item.source.clone(),
                     destination: item.destination.clone(),
+                    hosts: hosts_of(&item.target),
                     progress,
                     status: shown.status,
                     cause: shown.cause,
@@ -1020,6 +1059,25 @@ fn signal(state: &mut State, id: u64) {
 /// Cancels one item. A running one stops and discards on its way out; one
 /// that holds no worker is Cancelled at once and its part files go in the
 /// background, with its target kept busy until they are gone.
+/// The saved hosts a queued transfer reaches, its own first.
+fn hosts_of(target: &QueuedTarget) -> Vec<HostId> {
+    match target {
+        QueuedTarget::Remote(target) => {
+            let mut hosts = vec![target.host.clone()];
+            if let Some(origin) = &target.origin
+                && origin.host != target.host
+            {
+                hosts.push(origin.host.clone());
+            }
+            hosts
+        }
+        QueuedTarget::Project(download) => match &download.scope.host {
+            HostRef::Saved(host) => vec![host.clone()],
+            HostRef::Local => Vec::new(),
+        },
+    }
+}
+
 fn cancel_one(inner: &Arc<Inner>, id: u64) -> bool {
     let discard = {
         let mut state = inner.lock();

@@ -3455,6 +3455,11 @@ export type TransferView = {
 	/**  Where the bytes come from, and where they go. */
 	source: string,
 	destination: string,
+	/**
+	 *  The ids of the saved hosts it reaches: its own and, for a host-to-host
+	 *  copy, the source's.
+	 */
+	hosts: string[],
 	done: number | null,
 	total: number | null,
 	resumedFrom: number | null,

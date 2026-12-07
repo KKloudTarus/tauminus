@@ -80,6 +80,7 @@ fn state(status: TransferStatus) -> TransferState {
         name: "a.log".into(),
         source: "/home/me/a.log".into(),
         destination: "/srv/a.log".into(),
+        hosts: vec![tauminus_domain::HostId::parse("web").unwrap()],
         progress: tauminus_app::ports::TransferProgress {
             done: 5,
             total: 10,
@@ -122,6 +123,7 @@ fn a_failed_row_carries_its_cause_and_the_resume_note() {
     assert_eq!(view["resume"]["offset"], 4096.0);
     assert_eq!(view["source"], "/home/me/a.log");
     assert_eq!(view["destination"], "/srv/a.log");
+    assert_eq!(view["hosts"], serde_json::json!(["web"]));
     let mut paused = state(TransferStatus::Paused);
     paused.resume = Some(Start::Fresh);
     let view = serde_json::to_value(TransferView::from(paused)).unwrap();
