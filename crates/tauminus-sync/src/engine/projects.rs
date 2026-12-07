@@ -42,23 +42,27 @@ pub(super) fn is_record(key: &str) -> bool {
 
 #[derive(Serialize)]
 pub(super) struct DocumentsOut<'a> {
-    projects: ProjectDocument<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projects: Option<VersionedDocument<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<VersionedDocument<'a>>,
 }
 
 #[derive(Serialize)]
-struct ProjectDocument<'a> {
+struct VersionedDocument<'a> {
     version: u32,
     doc: &'a Doc,
 }
 
 impl<'a> DocumentsOut<'a> {
-    pub(super) fn of(doc: &'a Doc) -> Option<Self> {
-        (!doc.records.is_empty()).then_some(Self {
-            projects: ProjectDocument {
-                version: interchange::PROJECTS_VERSION,
-                doc,
-            },
-        })
+    pub(super) fn of(projects: Option<&'a Doc>, settings: Option<&'a Doc>) -> Option<Self> {
+        let part = |doc: Option<&'a Doc>, version| {
+            doc.filter(|d| !d.records.is_empty())
+                .map(|doc| VersionedDocument { version, doc })
+        };
+        let projects = part(projects, interchange::PROJECTS_VERSION);
+        let settings = part(settings, interchange::SETTINGS_VERSION);
+        (projects.is_some() || settings.is_some()).then_some(Self { projects, settings })
     }
 }
 
@@ -66,6 +70,7 @@ impl<'a> DocumentsOut<'a> {
 pub(super) struct DocumentsIn {
     // The version must be checked before interpreting a possibly newer doc.
     projects: Option<Value>,
+    pub(super) settings: Option<Value>,
 }
 
 impl Read {

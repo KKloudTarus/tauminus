@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { SettingReviewView } from "@/ipc/sync.ts";
 import type { ReviewView, SyncClient, SyncStatusView, TargetInput } from "@/ipc/index.ts";
 
 export interface SyncState {
@@ -10,9 +11,10 @@ export interface SyncState {
   readonly reviews: readonly ReviewView[];
   /** How many hosts are noted in all. */
   readonly noted: number;
+  readonly settings: readonly SettingReviewView[];
 }
 
-const EMPTY: SyncState = { status: undefined, reviews: [], noted: 0 };
+const EMPTY: SyncState = { status: undefined, reviews: [], settings: [], noted: 0 };
 
 /**
  * Sync as the UI sees it, outside React. Each change asks the backend and
@@ -25,6 +27,7 @@ export class SyncStore {
   #state: SyncState = EMPTY;
   #listening = false;
   #lastRun: number | undefined;
+  #reviewRead = 0;
 
   /** `synced` hears of each run that changed the saved lists. */
   constructor(client: SyncClient, synced: () => void = () => {}) {
@@ -86,6 +89,13 @@ export class SyncStore {
     return stale;
   }
 
+  async resolveSetting(fingerprint: string, incoming: boolean): Promise<boolean> {
+    const applied = await this.#client.resolveSetting(fingerprint, incoming);
+    if (applied) this.#synced();
+    await this.#reload();
+    return applied;
+  }
+
   chooseFolder(): Promise<string | null> {
     return this.#client.chooseFolder();
   }
@@ -102,8 +112,12 @@ export class SyncStore {
   }
 
   async #reload(): Promise<void> {
-    const { reviews, noted } = await this.#client.reviews();
-    this.#set({ ...this.#state, reviews, noted });
+    const read = ++this.#reviewRead;
+    const [{ reviews, noted }, settings] = await Promise.all([
+      this.#client.reviews(),
+      this.#client.settingReviews(),
+    ]);
+    if (read === this.#reviewRead) this.#set({ ...this.#state, reviews, noted, settings });
   }
 
   #set(state: SyncState): void {

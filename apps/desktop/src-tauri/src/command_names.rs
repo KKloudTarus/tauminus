@@ -238,6 +238,8 @@ const COMMANDS: &[&str] = &[
     "sync_leave",
     "sync_reviews",
     "sync_review_accept",
+    "sync_setting_reviews",
+    "sync_resolve_setting",
     "sync_choose_folder",
     "settings_list",
     "settings_overrides",

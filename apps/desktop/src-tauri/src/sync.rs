@@ -29,7 +29,7 @@ use crate::ipc::{CommandError, ErrorCode};
 impl From<SyncError> for CommandError {
     fn from(error: SyncError) -> Self {
         let code = match &error {
-            SyncError::Target(_) => ErrorCode::ConnectFailed,
+            SyncError::Target(_) | SyncError::Offline(_) => ErrorCode::ConnectFailed,
             SyncError::Sealed(_) => ErrorCode::WrongPassword,
             SyncError::Newer(_) => ErrorCode::Unsupported,
             SyncError::Invalid(_) => ErrorCode::StoreFailed,
@@ -448,6 +448,7 @@ pub(crate) struct ReportView {
     pub(crate) at: f64,
     /// The saved hosts or snippets changed while it ran.
     pub(crate) changed: bool,
+    pub(crate) offline: bool,
     pub(crate) error: Option<String>,
     pub(crate) clashes: Vec<ClashView>,
     pub(crate) repairs: Vec<String>,
@@ -468,6 +469,7 @@ impl From<Report> for ReportView {
             Ok(summary) => Self {
                 at,
                 changed: report.changed,
+                offline: report.offline,
                 error: None,
                 clashes: summary
                     .clashes
@@ -485,6 +487,7 @@ impl From<Report> for ReportView {
             Err(message) => Self {
                 at,
                 changed: report.changed,
+                offline: report.offline,
                 error: Some(message),
                 clashes: Vec::new(),
                 repairs: Vec::new(),
@@ -771,6 +774,53 @@ pub(crate) struct SeenInput {
     /// As [`ReviewView::host`].
     pub(crate) host: String,
     pub(crate) fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SettingReviewView {
+    host: Option<String>,
+    id: String,
+    previous: Option<String>,
+    incoming: Option<String>,
+    device: String,
+    fingerprint: String,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn sync_setting_reviews(
+    state: State<'_, SyncState>,
+) -> Result<Vec<SettingReviewView>, CommandError> {
+    let Some(settings) = state.service()?.settings() else {
+        return Ok(Vec::new());
+    };
+    Ok(settings
+        .reviews()
+        .await?
+        .into_iter()
+        .map(|r| SettingReviewView {
+            host: r.host.map(|h| h.to_string()),
+            id: r.id,
+            previous: r.previous.map(|v| v.to_plain()),
+            incoming: r.incoming.map(|v| v.to_plain()),
+            device: r.device,
+            fingerprint: r.fingerprint,
+        })
+        .collect())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn sync_resolve_setting(
+    state: State<'_, SyncState>,
+    fingerprint: String,
+    use_incoming: bool,
+) -> Result<bool, CommandError> {
+    let Some(settings) = state.service()?.settings() else {
+        return Ok(false);
+    };
+    Ok(settings.resolve(fingerprint, use_incoming).await?)
 }
 
 /// The first page of hosts another device changed, waiting for the user.

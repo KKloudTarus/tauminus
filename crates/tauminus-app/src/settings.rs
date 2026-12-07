@@ -51,6 +51,9 @@ use tokio::time::timeout;
 use crate::ports::{BoxFuture, StoreError, StoreLock, unsupported_store_lock};
 use crate::state::{StateError, StateStore};
 
+mod sync_reviews;
+pub use sync_reviews::{SettingReview, SharedSettings};
+
 #[cfg(any(test, feature = "testing"))]
 mod memory;
 #[cfg(any(test, feature = "testing"))]
@@ -161,6 +164,7 @@ struct Core {
     device: Result<Arc<dyn StateStore>, String>,
     inner: RwLock<Inner>,
     writer: Arc<Mutex<()>>,
+    changes: tokio::sync::watch::Sender<u64>,
     timeout: Duration,
 }
 
@@ -284,6 +288,7 @@ impl Core {
                 device: HashMap::new(),
             }),
             writer: Arc::new(Mutex::new(())),
+            changes: tokio::sync::watch::channel(0).0,
             timeout,
         };
         let doc = book.shared_io(book.shared.load()).await?;
@@ -422,6 +427,8 @@ impl Core {
         match self.shared.save(&next).await {
             Ok(()) => {
                 self.write_inner().doc = next;
+                self.changes
+                    .send_modify(|revision| *revision = revision.wrapping_add(1));
                 Ok(())
             }
             Err(StoreError::Conflict) => {
@@ -448,6 +455,10 @@ impl Core {
                 let state = self.state()?;
                 state.put_setting(id.to_owned(), value.to_plain()).await?;
                 self.write_inner().device.insert(id.to_owned(), value);
+                if id.starts_with("sync.") {
+                    self.changes
+                        .send_modify(|revision| *revision = revision.wrapping_add(1));
+                }
             }
             Scope::App => {
                 let mut next = self.read_inner().doc.clone();
@@ -849,6 +860,10 @@ impl SettingsBook {
     #[must_use]
     pub fn registry(&self) -> &Registry {
         &self.core.registry
+    }
+
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.core.changes.subscribe()
     }
 
     /// Whether device settings can be saved.

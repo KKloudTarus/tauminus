@@ -11,6 +11,7 @@ import {
   type ReviewsView,
   type S3Input,
   type SeenInput,
+  type SettingReviewView,
   type SetupSpec,
   type SyncStatusView,
   type TargetInput,
@@ -27,6 +28,7 @@ export type {
   ReviewsView,
   S3Input,
   SeenInput,
+  SettingReviewView,
   SetupSpec,
   SyncStatusView,
   TargetInput,
@@ -50,6 +52,8 @@ export interface SyncClient {
   now(): Promise<SyncStatusView>;
   leave(): Promise<SyncStatusView>;
   reviews(): Promise<ReviewsView>;
+  settingReviews(): Promise<SettingReviewView[]>;
+  resolveSetting(fingerprint: string, useIncoming: boolean): Promise<boolean>;
   /** Resolves to the hosts that changed since they were shown. */
   accept(seen: SeenInput[]): Promise<string[]>;
   /** The system's folder dialog; `null` when nothing was chosen. */
@@ -79,6 +83,9 @@ export const tauriSync: SyncClient = {
   now: () => unwrap(commands.syncNow()),
   leave: () => unwrap(commands.syncLeave()),
   reviews: () => unwrap(commands.syncReviews()),
+  settingReviews: () => unwrap(commands.syncSettingReviews()),
+  resolveSetting: (fingerprint, useIncoming) =>
+    unwrap(commands.syncResolveSetting(fingerprint, useIncoming)),
   accept: (seen) => unwrap(commands.syncReviewAccept(seen)),
   chooseFolder: () => unwrap(commands.syncChooseFolder()),
 };

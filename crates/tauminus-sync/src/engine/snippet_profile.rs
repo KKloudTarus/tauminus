@@ -11,9 +11,11 @@ use std::fs;
 use std::path::Path;
 use tauminus_store::JsonSnippetStore;
 
-const PARTS: [(&str, &str); 4] = [
+const PARTS: [(&str, &str); 6] = [
     ("doc", "doc"),
     ("staged", "staged"),
+    ("settings.doc", "settings.doc"),
+    ("settings.staged", "settings.staged"),
     ("projects.doc", "projects.doc"),
     ("projects.staged", "projects.staged"),
 ];

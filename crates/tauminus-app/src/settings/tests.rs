@@ -20,6 +20,7 @@ const DEFS: &[Definition] = &[
         apply: ApplyMode::Now,
         host: true,
         device: false,
+        sync: tauminus_domain::settings::SyncRule::Shared,
     },
     Definition {
         id: "term.font",
@@ -29,6 +30,7 @@ const DEFS: &[Definition] = &[
         apply: ApplyMode::NewSessions,
         host: true,
         device: false,
+        sync: tauminus_domain::settings::SyncRule::Shared,
     },
     Definition {
         id: "files.depth",
@@ -38,6 +40,7 @@ const DEFS: &[Definition] = &[
         apply: ApplyMode::Apply,
         host: false,
         device: false,
+        sync: tauminus_domain::settings::SyncRule::Shared,
     },
     Definition {
         id: "files.cache",
@@ -47,6 +50,7 @@ const DEFS: &[Definition] = &[
         apply: ApplyMode::Restart,
         host: false,
         device: true,
+        sync: tauminus_domain::settings::SyncRule::Local,
     },
 ];
 const READERS: &[&str] = &["term.bell", "term.font", "files.depth", "files.cache"];
@@ -1522,4 +1526,62 @@ fn a_custom_executable_names_one_absolute_file() {
             "{path}"
         );
     }
+}
+
+#[tokio::test]
+async fn held_sync_values_require_the_reviewed_proposal_and_keep_local_edits() {
+    let rig = rig_with(Registry::builtin()).await;
+    let book = Arc::new(rig.book);
+    let held = Arc::new(MemorySettingsStore::new());
+    let sync = SharedSettings::new(Arc::clone(&book), held.clone());
+    let before = sync.snapshot().await.unwrap();
+    let mut remote = before.clone();
+    remote
+        .app
+        .insert("terminal.paste".into(), Value::Text("always".into()));
+    remote
+        .app
+        .insert("appearance.theme".into(), Value::Text("dark".into()));
+    let devices = BTreeMap::from([(
+        ("setting:app".into(), "terminal.paste".into()),
+        "second-device".into(),
+    )]);
+    assert!(
+        sync.replace_if(before, remote.clone(), &devices, &Default::default())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        book.get("appearance.theme", None).unwrap().0,
+        Value::Text("dark".into())
+    );
+    assert_ne!(
+        book.get("terminal.paste", None).unwrap().0,
+        Value::Text("always".into())
+    );
+    let restarted = SharedSettings::new(Arc::clone(&book), held);
+    let reviews = restarted.reviews().await.unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].device, "second-device");
+    assert_eq!(restarted.snapshot().await.unwrap(), remote);
+    assert!(
+        !restarted
+            .resolve("older fingerprint".into(), true)
+            .await
+            .unwrap()
+    );
+    assert!(
+        restarted
+            .resolve(reviews[0].fingerprint.clone(), false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !restarted
+            .snapshot()
+            .await
+            .unwrap()
+            .app
+            .contains_key("terminal.paste")
+    );
 }

@@ -36,9 +36,7 @@ impl std::fmt::Debug for Connector {
     }
 }
 
-fn target_error(error: &std::io::Error) -> SyncError {
-    SyncError::Target(error.to_string())
-}
+use crate::engine::target_error;
 
 impl Connector {
     /// This device's sync state goes in `dir`, which nothing else uses.

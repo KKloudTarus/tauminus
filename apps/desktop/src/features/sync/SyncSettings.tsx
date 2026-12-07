@@ -1,16 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import {
-  type FormEvent,
-  type ReactNode,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { type FormEvent, type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 
+import type { ProjectsStore } from "@/features/hosts/projects-store.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import type { ReportView, ReviewView, S3Input, TargetKind } from "@/ipc/index.ts";
 
@@ -21,9 +14,8 @@ const FIELD = "field";
 /** At least this many characters, as the backend checks. */
 export const MIN_PASSPHRASE = 12;
 
-interface SyncDialogProps {
+interface SyncSettingsProps {
   store: SyncStore;
-  onClose: () => void;
   onOpenVault: () => void;
   /** Hears the hosts each accept let through; a connect waiting on one
    * of them closes the dialog and goes ahead. */
@@ -31,26 +23,28 @@ interface SyncDialogProps {
 }
 
 /** Sets up sync, shows how it went, and lists what other devices changed. */
-export function SyncDialog({ store, onClose, onOpenVault, onReviewed }: SyncDialogProps) {
-  const { status, reviews, noted } = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
+export function SyncSettings({ store, onOpenVault, onReviewed }: SyncSettingsProps) {
+  const [error, setError] = useState<string>();
+  const { status, reviews, noted, settings } = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+  );
   useEffect(() => {
-    const dialog = dialogRef.current;
-    if (dialog && !dialog.open) dialog.showModal();
     void store.refresh().catch((error: unknown) => console.warn("sync status failed", error));
   }, [store]);
   const setup = status?.setup;
   return (
-    <dialog
-      ref={dialogRef}
-      aria-labelledby={titleId}
-      onClose={onClose}
-      className="panel modal w-[min(680px,94vw)] p-4"
-    >
-      <h2 id={titleId} className="mb-3 font-semibold">
-        Sync
-      </h2>
+    <section className="tm-set-sync" aria-label="Sync settings">
+      <h3>Sync status</h3>
+      <p className="tm-set-note">
+        Only identities marked for sync in the vault are shared. Layout, local paths, agent modes
+        and sessions stay on this device.
+      </p>
+      {setup?.kind === "on" && (
+        <button className="btn" type="button" onClick={onOpenVault}>
+          Choose shared identities
+        </button>
+      )}
       {!setup ? (
         <p className="opacity-70">Reading the sync settings…</p>
       ) : setup.kind === "locked" ? (
@@ -70,9 +64,39 @@ export function SyncDialog({ store, onClose, onOpenVault, onReviewed }: SyncDial
           shown={setup.shown}
           through={setup.through}
           running={status.running}
+          held={settings.length > 0}
           last={status.last}
         />
       )}
+      {settings.map((review) => (
+        <section key={review.fingerprint} aria-label={review.id} className="tm-set-actions">
+          <p>
+            {review.id}
+            {review.host ? ` on ${review.host}` : ""} differs. This device uses{" "}
+            <strong>{review.previous ?? "the default"}</strong>. {review.device.slice(0, 8)} uses{" "}
+            <strong>{review.incoming ?? "the default"}</strong>.
+          </p>
+          {[false, true].map((incoming) => (
+            <button
+              className="btn"
+              key={String(incoming)}
+              type="button"
+              onClick={() => {
+                setError(undefined);
+                void store
+                  .resolveSetting(review.fingerprint, incoming)
+                  .then((applied) => {
+                    if (!applied) setError("This setting changed. Review the current values.");
+                  })
+                  .catch((failure: unknown) => setError(messageOf(failure)));
+              }}
+            >
+              {incoming ? `Use ${review.device.slice(0, 8)}` : "Keep this device"}
+            </button>
+          ))}
+        </section>
+      ))}
+      {error && <p role="alert">{error}</p>}
       {reviews.length > 0 && (
         <Reviews
           store={store}
@@ -81,12 +105,7 @@ export function SyncDialog({ store, onClose, onOpenVault, onReviewed }: SyncDial
           onAccepted={(hosts) => onReviewed?.(hosts)}
         />
       )}
-      <div className="mt-4 flex justify-end">
-        <button type="button" onClick={() => dialogRef.current?.close()} className="btn">
-          Close
-        </button>
-      </div>
-    </dialog>
+    </section>
   );
 }
 
@@ -309,6 +328,7 @@ function Syncing({
   store,
   shown,
   through,
+  held,
   running,
   last,
 }: {
@@ -316,11 +336,25 @@ function Syncing({
   shown: string;
   through: TargetKind;
   running: boolean;
+  held: boolean;
   last: ReportView | null;
 }) {
   const [error, setError] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const failed = last?.error;
+  const status =
+    running || busy
+      ? "Syncing"
+      : failed
+        ? last?.offline
+          ? "Offline"
+          : "Error"
+        : held || last?.clashes.length
+          ? "Conflict"
+          : last
+            ? "Up to date"
+            : "Ready to sync";
   const act = (work: () => Promise<void>) => {
     setBusy(true);
     setError(undefined);
@@ -334,6 +368,7 @@ function Syncing({
         Syncing through {THROUGH[through]}{" "}
         <code className="font-mono text-xs break-all">{shown}</code>
       </p>
+      <p role="status">{status}</p>
       <LastRun last={last} />
       {error && (
         <p role="alert" className="mb-3 text-error">
@@ -347,7 +382,7 @@ function Syncing({
           disabled={busy || running}
           onClick={() => act(() => store.now())}
         >
-          {busy || running ? "Syncing…" : "Sync now"}
+          {busy || running ? "Syncing…" : failed || status === "Conflict" ? "Retry" : "Sync now"}
         </button>
         {leaving ? (
           <>
@@ -537,5 +572,51 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
       <span className="mb-1.5 block text-[13px] font-medium text-muted">{label}</span>
       {children}
     </label>
+  );
+}
+
+export function WaitingProjects({ store }: { store: ProjectsStore }) {
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const [remove, setRemove] = useState<string>();
+  const [error, setError] = useState<string>();
+  const waiting = snapshot.projects.filter(
+    (project) => project.host !== null && !project.hostKnown,
+  );
+  if (!waiting.length) return null;
+  return (
+    <section aria-label="Waiting for host">
+      <h3>Projects waiting for their host</h3>
+      {waiting.map((project) => (
+        <div key={project.id}>
+          <p>
+            {project.name} · {project.path}
+          </p>
+          {remove === project.id ? (
+            <>
+              <button
+                className="btn"
+                type="button"
+                onClick={() => {
+                  void store
+                    .remove(project.id)
+                    .then(() => setRemove(undefined))
+                    .catch((cause: unknown) => setError(messageOf(cause)));
+                }}
+              >
+                Confirm removal
+              </button>
+              <button className="btn" type="button" onClick={() => setRemove(undefined)}>
+                Cancel
+              </button>
+            </>
+          ) : (
+            <button className="btn" type="button" onClick={() => setRemove(project.id)}>
+              Remove {project.name}
+            </button>
+          )}
+        </div>
+      ))}
+      {error && <p role="alert">{error}</p>}
+    </section>
   );
 }

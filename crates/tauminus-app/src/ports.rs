@@ -1506,8 +1506,28 @@ pub struct SyncData {
     pub projects: tauminus_domain::ProjectList,
     /// An unreadable project store leaves this part of the base untouched.
     pub projects_unavailable: bool,
+    /// This device explicitly excluded these kinds from its published object.
+    pub scope: SyncScope,
+    /// The shared settings file, when available and enabled on this device.
+    pub settings: Option<tauminus_domain::settings::SettingsDoc>,
+    /// Originating device for each merged setting, including a removal.
+    pub setting_devices: std::collections::BTreeMap<(String, String), String>,
+    /// The peer choice in a same-field conflict, for explicit resolution on this device.
+    pub setting_alternatives: SettingAlternatives,
     pub snippets: tauminus_domain::Library,
     pub identities: Vec<SyncedIdentity>,
+}
+
+pub type SettingAlternatives = std::collections::BTreeMap<
+    (String, String),
+    (Option<tauminus_domain::settings::Value>, String),
+>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncScope {
+    pub exclude_projects: bool,
+    pub exclude_settings: bool,
+    pub exclude_credentials: bool,
 }
 
 /// A vault identity as sync carries it: all but its public key, which
@@ -1575,6 +1595,9 @@ pub enum SyncError {
     /// The target could not be read or written.
     #[error("the sync target: {0}")]
     Target(String),
+    /// The transport explicitly reported loss of connectivity or a timeout.
+    #[error("the sync target: {0}")]
+    Offline(String),
     /// An object, or the key file, is not this sync key's.
     #[error("{0}")]
     Sealed(String),
@@ -1701,6 +1724,7 @@ pub(crate) fn unsupported_store_lock<'a>() -> BoxFuture<'a, Result<StoreLock, St
 /// One of the lists a sync saves on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPart {
+    Settings,
     Hosts,
     Projects,
     Snippets,

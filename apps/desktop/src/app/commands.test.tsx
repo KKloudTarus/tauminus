@@ -208,7 +208,7 @@ describe("the shell's commands", () => {
       status: "unavailable",
       reason: "Sync is not available in this window",
     });
-    expect(app.legacy.isOpen("sync")).toBe(false);
+    expect(app.settings.controller.request).toBeUndefined();
     expect(app.commands.run("serial.open").status).toBe("unavailable");
     expect(app.legacy.isOpen("serial")).toBe(false);
   });

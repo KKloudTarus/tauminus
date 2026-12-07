@@ -212,6 +212,14 @@ pub enum ApplyMode {
     Restart,
 }
 
+/// A shared setting can be used immediately or held for explicit review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncRule {
+    Local,
+    Shared,
+    Held,
+}
+
 /// One setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Definition {
@@ -224,6 +232,7 @@ pub struct Definition {
     pub host: bool,
     /// The value belongs to this device: kept in `state.db`, never synced.
     pub device: bool,
+    pub sync: SyncRule,
 }
 
 /// Where a value applies.
@@ -385,6 +394,10 @@ impl SettingsDoc {
 
 /// Ids that have a reader in the app.
 pub const READERS: &[&str] = &[
+    "sync.credentials",
+    "sync.projects",
+    "sync.settings",
+    "sync.schedule",
     "agents.defaultRuntime",
     "agents.claudeArgs",
     "agents.codexArgs",
@@ -457,12 +470,30 @@ const fn agent_args(id: &'static str) -> Definition {
         apply: ApplyMode::NewSessions,
         host: true,
         device: false,
+        sync: SyncRule::Local,
     }
 }
 
 /// The first settings (M1-10). Later issues add definitions with their
 /// readers.
+const fn sync_option(id: &'static str) -> Definition {
+    Definition {
+        id,
+        group: "security",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(true),
+        apply: ApplyMode::Now,
+        host: false,
+        device: true,
+        sync: SyncRule::Local,
+    }
+}
+
 pub const BUILTIN: &[Definition] = &[
+    sync_option("sync.credentials"),
+    sync_option("sync.projects"),
+    sync_option("sync.settings"),
+    sync_option("sync.schedule"),
     Definition {
         id: "agents.defaultRuntime",
         group: "agents",
@@ -471,6 +502,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::NewSessions,
         host: true,
         device: false,
+        sync: SyncRule::Local,
     },
     agent_args("agents.claudeArgs"),
     agent_args("agents.codexArgs"),
@@ -488,6 +520,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::NewSessions,
         host: true,
         device: false,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "appearance.theme",
@@ -497,6 +530,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "appearance.uiFont",
@@ -512,6 +546,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "appearance.uiSize",
@@ -521,6 +556,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "appearance.density",
@@ -530,6 +566,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "appearance.motion",
@@ -539,6 +576,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     // Shown in the Appearance group; App scope, so every device follows it.
     Definition {
@@ -549,6 +587,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Held,
     },
     Definition {
         id: "workspace.onLaunch",
@@ -558,6 +597,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Restart,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "workspace.railLabels",
@@ -567,6 +607,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "workspace.agentsRegion",
@@ -576,6 +617,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "workspace.closeButton",
@@ -585,6 +627,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "workspace.minimizeButton",
@@ -594,6 +637,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "input.keymap",
@@ -606,6 +650,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "layout.sidebarOpen",
@@ -615,6 +660,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     // The first-launch hint has shown on this device (spec 3, 3-R9), so no
     // later launch shows it. No control in the dialog: the launch that
@@ -627,6 +673,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "updates.auto",
@@ -636,6 +683,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Restart,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "updates.lastCheck",
@@ -648,6 +696,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "files.hidden",
@@ -657,6 +706,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "files.open",
@@ -666,6 +716,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "files.preview",
@@ -675,6 +726,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "files.wrap",
@@ -684,6 +736,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "files.tabSize",
@@ -693,6 +746,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "files.confirmDuplicate",
@@ -702,6 +756,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Held,
     },
     Definition {
         id: "files.destination",
@@ -714,6 +769,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "files.concurrent",
@@ -723,6 +779,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "history.enabled",
@@ -732,6 +789,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "history.retentionDays",
@@ -741,6 +799,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "files.historyKeep",
@@ -750,6 +809,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "files.autoSave",
@@ -759,6 +819,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Held,
     },
     Definition {
         id: "vault.idleMinutes",
@@ -768,6 +829,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     // Terminal group (M3-11). Each has a reader in `TerminalConfig` on the
     // webview side; a host override only for the three that differ per host.
@@ -779,6 +841,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+        sync: SyncRule::Local,
     },
     Definition {
         id: "terminal.size",
@@ -788,6 +851,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.lineHeight",
@@ -797,6 +861,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.ligatures",
@@ -806,6 +871,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.scheme",
@@ -815,6 +881,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.cursor",
@@ -824,6 +891,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.cursorBlink",
@@ -833,6 +901,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.scrollback",
@@ -845,6 +914,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Apply,
         host: true,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.copyOnSelect",
@@ -854,6 +924,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.paste",
@@ -863,6 +934,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: false,
+        sync: SyncRule::Held,
     },
     Definition {
         id: "terminal.clipboard",
@@ -872,6 +944,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: true,
         device: false,
+        sync: SyncRule::Held,
     },
     Definition {
         id: "terminal.bell",
@@ -881,6 +954,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: true,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.historySuggestions",
@@ -890,6 +964,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: true,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "terminal.shellIntegration",
@@ -899,6 +974,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::NewSessions,
         host: true,
         device: false,
+        sync: SyncRule::Held,
     },
     // Connections group (M3-11): read by the next link connect of a host.
     Definition {
@@ -909,6 +985,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Reconnect,
         host: true,
         device: false,
+        sync: SyncRule::Held,
     },
     Definition {
         id: "connections.timeout",
@@ -918,6 +995,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Reconnect,
         host: true,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "connections.keepalive",
@@ -927,6 +1005,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Reconnect,
         host: true,
         device: false,
+        sync: SyncRule::Shared,
     },
     Definition {
         id: "connections.jump",
@@ -939,6 +1018,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Reconnect,
         host: true,
         device: false,
+        sync: SyncRule::Held,
     },
     Definition {
         id: "connections.identity",
@@ -951,6 +1031,7 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Reconnect,
         host: true,
         device: false,
+        sync: SyncRule::Held,
     },
 ];
 
@@ -1022,6 +1103,7 @@ mod tests {
         apply: ApplyMode::Now,
         host: true,
         device: false,
+        sync: SyncRule::Held,
     };
 
     #[test]

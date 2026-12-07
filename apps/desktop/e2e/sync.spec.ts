@@ -8,11 +8,11 @@ import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame } from "./pages/index.ts";
 
 const vault = (page: Page) => dialogs(page).vault;
-const sync = (page: Page) => dialogs(page).named("Sync");
+const sync = (page: Page) => page.getByRole("region", { name: "Sync settings" });
 
 test.beforeEach(async ({ page }) => {
-  await page.goto("/");
-  await expect(frame(page).screens.first()).toContainText("$");
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await expect(frame(page).sidebar.getByRole("button", { name: "More sidebar actions" })).toBeVisible();
 });
 
 test("asks for the vault, joins another device, and reviews its host", async ({ page }) => {

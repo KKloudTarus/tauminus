@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
+import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { tauriInspector } from "@/ipc/inspector.ts";
@@ -2352,6 +2353,7 @@ describe("AppShell sync", () => {
       hosts: fakeHosts(),
       vault: fakeVault(),
       sync: fakeSync(),
+      settings: fakeSettings(),
       userAgent: "test",
       storage: localStorage,
       root: document.documentElement,
@@ -2360,19 +2362,19 @@ describe("AppShell sync", () => {
     shells.push(made);
     expect(made.sync).toBeDefined();
     made.commands.run("sync.open");
-    expect(made.legacy.isOpen("sync")).toBe(true);
-    made.legacy.close("sync");
+    expect(made.settings.controller.request?.group === "security").toBe(true);
+    made.settings.controller.close();
     let retried = 0;
     made.reviewSyncThen(() => (retried += 1), "db");
-    expect(made.legacy.isOpen("sync")).toBe(true);
+    expect(made.settings.controller.request?.group === "security").toBe(true);
     // Another host accepted: the connect to `db` still waits.
     made.syncReviewed(["web"]);
-    expect([made.legacy.isOpen("sync"), retried]).toEqual([true, 0]);
+    expect([made.settings.controller.request?.group === "security", retried]).toEqual([true, 0]);
     made.syncReviewed(["web", "db"]);
-    expect([made.legacy.isOpen("sync"), retried]).toEqual([false, 1]);
+    expect([made.settings.controller.request?.group === "security", retried]).toEqual([false, 1]);
     // Closing without finishing drops the retry.
     made.reviewSyncThen(() => (retried += 1), "db");
-    made.legacy.close("sync");
+    made.settings.controller.close();
     made.syncReviewed(["db"]);
     expect(retried).toBe(1);
   });

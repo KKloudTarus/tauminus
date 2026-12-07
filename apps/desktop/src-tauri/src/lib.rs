@@ -305,6 +305,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         sync::sync_leave,
         sync::sync_reviews,
         sync::sync_review_accept,
+        sync::sync_setting_reviews,
+        sync::sync_resolve_setting,
         sync::sync_choose_folder::<tauri::Wry>,
         settings::settings_list,
         settings::settings_overrides,
@@ -1233,8 +1235,8 @@ fn manage_sync<R: tauri::Runtime>(
         projects::ProjectsState::Unavailable(reason) => Err(reason.clone()),
     };
     let service = match (&*app.state::<hosts::Hosts>(), &snippets, trust) {
-        (hosts::Hosts::Ready(hosts), Some(snippets), Ok(trust)) => {
-            Ok(Arc::new(tauminus_app::SyncService::new(
+        (hosts::Hosts::Ready(hosts), Some(snippets), Ok(trust)) => Ok(Arc::new(
+            tauminus_app::SyncService::new(
                 Arc::clone(vault),
                 Arc::clone(hosts),
                 Arc::clone(snippets),
@@ -1244,8 +1246,19 @@ fn manage_sync<R: tauri::Runtime>(
                     config_dir.join("sync"),
                 )),
                 Arc::new(sync::SshKeys),
-            )))
-        }
+            )
+            .with_settings(match &*app.state::<settings::Settings>() {
+                settings::Settings::Ready(book) => {
+                    Some(Arc::new(tauminus_app::settings::SharedSettings::new(
+                        Arc::clone(book),
+                        Arc::new(tauminus_store::JsonSettingsStore::new(
+                            config_dir.join("sync-setting-reviews.json"),
+                        )),
+                    )))
+                }
+                settings::Settings::Unavailable(_) => None,
+            }),
+        )),
         (hosts::Hosts::Unavailable(reason), _, _) => Err(reason.clone()),
         (_, None, _) => Err("the saved snippets could not be read".to_owned()),
         (_, _, Err(reason)) => Err(reason.clone()),

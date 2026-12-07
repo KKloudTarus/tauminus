@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { SyncSettings, WaitingProjects } from "@/features/sync/SyncSettings.tsx";
 import { AboutDiagnostics } from "./AboutDiagnostics.tsx";
 import {
   HighlightSettings,
@@ -764,6 +765,16 @@ export function SettingsDialog({
               else then();
             }}
           />
+        )}
+        {group === "security" && historyShell?.sync && (
+          <>
+            <SyncSettings
+              store={historyShell.sync}
+              onOpenVault={() => leave.current?.(() => historyShell.openVault())}
+              onReviewed={(hosts) => historyShell.syncReviewed(hosts)}
+            />
+            <WaitingProjects store={historyShell.projects} />
+          </>
         )}
         {group === "history" && historyShell && (
           <HistoryStorage key={hostId ?? ""} shell={historyShell} hostId={hostId} />

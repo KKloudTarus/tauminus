@@ -765,6 +765,8 @@ describe("HostsPanel", () => {
   it("refreshes the sidebar project order without a restart when sync brings changes", async () => {
     let pushStatus: ((status: SyncStatusView) => void) | undefined;
     const sync: SyncClient = {
+      settingReviews: async () => [],
+      resolveSetting: async () => false,
       status: async () => ({
         setup: { kind: "on", through: "folder", shown: "/sync" },
         running: false,
@@ -806,6 +808,7 @@ describe("HostsPanel", () => {
       last: {
         at: 1000,
         changed: true,
+        offline: false,
         error: null,
         clashes: [],
         repairs: [],

@@ -348,6 +348,36 @@ export const CATALOG: readonly Entry[] = [
     keywords: "key ssh vault login",
   },
   {
+    id: "sync.credentials",
+    group: "security",
+    label: "Sync selected credentials",
+    description: "Include only the identities you have marked for sync in the vault.",
+    keywords: "password keys credentials sync scope",
+  },
+  {
+    id: "sync.projects",
+    group: "security",
+    label: "Sync projects",
+    description: "Share saved-host project names, paths and order.",
+    keywords: "sync scope schedule devices",
+  },
+  {
+    id: "sync.settings",
+    group: "security",
+    label: "Sync shared settings",
+    description:
+      "Share app preferences and host overrides. Review changes to security-sensitive settings before applying them.",
+    keywords: "sync scope schedule devices",
+  },
+  {
+    id: "sync.schedule",
+    group: "security",
+    label: "Sync automatically",
+    description:
+      "Sync after edits, on vault unlock and every five minutes. Sync now is always available.",
+    keywords: "sync scope schedule devices",
+  },
+  {
     id: "vault.idleMinutes",
     group: "security",
     label: "Auto-lock vault",

@@ -33,6 +33,17 @@ const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
 /** The settings of the backend's registry. */
 export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
+  ...["sync.projects", "sync.settings", "sync.credentials", "sync.schedule"].map(
+    (id): FakeDefinition => ({
+      id,
+      group: "security",
+      kind: { type: "bool" },
+      default: true,
+      apply: "now",
+      host: false,
+      device: true,
+    }),
+  ),
   {
     id: "agents.defaultRuntime",
     group: "agents",

@@ -35,6 +35,7 @@ use crate::stamp::Clock;
 use crate::target::{KEY, MAX_KEY_FILE, MAX_OBJECT, Target, object_name, parse_object};
 
 mod projects;
+mod settings;
 mod snippet_profile;
 
 const BASE_SCHEMA: u32 = 1;
@@ -202,16 +203,29 @@ struct PayloadOut<'a> {
     seq: u64,
     /// When it was written, in wall-clock milliseconds.
     written: u64,
-    doc: &'a Doc,
+    doc: std::borrow::Cow<'a, Doc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     documents: Option<projects::DocumentsOut<'a>>,
-    clashes: &'a [Clash],
+    clashes: std::borrow::Cow<'a, [Clash]>,
 }
 
 impl<'a> PayloadOut<'a> {
     fn of(state: &'a State, now: u64) -> Self {
+        let doc = if state.exclude_credentials {
+            std::borrow::Cow::Owned(Doc {
+                records: state
+                    .doc
+                    .records
+                    .iter()
+                    .filter(|(key, _)| !key.starts_with("identity:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            })
+        } else {
+            std::borrow::Cow::Borrowed(&state.doc)
+        };
         Self {
-            schema: wire_schema(&state.doc),
+            schema: wire_schema(&doc),
             hosts_version: hosts_wire_version(&state.doc),
             snippets_version: if state.doc.records.iter().any(|(key, record)| {
                 key.starts_with("snippet:")
@@ -228,9 +242,30 @@ impl<'a> PayloadOut<'a> {
             device: &state.device,
             seq: state.seq,
             written: now,
-            doc: &state.doc,
-            documents: projects::DocumentsOut::of(&state.projects),
-            clashes: &state.untold,
+            doc,
+            documents: projects::DocumentsOut::of(
+                (!state.exclude_projects).then_some(&state.projects),
+                (!state.exclude_settings).then_some(&state.settings),
+            ),
+            clashes: if state.exclude_credentials
+                || state.exclude_projects
+                || state.exclude_settings
+            {
+                std::borrow::Cow::Owned(
+                    state
+                        .untold
+                        .iter()
+                        .filter(|c| {
+                            !(state.exclude_credentials && c.record.starts_with("identity:")
+                                || state.exclude_projects && projects::is_record(&c.record)
+                                || state.exclude_settings && settings::is_record(&c.record))
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(&state.untold)
+            },
         }
     }
 }
@@ -282,6 +317,16 @@ struct State {
     projects: Doc,
     #[serde(default)]
     project_sync: projects::Metadata,
+    #[serde(skip)]
+    settings: Doc,
+    #[serde(default)]
+    settings_sync: projects::Metadata,
+    #[serde(default)]
+    exclude_projects: bool,
+    #[serde(default)]
+    exclude_settings: bool,
+    #[serde(default)]
+    exclude_credentials: bool,
     /// Whether the target has this device's part of `doc`: false between
     /// a sync that saved edits of its own here and the publish after it.
     #[serde(default = "yes")]
@@ -358,6 +403,7 @@ impl State {
             && !self.staged
             && self.reread.is_empty()
             && self.project_sync.retry.is_empty()
+            && self.settings_sync.retry.is_empty()
             && self.untold.is_empty()
             && self
                 .echo_due
@@ -385,6 +431,11 @@ impl State {
             doc: Doc::default(),
             projects: Doc::default(),
             project_sync: projects::Metadata::default(),
+            settings: Doc::default(),
+            settings_sync: projects::Metadata::default(),
+            exclude_projects: false,
+            exclude_settings: false,
+            exclude_credentials: false,
             published: true,
             fingerprint: String::new(),
             failed: BTreeMap::new(),
@@ -410,6 +461,10 @@ struct Pending {
     base: Doc,
     projects: Option<Doc>,
     project_sync: projects::Metadata,
+    settings: Option<Doc>,
+    requires_settings: bool,
+    scope: tauminus_app::ports::SyncScope,
+    settings_sync: projects::Metadata,
     /// The clashes this sync settled, for the object it writes.
     clashes: Vec<Clash>,
     /// This device's newest object on the target.
@@ -468,8 +523,19 @@ struct Inner {
     now: fn() -> u64,
 }
 
-fn target_error(error: &std::io::Error) -> SyncError {
-    SyncError::Target(error.to_string())
+pub(crate) fn target_error(error: &std::io::Error) -> SyncError {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::NotConnected
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::TimedOut
+        | ErrorKind::NetworkDown
+        | ErrorKind::BrokenPipe => SyncError::Offline(error.to_string()),
+        _ => SyncError::Target(error.to_string()),
+    }
 }
 
 impl Remote {
@@ -628,7 +694,9 @@ struct Encoded {
     hosts: Vec<u8>,
     snippets: Vec<u8>,
     identities: zeroize::Zeroizing<Vec<u8>>,
+    omitted_credentials: bool,
     projects: Vec<u8>,
+    settings: Vec<u8>,
 }
 
 impl Encoded {
@@ -638,7 +706,15 @@ impl Encoded {
         Ok(Self {
             hosts: interchange::hosts_to_json(&data.hosts).map_err(invalid)?,
             snippets: interchange::snippets_to_json(&data.snippets).map_err(invalid)?,
+            omitted_credentials: data.scope.exclude_credentials,
             identities: identities::to_json(&data.identities).map_err(invalid)?,
+            settings: data
+                .settings
+                .as_ref()
+                .map(interchange::settings_to_json)
+                .transpose()
+                .map_err(invalid)?
+                .unwrap_or_default(),
             projects: if data.projects_unavailable || data.projects.synced().next().is_none() {
                 Vec::new()
             } else {
@@ -658,6 +734,8 @@ impl Encoded {
         hash.update(&*self.identities);
         hash.update([0]);
         hash.update(&self.projects);
+        hash.update([0]);
+        hash.update(&self.settings);
         hash.finalize()
             .iter()
             .fold(String::with_capacity(64), |mut hex, b| {
@@ -793,6 +871,13 @@ fn merge_legacy(
     notices: &mut Vec<String>,
 ) -> Result<LegacyMerge, SyncError> {
     let mut flat = encoded.flat()?;
+    if encoded.omitted_credentials {
+        for (key, r) in &state.doc.records {
+            if key.starts_with("identity:") && r.alive() {
+                flat.insert(key.clone(), r.values());
+            }
+        }
+    }
     let deleted = state
         .snippet_fork
         .as_ref()
@@ -1094,7 +1179,9 @@ impl Inner {
                     own_seq = own_seq.max(seq);
                     found = true;
                 }
-                Err(error @ (SyncError::Target(_) | SyncError::Newer(_))) => return Err(error),
+                Err(
+                    error @ (SyncError::Target(_) | SyncError::Offline(_) | SyncError::Newer(_)),
+                ) => return Err(error),
                 Err(_) => forged.push(name.clone()),
             }
         }
@@ -1112,10 +1199,15 @@ impl Inner {
         // Nothing edited here since the last sync, nothing new from the
         // others, this device's state on the target and fresh: the lists
         // stand, and the doc is not read.
-        if forged.is_empty()
+        let scope_changed = local.scope.exclude_projects != state.exclude_projects
+            || local.scope.exclude_settings != state.exclude_settings
+            || local.scope.exclude_credentials != state.exclude_credentials;
+        if !scope_changed
+            && forged.is_empty()
             && own_seq == state.seq
             && state.idle(now)
             && state.project_sync.enabled != local.projects_unavailable
+            && state.settings_sync.enabled == local.settings.is_some()
             && encoded.print() == state.fingerprint
             && nothing_new(&state, &names, now)
         {
@@ -1129,12 +1221,29 @@ impl Inner {
         }
         let (staged, lost_base) = self.load_legacy(&mut state, on_disk)?;
         let files = self.load_project_docs(on_disk, !local.projects_unavailable)?;
+        let settings_base = self.load_doc(&self.settings_path("doc"), "settings.doc")?;
+        let reread_settings =
+            local.settings.is_some() && (!state.settings_sync.enabled || settings_base.is_none());
+        let first_settings = settings_base.is_none();
+        state.settings = settings_base.unwrap_or_default();
+        if state.exclude_credentials && !local.scope.exclude_credentials {
+            state.reread.extend(state.seen.keys().cloned());
+        }
         let mut read = self.read_others(
             &state,
             &names,
             now,
-            !local.projects_unavailable && (!state.project_sync.enabled || files.base.is_none()),
+            reread_settings
+                || (!local.projects_unavailable
+                    && (!state.project_sync.enabled || files.base.is_none())),
         )?;
+        if local.scope.exclude_credentials {
+            read.theirs
+                .records
+                .retain(|key, _| !key.starts_with("identity:"));
+            read.told
+                .retain(|clash| !clash.record.starts_with("identity:"));
+        }
         let mut notices = read.take_notices(lost_base);
         let LegacyMerge {
             base,
@@ -1150,6 +1259,10 @@ impl Inner {
             now,
             &mut notices,
         )?;
+        data.scope = local.scope;
+        if local.scope.exclude_credentials {
+            data.identities.clear();
+        }
         data.projects_unavailable = local.projects_unavailable;
         data.projects = local.projects;
         let projects = self.prepare_projects(
@@ -1162,11 +1275,19 @@ impl Inner {
         )?;
         notices.extend(projects.notices);
         found.extend(projects.clashes);
-        let own = edited || projects.edited || !found.is_empty();
+        data.settings = local.settings;
+        let settings =
+            self.prepare_settings(&mut state, &mut read, &mut data, first_settings, now)?;
+        notices.extend(settings.notices);
+        found.extend(settings.clashes);
+        let own =
+            scope_changed || edited || projects.edited || settings.edited || !found.is_empty();
         let told = with_untold(&state.untold, found.into_iter().map(masked).collect());
         let show = |clash: &Clash| {
             let doc = if projects::is_record(&clash.record) {
                 projects.doc.as_ref().unwrap_or(&state.projects)
+            } else if settings::is_record(&clash.record) {
+                settings.doc.as_ref().unwrap_or(&state.settings)
             } else {
                 &base
             };
@@ -1179,6 +1300,10 @@ impl Inner {
             base,
             projects: projects.doc,
             project_sync: projects.metadata,
+            requires_settings: data.settings.is_some(),
+            scope: local.scope,
+            settings: settings.doc,
+            settings_sync: settings.metadata,
             clashes: told,
             own_seq,
             own,
@@ -1208,9 +1333,14 @@ impl Inner {
             .projects
             .as_ref()
             .is_some_and(|doc| *doc != pending.state.projects);
+        let settings_changed = pending
+            .settings
+            .as_ref()
+            .is_some_and(|doc| *doc != pending.state.settings);
         // A base changed only by the other devices goes out after edits settle.
-        pending.echo_set =
-            !pending.own && (legacy_changed || project_changed) && pending.state.echo_due.is_none();
+        pending.echo_set = !pending.own
+            && (legacy_changed || project_changed || settings_changed)
+            && pending.state.echo_due.is_none();
         if pending.echo_set {
             pending.state.echo_due = Some(now.saturating_add(ECHO_DELAY_MS));
         }
@@ -1248,6 +1378,13 @@ impl Inner {
                 .filter(|d| objects.contains_key(*d))
                 .cloned()
                 .collect(),
+            newer_settings: state
+                .settings_sync
+                .newer
+                .iter()
+                .filter(|d| objects.contains_key(*d))
+                .cloned()
+                .collect(),
             ..Read::default()
         };
         // Told once, then forgotten: its objects, should they return, are
@@ -1274,7 +1411,11 @@ impl Inner {
             for (seq, name) in list.iter() {
                 // Read before: what it held is in the base already.
                 let legacy = seen != Some(*seq) || state.reread.contains(device);
-                if !legacy && !reread_projects && !state.project_sync.retry.contains(device) {
+                if !legacy
+                    && !reread_projects
+                    && !state.project_sync.retry.contains(device)
+                    && !state.settings_sync.retry.contains(device)
+                {
                     break;
                 }
                 // An older object than one read before is a rollback.
@@ -1312,7 +1453,7 @@ impl Inner {
                     }
                     Err(newer @ SyncError::Newer(_)) => return Err(newer),
                     // The target could not be read: tried again next time.
-                    Err(error @ SyncError::Target(_)) => {
+                    Err(error @ (SyncError::Target(_) | SyncError::Offline(_))) => {
                         failed += 1;
                         last_error = Some(error);
                         break;
@@ -1390,7 +1531,7 @@ impl Inner {
         payload
             .doc
             .records
-            .retain(|key, _| !projects::is_record(key));
+            .retain(|key, _| !projects::is_record(key) && !settings::is_record(key));
         Ok(payload)
     }
 
@@ -1446,6 +1587,10 @@ impl Inner {
         if pending.echo_set
             && pending.base == pending.state.doc
             && pending
+                .settings
+                .as_ref()
+                .is_none_or(|doc| *doc == pending.state.settings)
+            && pending
                 .projects
                 .as_ref()
                 .is_none_or(|doc| *doc == pending.state.projects)
@@ -1464,6 +1609,7 @@ impl Inner {
         let (name, kinds): (&'static str, &[&str]) = match part {
             SyncPart::Hosts => ("hosts", &["group:", "host:", "order:"]),
             SyncPart::Projects => ("projects", &[]),
+            SyncPart::Settings => ("settings", &[]),
             SyncPart::Snippets => ("snippets", &["snippet:"]),
             SyncPart::Identities => ("identities", &["identity:"]),
         };
@@ -1472,7 +1618,15 @@ impl Inner {
         }
         let of_part = |key: &String| kinds.iter().any(|k| key.starts_with(k));
         pending.adopted.insert(name);
-        let whole = pending.adopted.len() == PARTS;
+        let required = PARTS + usize::from(pending.requires_settings);
+        let whole = pending.adopted.len() == required;
+        if part == SyncPart::Settings
+            && let Some(settings) = &pending.settings
+            && (*settings != pending.state.settings || !self.settings_path("doc").is_file())
+        {
+            self.save_local(&self.settings_path("doc"), "settings.doc", settings)?;
+            pending.state.settings.clone_from(settings);
+        }
         if part == SyncPart::Projects
             && let Some(projects) = &pending.projects
             && (*projects != pending.state.projects || !self.projects_path("doc").is_file())
@@ -1516,6 +1670,10 @@ impl Inner {
             pending.state.fingerprint.clone_from(&pending.fingerprint);
             pending.state.joined = true;
             pending.state.project_sync = std::mem::take(&mut pending.project_sync);
+            pending.state.exclude_projects = pending.scope.exclude_projects;
+            pending.state.exclude_settings = pending.scope.exclude_settings;
+            pending.state.exclude_credentials = pending.scope.exclude_credentials;
+            pending.state.settings_sync = std::mem::take(&mut pending.settings_sync);
             pending.state.staged = false;
             // Those owed a read that this sync could not do stay owed.
             let mut reread = std::mem::take(&mut pending.reread);
@@ -1537,6 +1695,9 @@ impl Inner {
         self.save_state(&mut pending.state, Some(&pending.base))?;
         if whole {
             let _ = std::fs::remove_file(self.staged_path());
+            if pending.settings.is_some() {
+                let _ = std::fs::remove_file(self.settings_path("staged"));
+            }
             if pending.projects.is_some() {
                 let _ = std::fs::remove_file(self.projects_path("staged"));
             }
@@ -1569,6 +1730,7 @@ impl Inner {
             mut state,
             mut own_seq,
             peer_failures,
+            requires_settings,
             adopted,
             mut forged,
             ..
@@ -1581,7 +1743,7 @@ impl Inner {
             return Ok(());
         };
         // Only a sync saved whole publishes.
-        if adopted.len() < PARTS {
+        if adopted.len() < PARTS + usize::from(requires_settings) {
             return Ok(());
         }
         let now = (self.now)();
@@ -1720,7 +1882,9 @@ impl Inner {
                 }
                 let payload = match self.read_object(device, seq, &name) {
                     Ok(payload) => payload,
-                    Err(error @ SyncError::Target(_)) => return Err(error),
+                    Err(error @ (SyncError::Target(_) | SyncError::Offline(_))) => {
+                        return Err(error);
+                    }
                     Err(_) => {
                         record_failure(&mut state.failed, device, seq, now);
                         failed += 1;
@@ -1767,13 +1931,16 @@ impl Payload {
             return false;
         }
         let mut read = Read::default();
+        read.merge_settings(&self.device, self.documents.settings.take());
         read.merge_projects(&self.device, self.documents);
         if !read.notices.is_empty() {
             return false;
         }
         read.projects.expire(now, TOMBSTONE_MS);
         read.projects.merge(&state.projects);
-        read.projects == state.projects
+        read.settings.expire(now, TOMBSTONE_MS);
+        read.settings.merge(&state.settings);
+        read.projects == state.projects && read.settings == state.settings
     }
 }
 
@@ -1869,6 +2036,9 @@ fn take_theirs(
 struct Read {
     theirs: Doc,
     projects: Doc,
+    settings: Doc,
+    newer_settings: BTreeSet<String>,
+    settings_sources: BTreeSet<String>,
     project_sources: BTreeSet<String>,
     newer_projects: BTreeSet<String>,
     told: Vec<Clash>,
@@ -1893,10 +2063,11 @@ impl Read {
         notices
     }
 
-    fn accept(&mut self, payload: Payload, device: &str, state: &State, legacy: bool) {
+    fn accept(&mut self, mut payload: Payload, device: &str, state: &State, legacy: bool) {
         if legacy {
             self.theirs.merge(&payload.doc);
         }
+        self.merge_settings(device, payload.documents.settings.take());
         self.merge_projects(device, payload.documents);
         // What a repeated read told was shown on its first read.
         if self.seen.insert(device.to_owned(), payload.seq) != Some(payload.seq) {

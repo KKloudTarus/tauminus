@@ -54,6 +54,8 @@ pub struct Report {
     /// The saved lists changed while it ran, by its merge or
     /// an edit: the view reads them again.
     pub changed: bool,
+    /// The target could not be reached.
+    pub offline: bool,
     /// The error's message when it failed.
     pub outcome: Result<Summary, String>,
 }
@@ -96,7 +98,7 @@ pub struct SyncService {
     last: StdMutex<Option<Report>>,
     /// The books' revisions when the last run ended: the schedule takes
     /// a run's own saves for no edit.
-    pub(super) settled: StdMutex<(u64, u64, u64)>,
+    pub(super) settled: StdMutex<(u64, u64, u64, u64)>,
 }
 
 impl std::fmt::Debug for SyncService {
@@ -126,18 +128,31 @@ impl SyncService {
             deriver,
             busy: Mutex::new(()),
             last: StdMutex::new(None),
-            settled: StdMutex::new((0, 0, 0)),
+            settled: StdMutex::new((0, 0, 0, 0)),
         }
     }
 
+    /// Adds the shared settings book to the sync run.
+    #[must_use]
+    pub fn with_settings(mut self, settings: Option<Arc<crate::settings::SharedSettings>>) -> Self {
+        self.syncer = self.syncer.with_settings(settings);
+        self
+    }
+
+    /// Reads and resolves held incoming settings through the same local store as sync.
+    pub fn settings(&self) -> Option<&Arc<crate::settings::SharedSettings>> {
+        self.syncer.settings.as_ref()
+    }
+
     /// The books' revisions now.
-    pub(super) fn revisions(&self) -> (u64, u64, u64) {
+    pub(super) fn revisions(&self) -> (u64, u64, u64, u64) {
         (
             *self.hosts.changes().borrow(),
             *self.snippets.changes().borrow(),
             self.projects
                 .as_ref()
                 .map_or(0, |book| *book.changes().borrow()),
+            self.settings().map_or(0, |s| *s.changes().borrow()),
         )
     }
 
@@ -255,6 +270,13 @@ impl SyncService {
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Report {
             at: SystemTime::now(),
             changed: before != after,
+            offline: matches!(
+                &result,
+                Err(
+                    SyncServiceError::Run(SyncRunError::Sync(SyncError::Offline(_)))
+                        | SyncServiceError::Sync(SyncError::Offline(_))
+                )
+            ),
             outcome: result
                 .as_ref()
                 .map(Clone::clone)

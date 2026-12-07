@@ -8,7 +8,7 @@ import { fakeSync } from "@/ipc/fake-sync.ts";
 import { sharedFakeVault } from "@/ipc/fake-vault.ts";
 import { PaneFailure } from "@/features/terminal/PaneFailure.tsx";
 
-import { SyncDialog, visible } from "./SyncDialog.tsx";
+import { SyncSettings, visible } from "./SyncSettings.tsx";
 import { SyncStore } from "./sync-store.ts";
 
 async function unlocked(): Promise<void> {
@@ -17,15 +17,15 @@ async function unlocked(): Promise<void> {
   else await vault.unlock("vault password");
 }
 
-describe("SyncDialog", () => {
+describe("SyncSettings", () => {
   it("joins, syncs, and lets a reviewed host through once accepted", async () => {
     await unlocked();
     const store = new SyncStore(fakeSync());
     let reviewed = 0;
     const screen = await render(
-      <SyncDialog
+      <SyncSettings
         store={store}
-        onClose={() => {}}
+
         onOpenVault={() => {}}
         onReviewed={(hosts) => (reviewed += hosts.length)}
       />,
@@ -60,9 +60,7 @@ describe("SyncDialog", () => {
   it("starts a sync only with matching passphrases, and stops it on request", async () => {
     await unlocked();
     const store = new SyncStore(fakeSync());
-    const screen = await render(
-      <SyncDialog store={store} onClose={() => {}} onOpenVault={() => {}} />,
-    );
+    const screen = await render(<SyncSettings store={store} onOpenVault={() => {}} />);
     await screen.getByRole("radio", { name: "A git remote" }).click();
     await screen.getByLabelText("Remote").fill("https://me:tok@example.com/s.git");
     await screen.getByLabelText("Sync passphrase").fill("a long sync passphrase");
@@ -81,7 +79,7 @@ describe("SyncDialog", () => {
   it("starts a sync on a bucket and shows it without its key", async () => {
     await unlocked();
     const screen = await render(
-      <SyncDialog store={new SyncStore(fakeSync())} onClose={() => {}} onOpenVault={() => {}} />,
+      <SyncSettings store={new SyncStore(fakeSync())} onOpenVault={() => {}} />,
     );
     await screen.getByRole("radio", { name: "An S3 bucket" }).click();
     const start = screen.getByRole("button", { name: "Start syncing" });
@@ -104,15 +102,49 @@ describe("SyncDialog", () => {
     await sharedFakeVault().lock();
     let opened = 0;
     const screen = await render(
-      <SyncDialog
+      <SyncSettings
         store={new SyncStore(fakeSync())}
-        onClose={() => {}}
+
         onOpenVault={() => (opened += 1)}
       />,
     );
     await screen.getByRole("button", { name: "Open the vault" }).click();
     expect(opened).toBe(1);
   });
+});
+
+describe("Sync status", () => {
+  it.each([
+    [true, false, null, [], "Syncing"],
+    [false, false, null, [], "Up to date"],
+    [false, true, "Target unavailable", [], "Offline"],
+    [false, false, "Cannot open encrypted object", [], "Error"],
+    [false, false, null, [{ record: "web", field: "port", kept: "22", lost: "23" }], "Conflict"],
+  ] as const)(
+    "reports %s/%s/%s using the current run",
+    async (running, offline, error, clashes, label) => {
+      const client = fakeSync();
+      client.status = async () => ({
+        running,
+        setup: { kind: "on", through: "folder", shown: "sync" },
+        last: {
+          at: 1,
+          changed: false,
+          offline,
+          error,
+          clashes: [...clashes],
+          repairs: [],
+          notices: [],
+        },
+      });
+      const screen = await render(
+        <SyncSettings store={new SyncStore(client)} onOpenVault={() => {}} />,
+      );
+      await expect.element(screen.getByRole("status")).toHaveTextContent(label);
+      if (error || clashes.length)
+        await expect.element(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    },
+  );
 });
 
 describe("visible", () => {

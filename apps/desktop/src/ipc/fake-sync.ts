@@ -76,6 +76,8 @@ export function fakeSync(): SyncClient {
   };
   return {
     status: async () => status(),
+    settingReviews: async () => [],
+    resolveSetting: async () => false,
     async listen() {},
     async create(target, passphrase) {
       start(target);
@@ -101,6 +103,7 @@ export function fakeSync(): SyncClient {
       last = {
         at: Date.now(),
         changed: true,
+        offline: false,
         error: null,
         clashes: pending.length
           ? [{ record: "staging", field: "port", kept: "2222", lost: "22" }]

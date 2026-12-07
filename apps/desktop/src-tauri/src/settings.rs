@@ -264,6 +264,7 @@ pub(crate) fn view_of(entry: &SettingEntry) -> SettingView {
         apply,
         host,
         device,
+        ..
     } = entry.def;
     SettingView {
         id: id.to_owned(),

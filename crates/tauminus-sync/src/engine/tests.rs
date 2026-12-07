@@ -3471,3 +3471,168 @@ async fn host_metadata_merges_independent_edits_and_propagates_clears() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn shared_settings_merge_offline_and_only_the_sealed_new_part_carries_them() {
+    use tauminus_domain::settings::{SettingsDoc, Value as Setting};
+    let (a, b, root) = pair("offline-settings").await;
+    let mut shared = SettingsDoc::default();
+    shared
+        .app
+        .insert("appearance.theme".into(), Setting::Text("dark".into()));
+    shared.app.insert(
+        "future.value".into(),
+        Setting::Text("opaque-canary-amethyst".into()),
+    );
+    shared.app.insert(
+        "agents.customArgs".into(),
+        Setting::Text("device-only-canary".into()),
+    );
+    let mut left = SyncData {
+        settings: Some(shared),
+        ..SyncData::default()
+    };
+    async fn run(remote: &Remote, local: SyncData) -> SyncData {
+        let merged = remote.merge(local).await.unwrap();
+        adopt_all(remote).await;
+        remote.adopt(SyncPart::Settings).await.unwrap();
+        remote.publish().await.unwrap();
+        merged.data
+    }
+    left = run(&a.remote, left).await;
+    let mut right = run(
+        &b.remote,
+        SyncData {
+            settings: Some(SettingsDoc::default()),
+            ..SyncData::default()
+        },
+    )
+    .await;
+    let from_a = right.settings.as_ref().unwrap();
+    assert_eq!(
+        from_a.app.get("appearance.theme"),
+        Some(&Setting::Text("dark".into()))
+    );
+    assert!(!from_a.app.contains_key("agents.customArgs"));
+    let settings = left.settings.as_mut().unwrap();
+    settings
+        .app
+        .insert("appearance.theme".into(), Setting::Text("light".into()));
+    right
+        .settings
+        .as_mut()
+        .unwrap()
+        .app
+        .insert("terminal.size".into(), Setting::Int(18));
+    run(&a.remote, left).await;
+    let result = run(&b.remote, right).await.settings.unwrap();
+    assert_eq!(
+        result.app.get("appearance.theme"),
+        Some(&Setting::Text("light".into()))
+    );
+    assert_eq!(result.app.get("terminal.size"), Some(&Setting::Int(18)));
+    let names = a.remote.inner.target.list().unwrap();
+    for name in names.iter().filter(|name| parse_object(name).is_some()) {
+        let wire = a.remote.inner.target.get(name, MAX_OBJECT).unwrap();
+        assert!(!String::from_utf8_lossy(&wire).contains("opaque-canary-amethyst"));
+        let plain = unpack(&a.remote.inner.key.open(name, &wire).unwrap(), MAX_PLAIN).unwrap();
+        let payload: Value = serde_json::from_slice(&plain).unwrap();
+        assert!(payload["documents"]["settings"]["doc"]["records"]["setting:app"].is_array());
+        assert!(payload["doc"]["records"].get("setting:app").is_none());
+        assert!(!String::from_utf8_lossy(&plain).contains("device-only-canary"));
+    }
+    assert!(root.is_dir());
+}
+
+#[tokio::test]
+async fn a_deleted_project_wins_over_an_offline_rename() {
+    use tauminus_domain::{Label, ProjectId};
+    let (a, b, _root) = pair("project-tombstone-rename").await;
+    let mut left = sync_projects(&a.remote, project_data("left")).await.data;
+    let mut right = sync_projects(&b.remote, project_data("right")).await.data;
+    let id = ProjectId::parse("beta").unwrap();
+    left.projects.remove(&id).unwrap();
+    right
+        .projects
+        .rename(&id, Label::parse("edited offline").unwrap())
+        .unwrap();
+    sync_projects(&a.remote, left).await;
+    let remote = sync_projects(&b.remote, right).await;
+    assert!(!remote.data.projects.synced().any(|p| p.id == id));
+    assert!(!remote.clashes.is_empty());
+}
+
+#[tokio::test]
+async fn two_offline_project_paths_survive_competing_renames() {
+    use tauminus_domain::{HostPath, Label, ProjectId};
+    let (a, b, _root) = pair("project-offline-paths").await;
+    let mut left = sync_projects(&a.remote, project_data("left")).await.data;
+    let mut right = sync_projects(&b.remote, project_data("right")).await.data;
+    let alpha = ProjectId::parse("alpha").unwrap();
+    let beta = ProjectId::parse("beta").unwrap();
+    left.projects
+        .rename(&alpha, Label::parse("first device").unwrap())
+        .unwrap();
+    left.projects
+        .set_path(&alpha, HostPath::parse_stored("/left/alpha").unwrap())
+        .unwrap();
+    right
+        .projects
+        .rename(&alpha, Label::parse("second device").unwrap())
+        .unwrap();
+    right
+        .projects
+        .set_path(&beta, HostPath::parse_stored("/right/beta").unwrap())
+        .unwrap();
+    let left = sync_projects(&a.remote, left).await.data;
+    let result = sync_projects(&b.remote, right).await;
+    assert!(!result.clashes.is_empty());
+    let converged = sync_projects(&a.remote, left).await.data;
+    let alpha = converged.projects.get(&alpha).unwrap();
+    assert_eq!(alpha.path, HostPath::parse_stored("/left/alpha").unwrap());
+    assert_eq!(
+        alpha.name,
+        result.data.projects.get(&alpha.id).unwrap().name
+    );
+    assert_eq!(
+        converged.projects.get(&beta).unwrap().path,
+        HostPath::parse_stored("/right/beta").unwrap()
+    );
+}
+
+#[tokio::test]
+async fn disabling_categories_republishes_without_their_values_or_tombstones() {
+    use tauminus_app::ports::SyncScope;
+    use tauminus_domain::settings::{SettingsDoc, Value as Setting};
+    let (a, _, _root) = pair("disable-extra-kinds").await;
+    let mut local = project_data("local");
+    let mut doc = SettingsDoc::default();
+    doc.app.insert(
+        "future.canary".into(),
+        Setting::Text("canary-silverado".into()),
+    );
+    local.settings = Some(doc);
+    let first = a.remote.merge(local.clone()).await.unwrap().data;
+    adopt_all(&a.remote).await;
+    a.remote.adopt(SyncPart::Settings).await.unwrap();
+    a.remote.publish().await.unwrap();
+    let mut disabled = first;
+    disabled.scope = SyncScope {
+        exclude_projects: true,
+        exclude_settings: true,
+        exclude_credentials: true,
+    };
+    disabled.projects_unavailable = true;
+    disabled.settings = None;
+    a.remote.merge(disabled).await.unwrap();
+    adopt_all(&a.remote).await;
+    a.remote.publish().await.unwrap();
+    let (state, _) = a.remote.inner.load().unwrap();
+    let object = object_name(&state.device, state.seq);
+    let wire = a.remote.inner.target.get(&object, MAX_OBJECT).unwrap();
+    let bytes = unpack(&a.remote.inner.key.open(&object, &wire).unwrap(), MAX_PLAIN).unwrap();
+    let remote: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(remote.get("documents").is_none());
+    assert!(!String::from_utf8_lossy(&bytes).contains("canary-silverado"));
+    assert!(a.remote.inner.settings_path("doc").is_file());
+}
