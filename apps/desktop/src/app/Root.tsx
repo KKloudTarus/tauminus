@@ -497,9 +497,9 @@ export function Root({
           shell={shell}
           key={hostTools.section ?? "Hosts"}
           initialHost={hostTools.host}
-          initialSection={hostTools.section}
           initialEdit={hostTools.edit}
           initialGroup={hostTools.group}
+          initialSection={hostTools.section}
           onClose={() => shell.closeHostTools()}
         />
       )}
