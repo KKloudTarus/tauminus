@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal, flushSync } from "react-dom";
 
 import type { AppShell } from "@/app/shell.ts";
 import { AgentMark, AsksInput } from "@/design/icons.tsx";
@@ -11,9 +11,11 @@ import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { useFlyout } from "@/features/sidebar/HostFlyout.tsx";
 import { agentKeyId, type FilesClient, type TransferView } from "@/ipc/index.ts";
 
+import type { Tab } from "@/features/workspace/workspace.ts";
+import { useTabActivity, TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
 import { reportedInputLabel } from "./agents-store.ts";
 import { labelsOf, useOpenRow } from "./AgentsRegion.tsx";
-import { cliName, inputRows, questionTime, statusLabel } from "./agents-list.ts";
+import { cliName, inputRows, questionTime, statusLabel, type ListedAgent } from "./agents-list.ts";
 
 const noSubscribe = () => () => {};
 
@@ -67,6 +69,21 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
   const links = useSyncExternalStore(shell.subscribe, () => shell.getState().hostLinks);
   const labels = labelsOf(hosts, projects, inventory);
   const rows = inputRows(snapshot?.rows ?? []);
+  const { tabs, activeTabId } = useSyncExternalStore(
+    shell.workspace.subscribe,
+    shell.workspace.getSnapshot,
+  );
+  const running = (snapshot?.rows ?? []).filter(
+    (row) => !row.cancelling && (row.activity === "working" || row.activity === "starting"),
+  );
+  const describe = (row: ListedAgent) => {
+    const listed = labels.session(row);
+    const plain = shell.plainAgentPane(row.key);
+    const session = listed?.name ?? (plain && names.get(plain.tab.id)) ?? row.key.runtimeId;
+    const host = labels.host(row.key.hostId);
+    const project = labels.project(row, listed);
+    return { row, session, place: project ? `${project} on ${host}` : host };
+  };
   const lost = hosts.view.hosts.flatMap((host) => {
     const link = connectionOf(links.get(host.id));
     return link &&
@@ -98,12 +115,7 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
         <ul>
           {rows.map((row) => {
             const id = agentKeyId(row.key);
-            const listed = labels.session(row);
-            const plain = shell.plainAgentPane(row.key);
-            const session = listed?.name ?? (plain && names.get(plain.tab.id)) ?? row.key.runtimeId;
-            const host = labels.host(row.key.hostId);
-            const project = labels.project(row, listed);
-            const place = project ? `${project} on ${host}` : host;
+            const { session, place } = describe(row);
             const asked = questionTime(row);
             const time = asked === null ? undefined : new Date(asked);
             return (
@@ -144,21 +156,114 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
             );
           })}
         </ul>
+        {running.length > 0 && (
+          <section aria-label="Running sessions" className="mt-1 border-t border-line p-2">
+            <h3 className="font-semibold">Running sessions</h3>
+            <ul>
+              {running.map((row) => {
+                const target = describe(row);
+                return (
+                  <li key={agentKeyId(row.key)}>
+                    <button
+                      type="button"
+                      data-flyout-row
+                      className="tm-flyout-row text-left"
+                      onClick={() => void open(target)}
+                    >
+                      {cliName(row.cli)} · {target.session} · {statusLabel(row)}
+                      {row.stale && " (last known)"} · {target.place}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+        <section
+          aria-label="Tab activity"
+          className="mt-1 border-t border-line p-2 [&:not(:has(li))]:hidden"
+        >
+          <h3 className="font-semibold">Tab activity</h3>
+          <ul>
+            {tabs
+              .filter((tab) => tab.id !== activeTabId)
+              .map((tab) => (
+                <MarkedTab
+                  key={tab.id}
+                  tab={tab}
+                  shell={shell}
+                  title={names.get(tab.id) || "Terminal"}
+                  onClose={() => close(false)}
+                />
+              ))}
+          </ul>
+        </section>
         {lost.length > 0 && (
           <section aria-label="Lost connections" className="mt-1 border-t border-line p-2">
             <h3 className="font-semibold">Lost connections</h3>
             <ul>
               {lost.map((host) => (
                 <li key={host.id}>
-                  {host.name} · {host.description}
+                  <button
+                    data-flyout-row
+                    className="tm-flyout-row text-left"
+                    type="button"
+                    onClick={() => {
+                      flushSync(() => {
+                        close(false);
+                        shell.showTree();
+                      });
+                      shell.tree.revealHost(host.id);
+                    }}
+                  >
+                    {host.name} · {host.description}
+                  </button>
                 </li>
               ))}
             </ul>
           </section>
         )}
-        {shell.files && <FailedTransfers client={shell.files} />}
+        {shell.files && (
+          <FailedTransfers
+            client={shell.files}
+            onOpen={() => {
+              close(false);
+              shell.openHostTools(null, false, "SFTP");
+            }}
+          />
+        )}
       </div>
     </AttentionPanel>
+  );
+}
+
+function MarkedTab({
+  tab,
+  shell,
+  title,
+  onClose,
+}: {
+  tab: Tab;
+  shell: AppShell;
+  title: string;
+  onClose: () => void;
+}) {
+  const activity = useTabActivity(shell, tab);
+  if (activity === "idle") return null;
+  return (
+    <li>
+      <button
+        type="button"
+        data-flyout-row
+        className="tm-flyout-row text-left"
+        onClick={() => {
+          onClose();
+          shell.showTabFromPalette(tab.id);
+        }}
+      >
+        {title} · {TAB_ACTIVITY_LABEL[activity]} · {shell.placeLabel(tab)}
+      </button>
+    </li>
   );
 }
 
@@ -172,6 +277,31 @@ function AttentionPanel({
   children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  // A live row can leave while focused without dispatching a focus event.
+  // Restore focus only when the browser left it on the body after that removal.
+  const focused = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const root = ref.current;
+    if (!root) return undefined;
+    const remember = (event: FocusEvent) => {
+      if (event.target instanceof HTMLElement) focused.current = event.target;
+    };
+    root.addEventListener("focusin", remember);
+    const observer = new MutationObserver(() => {
+      if (
+        focused.current &&
+        !focused.current.isConnected &&
+        document.activeElement === document.body
+      ) {
+        (root.querySelector<HTMLElement>("[data-flyout-row]") ?? root).focus();
+      }
+    });
+    observer.observe(root, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      root.removeEventListener("focusin", remember);
+    };
+  }, []);
   useFlyout(ref, opener, close, undefined, "above-end");
   return createPortal(
     <dialog
@@ -189,7 +319,7 @@ function AttentionPanel({
 }
 
 /** Read the local transfer queue only while the popover is shown. No acknowledgements are sent. */
-function FailedTransfers({ client }: { client: FilesClient }) {
+function FailedTransfers({ client, onOpen }: { client: FilesClient; onOpen: () => void }) {
   const [failed, setFailed] = useState<TransferView[]>([]);
   const [error, setError] = useState<string>();
   useEffect(() => {
@@ -222,7 +352,14 @@ function FailedTransfers({ client }: { client: FilesClient }) {
       <ul>
         {failed.map((row) => (
           <li key={row.id}>
-            {row.name} · {row.status.kind === "failed" && row.status.reason}
+            <button
+              type="button"
+              data-flyout-row
+              className="tm-flyout-row text-left"
+              onClick={onOpen}
+            >
+              {row.name} · {row.status.kind === "failed" && row.status.reason}
+            </button>
           </li>
         ))}
       </ul>

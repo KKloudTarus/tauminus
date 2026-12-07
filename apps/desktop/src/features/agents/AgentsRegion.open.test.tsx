@@ -309,6 +309,81 @@ describe("Needs input", () => {
     },
   );
 
+  it("returns Escape to the trigger after the focused request disappears", async () => {
+    const { app, agents } = await setup();
+    const key = await agents.start(startRequest);
+    const other = await agents.start({ ...startRequest, cli: "codex" });
+    agents.report(key, { activity: "needsInput", inputKind: "permission", changedMs: 100 });
+    agents.report(other, { activity: "needsInput", inputKind: "question", changedMs: 200 });
+    await show(app);
+    const trigger = page.getByRole("button", { name: "2 need input", exact: true });
+    await trigger.click();
+    const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
+    await expect.element(dialog.getByRole("button", { name: /permission/ })).toHaveFocus();
+    agents.report(key, { activity: "idle", inputKind: null });
+    await expect.element(dialog.getByRole("button", { name: /Codex/ })).toHaveFocus();
+    agents.report(other, { activity: "idle", inputKind: null });
+    await expect.element(dialog).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog).not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: "Nothing needs input", exact: true }))
+      .toHaveFocus();
+  });
+
+  it("opens running agent and marked tab events and reveals a lost host without reconnecting", async () => {
+    const { app, agents, host, key, links } = await hostRow();
+    await app.inventory!.scan(host.id);
+    agents.report(key, { activity: "working" });
+    await show(app);
+    const trigger = page.getByRole("button", { name: "Nothing needs input", exact: true });
+    await trigger.click();
+    const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
+    await dialog
+      .getByRole("region", { name: "Running sessions" })
+      .getByRole("button", { name: /work/ })
+      .click();
+    await allRunning(app, 1);
+    const running = app.workspace.activeTab!;
+    expect(app.runtimeTabs.openTab(host.id, key)?.id).toBe(running.id);
+    app.workspace.newTab(HOME_TERMINAL);
+    const terminalTab = app.workspace.activeTab!;
+    app.workspace.renameTab(terminalTab.id, "Build log");
+    const terminal = app.workspace.terminal(terminalTab.focused)!;
+    await allRunning(app, 1);
+    app.showTab(running.id);
+    await trigger.click();
+    terminal.type("echo done\r");
+    const marked = dialog.getByRole("region", { name: "Tab activity" });
+    await expect
+      .element(marked.getByRole("button", { name: /Build log.*New output/ }))
+      .toBeVisible();
+    terminal.type("fail build\r");
+    await marked.getByRole("button", { name: /Build log.*Error/ }).click();
+    expect(app.workspace.activeTab?.id).toBe(terminalTab.id);
+    await expect.poll(terminal.getActivity).toBe("idle");
+    const reconnect = vi.spyOn(links, "reconnect");
+    links.emit(reconnectingLink(1, null));
+    app.setSidebarForm("rail");
+    app.tree.collapseAll();
+    await trigger.click();
+    await dialog
+      .getByRole("region", { name: "Lost connections" })
+      .getByRole("button", { name: /dev/ })
+      .click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    await expect
+      .element(
+        page
+          .getByRole("treeitem")
+          .filter({ has: page.getByRole("button", { name: "Add project on dev" }) })
+          .first(),
+      )
+      .toHaveFocus();
+    expect(app.tree.isOpen(hostKey(host.id))).toBe(true);
+    expect(reconnect).not.toHaveBeenCalled();
+  });
+
   it("shares its count with the Agents region, rail and palette, and sorts questions by their time", async () => {
     const links = new DrivenLinks();
     const { app, agents, host } = await setup({ links });
@@ -392,6 +467,11 @@ describe("Needs input", () => {
       .toBeVisible();
     await expect.element(dialog.getByRole("region", { name: "Lost connections" })).toBeVisible();
     await expect.element(trigger).toBeVisible();
+    await dialog.getByRole("button", { name: /app.log/ }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("region", { name: "Transfer queue" }).getByText("app.log"))
+      .toBeVisible();
   });
 
   it("marks an offscreen agent pane for fresh input and failure, and clears its mark when shown", async () => {
