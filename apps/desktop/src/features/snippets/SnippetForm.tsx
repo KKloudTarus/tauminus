@@ -12,17 +12,19 @@ export function SnippetForm({
   onApply,
   onCancel,
   disabled,
+  pending = false,
 }: {
   snippet: SnippetView;
   action: string;
   onApply: (values: Record<string, string>) => void;
   onCancel: () => void;
   disabled: boolean;
+  pending?: boolean;
 }) {
   const [values, setValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(snippet.variables.map((v) => [v.name, v.default ?? ""])),
   );
-  const ready = !disabled && snippet.variables.every((v) => values[v.name]?.trim());
+  const ready = !disabled && !pending && snippet.variables.every((v) => values[v.name]?.trim());
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (ready) onApply(values);
@@ -40,6 +42,7 @@ export function SnippetForm({
             className="field"
             value={values[v.name] ?? ""}
             required
+            disabled={pending}
             onChange={(event) => setValues({ ...values, [v.name]: event.target.value })}
           />
         </label>

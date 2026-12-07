@@ -104,6 +104,44 @@ it("cancels a pending lookup before the send gate receives any command", async (
   expect(write).not.toHaveBeenCalled();
   expect(shell.automaticInput.getSnapshot()).toEqual([]);
 });
+it("keeps the submitted targets and values visible and fixed until lookup finishes or is cancelled", async () => {
+  const client = fakeSnippets(() => []);
+  const shell = make(() => allowed, fakeHosts(), client);
+  await shell.snippets!.save({
+    id: null,
+    name: "Show value",
+    folder: null,
+    body: "echo {{value}}",
+  });
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.split("row");
+  await mount(shell);
+  let finish!: (command: string) => void;
+  const pending = new Promise<string>((resolve) => {
+    finish = resolve;
+  });
+  const lookup = vi.spyOn(client, "command").mockReturnValueOnce(pending);
+  const send = vi.spyOn(shell, "sendSnippet");
+  const panel = await openSnippets(shell);
+  await panel.getByRole("button", { name: "Run on sessions" }).click();
+  const form = panel.getByRole("form");
+  const value = form.getByRole("textbox", { name: "value" });
+  await value.fill("first");
+  await form.getByRole("button", { name: "Run on sessions" }).click();
+  expect(lookup).toHaveBeenCalledOnce();
+  for (const box of panel.getByRole("checkbox").all()) {
+    expect(box.element().matches(":disabled")).toBe(true);
+  }
+  await expect.element(value).toBeDisabled();
+  await expect.element(value).toHaveValue("first");
+  await form.getByRole("button", { name: "Cancel" }).click();
+  finish("echo first\r");
+  await pending;
+  expect(send).not.toHaveBeenCalled();
+  await panel.getByRole("button", { name: "Run on sessions" }).click();
+  await expect.element(panel.getByRole("checkbox", { name: "Include other hosts" })).toBeEnabled();
+});
+
 it("broadcasts to two peers and names the third peer that now needs input", async () => {
   let denied: number | undefined;
   const shell = make((id) =>

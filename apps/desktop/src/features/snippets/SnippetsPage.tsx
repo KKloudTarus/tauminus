@@ -269,7 +269,7 @@ export function SnippetsPage({
         <section aria-label={choice.snippet.name}>
           <h3>{choice.snippet.name}</h3>
           {choice.mode === "Run on sessions" && (
-            <fieldset>
+            <fieldset disabled={running}>
               <legend>Choose up to 16 open sessions</legend>
               <label>
                 <input
@@ -304,7 +304,8 @@ export function SnippetsPage({
             key={choice.snippet.id}
             snippet={choice.snippet}
             action={choice.mode}
-            disabled={running || !choice.targets.length}
+            disabled={!choice.targets.length}
+            pending={running}
             onApply={(values) => void perform(choice, values)}
             onCancel={() => {
               invalidate();
