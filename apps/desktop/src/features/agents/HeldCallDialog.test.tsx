@@ -26,7 +26,7 @@ async function setup(prod: boolean) {
   const host = saved.hosts.find((h) => h.label === "demo-box")!;
   const projects = fakeProjects({
     home: "/home/me",
-    hosts: hosts.ids,
+    hosts: () => hosts.ids(),
     folders: [{ host: host.id, path: "/srv/demo" }],
   });
   const project = await projects.add({ host: host.id, path: "/srv/demo", name: "Storefront" });

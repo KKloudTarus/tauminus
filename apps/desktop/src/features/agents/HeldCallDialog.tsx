@@ -1,7 +1,7 @@
 ﻿// SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { TextInput } from "@/design/Field.tsx";
@@ -27,6 +27,7 @@ export function HeldCallDialog({
   onReply,
   onClose,
 }: Props) {
+  const fieldId = useId();
   const [typed, setTyped] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
@@ -86,11 +87,12 @@ export function HeldCallDialog({
       {call.cwd && <p className="mt-2 break-all text-muted">Working directory {call.cwd}</p>}
       {count > 1 && <p className="mt-2">{count} calls waiting</p>}
       {call.confirmRequired && (
-        <label className="tm-field mt-3">
+        <label htmlFor={fieldId} className="tm-field mt-3">
           <span>
             Type <strong>{host}</strong> to confirm
           </span>
           <TextInput
+            id={fieldId}
             aria-label="Type the host name to confirm"
             value={typed}
             autoComplete="off"
