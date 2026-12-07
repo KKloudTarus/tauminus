@@ -1219,7 +1219,7 @@ async fn a_reply_is_reported_only_when_the_helper_finished_the_call() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_answer_the_writer_accepted_and_lost_afterwards_is_refused_and_ends_with_the_link() {
+async fn an_answer_the_writer_accepted_and_lost_afterwards_is_unconfirmed_and_ends_with_the_link() {
     let rig = rig();
     let mut stream = rig.broker.subscribe();
     let mut peer = live(&rig).await;
@@ -1232,7 +1232,8 @@ async fn an_answer_the_writer_accepted_and_lost_afterwards_is_refused_and_ends_w
     // helper acted on it.
     assert_eq!(peer.recv().await["type"], "answer");
     peer.events.send(TerminalEvent::Lost).await.unwrap();
-    assert_eq!(task.await.unwrap(), Err(ReplyError::NotLive));
+    // Written: never "not live", which says nothing was.
+    assert_eq!(task.await.unwrap(), Err(ReplyError::Unconfirmed));
     let ended = next(&mut stream).await;
     assert!(
         matches!(

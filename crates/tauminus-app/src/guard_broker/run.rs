@@ -947,9 +947,11 @@ impl<'a> Driver<'a> {
                 }
                 Out::Probe(_) => {}
                 Out::Close(why) => {
-                    // An answer queued and not confirmed went with the link.
+                    // An answer written and not confirmed went with the link: the
+                    // helper may have acted on it, so its replier is never told
+                    // that nothing was written.
                     for (_, tx) in self.delivering.drain() {
-                        let _ = tx.send(Err(ReplyRefusal::NotLive));
+                        let _ = tx.send(Err(ReplyRefusal::Unconfirmed));
                     }
                     self.closed = Some(why);
                 }
