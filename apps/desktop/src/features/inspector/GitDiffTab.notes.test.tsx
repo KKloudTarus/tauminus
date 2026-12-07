@@ -340,10 +340,6 @@ describe("GitDiffTab diff line notes", () => {
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await expect.element(view.getByText("src/auth.ts:L10")).toBeVisible();
     await view.getByRole("textbox", { name: "Note" }).fill("Reject expired tokens too.");
@@ -560,10 +556,6 @@ describe("GitDiffTab diff line notes", () => {
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Do not overwrite a permission prompt.");
     await view.getByRole("button", { name: "Save note" }).click();
@@ -667,9 +659,6 @@ describe("GitDiffTab diff line notes", () => {
       </div>,
     );
 
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Scoped to project A.");
     await view.getByRole("button", { name: "Save note" }).click();
@@ -735,10 +724,6 @@ describe("GitDiffTab diff line notes", () => {
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
     expect(controller.guarded).toBe(true);
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Check guarded paste behavior.");
     await view.getByRole("button", { name: "Save note" }).click();
@@ -964,10 +949,6 @@ describe("GitDiffTab diff line notes", () => {
     );
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Stale note removed before confirm.");
     await view.getByRole("button", { name: "Save note" }).click();
@@ -1056,10 +1037,6 @@ describe("GitDiffTab diff line notes", () => {
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("First snapshot note.");
     await view.getByRole("button", { name: "Save note" }).click();
@@ -1403,10 +1380,6 @@ describe("GitDiffTab diff line notes", () => {
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     expect(controller.terminal.modes.bracketedPasteMode).toBe(false);
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Must never paste unbracketed.");
     await view.getByRole("button", { name: "Save note" }).click();
@@ -1478,10 +1451,6 @@ describe("GitDiffTab diff line notes", () => {
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Mode toggled off during guard.");
     await view.getByRole("button", { name: "Save note" }).click();
@@ -1562,10 +1531,6 @@ describe("GitDiffTab diff line notes", () => {
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Original revision 1 body.");
     await view.getByRole("button", { name: "Save note" }).click();
@@ -1788,10 +1753,6 @@ describe("GitDiffTab diff line notes", () => {
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
-    await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
-    );
-
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Retain on partial transport write.");
     await view.getByRole("button", { name: "Save note" }).click();
