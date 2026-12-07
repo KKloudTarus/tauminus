@@ -37,6 +37,7 @@ export class VaultStore {
   readonly #client: VaultClient;
   readonly #now: () => number;
   readonly #storage: Storage | undefined;
+  readonly #persistIdle: ((minutes: number) => Promise<void>) | undefined;
   #restored = false;
   readonly #listeners = new Set<() => void>();
   #state: VaultState = EMPTY;
@@ -44,9 +45,15 @@ export class VaultStore {
   #published = 0;
   #touched = Number.NEGATIVE_INFINITY;
 
-  constructor(client: VaultClient, now: () => number = () => performance.now(), storage?: Storage) {
+  constructor(
+    client: VaultClient,
+    now: () => number = () => performance.now(),
+    storage?: Storage,
+    persistIdle?: (minutes: number) => Promise<void>,
+  ) {
     this.#client = client;
     this.#now = now;
+    this.#persistIdle = persistIdle;
     this.#storage = storage;
   }
 
@@ -105,6 +112,11 @@ export class VaultStore {
   }
 
   async setIdle(minutes: number): Promise<void> {
+    if (this.#persistIdle) {
+      await this.#persistIdle(minutes);
+      await this.refresh();
+      return;
+    }
     await this.#client.setIdle(minutes);
     try {
       this.#storage?.setItem(IDLE_STORAGE_KEY, String(minutes));
