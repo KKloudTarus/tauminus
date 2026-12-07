@@ -4781,6 +4781,7 @@ async fn session_info_keeps_the_rule_on_the_report_that_matched() {
     let world = world();
     let web = host("web");
     let key = idle_agent(&world, &web, 42).await;
+    world.agents.journal(&web, hook(1, 100, HookReport::Idle));
     let signal = PaneSignal::Evidence {
         evidence: Evidence::Screen(
             Stamp {
@@ -4800,10 +4801,117 @@ async fn session_info_keeps_the_rule_on_the_report_that_matched() {
     world.agents.pane(SessionId::new(42), &signal).unwrap();
     let observed = row(&world.agents, &key);
     assert_eq!(observed.state.source(), Some(Source::Hook));
+    let conflict = observed.state.disagreement().unwrap();
+    assert!(conflict.stamp().at < observed.state.confirmed_at());
     assert!(observed.confirmed_rule.is_none());
     assert_eq!(observed.outranked_rule.unwrap().rule, "busy");
-    world.agents.journal(&web, hook(1, 2, HookReport::Idle));
+    world.agents.journal(&web, hook(1, 101, HookReport::Idle));
     let confirmed = row(&world.agents, &key);
     assert!(confirmed.outranked_rule.is_none());
     assert!(confirmed.state.outranked().is_none());
+    assert!(confirmed.state.disagreement().is_none());
+}
+
+#[tokio::test]
+async fn session_info_receives_the_last_repeat_even_when_the_journal_stops() {
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 42).await;
+    let mut list = world.agents.subscribe();
+    assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
+    world
+        .agents
+        .journal(&web, hook(1, 100, HookReport::Working));
+    assert!(matches!(list.next().await, Some(ListEvent::Change(_))));
+    for seq in 101..=900 {
+        world
+            .agents
+            .journal(&web, hook(1, seq, HookReport::Working));
+    }
+    let event = tokio::time::timeout(Duration::from_secs(4), list.next())
+        .await
+        .unwrap();
+    let Some(ListEvent::Change(AgentChange::Row(row))) = event else {
+        panic!("missing confirmation")
+    };
+    assert_eq!(row.key, key);
+    assert_eq!(row.state.changed_at(), HostTime(100));
+    assert_eq!(row.state.confirmed_at(), HostTime(900));
+}
+
+#[tokio::test]
+async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
+    use crate::ports::RuleRef;
+    use tauminus_domain::agent_status::{InputKind, ScreenReport};
+    use tauminus_domain::osc_status::StatusState;
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let stream = SessionId::new(42);
+    attach(&world.agents, &key, 42);
+    let prompt = Evidence::Screen(
+        Stamp {
+            seq: 1,
+            at: HostTime(100),
+        },
+        ScreenReport::NeedsInput(Some(InputKind::Permission)),
+    );
+    let rule = RuleRef {
+        agent: "demo".into(),
+        version: 7,
+        rule: "permission".into(),
+        evidence: "Allow edit?".into(),
+        overridden: false,
+    };
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: prompt,
+                rule: Some(rule.clone()),
+            },
+        )
+        .unwrap();
+    let idle = Evidence::Osc7501(
+        Stamp {
+            seq: 1,
+            at: HostTime(200),
+        },
+        StatusState::Idle,
+    );
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: idle,
+                rule: None,
+            },
+        )
+        .unwrap();
+    let visible = row(&world.agents, &key);
+    assert_eq!(visible.state.activity(), Activity::NeedsInput);
+    assert_eq!(visible.state.confirmed_evidence(), Some(prompt));
+    assert_eq!(visible.confirmed_rule, Some(rule));
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: Evidence::Screen(
+                    Stamp {
+                        seq: 2,
+                        at: HostTime(300),
+                    },
+                    ScreenReport::Idle,
+                ),
+                rule: None,
+            },
+        )
+        .unwrap();
+    let cleared = row(&world.agents, &key);
+    assert_eq!(cleared.state.activity(), Activity::Idle);
+    assert_eq!(cleared.state.confirmed_evidence(), Some(idle));
+    assert!(cleared.confirmed_rule.is_none());
 }

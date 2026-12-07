@@ -592,10 +592,7 @@ impl Record {
             self.report_after_cancel = false;
             self.cancel_report = self.cancel_report.wrapping_add(1);
         }
-        // The list shows relative time. At most one repeated-status update per host second.
-        let changed = confirmed
-            || state.confirmed_at().0 / 1000 != self.state.confirmed_at().0 / 1000
-            || state.shows_differently(&self.state);
+        let changed = confirmed || state.shows_differently(&self.state);
         self.state = state;
         changed
     }
@@ -695,6 +692,8 @@ impl HeldHost {
 
 #[derive(Debug, Default)]
 struct Book {
+    /// Rows with a fresh confirmation but no visible activity change.
+    pending_confirmations: HashSet<SessionKey>,
     /// Journal items for launches that have no record yet, by host. See
     /// [`AgentSessions::journal`].
     held: HashMap<HostRef, HeldHost>,
@@ -959,6 +958,42 @@ impl AgentSessions {
             let _ = self
                 .changes
                 .send(AgentChange::Row(Box::new(book.row(key, record))));
+        }
+    }
+
+    /// Publish changes immediately. Coalesce repeat confirmations across all rows
+    /// for up to one device second, then deliver the latest row even if input stops.
+    fn publish_evidence(&self, book: &mut Book, key: &SessionKey, state: AgentState) {
+        let Some(record) = book.records.get_mut(key) else {
+            return;
+        };
+        let repeated = state.confirmation_revision() != record.state.confirmation_revision();
+        if record.accept_evidence(state) {
+            self.publish(book, key);
+            return;
+        }
+        if !repeated || self.changes.receiver_count() == 0 {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.publish(book, key);
+            return;
+        };
+        let schedule = book.pending_confirmations.is_empty();
+        book.pending_confirmations.insert(key.clone());
+        if schedule {
+            let book = Arc::downgrade(&self.book);
+            let changes = self.changes.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(book) = book.upgrade() else { return };
+                let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
+                for key in std::mem::take(&mut book.pending_confirmations) {
+                    if let Some(record) = book.records.get(&key) {
+                        let _ = changes.send(AgentChange::Row(Box::new(book.row(&key, record))));
+                    }
+                }
+            });
         }
     }
 
@@ -1520,7 +1555,6 @@ impl AgentSessions {
                 // keep out, a lower source's) publishes nothing: a program that
                 // holds the launch key can write lines as fast as it likes, and
                 // each would otherwise reach every subscriber of the list.
-                let mut changed = false;
                 if let Some(record) = book.records.get_mut(&key) {
                     // A line decoded before a restart the row is past is from before
                     // that break (a late item of a reader that was replaced): the row
@@ -1534,10 +1568,7 @@ impl AgentSessions {
                     if lost {
                         state = state.mark_stale();
                     }
-                    changed = record.accept_evidence(state);
-                }
-                if changed {
-                    self.publish(&book, &key);
+                    self.publish_evidence(&mut book, &key, state);
                 }
             }
             JournalItem::Gap { agent, .. } => {
@@ -1645,9 +1676,7 @@ impl AgentSessions {
         if lost {
             state = state.mark_stale();
         }
-        if record.accept_evidence(state) {
-            self.publish(&book, &key);
-        }
+        self.publish_evidence(&mut book, &key, state);
     }
 
     /// Items the pending store could not keep since the start: dropped over
@@ -1805,13 +1834,9 @@ impl AgentSessions {
         if book.lost.contains(&key.host) {
             return Ok(Applied::Dropped);
         }
-        let mut changed = false;
-        if let Some(record) = book.records.get_mut(key) {
+        if let Some(record) = book.records.get(key) {
             let state = record.state.apply(Evidence::Process(stamp, report));
-            changed = record.accept_evidence(state);
-        }
-        if changed {
-            self.publish(&book, key);
+            self.publish_evidence(&mut book, key, state);
         }
         Ok(Applied::Taken)
     }
@@ -2029,10 +2054,13 @@ impl AgentSessions {
             let state = match signal {
                 PaneSignal::Evidence { evidence, rule } => {
                     let state = record.state.apply(*evidence);
-                    if matches!(evidence, Evidence::Screen(..)) {
-                        if state.confirmation_revision() != record.state.confirmation_revision() {
+                    if state != record.state && matches!(evidence, Evidence::Screen(..)) {
+                        if state.confirmed_evidence() == Some(*evidence)
+                            || state.screen_prompt_evidence() == Some(*evidence)
+                        {
                             record.confirmed_rule = rule.clone().map(|rule| (*evidence, rule));
-                        } else if state.outranked() != record.state.outranked()
+                        }
+                        if state.outranked() != record.state.outranked()
                             && state.outranked() == Some(*evidence)
                         {
                             record.outranked_rule = rule.clone().map(|rule| (*evidence, rule));

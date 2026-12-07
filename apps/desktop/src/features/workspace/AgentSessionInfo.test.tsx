@@ -43,16 +43,25 @@ it("explains the agent in the open tab as reports arrive and the connection goes
     await vi.waitFor(() => expect(pane.getStatus().kind).toBe("running"));
     if (pane.spec.kind !== "plain-agent" || !pane.spec.key) throw new Error("missing agent");
     const key = pane.spec.key;
-    await page.getByRole("tablist").getByRole("button", { name: /^More actions/ }).click();
+    await page
+      .getByRole("tablist")
+      .getByRole("button", { name: /^More actions/ })
+      .click();
     await page.getByRole("menuitem", { name: "Session info" }).click();
     const section = page.getByRole("region", { name: "Agent status" });
-    await vi.waitFor(() => expect(section.element().textContent).toContain("Status shows Unknown until one reports."));
+    await vi.waitFor(() =>
+      expect(section.element().textContent).toContain("Status shows Unknown until one reports."),
+    );
     const at = 1700000000000;
     const report = async (source: "process" | "osc7501" | "screen" | "hook", label: string) => {
       const screen = source === "screen";
       const confirmed = {
         source,
-        text: screen ? "<b>\u0007ready</b>" + "x".repeat(600) : "Working",
+        text: screen
+          ? "<b>\u0007ready</b>" + "x".repeat(600)
+          : source === "process"
+            ? "Process is running"
+            : "Working",
         observedMs: at,
         rule: screen ? "ready" : null,
         version: screen ? 7 : null,
@@ -65,6 +74,15 @@ it("explains the agent in the open tab as reports arrive and the connection goes
         explanation: { confirmed, cause: null, disagreement: null },
       });
       await vi.waitFor(() => expect(section.element().textContent).toContain(label));
+      const field = (name: string) =>
+        [...section.element().querySelectorAll("dt")].find((dt) => dt.textContent === name)
+          ?.nextElementSibling?.textContent;
+      expect(field("Source")).toBe(label);
+      expect(field("Matched rule")).toBe(screen ? "ready" : "None");
+      expect(field("Rule set version")).toBe(screen ? "7" : "None");
+      expect(section.element().querySelector("pre")?.textContent).toBe(
+        screen ? ("<b>ready</b>" + "x".repeat(600)).slice(0, 512) : confirmed.text,
+      );
     };
     await report("process", "Process only");
     await report("osc7501", "OSC 7501");
@@ -74,6 +92,28 @@ it("explains the agent in the open tab as reports arrive and the connection goes
     );
     expect(section.element().querySelector("pre b")).toBeNull();
     expect(section.element().textContent).toContain("Rule set version7");
+    const prompt = {
+      source: "screen" as const,
+      text: "Allow edit?",
+      observedMs: at,
+      rule: "permission",
+      version: 7,
+    };
+    fakeAgents.report(key, {
+      source: "osc7501",
+      activity: "needsInput",
+      inputKind: "permission",
+      confirmedMs: at + 100,
+      explanation: { confirmed: prompt, cause: null, disagreement: null },
+    });
+    await vi.waitFor(() =>
+      expect(section.element().textContent).toContain("ActivityNeeds input (permission)"),
+    );
+    expect(section.element().textContent).toContain("Matched rulepermission");
+    expect(section.element().textContent).toContain("Last confirmed" + new Date(at).toISOString());
+    expect(section.element().querySelector("pre")?.textContent).toBe("Allow edit?");
+    await report("osc7501", "OSC 7501");
+    expect(section.element().textContent).not.toContain("Allow edit?");
     await report("hook", "Agent hook");
     const confirmed = {
       source: "hook" as const,
@@ -84,7 +124,7 @@ it("explains the agent in the open tab as reports arrive and the connection goes
     };
     const disagreement = {
       source: "screen" as const,
-      observedMs: at + 3000,
+      observedMs: at + 1300,
       text: "Waiting for input",
       rule: "input",
       version: 3,
@@ -97,8 +137,11 @@ it("explains the agent in the open tab as reports arrive and the connection goes
       confirmedMs: at + 2000,
       explanation: { confirmed, disagreement, cause: "Process exited with status 1" },
     });
-    await vi.waitFor(() => expect(section.element().textContent).toContain("Newer report from a lower source"));
+    await vi.waitFor(() =>
+      expect(section.element().textContent).toContain("Newer report from a lower source"),
+    );
     expect(section.element().textContent).toContain("ActivityWorking");
+    expect(section.element().textContent).toContain("Waiting for input");
     expect(section.element().textContent).toContain("Last resultFailed");
     expect(section.element().textContent).toContain("Process exited with status 1");
     expect(section.element().querySelectorAll("time")[0]?.dateTime).toBe(
@@ -106,6 +149,10 @@ it("explains the agent in the open tab as reports arrive and the connection goes
     );
     expect(section.element().querySelectorAll("time")[1]?.dateTime).toBe(
       new Date(at + 2000).toISOString(),
+    );
+    fakeAgents.report(key, { explanation: { confirmed, disagreement: null, cause: null } });
+    await vi.waitFor(() =>
+      expect(section.element().textContent).not.toContain("Waiting for input"),
     );
     fakeAgents.loseLink(null);
     await vi.waitFor(() => expect(section.element().textContent).toContain("Cached"));

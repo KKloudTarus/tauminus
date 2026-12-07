@@ -475,7 +475,7 @@ impl Ended {
 
 /// The prompt the screen shows, with its kind when the rule gave one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ScreenPrompt(Option<InputKind>);
+struct ScreenPrompt(Stamp, Option<InputKind>);
 
 /// The status of one agent launch, with when it last changed, when its
 /// source last confirmed it, and which source that was (spec 2.3-R8).
@@ -566,7 +566,7 @@ impl AgentState {
     /// is not Needs input.
     pub const fn input_kind(&self) -> Option<InputKind> {
         match self.screen_danger {
-            Some(ScreenPrompt(kind)) if self.screen_danger_overrides() => kind,
+            Some(ScreenPrompt(_, kind)) if self.screen_danger_overrides() => kind,
             _ => self.view.kind,
         }
     }
@@ -635,7 +635,28 @@ impl AgentState {
 
     /// The normalized report that last confirmed the visible state.
     pub const fn confirmed_evidence(&self) -> Option<Evidence> {
-        self.confirmed_evidence
+        if self.screen_danger_overrides() {
+            self.screen_prompt_evidence()
+        } else {
+            self.confirmed_evidence
+        }
+    }
+
+    /// The physical prompt, including while a live hook holds precedence over it.
+    pub const fn screen_prompt_evidence(&self) -> Option<Evidence> {
+        match self.screen_danger {
+            Some(ScreenPrompt(stamp, kind)) => {
+                Some(Evidence::Screen(stamp, ScreenReport::NeedsInput(kind)))
+            }
+            None => None,
+        }
+    }
+
+    /// A lower report that arrived since confirmation. Its clock may be on another host.
+    pub fn disagreement(&self) -> Option<Evidence> {
+        let confirmed = self.confirmed_evidence()?;
+        self.outranked
+            .filter(|lower| lower.source() < confirmed.source())
     }
 
     /// The observed process exit, retained when later evidence settles the turn.
@@ -786,7 +807,7 @@ impl AgentState {
 
         if source == Source::Screen {
             self.screen_danger = match step {
-                Step::NeedsInput(kind) => Some(ScreenPrompt(kind)),
+                Step::NeedsInput(kind) => Some(ScreenPrompt(stamp, kind)),
                 _ => None,
             };
         }

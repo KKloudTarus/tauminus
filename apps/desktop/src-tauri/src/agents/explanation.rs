@@ -106,10 +106,7 @@ impl AgentExplanationView {
         let confirmed = row.state.confirmed_evidence()?;
         let disagreement = row
             .state
-            .outranked()
-            .filter(|lower| {
-                lower.stamp().at >= confirmed.stamp().at && lower.source() < confirmed.source()
-            })
+            .disagreement()
             .map(|lower| AgentEvidenceView::new(lower, row.outranked_rule.as_ref()));
         Some(Self {
             confirmed: AgentEvidenceView::new(confirmed, row.confirmed_rule.as_ref()),
