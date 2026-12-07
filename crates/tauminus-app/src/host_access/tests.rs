@@ -273,6 +273,8 @@ struct FakeConn {
     send_gate: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     /// False once the connection has ended: the pool logs in again.
     ended: AtomicBool,
+    /// The next SFTP session open is refused, once, with the connection kept.
+    refuse_next_sftp: AtomicBool,
     /// What a Unix socket opened on the server answers, request by request.
     /// `None` refuses the open.
     socket_replies: StdMutex<Option<Vec<&'static [u8]>>>,
@@ -510,7 +512,15 @@ impl SshConnection for FakeConn {
     }
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
         let sftp = Arc::clone(&self.sftp) as Arc<dyn SftpPort>;
-        Box::pin(async move { Ok(sftp) })
+        let refused = self.refuse_next_sftp.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if refused {
+                return Err(ConnectError::Protocol(
+                    "the sftp channel was refused".into(),
+                ));
+            }
+            Ok(sftp)
+        })
     }
     fn is_open(&self) -> bool {
         !self.ended.load(Ordering::SeqCst)
@@ -1222,6 +1232,7 @@ async fn pinned_ssh_exec_preserves_exit_and_rechecks_with_other_exec_slots_occup
             connection: Arc::clone(&conn) as Arc<dyn SshConnection>,
             channels: channels.clone(),
             pending: Mutex::default(),
+            admission: None,
         };
         let mut request = ExecRequest::new(vec!["stage".into()]);
         request.pins.push(PathPin::Absent {
@@ -3074,7 +3085,8 @@ async fn listening_ports_use_one_fixed_command_on_a_live_windows_lease() {
     let windows = r.hosts.install_lease(&r.web).await.unwrap();
     let request = crate::listeners::request(OsFamily::Windows);
     let wire = request.argv.join(" ");
-    r.conn.reply_with("powershell.exe", Reply::Out("n127.0.0.1:8080", 0));
+    r.conn
+        .reply_with("powershell.exe", Reply::Out("n127.0.0.1:8080", 0));
     assert_eq!(
         windows.run(&r.web, request.clone()).await.unwrap().stdout,
         b"n127.0.0.1:8080"
@@ -3163,6 +3175,26 @@ impl LoginSource for FlippingLogins {
     fn live_key<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
         Box::pin(async move { self.login(host).await.map(|login| LiveKey::of(&login)) })
     }
+}
+
+#[tokio::test]
+async fn a_live_install_lease_uses_only_the_authorized_login_it_fingerprints() {
+    let r = rig();
+    let logins = Arc::new(FlippingLogins {
+        lookups: AtomicUsize::new(0),
+    });
+    let lease_hosts = SshHosts::new(logins.clone(), Arc::clone(&r.hosts.connections));
+    let current = login("web", "b.internal");
+    let link = r
+        .hosts
+        .connections
+        .acquire(&current, Arc::new(NoPrompts))
+        .await
+        .unwrap();
+    let lease = lease_hosts.install_lease(&r.web).await.unwrap();
+    assert_eq!(logins.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(lease.binding, crate::preflight::login_binding(&current));
+    assert!(Arc::ptr_eq(&lease.connection, &link));
 }
 
 #[tokio::test]

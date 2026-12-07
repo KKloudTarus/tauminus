@@ -792,6 +792,8 @@ export class TerminalController {
           },
           screen: () => this.terminal.buffer.active,
           mark: () => this.terminal.registerMarker(0),
+          promptMarker: () => this.#marks.promptMarker,
+          emptyPrompt: () => this.#typedLine() === "",
           ask: (request) => this.#askGuard(request),
           parsed: () => this.#parses,
           nextParse: (ms) =>
@@ -1821,6 +1823,10 @@ export class TerminalController {
   #typing = false;
   #typingRevision = 0;
 
+  get snippetLineUnknown(): boolean {
+    return this.#guard?.uncheckedLine ?? false;
+  }
+
   #noteTyping(data: string): void {
     const end = Math.max(
       data.lastIndexOf("\r"),
@@ -1941,6 +1947,11 @@ export class TerminalController {
     }
   }
 
+  /** A routine startup command on production also requires the typed host name. */
+  typeStartupSnippet(text: string): void {
+    this.type(text, { snippetAsk: (request) => this.#askGuard(request) });
+  }
+
   /**
    * Sends `data` as typed keys: through the prod guard when the host has
    * one, which asks before anything with Enter in it runs, and into the
@@ -1952,12 +1963,18 @@ export class TerminalController {
    */
   type(
     data: string,
-    options?: { paste?: boolean; pasteConfirmed?: boolean; broadcast?: boolean },
+    options?: {
+      paste?: boolean;
+      pasteConfirmed?: boolean;
+      broadcast?: boolean;
+      snippetAsk?: (request: GuardRequest) => Promise<boolean>;
+    },
   ): void {
     const explicitPaste = options?.paste === true;
     this.#typeInput(data, {
       checkPaste: explicitPaste,
       explicitPaste,
+      ...(options?.snippetAsk ? { snippetAsk: options.snippetAsk } : {}),
       ...(options?.pasteConfirmed ? { pasteConfirmed: true } : {}),
       ...(options?.broadcast ? { broadcast: true } : {}),
     });
@@ -1970,6 +1987,7 @@ export class TerminalController {
       explicitPaste?: boolean;
       pasteConfirmed?: boolean;
       broadcast?: boolean;
+      snippetAsk?: (request: GuardRequest) => Promise<boolean>;
     },
   ): void {
     if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !data)) return;
@@ -1987,8 +2005,19 @@ export class TerminalController {
     const fromPaste = options?.checkPaste === true;
     const explicitPaste = options?.explicitPaste === true;
     const pasteConfirmed = options?.pasteConfirmed === true;
-    const guardOptions = explicitPaste ? { paste: true } : undefined;
     const broadcast = options?.broadcast === true ? () => this.#onInput?.(data) : undefined;
+    if (
+      options?.snippetAsk &&
+      this.#guard &&
+      (this.#guardSource?.active() || this.#guardSource?.prod())
+    ) {
+      if (this.#pasteQueue.length > 0) {
+        delivery?.drop();
+        return;
+      }
+      this.#guard.input(data, undefined, delivery, options.snippetAsk);
+      return;
+    }
     if (this.#pasteQueue.length > 0) {
       if (
         fromPaste &&
@@ -2014,10 +2043,10 @@ export class TerminalController {
           explicitPaste ||
           (fromPaste && (isMultiLinePaste(data) || pastedText(data) !== undefined)));
       if (defer) {
-        this.#guard.input(data, broadcast, delivery, guardOptions);
+        this.#guard.input(data, broadcast, delivery, undefined, explicitPaste);
       } else {
         broadcast?.();
-        this.#guard.input(data, undefined, delivery, guardOptions);
+        this.#guard.input(data, undefined, delivery, undefined, explicitPaste);
       }
     } else if (
       fromPaste &&
@@ -2027,7 +2056,7 @@ export class TerminalController {
       this.#enqueuePaste(data, broadcast, delivery, explicitPaste);
     } else if (this.#guard) {
       broadcast?.();
-      this.#guard.input(data, undefined, delivery, guardOptions);
+      this.#guard.input(data, undefined, delivery, undefined, explicitPaste);
     } else {
       broadcast?.();
       this.#deliver(data, delivery);
@@ -2110,13 +2139,12 @@ export class TerminalController {
     delivery?: GuardDelivery,
     explicitPaste?: boolean,
   ): void {
-    const guardOptions = explicitPaste ? { paste: true } : undefined;
     if (this.#guard && this.#guardSource?.active()) {
-      this.#guard.input(data, broadcast, delivery, guardOptions);
+      this.#guard.input(data, broadcast, delivery, undefined, explicitPaste);
     } else {
       broadcast?.();
       if (this.#guard) {
-        this.#guard.input(data, undefined, delivery, guardOptions);
+        this.#guard.input(data, undefined, delivery, undefined, explicitPaste);
       } else {
         this.#deliver(data, delivery);
       }
@@ -2246,6 +2274,11 @@ export class TerminalController {
   /** The backend's id for the session running now, if one is. */
   get sessionId(): number | undefined {
     return this.#session?.id;
+  }
+
+  /** The tmux pane displayed by the running control-mode session. */
+  get tmuxPane(): number | undefined {
+    return this.#status.kind === "running" ? this.#session?.tmuxPane : undefined;
   }
 
   /**

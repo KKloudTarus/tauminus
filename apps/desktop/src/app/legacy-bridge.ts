@@ -4,16 +4,11 @@
 // Temporary. The old dialogs stay reachable from the palette through this
 // bridge until each moves into the new design. M9-12 deletes this file.
 
-import type { FilesStore } from "@/features/files/files-store.ts";
-import type { HostView, SnippetView } from "@/ipc/index.ts";
-
-/** The old dialogs that open by a flag. The files view and the two snippet forms carry data, so they have their own fields. */
+/** The old dialogs that open by a flag. */
 export type LegacyDialog =
-  | "vault"
   | "sync"
   | "history"
   | "forwards"
-  | "snippets"
   | "serial"
   | "recordings"
   | "triggers"
@@ -21,26 +16,12 @@ export type LegacyDialog =
 
 export interface LegacyState {
   readonly open: ReadonlySet<LegacyDialog>;
-  /**
-   * A snippet waiting for its placeholders to be filled in, and the saved
-   * hosts to run it on, if it runs on hosts rather than the focused pane.
-   */
-  readonly snippetToFill:
-    | { snippet: SnippetView; hosts: readonly string[] | undefined }
-    | undefined;
-  /** A snippet waiting for the hosts to run it on. */
-  readonly snippetHosts: SnippetView | undefined;
-  /** The host whose files are open, if any. */
-  readonly files: { host: HostView; store: FilesStore } | undefined;
 }
 
 /** One atomic change: dialogs to close and open, and the dialogs with data to set. */
 export interface LegacyChange {
   close?: readonly LegacyDialog[];
   open?: readonly LegacyDialog[];
-  snippetToFill?: LegacyState["snippetToFill"];
-  snippetHosts?: LegacyState["snippetHosts"];
-  files?: LegacyState["files"];
   /** False when another dialog opens in the same change and takes the keyboard itself. */
   refocus?: boolean;
 }
@@ -57,9 +38,6 @@ export class LegacyBridge {
   readonly #focus: () => void;
   #state: LegacyState = {
     open: new Set(),
-    snippetToFill: undefined,
-    snippetHosts: undefined,
-    files: undefined,
   };
 
   constructor(focus: () => void) {
@@ -80,12 +58,7 @@ export class LegacyBridge {
   /** Whether any old dialog or form is on screen, so global keys stay out of it. */
   anyOpen(): boolean {
     const s = this.#state;
-    return (
-      s.open.size > 0 ||
-      s.snippetToFill !== undefined ||
-      s.snippetHosts !== undefined ||
-      s.files !== undefined
-    );
+    return s.open.size > 0;
   }
 
   /** Runs `fn` each time `dialog` goes from closed to open. */
@@ -121,27 +94,14 @@ export class LegacyBridge {
     }
     const next: LegacyState = {
       open,
-      snippetToFill: "snippetToFill" in change ? change.snippetToFill : before.snippetToFill,
-      snippetHosts: "snippetHosts" in change ? change.snippetHosts : before.snippetHosts,
-      files: "files" in change ? change.files : before.files,
     };
-    const dataClosed =
-      (before.snippetToFill !== undefined && next.snippetToFill === undefined) ||
-      (before.snippetHosts !== undefined && next.snippetHosts === undefined) ||
-      (before.files !== undefined && next.files === undefined);
-    if (
-      opened.length === 0 &&
-      closed.length === 0 &&
-      next.snippetToFill === before.snippetToFill &&
-      next.snippetHosts === before.snippetHosts &&
-      next.files === before.files
-    ) {
+    if (opened.length === 0 && closed.length === 0) {
       return;
     }
     for (const dialog of opened) this.#onOpen.get(dialog)?.();
     this.#state = next;
     for (const listener of this.#listeners) listener();
     for (const dialog of closed) this.#onClose.get(dialog)?.();
-    if ((closed.length > 0 || dataClosed) && change.refocus !== false) this.#focus();
+    if (closed.length > 0 && change.refocus !== false) this.#focus();
   }
 }

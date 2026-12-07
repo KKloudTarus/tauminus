@@ -15,8 +15,8 @@ use std::time::Duration;
 use russh::client::{Handle, Msg};
 use russh::{Channel, ChannelMsg, Disconnect};
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, ControlChannel, ForwardHandle, ProjectFs, SftpPort, SshConnection,
-    SshLink, TerminalCodec, TerminalStream, TunnelError,
+    BoxFuture, ConnectError, ControlChannel, ForwardHandle, ProjectFs, QueueFence, SftpPort,
+    SshConnection, SshLink, TerminalCodec, TerminalStream, TunnelError,
 };
 use tauminus_domain::{Encoding, Forward, HostPath, SessionOptions, TerminalSize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -71,15 +71,15 @@ impl Drop for CloseOnDrop {
     }
 }
 
-async fn capture_exec(
+async fn capture_exec<'a>(
     runtime: &tokio::runtime::Handle,
     deadline: Instant,
     permit: OwnedSemaphorePermit,
     mut closed: watch::Receiver<bool>,
     max_bytes: usize,
-    command: &str,
+    command: impl FnOnce() -> Option<&'a str>,
     open: impl Future<Output = Result<Channel<Msg>, russh::Error>> + Send + 'static,
-) -> Result<ExecCapture, String> {
+) -> Result<Option<ExecCapture>, String> {
     let (send, recv) = oneshot::channel();
     let close_runtime = runtime.clone();
     runtime.spawn(async move {
@@ -103,9 +103,13 @@ async fn capture_exec(
         .await
         .map_err(timed_out)?
         .map_err(|error| error.to_string())??;
+    let Some(command) = command() else {
+        guard.finish(deadline).await;
+        return Ok(None);
+    };
     let result = timeout_at(deadline, read_exec(guard.channel(), command, max_bytes)).await;
     guard.finish(deadline).await;
-    result.map_err(timed_out)?
+    result.map_err(timed_out)?.map(Some)
 }
 
 async fn read_exec(
@@ -292,6 +296,18 @@ impl Connection {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<ExecCapture, String> {
+        self.exec_capture_if(|| Some(command), timeout, max_bytes)
+            .await?
+            .ok_or_else(|| "Command was cancelled before dispatch".to_owned())
+    }
+
+    /// Evaluate the command after acquiring the session channel, immediately before dispatch.
+    pub(crate) async fn exec_capture_if<'a>(
+        &self,
+        command: impl FnOnce() -> Option<&'a str>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Option<ExecCapture>, String> {
         let deadline = Instant::now() + timeout;
         let permit = timeout_at(deadline, Arc::clone(&self.exec_opens).acquire_owned())
             .await
@@ -605,6 +621,18 @@ impl SshConnection for Connection {
             let fs =
                 crate::SftpProjectFs::open(sftp, self.is_windows_server, Some(self.lease())).await;
             Ok(Arc::new(fs) as Arc<dyn ProjectFs>)
+        })
+    }
+
+    fn open_fenced_project_fs(
+        &self,
+        fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
+        Box::pin(async move {
+            let sftp = crate::sftp::open(self.lease(), &|| true).await?;
+            let fs =
+                crate::SftpProjectFs::open(sftp, self.is_windows_server, Some(self.lease())).await;
+            Ok(Arc::new(fs.fenced(fence)) as Arc<dyn ProjectFs>)
         })
     }
 
