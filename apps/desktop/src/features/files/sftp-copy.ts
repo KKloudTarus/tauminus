@@ -209,17 +209,70 @@ export interface CopyGroup {
   roots: CopyRoot[];
 }
 
-// Retain the source paths while this window's queue exists. Browse session
-// handles expire as panes close and are always obtained again on restart.
-const copyGroups = new WeakMap<FilesClient, CopyGroup[]>();
-export function groupsFor(client: FilesClient): CopyGroup[] {
-  return copyGroups.get(client) ?? [];
+type CopyPane = CopyGroup["name"];
+type CopyError = { host: string; path: string; message: string };
+
+interface CopyState {
+  groups: readonly CopyGroup[];
+  errors: Partial<Record<CopyPane, CopyError | undefined>>;
+  working: boolean;
 }
-export function rememberGroup(client: FilesClient, group: CopyGroup, listed: ReadonlySet<number>) {
-  const groups = groupsFor(client).filter((g) => g.ids.some((id) => listed.has(id)));
-  const next = [...groups, group];
-  copyGroups.set(client, next);
-  return next;
+
+class CopyRegistry {
+  readonly #listeners = new Set<() => void>();
+  #state: CopyState = { groups: [], errors: {}, working: false };
+
+  getSnapshot = () => this.#state;
+  subscribe = (listener: () => void) => {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  };
+
+  #publish(state: CopyState) {
+    this.#state = state;
+    for (const listener of this.#listeners) listener();
+  }
+
+  begin(name: CopyPane): boolean {
+    if (this.#state.working) return false;
+    this.#publish({
+      ...this.#state,
+      working: true,
+      errors: { ...this.#state.errors, [name]: undefined },
+    });
+    return true;
+  }
+
+  report(name: CopyPane, error: CopyError) {
+    const previous = this.#state.errors[name];
+    const message =
+      previous?.host === error.host && previous.path === error.path
+        ? previous.message + " " + error.message
+        : error.message;
+    this.#publish({
+      ...this.#state,
+      errors: { ...this.#state.errors, [name]: { ...error, message } },
+    });
+  }
+
+  finish(group: CopyGroup, listed: ReadonlySet<number> | undefined) {
+    const previous = this.#state.groups;
+    const groups = group.ids.length
+      ? [...(listed ? previous.filter((g) => g.ids.some((id) => listed.has(id))) : previous), group]
+      : previous;
+    this.#publish({ ...this.#state, groups, working: false });
+  }
+}
+
+// A reopened page observes enqueues started by earlier pages using the same backend.
+const registries = new WeakMap<FilesClient, CopyRegistry>();
+export function copyRegistry(client: FilesClient): CopyRegistry {
+  let registry = registries.get(client);
+  if (!registry) {
+    registry = new CopyRegistry();
+    registries.set(client, registry);
+  }
+  return registry;
 }
 
 /** Restart into a newly created directory. No entry in the uncertain tree is opened for writing. */

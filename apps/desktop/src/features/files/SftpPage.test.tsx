@@ -110,8 +110,7 @@ const hosts = [
   { id: "idle", label: "Idle test host", protocol: "ssh" as const },
 ];
 const shell = { unlockVaultThen: () => {} };
-async function startFolderCopy() {
-  const client = fakeFiles({ tickMs: 15 });
+async function startFolderCopy(client = fakeFiles({ tickMs: 15 })) {
   await client.localChange({
     kind: "rename",
     from: "/home/me/notes.txt",
@@ -192,6 +191,81 @@ it.each(["switch hosts", "unmount"] as const)(
     });
   },
 );
+
+it.each(["cancel", "restart"] as const)(
+  "lets a reopened page %s a failed group published after it mounted",
+  async (action) => {
+    const client = fakeFiles({
+      tickMs: 15,
+      failOnce: ["notes.txt"],
+      failureReason: "Permission denied by db",
+    });
+    const { page, continueQueueing, cleanup } = await startFolderCopy(client);
+    await page.unmount();
+    const reopened = await render(
+      <SftpPage
+        client={client}
+        shell={shell}
+        hosts={hosts}
+        links={new Map()}
+        target="db"
+        compact={false}
+      />,
+    );
+    const dest = reopened.getByRole("region", { name: "Destination", exact: true });
+    await dest.getByRole("button", { name: "Connect to browse" }).click();
+    continueQueueing.resolve();
+    const restart = reopened.getByRole("button", { name: "Restart group in a new folder" });
+    await expect.element(restart).toBeVisible();
+    const cancel = reopened.getByRole("button", { name: "Cancel group" });
+    await expect.element(cancel).toBeVisible();
+    await expect.element(dest.getByRole("alert")).toHaveTextContent("Permission denied by db");
+    await dest.getByRole("combobox").selectOptions("idle");
+    await dest.getByRole("button", { name: "Connect to browse" }).click();
+    await expect.element(dest.getByRole("alert")).not.toBeInTheDocument();
+    await dest.getByRole("combobox").selectOptions("db");
+    await dest.getByRole("button", { name: "Connect to browse" }).click();
+    await expect.element(dest.getByRole("alert")).toHaveTextContent("Permission denied by db");
+    const original = (await client.transfers()).map((row) => row.id);
+    if (action === "restart") {
+      await restart.click();
+      const form = reopened.getByRole("form", { name: "Restart transfer group" });
+      await form.getByLabelText("New folder name").fill("Recovered");
+      await form.getByRole("button", { name: "Restart copy" }).click();
+    } else {
+      await cancel.click();
+    }
+    await expect.poll(() => cleanup.mock.calls).toContainEqual([original]);
+    const copies = (await client.transfers()).filter((row) => !original.includes(row.id));
+    expect(copies.map((row) => row.name).slice(1)).toEqual(
+      action === "restart" ? ["photos", "cat.jpg", "notes.txt"] : [],
+    );
+  },
+);
+
+it("delivers an enqueue rejection to the reopened destination when there are no queue rows", async () => {
+  const client = fakeFiles();
+  const pending = deferred<void>();
+  const upload = vi.spyOn(client, "upload").mockImplementation(async () => {
+    await pending.promise;
+    throw new Error("Destination rejected the write");
+  });
+  const props = { client, shell, hosts, links: new Map(), target: "db", compact: false };
+  const page = await render(<SftpPage {...props} />);
+  const dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await dest.getByRole("button", { name: "Pick files" }).click();
+  await expect.poll(() => upload.mock.calls.length).toBe(1);
+  await page.unmount();
+  const reopened = await render(<SftpPage {...props} />);
+  const current = reopened.getByRole("region", { name: "Destination", exact: true });
+  await current.getByRole("button", { name: "Connect to browse" }).click();
+  pending.resolve();
+  await expect
+    .element(current.getByRole("alert"))
+    .toHaveTextContent("Destination rejected the write");
+  expect(await client.transfers()).toEqual([]);
+});
 
 it("releases a detached folder-copy session after a failed child's group is cleaned up", async () => {
   const { client, page, session, close, cleanup, originalCancel, continueQueueing } =

@@ -13,8 +13,7 @@ import { FilePane } from "./SftpPane.tsx";
 import {
   copyRoots,
   copySelection,
-  groupsFor,
-  rememberGroup,
+  copyRegistry,
   restartGroup,
   type CopyRoot,
   type CopySource,
@@ -88,7 +87,11 @@ export function SftpPage({
   const destination = useLocation(client, shell, destinationHost, links.get(destinationHost));
   const [step, setStep] = useState<PaneName>("Source");
   const [replace, setReplace] = useState(false);
-  const [groups, setGroups] = useState<CopyGroup[]>(() => groupsFor(client));
+  const registry = copyRegistry(client);
+  const { groups, errors, working } = useSyncExternalStore(
+    registry.subscribe,
+    registry.getSnapshot,
+  );
   const [restart, setRestart] = useState<CopyGroup>();
   const [newFolder, setNewFolder] = useState("");
   const queue = useMemo(
@@ -103,10 +106,9 @@ export function SftpPage({
     void queue.openQueue();
     return () => queue.close();
   }, [queue]);
-  const [errors, setErrors] = useState<
-    Partial<Record<PaneName, { host: string; path: string; message: string }>>
-  >({});
-  const [working, setWorking] = useState(false);
+  useEffect(() => {
+    if (groups.length) void queue.refreshQueue();
+  }, [queue, groups]);
 
   const perform = async (
     name: PaneName,
@@ -116,12 +118,10 @@ export function SftpPage({
     groupPath?: string,
   ) => {
     const to = name === "Source" ? source : destination;
-    if (working || !to.ready) return;
+    if (!to.ready || !registry.begin(name)) return;
     const current = to.store.currentFolder(to.which);
-    setWorking(true);
     const ids: number[] = [];
     let created = false;
-    setErrors((before) => ({ ...before, [name]: undefined }));
     to.store.setPaneError(to.which, undefined);
     const releases: (() => void)[] = [];
     try {
@@ -132,26 +132,20 @@ export function SftpPage({
         created = true;
       });
     } catch (error) {
-      if (
-        to.store.getSnapshot().status === "open" &&
-        to.store.getSnapshot()[to.which].path === to.side.path
-      )
-        setErrors((before) => ({
-          ...before,
-          [name]: { host: to.host, path: to.side.path, message: messageOf(error) },
-        }));
+      registry.report(name, { host: to.host, path: to.side.path, message: messageOf(error) });
     } finally {
       for (const release of releases) release();
-      await queue.refreshQueue();
-      if (ids.length)
-        setGroups(
-          rememberGroup(
-            client,
-            { ids, name, host: to.host, path: groupPath ?? to.side.path, roots: [...roots] },
-            new Set(queue.getSnapshot().transfers.map((row) => row.id)),
-          ),
-        );
-      setWorking(false);
+      // A detached queue store stops reading. Prune group history only from a live backend read.
+      const listed = ids.length
+        ? await client.transfers().then(
+            (rows) => new Set(rows.map((row) => row.id)),
+            () => undefined,
+          )
+        : undefined;
+      registry.finish(
+        { ids, name, host: to.host, path: groupPath ?? to.side.path, roots: [...roots] },
+        listed,
+      );
       if ((ids.length || created) && current()) {
         if (to.host) void to.store.goRemote(to.side.path);
         else void to.store.goLocal(to.side.path);
@@ -209,15 +203,7 @@ export function SftpPage({
     async (name: PaneName, paths: readonly string[], error?: string | null) => {
       const model = name === "Source" ? source : destination;
       await upload(name, paths);
-      if (error)
-        setErrors((before) => ({
-          ...before,
-          [name]: {
-            host: model.host,
-            path: model.side.path,
-            message: [before[name]?.message, error].filter(Boolean).join(" "),
-          },
-        }));
+      if (error) registry.report(name, { host: model.host, path: model.side.path, message: error });
     },
   );
 
