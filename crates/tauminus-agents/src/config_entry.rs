@@ -155,9 +155,8 @@ unchanged "$f" || exit 6
 : > "$work/sentinel" && ln "$work/sentinel" "$held" || exit 1
 mv -f "$f" "$held" || exit 1
 unchanged "$held" || exit 6
-# A writer may already hold the captured inode open. A kernel read lease
-# excludes writable descriptors (including ones opened before the claim).
-# Hold it across the final byte comparison and the no-replace publication.
+# A descriptor opened before the claim can modify bytes or permissions.
+# Hold an exclusive kernel lease across the final checks and publication.
 command -v python3 >/dev/null 2>&1 || exit 9
 python3 -I - "$held" "$work/base" "$next" "$f" <<'PY'
 "#,
@@ -229,8 +228,8 @@ pub enum EntryError {
         "hook removal is incomplete; inspect the sibling Tauminus recovery directory under held and try again"
     )]
     Interrupted,
-    #[error("another process has the config open for writing; close it and retry removal")]
-    OpenWriter,
+    #[error("another process has the config open; close it and try again")]
+    InUse,
     #[error(
         "this host cannot verify exclusive access to config writes; removal needs Python 3 and filesystem lease support"
     )]
@@ -318,7 +317,7 @@ impl ConfigEntries {
             Err(EntryError::Failed(Some(code @ (8 | 9)))) => {
                 pending.discard()?;
                 return Err(if code == 8 {
-                    EntryError::OpenWriter
+                    EntryError::InUse
                 } else {
                     EntryError::LeaseUnavailable
                 });
@@ -373,7 +372,7 @@ impl ConfigEntries {
             Err(EntryError::Failed(Some(5))) => Err(EntryError::Symlink),
             Err(EntryError::Failed(Some(6))) => Err(EntryError::Changed),
             Err(EntryError::Failed(Some(7))) => Err(EntryError::Interrupted),
-            Err(EntryError::Failed(Some(8))) => Err(EntryError::OpenWriter),
+            Err(EntryError::Failed(Some(8))) => Err(EntryError::InUse),
             Err(EntryError::Failed(Some(9))) => Err(EntryError::LeaseUnavailable),
             Ok(()) => owned.retire(),
             Err(error) => Err(error),

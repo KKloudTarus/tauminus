@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 if sys.platform == 'darwin':
-    # XNU F_SETLEASE with expected write count zero.
+    # XNU F_SETLEASE defaults to one expected open for a write lease.
     set_lease = 106
 elif sys.platform.startswith('linux') and hasattr(fcntl, 'F_SETLEASE'):
     set_lease = fcntl.F_SETLEASE
@@ -18,9 +18,9 @@ else:
     sys.exit(9)
 
 
-def exclude_writers(original):
+def acquire_exclusive(original):
     try:
-        fcntl.fcntl(original, set_lease, fcntl.F_RDLCK)
+        fcntl.fcntl(original, set_lease, fcntl.F_WRLCK)
     except OSError as error:
         sys.exit(8 if error.errno in (errno.EAGAIN, errno.EBUSY) else 9)
 
@@ -35,8 +35,8 @@ if len(sys.argv) == 2:
             else:
                 with open(probe, "xb"):
                     pass
-            with open(probe, "rb") as original:
-                exclude_writers(original)
+            with open(probe, "r+b") as original:
+                acquire_exclusive(original)
                 # Remove uses the host utility to link a path without
                 # following a symlink that replaced it during preparation.
                 subprocess.run(["ln", "-P", probe, os.path.join(work, "linked")], check=True)
@@ -45,8 +45,10 @@ if len(sys.argv) == 2:
     sys.exit(0)
 
 held, base, staged, target = sys.argv[1:]
-with open(held, "rb") as original, open(base, "rb") as snapshot:
-    exclude_writers(original)
+with open(held, "r+b") as original, open(base, "rb") as snapshot:
+    # Even a read-only descriptor can change mode. Require every other
+    # descriptor to close before comparing permissions and publishing.
+    acquire_exclusive(original)
     while True:
         chunk = original.read(65536)
         if chunk != snapshot.read(65536):

@@ -397,6 +397,16 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     assert_eq!(list().as_array().unwrap().len(), 1);
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(&held, &file).unwrap();
+    let reader = std::fs::File::open(&file).unwrap();
+    assert!(
+        remove(true).is_err(),
+        "a read-only descriptor can still change permissions"
+    );
+    assert_eq!(list()[0]["id"], id);
+    reader
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    drop(reader);
     let mut writer = std::fs::OpenOptions::new()
         .append(true)
         .open(&file)
@@ -411,7 +421,7 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     remove(true).unwrap();
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o640
+        0o600
     );
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
@@ -441,7 +451,7 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
         .unwrap();
     assert_eq!(
         tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))),
-        Err(tauminus_agents::config_entry::EntryError::OpenWriter)
+        Err(tauminus_agents::config_entry::EntryError::InUse)
     );
     assert_eq!(list(), json!([]));
     assert_eq!(
