@@ -215,33 +215,34 @@ impl KeyDeriver for FixtureKey {
     }
 }
 
+fn run_previous_client(binary: &std::ffi::OsStr, root: &Path, phase: &str) {
+    let result = std::process::Command::new(binary)
+        .args([
+            "--exact",
+            "engine::identity_tests::previous_certificate_client",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TAUMINUS_ROLLBACK_FIXTURE", root)
+        .env("TAUMINUS_ROLLBACK_PHASE", phase)
+        .status()
+        .unwrap();
+    assert!(
+        result.success() && root.join(format!("verified-{phase}")).is_file(),
+        "previous client did not complete {phase}"
+    );
+}
+
 #[tokio::test]
 async fn a_restored_profile_recovers_an_unreplicated_certificate_after_rollback() {
     let root = scratch("restored-publisher");
     let target = Arc::new(Folder::new(root.join("target")));
     let key = create(target.as_ref(), "correct horse", Kdf::LEAST).unwrap();
     let old = std::env::var_os("TAUMINUS_PREVIOUS_SYNC_TEST");
-    let legacy = |phase: &str| {
-        let result = std::process::Command::new(old.as_ref().unwrap())
-            .args([
-                "--exact",
-                "engine::identity_tests::previous_certificate_client",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("TAUMINUS_ROLLBACK_FIXTURE", &root)
-            .env("TAUMINUS_ROLLBACK_PHASE", phase)
-            .status()
-            .unwrap();
-        assert!(
-            result.success() && root.join(format!("verified-{phase}")).is_file(),
-            "previous client did not complete {phase}"
-        );
-    };
     let main = root.join("profile");
     let restored = root.join("restored");
-    if old.is_some() {
-        legacy("initialize");
+    if let Some(binary) = &old {
+        run_previous_client(binary, &root, "initialize");
     }
     let a = device(&main, &target, key).await;
     if old.is_none() {
@@ -251,12 +252,21 @@ async fn a_restored_profile_recovers_an_unreplicated_certificate_after_rollback(
             .unwrap();
         a.sync().await;
     }
+    let retired = a
+        .vault
+        .save_identity(identity("retired", "retired-secret", true))
+        .await
+        .unwrap();
+    a.sync().await;
     let (prior, _) = a.remote.inner.load().unwrap();
+    let old_name = object_name(&prior.device, prior.seq);
+    assert!(target.get(&old_name, MAX_OBJECT).is_ok());
     for file in files_under(&main) {
         let dest = restored.join(file.strip_prefix(&main).unwrap());
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::copy(file, dest).unwrap();
     }
+    a.vault.delete_identity(retired).await.unwrap();
     let mut input = identity("certified", "two", true);
     input.public_key = Some("ssh-ed25519 22".into());
     input.certificate = Some("fixture-certificate".into());
@@ -264,6 +274,7 @@ async fn a_restored_profile_recovers_an_unreplicated_certificate_after_rollback(
     a.sync_with(Arc::new(FixtureKey)).await;
     let (upgraded, _) = a.remote.inner.load().unwrap();
     assert_ne!(upgraded.device, prior.device);
+    assert!(!target.list().unwrap().contains(&old_name));
     let object = object_name(&upgraded.device, upgraded.seq);
     let bytes = target.get(&object, MAX_OBJECT).unwrap();
     drop(a);
@@ -273,8 +284,8 @@ async fn a_restored_profile_recovers_an_unreplicated_certificate_after_rollback(
         recovered.remote.inner.load().unwrap().0.device,
         prior.device
     );
-    if old.is_some() {
-        legacy("rollback");
+    if let Some(binary) = &old {
+        run_previous_client(binary, &root, "rollback");
         let saved = device(
             &main,
             &target,

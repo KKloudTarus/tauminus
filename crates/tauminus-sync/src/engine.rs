@@ -221,6 +221,10 @@ struct State {
     /// objects. Its own-object cleanup otherwise removes that newer format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_publisher: Option<String>,
+    /// Earlier local publishers also receive conflicts on their original stamps.
+    /// A sequence marks cleanup still owed through the last locally committed snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    publisher_history: BTreeMap<String, Option<u64>>,
     /// The installed header also protects any staged document until adoption finishes.
     #[serde(skip)]
     local_schema: u32,
@@ -286,11 +290,16 @@ const fn yes() -> bool {
 }
 
 impl State {
+    fn cleanup_due(&self) -> bool {
+        self.publisher_history.values().any(Option::is_some)
+    }
+
     /// Whether this state needs nothing done: joined, published, nothing
     /// kept back, and written lately.
     fn idle(&self, now: u64) -> bool {
         self.joined
             && self.published
+            && !self.cleanup_due()
             && !self.staged
             && self.reread.is_empty()
             && self.project_sync.retry.is_empty()
@@ -311,6 +320,7 @@ impl State {
         });
         Ok(Self {
             previous_publisher: None,
+            publisher_history: BTreeMap::new(),
             local_schema: BASE_SCHEMA,
             clock: Clock::new(device.clone()),
             device,
@@ -787,6 +797,16 @@ impl Inner {
                     let mut saved: VersionedState<State> =
                         serde_json::from_slice(&plain).map_err(invalid)?;
                     saved.state.local_schema = schema;
+                    // Earlier certificate builds recorded only the immediate
+                    // predecessor. Its observed watermark is an upper bound;
+                    // retirement still checks the authenticated document.
+                    if let Some(id) = &saved.state.previous_publisher {
+                        saved
+                            .state
+                            .publisher_history
+                            .entry(id.clone())
+                            .or_insert_with(|| saved.state.seen.get(id).copied());
+                    }
                     Ok((saved.state, true))
                 } else {
                     serde_json::from_slice(&plain)
@@ -1166,7 +1186,7 @@ impl Inner {
                         break;
                     }
                     Ok(payload) => {
-                        read.accept(payload, device, &state.device, legacy);
+                        read.accept(payload, device, state, legacy);
                         break;
                     }
                     Err(newer @ SyncError::Newer(_)) => return Err(newer),
@@ -1398,13 +1418,18 @@ impl Inner {
         Ok(())
     }
 
-    fn switch_publisher(&self, state: &mut State, previous_seq: u64) -> Result<(), SyncError> {
+    fn switch_publisher(&self, state: &mut State) -> Result<(), SyncError> {
         // A restored profile must see this as a peer, even when it is the
         // only copy. Persist the successor before sending its first object.
         let successor = State::new()?.device;
         let previous = std::mem::replace(&mut state.device, successor.clone());
         state.clock.change_device(successor);
-        state.seen.insert(previous.clone(), previous_seq);
+        // A restored copy can have published a later sequence. It belongs
+        // to the normal peer merge and must survive this handoff.
+        state.seen.insert(previous.clone(), state.seq);
+        state
+            .publisher_history
+            .insert(previous.clone(), Some(state.seq));
         state.seq = 0;
         state.stuck.clear();
         state.previous_publisher = Some(previous);
@@ -1435,6 +1460,7 @@ impl Inner {
         // A sync with nothing new to write, this device's state on the
         // target already and fresh, writes nothing.
         if state.published
+            && !state.cleanup_due()
             && own_seq == state.seq
             && state.untold.is_empty()
             && forged.is_empty()
@@ -1446,7 +1472,7 @@ impl Inner {
             return Ok(());
         }
         if wire_schema(&state.doc) == CERTIFICATE_SCHEMA && state.previous_publisher.is_none() {
-            self.switch_publisher(&mut state, own_seq)?;
+            self.switch_publisher(&mut state)?;
             own_seq = 0;
             forged.clear();
         }
@@ -1516,11 +1542,64 @@ impl Inner {
             }
         }
         self.target.flush().map_err(|e| target_error(&e))?;
+        // The successor is durable, including on Git targets, before any
+        // credential snapshot under a predecessor's name can be retired.
+        self.retire_predecessors(&mut state)?;
         state.published = true;
         state.written = now;
         state.untold.clear();
         state.echo_due = None;
         self.save_state(&mut state, None)
+    }
+
+    fn retire_predecessors(&self, state: &mut State) -> Result<(), SyncError> {
+        if !state.cleanup_due() {
+            return Ok(());
+        }
+        let names = self.target.list().map_err(|e| target_error(&e))?;
+        for name in names {
+            let Some((device, seq)) = parse_object(&name) else {
+                continue;
+            };
+            let Some(Some(through)) = state.publisher_history.get(device) else {
+                continue;
+            };
+            if seq > *through {
+                continue;
+            }
+            let payload = match self.read_object(device, seq, &name) {
+                Ok(payload) => payload,
+                Err(error @ SyncError::Target(_)) => return Err(error),
+                // Only authenticated, understood objects belong to this handoff.
+                Err(_) => continue,
+            };
+            if payload.covered_by(state) {
+                self.target.remove(&name).map_err(|e| target_error(&e))?;
+            }
+        }
+        self.target.flush().map_err(|e| target_error(&e))?;
+        for through in state.publisher_history.values_mut() {
+            *through = None;
+        }
+        Ok(())
+    }
+}
+
+impl Payload {
+    /// A restored profile may write under an old publisher. Even a valid
+    /// object within the watermark must contribute nothing to the successor.
+    fn covered_by(mut self, state: &State) -> bool {
+        self.doc.merge(&state.doc);
+        if self.doc != state.doc {
+            return false;
+        }
+        let mut read = Read::default();
+        read.merge_projects(&self.device, self.documents);
+        if !read.notices.is_empty() {
+            return false;
+        }
+        read.projects.merge(&state.projects);
+        read.projects == state.projects
     }
 }
 
@@ -1618,7 +1697,7 @@ struct Read {
 }
 
 impl Read {
-    fn accept(&mut self, payload: Payload, device: &str, me: &str, legacy: bool) {
+    fn accept(&mut self, payload: Payload, device: &str, state: &State, legacy: bool) {
         if legacy {
             self.theirs.merge(&payload.doc);
         }
@@ -1629,7 +1708,11 @@ impl Read {
                 payload
                     .clashes
                     .into_iter()
-                    .filter(|c| c.loser == me)
+                    .filter(|c| {
+                        c.loser == state.device
+                            || state.previous_publisher.as_ref() == Some(&c.loser)
+                            || state.publisher_history.contains_key(&c.loser)
+                    })
                     .take(MAX_CLASHES),
             );
         }

@@ -12,9 +12,10 @@ tests="$work/previous/crates/tauminus-sync/src/engine"
 cp crates/tauminus-sync/tests/fixtures/previous_certificate_client.rs "$tests/"
 printf '\ninclude!("previous_certificate_client.rs");\n' >> "$tests/identity_tests.rs"
 
-# Keep both test executables. Cargo may give these two revisions the same filename.
-cargo test --manifest-path "$work/previous/Cargo.toml" -p tauminus-sync --lib \
-    --no-run --message-format=json > "$work/build.jsonl"
+# Archives preserve old mtimes. Reusing a build directory across revisions can
+# link an old reader against the current app's types.
+CARGO_TARGET_DIR="$work/previous-target" cargo test --manifest-path "$work/previous/Cargo.toml" -p tauminus-sync --lib \
+    --no-run --message-format=json-render-diagnostics > "$work/build.jsonl"
 python3 - "$work" <<'PY'
 import json
 import pathlib

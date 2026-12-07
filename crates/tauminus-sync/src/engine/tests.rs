@@ -1063,6 +1063,129 @@ async fn a_sync_whose_publish_failed_does_not_take_others_values_for_its_own() {
 }
 
 #[tokio::test]
+async fn rotation_retries_cleanup_after_restart_and_keeps_a_later_predecessor_write() {
+    use std::sync::atomic::Ordering;
+    use tauminus_app::ports::{Secret, SyncedIdentity};
+
+    let (a, _, root) = pair("rotation-retry").await;
+    let target = Arc::new(Flaky {
+        folder: Folder::new(root.join("target")),
+        down: std::sync::atomic::AtomicBool::new(false),
+    });
+    let key = join(&target.folder, "correct horse").unwrap();
+    let profile = a.remote.inner.state_path.clone();
+    let remote = Remote::new(target.clone(), key, profile.clone());
+    let mut data = SyncData {
+        identities: vec![SyncedIdentity {
+            id: "retired".into(),
+            name: "Retired".into(),
+            user: None,
+            password: None,
+            private_key: Some(Secret::new("old key".into())),
+            passphrase: None,
+            certificate: None,
+        }],
+        ..SyncData::default()
+    };
+    sync_projects(&remote, data.clone()).await;
+    let (before, _) = remote.inner.load().unwrap();
+    let old = object_name(&before.device, before.seq);
+    let key = join(&target.folder, "correct horse").unwrap();
+    let (_, mut payload) = objects(&target.folder, &key).pop().unwrap();
+    let seq = before.seq + 1;
+    let newer = object_name(&before.device, seq);
+    payload["seq"] = seq.into();
+    let sealed = key
+        .seal(
+            &newer,
+            &pack(&serde_json::to_vec(&payload).unwrap()).unwrap(),
+        )
+        .unwrap();
+    target.put_new(&newer, &sealed).unwrap();
+
+    data.identities[0].id = "certified".into();
+    data.identities[0].certificate = Some("certificate".into());
+    let data = remote.merge(data).await.unwrap().data;
+    for part in [
+        SyncPart::Identities,
+        SyncPart::Hosts,
+        SyncPart::Projects,
+        SyncPart::Snippets,
+    ] {
+        remote.adopt(part).await.unwrap();
+    }
+    target.down.store(true, Ordering::SeqCst);
+    assert!(remote.publish().await.is_err());
+    let (rotated, _) = remote.inner.load().unwrap();
+    assert_ne!(rotated.device, before.device);
+    assert_eq!(rotated.seen[&before.device], before.seq);
+    assert!(rotated.cleanup_due());
+    assert!(target.list().unwrap().contains(&old));
+    assert!(
+        target
+            .list()
+            .unwrap()
+            .contains(&object_name(&rotated.device, 1))
+    );
+    drop(remote);
+
+    target.down.store(false, Ordering::SeqCst);
+    let retry = Remote::new(target.clone(), key, profile);
+    let recovered = sync_projects(&retry, data).await;
+    assert_eq!(recovered.data.identities.len(), 1);
+    assert_eq!(recovered.data.identities[0].id, "certified");
+    assert!(!target.list().unwrap().contains(&old));
+    assert_eq!(target.get(&newer, MAX_OBJECT).unwrap(), sealed);
+    let (after, _) = retry.inner.load().unwrap();
+    assert_eq!(after.seen[&before.device], seq);
+    assert!(!after.cleanup_due());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn publisher_rotation_preserves_the_losing_devices_conflict_notice() {
+    use tauminus_app::ports::{Secret, SyncedIdentity};
+
+    let (a, b, root) = shared("rotation-conflict").await;
+    let mut ours = SyncData {
+        hosts: a.hosts.snapshot().await,
+        ..SyncData::default()
+    };
+    let mut theirs = SyncData {
+        hosts: b.hosts.snapshot().await,
+        ..SyncData::default()
+    };
+    ours.hosts
+        .put_host(new_host("h1", "from-a", "db.internal"))
+        .unwrap();
+    theirs
+        .hosts
+        .put_host(new_host("h1", "from-b", "db.internal"))
+        .unwrap();
+    ours.identities.push(SyncedIdentity {
+        id: "certified".into(),
+        name: "Cert".into(),
+        user: None,
+        password: None,
+        private_key: Some(Secret::new("test".into())),
+        passphrase: None,
+        certificate: Some("certificate".into()),
+    });
+    let old = a.remote.inner.load().unwrap().0.device;
+    let ours = sync_projects(&a.remote, ours).await.data;
+    assert_ne!(a.remote.inner.load().unwrap().0.device, old);
+    let winning = sync_projects(&b.remote, theirs).await;
+    assert_eq!(winning.clashes.len(), 1);
+    let losing = sync_projects(&a.remote, ours).await;
+    assert_eq!(losing.data.hosts, winning.data.hosts);
+    assert_eq!(losing.clashes.len(), 1);
+    assert_eq!(losing.clashes[0].lost, "from-a");
+    assert_eq!(losing.clashes[0].kept, "from-b");
+    assert_eq!(sync_projects(&a.remote, losing.data).await.clashes, []);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn the_device_whose_value_lost_is_told_on_its_next_sync() {
     let (a, b, root) = shared("told").await;
     rename(&b, "h1", "from-b").await;
