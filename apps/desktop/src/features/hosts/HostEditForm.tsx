@@ -144,6 +144,7 @@ export function HostForm({
   const [user, setUser] = useState(base.user);
   const [portText, setPortText] = useState(base.port);
   const [group, setGroup] = useState(base.group);
+  const selectedGroup = view.groups.find((item) => item.id === group);
   // The group form, bound to the group it opened on; null makes a new one.
   const [groupEditor, setGroupEditor] = useState<{ readonly id: string | null }>();
   const groupRun = useEditorRun();
@@ -503,8 +504,12 @@ export function HostForm({
         <button type="button" className="btn" onClick={() => setGroupEditor({ id: null })}>
           New group
         </button>
-        {group && (
-          <button type="button" className="btn" onClick={() => setGroupEditor({ id: group })}>
+        {selectedGroup && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setGroupEditor({ id: selectedGroup.id })}
+          >
             Edit group
           </button>
         )}
