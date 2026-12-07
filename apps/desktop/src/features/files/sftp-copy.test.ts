@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { describe, expect, it, vi } from "vitest";
+import type { EntryView } from "@/ipc/index.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { copySelection, restartGroup, type CopyGroup } from "./sftp-copy.ts";
 
@@ -111,7 +112,7 @@ it("does not create an incomplete folder when its listing exceeded the host cap"
   expect(ids).toEqual([]);
 });
 
-it("cancels only the incomplete subtree when a nested listing fails", async () => {
+it("cancels only the incomplete subtree when preparing a nested destination fails", async () => {
   const client = fakeFiles();
   const child = { name: "ok.txt", kind: "file" as const, size: 1, modified: null, mode: null };
   vi.spyOn(client, "localList")
@@ -120,8 +121,10 @@ it("cancels only the incomplete subtree when a nested listing fails", async () =
       parent: "/src",
       entries: [child, { ...child, name: "nested", kind: "dir" }],
     })
-    .mockRejectedValueOnce(new Error("Could not list nested folder"));
-  vi.spyOn(client, "change").mockResolvedValue({ id: 20, workPath: "/stage/package" });
+    .mockResolvedValueOnce({ path: "/src/package/nested", parent: "/src/package", entries: [] });
+  vi.spyOn(client, "change")
+    .mockResolvedValueOnce({ id: 20, workPath: "/stage/package" })
+    .mockRejectedValueOnce(new Error("Could not create nested folder"));
   vi.spyOn(client, "upload").mockResolvedValueOnce(19).mockResolvedValueOnce(21);
   const cancel = vi.spyOn(client, "cancelGroup").mockResolvedValue(2);
   const seal = vi.spyOn(client, "localChange");
@@ -134,7 +137,7 @@ it("cancels only the incomplete subtree when a nested listing fails", async () =
       false,
       [],
     ),
-  ).rejects.toThrow("Could not list nested folder");
+  ).rejects.toThrow("Could not create nested folder");
   expect(cancel).toHaveBeenCalledWith([20, 21]);
   expect(seal).not.toHaveBeenCalled();
 });
@@ -199,6 +202,99 @@ it("seals inner and empty folders before their parent and preserves file retries
     (await client.list(session, "/home/ops/photos")).entries.find((row) => row.name === "empty")
       ?.mode,
   ).toBe(0o500);
+});
+
+describe.each([
+  ["two profiles for the same storage", "profile-b", "/data/tree/sub"],
+  ["an aliased destination path", "profile-a", "/mounted-alias/sub"],
+  ["matching paths on independent backends", "independent", "/data"],
+])("copying with %s", (_case, host, path) => {
+  it.each([false, true])(
+    "reads all source folders before writing (restart: %s)",
+    async (restarting) => {
+      const client = fakeFiles();
+      const src = { host: "profile-a", session: 1, path: "/data" };
+      const dest = { host, session: 2, path };
+      const folder = { kind: "dir" as const, name: "tree", size: null, modified: null, mode: null };
+      const file = { ...folder, kind: "file" as const, name: "readme", size: 1 };
+      const contents = new Map<string, EntryView[]>([
+        ["/data", [folder]],
+        ["/data/tree", [{ ...folder, name: "sub" }]],
+        ["/data/tree/sub", [file]],
+      ]);
+      let next = 0;
+      const reads: string[] = [];
+      vi.spyOn(client, "list").mockImplementation(async (session, dir) => {
+        expect(session).toBe(1);
+        expect(next).toBe(0);
+        reads.push(dir);
+        const entries = contents.get(dir);
+        if (!entries) throw new Error("Unexpected source path " + dir);
+        return { path: dir, parent: null, entries: [...entries] };
+      });
+      vi.spyOn(client, "change").mockImplementation(async () => {
+        next++;
+        return { id: next, workPath: "/stage/" + next };
+      });
+      const transfer = vi.spyOn(client, "copy").mockImplementation(async () => ++next);
+      vi.spyOn(client, "localChange").mockResolvedValue();
+      const ids: number[] = [];
+      if (restarting) {
+        const group: CopyGroup = {
+          host,
+          path,
+          name: "Destination",
+          ids: [41],
+          roots: [{ host: src.host, parent: src.path, name: folder.name, kind: folder.kind }],
+        };
+        await restartGroup(
+          client,
+          group,
+          "fresh",
+          dest,
+          () => src,
+          ids,
+          () => {},
+        );
+      } else {
+        await copySelection(client, src, dest, [folder], false, ids);
+      }
+      expect(reads).toEqual(
+        restarting ? ["/data", "/data/tree", "/data/tree/sub"] : ["/data/tree", "/data/tree/sub"],
+      );
+      expect(transfer).toHaveBeenCalledExactlyOnceWith(
+        1,
+        "/data/tree/sub/readme",
+        2,
+        restarting ? "/stage/3" : "/stage/2",
+        false,
+      );
+    },
+  );
+});
+
+it("rejects an oversized source selection before making a destination", async () => {
+  const client = fakeFiles();
+  const file = { name: "item", kind: "file" as const, size: 1, modified: null, mode: null };
+  vi.spyOn(client, "localList").mockResolvedValue({
+    path: "/src/tree",
+    parent: "/src",
+    entries: Array.from({ length: 100_000 }, () => file),
+  });
+  const make = vi.spyOn(client, "change");
+  const upload = vi.spyOn(client, "upload");
+  await expect(
+    copySelection(
+      client,
+      { host: "", path: "/src" },
+      { host: "other", session: 2, path: "/dst" },
+      [{ name: "tree", kind: "dir" }],
+      false,
+      [],
+    ),
+  ).rejects.toThrow("100,000");
+  expect(make).not.toHaveBeenCalled();
+  expect(upload).not.toHaveBeenCalled();
 });
 
 it("refuses reuse of a destination folder and never copies into an unverified staging path", async () => {

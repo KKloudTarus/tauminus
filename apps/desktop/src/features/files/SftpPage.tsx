@@ -11,11 +11,13 @@ import type { LinkView } from "@/ipc/index.ts";
 import { FilesStore } from "./files-store.ts";
 import { FilePane } from "./SftpPane.tsx";
 import {
+  copyRoots,
   copySelection,
   groupsFor,
   rememberGroup,
   restartGroup,
   type CopyRoot,
+  type CopySource,
   type CopyGroup,
   type Location,
 } from "./sftp-copy.ts";
@@ -176,6 +178,7 @@ export function SftpPage({
       : perform(
           name,
           async (to, ids, created) => {
+            const sources: CopySource[] = [];
             for (const path of paths) {
               const at = /^[A-Za-z]:|^\\\\/.test(path)
                 ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
@@ -188,17 +191,9 @@ export function SftpPage({
               // oxlint-disable-next-line no-await-in-loop -- inspect and queue in picker order.
               const entry = await client.localEntry(path);
               roots.push({ host: "", parent, name: entry.name, kind: entry.kind });
-              // oxlint-disable-next-line no-await-in-loop -- retain the user's queue order.
-              await copySelection(
-                client,
-                { host: "", path: parent },
-                to,
-                [entry],
-                replace,
-                ids,
-                created,
-              );
+              sources.push({ source: { host: "", path: parent }, entry });
             }
+            await copyRoots(client, sources, to, replace, ids, created);
           },
           roots,
         );

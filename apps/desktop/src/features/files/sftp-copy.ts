@@ -31,8 +31,76 @@ function canonical(path: string) {
   );
   return /^[A-Za-z]:|^\/\//.test(normalized) ? normalized.toLowerCase() : normalized;
 }
-/** Each selected folder is enumerated without following links; directories exist before children are queued. */
-export async function copySelection(
+export interface CopySource {
+  source: Location;
+  entry: Picked;
+}
+
+interface PlannedEntry extends CopySource {
+  depth: number;
+}
+
+const MAX_ENTRIES = 100_000;
+const MAX_PATH_CHARS = 16 * 1024 * 1024;
+const MAX_DEPTH = 128;
+
+/** Separate profiles and different paths can share storage. Finish every source listing
+ * before creating or queuing anything that could appear in one of those listings. */
+async function planCopy(
+  client: FilesClient,
+  roots: readonly CopySource[],
+  dest: Location,
+): Promise<PlannedEntry[]> {
+  if (roots.length > MAX_ENTRIES) throw new Error("The copy exceeds 100,000 entries.");
+  const pending: PlannedEntry[] = [];
+  const plan: PlannedEntry[] = [];
+  let count = roots.length;
+  let pathChars = 0;
+  function add(source: Location, entry: Picked, depth: number) {
+    if (depth > MAX_DEPTH) throw new Error("The copy exceeds 128 folder levels.");
+    pathChars += source.path.length + 1 + entry.name.length;
+    if (pathChars > MAX_PATH_CHARS) throw new Error("The copy contains too much path data.");
+    if (
+      !entry.name ||
+      /[/\0]/.test(entry.name) ||
+      (((!dest.host && source.host) || /^[A-Za-z]:|^\\\\/.test(source.path)) &&
+        entry.name.includes("\\")) ||
+      entry.name === "." ||
+      entry.name === ".."
+    )
+      throw new Error("Invalid entry name.");
+    if (entry.kind !== "file" && entry.kind !== "dir")
+      throw new Error("Only regular files and folders can be copied.");
+    pending.push({ source, entry, depth });
+  }
+  for (let index = roots.length - 1; index >= 0; index--) {
+    const { source, entry } = roots[index]!;
+    add(source, entry, 0);
+    if (source.host === dest.host) {
+      const from = canonical(joinPath(source.path, entry.name));
+      const into = canonical(joinPath(dest.path, entry.name));
+      if (from === into || (entry.kind === "dir" && into.startsWith(from + "/")))
+        throw new Error("Choose a destination outside the source.");
+    }
+  }
+  while (pending.length) {
+    const item = pending.pop()!;
+    plan.push(item);
+    if (item.entry.kind !== "dir") continue;
+    const source = { ...item.source, path: joinPath(item.source.path, item.entry.name) };
+    // oxlint-disable-next-line no-await-in-loop -- bound listing memory and preserve selection order.
+    const { entries } = await listAt(client, source);
+    count += entries.length;
+    if (count > MAX_ENTRIES) throw new Error("The copy exceeds 100,000 entries.");
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const child = entries[index]!;
+      if (child.kind === "file" || child.kind === "dir") add(source, child, item.depth + 1);
+    }
+  }
+  return plan;
+}
+
+export function copySelection(
   client: FilesClient,
   source: Location,
   dest: Location,
@@ -41,10 +109,38 @@ export async function copySelection(
   ids: number[],
   onDirectory?: () => void,
 ): Promise<void> {
+  return copyRoots(
+    client,
+    entries.map((entry) => ({ source, entry })),
+    dest,
+    replace,
+    ids,
+    onDirectory,
+  );
+}
+
+export async function copyRoots(
+  client: FilesClient,
+  roots: readonly CopySource[],
+  dest: Location,
+  replace: boolean,
+  ids: number[],
+  onDirectory?: () => void,
+) {
+  const plan = await planCopy(client, roots, dest);
+  await queuePlan(client, plan, dest, replace, ids, onDirectory);
+}
+
+async function queuePlan(
+  client: FilesClient,
+  plan: readonly PlannedEntry[],
+  dest: Location,
+  replace: boolean,
+  ids: number[],
+  onDirectory?: () => void,
+) {
   const directories: { id: number; start: number; depth: number }[] = [];
-  const pending = entries
-    .map((entry) => ({ entry, from: source.path, into: dest.path, depth: 0 }))
-    .toReversed();
+  const parents = [dest.path];
   async function seal(depth: number) {
     while (directories.length && directories[directories.length - 1]!.depth >= depth) {
       const dir = directories[directories.length - 1]!;
@@ -58,35 +154,17 @@ export async function copySelection(
     }
   }
   try {
-    while (pending.length) {
-      const { entry, from, into, depth } = pending.pop()!;
+    for (const { entry, source, depth } of plan) {
       // oxlint-disable-next-line no-await-in-loop -- close completed subtrees in postorder.
       await seal(depth);
-      if (
-        !entry.name ||
-        /[/\0]/.test(entry.name) ||
-        (((!dest.host && source.host) || /^[A-Za-z]:|^\\\\/.test(from)) &&
-          entry.name.includes("\\")) ||
-        entry.name === "." ||
-        entry.name === ".."
-      )
-        throw new Error("Invalid entry name.");
-      const path = joinPath(from, entry.name);
+      const path = joinPath(source.path, entry.name);
+      const into = parents[depth]!;
       const target = joinPath(into, entry.name);
-      if (
-        source.host === dest.host &&
-        (canonical(path) === canonical(target) ||
-          (entry.kind === "dir" && canonical(target).startsWith(canonical(path) + "/")))
-      )
-        throw new Error("Choose a destination outside the source.");
       if (entry.kind === "file") {
         // oxlint-disable-next-line no-await-in-loop -- queue each file in selection order.
         ids.push(await copyFile(client, { ...source, path }, { ...dest, path: into }, replace));
         continue;
       }
-      if (entry.kind !== "dir") throw new Error("Only regular files and folders can be copied.");
-      // oxlint-disable-next-line no-await-in-loop -- read before creating a destination.
-      const children = await listAt(client, { ...source, path });
       const mkdir = {
         kind: "transferMkdir" as const,
         parent: into,
@@ -106,9 +184,7 @@ export async function copySelection(
         directories.push({ id, start: ids.length, depth });
       }
       onDirectory?.();
-      for (const child of children.entries.toReversed())
-        if (child.kind === "dir" || child.kind === "file")
-          pending.push({ entry: child, from: path, into: workPath, depth: depth + 1 });
+      parents[depth + 1] = workPath;
     }
     await seal(0);
   } catch (error) {
@@ -163,15 +239,28 @@ export async function restartGroup(
   const path = joinPath(group.path, folder);
   if (group.roots.some((root) => canonical(joinPath(group.path, root.name)) === canonical(path)))
     throw new Error("Use a folder name different from the original destination.");
-  const entries: { source: Location; entry: Picked }[] = [];
-  const listings = new Map<string, Map<string, Picked>>();
+  if (group.roots.length > MAX_ENTRIES) throw new Error("The copy exceeds 100,000 entries.");
+  const entries: CopySource[] = [];
+  // Keep only the requested names from each listing, even for a selection
+  // drawn from many large parent directories.
+  const listings = new Map<string, Map<string, Picked | undefined>>();
+  const read = new Set<string>();
+  for (const root of group.roots) {
+    if (!root.host) continue;
+    const key = JSON.stringify([root.host, root.parent]);
+    const wanted = listings.get(key) ?? new Map<string, Picked | undefined>();
+    wanted.set(root.name, undefined);
+    listings.set(key, wanted);
+  }
   async function original(source: Location, name: string) {
     if (!source.host) return client.localEntry(joinPath(source.path, name));
     const key = JSON.stringify([source.host, source.path]);
-    let listing = listings.get(key);
-    if (!listing) {
-      listing = new Map((await listAt(client, source)).entries.map((entry) => [entry.name, entry]));
-      listings.set(key, listing);
+    const listing = listings.get(key)!;
+    if (!read.has(key)) {
+      for (const entry of (await listAt(client, source)).entries) {
+        if (listing.has(entry.name)) listing.set(entry.name, entry);
+      }
+      read.add(key);
     }
     return listing.get(name);
   }
@@ -192,6 +281,7 @@ export async function restartGroup(
       throw new Error("The original source changed: " + from);
     entries.push({ source, entry });
   }
+  const plan = await planCopy(client, entries, { ...destination, path });
   const mkdir = {
     kind: "transferMkdir" as const,
     parent: group.path,
@@ -219,18 +309,7 @@ export async function restartGroup(
   ids.push(wrapper);
   created();
   try {
-    for (const { source, entry } of entries) {
-      // oxlint-disable-next-line no-await-in-loop -- queue the original roots in order before sealing the new wrapper
-      await copySelection(
-        client,
-        source,
-        { ...destination, path: work },
-        [entry],
-        false,
-        ids,
-        created,
-      );
-    }
+    await queuePlan(client, plan, { ...destination, path: work }, false, ids, created);
     await client.localChange({ kind: "sealDirectory", id: wrapper, children: ids.slice(1) });
   } catch (error) {
     if (ids.length) await client.cancelGroup(ids);
