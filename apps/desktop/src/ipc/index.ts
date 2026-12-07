@@ -741,8 +741,11 @@ export async function inspectorClient(): Promise<InspectorClient> {
     readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
     // The fake keeps text as UTF-8 and ignores the encoding and line endings,
     // and it has no host policy: an automatic save runs as a manual one.
-    write: (project, _scope, path, text, options) =>
-      files.save(project, path, text, options.expected),
+    write: async (project, _scope, path, text, options) => {
+      const result = await files.save(project, path, text, options.expected);
+      if (result.kind === "saved") await globalThis.tauminusGitFixture?.saved(project, path, text);
+      return result;
+    },
     status: async (project) => {
       const { sharedFakeGit } = await import("./fake-git.ts");
       const snapshot = await sharedFakeGit().status(project, "manual");
