@@ -53,6 +53,8 @@ function row(runtimeId: string, patch: Partial<AgentRowView> = {}): AgentRowView
     projectId: null,
     activity: "idle",
     inputKind: null,
+    question: null,
+    askedMs: null,
     result: null,
     source: "hook",
     stale: false,

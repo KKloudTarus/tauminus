@@ -15,6 +15,9 @@ import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
 import { Root } from "@/app/Root.tsx";
+import { fakeFiles } from "@/ipc/fake-files.ts";
+import { type FilesClient } from "@/ipc/files.ts";
+import { hostKey, projectKey } from "@/features/hosts/tree-state.ts";
 import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
@@ -65,6 +68,7 @@ class DrivenLinks implements HostLinkClient {
 }
 
 interface SetupOptions {
+  readonly files?: FilesClient;
   readonly links?: HostLinkClient;
   readonly agents?: FakeAgents;
   readonly inventory?: SessionInventoryClient;
@@ -94,6 +98,7 @@ async function setup(options: SetupOptions = {}) {
     storage: localStorage,
     root: document.documentElement,
     clipboard: undefined,
+    ...(options.files ? { files: options.files } : {}),
     ...(options.links ? { hostLinks: options.links } : {}),
   });
   shells.push(app);
@@ -255,6 +260,165 @@ function deferredInventory() {
   };
   return { client, scans: inner.scans, release };
 }
+
+describe("Needs input", () => {
+  it("shares its count with the Agents region, rail and palette, and sorts questions by their time", async () => {
+    const links = new DrivenLinks();
+    const { app, agents, host } = await setup({ links });
+    const a = await agents.start(startRequest);
+    const b = await agents.start({ ...startRequest, cli: "codex" });
+    const c = await agents.start({ ...startRequest, cli: "opencode" });
+    agents.report(a, { activity: "needsInput", changedMs: null });
+    agents.report(b, { activity: "needsInput", inputKind: "permission", changedMs: 200 });
+    agents.report(c, {
+      activity: "needsInput",
+      inputKind: "question",
+      question: "Which branch?",
+      askedMs: 100,
+      changedMs: 300,
+    });
+    const failed = await agents.start({ ...startRequest, cli: "custom" });
+    agents.report(failed, { activity: "idle", result: "failed" });
+    await show(app);
+    await expect
+      .element(region().getByRole("heading", { name: "Agents 3 need input" }))
+      .toBeVisible();
+    await expect
+      .element(region().getByRole("heading", { name: "Need attention (4)" }))
+      .toBeVisible();
+    await expect
+      .poll(() =>
+        region()
+          .getByRole("img", { name: /^Needs input/ })
+          .elements(),
+      )
+      .toHaveLength(3);
+    const trigger = page.getByRole("button", { name: "3 need input", exact: true });
+    await trigger.click();
+    const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
+    const rows = dialog.getByRole("button");
+    expect(rows.elements().map((row) => row.textContent?.split(" · ")[0])).toEqual([
+      "Which branch?",
+      "Codex",
+      "Claude Code",
+    ]);
+    expect(rows.elements()[0]).toBe(document.activeElement);
+    await userEvent.keyboard("{ArrowDown}");
+    expect(rows.elements()[1]).toBe(document.activeElement);
+    links.emit(reconnectingLink(1, null));
+    await expect
+      .element(
+        dialog
+          .getByRole("region", { name: "Lost connections" })
+          .getByText(host.label, { exact: false }),
+      )
+      .toBeVisible();
+    await expect.element(trigger).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger.element());
+    app.setSidebarForm("rail");
+    await expect.element(page.getByRole("button", { name: "Agents, 3 need input" })).toBeVisible();
+    app.setPaletteOpen(true);
+    await page.getByRole("combobox").fill("Needs input");
+    const command = page.getByRole("option", { name: /Needs input 3 need input/i });
+    await expect.element(command).toBeVisible();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(dialog).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    expect(document.activeElement).toBe(trigger.element());
+  });
+
+  it("shows a failed transfer and a lost host with nothing waiting for input", async () => {
+    const files = fakeFiles({ failAlways: ["app.log"], tickMs: 5, steps: 2 });
+    const links = new DrivenLinks();
+    const { app, host } = await setup({ links, files });
+    links.emit(reconnectingLink(1, null));
+    const session = await files.open(host.id, async () => ({ kind: "cancel" }));
+    await files.download(session.id, "/home/ops/app.log", "/home/me", true);
+    await show(app);
+    const trigger = page.getByRole("button", { name: "Nothing needs input" });
+    await trigger.click();
+    const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
+    await expect
+      .element(dialog.getByRole("region", { name: "Failed transfers" }).getByText(/app.log/))
+      .toBeVisible();
+    await expect.element(dialog.getByRole("region", { name: "Lost connections" })).toBeVisible();
+    await expect.element(trigger).toBeVisible();
+  });
+
+  it("marks an offscreen agent pane for fresh input and failure, and clears its mark when shown", async () => {
+    const { app, agents, host, key, agentWindow } = await agentWithShells(2);
+    await show(app);
+    await rowButton(/^work/).click();
+    await allRunning(app, 2);
+    const tab = app.workspace.activeTab!;
+    const pane = paneOfWindow(app, agentWindow)!;
+    const terminal = app.workspace.terminal(pane)!;
+    expect(app.connectHost(host).ok).toBe(true);
+    const other = app.workspace.activeTab!;
+    agents.report(key, { activity: "needsInput", inputKind: "question" });
+    await expect.poll(terminal.getActivity).toBe("waiting");
+    await expect.element(page.getByRole("img", { name: "Asks for input" })).toBeVisible();
+    app.showTab(tab.id);
+    await expect.poll(terminal.getActivity).toBe("idle");
+    app.showTab(other.id);
+    agents.report(key, { activity: "needsInput", inputKind: "question" });
+    expect(terminal.getActivity()).toBe("idle");
+    agents.report(key, { activity: "idle", result: "failed" });
+    await expect.element(page.getByRole("img", { name: "Error", exact: true })).toBeVisible();
+    app.showTab(tab.id);
+    await expect.poll(terminal.getActivity).toBe("idle");
+  });
+
+  it("Enter attaches the selected agent, focuses its pane and reveals the host, project and tab", async () => {
+    const links = new DrivenLinks();
+    const { app, agents, host, projects } = await setup({ links });
+    projects.setFolder({ host: host.id, path: "/srv/ops" });
+    const { added } = await app.projects.add({ host: host.id, path: "/srv/ops", name: "Ops" });
+    links.emit(connectedLink());
+    const key = {
+      hostId: host.id,
+      instance: fakeRuntimeControls.instance(host.id),
+      runtimeId: "$7",
+    };
+    fakeRuntimeControls.setSessions(host.id, [
+      {
+        id: key.runtimeId,
+        name: "work",
+        witness: 30,
+        windows: [
+          { index: 0, name: "shell", panes: 1 },
+          { index: 1, name: "agent", panes: 1, pane: AGENT_PANE },
+        ],
+      },
+    ]);
+    await app.inventory!.scan(host.id);
+    await app.inventory!.setMapping(host.id, key, added.id);
+    agents.restore(key, "codex", AGENT_PANE);
+    agents.report(key, { activity: "needsInput", inputKind: "permission" });
+    await show(app);
+    app.tree.collapseAll();
+    const revealed: string[] = [];
+    const off = app.tree.onReveal((id) => revealed.push(id));
+    await page.getByRole("button", { name: "1 need input", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
+    const row = dialog.getByRole("button", { name: /Codex.*Ops on dev/ });
+    await expect.element(row).toBeVisible();
+    expect(document.activeElement).toBe(row.element());
+    await userEvent.keyboard("{Enter}");
+    await expect.element(dialog).not.toBeInTheDocument();
+    await allRunning(app, 2);
+    await waitFor(() => expect(app.workspace.activeTab?.focused).toBe(paneOfWindow(app, 1)));
+    const tab = app.workspace.activeTab!;
+    expect(tab.project).toBe(added.id);
+    expect(app.tabPlace(tab).host).toBe(host.id);
+    expect(app.tree.isOpen(hostKey(host.id))).toBe(true);
+    expect(app.tree.isOpen(projectKey(added.id))).toBe(true);
+    expect(revealed).toEqual([tab.id]);
+    off();
+  });
+});
 
 describe("opening an Agents row", () => {
   it("labels and attaches a rediscovered agent under its inventory project", async () => {

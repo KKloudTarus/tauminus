@@ -1124,6 +1124,10 @@ export type AgentRowView = {
 	projectId: string | null,
 	activity: ActivityView,
 	inputKind: InputKindView | null,
+	/**  Display text supplied by the current request, when available. */
+	question: string | null,
+	/**  When this question text first appeared, on the host's clock. */
+	askedMs: number | null,
 	result: TurnResultView | null,
 	source: EvidenceSourceView | null,
 	/**

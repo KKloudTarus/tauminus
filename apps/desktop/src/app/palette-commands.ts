@@ -3,7 +3,7 @@
 
 import { formatEndpoint } from "@/features/ssh/destination.ts";
 import { labelsOf, type OpenRow } from "@/features/agents/AgentsRegion.tsx";
-import { cliName } from "@/features/agents/agents-list.ts";
+import { cliName, inputCountLabel } from "@/features/agents/agents-list.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 import { snippetTitle } from "@/features/snippets/snippets-store.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
@@ -85,6 +85,14 @@ export function paletteCommands(
     : [];
   return [
     ...shell.commands.list().filter(({ id }) => id !== "palette.open"),
+    {
+      id: "attention.needsInput",
+      group: "Navigate",
+      label: "Needs input",
+      keywords: ["attention", "waiting", "agents"],
+      target: inputCountLabel(shell.agentSessions?.getSnapshot().needsInput ?? 0),
+      run: () => shell.setNeedsInputOpen(true),
+    },
     ...openTabs,
     ...savedProjects,
     ...agents,

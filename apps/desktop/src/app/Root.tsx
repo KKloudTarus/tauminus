@@ -54,6 +54,7 @@ import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
 import { LegacyDialogs } from "./LegacyDialogs.tsx";
 import { type AppShell, paneProjectPath, sessionHost } from "./shell.ts";
+import { NeedsInputButton } from "@/features/agents/NeedsInput.tsx";
 import { ConnectionCounts } from "@/features/hosts/ConnectionCounts.tsx";
 
 /**
@@ -241,6 +242,7 @@ export function Root({
               />
             )}
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
+            <NeedsInputButton shell={shell} />
             {clipboardSkipped && (
               <output>
                 Skipped {clipboardSkipped.count} older clipboard

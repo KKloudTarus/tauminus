@@ -36,7 +36,7 @@ import {
 import { Menu, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
-import { type Activity, mostUrgent } from "@/features/terminal/controller.ts";
+import { type Activity, mostUrgent } from "@/features/terminal/activity.ts";
 import type { AppShell } from "@/app/shell.ts";
 
 import { Launcher } from "./Launcher.tsx";

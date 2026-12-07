@@ -240,6 +240,8 @@ export class FakeAgents implements AgentsClient {
       projectId,
       activity: plain || hooks ? "starting" : "unknown",
       inputKind: null,
+      question: null,
+      askedMs: null,
       result: null,
       source: null,
       stale: false,

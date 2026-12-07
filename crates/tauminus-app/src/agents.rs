@@ -265,6 +265,8 @@ pub struct AgentRow {
     pub cli: Option<AgentCli>,
     pub project: Option<ProjectId>,
     pub state: AgentState,
+    /// The current request's text and first observation, held only in memory.
+    pub question: Option<(HostTime, String)>,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
     /// The result is Completed or Failed and this device has not shown it.
@@ -536,6 +538,9 @@ struct Record {
     state: AgentState,
     attached: Option<SessionId>,
     seen_serial: u64,
+    // Bind display text to the exact observed prompt; gaps, detach and status
+    // transitions invalidate it even when another question has the same kind.
+    question: Option<(u64, HostTime, String)>,
     report_after_cancel: bool,
     cancel_report: u32,
     /// The creation second the host's runtime reported for the session, `0`
@@ -841,6 +846,13 @@ impl Book {
             cli: record.cli,
             project: record.project.clone(),
             state: record.state,
+            question: record
+                .question
+                .as_ref()
+                .and_then(|(revision, asked, text)| {
+                    (record.state.prompt_revision() == *revision && !record.state.is_stale())
+                        .then(|| (*asked, text.clone()))
+                }),
             attached: record.attached,
             unseen: record.state.is_unseen(record.seen_serial),
             cancel_report: record.cancel_report,
@@ -974,6 +986,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
@@ -1011,6 +1024,7 @@ impl AgentSessions {
                             state: AgentState::launched(HostTime::default()),
                             attached: None,
                             seen_serial: 0,
+                            question: None,
                             report_after_cancel: false,
                             cancel_report: 0,
                             witness: found.started.witness,
@@ -1085,6 +1099,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
@@ -1121,6 +1136,7 @@ impl AgentSessions {
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
@@ -1165,6 +1181,7 @@ impl AgentSessions {
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness,
@@ -1978,10 +1995,40 @@ impl AgentSessions {
             return Ok(());
         }
         if let Some(record) = book.records.get_mut(&key) {
-            let state = match signal {
-                PaneSignal::Evidence { evidence, .. } => record.state.apply(*evidence),
+            let mut state = match signal {
+                PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
+                    record.state.apply(*evidence)
+                }
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
             };
+            if record
+                .question
+                .as_ref()
+                .is_some_and(|(revision, _, _)| *revision != state.prompt_revision())
+            {
+                record.question = None;
+            }
+            if state.confirmation_revision() != record.state.confirmation_revision()
+                && state.source() == Some(Source::Osc7501)
+            {
+                let text = match signal {
+                    PaneSignal::Question { text, .. }
+                        if state.activity()
+                            == tauminus_domain::agent_status::Activity::NeedsInput =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                };
+                let previous = record.question.as_ref().map(|(_, _, text)| text);
+                if previous != text {
+                    if state.prompt_revision() == record.state.prompt_revision() {
+                        state = state.question_changed();
+                    }
+                    record.question = text
+                        .map(|text| (state.prompt_revision(), state.confirmed_at(), text.clone()));
+                }
+            }
             record.accept_evidence(state);
         }
         self.publish(&book, &key);
@@ -2098,6 +2145,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,

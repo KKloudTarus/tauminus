@@ -61,7 +61,7 @@ import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
 import { InventoryStore } from "@/features/hosts/inventory-store.ts";
-import { agentKeyId } from "@/ipc/agents.ts";
+import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
 import { AgentsStore } from "@/features/agents/agents-store.ts";
 import { AvatarStore } from "@/features/hosts/avatar-store.ts";
 import { ProjectsStore } from "@/features/hosts/projects-store.ts";
@@ -233,6 +233,7 @@ interface ShellState {
   guardHelper?: string | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
+  needsInputOpen: boolean;
   paletteOpen: boolean;
   paletteScope: PaletteScope;
   tabLauncher: TabLauncher | undefined;
@@ -611,6 +612,7 @@ export class AppShell {
     this.runtime = options.runtime;
     this.#defaultRuntime = options.defaultRuntime ?? (() => "plain");
     this.#state = {
+      needsInputOpen: false,
       paletteOpen: false,
       paletteScope: "all",
       tabLauncher: undefined,
@@ -1240,6 +1242,10 @@ export class AppShell {
     const result = this.commands.run(action);
     if (result.status === "unavailable") this.hosts.notify(result.reason);
     return true;
+  }
+
+  setNeedsInputOpen(open: boolean): void {
+    if (this.#state.needsInputOpen !== open) this.#set({ ...this.#state, needsInputOpen: open });
   }
 
   setPaletteOpen(open: boolean, scope: PaletteScope = "all"): void {
@@ -3036,6 +3042,23 @@ export class AppShell {
       : undefined;
   }
 
+  /** The live pane receiving this agent's events, including a pane moved between tmux sessions. */
+  #agentActivityPane(row: AgentRowView): TerminalController | undefined {
+    const plain = this.plainAgentPane(row.key);
+    if (plain) return this.workspace.terminal(plain.pane);
+    const host = row.key.hostId;
+    if (host === null) return undefined;
+    const key = this.runtimeTabs.keyForAgentPane(host, row.key, row.pane);
+    const tab = this.runtimeTabs.openTab(host, key);
+    if (!tab) return undefined;
+    const focused = this.workspace.terminal(tab.focused);
+    if (row.pane === null || this.runtimeTabs.runtimeInfo(tab.focused)?.path === "pty")
+      return focused;
+    return paneIds(tab.root)
+      .map((id) => this.workspace.terminal(id))
+      .find((pane) => pane?.tmuxPane === row.pane);
+  }
+
   /**
    * Finds the open tab and live pane carrying a plain agent's key. O(p).
    */
@@ -4232,7 +4255,26 @@ export class AppShell {
       check();
     };
     const unsubStart = this.start.subscribe(check);
-    const unsubStore = agents.subscribe(check);
+    let previous = new Map(agents.backendRows().map((row) => [agentKeyId(row.key), row]));
+    const unsubStore = agents.subscribe(() => {
+      const current = new Map(agents.backendRows().map((row) => [agentKeyId(row.key), row]));
+      const before = previous;
+      previous = current;
+      for (const [id, row] of current) {
+        if (row.stale) continue;
+        const last = before.get(id);
+        const asked =
+          row.activity === "needsInput" &&
+          (last?.activity !== "needsInput" ||
+            last.inputKind !== row.inputKind ||
+            last.askedMs !== row.askedMs ||
+            last.question !== row.question);
+        const failed = row.result === "failed" && last?.result !== "failed";
+        if (asked || failed)
+          this.#agentActivityPane(row)?.markAgentActivity(asked ? "waiting" : "error");
+      }
+      check();
+    });
     const unsubWorkspace = this.workspace.subscribe(check);
     const unsubShell = this.subscribe(check);
     const unsubTabs = this.runtimeTabs.subscribe(check);

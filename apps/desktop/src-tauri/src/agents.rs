@@ -1382,6 +1382,10 @@ pub(crate) struct AgentRowView {
     pub(crate) project_id: Option<String>,
     pub(crate) activity: ActivityView,
     pub(crate) input_kind: Option<InputKindView>,
+    /// Display text supplied by the current request, when available.
+    pub(crate) question: Option<String>,
+    /// When this question text first appeared, on the host's clock.
+    pub(crate) asked_ms: Option<f64>,
     pub(crate) result: Option<TurnResultView>,
     pub(crate) source: Option<EvidenceSourceView>,
     /// Evidence may have been missed: a lost link, a detach or a journal
@@ -1415,8 +1419,11 @@ impl From<&AgentRow> for AgentRowView {
             clippy::cast_precision_loss,
             reason = "Unix milliseconds fit JavaScript Date's numeric representation"
         )]
-        let (changed_ms, confirmed_ms) =
-            (state.changed_at().0 as f64, state.confirmed_at().0 as f64);
+        let (changed_ms, confirmed_ms, asked_ms) = (
+            state.changed_at().0 as f64,
+            state.confirmed_at().0 as f64,
+            row.question.as_ref().map(|(at, _)| at.0 as f64),
+        );
         Self {
             key: (&row.key).into(),
             cli: row.cli.map(|cli| cli.id().to_owned()),
@@ -1428,6 +1435,8 @@ impl From<&AgentRow> for AgentRowView {
                 Activity::Idle => ActivityView::Idle,
                 Activity::Unknown => ActivityView::Unknown,
             },
+            question: row.question.as_ref().map(|(_, text)| text.clone()),
+            asked_ms,
             input_kind: state.input_kind().map(|kind| match kind {
                 InputKind::Permission => InputKindView::Permission,
                 InputKind::Question => InputKindView::Question,
