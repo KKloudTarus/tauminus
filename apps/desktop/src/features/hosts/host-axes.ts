@@ -28,6 +28,8 @@ export interface HostAxesInput {
   /** `null` for This computer. */
   readonly protocol: string | null;
   readonly link: LinkView | undefined;
+  /** Current terminal connections to this saved Telnet or Mosh host. */
+  readonly terminalConnection?: "running" | "starting" | "lost" | "idle" | undefined;
   /** The last snapshot of a live connection, kept after it is lost. */
   readonly lastLive?: LiveSnapshot | undefined;
   /** The session inventory: the last scan the backend kept, on any link. */
@@ -186,9 +188,27 @@ export function hostAxes(input: HostAxesInput): HostAxes {
   if (protocol !== "ssh") {
     const name = PROTOCOL_NAMES[protocol] ?? protocol.toUpperCase();
     return {
-      connection: "Connects when a terminal opens",
-      runtime: `Not read for ${name} hosts`,
-      freshness: "Not read yet",
+      connection:
+        protocol === "mosh"
+          ? (
+              {
+                running: "Mosh client running",
+                starting: "Mosh client starting",
+                lost: "Mosh client disconnected",
+                idle: "No active Mosh client",
+              } as const
+            )[input.terminalConnection ?? "idle"]
+          : (
+              {
+                running: "Connected",
+                starting: "Connecting",
+                lost: "Connection lost",
+                idle: "Not connected",
+              } as const
+            )[input.terminalConnection ?? "idle"],
+      runtime:
+        protocol === "mosh" ? "Remote Mosh session health unknown" : `Not read for ${name} hosts`,
+      freshness: "Local terminal state",
     };
   }
   const connection = connectionText(link, nowMs);

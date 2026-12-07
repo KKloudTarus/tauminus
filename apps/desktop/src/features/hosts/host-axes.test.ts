@@ -240,12 +240,12 @@ describe("hostAxes", () => {
 
   it("states that Telnet and Mosh hosts have no host link", () => {
     expect(hostAxes({ protocol: "telnet", link: undefined, nowMs })).toEqual({
-      connection: "Connects when a terminal opens",
+      connection: "Not connected",
       runtime: "Not read for Telnet hosts",
-      freshness: "Not read yet",
+      freshness: "Local terminal state",
     });
     expect(hostAxes({ protocol: "mosh", link: undefined, nowMs }).runtime).toBe(
-      "Not read for Mosh hosts",
+      "Remote Mosh session health unknown",
     );
   });
 

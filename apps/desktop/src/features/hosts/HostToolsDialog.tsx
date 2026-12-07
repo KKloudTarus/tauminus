@@ -262,10 +262,46 @@ export function HostToolsDialog({
     shell.inventory && host?.protocol === "ssh"
       ? rescanReason(link, scanning)
       : "Available for saved SSH hosts";
+  // Subscribe to every matching pane, including background tabs. A workspace
+  // change can add or remove a controller without changing a host link.
+  const workspace = shell.workspace;
+  useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
+  const matching = (spec: { kind: string; hostId?: string } | undefined) =>
+    (host?.protocol === "telnet" || host?.protocol === "mosh") &&
+    spec?.kind === host.protocol &&
+    spec.hostId === host.id;
+  const terminalConnection = useSyncExternalStore(
+    (update) => {
+      const stops: (() => void)[] = [];
+      workspace.forEachTerminal((terminal) => {
+        if (matching(terminal.spec)) stops.push(terminal.subscribe(update));
+      });
+      return () => stops.forEach((stop) => stop());
+    },
+    () => {
+      let running = false;
+      let starting = false;
+      let lost = false;
+      workspace.forEachTerminal((terminal) => {
+        if (!matching(terminal.spec)) return;
+        const terminalStatus = terminal.getStatus();
+        if (terminalStatus.kind === "running") running = true;
+        else if (terminalStatus.kind === "starting") starting = true;
+        else if (
+          terminalStatus.kind === "cached" ||
+          terminalStatus.kind === "failed" ||
+          (terminalStatus.kind === "exited" && terminalStatus.lost)
+        )
+          lost = true;
+      });
+      return running ? "running" : starting ? "starting" : lost ? "lost" : "idle";
+    },
+  );
   const axes = missing
     ? undefined
     : hostAxes({
         protocol: host?.protocol ?? null,
+        terminalConnection,
         link,
         lastLive: host ? lastLive.get(host.id) : undefined,
         inventory: hostInventory,

@@ -909,6 +909,18 @@ impl HostBook {
                     )
                     .await;
             }
+            Err(StoreError::Io(error))
+                if ImportPublicationUncertain::published_version(&error).is_some() =>
+            {
+                // The directory flush failed after this edit replaced the file.
+                // Keep the actual newest list if another process has since edited it.
+                if self.reload(&mut current).await.is_err() {
+                    let version = ImportPublicationUncertain::published_version(&error)
+                        .expect("known rename");
+                    self.hold(&mut current, next, version);
+                }
+                return Err(StoreError::Io(error).into());
+            }
             Err(e) => return Err(e.into()),
         };
         let before = self.hold(&mut current, next.clone(), version);

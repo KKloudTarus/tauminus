@@ -197,7 +197,21 @@ export class HostsStore {
    */
   async saveHost(host: HostInput): Promise<string | undefined> {
     const before = new Set(this.#hosts.keys());
-    const view = await this.#client.saveHost(host);
+    let view: HostsView;
+    try {
+      view = await this.#client.saveHost(host);
+    } catch (error) {
+      // A conflict can reload the native inventory. An existing draft must
+      // see that revision before its next save can apply its own field edits.
+      if (host.id) {
+        try {
+          this.#setView(await this.#client.list());
+        } catch {
+          /* Preserve the save error. */
+        }
+      }
+      throw error;
+    }
     this.#setView(view);
     if (host.id) return host.id;
     return view.hosts.find(

@@ -1555,6 +1555,23 @@ async fn an_import_retry_returns_the_writer_lock_timeout_before_the_notice_is_re
 }
 
 #[test]
+fn an_ordinary_edit_reports_the_version_renamed_before_a_failed_flush() {
+    let dir = Dir::new();
+    let path = dir.0.join("hosts.json");
+    let result = write_atomic_by(
+        &path,
+        b"group deleted",
+        "ordinary-flush",
+        &Gate::new(None),
+        |_| Err(std::io::Error::other("directory flush failed")),
+    );
+    assert!(
+        matches!(result, Err(StoreError::Io(e)) if ImportPublicationUncertain::published_version(&e) == Some(StoreVersion(Some(fingerprint(b"group deleted")))))
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"group deleted");
+}
+
+#[test]
 fn a_directory_flush_error_reports_possible_publication_and_leaves_the_new_file() {
     let dir = Dir::new();
     let path = dir.0.join("hosts.json");
