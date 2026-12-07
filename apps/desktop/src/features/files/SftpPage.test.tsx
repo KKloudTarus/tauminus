@@ -603,6 +603,50 @@ it.each(["retry", "resume"] as const)(
   },
 );
 
+it("offers confirmed deletion only for an SSH destination", async () => {
+  const client = fakeFiles();
+  const localChange = vi.spyOn(client, "localChange");
+  const remoteChange = vi.spyOn(client, "change");
+  const page = await render(
+    <SftpPage
+      client={client}
+      shell={shell}
+      hosts={hosts}
+      links={new Map()}
+      target=""
+      compact={false}
+    />,
+  );
+  const dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("row").filter({ hasText: "notes.txt" }).click();
+  await userEvent.keyboard("{Delete}");
+  await dest.getByText("Row actions").click();
+  await expect.element(dest.getByRole("button", { name: "Rename" })).toBeVisible();
+  await expect
+    .element(dest.getByRole("button", { name: "Delete", exact: true }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(dest.getByRole("button", { name: "Confirm delete" }))
+    .not.toBeInTheDocument();
+  expect(localChange).not.toHaveBeenCalled();
+
+  await dest.getByRole("combobox").selectOptions("db");
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  const remoteFile = dest.getByRole("row").filter({ hasText: "app.log" });
+  await remoteFile.click();
+  await dest.getByText("Row actions").click();
+  await dest.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect.element(dest.getByText("Delete the file /home/ops/app.log on db?")).toBeVisible();
+  expect(remoteChange).not.toHaveBeenCalled();
+  await dest.getByRole("button", { name: "Confirm delete" }).click();
+  await expect.element(remoteFile).not.toBeInTheDocument();
+  expect(remoteChange).toHaveBeenCalledExactlyOnceWith(expect.any(Number), {
+    kind: "removeFile",
+    path: "/home/ops/app.log",
+  });
+  expect(localChange).not.toHaveBeenCalled();
+});
+
 it.each(["Permissions", "Rename", "Delete", "New folder"])(
   "discards a pending %s action when the remote session ends",
   async (action) => {

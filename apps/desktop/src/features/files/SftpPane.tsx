@@ -163,12 +163,13 @@ export function FilePane({
         return;
       }
       change = { kind: "chmod", path: joinPath(side.path, item.name), mode };
-    } else if (edit.kind === "delete" && item)
+    } else if (edit.kind === "delete") {
+      if (which !== "remote" || !item) return;
       change = {
         kind: item.kind === "dir" ? "removeDir" : "removeFile",
         path: joinPath(side.path, item.name),
       };
-    else {
+    } else {
       if (!edit.text || edit.text === "." || edit.text === ".." || /[/\\\0]/.test(edit.text)) {
         store.setPaneError(which, "Enter a single file name.");
         return;
@@ -416,12 +417,14 @@ export function FilePane({
                 >
                   Rename
                 </button>
-                <button
-                  type="button"
-                  onClick={() => beginEdit({ kind: "delete", entry: one, text: "" })}
-                >
-                  Delete
-                </button>
+                {which === "remote" && (
+                  <button
+                    type="button"
+                    onClick={() => beginEdit({ kind: "delete", entry: one, text: "" })}
+                  >
+                    Delete
+                  </button>
+                )}
               </details>
             )}
           </div>
@@ -437,7 +440,7 @@ export function FilePane({
               {edit.kind === "delete" ? (
                 <p>
                   Delete {edit.entry?.kind === "dir" ? "the empty folder" : "the file"}{" "}
-                  {joinPath(side.path, edit.entry?.name ?? "")} on {model.host || "This computer"}?
+                  {joinPath(side.path, edit.entry?.name ?? "")} on {model.host}?
                 </p>
               ) : (
                 <label>
