@@ -374,7 +374,23 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), ambiguous);
     assert_eq!(list().as_array().unwrap().len(), 1);
     std::fs::write(&file, format!("{original}later = user")).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let held = file.with_extension("held");
+    std::fs::rename(&file, &held).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(
+        remove(true).is_err(),
+        "an uninspectable entry keeps the receipt"
+    );
+    assert_eq!(list().as_array().unwrap().len(), 1);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&held, &file).unwrap();
     remove(true).unwrap();
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         format!("{user}later = user")

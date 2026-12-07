@@ -289,3 +289,49 @@ async fn reopening_receipts_preserves_host_identity_and_rejects_reassignment() {
     assert!(entries.list(&origin).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn refused_hook_publication_never_truncates_the_original_and_failed_inspection_is_reported() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!(
+        "tauminus-hook-publish-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("hooks");
+    let original = b"alpha\nowned\nomega";
+    std::fs::write(&file, original).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let run = |path: &std::path::Path| {
+        Command::new("sh")
+            .args(["-c", REMOVE, "sh"])
+            .arg(path)
+            .arg("owned")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .status()
+            .unwrap()
+    };
+    let refuse = |name: &str| {
+        let tool = dir.join(name);
+        std::fs::write(&tool, b"#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    refuse("mv");
+    assert!(!run(&file).success());
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let absent = dir.join("absent");
+    refuse("ls");
+    assert!(!run(&absent).success());
+    std::fs::remove_file(dir.join("ls")).unwrap();
+    assert!(run(&absent).success());
+    std::fs::remove_file(dir.join("mv")).unwrap();
+    assert!(run(&file).success());
+    assert_eq!(std::fs::read(&file).unwrap(), b"alpha\nomega");
+    std::fs::remove_dir_all(dir).unwrap();
+}

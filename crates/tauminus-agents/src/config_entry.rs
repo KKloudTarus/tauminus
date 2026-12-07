@@ -45,12 +45,28 @@ printf '%s\n' "$l" >> "$f""#;
 /// Removes the recorded line only if it is unambiguous, keeping the file and its mode.
 const REMOVE: &str = r#"umask 077
 f=$1 l=$2
-[ -f "$f" ] || exit 0
+# Walk the parent before treating a missing name as absent. A refused
+# traversal or directory read keeps the receipt for another attempt.
+parent=${f%/*}; name=${f##*/}
+cd "${parent:-/}" || exit 1
+[ -x . ] || exit 1
+f=./$name
+[ ! -L "$f" ] || exit 1
+if [ ! -f "$f" ]; then
+    # The recorded path has no control characters. A complete, successful
+    # directory listing must lack its basename; any ambiguity keeps it.
+    names=$(LC_ALL=C ls -1A .) || exit 1
+    printf '%s\n' "$names" | grep -qxF -- "$name"
+    case $? in 1) exit 0;; *) exit 1;; esac
+fi
+[ -r "$f" ] && [ -w "$f" ] || exit 1
 count=$(grep -xcF -- "$l" "$f")
 case $? in 1) exit 0;; 0) ;; *) exit 1;; esac
 [ "$count" = 1 ] || exit 4
 t=$(mktemp "${f}.tauminus.XXXXXXXX") || exit 1
-trap 'rm -f "$t"' 0
+stage=$(mktemp "${f}.tauminus.XXXXXXXX") || { rm -f "$t"; exit 1; }
+trap 'rm -f "$t" "$stage"' 0
+cp -p "$f" "$stage" || exit 1
 while :; do
     IFS= read -r current
     s=$?
@@ -61,7 +77,8 @@ while :; do
     fi
     if [ "$s" -ne 0 ]; then break; fi
 done < "$f" > "$t" || exit 1
-cat "$t" > "$f" && rm -f "$t""#;
+cat "$t" > "$stage" || exit 1
+mv -f "$stage" "$f""#;
 
 /// One line for one CLI's user config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
