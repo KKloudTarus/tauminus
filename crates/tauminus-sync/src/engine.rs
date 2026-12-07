@@ -360,6 +360,8 @@ impl State {
 
 /// What a merge left to adopt and publish.
 struct Pending {
+    /// Both adoption and retirement compare records at this merge's retention boundary.
+    merged_at: u64,
     /// The state as saved on disk, parts adopted into it as they are
     /// saved here.
     state: State,
@@ -775,6 +777,11 @@ fn short(device: &str) -> &str {
     device.get(..8).unwrap_or(device)
 }
 
+fn next_sequence(seq: u64) -> Result<u64, SyncError> {
+    seq.checked_add(1)
+        .ok_or_else(|| SyncError::Invalid("this device's object number ran out".into()))
+}
+
 fn shown(value: &Value) -> String {
     match value {
         Value::Null => "(none)".into(),
@@ -1071,6 +1078,7 @@ impl Inner {
         };
         let shown_clashes = told.iter().chain(&read.told).map(show).collect();
         let pending = Pending {
+            merged_at: now,
             state,
             base,
             projects: projects.doc,
@@ -1454,6 +1462,7 @@ impl Inner {
 
     fn publish(&self) -> Result<(), SyncError> {
         let Some(Pending {
+            merged_at,
             mut state,
             mut own_seq,
             adopted,
@@ -1475,7 +1484,6 @@ impl Inner {
         // A sync with nothing new to write, this device's state on the
         // target already and fresh, writes nothing.
         if state.published
-            && !state.cleanup_due()
             && own_seq == state.seq
             && state.untold.is_empty()
             && forged.is_empty()
@@ -1484,6 +1492,10 @@ impl Inner {
                 .is_none_or(|due| now < due && due <= now.saturating_add(ECHO_DELAY_MS))
             && now.saturating_sub(state.written) < KEEPALIVE_MS
         {
+            if state.cleanup_due() {
+                self.retire_predecessors(&mut state, merged_at)?;
+                self.save_state(&mut state, None)?;
+            }
             return Ok(());
         }
         if wire_schema(&state.doc) == CERTIFICATE_SCHEMA && state.previous_publisher.is_none() {
@@ -1503,18 +1515,14 @@ impl Inner {
         }
         let forged: BTreeSet<String> = forged.into_iter().collect();
         // Past any object a sync cut short left behind.
-        let next = |seq: u64| {
-            seq.checked_add(1)
-                .ok_or_else(|| SyncError::Invalid("this device's object number ran out".into()))
-        };
-        state.seq = next(state.seq.max(own_seq))?;
+        state.seq = next_sequence(state.seq.max(own_seq))?;
         // Past numbers the target held forged ones at: another device may
         // have found one failed, and would not read it again soon.
         while {
             let name = object_name(&state.device, state.seq);
             forged.contains(&name) || state.stuck.contains(&name)
         } {
-            state.seq = next(state.seq)?;
+            state.seq = next_sequence(state.seq)?;
         }
         // Only those ahead need keeping: numbering passes the rest anyway.
         let seq = state.seq;
@@ -1538,7 +1546,7 @@ impl Inner {
                 Ok(()) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && taken < 3 => {
                     taken += 1;
-                    state.seq = next(state.seq)?;
+                    state.seq = next_sequence(state.seq)?;
                 }
                 Err(e) => return Err(target_error(&e)),
             }
@@ -1559,7 +1567,7 @@ impl Inner {
         self.target.flush().map_err(|e| target_error(&e))?;
         // The successor is durable, including on Git targets, before any
         // credential snapshot under a predecessor's name can be retired.
-        self.retire_predecessors(&mut state)?;
+        self.retire_predecessors(&mut state, merged_at)?;
         state.published = true;
         state.written = now;
         state.untold.clear();
@@ -1567,11 +1575,12 @@ impl Inner {
         self.save_state(&mut state, None)
     }
 
-    fn retire_predecessors(&self, state: &mut State) -> Result<(), SyncError> {
+    fn retire_predecessors(&self, state: &mut State, now: u64) -> Result<(), SyncError> {
         if !state.cleanup_due() {
             return Ok(());
         }
         let names = self.target.list().map_err(|e| target_error(&e))?;
+        let mut uncovered = BTreeSet::new();
         for name in names {
             let Some((device, seq)) = parse_object(&name) else {
                 continue;
@@ -1588,13 +1597,17 @@ impl Inner {
                 // Only authenticated, understood objects belong to this handoff.
                 Err(_) => continue,
             };
-            if payload.covered_by(state) {
+            if payload.covered_by(state, now) {
                 self.target.remove(&name).map_err(|e| target_error(&e))?;
+            } else {
+                uncovered.insert(device.to_owned());
             }
         }
         self.target.flush().map_err(|e| target_error(&e))?;
-        for through in state.publisher_history.values_mut() {
-            *through = None;
+        for (device, through) in &mut state.publisher_history {
+            if !uncovered.contains(device) {
+                *through = None;
+            }
         }
         Ok(())
     }
@@ -1603,7 +1616,13 @@ impl Inner {
 impl Payload {
     /// A restored profile may write under an old publisher. Even a valid
     /// object within the watermark must contribute nothing to the successor.
-    fn covered_by(mut self, state: &State) -> bool {
+    fn covered_by(mut self, state: &State, now: u64) -> bool {
+        // Peer import ignores a snapshot that is itself past the retention
+        // horizon, even when some of its records are still marked live.
+        if now.saturating_sub(self.written) >= TOMBSTONE_MS {
+            return true;
+        }
+        self.doc.expire(now, TOMBSTONE_MS);
         self.doc.merge(&state.doc);
         if self.doc != state.doc {
             return false;
@@ -1613,6 +1632,7 @@ impl Payload {
         if !read.notices.is_empty() {
             return false;
         }
+        read.projects.expire(now, TOMBSTONE_MS);
         read.projects.merge(&state.projects);
         read.projects == state.projects
     }

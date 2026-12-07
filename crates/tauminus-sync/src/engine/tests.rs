@@ -1063,6 +1063,129 @@ async fn a_sync_whose_publish_failed_does_not_take_others_values_for_its_own() {
 }
 
 #[tokio::test]
+async fn rotation_retires_a_credential_when_unrelated_tombstones_expire() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tauminus_app::ports::{Secret, SyncedIdentity};
+    use tauminus_domain::ProjectId;
+
+    const START: u64 = 1_700_000_000_000;
+    static NOW: AtomicU64 = AtomicU64::new(START);
+    let root = scratch("rotation-expiry");
+    let target = Arc::new(Folder::new(root.join("target")));
+    let key = create(target.as_ref(), "correct horse", Kdf::LEAST).unwrap();
+    let remote = Remote::with_clock(target.clone(), key, root.join("state"), || {
+        NOW.load(Ordering::SeqCst)
+    });
+    let identity = |id: &str| SyncedIdentity {
+        id: id.into(),
+        name: id.into(),
+        user: None,
+        password: None,
+        private_key: Some(Secret::new("fixture key".into())),
+        passphrase: None,
+        certificate: None,
+    };
+    let mut data = project_data("local");
+    data.identities = vec![identity("retired"), identity("unrelated")];
+    let mut data = sync_projects(&remote, data).await.data;
+    data.identities.retain(|i| i.id == "retired");
+    data.projects
+        .remove(&ProjectId::parse("alpha").unwrap())
+        .unwrap();
+    let data = sync_projects(&remote, data).await.data;
+    NOW.store(START + TOMBSTONE_MS - 1, Ordering::SeqCst);
+    let mut data = sync_projects(&remote, data).await.data;
+    let before = remote.inner.load().unwrap().0;
+    let previous = object_name(&before.device, before.seq);
+    let old = remote
+        .inner
+        .read_object(&before.device, before.seq, &previous)
+        .unwrap();
+    assert!(old.doc.records["identity:retired"].alive());
+    assert!(!old.doc.records["identity:unrelated"].alive());
+    let mut projects = Read::default();
+    projects.merge_projects(&before.device, old.documents);
+    assert!(!projects.projects.records["project:alpha"].alive());
+
+    NOW.store(START + TOMBSTONE_MS, Ordering::SeqCst);
+    let mut cert = identity("certified");
+    cert.certificate = Some("test certificate".into());
+    data.identities = vec![cert];
+    sync_projects(&remote, data).await;
+    let after = remote.inner.load().unwrap().0;
+    let replacement = object_name(&after.device, after.seq);
+    let durable = remote
+        .inner
+        .read_object(&after.device, after.seq, &replacement)
+        .unwrap();
+    assert!(!durable.doc.records["identity:retired"].alive());
+    assert!(!durable.doc.records.contains_key("identity:unrelated"));
+    assert!(
+        !target.list().unwrap().contains(&previous),
+        "superseded credential is still on target"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn an_uncovered_predecessor_survives_until_its_whole_snapshot_expires() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tauminus_app::ports::{Secret, SyncedIdentity};
+
+    const START: u64 = 1_700_000_000_000;
+    static NOW: AtomicU64 = AtomicU64::new(START);
+    let root = scratch("uncovered-predecessor");
+    let target = Arc::new(Folder::new(root.join("target")));
+    let key = create(target.as_ref(), "correct horse", Kdf::LEAST).unwrap();
+    let clock = || NOW.load(Ordering::SeqCst);
+    let profile = root.join("state");
+    let remote = Remote::with_clock(target.clone(), key, profile.clone(), clock);
+    let mut data = project_data("local");
+    sync_projects(&remote, data.clone()).await;
+    let before = remote.inner.load().unwrap().0;
+    let name = object_name(&before.device, before.seq);
+    let key = join(&*target, "correct horse").unwrap();
+    let (_, mut object) = objects(&target, &key).pop().unwrap();
+    let mut doc: Doc = serde_json::from_value(object["doc"].take()).unwrap();
+    let extra = doc.records["host:h1"].clone();
+    doc.records.insert("host:restored-only".into(), extra);
+    object["doc"] = serde_json::to_value(doc).unwrap();
+    let bytes = key
+        .seal(&name, &pack(&serde_json::to_vec(&object).unwrap()).unwrap())
+        .unwrap();
+    target.remove(&name).unwrap();
+    target.put_new(&name, &bytes).unwrap();
+
+    data.identities = vec![SyncedIdentity {
+        id: "key".into(),
+        name: "key".into(),
+        user: None,
+        password: None,
+        private_key: Some(Secret::new("fixture key".into())),
+        passphrase: None,
+        certificate: Some("certificate".into()),
+    }];
+    NOW.store(START + TOMBSTONE_MS - 1, Ordering::SeqCst);
+    let data = sync_projects(&remote, data).await.data;
+    let rotated = remote.inner.load().unwrap().0;
+    assert!(rotated.cleanup_due());
+    assert_eq!(target.get(&name, MAX_OBJECT).unwrap(), bytes);
+    drop(remote);
+
+    let retry = Remote::with_clock(target.clone(), key, profile, clock);
+    let data = sync_projects(&retry, data).await.data;
+    assert_eq!(retry.inner.load().unwrap().0.seq, rotated.seq);
+    assert_eq!(target.get(&name, MAX_OBJECT).unwrap(), bytes);
+    NOW.store(START + TOMBSTONE_MS, Ordering::SeqCst);
+    sync_projects(&retry, data).await;
+    let after = retry.inner.load().unwrap().0;
+    assert!(!after.cleanup_due());
+    assert_eq!(after.seq, rotated.seq);
+    assert!(!target.list().unwrap().contains(&name));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn rotation_retries_cleanup_after_restart_and_keeps_a_later_predecessor_write() {
     use std::sync::atomic::Ordering;
     use tauminus_app::ports::{Secret, SyncedIdentity};
