@@ -810,9 +810,7 @@ impl SshHosts {
         let HostRef::Saved(id) = host else {
             return Err(crate::preflight::Reason::NotConnected);
         };
-        // The host's admission is read before its login is resolved: a host
-        // disabled or enabled again in between is refused below.
-        let admitted = *self.connections.gate(id).mode.borrow();
+        let admitted = self.connections.host_epoch(id);
         let login = self
             .logins
             .login(id)
@@ -830,8 +828,7 @@ impl SshHosts {
             // serves, even when the saved address changes meanwhile.
             self.connections
                 .authorized_live(&login, admitted)
-                .ok()
-                .flatten()
+                .map_err(|_| crate::preflight::Reason::NotConnected)?
                 .ok_or(crate::preflight::Reason::NotConnected)?
         } else {
             self.connections
