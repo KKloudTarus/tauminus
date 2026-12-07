@@ -26,7 +26,7 @@ function assigned(host: HostView, tools: KeyTools): string | undefined {
     if (group?.settings.identity) return group.settings.identity;
     id = group?.parent ?? null;
   }
-  return undefined;
+  return tools.shell.settings.connectionIdentity(host.id);
 }
 
 export function usedBy(identity: string, tools: KeyTools) {

@@ -946,6 +946,17 @@ async fn removing_an_owned_record_preserves_every_other_byte_and_rejects_stale_r
     std::fs::write(f.own(), &contents).unwrap();
     let rows = f.store.records().await.unwrap();
     let row = &rows[1];
+    assert!(matches!(
+        check_with(
+            &f.store,
+            "two",
+            22,
+            &Presented::Key(&key(ED2)),
+            &as_dyn(&ScriptedPrompter::answering(vec![]))
+        )
+        .await,
+        Err(ConnectError::HostKeyChanged { .. })
+    ));
     assert_eq!(row.host, "two");
     let token = row.token.as_ref().unwrap();
     contents.splice(..0, b"# inserted\n".iter().copied());
@@ -953,12 +964,19 @@ async fn removing_an_owned_record_preserves_every_other_byte_and_rejects_stale_r
     assert!(f.store.remove_record(row.line, token).await.is_err());
     assert_eq!(std::fs::read(f.own()).unwrap(), contents);
     let fresh = f.store.records().await.unwrap();
+    assert_eq!(fresh[1].status, "Changed");
     f.store
-        .remove_record(fresh[1].line, fresh[1].token.as_ref().unwrap())
+        .remove_record(fresh[0].line, fresh[0].token.as_ref().unwrap())
+        .await
+        .unwrap();
+    let fresh = f.store.records().await.unwrap();
+    assert_eq!(fresh[0].status, "Changed");
+    f.store
+        .remove_record(fresh[0].line, fresh[0].token.as_ref().unwrap())
         .await
         .unwrap();
     assert_eq!(
         std::fs::read(f.own()).unwrap(),
-        [b"# inserted\n".as_slice(), first.as_bytes(), third].concat()
+        [b"# inserted\n".as_slice(), third].concat()
     );
 }

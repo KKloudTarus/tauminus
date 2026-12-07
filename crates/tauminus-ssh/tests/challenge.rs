@@ -41,6 +41,9 @@ static ROTATED_LAST_TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// stops asking.
 #[derive(Clone)]
 struct Server {
+    password_then_cert: Option<russh::keys::Certificate>,
+    password_accepted: bool,
+    allowed_key: Option<russh::keys::PublicKey>,
     rounds: Option<usize>,
     asked: usize,
     /// Asks one hidden field, with this prompt, and accepts this answer.
@@ -59,6 +62,9 @@ struct Server {
 impl Server {
     const fn new() -> Self {
         Self {
+            password_then_cert: None,
+            password_accepted: false,
+            allowed_key: None,
             rounds: Some(1),
             asked: 0,
             single: None,
@@ -77,7 +83,61 @@ impl Server {
 impl server::Handler for Server {
     type Error = russh::Error;
 
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        if self.password_then_cert.is_some() {
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: false,
+            });
+        }
+        Ok(Auth::reject())
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        _user: &str,
+        cert: &russh::keys::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        Ok(
+            if self.password_accepted
+                && self
+                    .password_then_cert
+                    .as_ref()
+                    .is_some_and(|expected| expected.signature() == cert.signature())
+            {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(
+            if self
+                .allowed_key
+                .as_ref()
+                .is_some_and(|expected| expected.key_data() == key.public_key.key_data())
+            {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
+    }
+
     async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.password_then_cert.is_some() && password == PASSWORD {
+            self.password_accepted = true;
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::PublicKey][..])),
+                partial_success: true,
+            });
+        }
         if let Some(cut) = &self.cut {
             cut.notify_one();
             std::future::pending::<()>().await;
@@ -1032,6 +1092,88 @@ fn referenced(
         source: Some(Arc::clone(manager) as Arc<dyn tauminus_app::vault::SecretSource>),
         ..tauminus_app::ports::Credentials::default()
     })
+}
+
+#[tokio::test]
+async fn a_selected_certificate_is_used_after_the_password_factor() {
+    let scratch = Scratch::new("password-certificate");
+    for name in ["key", "ca"] {
+        keygen(&scratch.0, &["-q", "-t", "ed25519", "-N", "", "-f", name]);
+    }
+    keygen(
+        &scratch.0,
+        &["-q", "-s", "ca", "-I", "selected", "-n", "alice", "key.pub"],
+    );
+    let cert = std::fs::read_to_string(scratch.path("key-cert.pub")).unwrap();
+    let mut server = Server::new();
+    server.password_then_cert = Some(russh::keys::Certificate::from_openssh(cert.trim()).unwrap());
+    let port = start_with(&scratch, server).await;
+    let credentials = Arc::new(tauminus_app::ports::Credentials {
+        password: Some(secret(PASSWORD)),
+        private_key: Some(std::fs::read_to_string(scratch.path("key")).unwrap().into()),
+        certificate: Some(cert),
+        ..Default::default()
+    });
+    let prompts = ScriptedPrompter::new(vec![Answer::TrustHostKey { remember: false }]);
+    connector(&scratch)
+        .connect_with(
+            &target(port, vec![AuthMethod::Password, AuthMethod::PublicKey]),
+            size(),
+            dyn_prompter(&prompts),
+            credentials,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn missing_selected_key_or_passphrase_reports_the_manager_despite_an_accepted_file() {
+    use tauminus_domain::SecretSlot;
+    let scratch = Scratch::new("unavailable-selected-key");
+    for (name, password) in [("fallback", ""), ("selected", "passphrase")] {
+        keygen(
+            &scratch.0,
+            &["-q", "-t", "ed25519", "-N", password, "-f", name],
+        );
+    }
+    let mut server = Server::new();
+    server.allowed_key = Some(
+        russh::keys::PublicKey::from_openssh(
+            &std::fs::read_to_string(scratch.path("fallback.pub")).unwrap(),
+        )
+        .unwrap(),
+    );
+    let port = start_with(&scratch, server).await;
+    let mut target = target(port, vec![AuthMethod::PublicKey]);
+    target.auth.identity_files = vec![scratch.path("fallback")];
+    let prompts = || {
+        dyn_prompter(&ScriptedPrompter::new(vec![Answer::TrustHostKey {
+            remember: false,
+        }]))
+    };
+    let client = connector(&scratch);
+    client.connect(&target, size(), prompts()).await.unwrap();
+    for slot in [SecretSlot::PrivateKey, SecretSlot::Passphrase] {
+        let manager = Arc::new(Manager {
+            secrets: Vec::new(),
+            locked: true,
+            asked: std::sync::Mutex::default(),
+        });
+        let mut credentials = referenced(&manager, &[slot]);
+        if slot == SecretSlot::Passphrase {
+            Arc::get_mut(&mut credentials).unwrap().private_key = Some(
+                std::fs::read_to_string(scratch.path("selected"))
+                    .unwrap()
+                    .into(),
+            );
+        }
+        let error = client
+            .connect_with(&target, size(), prompts(), credentials)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ConnectError::Secret(_)), "{error}");
+        assert_eq!(manager.asked(), [slot]);
+    }
 }
 
 #[tokio::test]

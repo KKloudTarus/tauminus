@@ -28,7 +28,7 @@ pub struct HostKeyStore {
     /// Held for each write to `remember_in`, so a key appended while
     /// another is being replaced is not lost.
     writing: Arc<Mutex<()>>,
-    changed: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    changed: Arc<Mutex<std::collections::HashSet<(PathBuf, String)>>>,
 }
 
 impl HostKeyStore {
@@ -170,17 +170,6 @@ impl HostKeyStore {
         replace_file(&self.remember_in, &kept, staging_names(&self.remember_in)).await
     }
 
-    async fn note_changed(&self, recorded: &known_hosts::Location) -> std::io::Result<Vec<u8>> {
-        let bytes = tokio::fs::read(&recorded.file).await?;
-        if let Some(token) = known_hosts::token_at(&bytes, recorded) {
-            self.changed
-                .lock()
-                .await
-                .insert(recorded.to_string(), token);
-        }
-        Ok(bytes)
-    }
-
     /// Decides whether to continue with `presented`, given `known` from
     /// [`Self::load`], asking the user only when nothing about the key is on
     /// record. A changed key goes on only when `replace` approves this very
@@ -220,7 +209,9 @@ impl HostKeyStore {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         match known.verify(host, port, &key) {
             Verdict::Known(location) => {
-                self.changed.lock().await.remove(&location.to_string());
+                if let Some(record) = known.record_at(&location) {
+                    self.changed.lock().await.remove(&record);
+                }
                 return Ok(());
             }
             Verdict::Changed { recorded } => {
@@ -230,7 +221,10 @@ impl HostKeyStore {
                 // by its host field, and with it other pins. A file that
                 // cannot be read again counts as shared, so the advice names
                 // its lines instead of a command.
-                let recorded_bytes = self.note_changed(&recorded).await;
+                if let Some(record) = known.record_at(&recorded) {
+                    self.changed.lock().await.insert(record);
+                }
+                let recorded_bytes = tokio::fs::read(&recorded.file).await;
                 let shared = saved
                     .iter()
                     .any(|s| s.location.file == recorded.file && !s.only_this_host)

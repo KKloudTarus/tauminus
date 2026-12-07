@@ -4,7 +4,7 @@
 // The vault against the in-memory one in `src/ipc/fake-vault.ts`.
 
 import { type Page, expect, test } from "@playwright/test";
-import { dialogs, frame } from "./pages/index.ts";
+import { dialogs, frame, settings } from "./pages/index.ts";
 
 const vault = (page: Page) => dialogs(page).vault;
 
@@ -441,4 +441,32 @@ test("assigns an identity and names the host before deletion", async ({ page }) 
   await expect(warning).toContainText("Hosts using this identity: build");
   await warning.getByRole("button", { name: "Cancel" }).click();
   await expect(vault(page).getByRole("heading", { name: "Release key" })).toBeVisible();
+});
+
+test("deletion includes a host that inherits the Connections default identity", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await frame(page).addHost({ name: "inherits", address: "inherits.test" });
+  await createVault(page);
+  await vault(page).getByRole("button", { name: "Generate key" }).click();
+  await vault(page).getByLabel("Name", { exact: true }).fill("Shared default");
+  await vault(page).getByRole("button", { name: "Save" }).click();
+  await vault(page).getByRole("button", { name: "Close" }).click();
+  await settings(page).openWithShortcut();
+  await settings(page).group("Connections & hosts");
+  await settings(page)
+    .dialog.getByRole("textbox", { name: "Identity", exact: true })
+    .fill("identity1");
+  await settings(page).dialog.getByRole("button", { name: "Apply", exact: true }).press("Enter");
+  await expect(settings(page).dialog.getByText("Applied 1 setting.")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await frame(page).sidebarAction("Vault");
+  await vault(page)
+    .getByRole("button", { name: /Shared default/ })
+    .click();
+  await vault(page).getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(vault(page).getByRole("group", { name: "Delete identity" })).toContainText(
+    "Hosts using this identity: inherits",
+  );
 });

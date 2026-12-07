@@ -335,6 +335,64 @@ async fn a_missing_vault_security_key_cannot_fall_back_to_a_listed_file() {
 }
 
 #[tokio::test]
+async fn discovery_skips_an_unavailable_security_key_and_expired_certificate_for_a_valid_file() {
+    use russh::keys::ssh_key::{LineEnding, PrivateKey, private, public};
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    let good = client.user_key("good", "");
+    let expired = client.user_key("expired", "");
+    let base = PrivateKey::from_openssh(std::fs::read_to_string(&good).unwrap()).unwrap();
+    let public = public::SkEd25519::new(*base.public_key().key_data().ed25519().unwrap(), "ssh:");
+    let sk = private::SkEd25519::new(public, 1, b"test handle".to_vec()).unwrap();
+    let sk_path = client.scratch.path("sk");
+    std::fs::write(
+        &sk_path,
+        PrivateKey::new(private::KeypairData::SkEd25519(sk), "missing")
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    keygen(
+        &client.scratch.0,
+        &["-q", "-t", "ed25519", "-N", "", "-f", "ca"],
+    );
+    keygen(
+        &client.scratch.0,
+        &[
+            "-q",
+            "-s",
+            "ca",
+            "-I",
+            "expired",
+            "-V",
+            "-2h:-1h",
+            "expired.pub",
+        ],
+    );
+    let server = Sshd::start(
+        &sshd_bin,
+        &[&client.scratch.path("good.pub")],
+        None,
+        SshdOptions::default(),
+    );
+    let target = target(
+        server.endpoint(),
+        vec![],
+        Route::Direct,
+        key_auth(&[sk_path, expired, good]),
+    );
+    client
+        .connector
+        .connect(&target, SIZE(), prompter(&ScriptedPrompter::trust()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn an_expired_vault_certificate_cannot_fall_back_to_an_authorized_plain_key() {
     let Some(sshd_bin) = sshd_binary() else {
         return;
@@ -554,6 +612,24 @@ async fn agent_key_logs_in(kind: &[&str], public_only: bool) {
         &["-q", "-t", "ed25519", "-N", "", "-f", "decoy"],
     );
     let socket = client.scratch.path("agent.sock");
+    // The agent presents the decoy's expired certificate before the usable identity.
+    keygen(
+        &client.scratch.0,
+        &["-q", "-t", "ed25519", "-N", "", "-f", "decoy-ca"],
+    );
+    keygen(
+        &client.scratch.0,
+        &[
+            "-q",
+            "-s",
+            "decoy-ca",
+            "-I",
+            "expired",
+            "-V",
+            "-2h:-1h",
+            "decoy.pub",
+        ],
+    );
     let mut agent = std::process::Command::new("ssh-agent")
         .args(["-D", "-a"])
         .arg(&socket)

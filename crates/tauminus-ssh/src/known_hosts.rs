@@ -60,6 +60,7 @@ enum Hosts {
 
 #[derive(Debug, Clone)]
 struct Entry {
+    digest: String,
     marker: Marker,
     hosts: Hosts,
     /// `type base64`, decoded on first use.
@@ -151,7 +152,7 @@ pub(crate) fn records(
     contents: &[u8],
     file: &Path,
     owned: bool,
-    changed: &std::collections::HashMap<String, String>,
+    changed: &std::collections::HashSet<(PathBuf, String)>,
 ) -> Vec<TrustRecord> {
     contents
         .split(|b| *b == b'\n')
@@ -167,11 +168,9 @@ pub(crate) fn records(
             )
             .ok()??;
             let key = entry.key()?;
-            let token = line_token(line);
+            let token = entry.digest.clone();
             let location = entry.location.to_string();
-            let mismatch = changed
-                .get(&location)
-                .filter(|expected| **expected == token);
+            let mismatch = changed.contains(&(file.to_owned(), token.clone()));
             let name = match &entry.hosts {
                 Hosts::Patterns(patterns) => patterns
                     .iter()
@@ -199,7 +198,7 @@ pub(crate) fn records(
                 status: match entry.marker {
                     Marker::Revoked => "Revoked",
                     Marker::CertAuthority => "Certificate authority",
-                    Marker::None if mismatch.is_some() => "Changed",
+                    Marker::None if mismatch => "Changed",
                     Marker::None => "Trusted",
                 }
                 .into(),
@@ -210,14 +209,14 @@ pub(crate) fn records(
         .collect()
 }
 
-pub(crate) fn token_at(contents: &[u8], location: &Location) -> Option<String> {
-    contents
-        .split(|b| *b == b'\n')
-        .nth(location.line.checked_sub(1)?)
-        .map(line_token)
-}
-
 impl KnownHosts {
+    /// The record that was actually considered during this handshake.
+    pub(crate) fn record_at(&self, location: &Location) -> Option<(PathBuf, String)> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.location == location)
+            .map(|entry| (location.file.clone(), entry.digest.clone()))
+    }
     /// Parses one file's contents. O(n) in its length.
     pub fn parse(contents: &[u8], file: &Path) -> (Self, Vec<Skipped>) {
         let mut known = Self::default();
@@ -395,8 +394,8 @@ fn same_key(a: &PublicKey, b: &PublicKey) -> bool {
     a.key_data() == b.key_data()
 }
 
-fn parse_line(line: &str, location: Location) -> Result<Option<Entry>, &'static str> {
-    let line = line.trim();
+fn parse_line(raw: &str, location: Location) -> Result<Option<Entry>, &'static str> {
+    let line = raw.trim();
     if line.is_empty() || line.starts_with('#') {
         return Ok(None);
     }
@@ -417,6 +416,7 @@ fn parse_line(line: &str, location: Location) -> Result<Option<Entry>, &'static 
     // Decoded on first match; the decoder also rejects a type name that
     // disagrees with the key blob.
     Ok(Some(Entry {
+        digest: line_token(raw.as_bytes()),
         marker,
         hosts,
         key_text: format!("{algorithm} {encoded}"),

@@ -195,6 +195,14 @@ export class SettingsHub {
     });
   }
 
+  /** Connections identity for a host without an identity on its host or group. */
+  connectionIdentity(host: string): string | undefined {
+    const value =
+      this.#overrides.get(host)?.get("connections.identity") ??
+      this.#views.find((item) => item.id === "connections.identity")?.value.text;
+    return typeof value === "string" && value ? value : undefined;
+  }
+
   /** Metadata-only invalidation for consumers of the effective next connection. */
   connectionScope(host: string | null) {
     const current = () =>
