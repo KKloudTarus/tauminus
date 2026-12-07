@@ -95,7 +95,7 @@ export class FilesStore {
   readonly #host: string;
   readonly #unlock: (retry: () => void) => void;
   readonly #listeners = new Set<() => void>();
-  #session: number | undefined;
+  #session: { id: number; owners: number } | undefined;
   #timer: ReturnType<typeof setInterval> | undefined;
   /** A status read is under way; a tick meanwhile is skipped. */
   #reading = false;
@@ -135,7 +135,19 @@ export class FilesStore {
   getSnapshot = (): FilesState => this.#state;
 
   get session(): number | undefined {
-    return this.#session;
+    return this.#session?.id;
+  }
+
+  /** Keep this exact browse handle available while a copy is still queueing children. */
+  retainSession(id: number | undefined): () => void {
+    const session = this.#session;
+    if (!session || session.id !== id) throw new Error("Connect to browse this host.");
+    session.owners++;
+    return () => this.#releaseSession(session);
+  }
+
+  #releaseSession(session: { id: number; owners: number }): void {
+    if (--session.owners === 0) void this.#client.close(session.id);
   }
 
   async openLocal(): Promise<void> {
@@ -205,7 +217,8 @@ export class FilesStore {
         await this.#client.close(handle.id);
         return;
       }
-      this.#session = handle.id;
+      if (this.#session) this.#releaseSession(this.#session);
+      this.#session = { id: handle.id, owners: 1 };
       this.#set({ ...this.#state, status: "open" });
       await Promise.all([this.#loadLocalHome(version), this.goRemote(handle.home)]);
       if (version !== this.#openVersion) return;
@@ -237,7 +250,7 @@ export class FilesStore {
     this.#loadVersion.remote++;
     while (this.#prompts.length) this.#prompts[0]?.answer(CANCEL);
     this.#stopWatching();
-    if (this.#session !== undefined) void this.#client.close(this.#session);
+    if (this.#session) this.#releaseSession(this.#session);
     this.#session = undefined;
     this.#set({ ...this.#state, status: "closed", local: EMPTY_SIDE, remote: EMPTY_SIDE });
   }
@@ -247,7 +260,7 @@ export class FilesStore {
   }
 
   async goRemote(path: string): Promise<void> {
-    const session = this.#session;
+    const session = this.session;
     if (session === undefined) return;
     await this.#load("remote", path, (p) => this.#client.list(session, p));
   }
@@ -294,7 +307,7 @@ export class FilesStore {
 
   /** Copies files dropped from the OS into the remote folder. */
   async uploadPaths(paths: readonly string[]): Promise<void> {
-    const session = this.#session;
+    const session = this.session;
     if (session === undefined) return;
     const { remote, overwrite } = this.#state;
     const failures: string[] = [];
@@ -311,7 +324,7 @@ export class FilesStore {
 
   /** One change on the server, then the remote folder again. */
   async change(change: ChangeSpec): Promise<boolean> {
-    const session = this.#session;
+    const session = this.session;
     if (session === undefined) return false;
     try {
       await this.#client.change(session, change);
@@ -378,7 +391,7 @@ export class FilesStore {
     from: "local" | "remote",
     start: (session: number, name: string) => Promise<number>,
   ): Promise<void> {
-    const session = this.#session;
+    const session = this.session;
     if (session === undefined) return;
     const side = this.#state[from];
     const files = side.entries.filter((e) => side.selected.has(e.name) && e.kind === "file");
@@ -485,7 +498,7 @@ export class FilesStore {
       const was = before.get(t.id);
       // A row first seen as completed counts only for this session: older
       // rows of the queue landed before this view existed.
-      const mine = was !== undefined || t.session === this.#session;
+      const mine = was !== undefined || t.session === this.session;
       if (
         t.status.kind === "completed" &&
         was !== "completed" &&

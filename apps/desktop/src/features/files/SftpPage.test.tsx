@@ -110,6 +110,111 @@ const hosts = [
   { id: "idle", label: "Idle test host", protocol: "ssh" as const },
 ];
 const shell = { unlockVaultThen: () => {} };
+async function startFolderCopy() {
+  const client = fakeFiles({ tickMs: 15 });
+  await client.localChange({
+    kind: "rename",
+    from: "/home/me/notes.txt",
+    to: "/home/me/photos/notes.txt",
+  });
+  const afterFirstChild = deferred<void>();
+  const continueQueueing = deferred<void>();
+  const originalUpload = client.upload.bind(client);
+  const upload = vi.spyOn(client, "upload").mockImplementationOnce(async (...args) => {
+    const id = await originalUpload(...args);
+    afterFirstChild.resolve();
+    await continueQueueing.promise;
+    return id;
+  });
+  const close = vi.spyOn(client, "close");
+  const seal = vi.spyOn(client, "localChange");
+  const originalCancel = client.cancelGroup.bind(client);
+  const cleanup = vi.spyOn(client, "cancelGroup");
+  const page = await render(
+    <SftpPage
+      client={client}
+      shell={shell}
+      hosts={hosts}
+      target="db"
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await page
+    .getByRole("region", { name: "Source", exact: true })
+    .getByRole("row")
+    .filter({ hasText: "photos" })
+    .click();
+  await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await afterFirstChild.promise;
+  const session = upload.mock.calls[0]![0];
+  return {
+    client,
+    dest,
+    page,
+    session,
+    upload,
+    close,
+    seal,
+    cleanup,
+    originalCancel,
+    continueQueueing,
+  };
+}
+
+it.each(["switch hosts", "unmount"] as const)(
+  "finishes queuing a folder to its original host when panes %s",
+  async (action) => {
+    const { client, dest, page, session, upload, close, seal, cleanup, continueQueueing } =
+      await startFolderCopy();
+    if (action === "switch hosts") {
+      await dest.getByRole("combobox").selectOptions("idle");
+      await dest.getByRole("button", { name: "Connect to browse" }).click();
+      await dest.getByRole("button", { name: "Refresh" }).click();
+    } else {
+      await page.unmount();
+    }
+    expect(close).not.toHaveBeenCalled();
+    continueQueueing.resolve();
+    await expect.poll(() => close.mock.calls).toEqual([[session]]);
+    expect(upload.mock.calls.map(([id]) => id)).toEqual([session, session]);
+    expect(cleanup).not.toHaveBeenCalled();
+    await expect
+      .poll(async () => (await client.transfers()).map((t) => t.status.kind))
+      .toEqual(["completed", "completed", "completed"]);
+    const [directory, first, second] = await client.transfers();
+    expect(seal).toHaveBeenCalledWith({
+      kind: "sealDirectory",
+      id: directory!.id,
+      children: [first!.id, second!.id],
+    });
+  },
+);
+
+it("releases a detached folder-copy session after a failed child's group is cleaned up", async () => {
+  const { client, page, session, close, cleanup, originalCancel, continueQueueing } =
+    await startFolderCopy();
+  await page.unmount();
+  await client.localChange({ kind: "removeFile", path: "/home/me/photos/notes.txt" });
+  const cleanupStarted = deferred<void>();
+  const finishCleanup = deferred<void>();
+  cleanup.mockImplementationOnce(async (ids) => {
+    cleanupStarted.resolve();
+    await finishCleanup.promise;
+    return originalCancel(ids);
+  });
+  continueQueueing.resolve();
+  await cleanupStarted.promise;
+  const rows = await client.transfers();
+  expect(cleanup).toHaveBeenCalledWith(rows.map((row) => row.id));
+  expect(close).not.toHaveBeenCalled();
+  finishCleanup.resolve();
+  await expect.poll(() => close.mock.calls).toEqual([[session]]);
+  expect((await client.transfers())[0]?.status.kind).toBe("cancelled");
+});
+
 it("keeps a partial-copy error through refreshes and shows newly created empty folders", async () => {
   const client = fakeFiles();
   const local = client.localList.bind(client);
@@ -548,12 +653,16 @@ it("preserves a permission change made in the other pane when applying the origi
   await expect.element(source.getByLabelText("Octal permissions")).toHaveValue("644");
   await dest.getByLabelText("Octal permissions").fill("600");
   await dest.getByRole("button", { name: "Apply" }).click();
-  await expect.element(dest.getByRole("gridcell", { name: "rw-------", exact: true })).toBeVisible();
+  await expect
+    .element(dest.getByRole("gridcell", { name: "rw-------", exact: true }))
+    .toBeVisible();
   await source.getByRole("button", { name: "Apply" }).click();
   await expect.element(source.getByLabelText("Octal permissions")).not.toBeInTheDocument();
   expect(change).toHaveBeenCalledTimes(1);
   await source.getByRole("button", { name: "Refresh" }).click();
-  await expect.element(source.getByRole("gridcell", { name: "rw-------", exact: true })).toBeVisible();
+  await expect
+    .element(source.getByRole("gridcell", { name: "rw-------", exact: true }))
+    .toBeVisible();
 });
 
 it("invalidates an idle standalone pane on transport closure without a refresh", async () => {

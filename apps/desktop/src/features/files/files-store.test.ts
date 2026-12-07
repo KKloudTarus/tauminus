@@ -35,6 +35,30 @@ describe("FilesStore", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("closes a detached session after its last copy releases it, even after reopening", async () => {
+    const client = fakeFiles();
+    const close = vi.spyOn(client, "close");
+    const store = new FilesStore(client, "db", () => {});
+    await store.open();
+    const original = store.session;
+    const first = store.retainSession(original);
+    const second = store.retainSession(original);
+    store.close();
+    expect(store.session).toBeUndefined();
+    expect(store.getSnapshot().status).toBe("closed");
+    await store.open();
+    const replacement = store.session;
+    expect(replacement).not.toBe(original);
+    expect(() => store.retainSession(original)).toThrow("Connect to browse");
+    first();
+    expect(close).not.toHaveBeenCalled();
+    second();
+    expect(close.mock.calls).toEqual([[original]]);
+    expect(store.session).toBe(replacement);
+    store.close();
+    expect(close.mock.calls).toEqual([[original], [replacement]]);
+  });
+
   it("ignores a deferred vault unlock after the user leaves the pane", async () => {
     const client = fakeFiles();
     const open = vi

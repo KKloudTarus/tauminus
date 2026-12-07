@@ -112,6 +112,7 @@ export function SftpPage({
     name: PaneName,
     run: (to: Location, ids: number[], created: () => void) => Promise<void>,
     roots: CopyRoot[],
+    sourcePanes: readonly PaneModel[] = [],
     groupPath?: string,
   ) => {
     const to = name === "Source" ? source : destination;
@@ -122,7 +123,11 @@ export function SftpPage({
     let created = false;
     setErrors((before) => ({ ...before, [name]: undefined }));
     to.store.setPaneError(to.which, undefined);
+    const releases: (() => void)[] = [];
     try {
+      for (const pane of new Set([to, ...sourcePanes])) {
+        if (pane.host) releases.push(pane.store.retainSession(pane.location.session));
+      }
       await run(to.location, ids, () => {
         created = true;
       });
@@ -136,6 +141,7 @@ export function SftpPage({
           [name]: { host: to.host, path: to.side.path, message: messageOf(error) },
         }));
     } finally {
+      for (const release of releases) release();
       await queue.refreshQueue();
       if (ids.length)
         setGroups(
@@ -169,6 +175,7 @@ export function SftpPage({
         name: entry.name,
         kind: entry.kind,
       })),
+      [from],
     );
   };
   const upload = (name: PaneName, paths: readonly string[]) => {
@@ -363,6 +370,12 @@ export function SftpPage({
             if (!newFolder.trim() || working) return;
             const to = group.name === "Source" ? source : destination;
             if (to.host !== group.host || !to.ready) return;
+            const sourceHosts = new Set(group.roots.map((root) => root.host));
+            const sourcePanes = new Map<string, PaneModel>();
+            for (const model of [source, destination]) {
+              if (model.ready && sourceHosts.has(model.host) && !sourcePanes.has(model.host))
+                sourcePanes.set(model.host, model);
+            }
             void perform(
               group.name,
               async (location, ids, created) => {
@@ -372,9 +385,7 @@ export function SftpPage({
                   newFolder,
                   location,
                   (host) =>
-                    host === ""
-                      ? { host: "", path: "" }
-                      : [source, destination].find((p) => p.host === host && p.ready)?.location,
+                    host === "" ? { host: "", path: "" } : sourcePanes.get(host)?.location,
                   ids,
                   created,
                 );
@@ -382,6 +393,7 @@ export function SftpPage({
                 setRestart(undefined);
               },
               group.roots,
+              [...sourcePanes.values()],
               group.path,
             );
           }}
