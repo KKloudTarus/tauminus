@@ -612,3 +612,41 @@ async fn a_failed_look_at_the_helper_is_a_retried_failure_and_only_no_file_means
         Some(OpenError::Failed(_))
     ));
 }
+
+/// A look that fails partway is not a verdict: the locator says it is unknown,
+/// keeps nothing, and the next ask probes again and finds the helper without
+/// waiting out the "none" interval or being told to forget.
+#[tokio::test]
+async fn a_failed_look_is_unknown_and_not_kept_as_none() {
+    use crate::ports::Located;
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    let host = reference(&hosts);
+    hosts.host.set_fail_metadata(true);
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &host).await,
+        Located::Unknown
+    );
+    assert_eq!(HelperLocator::path(&*hosts.hosts, &host).await, None);
+    hosts.host.set_fail_metadata(false);
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &host).await,
+        Located::Verified(hosts.host.helper_path())
+    );
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &host).await,
+        Some(hosts.host.helper_path())
+    );
+    // A host that answered with no helper is a verdict, and is kept.
+    let hosts = helper_hosts("web").await;
+    let host = reference(&hosts);
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &host).await,
+        Located::None
+    );
+    hosts.host.install_helper();
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &host).await,
+        Located::None
+    );
+}

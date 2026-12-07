@@ -2620,10 +2620,34 @@ pub trait AgentEventSource: Send + Sync + 'static {
 /// Where the guard helper (`tauminus-guard`) is on a host, when the app
 /// knows. The helper writes the hook journal and streams it, so the launch
 /// plans a status hook and a journal reader starts only where this answers.
+/// What a look for the helper of a host found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Located {
+    /// The verified helper's absolute path.
+    Verified(String),
+    /// The host answered: no helper this app can use is there.
+    None,
+    /// The look failed (a dropped channel, an error, the timeout): nothing is
+    /// known, and it is tried again.
+    Unknown,
+}
+
 pub trait HelperLocator: Send + Sync + 'static {
     /// The absolute path of the helper on `host`, `None` when none is known to
     /// be installed there.
     fn path<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Option<String>>;
+
+    /// As [`Self::path`], telling "the host has no usable helper" from "the
+    /// look failed". The default reads [`Self::path`] and never says
+    /// [`Located::Unknown`].
+    fn locate<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Located> {
+        Box::pin(async move {
+            match self.path(host).await {
+                Some(path) => Located::Verified(path),
+                None => Located::None,
+            }
+        })
+    }
 
     /// Forgets what is kept of `host`, so the next [`Self::path`] looks at the
     /// host again: an install put a helper there, and "none" must not outlive it.

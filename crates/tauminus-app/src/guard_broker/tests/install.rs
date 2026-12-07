@@ -1566,3 +1566,35 @@ async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_lau
         Unavailable::CheckFailed
     );
 }
+
+/// The locator's look failed (an exec timeout, a refused channel) over a
+/// trusted helper file: nothing is known, so status and the expected helper say
+/// it could not be checked and nothing parks. The next look that works decides.
+#[tokio::test]
+async fn a_failed_locator_look_over_a_trusted_file_is_unchecked_and_never_check_failed() {
+    let rig = rig();
+    assert!(install(&rig).await.installed());
+    *rig.locator.failing.lock().unwrap() = 2;
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::Unchecked);
+    assert!(
+        offer.is_none(),
+        "an install is offered over a look that failed"
+    );
+    assert_eq!(
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::Unchecked
+    );
+    // The locator answers again: it verified the file.
+    *rig.locator.path.lock().unwrap() = Some(helper_path());
+    assert!(rig.installer.expected(&host()).await.is_ok());
+    // It answers that the file does not run: that is a verdict.
+    *rig.locator.path.lock().unwrap() = None;
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::CheckFailed);
+    assert!(offer.is_some());
+}

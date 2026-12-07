@@ -65,8 +65,8 @@ use super::ports::{
 };
 use crate::host_install::InstallGuard;
 use crate::ports::{
-    BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator, ProjectFs,
-    ProjectStage, PublishTarget,
+    BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator, Located,
+    ProjectFs, ProjectStage, PublishTarget,
 };
 
 /// The mode of the helper file.
@@ -877,10 +877,16 @@ impl HelperInstaller {
     /// and path it was observed with.
     async fn diagnose(&self, seen: &Seen) -> Result<String, (Unavailable, bool)> {
         let plan = &seen.plan;
-        if let Some(path) = self.locator.path(&HostRef::Saved(plan.host.clone())).await
-            && path == plan.path
+        match self
+            .locator
+            .locate(&HostRef::Saved(plan.host.clone()))
+            .await
         {
-            return Ok(path);
+            Located::Verified(path) if path == plan.path => return Ok(path),
+            // The locator's look failed: a trusted file there says nothing about
+            // whether it runs, so it is tried again and never parked.
+            Located::Unknown => return Err((Unavailable::Unchecked, false)),
+            Located::Verified(_) | Located::None => {}
         }
         let (why, update) = match self.why_not(seen).await {
             Look::Shown(why) => return Err((why, false)),

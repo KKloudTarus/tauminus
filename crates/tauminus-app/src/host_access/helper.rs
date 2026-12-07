@@ -35,7 +35,9 @@
 //! modification time, and a difference forgets the verdict and asks again. A
 //! journal open looks at once, right before it runs the file. "None" is asked
 //! again after a wait that grows ([`NO_HELPER_TTL`] doubling), since an install
-//! may have happened. One probe runs per host at a time, bounded by
+//! may have happened. A probe that could not finish (an SFTP or exec error, or
+//! the timeout) says nothing about the host and is not kept: the next ask
+//! probes again. One probe runs per host at a time, bounded by
 //! [`PROBE_TIMEOUT`] and a 1 KiB output cap.
 //!
 //! The trust root is the Unix account of the host: the checks keep other
@@ -66,7 +68,7 @@ use tauminus_domain::agent_launch::is_plain_path;
 
 use crate::ports::{
     AgentEventSource, BoxFuture, EntryKind, EventSourceError, HelperLocator, JournalStream,
-    RemoteMetadata, SshConnection, TerminalEvent, TerminalStream,
+    Located, RemoteMetadata, SshConnection, TerminalEvent, TerminalStream,
 };
 
 /// How long "no usable helper" holds before the host is asked again, the first
@@ -277,25 +279,40 @@ fn folders(home: &str) -> [String; 6] {
 /// Looks at the folders and then the file of the helper under `home` by
 /// lstat, one call each (seven in all), and says what the file is if all are
 /// as they must be. A link, another owner or a group or other write bit anywhere
-/// is no helper.
+/// is no helper. `Err`: a look failed, so nothing is known.
 async fn check_file(
     sftp: &dyn crate::ports::SftpPort,
     home: &str,
     path: &str,
     uid: u32,
-) -> Option<Found> {
+) -> Result<Option<Found>, ()> {
     for folder in folders(home) {
-        let meta = sftp.snapshot_metadata(&folder).await.ok()??;
+        let Some(meta) = sftp.snapshot_metadata(&folder).await.map_err(drop)? else {
+            return Ok(None);
+        };
         if !trusted_dir(&meta, uid) {
-            return None;
+            return Ok(None);
         }
     }
-    let meta = sftp.snapshot_metadata(path).await.ok()??;
-    Some(Found {
+    let Some(meta) = sftp.snapshot_metadata(path).await.map_err(drop)? else {
+        return Ok(None);
+    };
+    Ok(trusted(&meta, uid).map(|found| Found {
         home: home.to_owned(),
         path: path.to_owned(),
-        ..trusted(&meta, uid)?
-    })
+        ..found
+    }))
+}
+
+/// What one look for the helper of a host found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Probe {
+    /// A helper in its place that runs and says this app's version.
+    Found(Found),
+    /// The host answered and has no helper this app can use.
+    None,
+    /// A step of the look failed or ran out of time: nothing is known.
+    Failed,
 }
 
 /// The line `tauminus-guard version` prints, as this app expects it.
@@ -308,46 +325,74 @@ impl SshHosts {
     /// for this connection and epoch or from one probe. At most one probe runs
     /// for a host at a time: a second caller waits and reads its verdict.
     async fn verified_helper(&self, link: &AgentLink) -> Option<Found> {
+        match self.look_for_helper(link).await {
+            Probe::Found(found) => Some(found),
+            Probe::None | Probe::Failed => None,
+        }
+    }
+
+    /// As [`Self::verified_helper`], telling a host that has no usable helper
+    /// from a look that failed. Only a verdict the host gave is kept.
+    async fn look_for_helper(&self, link: &AgentLink) -> Probe {
         let epoch = *link.mode.borrow();
         let gate = self.helpers.gate(&link.host);
         let _one_probe = gate.lock().await;
         match self.helpers.current(&link.host, &link.connection, epoch) {
-            Lookup::Fresh(Known(known)) => return known,
+            Lookup::Fresh(Known(Some(found))) => return Probe::Found(found),
+            Lookup::Fresh(Known(None)) => return Probe::None,
             // A helper trusted for [`RECHECK_AFTER`]: its folders and file are
             // looked at again, and a difference forgets it and asks again.
             Lookup::Recheck(found) => {
                 if self.still_the_same(link, &found).await {
                     self.helpers.touch(&link.host);
-                    return Some(found);
+                    return Probe::Found(found);
                 }
             }
             Lookup::Miss => {}
         }
-        let found = tokio::time::timeout(PROBE_TIMEOUT, self.probe_helper(link))
+        let probe = tokio::time::timeout(PROBE_TIMEOUT, self.probe_helper(link))
             .await
-            .unwrap_or(None);
+            .unwrap_or(Probe::Failed);
+        let found = match &probe {
+            Probe::Found(found) => Some(found.clone()),
+            Probe::None => None,
+            Probe::Failed => return Probe::Failed,
+        };
         self.helpers
-            .store(&link.host, &link.connection, epoch, found.clone());
-        found
+            .store(&link.host, &link.connection, epoch, found);
+        probe
     }
 
     /// Looks for the helper in the one place the ADR names and checks it. Reads
-    /// the host and runs only `<path> version`. A failure of any step is no
-    /// helper.
-    async fn probe_helper(&self, link: &AgentLink) -> Option<Found> {
+    /// the host and runs only `<path> version`. A file that is not a trusted
+    /// helper, or a run that exits with another status or line, is no helper;
+    /// a step that fails is [`Probe::Failed`].
+    async fn probe_helper(&self, link: &AgentLink) -> Probe {
         let channels = self.exec_channels(&link.host, &link.connection);
-        let (sftp, env) = snapshot_env(&channels, &link.connection).await.ok()?;
+        let Ok((sftp, env)) = snapshot_env(&channels, &link.connection).await else {
+            return Probe::Failed;
+        };
         // The home folder as the server's own `realpath` gives it, which is also
         // how an install found the path to put the helper at (ADR 0045), and not
         // what `$HOME` says: a link in it is resolved, so the path names a real
         // folder of the account. `$HOME` is used for the uid only.
-        let home = sftp.canonicalize(".").await.ok()?;
-        let path = helper_path(&home)?;
-        let found = check_file(sftp.as_ref(), &home, &path, env.uid).await?;
+        let Ok(home) = sftp.canonicalize(".").await else {
+            return Probe::Failed;
+        };
+        let Some(path) = helper_path(&home) else {
+            return Probe::None;
+        };
+        let found = match check_file(sftp.as_ref(), &home, &path, env.uid).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Probe::None,
+            Err(()) => return Probe::Failed,
+        };
         let request =
             ExecRequest::new(vec![path, "version".into()]).limited(VERSION_OUTPUT, PROBE_TIMEOUT);
-        let command = super::remote_command(&request).ok()?;
-        let output = run_exec_command(
+        let Ok(command) = super::remote_command(&request) else {
+            return Probe::None;
+        };
+        let Ok(output) = run_exec_command(
             &channels,
             OpenClass::Regular,
             &link.connection,
@@ -357,11 +402,17 @@ impl SshHosts {
             None,
         )
         .await
-        .ok()?;
-        (output.code == Some(0)
+        else {
+            return Probe::Failed;
+        };
+        if output.code == Some(0)
             && !output.truncated
-            && output.stdout == expected_version_line().as_bytes())
-        .then_some(found)
+            && output.stdout == expected_version_line().as_bytes()
+        {
+            Probe::Found(found)
+        } else {
+            Probe::None
+        }
     }
 
     /// Whether a file stands where the helper belongs, by one `lstat` over SFTP,
@@ -396,8 +447,10 @@ impl SshHosts {
             let sftp = super::open_sftp(&channels.opens, OpenClass::Regular, &link.connection)
                 .await
                 .ok()?;
-            let now = check_file(sftp.as_ref(), &found.home, &found.path, found.uid).await?;
-            Some(now == *found)
+            let now = check_file(sftp.as_ref(), &found.home, &found.path, found.uid)
+                .await
+                .ok()?;
+            Some(now.as_ref() == Some(found))
         };
         let same = tokio::time::timeout(PROBE_TIMEOUT, same)
             .await
@@ -675,15 +728,19 @@ impl crate::guard_broker::BrokerTransport for SshBroker {
                 .agent_link(&at)
                 .await
                 .map_err(|_| OpenError::NoLink)?;
-            let Some(found) = self.hosts.verified_helper(&link).await else {
-                // No verified helper says nothing about why: a probe that failed
-                // is tried again, and only a host that has no file is parked as
-                // having no helper.
-                return Err(match self.hosts.helper_presence(&link).await {
-                    Presence::Absent => OpenError::NoHelper,
-                    Presence::Present => OpenError::Unusable,
-                    Presence::Unknown => OpenError::Failed("the helper could not be checked"),
-                });
+            let found = match self.hosts.look_for_helper(&link).await {
+                Probe::Found(found) => found,
+                // A probe that failed is tried again.
+                Probe::Failed => return Err(OpenError::Failed("the helper could not be checked")),
+                // The host said it has no usable helper: only a host that has no
+                // file is parked as having none.
+                Probe::None => {
+                    return Err(match self.hosts.helper_presence(&link).await {
+                        Presence::Absent => OpenError::NoHelper,
+                        Presence::Present => OpenError::Unusable,
+                        Presence::Unknown => OpenError::Failed("the helper could not be checked"),
+                    });
+                }
             };
             // The file is looked at again right before it is run.
             if !self.hosts.still_the_same(&link, &found).await {
@@ -747,6 +804,19 @@ impl HelperLocator for SshHosts {
         Box::pin(async move {
             let link = self.agent_link(host).await.ok()?;
             self.verified_helper(&link).await.map(|found| found.path)
+        })
+    }
+
+    fn locate<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Located> {
+        Box::pin(async move {
+            let Ok(link) = self.agent_link(host).await else {
+                return Located::Unknown;
+            };
+            match self.look_for_helper(&link).await {
+                Probe::Found(found) => Located::Verified(found.path),
+                Probe::None => Located::None,
+                Probe::Failed => Located::Unknown,
+            }
         })
     }
 

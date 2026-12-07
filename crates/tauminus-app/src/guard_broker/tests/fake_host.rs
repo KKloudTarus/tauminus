@@ -21,7 +21,7 @@ use crate::guard_broker::ports::{
 use crate::host_install::{GuardRead, InstallGuard};
 use crate::ports::{
     BoxFuture, Clock, EntryKind, ExecError, ExecOutput, ExecRequest, FsError, FsStat,
-    HelperLocator, HostExec, ProjectFs, ProjectReadHandle, ProjectStage, PublishTarget,
+    HelperLocator, HostExec, Located, ProjectFs, ProjectReadHandle, ProjectStage, PublishTarget,
     RemoteEntry,
 };
 
@@ -842,6 +842,8 @@ impl HelperSource for Source {
 #[derive(Default)]
 pub(super) struct Locator {
     pub(super) path: Mutex<Option<String>>,
+    /// The next looks fail, as a dropped channel or a timeout does.
+    pub(super) failing: Mutex<usize>,
     pub(super) forgot: Mutex<usize>,
 }
 
@@ -852,6 +854,22 @@ impl HelperLocator for Locator {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+        })
+    }
+
+    fn locate<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Located> {
+        Box::pin(async move {
+            {
+                let mut failing = self.failing.lock().unwrap_or_else(PoisonError::into_inner);
+                if *failing > 0 {
+                    *failing -= 1;
+                    return Located::Unknown;
+                }
+            }
+            match self.path(host).await {
+                Some(path) => Located::Verified(path),
+                None => Located::None,
+            }
         })
     }
 
