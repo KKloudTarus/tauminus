@@ -28,7 +28,8 @@ const SINCE: readonly { label: string; ms: number | null }[] = [
 
 interface HistoryPanelProps {
   client: HistoryClient;
-  host: string;
+  host: string | null;
+  savedHosts?: readonly { id: string }[];
   projects: readonly { id: string; name: string }[];
   currentSession: string | null;
   /** Types the command into the focused terminal, without running it. */
@@ -49,6 +50,7 @@ type Results =
 export function HistoryPanel({
   client,
   host,
+  savedHosts,
   projects,
   currentSession,
   onInsert,
@@ -66,6 +68,10 @@ export function HistoryPanel({
   const [since, setSince] = useState(0);
   const [exit, setExit] = useState<ExitFilterSpec>("any");
   const [generation, setGeneration] = useState(0);
+  const [archive, setArchive] = useState<{ id: string; label: string }>();
+  const [clearState, setClearState] = useState<"idle" | "confirm" | "deleting">("idle");
+  const [clearError, setClearError] = useState("");
+  const searchHost = archive?.id ?? host;
   // A search per pause in typing, not per keystroke.
   const [deferredText, setDeferredText] = useState("");
   useEffect(() => {
@@ -83,7 +89,7 @@ export function HistoryPanel({
     const window = SINCE[since]?.ms ?? null;
     return {
       text: deferredText,
-      host,
+      host: searchHost,
       project: project || null,
       session: session || null,
       fromMs: window === null ? null : now() - window,
@@ -92,7 +98,7 @@ export function HistoryPanel({
       limit: PAGE,
       generation,
     };
-  }, [deferredText, host, project, session, since, exit, generation, now]);
+  }, [deferredText, searchHost, project, session, since, exit, generation, now]);
 
   const [response, setResponse] = useState<{ query: typeof query; results: Results }>();
   const results: Results = response?.query === query ? response.results : { kind: "loading" };
@@ -121,12 +127,88 @@ export function HistoryPanel({
   }, [client, query]);
 
   const retry = () => setGeneration((g) => g + 1);
+  const removedHosts = new Map<string, string>();
+  if (archive) removedHosts.set(archive.id, archive.label);
+  if (host === null && results.kind === "ready" && savedHosts) {
+    for (const hit of results.hits) {
+      if (hit.host && !savedHosts.some((item) => item.id === hit.host))
+        removedHosts.set(hit.host, hit.label);
+    }
+  }
+  const clearArchive = async () => {
+    if (!archive || clearState !== "confirm") return;
+    setClearState("deleting");
+    try {
+      await client.clear(archive.id);
+      setArchive(undefined);
+      retry();
+    } catch (failure) {
+      setClearError(messageOf(failure));
+    } finally {
+      setClearState("idle");
+    }
+  };
 
   return (
     <section role="tabpanel" aria-labelledby={titleId} className="flex min-h-0 flex-col">
       <h2 id={titleId} className="mb-3 font-semibold">
         Command history
       </h2>
+      {removedHosts.size > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <label>
+            Saved history from removed hosts{" "}
+            <select
+              className={FIELD}
+              value={archive?.id ?? ""}
+              disabled={clearState === "deleting"}
+              onChange={(event) => {
+                const id = event.target.value;
+                setArchive(id ? { id, label: removedHosts.get(id)! } : undefined);
+                setClearState("idle");
+                setClearError("");
+              }}
+            >
+              <option value="">All hosts</option>
+              {Array.from(removedHosts, ([id, label]) => (
+                <option key={id} value={id}>
+                  {label} ({id})
+                </option>
+              ))}
+            </select>
+          </label>
+          {archive && clearState === "idle" && (
+            <button type="button" className="btn btn-xs" onClick={() => setClearState("confirm")}>
+              Delete history for {archive.label}
+            </button>
+          )}
+          {archive && clearState !== "idle" && (
+            <div>
+              <p>
+                Delete all command history for {archive.label} ({archive.id}), including commands
+                outside these filters?
+              </p>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={clearState === "deleting"}
+                onClick={() => setClearState("idle")}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={clearState === "deleting"}
+                onClick={() => void clearArchive()}
+              >
+                Confirm delete history
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {clearError && <p role="alert">{clearError}</p>}
       <div className="mb-3 flex flex-wrap gap-2">
         <input
           ref={searchRef}

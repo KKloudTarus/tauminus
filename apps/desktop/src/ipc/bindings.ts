@@ -508,8 +508,8 @@ export const commands = {
 	id: string,
 	title: string,
 	host: string | null,
-		project: string | null,
-		session: string | null,
+	project: string | null,
+	session: string | null,
 	/**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
 	startedMs: number | null,
 	durationMs: number | null,

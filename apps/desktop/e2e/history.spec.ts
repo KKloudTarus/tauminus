@@ -182,7 +182,7 @@ test("deletion names every scope and removes only the confirmed tab", async ({ p
 test("switching command history off preserves earlier entries", async ({ page }) => {
   await createVault(page);
   await run(page, "echo before-disabled");
-  await run(page, "echo next");
+  await run(page, "echo pending-when-disabled");
   const form = settings(page);
   await form.openWithShortcut();
   await form.group("History & recordings");
@@ -191,7 +191,41 @@ test("switching command history off preserves earlier entries", async ({ page })
   await expect(toggle).not.toBeChecked();
   await page.keyboard.press("Escape");
   await run(page, "echo while-disabled");
-  await run(page, "echo after-disabled");
+  await form.openWithShortcut();
+  await form.group("History & recordings");
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await page.keyboard.press("Escape");
+  await run(page, "echo first-after-enable");
+  await run(page, "echo next-after-enable");
   const dialog = await openHistoryWith(page, "before-disabled");
-  await expect(dialog.getByRole("list", { name: "Commands" })).not.toContainText("while-disabled");
+  await dialog.getByLabel("Search commands and output").fill("while-disabled");
+  await expect(dialog.getByText("No commands match.")).toBeVisible();
+  await dialog.getByLabel("Search commands and output").fill("pending-when-disabled");
+  await expect(dialog.getByText("No commands match.")).toBeVisible();
+  await dialog.getByLabel("Search commands and output").fill("first-after-enable");
+  await expect(dialog.getByRole("list", { name: "Commands" })).toContainText("first-after-enable");
+});
+
+test("This tab deletes exited-session history and preserves a sibling tab", async ({ page }) => {
+  await createVault(page);
+  await run(page, "echo sibling-survives");
+  await run(page, "echo next");
+  await page.keyboard.press("Control+Shift+T");
+  await expect(frame(page).tabs).toHaveCount(2);
+  await run(page, "exit 17");
+  const form = settings(page);
+  await form.openWithShortcut();
+  await form.group("History & recordings");
+  const section = form.dialog.getByRole("region", { name: "History storage" });
+  await section
+    .getByRole("button", { name: "Delete history and recordings" })
+    .click({ timeout: 5000 });
+  await section.getByRole("button", { name: /Delete for This tab/ }).click();
+  await expect(section.getByRole("status")).toContainText("Deleted 1 command");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+Tab");
+  const dialog = await openHistoryWith(page, "sibling-survives");
+  await dialog.getByLabel("Search commands and output").fill("exit 17");
+  await expect(dialog.getByText("No commands match.")).toBeVisible();
 });

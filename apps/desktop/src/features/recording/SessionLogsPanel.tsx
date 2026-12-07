@@ -9,6 +9,8 @@ import { Player, clock } from "./Player.tsx";
 interface Props {
   client: RecordingsClient;
   host: string | null;
+  allHosts?: boolean;
+  hosts?: readonly { id: string; label: string }[];
   locked?: boolean;
   projects?: readonly { id: string; name: string }[];
   onUnlock: (retry: () => void) => void;
@@ -16,10 +18,10 @@ interface Props {
 
 /** A host change retires pending loads, downloads, and the open player together. */
 export function SessionLogsPanel(props: Props) {
-  return <Logs key={JSON.stringify(props.host)} {...props} />;
+  return <Logs key={JSON.stringify([props.host, props.allHosts])} {...props} />;
 }
 
-function Logs({ client, host, onUnlock, locked, projects }: Props) {
+function Logs({ client, host, allHosts, hosts, onUnlock, locked, projects }: Props) {
   const [records, setRecords] = useState<RecordingView[]>();
   const [project, setProject] = useState("");
   const [session, setSession] = useState("");
@@ -39,12 +41,12 @@ function Logs({ client, host, onUnlock, locked, projects }: Props) {
     void client
       .list()
       .then((all) => {
-        if (alive.current) setRecords(all.filter((item) => item.host === host));
+        if (alive.current) setRecords(allHosts ? all : all.filter((item) => item.host === host));
       })
       .catch((reason: unknown) => {
         if (alive.current) setError(messageOf(reason));
       });
-  }, [client, host]);
+  }, [client, host, allHosts]);
   useEffect(reload, [reload]);
   const download = async (recording: RecordingView) => {
     if (!alive.current) return;
@@ -108,7 +110,10 @@ function Logs({ client, host, onUnlock, locked, projects }: Props) {
         <div className="min-w-0">
           {!records && !error && <output>Loading session logs…</output>}
           {records?.length === 0 && (
-            <p>No recordings yet for this host. Start recording from the terminal tab menu.</p>
+            <p>
+              No recordings yet{allHosts ? "" : " for this host"}. Start recording from the terminal
+              tab menu.
+            </p>
           )}
           {!!records?.length && (
             <>
@@ -157,6 +162,14 @@ function Logs({ client, host, onUnlock, locked, projects }: Props) {
                   <li key={r.id} className="flex flex-wrap items-center gap-2 py-2">
                     <div className="min-w-0 flex-1">
                       <strong>{r.title}</strong>
+                      {allHosts && (
+                        <span className="ml-2 text-xs text-muted">
+                          {r.host === null
+                            ? "This computer"
+                            : (hosts?.find((h) => h.id === r.host)?.label ??
+                              `Removed host (${r.host})`)}
+                        </span>
+                      )}
                       <p className="break-words text-xs text-muted">
                         {new Date(r.startedMs ?? 0).toLocaleString()} ·{" "}
                         {clock((r.durationMs ?? 0) / 1000)}

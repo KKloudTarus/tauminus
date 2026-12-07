@@ -604,7 +604,7 @@ export class TerminalController {
       /** The prod guard for the saved host behind this terminal. */
       guard?: GuardSource;
       /** Where the commands this terminal runs are recorded. */
-      beginRecord?: () => (entry: RecordedCommand) => void;
+      beginRecord?: () => ((entry: RecordedCommand) => void) | undefined;
       /** The highlight rules for this pane's host, or the defaults. */
       highlights?: HighlightSource;
       /** The trigger rules for this pane's host, and what to do when one fires. */
@@ -2441,6 +2441,10 @@ export class TerminalController {
         })
         .catch(() => {});
     }, OFFER_MS);
+  }
+
+  discardPendingHistory(): void {
+    this.#recorder?.discard();
   }
 
   /** The recording of this pane in progress, if any. For `useSyncExternalStore`. */

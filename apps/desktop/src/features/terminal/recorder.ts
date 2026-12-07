@@ -24,7 +24,7 @@ export interface RecorderHost {
   /** Marks the cursor's row. */
   mark(): Marker | undefined;
   /** Captures the destination before a session can exit or a pane can be removed. */
-  beginRecord(): (entry: RecordedCommand) => void;
+  beginRecord(): ((entry: RecordedCommand) => void) | undefined;
   now(): number;
 }
 
@@ -234,6 +234,11 @@ export class CommandRecorder {
 
   dispose(): void {
     this.#disposed = true;
+    this.discard();
+  }
+
+  /** Forget unsubmitted input and pending output as soon as capture is disabled. */
+  discard(): void {
     this.#forget();
     this.#drop(this.#running);
     this.#running = undefined;
@@ -388,8 +393,10 @@ export class CommandRecorder {
   }
 
   #start(command: string, screen: Screen): void {
+    const record = this.#host.beginRecord();
+    if (!record) return;
     this.#running = {
-      record: this.#host.beginRecord(),
+      record,
       command,
       marker: this.#host.mark(),
       rowsAfter: lineEnd(screen) - (screen.baseY + screen.cursorY),

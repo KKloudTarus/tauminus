@@ -4,7 +4,6 @@
 import { useEffect, useState } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
-import { paneIds } from "@/features/workspace/layout.ts";
 
 type Scope = "tab" | "host" | "all";
 const labels = { tab: "This tab", host: "This host", all: "Everything on this computer" } as const;
@@ -24,7 +23,7 @@ export function HistoryStorage({
     const label =
       shell.hosts.getSnapshot().view.hosts.find((item) => item.id === host)?.label ??
       "This computer";
-    const sessions = tab ? paneIds(tab.root).map((id) => shell.historySession(id)) : [];
+    const sessions = tab ? shell.historySessionsForTab(tab) : Promise.resolve([]);
     return {
       host,
       label,
@@ -48,9 +47,9 @@ export function HistoryStorage({
         if (current) setMessage(messageOf(reason));
       },
     );
-    void Promise.all(origin.sessions).then(
+    void origin.sessions.then(
       (ids) => {
-        if (current) setSessionIds([...new Set(ids.filter((id): id is string => id !== null))]);
+        if (current) setSessionIds(ids);
       },
       (reason: unknown) => {
         if (current) setMessage(messageOf(reason));

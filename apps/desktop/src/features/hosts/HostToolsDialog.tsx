@@ -221,6 +221,7 @@ export function HostToolsDialog({
       : undefined,
   );
   const [target, setTarget] = useState(initialHost ?? "");
+  const [allRecords, setAllRecords] = useState(false);
   const [paletteSnippet, setPaletteSnippet] = useState(initialSnippet);
   const selected = useRef(target);
   const [dirty, setDirty] = useState(false);
@@ -346,6 +347,7 @@ export function HostToolsDialog({
     if (editor.current(started)) finishEditing();
   };
   const changeTarget = (id: string) => {
+    setAllRecords(false);
     if (id !== selected.current) setPaletteSnippet(undefined);
     selected.current = id;
     setTarget(id);
@@ -812,14 +814,28 @@ export function HostToolsDialog({
                       </button>
                     ))}
                   </div>
+                  {(terminalTab === "Session logs" || terminalTab === "History") && (
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={allRecords}
+                        onChange={(event) => setAllRecords(event.target.checked)}
+                      />
+                      Include all hosts, including removed hosts
+                    </label>
+                  )}
                   {terminalTab === "Session logs" &&
-                    (shell.recordings && !missing ? (
+                    (shell.recordings ? (
                       <SessionLogsPanel
-                        key={JSON.stringify([target, vault.status?.unlocked])}
+                        key={JSON.stringify([target, allRecords, vault.status?.unlocked])}
                         client={shell.recordings}
                         host={target || null}
+                        allHosts={allRecords}
+                        hosts={view.hosts}
                         locked={vault.status?.unlocked === false}
-                        projects={projects.filter((project) => project.host === (target || null))}
+                        projects={projects.filter(
+                          (project) => allRecords || project.host === (target || null),
+                        )}
                         onUnlock={() =>
                           shell.unlockVaultThen(() =>
                             shell.openTerminalTools("Session logs", target || null),
@@ -830,13 +846,14 @@ export function HostToolsDialog({
                       <p>Session logs unavailable for this target.</p>
                     ))}
                   {terminalTab === "History" &&
-                    (shell.history && !missing ? (
+                    (shell.history ? (
                       <HistoryPanel
-                        key={JSON.stringify([target, vault.status?.unlocked])}
+                        key={JSON.stringify([target, allRecords, vault.status?.unlocked])}
                         client={shell.history}
-                        host={target}
+                        host={allRecords ? null : target}
+                        savedHosts={view.hosts}
                         projects={projects
-                          .filter((project) => project.host === (target || null))
+                          .filter((project) => allRecords || project.host === (target || null))
                           .map((project) => ({ id: project.id, name: project.name }))}
                         currentSession={historySession}
                         onUnlock={() =>

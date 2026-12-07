@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { inheritedConnection } from "@/features/hosts/host-edit.ts";
 import type { GuardRequest } from "@/features/terminal/command-guard.ts";
 import { AutomaticInput, type SendReport } from "@/features/terminal/auto-input.ts";
 import { filePagerCommand } from "./file-pager.ts";
@@ -901,10 +902,25 @@ export class AppShell {
     void this.migration?.load();
     this.tabNames = new TabNames(this.workspace);
     this.workspace.subscribe(() => this.#syncWatched());
+    const discardDisabled = () =>
+      this.workspace.forEachTerminal((pane) => {
+        if (!this.#mayRecordHistory(savedHostId(pane.spec))) pane.discardPendingHistory();
+      });
+    const stopApp = this.settings.onAppChange(discardDisabled);
+    const stopHosts = this.hosts.subscribe(discardDisabled);
+    this.#stopHistoryPolicy = () => {
+      stopApp();
+      stopHosts();
+    };
+
     // A closed pane leaves the broadcast. Read from the layout, which
     // changes before the pane is disposed. O(P), P ≤ 64.
     this.workspace.subscribe(() => {
       const open = new Set(this.workspace.getSnapshot().tabs.flatMap((t) => paneIds(t.root)));
+      const allTabs = this.workspace.getSharedSnapshot().tabs;
+      for (const tabId of this.#tabHistory.keys()) {
+        if (!allTabs.some((tab) => tab.id === tabId)) this.#tabHistory.delete(tabId);
+      }
       this.broadcast.retain(open);
       for (const pane of this.#secret.keys()) if (!open.has(pane)) this.#secret.delete(pane);
     });
@@ -1164,6 +1180,7 @@ export class AppShell {
   readonly #toastsHeld: string[] = [];
   /** The room the panes of the shown tab have, once a tab has been drawn. */
   #workArea: { width: number; height: number } | undefined;
+  readonly #stopHistoryPolicy: () => void;
   #stopScheme: (() => void) | undefined;
   #stopLifecycle: (() => void) | undefined;
   #quitRefreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -4006,6 +4023,7 @@ export class AppShell {
     this.#stopSaving?.();
     clearInterval(this.#recordingWatch);
     this.#stopQuitRefresh();
+    this.#stopHistoryPolicy();
     this.#stopScheme?.();
     this.#stopLifecycle?.();
     for (const unsub of this.#linkUnsubs.values()) unsub();
@@ -4387,21 +4405,62 @@ export class AppShell {
   }
 
   readonly #historyWindow = crypto.randomUUID();
+  readonly #tabHistory = new Map<string, Set<string>>();
+
+  /** Includes sessions whose pane exited or was removed while this tab stayed open. */
+  async historySessionsForTab(tab: Tab): Promise<string[]> {
+    const live = await Promise.all(paneIds(tab.root).map((pane) => this.historySession(pane)));
+    return [
+      ...new Set([
+        ...(this.#tabHistory.get(tab.id) ?? []),
+        ...live.filter((key): key is string => key !== null),
+      ]),
+    ];
+  }
+
+  #mayRecordHistory(host: string | undefined): boolean {
+    if (!this.settings.recordHistory) return false;
+    if (host === undefined) return true;
+    const { status, view, pendingDeletes } = this.hosts.getSnapshot();
+    const saved = view.hosts.find((candidate) => candidate.id === host);
+    return (
+      status === "ready" &&
+      !!saved &&
+      !pendingDeletes.has(host) &&
+      (saved.settings.history ??
+        inheritedConnection(view.groups, saved.group ?? "", []).history?.enabled ??
+        true)
+    );
+  }
 
   /** Scope ordinary PTYs to this app instance and persistent runtimes to their canonical key. */
   async historySession(paneId: PaneId): Promise<string | null> {
+    const tab = this.workspace
+      .getSharedSnapshot()
+      .tabs.find((candidate) => paneIds(candidate.root).includes(paneId));
+    const retained = tab ? (this.#tabHistory.get(tab.id) ?? new Set<string>()) : undefined;
+    if (retained && tab) this.#tabHistory.set(tab.id, retained);
     const runtime = this.runtimeTabs.sessionKeyOf(paneId);
+    let key: string;
     if (runtime !== undefined) {
       const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(runtime));
-      return `runtime-${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+      key = `runtime-${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    } else {
+      const id = this.workspace.terminal(paneId)?.sessionId;
+      if (id === undefined) return null;
+      key = `${this.#historyWindow}-${id}`;
     }
-    const id = this.workspace.terminal(paneId)?.sessionId;
-    return id === undefined ? null : `${this.#historyWindow}-${id}`;
+    retained?.add(key);
+    return key;
   }
 
   /** Records against the pane that ran the command, even when another project has focus. */
-  #recorderFor(paneId: PaneId, spec: SessionSpec | undefined): (entry: RecordedCommand) => void {
-    const host = savedHostId(spec) ?? null;
+  #recorderFor(
+    paneId: PaneId,
+    spec: SessionSpec | undefined,
+  ): ((entry: RecordedCommand) => void) | undefined {
+    const host = savedHostId(spec);
+    if (!this.#mayRecordHistory(host)) return undefined;
     const label =
       spec?.kind === "host" ||
       spec?.kind === "telnet" ||
@@ -4417,16 +4476,18 @@ export class AppShell {
     return (entry) => {
       sessionKey
         .then((session) =>
-          this.#history?.record({
-            host,
-            project,
-            session,
-            label,
-            command: entry.command,
-            output: entry.output,
-            exit: entry.exit,
-            started: Math.floor(entry.startedMs / 1000),
-          }),
+          !this.#mayRecordHistory(host)
+            ? undefined
+            : this.#history?.record({
+                host: host ?? null,
+                project,
+                session,
+                label,
+                command: entry.command,
+                output: entry.output,
+                exit: entry.exit,
+                started: Math.floor(entry.startedMs / 1000),
+              }),
         )
         .catch((error: unknown) => console.warn("history record failed", error));
     };
