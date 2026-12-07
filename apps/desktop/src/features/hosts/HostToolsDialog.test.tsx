@@ -34,9 +34,11 @@ afterEach(() => {
 });
 
 const snippet = (id: string): SnippetView => ({
+  startup_ref: id,
   id,
   name: id,
   folder: null,
+  description: "",
   body: "true",
   variables: [],
 });
