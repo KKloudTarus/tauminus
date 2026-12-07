@@ -682,9 +682,11 @@ async fn a_description_raises_the_snippet_wire_version_and_reaches_the_other_dev
     let target = Folder::new(root.join("target"));
     let key = join(&target, "correct horse").unwrap();
     let newest = || {
+        let (published, _) = a.remote.inner.load().unwrap();
+        let name = object_name(&published.device, published.seq);
         objects(&target, &key)
             .into_iter()
-            .max_by_key(|(_, p)| p["seq"].as_u64())
+            .find(|(n, _)| *n == name)
             .unwrap()
             .1
     };
@@ -707,6 +709,39 @@ async fn a_description_raises_the_snippet_wire_version_and_reaches_the_other_dev
     assert_eq!(
         b.snippets.snapshot().await.get(&id).unwrap().description(),
         "Show working directory"
+    );
+    // B retains the described version while A clears it and adds a host.
+    a.snippets
+        .edit(|lib| lib.put(snippet("s1", "pwd")))
+        .await
+        .unwrap();
+    a.hosts
+        .edit(|hosts| hosts.put_host(new_host("extra", "Extra", "extra.example")))
+        .await
+        .unwrap();
+    a.sync().await;
+    let cleared = newest();
+    assert_eq!(cleared["snippetsVersion"], 1);
+    let doc: Doc = serde_json::from_value(cleared["doc"].clone()).unwrap();
+    assert!(
+        doc.records["snippet:s1"].fields["description"]
+            .value
+            .is_null()
+    );
+    b.snippets
+        .edit(|lib| lib.put(snippet("s2", "date")))
+        .await
+        .unwrap();
+    b.sync().await;
+    assert_eq!(
+        b.snippets.snapshot().await.get(&id).unwrap().description(),
+        ""
+    );
+    assert!(b.host("extra").await.is_some());
+    a.sync().await;
+    assert_eq!(
+        a.snippets.snapshot().await.get(&id).unwrap().description(),
+        ""
     );
     let _ = std::fs::remove_dir_all(root);
 }

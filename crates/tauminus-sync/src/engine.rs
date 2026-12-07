@@ -187,7 +187,10 @@ impl<'a> PayloadOut<'a> {
             snippets_version: if state.doc.records.iter().any(|(key, record)| {
                 key.starts_with("snippet:")
                     && record.alive()
-                    && record.fields.contains_key("description")
+                    && record
+                        .fields
+                        .get("description")
+                        .is_some_and(|cell| !cell.value.is_null())
             }) {
                 interchange::SNIPPETS_VERSION
             } else {
