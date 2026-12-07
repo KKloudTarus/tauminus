@@ -220,6 +220,39 @@ async fn a_server_without_directory_fsetstat_can_still_publish_in_a_protected_pa
     assert_eq!(std::fs::read_dir(dest).unwrap().count(), 1);
 }
 
+// Restart from the original source into a new wrapper with independent directory receipts.
+async fn restart_in_new_folder(sftp: &Sftp, base: &Path, name: &str, original: Option<&[u8]>) {
+    let destination = base.join("Restart");
+    let wrapper = sftp
+        .prepare_sftp_directory(destination.to_str().unwrap(), 0o700, None)
+        .await
+        .unwrap();
+    let nested = sftp
+        .prepare_sftp_directory(
+            &remote_join(&wrapper.work_path, name),
+            0o555,
+            Some(1_700_000_000),
+        )
+        .await
+        .unwrap();
+    if let Some(bytes) = original {
+        std::fs::write(Path::new(&nested.work_path).join("child"), bytes).unwrap();
+    }
+    sftp.publish_sftp_directory(&nested).await.unwrap();
+    sftp.publish_sftp_directory(&wrapper).await.unwrap();
+    let copied = destination.join(name);
+    let stat = std::fs::metadata(&copied).unwrap();
+    assert_eq!((stat.mode() & 0o777, stat.mtime()), (0o555, 1_700_000_000));
+    assert_eq!(
+        std::fs::read_dir(&copied).unwrap().count(),
+        usize::from(original.is_some())
+    );
+    if let Some(bytes) = original {
+        assert_eq!(std::fs::read(copied.join("child")).unwrap(), bytes);
+    }
+    std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[tokio::test]
 async fn retirement_without_a_final_metadata_ack_retains_the_error() {
     let Some(bin) = binary() else { return };
@@ -242,7 +275,15 @@ async fn retirement_without_a_final_metadata_ack_retains_the_error() {
             .contains("retired before its final metadata"),
         "{error}"
     );
-    assert_eq!(std::fs::metadata(dest).unwrap().mode() & 0o777, 0o700);
+    let before = std::fs::metadata(&dest).unwrap();
+    let retry = session(&bin, &f.home, Cut::None).await;
+    restart_in_new_folder(&retry, &f.shared, "copied", None).await;
+    let after = std::fs::metadata(&dest).unwrap();
+    assert_eq!(
+        (after.ino(), after.mode(), after.mtime()),
+        (before.ino(), before.mode(), before.mtime())
+    );
+    assert_eq!(after.mode() & 0o777, 0o700);
 }
 
 #[tokio::test]
@@ -273,6 +314,14 @@ async fn lost_fallback_rename_preserves_verified_metadata_and_keeps_the_uncertai
         error.to_string().contains("did not confirm its rename"),
         "{error}"
     );
+    let retry = session(&bin, &f.home, Cut::NoDirectorySetHandle).await;
+    restart_in_new_folder(&retry, &f.home, "copied", Some(b"contents")).await;
+    let after = std::fs::metadata(&dest).unwrap();
+    assert_eq!(
+        (after.ino(), after.mode(), after.mtime()),
+        (attrs.ino(), attrs.mode(), attrs.mtime())
+    );
+    assert_eq!(std::fs::read(dest.join("child")).unwrap(), b"contents");
     std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 

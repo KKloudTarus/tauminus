@@ -1983,7 +1983,11 @@ pub trait RemoteWrite: Send + Sync + 'static {
 
 /// A newly created directory held by its handle while its children transfer.
 pub trait CopyDirectory: Send + Sync + 'static {
-    fn finish(&self) -> BoxFuture<'_, Result<(), SftpError>>;
+    fn finish(&self, stop: watch::Receiver<()>) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// The original publication target, even after its browsing session closes.
+    fn destination_host(&self) -> Option<&tauminus_domain::HostId> {
+        None
+    }
     /// The unpublished location, when an interrupted copy can be recovered.
     fn unpublished(&self) -> Option<&str> {
         None

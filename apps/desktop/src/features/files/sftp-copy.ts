@@ -118,3 +118,122 @@ export async function copySelection(
     throw error;
   }
 }
+
+export interface CopyRoot {
+  host: string;
+  parent: string;
+  name: string;
+  kind: Picked["kind"];
+}
+export interface CopyGroup {
+  ids: number[];
+  name: "Source" | "Destination";
+  host: string;
+  path: string;
+  roots: CopyRoot[];
+}
+
+// Retain the source paths while this window's queue exists. Browse session
+// handles expire as panes close and are always obtained again on restart.
+const copyGroups = new WeakMap<FilesClient, CopyGroup[]>();
+export function groupsFor(client: FilesClient): CopyGroup[] {
+  return copyGroups.get(client) ?? [];
+}
+export function rememberGroup(client: FilesClient, group: CopyGroup, listed: ReadonlySet<number>) {
+  const groups = groupsFor(client).filter((g) => g.ids.some((id) => listed.has(id)));
+  const next = [...groups, group];
+  copyGroups.set(client, next);
+  return next;
+}
+
+/** Restart into a newly created directory. No entry in the uncertain tree is opened for writing. */
+export async function restartGroup(
+  client: FilesClient,
+  group: CopyGroup,
+  folder: string,
+  destination: Location,
+  sourceFor: (host: string) => Location | undefined,
+  ids: number[],
+  created: () => void,
+) {
+  if (!folder.trim() || folder === "." || folder === ".." || /[/\\\0]/u.test(folder))
+    throw new Error("Choose a new folder name, without path separators.");
+  if (group.host !== destination.host)
+    throw new Error("Reconnect the original destination host before restarting.");
+  const path = joinPath(group.path, folder);
+  if (group.roots.some((root) => canonical(joinPath(group.path, root.name)) === canonical(path)))
+    throw new Error("Use a folder name different from the original destination.");
+  const entries: { source: Location; entry: Picked }[] = [];
+  const listings = new Map<string, Map<string, Picked>>();
+  async function original(source: Location, name: string) {
+    if (!source.host) return client.localEntry(joinPath(source.path, name));
+    const key = JSON.stringify([source.host, source.path]);
+    let listing = listings.get(key);
+    if (!listing) {
+      listing = new Map((await listAt(client, source)).entries.map((entry) => [entry.name, entry]));
+      listings.set(key, listing);
+    }
+    return listing.get(name);
+  }
+  for (const root of group.roots) {
+    const live = sourceFor(root.host);
+    if (!live) throw new Error("Reconnect the original source host before restarting.");
+    const source = { ...live, path: root.parent };
+    const from = joinPath(root.parent, root.name);
+    if (
+      root.host === destination.host &&
+      root.kind === "dir" &&
+      (canonical(path) === canonical(from) || canonical(path).startsWith(canonical(from) + "/"))
+    )
+      throw new Error("Choose a destination outside the source.");
+    // oxlint-disable-next-line no-await-in-loop -- verify each location before creating the new target
+    const entry = await original(source, root.name);
+    if (!entry || entry.name !== root.name || entry.kind !== root.kind)
+      throw new Error("The original source changed: " + from);
+    entries.push({ source, entry });
+  }
+  const mkdir = {
+    kind: "transferMkdir" as const,
+    parent: group.path,
+    name: folder,
+    local_source: false,
+    mode: 0o700,
+    modified: null,
+  };
+  const receipt = destination.host
+    ? await client.change(handle(destination), mkdir)
+    : await client.localChange(mkdir);
+  if (
+    !receipt ||
+    typeof receipt !== "object" ||
+    !receipt.workPath ||
+    canonical(receipt.workPath) === canonical(path)
+  ) {
+    if (typeof receipt === "number") await client.cancelGroup([receipt]);
+    else if (receipt && typeof receipt === "object") await client.cancelGroup([receipt.id]);
+    throw new Error(
+      "The destination did not provide a private staging directory for this restart.",
+    );
+  }
+  const { id: wrapper, workPath: work } = receipt;
+  ids.push(wrapper);
+  created();
+  try {
+    for (const { source, entry } of entries) {
+      // oxlint-disable-next-line no-await-in-loop -- queue the original roots in order before sealing the new wrapper
+      await copySelection(
+        client,
+        source,
+        { ...destination, path: work },
+        [entry],
+        false,
+        ids,
+        created,
+      );
+    }
+    await client.localChange({ kind: "sealDirectory", id: wrapper, children: ids.slice(1) });
+  } catch (error) {
+    if (ids.length) await client.cancelGroup(ids);
+    throw error;
+  }
+}

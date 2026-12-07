@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { fakeFiles } from "@/ipc/fake-files.ts";
-import { copySelection } from "./sftp-copy.ts";
+import { copySelection, restartGroup, type CopyGroup } from "./sftp-copy.ts";
 
 describe("copySelection", () => {
   it("enqueues two files and all the files in a folder in a single group", async () => {
@@ -199,4 +199,43 @@ it("seals inner and empty folders before their parent and preserves file retries
     (await client.list(session, "/home/ops/photos")).entries.find((row) => row.name === "empty")
       ?.mode,
   ).toBe(0o500);
+});
+
+it("refuses reuse of a destination folder and never copies into an unverified staging path", async () => {
+  const client = fakeFiles();
+  const session = (await client.open("db", () => Promise.resolve({ kind: "cancel" }))).id;
+  const source = { host: "", path: "/home/me" };
+  const destination = { host: "db", session, path: "/home/ops" };
+  const group: CopyGroup = {
+    host: "db",
+    name: "Destination",
+    path: destination.path,
+    ids: [1],
+    roots: [{ host: "", parent: source.path, name: "notes.txt", kind: "file" }],
+  };
+  const upload = vi.spyOn(client, "upload");
+  await expect(
+    restartGroup(
+      client,
+      group,
+      "deploy",
+      destination,
+      () => source,
+      [],
+      () => {},
+    ),
+  ).rejects.toThrow("exists");
+  vi.spyOn(client, "change").mockResolvedValueOnce(undefined);
+  await expect(
+    restartGroup(
+      client,
+      group,
+      "another",
+      destination,
+      () => source,
+      [],
+      () => {},
+    ),
+  ).rejects.toThrow("private staging");
+  expect(upload).not.toHaveBeenCalled();
 });

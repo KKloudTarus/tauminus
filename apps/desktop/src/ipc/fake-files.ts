@@ -94,7 +94,7 @@ export interface FakeFilesOptions {
 /** A transfer the fake runs: its view and what it needs to land the file. */
 interface Job {
   view: TransferView;
-  directory?: { mode: number; modified: number; children?: number[] };
+  directory?: { mode: number; modified: number; children?: number[]; publishAs?: string };
   source: Node;
   to: Tree;
   target: string;
@@ -183,7 +183,20 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
 
   const advance = (job: Job) => {
     if (job.directory) {
-      job.to.set(job.target, {
+      const final = job.directory.publishAs ?? job.target;
+      if (job.directory.publishAs) {
+        if (job.to.has(final)) {
+          set(job, { status: { kind: "failed", reason: final + " already exists" } });
+          return;
+        }
+        for (const [path, node] of job.to) {
+          if (path === job.target || path.startsWith(job.target + "/")) {
+            job.to.delete(path);
+            job.to.set(final + path.slice(job.target.length), node);
+          }
+        }
+      }
+      job.to.set(final, {
         ...DIR,
         mode: job.directory.mode,
         modified: job.directory.modified,
@@ -337,10 +350,25 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     return true;
   };
 
-  const change = (c: ChangeSpec, nodes = remote, session = 0): number | void => {
+  const change = (
+    c: ChangeSpec,
+    nodes = remote,
+    session = 0,
+  ): number | void | { id: number; workPath: string } => {
     switch (c.kind) {
       case "transferMkdir": {
         const path = join(c.parent, c.name);
+        if (c.mode === 0o700 && c.modified === null) {
+          if (nodes.has(path)) throw new Error(path + " already exists");
+          const workPath = join(c.parent, ".tauminus-copy-" + crypto.randomUUID());
+          nodes.set(workPath, { ...DIR, mode: 0o700 });
+          const id = start(session, "copy", nodes, workPath, nodes, c.parent, true, {
+            mode: 0o700,
+            modified: 0,
+            publishAs: path,
+          });
+          return { id, workPath };
+        }
         change({ kind: "mkdir", path }, nodes);
         nodes.set(path, { ...DIR, mode: 0o700 });
         const mode = c.mode === null ? 0o700 : c.mode & 0o777;

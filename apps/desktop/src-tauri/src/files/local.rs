@@ -154,8 +154,12 @@ impl tauminus_app::ports::CopyDirectory for LocalDirectory {
     }
     fn finish(
         &self,
+        stop: tokio::sync::watch::Receiver<()>,
     ) -> tauminus_app::ports::BoxFuture<'_, Result<(), tauminus_app::ports::SftpError>> {
-        Box::pin(async {
+        Box::pin(async move {
+            if stop.has_changed().is_err() {
+                return Err(tauminus_app::ports::SftpError::Cancelled);
+            }
             let failed =
                 |error: std::io::Error| tauminus_app::ports::SftpError::Server(error.to_string());
             let mut published = self

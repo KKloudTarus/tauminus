@@ -236,7 +236,8 @@ async fn a_local_folder_keeps_its_native_backslash_component() {
         .unwrap()
         .unwrap();
     assert!(!dir.join(name).exists());
-    stage.finish().await.unwrap();
+    let (_stop, cancel) = tokio::sync::watch::channel(());
+    stage.finish(cancel).await.unwrap();
     assert_eq!(read_local(&dir, 1).unwrap().entries[0].name, name);
     assert!(dir.join(name).is_dir());
     std::fs::remove_dir_all(dir).unwrap();
@@ -310,7 +311,8 @@ async fn remote_folder_component_uses_the_download_name_policy() {
     assert!(local::apply_change(make("notes\u{202e}")).await.is_err());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let (_, _, stage) = local::apply_change(make("notes")).await.unwrap().unwrap();
-    stage.finish().await.unwrap();
+    let (_stop, cancel) = tokio::sync::watch::channel(());
+    stage.finish(cancel).await.unwrap();
     assert!(dir.join("notes").is_dir());
     #[cfg(unix)]
     {

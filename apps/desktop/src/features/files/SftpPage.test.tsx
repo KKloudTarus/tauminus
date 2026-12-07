@@ -330,3 +330,37 @@ it("shows Send only beside the selected compact destination", async () => {
     .element(page.getByRole("button", { name: "Copy selected to Destination" }))
     .not.toBeInTheDocument();
 });
+
+it("restarts the original selection in a fresh folder after reopening Host tools", async () => {
+  const client = fakeFiles({ failOnce: ["notes.txt"], tickMs: 15 });
+  const props = { client, shell, hosts, target: "db", links: new Map(), compact: false };
+  const first = await render(<SftpPage {...props} />);
+  const dest = first.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  const source = first.getByRole("region", { name: "Source", exact: true });
+  await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
+  await first.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await expect
+    .element(first.getByRole("button", { name: "Restart group in a new folder" }))
+    .toBeVisible();
+  await first.unmount();
+  const reopened = await render(<SftpPage {...props} />);
+  await reopened
+    .getByRole("region", { name: "Destination", exact: true })
+    .getByRole("button", { name: "Connect to browse" })
+    .click();
+  await reopened.getByRole("button", { name: "Restart group in a new folder" }).click();
+  const form = reopened.getByRole("form", { name: "Restart transfer group" });
+  const mkdir = vi.spyOn(client, "change");
+  const upload = vi.spyOn(client, "upload");
+  await form.getByLabelText("New folder name").fill("Restart");
+  await form.getByRole("button", { name: "Restart copy" }).click();
+  await expect.poll(() => upload.mock.calls.length).toBe(1);
+  expect(upload.mock.calls[0]?.[2]).toContain(".tauminus-copy-");
+  expect(upload.mock.calls[0]?.[3]).toBe(false);
+  expect(
+    mkdir.mock.calls.some(
+      ([, change]) => change.kind === "transferMkdir" && change.name === "Restart",
+    ),
+  ).toBe(true);
+});

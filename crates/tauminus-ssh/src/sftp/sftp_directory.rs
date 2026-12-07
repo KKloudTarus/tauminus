@@ -400,7 +400,7 @@ impl Sftp {
             return Err(SftpError::Changed);
         }
         if *phase == SftpDirectoryPhase::PublishingWithoutProof {
-            return Err(SftpError::Server("The staged directory metadata was verified, but the server did not confirm its rename. Retry cannot identify the destination. Check it before starting another copy.".into()));
+            return Err(SftpError::Server("The staged directory metadata was verified, but the server did not confirm its rename. Retry cannot identify the destination. Restart the group in a new folder to copy the original items again.".into()));
         }
         if self
             .copy_lstat(&remote_join(&dir.destination, marker))
@@ -408,9 +408,9 @@ impl Sftp {
             .is_none()
         {
             let reason = if *phase == SftpDirectoryPhase::RetiringProof {
-                "The directory proof was retired before its final metadata was confirmed. Check the destination before starting another copy."
+                "The directory proof was retired before its final metadata was confirmed. Restart the group in a new folder to copy the original items again."
             } else {
-                "The server could not identify the published directory. Check the destination before starting another copy."
+                "The server could not identify the published directory. Restart the group in a new folder to copy the original items again."
             };
             return Err(SftpError::Server(reason.into()));
         }

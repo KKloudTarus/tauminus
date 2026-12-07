@@ -194,6 +194,7 @@ pub(crate) struct FakeConnection {
     pub(crate) sftp: Arc<FakeSftp>,
     /// SFTP sessions opened on this connection.
     pub(crate) sftp_opens: AtomicUsize,
+    pub(crate) next_sftp_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub(crate) busy: Arc<Mutex<HashSet<u16>>>,
     pub(crate) fault: Arc<Mutex<Option<Fault>>>,
     pub(crate) fault_once: Arc<Mutex<Option<Fault>>>,
@@ -232,6 +233,7 @@ const FAKE_SIZE: u64 = 10;
 /// at a time, leave a partial copy when stopped, and remember what ran.
 #[derive(Default)]
 pub(crate) struct FakeSftp {
+    pub(crate) published_directories: Mutex<Vec<String>>,
     pub(crate) delay: Mutex<Duration>,
     pub(crate) running: AtomicUsize,
     pub(crate) most_at_once: AtomicUsize,
@@ -634,6 +636,19 @@ impl FakeSftp {
 }
 
 impl crate::ports::SftpPort for FakeSftp {
+    fn publish_directory<'a>(
+        &'a self,
+        dir: &'a crate::ports::RemoteCopyDirectory,
+    ) -> BoxFuture<'a, Result<(), crate::ports::SftpError>> {
+        Box::pin(async move {
+            self.published_directories
+                .lock()
+                .unwrap()
+                .push(dir.destination.clone());
+            Ok(())
+        })
+    }
+
     fn list<'a>(
         &'a self,
         _dir: &'a str,
@@ -1099,7 +1114,13 @@ impl SshConnection for FakeConnection {
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn crate::ports::SftpPort>, ConnectError>> {
         self.sftp_opens.fetch_add(1, Ordering::SeqCst);
         let sftp = Arc::clone(&self.sftp) as Arc<dyn crate::ports::SftpPort>;
-        Box::pin(async move { Ok(sftp) })
+        let gate = self.next_sftp_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
+            Ok(sftp)
+        })
     }
 
     fn is_open(&self) -> bool {

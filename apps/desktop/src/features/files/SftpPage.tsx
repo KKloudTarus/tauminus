@@ -9,7 +9,15 @@ import type { FilesClient, HostView } from "@/ipc/index.ts";
 import type { LinkView } from "@/ipc/index.ts";
 import { FilesStore } from "./files-store.ts";
 import { FilePane } from "./SftpPane.tsx";
-import { copySelection, type Location } from "./sftp-copy.ts";
+import {
+  copySelection,
+  groupsFor,
+  rememberGroup,
+  restartGroup,
+  type CopyRoot,
+  type CopyGroup,
+  type Location,
+} from "./sftp-copy.ts";
 import { Transfers } from "./TransferQueue.tsx";
 import "./sftp.css";
 
@@ -76,9 +84,9 @@ export function SftpPage({
   const destination = useLocation(client, shell, destinationHost, links.get(destinationHost));
   const [step, setStep] = useState<PaneName>("Source");
   const [replace, setReplace] = useState(false);
-  const [groups, setGroups] = useState<
-    { ids: number[]; name: PaneName; store: FilesStore; path: string }[]
-  >([]);
+  const [groups, setGroups] = useState<CopyGroup[]>(() => groupsFor(client));
+  const [restart, setRestart] = useState<CopyGroup>();
+  const [newFolder, setNewFolder] = useState("");
   const queue = useMemo(
     () => new FilesStore(client, "", (retry) => shell.unlockVaultThen(retry)),
     [client, shell],
@@ -96,6 +104,8 @@ export function SftpPage({
   const perform = async (
     name: PaneName,
     run: (to: Location, ids: number[], created: () => void) => Promise<void>,
+    roots: CopyRoot[],
+    groupPath?: string,
   ) => {
     const to = name === "Source" ? source : destination;
     if (working || !to.ready) return;
@@ -119,14 +129,20 @@ export function SftpPage({
           [name]: { host: to.host, path: to.side.path, message: messageOf(error) },
         }));
     } finally {
+      await queue.refreshQueue();
       if (ids.length)
-        setGroups((prev) => [...prev, { ids, name, store: to.store, path: to.side.path }]);
+        setGroups(
+          rememberGroup(
+            client,
+            { ids, name, host: to.host, path: groupPath ?? to.side.path, roots: [...roots] },
+            new Set(queue.getSnapshot().transfers.map((row) => row.id)),
+          ),
+        );
       setWorking(false);
       if ((ids.length || created) && current()) {
         if (to.host) void to.store.goRemote(to.side.path);
         else void to.store.goLocal(to.side.path);
       }
-      void queue.refreshQueue();
       void source.store.refreshQueue();
       void destination.store.refreshQueue();
     }
@@ -136,35 +152,52 @@ export function SftpPage({
     if (!from.ready) return;
     const selected = names ? new Set(names) : from.side.selected;
     const entries = from.side.entries.filter((entry) => selected.has(entry.name));
-    void perform(name, (to, ids, created) =>
-      copySelection(client, from.location, to, entries, replace, ids, created),
+    void perform(
+      name,
+      (to, ids, created) =>
+        copySelection(client, from.location, to, entries, replace, ids, created),
+      entries.map((entry) => ({
+        host: from.host,
+        parent: from.side.path,
+        name: entry.name,
+        kind: entry.kind,
+      })),
     );
   };
-  const upload = (name: PaneName, paths: readonly string[]) =>
-    !paths.length
+  const upload = (name: PaneName, paths: readonly string[]) => {
+    const roots: CopyRoot[] = [];
+    return !paths.length
       ? Promise.resolve()
-      : perform(name, async (to, ids, created) => {
-          for (const path of paths) {
-            const at = /^[A-Za-z]:|^\\\\/.test(path)
-              ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
-              : path.lastIndexOf("/");
-            if (at < 0) throw new Error("The file picker returned an invalid path.");
-            const parent =
-              at === 0 || (at === 2 && path[1] === ":") ? path.slice(0, at + 1) : path.slice(0, at);
-            // oxlint-disable-next-line no-await-in-loop -- inspect and queue in picker order.
-            const entry = await client.localEntry(path);
-            // oxlint-disable-next-line no-await-in-loop -- retain the user's queue order.
-            await copySelection(
-              client,
-              { host: "", path: parent },
-              to,
-              [entry],
-              replace,
-              ids,
-              created,
-            );
-          }
-        });
+      : perform(
+          name,
+          async (to, ids, created) => {
+            for (const path of paths) {
+              const at = /^[A-Za-z]:|^\\\\/.test(path)
+                ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+                : path.lastIndexOf("/");
+              if (at < 0) throw new Error("The file picker returned an invalid path.");
+              const parent =
+                at === 0 || (at === 2 && path[1] === ":")
+                  ? path.slice(0, at + 1)
+                  : path.slice(0, at);
+              // oxlint-disable-next-line no-await-in-loop -- inspect and queue in picker order.
+              const entry = await client.localEntry(path);
+              roots.push({ host: "", parent, name: entry.name, kind: entry.kind });
+              // oxlint-disable-next-line no-await-in-loop -- retain the user's queue order.
+              await copySelection(
+                client,
+                { host: "", path: parent },
+                to,
+                [entry],
+                replace,
+                ids,
+                created,
+              );
+            }
+          },
+          roots,
+        );
+  };
   const drop = useEffectEvent(
     async (name: PaneName, paths: readonly string[], error?: string | null) => {
       const model = name === "Source" ? source : destination;
@@ -195,7 +228,10 @@ export function SftpPage({
   const pane = (name: PaneName, model: PaneModel, setHost: (id: string) => void) => {
     const operation = errors[name];
     const failure = groups
-      .filter((group) => group.store === model.store && group.path === model.side.path)
+      .filter(
+        (group) =>
+          group.name === name && group.host === model.host && group.path === model.side.path,
+      )
       .flatMap((group) => group.ids)
       .map((id) => transferRows.find((row) => row.id === id)?.status)
       .find((status) => status?.kind === "failed");
@@ -284,21 +320,117 @@ export function SftpPage({
         Replace files of the same name
       </label>
       {groups
-        .filter(
-          (group) =>
-            group.ids.length > 1 &&
-            group.ids.some((id) => transferRows.some((row) => row.id === id)),
+        .filter((group) =>
+          group.ids.some((id) =>
+            transferRows.some(
+              (row) => row.id === id && (group.ids.length > 1 || row.status.kind === "failed"),
+            ),
+          ),
         )
         .map((group) => (
           <div key={group.ids[0]} className="sftp-actions">
             <span>
               {group.ids.length} items → {group.path}
             </span>
+            {group.roots.length > 0 &&
+              group.ids.some((id) =>
+                transferRows.some((row) => row.id === id && row.status.kind === "failed"),
+              ) && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={working}
+                  onClick={() => {
+                    setRestart(group);
+                    setNewFolder("");
+                  }}
+                >
+                  Restart group in a new folder
+                </button>
+              )}
             <button className="btn" type="button" onClick={() => void queue.cancelGroup(group.ids)}>
               Cancel group
             </button>
           </div>
         ))}
+      {restart && (
+        <form
+          aria-label="Restart transfer group"
+          className="grid gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const group = restart;
+            if (!newFolder.trim() || working) return;
+            const to = group.name === "Source" ? source : destination;
+            if (to.host !== group.host || !to.ready) return;
+            void perform(
+              group.name,
+              async (location, ids, created) => {
+                await restartGroup(
+                  client,
+                  group,
+                  newFolder,
+                  location,
+                  (host) =>
+                    host === ""
+                      ? { host: "", path: "" }
+                      : [source, destination].find((p) => p.host === host && p.ready)?.location,
+                  ids,
+                  created,
+                );
+                await queue.cancelGroup(group.ids);
+                setRestart(undefined);
+              },
+              group.roots,
+              group.path,
+            );
+          }}
+        >
+          <p>
+            Copy the original selection again into a new folder under {restart.path}. The previous
+            destination stays in place.
+          </p>
+          <label>
+            New folder name
+            <input
+              className="field"
+              value={newFolder}
+              onChange={(e) => setNewFolder(e.target.value)}
+              required
+              disabled={working}
+            />
+          </label>
+          {((restart.name === "Source" ? source : destination).host !== restart.host ||
+            !(restart.name === "Source" ? source : destination).ready) && (
+            <p>
+              Connect the {restart.name.toLowerCase()} pane to {restart.host || "This computer"} to
+              restart.
+            </p>
+          )}
+          <div>
+            <button
+              type="button"
+              className="btn"
+              disabled={working}
+              onClick={() => setRestart(undefined)}
+            >
+              Back
+            </button>
+            <button
+              type="submit"
+              className="btn"
+              disabled={
+                working ||
+                !newFolder.trim() ||
+                (restart.name === "Source" ? source : destination).host !== restart.host ||
+                !(restart.name === "Source" ? source : destination).ready
+              }
+            >
+              Restart copy
+            </button>
+          </div>
+        </form>
+      )}
       <Transfers transfers={transferRows} store={queue} />
       {[source, destination].map(
         (model) =>
