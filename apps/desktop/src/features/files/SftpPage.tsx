@@ -151,14 +151,12 @@ export function SftpPage({
             if (at < 0) throw new Error("The file picker returned an invalid path.");
             const parent =
               at === 0 || (at === 2 && path[1] === ":") ? path.slice(0, at + 1) : path.slice(0, at);
-            // oxlint-disable-next-line no-await-in-loop -- each parent must be read before its child is queued.
-            const listing = await client.localList(parent);
-            const entry = listing.entries.find((item) => item.name === path.slice(at + 1));
-            if (!entry) throw new Error("The selected file is missing.");
+            // oxlint-disable-next-line no-await-in-loop -- inspect and queue in picker order.
+            const entry = await client.localEntry(path);
             // oxlint-disable-next-line no-await-in-loop -- retain the user's queue order.
             await copySelection(
               client,
-              { host: "", path: listing.path },
+              { host: "", path: parent },
               to,
               [entry],
               replace,

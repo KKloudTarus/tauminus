@@ -19,6 +19,7 @@ interface Node {
   dir: boolean;
   size: number;
   mode: number;
+  modified?: number;
 }
 
 type Tree = Map<string, Node>;
@@ -54,7 +55,7 @@ function listing(nodes: Tree, path: string): Listing {
         name: nameOf(p),
         kind: n.dir ? "dir" : "file",
         size: n.size,
-        modified: 0,
+        modified: n.modified ?? 0,
         mode: n.mode,
       });
     }
@@ -93,7 +94,7 @@ export interface FakeFilesOptions {
 /** A transfer the fake runs: its view and what it needs to land the file. */
 interface Job {
   view: TransferView;
-  directory?: { mode: number; children?: number[] };
+  directory?: { mode: number; modified: number; children?: number[] };
   source: Node;
   to: Tree;
   target: string;
@@ -182,7 +183,11 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
 
   const advance = (job: Job) => {
     if (job.directory) {
-      job.to.set(job.target, { ...DIR, mode: job.directory.mode });
+      job.to.set(job.target, {
+        ...DIR,
+        mode: job.directory.mode,
+        modified: job.directory.modified,
+      });
       set(job, { status: { kind: "completed" } });
       return;
     }
@@ -239,11 +244,11 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     to: Tree,
     into: string,
     overwrite: boolean,
-    directoryMode?: number,
+    directory?: Job["directory"],
   ): number => {
     if (id !== 0 && !sessions.has(id)) throw new Error("no such file session");
     const source = from.get(path);
-    if (!source || (source.dir && directoryMode === undefined))
+    if (!source || (source.dir && directory === undefined))
       throw new Error(`${path} is not a file`);
     const name = nameOf(path);
     const target = join(into, name);
@@ -284,7 +289,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       step: 0,
       since: 0,
       doneAtStart: 0,
-      ...(directoryMode === undefined ? {} : { directory: { mode: directoryMode } }),
+      ...(directory === undefined ? {} : { directory }),
     });
     run();
     return transfer;
@@ -338,8 +343,12 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         const path = join(c.parent, c.name);
         change({ kind: "mkdir", path }, nodes);
         nodes.set(path, { ...DIR, mode: 0o700 });
-        if (c.mode !== null && (c.mode & 0o777) !== 0o700)
-          return start(session, "copy", nodes, path, nodes, c.parent, true, c.mode & 0o777);
+        const mode = c.mode === null ? 0o700 : c.mode & 0o777;
+        if (mode !== 0o700 || c.modified != null)
+          return start(session, "copy", nodes, path, nodes, c.parent, true, {
+            mode,
+            modified: c.modified ?? 0,
+          });
         return;
       }
       case "sealDirectory": {
@@ -405,6 +414,18 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }
     },
+    localEntry: (path) =>
+      settled(() => {
+        const item = local.get(path);
+        if (!item) throw new Error("The selected file is missing.");
+        return {
+          name: nameOf(path),
+          kind: item.dir ? "dir" : "file",
+          size: item.size,
+          modified: item.modified ?? 0,
+          mode: item.mode,
+        };
+      }),
     localChange: (c) => settled(() => change(c, local)),
     pick: (folder) => Promise.resolve([folder ? "/home/me/photos" : "/home/me/notes.txt"]),
     localCopy: (path, into) => settled(() => start(0, "download", local, path, local, into, false)),

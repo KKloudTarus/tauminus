@@ -225,6 +225,7 @@ async fn a_local_folder_keeps_its_native_backslash_component() {
         name: name.into(),
         local_source,
         mode: Some(0o700),
+        modified: None,
     };
     assert!(local::apply_change(make(name, false)).await.is_err());
     for invalid in [".", "..", "a/b", "a/", "./a", "/a"] {
@@ -276,6 +277,10 @@ fn listing_refuses_unrepresentable_names_before_exposing_an_action() {
     std::fs::write(&invalid, b"first").unwrap();
     std::fs::write(&literal, b"second").unwrap();
     assert!(read_local(&dir, 100).is_err());
+    let selected =
+        tauri::async_runtime::block_on(local_entry(literal.to_str().unwrap().into())).unwrap();
+    assert_eq!(selected.name, "notes-\u{fffd}");
+    assert!(matches!(selected.kind, EntryKindSpec::File));
     assert_eq!(std::fs::read(&literal).unwrap(), b"second");
     assert_eq!(std::fs::read(&invalid).unwrap(), b"first");
     std::fs::remove_file(invalid).unwrap();
@@ -295,6 +300,7 @@ async fn remote_folder_component_uses_the_download_name_policy() {
         name: name.into(),
         local_source: false,
         mode: Some(0o700),
+        modified: None,
     };
     assert!(local::apply_change(make("notes\u{202e}")).await.is_err());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
@@ -328,12 +334,22 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
     let target = parent.join("folder");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::create_dir_all(&parent).unwrap();
-    let child = source.join("file");
+    let child = source.join(r"work\notes");
     std::fs::write(&child, b"fixture bytes").unwrap();
     let chmod = |path: &Path, mode| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
     };
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    chmod(&child, 0o755);
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    std::fs::File::open(&child)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    std::fs::File::open(&source)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     chmod(&source, 0o555);
 
     tauri::async_runtime::block_on(async {
@@ -345,6 +361,7 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
                 name: "folder".into(),
                 local_source: true,
                 mode: Some(mode(&source)),
+                modified: Some(1_600_000_000),
             },
         )
         .await
@@ -352,7 +369,7 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         .unwrap();
         assert_eq!(mode(&target), 0o700);
         // Reserve the child's final name to exercise a real failure followed by a retry.
-        std::fs::write(target.join("file"), b"occupied").unwrap();
+        std::fs::write(target.join(r"work\notes"), b"occupied").unwrap();
         let file = local::transfer_local(
             app.state(),
             app.state(),
@@ -388,7 +405,7 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         };
         wait(file, TransferStatus::Failed).await;
         assert_eq!(mode(&target), 0o700);
-        std::fs::remove_file(target.join("file")).unwrap();
+        std::fs::remove_file(target.join(r"work\notes")).unwrap();
         files.retry(u64::from(file)).unwrap();
         wait(file, TransferStatus::Completed).await;
         assert_eq!(mode(&target), 0o700);
@@ -396,10 +413,22 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         wait(folder, TransferStatus::Completed).await;
     });
     assert_eq!(
-        std::fs::read(target.join("file")).unwrap(),
+        std::fs::read(target.join(r"work\notes")).unwrap(),
         b"fixture bytes"
     );
     assert_eq!(mode(&target), 0o555);
+    assert_eq!(mode(&target.join(r"work\notes")), 0o755);
+    assert_eq!(
+        std::fs::metadata(target.join(r"work\notes"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        stamp
+    );
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().modified().unwrap(),
+        stamp
+    );
     chmod(&target, 0o700);
     chmod(&source, 0o700);
     std::fs::remove_dir_all(root).unwrap();

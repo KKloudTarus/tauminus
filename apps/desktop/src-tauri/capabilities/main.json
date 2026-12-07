@@ -168,6 +168,7 @@
     "allow-transfer-pick",
     "allow-transfer-local",
     "allow-local-list",
+    "allow-local-entry",
     "allow-local-home",
     "allow-transfer-download",
     "allow-transfer-upload",

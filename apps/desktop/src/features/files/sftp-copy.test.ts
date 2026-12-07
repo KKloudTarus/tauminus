@@ -40,6 +40,7 @@ describe("copySelection", () => {
       name: "photos",
       local_source: true,
       mode: null,
+      modified: null,
     });
   });
   it("rejects copying a directory into itself before creating it", async () => {
@@ -56,6 +57,34 @@ describe("copySelection", () => {
       ),
     ).rejects.toThrow("outside");
     expect(mkdir).not.toHaveBeenCalled();
+  });
+  it("queues children into the prepared directory and seals it with their transfer IDs", async () => {
+    const client = fakeFiles();
+    const change = vi
+      .spyOn(client, "change")
+      .mockResolvedValue({ id: 42, workPath: "/stage/copy" });
+    const upload = vi.spyOn(client, "upload").mockResolvedValue(43);
+    const seal = vi.spyOn(client, "localChange").mockResolvedValue();
+    const ids: number[] = [];
+    await copySelection(
+      client,
+      { host: "", path: "/home/me" },
+      { host: "db", path: "/home/ops", session: 1 },
+      [{ kind: "dir", name: "photos", mode: 0o700, modified: 1600000000 }],
+      false,
+      ids,
+    );
+    expect(change).toHaveBeenCalledWith(1, {
+      kind: "transferMkdir",
+      parent: "/home/ops",
+      name: "photos",
+      local_source: true,
+      mode: 0o700,
+      modified: 1600000000,
+    });
+    expect(upload).toHaveBeenCalledWith(1, "/home/me/photos/cat.jpg", "/stage/copy", false);
+    expect(seal).toHaveBeenCalledWith({ kind: "sealDirectory", id: 42, children: [43] });
+    expect(ids).toEqual([42, 43]);
   });
 });
 

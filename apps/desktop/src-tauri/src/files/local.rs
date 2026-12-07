@@ -56,6 +56,7 @@ pub(super) async fn apply_change(
                 name,
                 local_source,
                 mode,
+                modified,
             } => {
                 if local_source {
                     if Path::new(checked(&name)?).file_name() != Some(name.as_ref()) {
@@ -73,7 +74,7 @@ pub(super) async fn apply_change(
                         .mode(0o700)
                         .create(&path)
                         .map_err(invalid)?;
-                    if let Some(mode) = mode.filter(|mode| mode & 0o777 != 0o700) {
+                    if mode.is_some_and(|mode| mode & 0o777 != 0o700) || modified.is_some() {
                         let file = std::fs::OpenOptions::new()
                             .read(true)
                             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
@@ -82,16 +83,37 @@ pub(super) async fn apply_change(
                         return Ok(Some((
                             path.to_string_lossy().into_owned(),
                             name,
-                            Arc::new(LocalDirectory { file, mode })
+                            Arc::new(LocalDirectory {
+                                file,
+                                mode,
+                                modified,
+                            })
                                 as Arc<dyn tauminus_app::ports::CopyDirectory>,
                         )));
                     }
                     Ok(())
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
                 {
+                    use std::os::windows::fs::OpenOptionsExt as _;
                     let _ = mode;
-                    std::fs::create_dir(path)
+                    std::fs::create_dir(&path).map_err(invalid)?;
+                    if modified.is_some() {
+                        // Open the directory itself for FILE_WRITE_ATTRIBUTES. Reparse
+                        // points are opened as entries rather than followed.
+                        let file = std::fs::OpenOptions::new()
+                            .access_mode(0x0100)
+                            .custom_flags(0x0200_0000 | 0x0020_0000)
+                            .open(&path)
+                            .map_err(invalid)?;
+                        return Ok(Some((
+                            path.to_string_lossy().into_owned(),
+                            name,
+                            Arc::new(LocalDirectory { file, modified })
+                                as Arc<dyn tauminus_app::ports::CopyDirectory>,
+                        )));
+                    }
+                    Ok(())
                 }
             }
             ChangeSpec::SealDirectory { .. } => unreachable!("handled by transfer queue"),
@@ -127,22 +149,35 @@ pub(super) async fn apply_change(
     .map_err(invalid)?
 }
 
-#[cfg(unix)]
 struct LocalDirectory {
     file: std::fs::File,
-    mode: u32,
+    #[cfg(unix)]
+    mode: Option<u32>,
+    modified: Option<u32>,
 }
 
-#[cfg(unix)]
 impl tauminus_app::ports::CopyDirectory for LocalDirectory {
     fn finish(
         &self,
     ) -> tauminus_app::ports::BoxFuture<'_, Result<(), tauminus_app::ports::SftpError>> {
-        use std::os::unix::fs::PermissionsExt as _;
         Box::pin(async {
-            self.file
-                .set_permissions(std::fs::Permissions::from_mode(self.mode & 0o777))
-                .map_err(|error| tauminus_app::ports::SftpError::Server(error.to_string()))
+            let failed =
+                |error: std::io::Error| tauminus_app::ports::SftpError::Server(error.to_string());
+            if let Some(seconds) = self.modified {
+                self.file
+                    .set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds.into()),
+                    )
+                    .map_err(failed)?;
+            }
+            #[cfg(unix)]
+            if let Some(mode) = self.mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                self.file
+                    .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+                    .map_err(failed)?;
+            }
+            Ok(())
         })
     }
 }

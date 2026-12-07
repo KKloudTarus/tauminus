@@ -202,6 +202,10 @@ it("shows a skipped drop path and a later host write failure on the same destina
   await dest.getByRole("button", { name: "Connect to browse" }).click();
   await expect.element(dest.getByRole("grid")).toBeVisible();
   const { x, y } = dest.element().getBoundingClientRect();
+  const inspect = vi.spyOn(client, "localEntry");
+  const parentListing = vi
+    .spyOn(client, "localList")
+    .mockRejectedValue(new Error("An unrelated filename cannot be represented"));
   onDrop.mock.lastCall![0]({
     paths: ["/home/me/notes.txt"],
     x: x + 2,
@@ -209,6 +213,8 @@ it("shows a skipped drop path and a later host write failure on the same destina
     error: "Skipped a path that cannot be represented",
   });
   await expect.element(page.getByRole("button", { name: "Retry notes.txt" })).toBeVisible();
+  expect(inspect).toHaveBeenCalledWith("/home/me/notes.txt");
+  expect(parentListing).not.toHaveBeenCalled();
   await expect
     .element(dest.getByRole("alert"))
     .toHaveTextContent("Skipped a path that cannot be represented the connection closed");

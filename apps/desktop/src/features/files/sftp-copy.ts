@@ -9,7 +9,8 @@ export interface Location {
   session?: number | undefined;
   path: string;
 }
-export type Picked = Pick<EntryView, "name" | "kind"> & Partial<Pick<EntryView, "mode">>;
+export type Picked = Pick<EntryView, "name" | "kind"> &
+  Partial<Pick<EntryView, "mode" | "modified">>;
 export async function listAt(client: FilesClient, loc: Location): Promise<Listing> {
   return loc.host ? client.list(handle(loc), loc.path) : client.localList(loc.path);
 }
@@ -91,9 +92,14 @@ export async function copySelection(
         name: entry.name,
         local_source: !source.host,
         mode: entry.mode ?? null,
+        modified: entry.modified ?? null,
       };
       // oxlint-disable-next-line no-await-in-loop -- create the parent before queueing its descendants.
-      const id = await (dest.host ? client.change(handle(dest), mkdir) : client.localChange(mkdir));
+      const result = await (dest.host
+        ? client.change(handle(dest), mkdir)
+        : client.localChange(mkdir));
+      const id = typeof result === "object" && result ? result.id : result;
+      const workPath = typeof result === "object" && result ? result.workPath : target;
       if (typeof id === "number") {
         ids.push(id);
         directories.push({ id, start: ids.length, depth });
@@ -101,7 +107,7 @@ export async function copySelection(
       onDirectory?.();
       for (const child of children.entries.toReversed())
         if (child.kind === "dir" || child.kind === "file")
-          pending.push({ entry: child, from: path, into: target, depth: depth + 1 });
+          pending.push({ entry: child, from: path, into: workPath, depth: depth + 1 });
     }
   } finally {
     await seal(0);

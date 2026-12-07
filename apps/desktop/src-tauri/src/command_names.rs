@@ -170,6 +170,7 @@ const COMMANDS: &[&str] = &[
     "transfer_pick",
     "transfer_local",
     "local_list",
+    "local_entry",
     "local_home",
     "transfer_download",
     "transfer_upload",

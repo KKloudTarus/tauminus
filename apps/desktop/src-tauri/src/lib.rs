@@ -235,6 +235,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         files::local::transfer_pick::<tauri::Wry>,
         files::local::transfer_local,
         files::local_list,
+        files::local_entry,
         files::local_home,
         files::transfer_download,
         files::transfer_upload,
