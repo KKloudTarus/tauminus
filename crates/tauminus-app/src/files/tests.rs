@@ -1204,6 +1204,76 @@ async fn a_transfer_names_the_saved_host_it_reaches() {
 }
 
 #[tokio::test]
+async fn host_removal_preserves_an_upload_part_and_refuses_a_stale_admission() {
+    let (connector, files) = files();
+    let session = open(&files).await;
+    let completed = download(&files, session, "old");
+    until(&files, completed, |row| {
+        row.status == TransferStatus::Completed
+    })
+    .await;
+    let old_target = files.inner.lock().items[&completed].target.clone();
+    let fake = sftp(&connector);
+    fake.size.store(100, Ordering::SeqCst);
+    *fake.delay.lock().unwrap() = Duration::from_secs(60);
+    let transfer = files
+        .upload(
+            session,
+            Path::new("/tmp/f"),
+            "/srv",
+            true,
+            "/tmp/state".into(),
+        )
+        .unwrap();
+    until(&files, transfer, |row| row.progress.done > 0).await;
+    // A download has resolved the browse ID and its job but hasn't entered the queue yet.
+    let host = login("db", "db.internal").host;
+    assert_eq!(files.cancel_host(&host), 1);
+    assert!(matches!(
+        files.queue(
+            session,
+            None,
+            Direction::Download,
+            "f".into(),
+            "/tmp/f".into(),
+            "/else/f".into(),
+            "else".into(),
+            old_target
+        ),
+        Err(FilesError::NoSession)
+    ));
+    until(&files, transfer, |row| {
+        row.status == TransferStatus::Cancelled && !row.cleaning
+    })
+    .await;
+    assert!(fake.discards.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_removal_fences_a_browse_open_already_holding_its_ssh_lease() {
+    let (connector, files) = files();
+    let _session = open(&files).await;
+    let conn = Arc::clone(&connector.made.lock().unwrap()[0]);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *conn.next_sftp_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let login = login("db", "db.internal");
+    let pending = files.open(&login, prompter());
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => panic!("browse open should be gated: {result:?}"),
+        () = async { while conn.sftp_opens.load(Ordering::SeqCst) < 2 { tokio::task::yield_now().await; } } => {}
+    }
+    files.cancel_host(&login.host);
+    // A new session for the same saved ID must survive the old open returning.
+    let replacement = crate::fakes::login("db", "replacement.internal");
+    let new_session = files.open(&replacement, prompter()).await.unwrap();
+    gate.add_permits(1);
+    assert!(matches!(pending.await, Err(FilesError::NoSession)));
+    assert!(files.sftp(new_session).is_ok());
+    assert_eq!(files.inner.lock().sessions.len(), 1);
+}
+
+#[tokio::test]
 async fn cancelling_a_host_lets_go_of_the_session_its_last_transfer_left() {
     let (connector, files) = files();
     files.set_limits(limits(1));
@@ -1427,7 +1497,11 @@ mod host_to_host {
         );
         // The source host alone is enough to stop it.
         assert_eq!(files.cancel_host(&login("db", "db.internal").host), 1);
-        until(&files, id, |t| t.status == TransferStatus::Cancelled).await;
+        until(&files, id, |t| {
+            t.status == TransferStatus::Cancelled && !t.cleaning
+        })
+        .await;
+        assert!(dst.sftp.discards.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2546,17 +2620,22 @@ async fn a_session_left_idle_again_is_not_evicted_by_its_earlier_stay() {
     let _ = id;
     let session = Arc::clone(&sftp(&connector)) as Arc<dyn SftpPort>;
     let host = login("db", "db.internal");
-    keep_idle(&files.inner, &host, Arc::clone(&session));
+    keep_idle(
+        &files.inner,
+        &mut files.inner.lock(),
+        &host,
+        Arc::clone(&session),
+    );
     tokio::time::sleep(Duration::from_millis(150)).await;
     let taken = take_idle(&files.inner, &host).expect("pooled");
-    keep_idle(&files.inner, &host, taken);
+    keep_idle(&files.inner, &mut files.inner.lock(), &host, taken);
     // The first stay's expiry (200 ms) passes: the second has 100 ms left.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         take_idle(&files.inner, &host).is_some(),
         "not evicted early"
     );
-    keep_idle(&files.inner, &host, session);
+    keep_idle(&files.inner, &mut files.inner.lock(), &host, session);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         take_idle(&files.inner, &host).is_none(),

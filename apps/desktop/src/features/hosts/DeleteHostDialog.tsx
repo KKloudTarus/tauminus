@@ -36,7 +36,7 @@ function notes(impact: HostImpact, host: string): readonly string[] {
   }
   if (impact.ending > 0) {
     lines.push(
-      `Plain SSH sessions end when their tabs close, and the remote process is unverified: Tauminus does not check what is left on ${host} afterwards.`,
+      `Plain SSH sessions end when their panes close, and the remote process is unverified: Tauminus does not check what is left on ${host} afterwards.`,
     );
   }
   if (impact.tunnels.length > 0 || impact.transfers.length > 0) {

@@ -3912,6 +3912,18 @@ export class AppShell {
     this.#set({ ...this.#state, deletingHost: undefined });
   }
 
+  /** Panes that belong to the host, including those in a shared tab under Home. */
+  #hostPanes(id: string): { tab: Tab; panes: PaneId[]; closes: boolean }[] {
+    return this.workspace.getSnapshot().tabs.flatMap((tab) => {
+      const all = paneIds(tab.root);
+      const panes = all.filter((pane) => {
+        const spec = this.workspace.terminal(pane)?.spec;
+        return (sessionHost(spec)?.id ?? (spec ? undefined : tab.host)) === id;
+      });
+      return panes.length ? [{ tab, panes, closes: panes.length === all.length }] : [];
+    });
+  }
+
   /**
    * What deleting host `id` touches now: its tabs, the live sessions in
    * them, the tunnels that listen and the transfers that are not finished.
@@ -3920,17 +3932,15 @@ export class AppShell {
    */
   hostImpact(id: string, transfers: QuitTransfersState): HostImpact {
     const names = this.tabNames.getSnapshot();
-    const tabs = this.workspace
-      .getSnapshot()
-      .tabs.filter((tab) => this.tabPlace(tab).host === id)
-      .map((tab) => ({
-        id: tab.id,
-        name: names.get(tab.id) || "Terminal",
-        panes: paneIds(tab.root).map((paneId) => {
-          const pane = this.#closingPane(paneId);
-          return { spec: pane.spec, live: pane.live, detached: pane.detached === true };
-        }),
-      }));
+    const tabs = this.#hostPanes(id).map(({ tab, panes, closes }) => ({
+      id: tab.id,
+      name: names.get(tab.id) || "Terminal",
+      closes,
+      panes: panes.map((paneId) => {
+        const pane = this.#closingPane(paneId);
+        return { spec: pane.spec, live: pane.live, detached: pane.detached === true };
+      }),
+    }));
     const rules = this.hosts.getSnapshot().view.hosts.find((host) => host.id === id)?.forwards;
     const tunnels: string[] = [];
     for (const forward of this.forwards?.getSnapshot().running.values() ?? []) {
@@ -3960,10 +3970,10 @@ export class AppShell {
     if (!this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) {
       throw new Error("this host was already deleted");
     }
-    const tabs = this.workspace.getSnapshot().tabs.filter((tab) => this.tabPlace(tab).host === id);
     const selected = this.#selectionIsOn(id);
     const label = this.hosts.getSnapshot().view.hosts.find((host) => host.id === id)?.label ?? id;
-    if (how === "end") await this.#endHostSessions(tabs);
+    if (how === "end")
+      await this.#endHostSessions(this.#hostPanes(id).flatMap(({ panes }) => panes));
     let failure: unknown;
     try {
       await this.hosts.deleteHost(id);
@@ -3975,39 +3985,41 @@ export class AppShell {
       if (this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) throw error;
       failure = error;
     }
-    for (const tab of tabs) this.workspace.closeTab(tab.id);
+    for (const { tab, panes, closes } of this.#hostPanes(id)) {
+      if (closes) this.workspace.closeTab(tab.id);
+      else for (const pane of panes) this.workspace.closePane(pane);
+    }
+    this.workspace.rehomeTerminals(id);
     if (this.#state.deletingHost === id) this.#set({ ...this.#state, deletingHost: undefined });
     if (selected) this.#fallBackToHome();
     if (failure !== undefined) this.#toast(`${label}: ${messageOf(failure)}`);
   }
 
   /**
-   * Ends each distinct live runtime session of `tabs`, one after the other
+   * Ends each distinct live runtime session of the selected panes, one after the other
    * so no two sign-in questions overlap. Throws at the first one it could
    * not end.
    */
-  async #endHostSessions(tabs: readonly Tab[]): Promise<void> {
+  async #endHostSessions(panes: readonly PaneId[]): Promise<void> {
     const seen = new Set<string>();
-    for (const tab of tabs) {
-      for (const paneId of this.#runtimeEndPanes(paneIds(tab.root))) {
-        const terminal = this.workspace.terminal(paneId);
-        if (terminal?.spec.kind === "runtime-new") {
-          const { label } = terminal.spec;
-          // oxlint-disable-next-line no-await-in-loop -- a create may already own a host session
-          await terminal.waitForOpenOrPrompt();
-          if (terminal.spec.kind === "runtime-new") {
-            throw new Error(`${label}: could not confirm the session ended; the host is kept`);
-          }
+    for (const paneId of this.#runtimeEndPanes(panes)) {
+      const terminal = this.workspace.terminal(paneId);
+      if (terminal?.spec.kind === "runtime-new") {
+        const { label } = terminal.spec;
+        // oxlint-disable-next-line no-await-in-loop -- a create may already own a host session
+        await terminal.waitForOpenOrPrompt();
+        if (terminal.spec.kind === "runtime-new") {
+          throw new Error(`${label}: could not confirm the session ended; the host is kept`);
         }
-        const key = this.runtimeTabs.sessionKeyOf(paneId);
-        if (key === undefined || seen.has(key)) continue;
-        seen.add(key);
-        // oxlint-disable-next-line no-await-in-loop -- one session at a time
-        const outcome = await this.runtimeTabs.end(paneId);
-        if (outcome.kind === "failed") throw new Error(`${outcome.message}; the host is kept`);
-        if (outcome.kind === "cancelled") {
-          throw new Error("A session needs you to sign in to end it; the host is kept");
-        }
+      }
+      const key = this.runtimeTabs.sessionKeyOf(paneId);
+      if (key === undefined || seen.has(key)) continue;
+      seen.add(key);
+      // oxlint-disable-next-line no-await-in-loop -- one session at a time
+      const outcome = await this.runtimeTabs.end(paneId);
+      if (outcome.kind === "failed") throw new Error(`${outcome.message}; the host is kept`);
+      if (outcome.kind === "cancelled") {
+        throw new Error("A session needs you to sign in to end it; the host is kept");
       }
     }
   }

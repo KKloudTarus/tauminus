@@ -281,6 +281,8 @@ struct Pending {
 const DISCARD_TRIES: u8 = 5;
 
 struct Item {
+    /// Host removal stops work without issuing commands to clean up remote files.
+    retired: bool,
     session: u64,
     direction: Direction,
     name: String,
@@ -467,9 +469,13 @@ impl Files {
         prompter: Arc<dyn Prompter>,
         on_closed: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<u64, FilesError> {
-        if self.inner.lock().sessions.len() >= MAX_SESSIONS {
-            return Err(FilesError::TooManySessions);
-        }
+        let admission = {
+            let mut state = self.inner.lock();
+            if state.sessions.len() >= MAX_SESSIONS {
+                return Err(FilesError::TooManySessions);
+            }
+            Arc::clone(state.gates.entry(login.host.clone()).or_default())
+        };
         let connection = self
             .inner
             .connections
@@ -477,6 +483,13 @@ impl Files {
             .await?;
         let sftp = connection.open_sftp().await?;
         let mut state = self.inner.lock();
+        if !state
+            .gates
+            .get(&login.host)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &admission))
+        {
+            return Err(FilesError::NoSession);
+        }
         if state.sessions.len() >= MAX_SESSIONS {
             return Err(FilesError::TooManySessions);
         }
@@ -521,7 +534,7 @@ impl Files {
         into: &Path,
     ) -> Result<u64, FilesError> {
         let base = path.rsplit('/').next().unwrap_or(path);
-        let validate = if scope.host == tauminus_domain::HostRef::Local {
+        let validate = if scope.host == HostRef::Local {
             tauminus_domain::native_transfer_name
         } else {
             local_name
@@ -533,6 +546,7 @@ impl Files {
         let label = destination.display().to_string();
         self.queue(
             0,
+            None,
             Direction::Download,
             name,
             format!("{}/{}", scope.root.as_str().trim_end_matches('/'), path),
@@ -557,6 +571,7 @@ impl Files {
     ) -> Result<u64, FilesError> {
         self.queue(
             session,
+            None,
             Direction::Copy,
             name.to_owned(),
             path.to_owned(),
@@ -659,6 +674,7 @@ impl Files {
         };
         self.queue(
             id,
+            None,
             Direction::Download,
             name,
             remote.to_owned(),
@@ -705,6 +721,7 @@ impl Files {
         };
         self.queue(
             id,
+            None,
             Direction::Upload,
             name,
             local.display().to_string(),
@@ -770,6 +787,7 @@ impl Files {
         };
         self.queue(
             destination,
+            Some(source),
             Direction::Copy,
             name,
             format!("{from_host}:{from}"),
@@ -855,6 +873,9 @@ impl Files {
         {
             let mut state = self.inner.lock();
             let item = state.items.get(&transfer).ok_or(FilesError::NoTransfer)?;
+            if item.retired {
+                return Err(FilesError::NoSession);
+            }
             let hosts = match &item.target {
                 QueuedTarget::Remote(target) => Some((
                     target.host.clone(),
@@ -944,33 +965,48 @@ impl Files {
     /// sessions and idle connections. Finished rows stay as they are. Returns
     /// how many transfers it cancelled.
     pub fn cancel_host(&self, host: &HostId) -> usize {
-        let ids: Vec<u64> = {
-            let state = self.inner.lock();
-            state
-                .machine
-                .list()
-                .into_iter()
-                .filter(|shown| {
-                    matches!(
-                        shown.status,
-                        TransferStatus::Queued
-                            | TransferStatus::Transferring
-                            | TransferStatus::Paused
-                    )
-                })
-                .filter(|shown| {
-                    state
-                        .items
-                        .get(&shown.id)
-                        .is_some_and(|item| hosts_of(&item.target).contains(host))
-                })
-                .map(|shown| shown.id)
-                .collect()
-        };
-        let cancelled = self.cancel_many(&ids);
         let mut state = self.inner.lock();
         state.sessions.retain(|_, session| session.host != *host);
         state.idle.remove(host);
+        state.gates.remove(host);
+        state.pending.retain(|pending| {
+            &pending.target.host != host
+                && pending
+                    .target
+                    .origin
+                    .as_ref()
+                    .is_none_or(|side| &side.host != host)
+        });
+        let mut cancelled = 0;
+        let rows = state.machine.list();
+        for row in rows {
+            let Some(item) = state.items.get_mut(&row.id) else {
+                continue;
+            };
+            if !hosts_of(&item.target).contains(host) {
+                continue;
+            }
+            item.retired = true;
+            item.last = None;
+            if let QueuedTarget::Directory(handle) = &mut item.target {
+                *handle = None;
+            }
+            if matches!(
+                row.status,
+                TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused
+            ) && let Ok(effect) = state.machine.cancel(row.id)
+            {
+                match effect {
+                    TransferEffect::Signal => signal(&mut state, row.id),
+                    TransferEffect::Discard => release(&mut state, row.id),
+                    TransferEffect::None => {}
+                }
+                cancelled += 1;
+            }
+        }
+        prune(&mut state);
+        drop(state);
+        pump(&self.inner);
         cancelled
     }
 
@@ -1078,6 +1114,7 @@ impl Files {
     fn queue(
         &self,
         session: u64,
+        origin_session: Option<u64>,
         direction: Direction,
         name: String,
         source: String,
@@ -1088,6 +1125,11 @@ impl Files {
         let (progress_tx, progress) = watch::channel(TransferProgress::default());
         let id = {
             let mut state = self.inner.lock();
+            if (session != 0 && !state.sessions.contains_key(&session))
+                || origin_session.is_some_and(|origin| !state.sessions.contains_key(&origin))
+            {
+                return Err(FilesError::NoSession);
+            }
             if state.writing.contains_key(&key) {
                 return Err(FilesError::Busy(key));
             }
@@ -1126,6 +1168,7 @@ impl Files {
             state.items.insert(
                 id,
                 Item {
+                    retired: false,
                     session,
                     direction,
                     name,
@@ -1416,7 +1459,7 @@ type Discard = (Target, String, Option<Arc<dyn SftpPort>>);
 fn take_for_discard(state: &mut State, id: u64) -> Option<Discard> {
     let item = state.items.get_mut(&id)?;
     item.note = None;
-    let (ran, key) = (item.ran, item.key.clone());
+    let (ran, key) = (item.ran && !item.retired, item.key.clone());
     let Some(remote) = item.target.remote().cloned() else {
         release_key(state, &key, id);
         return None;
@@ -1753,6 +1796,7 @@ fn release_ready_directories(state: &mut State) -> Vec<u64> {
         directories,
         machine,
         cleaning,
+        items,
         ..
     } = state;
     directories.retain(|id, waiting| {
@@ -1764,6 +1808,16 @@ fn release_ready_directories(state: &mut State) -> Vec<u64> {
                 .iter()
                 .any(|child| matches!(machine.status(*child), Some(TransferStatus::Cancelled)))
             {
+                if children
+                    .iter()
+                    .any(|child| items.get(child).is_some_and(|item| item.retired))
+                    && let Some(parent) = items.get_mut(id)
+                {
+                    parent.retired = true;
+                    if let QueuedTarget::Directory(handle) = &mut parent.target {
+                        *handle = None;
+                    }
+                }
                 abandoned_directories.push(*id);
                 return false;
             }
@@ -1938,14 +1992,16 @@ async fn work(inner: Arc<Inner>, run: Run) {
     // while this runs is seen. A stop was asked and something else went
     // wrong meanwhile: the user wanted it stopped.
     let clean = matches!(outcome, TransferOutcome::Done);
-    let status = {
+    let (status, discard) = {
         let mut state = inner.lock();
         if matches!(outcome, TransferOutcome::Failed(_)) && state.machine.stop_of(run.id).is_some()
         {
             outcome = TransferOutcome::Stopped;
         }
         let status = state.machine.finish(run.id, outcome);
-        if status == Ok(TransferStatus::Cancelled) {
+        let discard = status == Ok(TransferStatus::Cancelled)
+            && state.items.get(&run.id).is_some_and(|item| !item.retired);
+        if discard {
             // Its part files go next: the row says so from the first read.
             state.cleaning.insert(run.id);
         }
@@ -1957,21 +2013,20 @@ async fn work(inner: Arc<Inner>, run: Run) {
             // serves a discard. An upload's session is let go.
             item.last = last
                 .clone()
-                .filter(|_| item.direction == Direction::Download);
+                .filter(|_| !item.retired && item.direction == Direction::Download);
         }
-        status.ok()
+        // Pool a completed transfer's session under the same lock as host removal.
+        if clean
+            && state.items.get(&run.id).is_some_and(|item| !item.retired)
+            && let Some(session) = sftp.take()
+        {
+            keep_idle(&inner, &mut state, &run.target.login, session);
+        }
+        (status.ok(), discard)
     };
-    // Only a session that carried a transfer to its end serves the next
-    // one. One cut by a pause or a cancel, or that ended with an error,
-    // is not handed on.
-    if let Some(session) = sftp
-        && clean
-    {
-        keep_idle(&inner, &run.target.login, session);
-    }
     // The slot is free. A cancelled item still holds its target while its
     // part files go.
-    if status == Some(TransferStatus::Cancelled) {
+    if discard {
         discard_and_report(&inner, run.id, &run.target, &run.key, last.as_ref()).await;
     }
     {
@@ -2011,10 +2066,9 @@ const IDLE_AFTER: Duration = Duration::from_millis(200);
 /// and closes it by dropping it after [`IDLE_AFTER`]. Each stay has its own
 /// number, so the expiry of an earlier stay never evicts a session that was
 /// taken and left again.
-fn keep_idle(inner: &Arc<Inner>, login: &Login, session: Arc<dyn SftpPort>) {
+fn keep_idle(inner: &Arc<Inner>, state: &mut State, login: &Login, session: Arc<dyn SftpPort>) {
     let host = &login.host;
     let stay = {
-        let mut state = inner.lock();
         state.idle_seq += 1;
         let stay = state.idle_seq;
         let pool = state.idle.entry(host.clone()).or_default();

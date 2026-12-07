@@ -8,7 +8,7 @@ import { render } from "vitest-browser-react";
 import { AppShell } from "@/app/shell.ts";
 import { Root } from "@/app/Root.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
-import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
+import { HOME_PROJECT, HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { fakeForwards } from "@/ipc/fake-forwards.ts";
@@ -157,6 +157,50 @@ describe("the question before a host is deleted", () => {
     expect(page.getByRole("dialog").elements()).toHaveLength(0);
   });
 
+  it.each([false, true])(
+    "deletes only the matching pane of a shared tab (host project: %s)",
+    async (anchored) => {
+      const { app, host } = await setup();
+      const other = app.hosts.getSnapshot().view.hosts.find((item) => item.label === "other")!;
+      if (!host.target || !other.target) throw new Error("missing SSH target");
+      app.workspace.newTab(
+        anchored ? { ...HOME_TERMINAL, host: host.id, project: "work-project" } : HOME_TERMINAL,
+        {
+          kind: "host",
+          hostId: host.id,
+          label: host.label,
+          target: host.target,
+        },
+      );
+      app.workspace.split("row", {
+        kind: "host",
+        hostId: other.id,
+        label: other.label,
+        target: other.target,
+      });
+      const shared = app.workspace.activeTab!;
+      const survivor = shared.focused;
+      await waitFor(() =>
+        expect(app.hostImpact(host.id, { kind: "ready", transfers: [] }).sessions).toEqual([
+          "work",
+        ]),
+      );
+      expect(app.hostImpact(host.id, { kind: "ready", transfers: [] }).tabs).toEqual([]);
+      app.askDeleteHost(host.id);
+      const dialog = question();
+      const list = dialog.getByRole("list", { name: "Open on work" });
+      await expect.element(list.getByText("work", { exact: true })).toBeVisible();
+      expect(list.getByText("other", { exact: true }).elements()).toHaveLength(0);
+      await dialog.getByRole("button", { name: "End them" }).click();
+      await waitFor(() => expect(savedLabels(app)).toEqual(["other"]));
+      const kept = app.workspace.getSnapshot().tabs.find((tab) => tab.id === shared.id)!;
+      expect(paneIds(kept.root)).toEqual([survivor]);
+      expect(kept.host).toBeNull();
+      expect(app.tabPlace(kept).host).toBe(other.id);
+      expect(app.workspace.terminal(survivor)?.spec).toMatchObject({ hostId: other.id });
+    },
+  );
+
   it("lists what is open by count and name, and puts Cancel first", async () => {
     const { app, host, files } = await setup({ tunnel: true });
     expect(app.connectHost(host).ok).toBe(true);
@@ -185,6 +229,37 @@ describe("the question before a host is deleted", () => {
     await expect.element(dialog.getByRole("button", { name: "Detach", exact: true })).toBeVisible();
     expect(dialog.getByRole("button", { name: /keep running/u }).elements()).toHaveLength(0);
     await expect.element(dialog.getByText(/remote process is unverified/u)).toBeVisible();
+  });
+
+  it("shows the names of both attached Herdr sessions before offering End", async () => {
+    const { app, host } = await setup();
+    const sessions = [
+      { id: "t1", name: "build", space: "s1", witness: 1_700_000_000_123 },
+      { id: "t2", name: "deploy", space: "s1", witness: 1_700_000_000_456 },
+    ];
+    fakeRuntimeControls.herdr(host.id, sessions);
+    for (const session of sessions) {
+      expect(
+        app.attachRuntimeSession(
+          host.id,
+          { instance: "herdr:core", runtimeId: session.id },
+          session.witness,
+          HOME_TERMINAL,
+          { session: session.name, space: session.space },
+        ).ok,
+      ).toBe(true);
+    }
+    await waitFor(() =>
+      expect(app.hostImpact(host.id, { kind: "ready", transfers: [] }).sessions).toEqual([
+        "build",
+        "deploy",
+      ]),
+    );
+    app.askDeleteHost(host.id);
+    const dialog = question();
+    const row = dialog.getByRole("listitem").filter({ hasText: "2 sessions" });
+    await expect.element(row.getByText("build, deploy")).toBeVisible();
+    await expect.element(dialog.getByRole("button", { name: "End them" })).toBeVisible();
   });
 
   it("deletes with one button when nothing is open on the host", async () => {

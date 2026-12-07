@@ -129,8 +129,24 @@ describe("computeHostImpact", () => {
     });
     expect(result.tabs).toEqual(["deploy", "logs", "more"]);
     // Two windows of one session are one session; another session is another.
-    expect(result.sessions).toEqual(["db", "ops", "ops"]);
+    expect(result.sessions).toEqual(["db", "$1", "$2"]);
     expect(result.open).toBe(true);
+  });
+
+  it("names each attached Herdr session even when the host label is shared", () => {
+    const spec = herdr("db");
+    if (spec.kind !== "runtime") throw new Error("expected a runtime");
+    const result = impact({
+      tabs: [
+        tab(
+          "shared",
+          ...["build", "deploy"].map((session) =>
+            pane({ ...spec, session, key: { ...spec.key, runtimeId: session + "-id" } }),
+          ),
+        ),
+      ],
+    });
+    expect(result.sessions).toEqual(["build", "deploy"]);
   });
 
   it("keeps a detach's runtimes apart from the sessions that end with their tab", () => {

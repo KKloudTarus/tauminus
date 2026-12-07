@@ -21,6 +21,7 @@ export interface ImpactPane {
 export interface ImpactTab {
   readonly id: string;
   readonly name: string;
+  readonly closes?: boolean;
   readonly panes: readonly ImpactPane[];
 }
 
@@ -67,6 +68,8 @@ function isActive(transfer: TransferView): boolean {
 
 /** The label a pane's session is listed by. */
 function labelOf(spec: SessionSpec | undefined, fallback: string): string {
+  if (spec?.kind === "runtime") return spec.session || spec.key.runtimeId;
+  if (spec?.kind === "runtime-new" && spec.name) return spec.name;
   return spec && "label" in spec && spec.label !== "" ? spec.label : fallback;
 }
 
@@ -110,7 +113,7 @@ export function computeHostImpact(input: HostImpactInput): HostImpact {
           .filter((transfer) => isActive(transfer) && transfer.hosts.includes(input.host))
           .map((transfer) => transfer.name)
       : [];
-  const tabs = input.tabs.map((tab) => tab.name);
+  const tabs = input.tabs.filter((tab) => tab.closes !== false).map((tab) => tab.name);
   return {
     tabs,
     sessions,
