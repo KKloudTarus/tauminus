@@ -312,6 +312,7 @@ describe("GitDiffTab diff line notes", () => {
       name: "flight_plan.txt",
       source: "flight_plan.txt",
       destination: remote,
+      hosts: [],
       done: 7,
       total: 7,
       resumedFrom: 0,
