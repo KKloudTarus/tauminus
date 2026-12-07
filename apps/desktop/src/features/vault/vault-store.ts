@@ -100,8 +100,8 @@ export class VaultStore {
     return this.#thenRefresh(this.#client.saveIdentity(edit));
   }
 
-  deleteIdentity(id: string): Promise<void> {
-    return this.#thenRefresh(this.#client.deleteIdentity(id));
+  deleteIdentity(id: string, expectedHosts: [string, string][]): Promise<void> {
+    return this.#thenRefresh(this.#client.deleteIdentity(id, expectedHosts));
   }
 
   async setIdle(minutes: number): Promise<void> {

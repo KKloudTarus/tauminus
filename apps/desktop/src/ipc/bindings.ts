@@ -792,7 +792,7 @@ export const commands = {
 	identitiesList: () => typedError<IdentityView[], CommandError>(__TAURI_INVOKE("identities_list")),
 	/**  Adds or edits an identity. Returns its id. */
 	identitySave: (identity: IdentityEdit) => typedError<string, CommandError>(__TAURI_INVOKE("identity_save", { identity })),
-	identityDelete: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("identity_delete", { id })),
+	identityDelete: (id: string, expectedHosts: ([string, string])[]) => typedError<null, CommandError>(__TAURI_INVOKE("identity_delete", { id, expectedHosts })),
 	/**
 	 *  Adds an identity's public key to `~/.ssh/authorized_keys` on a saved
 	 *  host, signing in as a connect to that host would, prompts included.

@@ -46,7 +46,7 @@ export interface VaultClient {
   removeKnownHost(line: number, token: string): Promise<void>;
   identities(): Promise<IdentityView[]>;
   saveIdentity(identity: IdentityEdit): Promise<string>;
-  deleteIdentity(id: string): Promise<void>;
+  deleteIdentity(id: string, expectedHosts: [string, string][]): Promise<void>;
   /** Adds an identity's public key to `authorized_keys` on a saved host,
    * asking `onPrompt` what a connect to it would ask. */
   installKey(identity: string, host: string, onPrompt: PromptHandler): Promise<void>;
@@ -82,7 +82,7 @@ export const tauriVault: VaultClient = {
   removeKnownHost: (line, token) => done(commands.knownHostRemove(line, token)),
   identities: () => unwrap(commands.identitiesList()),
   saveIdentity: (identity) => unwrap(commands.identitySave(identity)),
-  deleteIdentity: (id) => done(commands.identityDelete(id)),
+  deleteIdentity: (id, expectedHosts) => done(commands.identityDelete(id, expectedHosts)),
   installKey: (identity, host, onPrompt) => {
     const prompts = promptChannel(onPrompt);
     return done(commands.identityInstall(identity, host, prompts));

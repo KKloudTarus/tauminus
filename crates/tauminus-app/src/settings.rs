@@ -875,9 +875,7 @@ impl SettingsBook {
         F: Future<Output = Result<T, SettingsBookError>> + Send + 'static,
     {
         let wait = self.core.timeout;
-        let guard = timeout(wait, Arc::clone(&self.core.writer).lock_owned())
-            .await
-            .map_err(|_| SettingsBookError::TimedOut("an earlier change is still being saved"))?;
+        let guard = self.hold_changes().await?;
         let core = Arc::clone(&self.core);
         let task = tokio::spawn(async move {
             let _guard = guard;
@@ -892,6 +890,21 @@ impl SettingsBook {
                 "the settings store did not answer in time",
             )),
         }
+    }
+
+    /// Keep effective settings stable through a mutation based on what the user reviewed.
+    ///
+    /// # Errors
+    /// Returns a timeout if a pending save cannot finish in time.
+    pub async fn hold_changes(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, SettingsBookError> {
+        timeout(
+            self.core.timeout,
+            Arc::clone(&self.core.writer).lock_owned(),
+        )
+        .await
+        .map_err(|_| SettingsBookError::TimedOut("an earlier change is still being saved"))
     }
 
     /// Waits up to `wait` for the change in flight, if any, to settle. `true`

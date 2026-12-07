@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useState } from "react";
-import type { IdentityView, SettingsSpec } from "@/ipc/index.ts";
+import { SessionCommandError, type IdentityView, type SettingsSpec } from "@/ipc/index.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { authSettings, formFrom, withIdentity } from "@/features/hosts/add-host.ts";
 import type { indexAssignments } from "./assignments.ts";
@@ -69,6 +69,9 @@ export function IdentityDetails({
   const [message, setMessage] = useState("");
   const names = assignments?.labelsByIdentity.get(identity.id) ?? [];
   const host = tools.host;
+  async function reloadAssignments() {
+    await Promise.all([tools.shell.hosts.load(), tools.shell.settings.load()]);
+  }
   const [reviewed, setReviewed] = useState<string>();
   const login: SettingsSpec =
     host && (identity.hasKey || identity.hasPassword)
@@ -231,11 +234,21 @@ export function IdentityDetails({
           <p>
             Delete {identity.name}?{" "}
             {!assignments
-              ? "Host assignments are unavailable until saved hosts load."
+              ? "Host assignments are unavailable. Reload saved hosts and connection settings to review them."
               : names.length
                 ? "Hosts using this identity: " + names.join(", ")
                 : "No host uses this identity."}
           </p>
+          {!assignments && (
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => void run(reloadAssignments)}
+            >
+              Reload assignments
+            </button>
+          )}
           <button type="button" className="btn" disabled={busy} onClick={() => setConfirm(false)}>
             Cancel
           </button>
@@ -245,7 +258,18 @@ export function IdentityDetails({
             disabled={busy || !assignments}
             onClick={() =>
               void run(async () => {
-                await store.deleteIdentity(identity.id);
+                if (!assignments) return;
+                const acknowledged = tools.hosts
+                  .filter((saved) => assignments.identityByHost.get(saved.id) === identity.id)
+                  .map<[string, string]>((saved) => [saved.id, saved.label]);
+                try {
+                  await store.deleteIdentity(identity.id, acknowledged);
+                } catch (error) {
+                  if (error instanceof SessionCommandError && error.code === "needs_review") {
+                    await reloadAssignments();
+                  }
+                  throw error;
+                }
                 onBack();
               })
             }

@@ -15,6 +15,8 @@ use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
 use crate::{Paths, install, specta_builder};
 
+mod identity_delete;
+
 pub(crate) struct Scratch(std::path::PathBuf);
 
 impl Drop for Scratch {
@@ -104,7 +106,7 @@ fn identity_delete_preserves_the_identity_when_the_host_book_cannot_open() {
     let before = call(&app, "identities_list", json!({})).unwrap();
     assert_eq!(before[0]["id"], id);
     assert_eq!(
-        call(&app, "identity_delete", json!({"id":id})).unwrap_err()["code"],
+        call(&app, "identity_delete", json!({"id":id,"expectedHosts":[]})).unwrap_err()["code"],
         "store_failed"
     );
     call(&app, "vault_lock", json!({})).unwrap();

@@ -272,7 +272,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         vault::known_host_remove,
         vault::identities_list,
         vault::identity_save,
-        vault::identity_delete,
+        vault::identity_delete::<tauri::Wry>,
         ssh::identity_install,
         history::history_record,
         history::history_recent_commands,

@@ -16,7 +16,7 @@ use tauminus_app::vault::{
     VaultError, VaultStatus,
 };
 use tauminus_domain::SecretSlot;
-use tauri::State;
+use tauri::{Manager as _, State};
 
 use crate::ipc::{CommandError, ErrorCode};
 
@@ -558,16 +558,59 @@ pub(crate) async fn identity_save(
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn identity_delete(
-    vault: VaultState<'_>,
-    gate: State<'_, crate::sync::Gate>,
-    hosts: State<'_, crate::hosts::Hosts>,
+pub(crate) async fn identity_delete<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     id: String,
+    mut expected_hosts: Vec<(String, String)>,
 ) -> Result<(), CommandError> {
-    hosts.book()?;
-    let (before, after) = vault.delete_identity_printed(id).await?;
-    gate.identities_edited(&hosts, &before, &after).await;
-    Ok(())
+    // Keep both source locks until the vault worker commits, even if the
+    // webview closes after the command starts.
+    tauri::async_runtime::spawn(async move {
+        let hosts = app.state::<crate::hosts::Hosts>();
+        let book = hosts.book()?;
+        let settings = app.state::<crate::settings::Settings>();
+        let vault = app.state::<Arc<Vault>>();
+        let (before, after) = {
+            let inventory = book.reading().await;
+            let mut settings_guard = None;
+            let mut actual = Vec::new();
+            for host in inventory
+                .hosts()
+                .filter(|host| host.protocol != tauminus_domain::Protocol::Telnet)
+            {
+                let assigned = match inventory
+                    .identity(&host.id)
+                    .map_err(|err| CommandError::new(ErrorCode::StoreFailed, err.to_string()))?
+                {
+                    Some(identity) => Some(identity),
+                    None => {
+                        if settings_guard.is_none() {
+                            settings_guard = Some(settings.book()?.hold_changes().await?);
+                        }
+                        book.link_settings(&host.id).identity
+                    }
+                };
+                if assigned.as_ref().is_some_and(|value| value.as_str() == id) {
+                    actual.push((host.id.as_str().to_owned(), host.label.as_str().to_owned()));
+                }
+            }
+            actual.sort_unstable();
+            expected_hosts.sort_unstable();
+            if actual != expected_hosts {
+                return Err(CommandError::new(
+                    ErrorCode::NeedsReview,
+                    "Host assignments changed. Review the updated list before confirming deletion.",
+                ));
+            }
+            vault.delete_identity_printed(id).await?
+        };
+        app.state::<crate::sync::Gate>()
+            .identities_edited(&hosts, &before, &after)
+            .await;
+        Ok(())
+    })
+    .await
+    .map_err(|err| CommandError::new(ErrorCode::StoreFailed, err.to_string()))?
 }
 
 /// The `authorized_keys` line of an OpenSSH private key, which must decode
