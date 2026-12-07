@@ -65,7 +65,9 @@ async function restored({
   });
   const { added: project } = await projects.add({ host, name: "Reports", path: FOLDER });
   const sessions = fakeSessionsOver(projects);
+  let finishAgent: ((code: number) => void) | undefined;
   const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+    if (spec.kind === "plain-agent") finishAgent = (code) => events.onExit(code, false);
     if (reject && spec.kind === "plain-agent") {
       throw new SessionCommandError({ code: "not_found", message: MISSING_CLI });
     }
@@ -136,6 +138,10 @@ async function restored({
     project,
     tab,
     store,
+    exitAgent: (code: number) => {
+      if (!finishAgent) throw new Error("Expected an opened agent PTY");
+      finishAgent(code);
+    },
   };
 }
 
@@ -244,8 +250,8 @@ it("keeps an invalid Claude reference inert until clicked, then displays the cau
   expect(fakeAgents.starts).toEqual([]);
 });
 
-it("restores a local Codex conversation inertly and falls back to its project shell when the CLI exits nonzero", async () => {
-  const { resume, opened, project, tab } = await restored({ local: true, cli: "codex" });
+it("restores a local Codex conversation inertly and opens its project shell when the resume command fails during startup", async () => {
+  const { resume, opened, project, tab, exitAgent } = await restored({ local: true, cli: "codex" });
   await expect.element(resume).toBeEnabled();
   expect(fakeAgents.starts).toEqual([]);
   await resume.click();
@@ -260,8 +266,7 @@ it("restores a local Codex conversation inertly and falls back to its project sh
       executable: null,
     },
   ]);
-  // FakeShell consumes actual input and emits the same exit notification as the native PTY.
-  terminal().terminal.input("exit 23\r", true);
+  exitAgent(23);
   await vi.waitFor(() =>
     expect(terminal().spec).toMatchObject({ kind: "local", project: project.id }),
   );
@@ -271,6 +276,35 @@ it("restores a local Codex conversation inertly and falls back to its project sh
   expect(app.workspace.paneCount).toBe(1);
   expect(opened().slice(-2)).toEqual(["plain-agent", "local"]);
 });
+
+it.each(["typed input", "agent prompt"] as const)(
+  "keeps the transcript and resume action after an established agent crashes (%s)",
+  async (ready) => {
+    const { resume, opened, store, exitAgent } = await restored({ local: true, cli: "codex" });
+    await resume.click();
+    await vi.waitFor(() => expect(terminal().getStatus().kind).toBe("running"));
+    const original = terminal();
+    if (ready === "typed input") {
+      original.terminal.input("echo retained-transcript\r", true);
+      await vi.waitUntil(() => screenText().includes("retained-transcript"));
+    } else {
+      const spec = original.spec;
+      if (spec.kind !== "plain-agent" || !spec.key)
+        throw new Error("Expected the resumed agent key");
+      fakeAgents.report(spec.key, { source: "screen", activity: "idle" });
+    }
+    const beforeExit = screenText();
+    exitAgent(23);
+    await expect.element(resume).toBeEnabled();
+    expect(terminal()).toBe(original);
+    expect(screenText()).toBe(beforeExit);
+    expect(opened().at(-1)).toBe("plain-agent");
+    await store.close();
+    expect(store.saved?.tabs[0]?.tree).toMatchObject({
+      launch: { reason: "plainAgentExited", conversation: { cli: "codex", id: ID, hostId: null } },
+    });
+  },
+);
 
 it("shows the rejected launch reason in a usable plain shell in the same remote project", async () => {
   const { resume, opened, host, project, tab } = await restored({ reject: true });

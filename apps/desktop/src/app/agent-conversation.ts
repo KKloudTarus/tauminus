@@ -62,6 +62,13 @@ export function rememberPaneConversation(
   // attachment may supply new metadata for an existing saved runtime.
   if (terminal.getStatus().kind !== "running") return;
   const row = paneAgent(shell, pane);
+  if (
+    row &&
+    (row.source === "hook" || row.source === "screen" || row.source === "osc7501") &&
+    (row.activity === "working" || row.activity === "needsInput" || row.activity === "idle")
+  ) {
+    terminal.agentReady = true;
+  }
   if (row?.cli && row.conversation) {
     terminal.rememberConversation({ cli: row.cli, id: row.conversation, hostId: row.key.hostId });
   }
@@ -128,6 +135,13 @@ export function resumeLostPane(shell: AppShell, pane: PaneId): void {
   if (!terminal || resumed === undefined) return;
   const check = () => {
     const state = terminal.getStatus();
+    // An opened PTY can still be about to reject the reference. Once the
+    // agent presents an evidenced prompt/turn or the person uses the pane,
+    // its eventual exit belongs to that conversation. Keep the transcript.
+    if (terminal.agentReady || terminal.used) {
+      stop();
+      return;
+    }
     if (state.kind !== "exited" && state.kind !== "failed" && state.kind !== "cached") return;
     stop();
     // Loss of a connection says nothing about whether the resumed process failed.

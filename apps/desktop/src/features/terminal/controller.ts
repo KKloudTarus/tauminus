@@ -1335,6 +1335,9 @@ export class TerminalController {
     );
   }
 
+  /** The launched CLI has presented its own prompt, turn or result. */
+  agentReady = false;
+
   rememberConversation(conversation: ConversationSpec): void {
     const spec = this.#spec;
     if (spec.kind !== "plain-agent" && spec.kind !== "runtime") return;
@@ -2958,6 +2961,7 @@ export class TerminalController {
     // The backend counts output per session, from its first byte, which
     // may be parsed before `open` returns.
     this.#parsedBytes = 0;
+    this.agentReady = false;
     // The new session's first screen is its own to mark.
     this.#sessionWritten = 0;
     this.#sessionParsed = 0;
