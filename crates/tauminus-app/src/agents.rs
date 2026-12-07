@@ -261,6 +261,8 @@ pub enum Applied {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRow {
     pub key: SessionKey,
+    /// The launch token the guard broker registered, if this session has one.
+    pub agent: Option<LaunchToken>,
     /// `None` for a session found without a launch of Tauminus.
     pub cli: Option<AgentCli>,
     pub project: Option<ProjectId>,
@@ -838,6 +840,7 @@ impl Book {
     fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
         AgentRow {
             key: key.clone(),
+            agent: record.agent.clone(),
             cli: record.cli,
             project: record.project.clone(),
             state: record.state,
