@@ -59,12 +59,16 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
       shell.showTree();
     });
   };
-  const { open, opening, dialog } = useOpenRow(shell, () => {
-    const tab = shell.workspace.activeTab;
-    showHosts();
-    if (tab) shell.revealTab(tab.id);
-    if (!shell.getState().navSheet) shell.focusShownPane();
-  });
+  const { open, opening, dialog } = useOpenRow(
+    shell,
+    () => {
+      const tab = shell.workspace.activeTab;
+      showHosts();
+      if (tab) shell.revealTab(tab.id);
+      if (!shell.getState().navSheet) shell.focusShownPane();
+    },
+    () => close(false),
+  );
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
   );

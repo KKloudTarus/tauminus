@@ -14,6 +14,8 @@ fn separate_failed_turns_reach_the_view_with_distinct_result_serials() {
             RuntimeInstance::tmux(1, 1),
             RuntimeId::parse("$1").unwrap(),
         ),
+        agent: None,
+        guard_held: false,
         cli: None,
         project: None,
         state: AgentState::launched(HostTime(1)),
