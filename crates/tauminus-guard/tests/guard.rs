@@ -174,6 +174,10 @@ impl Broker {
 
     /// Sends a heartbeat every second until `stop_beating`.
     fn beat(&self) {
+        self.beat_revision(1);
+    }
+
+    fn beat_revision(&self, revision: u64) {
         *self.beating.lock().unwrap() = true;
         let stdin = Arc::clone(&self.stdin);
         let beating = Arc::clone(&self.beating);
@@ -181,7 +185,7 @@ impl Broker {
             let mut seq = 0;
             while *beating.lock().unwrap() {
                 seq += 1;
-                let beat = json!({"type": "heartbeat", "seq": seq, "revision": 1});
+                let beat = json!({"type": "heartbeat", "seq": seq, "revision": revision});
                 if let Some(stdin) = stdin.lock().unwrap().as_mut() {
                     let _ = stdin.write_all(&frame(&beat));
                 }
@@ -330,6 +334,10 @@ fn run_planned_hook(plan: &LaunchPlan, settings: &Value, input: &Value) -> Child
 }
 
 fn guarded_claude_plan(broker: &Broker) -> LaunchPlan {
+    guarded_claude_executable(broker, "/bin/claude")
+}
+
+fn guarded_claude_executable(broker: &Broker, cli: &str) -> LaunchPlan {
     let request = LaunchRequest {
         cli: AgentCli::ClaudeCode,
         args: vec![],
@@ -342,7 +350,7 @@ fn guarded_claude_plan(broker: &Broker) -> LaunchPlan {
     };
     plan_guarded_claude(
         &FoundAgent {
-            executable: "/bin/claude".into(),
+            executable: cli.into(),
             version: Some("2.1.332".into()),
         },
         &request,
@@ -351,6 +359,50 @@ fn guarded_claude_plan(broker: &Broker) -> LaunchPlan {
         broker.spool.to_str().unwrap(),
     )
     .unwrap()
+}
+
+#[test]
+#[ignore = "requires official Linux Claude Code 2.1.332 and python3"]
+fn vendor_shell_marker_is_held_by_the_real_guard() {
+    const MARKER: &str = "printf fixture > ran-shell.txt";
+    let cli = std::env::var("TAUMINUS_CLAUDE_CLI").expect("set the path to Claude Code 2.1.332");
+    let broker = Broker::start(1);
+    let plan = guarded_claude_executable(&broker, &cli);
+    broker.send(
+        &json!({"type": "policy", "revision": 2, "active": true, "allow": [], "deny": ["printf *"]}),
+    );
+    broker.expect("applied");
+    broker.beat_revision(2);
+    let child = Command::new("python3")
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tauminus-agents/tests/guarded_claude/terminal.py"),
+        )
+        .arg(&broker.dir.0)
+        .arg("--broker-marker")
+        .args(plan.argv)
+        .env_clear()
+        .envs(plan.env)
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &broker.home)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .spawn()
+        .unwrap();
+    let wait = Duration::from_secs(120);
+    assert_eq!(broker.expect_within("probe", wait)["agent"], key(1));
+    let held = broker.expect_within("held", wait);
+    assert_eq!(held["command"], MARKER);
+    assert_eq!(held["agent"], key(1));
+    let marker = broker.dir.0.join("work/ran-shell.txt");
+    assert!(!marker.exists());
+    broker.send(&json!({"type":"answer", "id":held["id"], "revision":2, "decision":"deny"}));
+    assert_eq!(broker.expect("cancelled")["id"], held["id"]);
+    let call = broker.expect("call");
+    assert_eq!(call["id"], held["id"]);
+    assert_eq!(call["outcome"], "denied");
+    assert!(output_within(child, wait).status.success());
+    assert!(!marker.exists());
+    assert!(broker.finish().0.status.success());
 }
 
 fn hook_settings(plan: &LaunchPlan) -> Value {

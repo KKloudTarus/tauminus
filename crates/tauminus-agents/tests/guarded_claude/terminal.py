@@ -14,6 +14,7 @@ import select
 import shutil
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import threading
@@ -55,6 +56,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             for block in blocks:
                 if block["type"] == "tool_result":
                     results.add(block["tool_use_id"])
+                    if block["tool_use_id"] == "toolu_shell":
+                        self.server.shell_result = block
                 elif block["type"] == "text":
                     for prompt in (SHELL_PROMPT, EDIT_PROMPT):
                         if prompt in block["text"]:
@@ -205,5 +208,24 @@ def main():
         run_batch(server, ROOT, WORK, sys.argv[2:], env)
 
 
+def broker_marker(argv):
+    version = subprocess.check_output([argv[0], "--version"], text=True)
+    assert version.split()[0] == "2.1.332"
+    WORK.mkdir()
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = {**os.environ, "SHELL": "/bin/bash", "ANTHROPIC_API_KEY": "sk-ant-offline-fixture",
+               "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+               "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
+               "NO_PROXY": "127.0.0.1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        subprocess.run([*argv, "-p", SHELL_PROMPT, "--no-session-persistence"],
+                       cwd=WORK, env=env, check=True, timeout=120, stdout=subprocess.DEVNULL)
+        result = server.shell_result
+        assert result.get("is_error") and "denied-by-user" in str(result["content"])
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[2] == "--broker-marker":
+        broker_marker(sys.argv[3:])
+    else:
+        main()
