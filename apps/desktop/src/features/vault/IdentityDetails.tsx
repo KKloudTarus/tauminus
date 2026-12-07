@@ -88,7 +88,7 @@ export function IdentityDetails({
   const [reviewed, setReviewed] = useState<string>();
   const login: SettingsSpec =
     host && (identity.hasKey || identity.hasPassword)
-      ? authSettings(withIdentity(formFrom(host, [identity]), identity))
+      ? authSettings(withIdentity(formFrom(host, [identity]), identity), host)
       : { identity: identity.id };
   const methods = host?.settings.methods ?? host?.target?.methods ?? [];
   const files = host?.settings.identityFiles ?? host?.target?.identityFiles ?? [];
