@@ -24,7 +24,9 @@ impl From<VaultError> for CommandError {
     fn from(error: VaultError) -> Self {
         let code = match &error {
             VaultError::Locked => ErrorCode::VaultLocked,
-            VaultError::WrongKey => ErrorCode::WrongPassword,
+            VaultError::WrongKey
+            | VaultError::WrongPasswordAttempts(_)
+            | VaultError::PasswordCooldown => ErrorCode::WrongPassword,
             VaultError::Missing | VaultError::NoSuchIdentity(_) => ErrorCode::NotFound,
             VaultError::Exists | VaultError::Invalid(_) => ErrorCode::InvalidArgument,
             VaultError::KeychainUnavailable(_)
@@ -104,6 +106,7 @@ pub(crate) struct IdentityView {
     pub(crate) has_password: bool,
     pub(crate) has_key: bool,
     pub(crate) public_key: Option<String>,
+    pub(crate) certificate_validity: Option<[String; 2]>,
     /// This device shares it through sync.
     pub(crate) sync: bool,
     /// Where a password manager holds a secret: names only.
@@ -112,7 +115,19 @@ pub(crate) struct IdentityView {
 
 impl From<IdentitySummary> for IdentityView {
     fn from(summary: IdentitySummary) -> Self {
+        let certificate_validity = summary
+            .public_key
+            .as_deref()
+            .zip(summary.certificate.as_deref())
+            .and_then(|(key, line)| tauminus_ssh::certificate_for(key, line).ok())
+            .map(|cert| {
+                [
+                    cert.valid_after().to_string(),
+                    cert.valid_before().to_string(),
+                ]
+            });
         Self {
+            certificate_validity,
             id: summary.id,
             name: summary.name,
             user: summary.user,
@@ -164,6 +179,8 @@ pub(crate) struct IdentityEdit {
     pub(crate) password: Option<String>,
     #[serde(default)]
     pub(crate) private_key: Option<String>,
+    #[serde(default)]
+    pub(crate) certificate: Option<String>,
     #[serde(default)]
     pub(crate) passphrase: Option<String>,
     #[serde(default)]
@@ -251,6 +268,55 @@ async fn allowed(
             "reading the password manager was not allowed",
         ))
     }
+}
+
+/// One known host key, with public metadata and an opaque token for owned records.
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KnownHostView {
+    host: String,
+    algorithm: String,
+    fingerprint: String,
+    source: String,
+    status: String,
+    line: u32,
+    token: Option<String>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn known_hosts_list(
+    store: State<'_, tauminus_ssh::HostKeyStore>,
+) -> Result<Vec<KnownHostView>, CommandError> {
+    let rows = store
+        .records()
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| KnownHostView {
+            host: r.host,
+            algorithm: r.algorithm,
+            fingerprint: r.fingerprint,
+            source: r.source,
+            status: r.status,
+            line: r.line,
+            token: r.token,
+        })
+        .collect())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn known_host_remove(
+    store: State<'_, tauminus_ssh::HostKeyStore>,
+    line: u32,
+    token: String,
+) -> Result<(), CommandError> {
+    store
+        .remove_record(line, &token)
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))
 }
 
 type VaultState<'a> = State<'a, Arc<Vault>>;
@@ -381,6 +447,7 @@ pub(crate) async fn identity_save(
         private_key,
         passphrase,
         generate,
+        certificate,
         sync,
         references,
     } = identity;
@@ -461,7 +528,18 @@ pub(crate) async fn identity_save(
         }
         _ => None,
     };
+    if let Some(line) = certificate.as_deref() {
+        let key = public_key.as_deref().ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::InvalidArgument,
+                "Import the matching private key with the certificate",
+            )
+        })?;
+        tauminus_ssh::certificate_for(key, line)
+            .map_err(|e| CommandError::new(ErrorCode::InvalidArgument, e))?;
+    }
     let input = IdentityInput {
+        certificate,
         id,
         name,
         user,

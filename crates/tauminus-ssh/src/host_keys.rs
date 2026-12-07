@@ -28,6 +28,7 @@ pub struct HostKeyStore {
     /// Held for each write to `remember_in`, so a key appended while
     /// another is being replaced is not lost.
     writing: Arc<Mutex<()>>,
+    changed: Arc<Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl HostKeyStore {
@@ -38,7 +39,44 @@ impl HostKeyStore {
             read_from,
             remember_in,
             writing: Arc::default(),
+            changed: Arc::default(),
         }
+    }
+
+    /// Lists public trust records. A refused changed key is associated with its recorded line.
+    pub async fn records(&self) -> Result<Vec<known_hosts::TrustRecord>, ConnectError> {
+        let store = self.clone();
+        let changed = self.changed.lock().await.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut rows = Vec::new();
+            for file in store
+                .read_from
+                .iter()
+                .chain(std::iter::once(&store.remember_in))
+            {
+                match std::fs::read(file) {
+                    Ok(bytes) => rows.extend(known_hosts::records(
+                        &bytes,
+                        file,
+                        *file == store.remember_in,
+                        &changed,
+                    )),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(ConnectError::Io(e)),
+                }
+            }
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| ConnectError::Io(std::io::Error::other(e)))?
+    }
+
+    /// Deletes only an unchanged line from the application's own file.
+    pub async fn remove_record(&self, line: u32, token: &str) -> std::io::Result<()> {
+        let _writing = self.writing.lock().await;
+        let bytes = tokio::fs::read(&self.remember_in).await?;
+        let kept = known_hosts::remove_record(&bytes, line, token)?;
+        replace_file(&self.remember_in, &kept, staging_names(&self.remember_in)).await
     }
 
     /// The OpenSSH locations: `~/.ssh/known_hosts`, `~/.ssh/known_hosts2`,
@@ -132,6 +170,17 @@ impl HostKeyStore {
         replace_file(&self.remember_in, &kept, staging_names(&self.remember_in)).await
     }
 
+    async fn note_changed(&self, recorded: &known_hosts::Location) -> std::io::Result<Vec<u8>> {
+        let bytes = tokio::fs::read(&recorded.file).await?;
+        if let Some(token) = known_hosts::token_at(&bytes, recorded) {
+            self.changed
+                .lock()
+                .await
+                .insert(recorded.to_string(), token);
+        }
+        Ok(bytes)
+    }
+
     /// Decides whether to continue with `presented`, given `known` from
     /// [`Self::load`], asking the user only when nothing about the key is on
     /// record. A changed key goes on only when `replace` approves this very
@@ -170,7 +219,10 @@ impl HostKeyStore {
         };
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         match known.verify(host, port, &key) {
-            Verdict::Known(_) => return Ok(()),
+            Verdict::Known(location) => {
+                self.changed.lock().await.remove(&location.to_string());
+                return Ok(());
+            }
             Verdict::Changed { recorded } => {
                 let saved = known.saved_keys(host, port);
                 // Any line for the host in that file, not only the first and
@@ -178,10 +230,11 @@ impl HostKeyStore {
                 // by its host field, and with it other pins. A file that
                 // cannot be read again counts as shared, so the advice names
                 // its lines instead of a command.
+                let recorded_bytes = self.note_changed(&recorded).await;
                 let shared = saved
                     .iter()
                     .any(|s| s.location.file == recorded.file && !s.only_this_host)
-                    || tokio::fs::read(&recorded.file).await.map_or(true, |bytes| {
+                    || recorded_bytes.map_or(true, |bytes| {
                         known_hosts::removal_unpins_others(&bytes, host, port)
                     });
                 // Every line Tauminus may rewrite: its own, naming this host

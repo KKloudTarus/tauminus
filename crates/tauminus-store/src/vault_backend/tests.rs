@@ -81,6 +81,7 @@ fn identity(id: &str) -> Identity {
         password: Some(secret("hunter2")),
         private_key: Some(secret("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")),
         passphrase: None,
+        certificate: None,
         public_key: Some("ssh-ed25519 AAAA deploy@host".into()),
         sync: false,
         references: SecretRefs::default(),

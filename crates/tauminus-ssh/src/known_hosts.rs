@@ -110,6 +110,113 @@ pub struct KnownHosts {
     entries: Vec<Entry>,
 }
 
+/// Public metadata for one trusted key. Only records owned by Tauminus carry a removal token.
+#[derive(Debug)]
+pub struct TrustRecord {
+    pub host: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub source: String,
+    pub status: String,
+    pub line: u32,
+    pub token: Option<String>,
+}
+
+fn line_token(line: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    BASE64.encode(&Sha256::digest(line))
+}
+
+pub(crate) fn remove_record(bytes: &[u8], line: u32, token: &str) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut removed = false;
+    for (n, raw) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        if usize::try_from(line).ok() == Some(n + 1)
+            && line_token(raw.strip_suffix(b"\n").unwrap_or(raw)) == token
+        {
+            removed = true;
+        } else {
+            kept.extend_from_slice(raw);
+        }
+    }
+    if !removed {
+        return Err(std::io::Error::other(
+            "Known hosts changed; reload before removing the key",
+        ));
+    }
+    Ok(kept)
+}
+
+pub(crate) fn records(
+    contents: &[u8],
+    file: &Path,
+    owned: bool,
+    changed: &std::collections::HashMap<String, String>,
+) -> Vec<TrustRecord> {
+    contents
+        .split(|b| *b == b'\n')
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let raw = std::str::from_utf8(line).ok()?;
+            let entry = parse_line(
+                raw,
+                Location {
+                    file: file.to_owned(),
+                    line: index + 1,
+                },
+            )
+            .ok()??;
+            let key = entry.key()?;
+            let token = line_token(line);
+            let location = entry.location.to_string();
+            let mismatch = changed
+                .get(&location)
+                .filter(|expected| **expected == token);
+            let name = match &entry.hosts {
+                Hosts::Patterns(patterns) => patterns
+                    .iter()
+                    .map(|(neg, name)| {
+                        if *neg {
+                            format!("!{name}")
+                        } else {
+                            name.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+                Hosts::Hashed { .. } => "Hashed hostname".to_string(),
+            };
+            Some(TrustRecord {
+                host: name,
+                algorithm: key.algorithm().to_string(),
+                fingerprint: key
+                    .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
+                    .to_string(),
+                source: format!(
+                    "{} ({location})",
+                    if owned { "Tauminus" } else { "OpenSSH" }
+                ),
+                status: match entry.marker {
+                    Marker::Revoked => "Revoked",
+                    Marker::CertAuthority => "Certificate authority",
+                    Marker::None if mismatch.is_some() => "Changed",
+                    Marker::None => "Trusted",
+                }
+                .into(),
+                line: u32::try_from(index + 1).ok()?,
+                token: owned.then_some(token),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn token_at(contents: &[u8], location: &Location) -> Option<String> {
+    contents
+        .split(|b| *b == b'\n')
+        .nth(location.line.checked_sub(1)?)
+        .map(line_token)
+}
+
 impl KnownHosts {
     /// Parses one file's contents. O(n) in its length.
     pub fn parse(contents: &[u8], file: &Path) -> (Self, Vec<Skipped>) {

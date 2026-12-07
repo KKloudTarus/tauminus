@@ -1117,6 +1117,7 @@ pub struct SyncData {
 /// `Debug` shows no secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SyncedIdentity {
+    pub certificate: Option<String>,
     pub id: String,
     pub name: String,
     pub user: Option<String>,
@@ -1137,6 +1138,10 @@ impl fmt::Debug for SyncedIdentity {
 
 /// Derives an OpenSSH private key's public half, `authorized_keys` form.
 pub trait KeyDeriver: Send + Sync + 'static {
+    /// Validates a user certificate against a locally derived public key.
+    fn check_certificate(&self, _public: &str, _certificate: &str) -> Result<(), String> {
+        Err("This key provider cannot validate certificates".into())
+    }
     /// # Errors
     /// Not a key, or the passphrase does not open it.
     fn public_key(&self, private_key: &str, passphrase: Option<&str>) -> Result<String, String>;

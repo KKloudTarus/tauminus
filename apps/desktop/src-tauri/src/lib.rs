@@ -262,6 +262,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         vault::vault_change_password,
         vault::vault_set_keychain,
         vault::vault_set_presence,
+        vault::known_hosts_list,
+        vault::known_host_remove,
         vault::identities_list,
         vault::identity_save,
         vault::identity_delete,
@@ -902,6 +904,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     // OpenSSH files are read but never written.
     let remember_in = config_dir.join("known_hosts");
     let store = HostKeyStore::new(HostKeyStore::openssh_files(home.as_deref()), remember_in);
+    app.manage(store.clone());
     let connector = RusshConnector::new(store, home.clone(), AgentSource::Environment);
     #[cfg(not(windows))]
     let connector = connector.with_security_key(Arc::new(tauminus_fido::HidSecurityKey::default()));

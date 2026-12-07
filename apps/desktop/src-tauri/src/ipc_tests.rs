@@ -4338,3 +4338,41 @@ fn host_metadata_omission_clear_and_favourite_edits_use_the_saved_record() {
         .is_err()
     );
 }
+
+#[test]
+fn keys_page_ipc_exposes_only_public_metadata() {
+    let (app, _dir) = app("keys-page-metadata");
+    call(&app, "vault_create", json!({"password":"correct horse"})).unwrap();
+    call(
+        &app,
+        "identity_save",
+        json!({"identity":{"name":"signing","password":"private-password","generate":"ed25519"}}),
+    )
+    .unwrap();
+    let rows = call(&app, "identities_list", json!({})).unwrap();
+    let row = rows[0].as_object().unwrap();
+    let fields: std::collections::BTreeSet<_> = row.keys().map(String::as_str).collect();
+    assert_eq!(
+        fields,
+        std::collections::BTreeSet::from([
+            "id",
+            "name",
+            "user",
+            "hasPassword",
+            "hasKey",
+            "publicKey",
+            "certificateValidity",
+            "sync",
+            "references"
+        ])
+    );
+    assert!(
+        row["publicKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("ssh-ed25519 ")
+    );
+    assert_eq!(row["hasPassword"], true);
+    assert_eq!(row["hasKey"], true);
+    assert!(!rows.to_string().contains("private-password"));
+}

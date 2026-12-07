@@ -47,6 +47,8 @@ struct IdentityRecord {
     passphrase: Option<Zeroizing<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certificate: Option<String>,
     /// This device shares it through sync.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sync: bool,
@@ -326,6 +328,7 @@ impl Opened {
             private_key: record.private_key,
             passphrase: record.passphrase,
             public_key: record.public_key,
+            certificate: record.certificate,
             sync: record.sync,
             references: record.references.into(),
         })
@@ -363,6 +366,7 @@ impl OpenPort for Opened {
             private_key: identity.private_key.clone(),
             passphrase: identity.passphrase.clone(),
             public_key: identity.public_key.clone(),
+            certificate: identity.certificate.clone(),
             sync: identity.sync,
             references: RefsRecord::from(&identity.references),
         };

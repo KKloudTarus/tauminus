@@ -39,6 +39,7 @@ const WORK: IdentityView = {
   user: null,
   hasPassword: false,
   hasKey: true,
+  certificateValidity: null,
   publicKey: "ssh-ed25519 AAAA",
   sync: false,
   references: {},
@@ -530,6 +531,7 @@ describe("Add host, Connection", () => {
       id: "ops",
       name: "Ops password",
       hasKey: false,
+      certificateValidity: null,
       publicKey: null,
       hasPassword: true,
     };
@@ -728,6 +730,7 @@ describe("Add host, Connection", () => {
       id: "ops",
       name: "Ops password",
       hasKey: false,
+      certificateValidity: null,
       publicKey: null,
       hasPassword: true,
     };
@@ -783,6 +786,7 @@ describe("Add host, Connection", () => {
       id: "deploy",
       name: "Deploy",
       hasKey: false,
+      certificateValidity: null,
       publicKey: null,
       hasPassword: true,
     };
@@ -828,6 +832,7 @@ describe("Add host, Connection", () => {
       id: "deploy",
       name: "Deploy",
       hasKey: false,
+      certificateValidity: null,
       publicKey: null,
       hasPassword: true,
     };

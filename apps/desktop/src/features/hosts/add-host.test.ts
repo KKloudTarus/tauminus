@@ -46,6 +46,7 @@ function identity(id: string, publicKey: string | null = "ssh-ed25519 AAAA"): Id
     user: null,
     hasPassword: false,
     hasKey: publicKey !== null,
+    certificateValidity: null,
     publicKey,
     sync: false,
     references: {},

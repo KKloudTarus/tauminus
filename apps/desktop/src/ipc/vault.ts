@@ -4,6 +4,7 @@
 import {
   type IdentityEdit,
   type IdentityView,
+  type KnownHostView,
   type KeychainSpec,
   type KeyKindSpec,
   type SecretRefSpec,
@@ -14,6 +15,7 @@ import {
 import { type PromptHandler, SessionCommandError, promptChannel } from "./sessions.ts";
 
 export type {
+  KnownHostView,
   IdentityEdit,
   IdentityView,
   KeychainSpec,
@@ -40,6 +42,8 @@ export interface VaultClient {
   /** Makes keychain unlock ask the OS to confirm the user is present, or
    * stop asking; the OS asks once now, either way. */
   setPresence(on: boolean): Promise<void>;
+  knownHosts(): Promise<KnownHostView[]>;
+  removeKnownHost(line: number, token: string): Promise<void>;
   identities(): Promise<IdentityView[]>;
   saveIdentity(identity: IdentityEdit): Promise<string>;
   deleteIdentity(id: string): Promise<void>;
@@ -74,6 +78,8 @@ export const tauriVault: VaultClient = {
   changePassword: (current, next) => unwrap(commands.vaultChangePassword(current, next)),
   setKeychain: (on, password) => done(commands.vaultSetKeychain(on, password ?? null)),
   setPresence: (on) => done(commands.vaultSetPresence(on)),
+  knownHosts: () => unwrap(commands.knownHostsList()),
+  removeKnownHost: (line, token) => done(commands.knownHostRemove(line, token)),
   identities: () => unwrap(commands.identitiesList()),
   saveIdentity: (identity) => unwrap(commands.identitySave(identity)),
   deleteIdentity: (id) => done(commands.identityDelete(id)),
