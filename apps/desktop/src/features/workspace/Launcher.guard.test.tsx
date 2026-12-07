@@ -9,6 +9,7 @@ import { fakeSessions } from "@/ipc/fake.ts";
 import { FakeGuard, NOEXEC_REASON, WINDOWS_REASON } from "@/ipc/fake-guard.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeInventory } from "@/ipc/fake-preflight.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 
 import { guardEntries, Launcher } from "./Launcher.tsx";
@@ -25,12 +26,14 @@ type Prepare = (guard: FakeGuard, hostId: string) => Promise<unknown> | void;
  * says otherwise. `prepare` sets up the fake guard for the saved host's id
  * before the launcher reads it.
  */
-async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"]) {
+async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"], custom?: string) {
   const guard = new FakeGuard();
   const hosts = fakeHosts();
   const preflight = new FakeInventory();
+  const settings = fakeSettings();
   await hosts.saveHost({ label: "web", address: "web.lan", tags });
   const shell = new AppShell({
+    settings,
     sessions: fakeSessions,
     hosts,
     vault: fakeVault(),
@@ -45,6 +48,7 @@ async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"]
   await shell.hosts.load();
   expect(shell.hosts.getSnapshot().view.hosts).toHaveLength(1);
   const hostId = shell.hosts.getSnapshot().view.hosts[0]!.id;
+  if (custom) await settings.override(hostId, "agents.customExecutable", custom);
   // The host's agents are found, so only the guard can make them unavailable.
   await preflight.run(hostId);
   await prepare(guard, hostId);
@@ -126,6 +130,19 @@ it("lets agents start on an installed helper and on a host that is not guarded",
   await expect.element(codex(plain.view)).toBeInTheDocument();
   await expect.element(codex(plain.view)).not.toHaveAttribute("data-reason");
   expect(plain.view.getByRole("menuitem", { name: /helper/ }).elements()).toHaveLength(0);
+});
+
+it("gates the custom command as it gates the other agents", async () => {
+  const missing = await launcherOn(() => {}, ["prod"], "/tools/test agent");
+  const custom = missing.view.getByRole("menuitem", { name: "Custom command", exact: true });
+  await expect
+    .element(custom)
+    .toHaveAttribute("data-reason", expect.stringContaining("not installed"));
+  await missing.view.unmount();
+  const installed = await launcherOn(install, ["prod"], "/tools/test agent");
+  const runs = installed.view.getByRole("menuitem", { name: "Custom command", exact: true });
+  await expect.element(runs).toBeInTheDocument();
+  await expect.element(runs).not.toHaveAttribute("data-reason");
 });
 
 it("adds nothing while the helper is unread or installed", () => {

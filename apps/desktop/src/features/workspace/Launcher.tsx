@@ -182,6 +182,23 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
   );
 
   const [expanded, setExpanded] = useState(false);
+  const [custom, setCustom] = useState<{ host: string | null; executable: string }>();
+  useEffect(() => {
+    let active = true;
+    void shell.settings.client?.list(hostId ?? undefined).then(
+      (rows) => {
+        const value = rows.find((row) => row.id === "agents.customExecutable")?.value;
+        if (active) setCustom(value?.text ? { host: hostId, executable: value.text } : undefined);
+      },
+      () => {
+        if (active) setCustom(undefined);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [shell, hostId]);
+  const customExecutable = custom?.host === hostId ? custom.executable : undefined;
   const [inventory, setInventory] = useState<{ host: string | null; value: InventoryView }>();
   useEffect(() => {
     let active = true;
@@ -245,25 +262,41 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
       const placeNow = shell.launchPlace(target);
       if (placeNow.hostId !== hostId || placeNow.path !== current.path || placeNow.unavailable)
         throw new Error("The launch target changed before the agent could start.");
+      const executable =
+        group === "custom"
+          ? settings?.find((row) => row.id === "agents.customExecutable")?.value.text
+          : null;
+      if (group === "custom" && (!executable || executable !== customExecutable)) {
+        throw new Error("The custom command changed. Reopen New tab to review it.");
+      }
       const request = {
         hostId,
         projectId: project,
         folder: current.path ?? null,
         cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
-        executable: null,
+        executable: executable ?? null,
         args,
       };
       const defaultRuntime = settings?.find((item) => item.id === "agents.defaultRuntime")?.value;
       if (shell.agentRuntime(hostId, defaultRuntime?.text) === "plain") {
         shell.openPlainAgent(
           request,
-          agentTools.find(([id]) => id === group)?.[1] ?? group,
+          group === "custom"
+            ? "Custom command"
+            : (agentTools.find(([id]) => id === group)?.[1] ?? group),
           current.host,
         );
         return;
       }
       if (!hostId || !store) throw new Error("The tmux session inventory is unavailable.");
-      const identity = JSON.stringify([hostId, project, current.path ?? null, group, args]);
+      const identity = JSON.stringify([
+        hostId,
+        project,
+        current.path ?? null,
+        group,
+        executable,
+        args,
+      ]);
       let pending = unclaimedStarts.get(shell);
       if (!pending) {
         pending = new Map();
@@ -337,6 +370,8 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     openHostSettings: () => shell.openHostSettings(hostId),
     settings: shell.settings.available,
   };
+  // Why no agent row runs: the place, or the host's guard helper.
+  const blocked = place.unavailable ?? guard.reason;
   return (
     <Menu
       {...(menuId === undefined ? {} : { id: menuId })}
@@ -355,18 +390,31 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
         place,
         shells,
         actions,
-        inventory?.host === hostId
-          ? agentRows(
-              inventory.value,
-              expanded,
-              () => setExpanded(!expanded),
-              (url) => {
-                void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
-              },
-              place.unavailable ?? guard.reason,
-              (group) => void launch(group),
-            )
-          : undefined,
+        [
+          ...(inventory?.host === hostId
+            ? agentRows(
+                inventory.value,
+                expanded,
+                () => setExpanded(!expanded),
+                (url) => {
+                  void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
+                },
+                blocked,
+                (group) => void launch(group),
+              )
+            : [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
+          ...(customExecutable
+            ? [
+                {
+                  label: "Custom command",
+                  hint: customExecutable,
+                  icon: <AgentMark />,
+                  // A custom command is an agent: the guard gates it as well.
+                  ...(blocked ? { reason: blocked } : { run: () => void launch("custom") }),
+                },
+              ]
+            : []),
+        ],
         guard.rows,
       )}
       focusDisabled
