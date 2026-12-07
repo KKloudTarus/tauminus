@@ -334,7 +334,7 @@ export class AppShell {
   readonly localOs: LocalOs;
   /** The tab each project showed last, keyed by host and project. */
   readonly #lastTab = new Map<string, string>();
-  /** The last `hostSessions` answer per host, returned again while the counts hold. O(H). */
+  /** The last `hostSessions` answer per host and protocol, returned again while the counts hold. O(H). */
   readonly #sessionsSeen = new Map<string, HostSessions>();
   readonly vault: VaultStore;
   /** Sync with other devices, when this window has a backend for it. */
@@ -3257,19 +3257,24 @@ export class AppShell {
   }
 
   /**
-   * What the open panes of saved host `hostId` observe of its connection:
-   * how many run, how many are opening, whether one lost its connection
-   * and whether one failed to connect. The same counts return the same object, so a view can read
+   * What the open panes of saved host `hostId` over `protocol` observe of
+   * its connection. A pane opened over another protocol, before the host's
+   * protocol changed, is not one of them:
+   * how many run, how many are opening, whether one lost its connection,
+   * whether one failed to connect, and how many failed panes a retry can
+   * open again. The same counts return the same object, so a view can read
    * it as a store snapshot. O(T) for T terminals.
    */
-  hostSessions(hostId: string): HostSessions {
+  hostSessions(hostId: string, protocol: PaneProtocol): HostSessions {
     let live = 0;
     let opening = 0;
     let lost = false;
     let failed = false;
+    let retryable = 0;
     this.workspace.forEachTerminal((terminal) => {
-      if (savedHostId(terminal.spec) !== hostId) return;
+      if (!paneOf(terminal.spec, hostId, protocol)) return;
       const status = terminal.getStatus();
+      if (status.kind === "failed") retryable += 1;
       if (status.kind === "running") live += 1;
       else if (status.kind === "starting") opening += 1;
       else if (
@@ -3282,31 +3287,52 @@ export class AppShell {
         failed = true;
       }
     });
-    const seen = this.#sessionsSeen.get(hostId);
+    const key = `${protocol}\n${hostId}`;
+    const seen = this.#sessionsSeen.get(key);
     if (
       seen?.live === live &&
       seen.opening === opening &&
       seen.lost === lost &&
-      seen.failed === failed
+      seen.failed === failed &&
+      seen.retryable === retryable
     ) {
       return seen;
     }
-    const next = { live, opening, lost, failed };
-    this.#sessionsSeen.set(hostId, next);
+    const next = { live, opening, lost, failed, retryable };
+    this.#sessionsSeen.set(key, next);
     return next;
   }
 
   /**
-   * Calls `listener` when a pane of `hostId` changes status or the panes
-   * change. The panes watched follow the workspace. O(T) per workspace change.
+   * Opens again every pane of saved host `hostId` over `protocol` whose
+   * session failed or lost its connection, through that pane's own open. A pane after
+   * a loss keeps its screen. Running, opening and ended panes are left as
+   * they are, and the keyboard stays where it is. Returns how many it
+   * started. O(T) for T terminals.
    */
-  watchHostSessions(hostId: string, listener: () => void): () => void {
+  retryFailedPanes(hostId: string, protocol: PaneProtocol): number {
+    let started = 0;
+    this.workspace.forEachTerminal((terminal) => {
+      if (!paneOf(terminal.spec, hostId, protocol)) return;
+      if (terminal.getStatus().kind !== "failed") return;
+      terminal.retry({ focus: false });
+      if (terminal.getStatus().kind === "starting") started += 1;
+    });
+    return started;
+  }
+
+  /**
+   * Calls `listener` when a pane of `hostId` over `protocol` changes status
+   * or the panes change. The panes watched follow the workspace. O(T) per
+   * workspace change.
+   */
+  watchHostSessions(hostId: string, protocol: PaneProtocol, listener: () => void): () => void {
     let panes: (() => void)[] = [];
     const watchPanes = () => {
       for (const stop of panes) stop();
       panes = [];
       this.workspace.forEachTerminal((terminal) => {
-        if (savedHostId(terminal.spec) === hostId) panes.push(terminal.subscribe(listener));
+        if (paneOf(terminal.spec, hostId, protocol)) panes.push(terminal.subscribe(listener));
       });
     };
     watchPanes();
@@ -4321,6 +4347,14 @@ export function specFor(host: HostView): SessionSpec | string {
 function plainSshSpec(host: HostView): Extract<SessionSpec, { kind: "host" }> | undefined {
   if (host.protocol !== "ssh" || !host.target) return undefined;
   return { kind: "host", hostId: host.id, label: host.label, target: host.target, plain: true };
+}
+
+/** The protocols whose panes are a saved host's only connection. */
+export type PaneProtocol = "telnet" | "mosh";
+
+/** Whether `spec` is a pane of saved host `hostId` opened over `protocol`. O(1). */
+function paneOf(spec: SessionSpec, hostId: string, protocol: PaneProtocol): boolean {
+  return spec.kind === protocol && spec.hostId === hostId;
 }
 
 /** The saved host a pane opened, whatever its protocol. */

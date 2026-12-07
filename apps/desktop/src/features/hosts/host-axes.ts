@@ -106,6 +106,8 @@ export interface HostSessions {
   readonly lost: boolean;
   /** Whether a pane shows an attempt that failed to connect. */
   readonly failed: boolean;
+  /** Panes in the failed state, which the pane's own retry opens again. */
+  readonly retryable: number;
 }
 
 const sessionCount = (n: number) => `${n} session${n === 1 ? "" : "s"}`;

@@ -1888,8 +1888,12 @@ export class TerminalController {
     return undefined;
   }
 
-  /** Opens the session again after it failed to start. */
-  retry(): void {
+  /**
+   * Opens the session again after it failed to start or lost its
+   * connection. `focus: false` leaves the keyboard where it is, for a retry
+   * started from outside the pane.
+   */
+  retry(options?: { readonly focus?: boolean }): void {
     if (this.#disposed || this.#status.kind !== "failed" || this.#opening) return;
     // A window of a client that ended is never opened again with its control.
     if (this.#spec.kind === "runtime" && this.#spec.control !== undefined && this.#retryByKey?.()) {
@@ -1901,7 +1905,7 @@ export class TerminalController {
     if (!this.#afterLoss) this.terminal.reset();
     this.#setStatus({ kind: "starting" });
     this.#open();
-    this.focus();
+    if (options?.focus !== false) this.focus();
   }
 
   /** The project picker confirmed a new path. Let the opener resolve it from the project. */

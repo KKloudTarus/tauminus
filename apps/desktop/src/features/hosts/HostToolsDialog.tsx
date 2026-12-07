@@ -257,15 +257,22 @@ export function HostToolsDialog({
   const hostInventory = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
     host ? shell.inventory?.state(host.id) : undefined,
   );
-  // Only Telnet and Mosh read their panes; SSH reads its link.
-  const hostId = host && host.protocol !== "ssh" ? host.id : undefined;
+  // Only Telnet and Mosh read their panes, and only those opened over the
+  // host's protocol now; SSH reads its link.
+  const panes = host && host.protocol !== "ssh" ? { id: host.id, over: host.protocol } : undefined;
+  const panesId = panes?.id;
+  const panesOver = panes?.over;
   const watchSessions = useCallback(
     (listener: () => void) =>
-      hostId === undefined ? () => {} : shell.watchHostSessions(hostId, listener),
-    [shell, hostId],
+      panesId === undefined || panesOver === undefined
+        ? () => {}
+        : shell.watchHostSessions(panesId, panesOver, listener),
+    [shell, panesId, panesOver],
   );
   const sessions = useSyncExternalStore(watchSessions, () =>
-    hostId === undefined ? undefined : shell.hostSessions(hostId),
+    panesId === undefined || panesOver === undefined
+      ? undefined
+      : shell.hostSessions(panesId, panesOver),
   );
   const scanning = hostInventory?.scanning ?? false;
   const scanReason =
@@ -570,15 +577,36 @@ export function HostToolsDialog({
                       )}
                     </dl>
                   )}
-                  {host && (
-                    <ReconnectHost
-                      key={host.id}
-                      client={shell.hostLinks}
-                      host={host.id}
-                      disabled={host.protocol === "telnet" || link?.kind === "disabled"}
-                      report={setMessage}
-                    />
-                  )}
+                  {host &&
+                    (host.protocol === "ssh" ? (
+                      <ReconnectHost
+                        key={host.id}
+                        client={shell.hostLinks}
+                        host={host.id}
+                        disabled={link?.kind === "disabled"}
+                        report={setMessage}
+                      />
+                    ) : (
+                      // Telnet and Mosh keep no host link: each failed pane
+                      // opens again through its own protocol, and live panes
+                      // stay as they are.
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={!sessions?.retryable}
+                        title={
+                          sessions?.retryable
+                            ? undefined
+                            : "No terminal of this host failed or lost its connection"
+                        }
+                        onClick={() => {
+                          if (!panesOver || shell.retryFailedPanes(host.id, panesOver) === 0)
+                            setMessage("No terminal of this host could be opened again.");
+                        }}
+                      >
+                        Reconnect
+                      </button>
+                    ))}
                   {host &&
                     (confirmDelete ? (
                       <div>

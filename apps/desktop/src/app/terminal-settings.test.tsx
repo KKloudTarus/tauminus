@@ -830,6 +830,42 @@ describe("Terminal settings in the dialog", () => {
     );
   });
 
+  it("reads only the panes opened over the host's protocol after it changes", async () => {
+    const { app } = await start(async () => {});
+    await app.hosts.saveHost({
+      label: "router",
+      address: "router.lan",
+      protocol: "telnet",
+      tags: [],
+    });
+    const router = hostOf(app, "router");
+    app.connectHost(router);
+    const telnet = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    await vi.waitFor(() => expect(telnet.getStatus().kind).toBe("running"));
+    expect((await app.newLocalTerminal()).ok).toBe(true);
+    // The Telnet pane stays open while the host moves to Mosh.
+    await app.hosts.saveHost({
+      id: router.id,
+      label: "router",
+      address: "router.lan",
+      protocol: "mosh",
+      tags: [],
+    });
+    app.openHostTools(router.id);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const axes = statusAxes(dialog);
+    const idle = "No open session. Connects when a terminal opens";
+    await axes(idle, "Not read for Mosh hosts", "Not read yet");
+    const reconnect = dialog.getByRole("button", { name: "Reconnect" });
+    // Its loss is the Telnet pane's: Reconnect for the Mosh host does not reach it.
+    telnet.type("drop\r");
+    await vi.waitFor(() => expect(telnet.getStatus().kind).toBe("failed"));
+    await axes(idle, "Not read for Mosh hosts", "Not read yet");
+    await expect.element(reconnect).toBeDisabled();
+    expect(telnet.getStatus().kind).toBe("failed");
+    expect(telnet.spec.kind).toBe("telnet");
+  });
+
   it("shows connection, runtime and freshness apart across a disconnect with cached facts", async () => {
     const links = linkHub();
     const { app, web } = await start(async () => {}, { hostLinks: links.client });

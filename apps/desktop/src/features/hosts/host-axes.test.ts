@@ -251,7 +251,12 @@ describe("hostAxes", () => {
 
   it("reads a Telnet or Mosh host's connection from its open panes", () => {
     const axes = (protocol: string, live: number, opening: number, lost: boolean, failed = false) =>
-      hostAxes({ protocol, link: undefined, sessions: { live, opening, lost, failed }, nowMs });
+      hostAxes({
+        protocol,
+        link: undefined,
+        sessions: { live, opening, lost, failed, retryable: 0 },
+        nowMs,
+      });
     expect(axes("telnet", 1, 0, false)).toEqual({
       connection: "Connected with 1 session",
       runtime: "Not read for Telnet hosts",
@@ -280,7 +285,7 @@ describe("hostAxes", () => {
       hostAxes({
         protocol: "ssh",
         link: { kind: "idle" },
-        sessions: { live: 1, opening: 0, lost: false, failed: false },
+        sessions: { live: 1, opening: 0, lost: false, failed: false, retryable: 0 },
         nowMs,
       }).connection,
     ).toBe("Not connected");

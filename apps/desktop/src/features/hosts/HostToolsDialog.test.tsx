@@ -961,20 +961,22 @@ describe("Host tools edit form", () => {
   });
 
   it.each(["telnet", "mosh"] as const)(
-    "tracks the selected %s host across background tabs and last-session loss",
+    "tracks the selected %s host across background tabs and last-session loss, and reconnects its failed panes",
     async (protocol) => {
       const base = fakeHosts();
       await base.saveHost({ label: "db", address: "db.lan", protocol });
-      let lose: (() => void) | undefined;
+      // Every open of this protocol's session, as the pane's own open sends it.
+      const opened: SessionEvents[] = [];
       const { app, screen, hosts } = await open(
         base,
         { host: "db" },
         undefined,
         undefined,
         (kind, events) => {
-          if (kind === protocol) lose = () => events.onExit(null, true);
+          if (kind === protocol) opened.push(events);
         },
       );
+      const lose = () => opened[0]!.onExit(null, true);
       await screen.getByRole("button", { name: "Cancel" }).click();
       const field = screen.getByText("Connection", { exact: true }).first();
       const value = () => field.element().nextElementSibling?.textContent;
@@ -1001,8 +1003,55 @@ describe("Host tools edit form", () => {
             ),
           )
           .toBeVisible();
-        lose!();
+        const reconnect = screen.getByRole("button", { name: "Reconnect" });
+        await expect.element(reconnect).toBeDisabled();
+        lose();
         await expect.poll(value).toBe("Disconnected: the connection was lost");
+        // A lost Telnet pane fails and its retry opens it again. A Mosh pane
+        // that lost its link ends; it has no retry, and the host link that
+        // reconnects SSH hosts refuses Mosh ones.
+        await expect
+          .poll(() => terminal.getStatus().kind)
+          .toBe(protocol === "mosh" ? "exited" : "failed");
+        await expect
+          .poll(() => reconnect.element().hasAttribute("disabled"))
+          .toBe(protocol === "mosh");
+        if (protocol === "mosh") return;
+        // A second pane of the host runs on, untouched by the reconnect.
+        expect(app.connectHost(hosts()[0]!).ok).toBe(true);
+        const live = app.activeController()!;
+        const beside = document.createElement("div");
+        container.append(beside);
+        live.attach(beside);
+        await expect.poll(() => live.getStatus().kind).toBe("running");
+        await expect.poll(value).toBe("Connected with 1 session");
+        expect(opened).toHaveLength(2);
+        const shown = () => {
+          const buffer = terminal.terminal.buffer.active;
+          return Array.from({ length: buffer.length }, (_, row) =>
+            buffer.getLine(row)!.translateToString(true),
+          ).join("\n");
+        };
+        await expect.poll(shown).toContain("[connection lost]");
+        await expect.element(reconnect).toBeEnabled();
+        await reconnect.click();
+        // The failed pane opened again over Telnet, the live one did not.
+        expect(opened).toHaveLength(3);
+        // The same pane reconnected: no pane was added or replaced.
+        const panes: unknown[] = [];
+        app.workspace.forEachTerminal((pane) => {
+          if (pane.spec.kind === "telnet") panes.push(pane);
+        });
+        expect(panes).toEqual([terminal, live]);
+        await expect.poll(() => terminal.getStatus().kind).toBe("running");
+        expect(live.getStatus().kind).toBe("running");
+        expect(app.activeController()).toBe(live);
+        await expect.poll(value).toBe("Connected with 2 sessions");
+        await expect.element(reconnect).toBeDisabled();
+        // The screen from before the loss is still there, the new banner below it.
+        await expect
+          .poll(shown)
+          .toMatch(/over Telnet[\s\S]*\[connection lost\][\s\S]*over Telnet/u);
       } finally {
         container.remove();
       }
