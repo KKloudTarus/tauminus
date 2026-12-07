@@ -52,6 +52,7 @@ export function fakeSnippets(startupOf: (host: string) => readonly string[]): Sn
       const id = input.id ?? `snippet-${next++}`;
       const folder = input.folder?.trim() ? input.folder.trim() : null;
       const saved: SnippetView = {
+        startup_ref: id,
         id,
         name: input.name.trim(),
         folder,

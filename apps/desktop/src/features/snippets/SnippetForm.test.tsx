@@ -13,6 +13,7 @@ describe("SnippetForm", () => {
       <SnippetForm
         snippet={{
           id: "s",
+          startup_ref: "s",
           name: "clean",
           folder: "Ops",
           description: "",

@@ -3193,6 +3193,7 @@ export type SnippetInput = {
 
 export type SnippetView = {
 	id: string,
+	startup_ref: string,
 	name: string,
 	folder: string | null,
 	description: string,

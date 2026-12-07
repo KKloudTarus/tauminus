@@ -54,7 +54,13 @@ copy of the previous `snippets.json`. Older clients continue to edit their
 own copy. Edits made after the two libraries split stay with the version
 that made them.
 
-A host lists its startup snippets by id, at most 8, in `hosts.json`. The
+A host lists up to eight startup selections in `hosts.json`. An upgraded
+selection contains hashes of the snippet ID and the exact body the user
+selected. An older client treats that reference as a missing snippet. A
+fresh upgraded shell skips a changed or deleted selection until the user
+selects its current body again. For inherited plain IDs it reads the
+legacy library at startup and requires the legacy and upgraded bodies to
+match. A missing, unreadable, or divergent legacy entry is skipped. The
 file becomes version 3 only when some host has them, so an older build
 keeps reading a file that does not use them. A startup snippet deleted
 since is skipped, as is one with a placeholder that has no default; the

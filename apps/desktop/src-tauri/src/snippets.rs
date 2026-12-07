@@ -62,6 +62,7 @@ pub(crate) struct VariableView {
 #[derive(Debug, Clone, Serialize, Type)]
 pub(crate) struct SnippetView {
     pub(crate) id: String,
+    pub(crate) startup_ref: String,
     pub(crate) name: String,
     pub(crate) folder: Option<String>,
     pub(crate) description: String,
@@ -102,6 +103,7 @@ pub(crate) fn view(library: &Library) -> Vec<SnippetView> {
     let mut all: Vec<SnippetView> = library
         .snippets()
         .map(|s| SnippetView {
+            startup_ref: s.startup_ref().to_string(),
             id: s.id.to_string(),
             name: s.name.as_str().to_owned(),
             folder: s.folder.as_ref().map(|f| f.as_str().to_owned()),

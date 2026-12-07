@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { startupChoice } from "@/ipc/snippets.ts";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { AppShell, SnippetTarget } from "@/app/shell.ts";
 import { GuardQuestion } from "@/features/terminal/GuardQuestion.tsx";
@@ -409,14 +410,17 @@ export function SnippetsPage({
                     <label>
                       <input
                         type="checkbox"
-                        checked={host.startup.includes(s.id)}
+                        checked={
+                          host.startup.includes(s.startup_ref ?? s.id) ||
+                          host.startup.includes(s.id)
+                        }
                         disabled={
-                          blocked || (!host.startup.includes(s.id) && host.startup.length >= 8)
+                          blocked || (!startupChoice(s, host.startup) && host.startup.length >= 8)
                         }
                         onChange={(e) => {
                           setChangingStartup(true);
                           void shell.hosts
-                            .setStartupSnippet(host.id, s.id, e.target.checked)
+                            .setStartupSnippet(host.id, s.startup_ref ?? s.id, e.target.checked)
                             .catch((error: unknown) =>
                               setMessage(error instanceof Error ? error.message : String(error)),
                             )

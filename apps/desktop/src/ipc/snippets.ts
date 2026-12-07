@@ -45,3 +45,13 @@ export const tauriSnippets: SnippetsClient = {
     unwrap(commands.snippetCommand(id, values, expectedBody ?? null)),
   startup: (host) => unwrap(commands.hostStartup(host)),
 };
+
+/** The saved startup choice can be an inherited ID or a body-specific reference. */
+export function startupChoice(
+  snippet: SnippetView,
+  choices: readonly string[],
+): string | undefined {
+  const ref = snippet.startup_ref;
+  const source = ref?.slice(0, ref.lastIndexOf("_") + 1);
+  return choices.find((choice) => choice === snippet.id || (source && choice.startsWith(source)));
+}

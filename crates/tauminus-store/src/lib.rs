@@ -598,14 +598,16 @@ impl HostStore for JsonHostStore {
 
 /// A snippet library saved atomically with a conflict check between writers.
 #[derive(Debug, Clone)]
-pub struct JsonSnippetStore(JsonFile);
+pub struct JsonSnippetStore(JsonFile, Option<JsonFile>);
 
 impl JsonSnippetStore {
     /// Seed the upgraded library once. A running older client retains its own
     /// file, including if it retries a save after a failed reload.
     pub async fn for_config(directory: &Path) -> Result<Self, StoreError> {
-        let current =
-            Self(JsonFile::new(directory.join("snippets-v2.json"), "snippet library").strict());
+        let current = Self(
+            JsonFile::new(directory.join("snippets-v2.json"), "snippet library").strict(),
+            Some(JsonFile::new(directory.join("snippets.json"), "legacy snippet library").strict()),
+        );
         let (_, mut version) = current
             .0
             .load_at(Library::default, snippets::from_json)
@@ -636,11 +638,22 @@ impl JsonSnippetStore {
     }
 
     pub fn new(path: PathBuf) -> Self {
-        Self(JsonFile::new(path, "snippet library"))
+        Self(JsonFile::new(path, "snippet library"), None)
     }
 }
 
 impl SnippetStore for JsonSnippetStore {
+    fn legacy_library(&self) -> BoxFuture<'_, Result<Option<Library>, StoreError>> {
+        Box::pin(async move {
+            match &self.1 {
+                Some(file) => Ok(Some(
+                    file.load_at(Library::default, snippets::from_json).await?.0,
+                )),
+                None => Ok(None),
+            }
+        })
+    }
+
     fn load(&self) -> BoxFuture<'_, Result<Library, StoreError>> {
         Box::pin(async move {
             let (library, version) = self

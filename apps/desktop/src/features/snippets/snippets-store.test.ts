@@ -9,6 +9,7 @@ import type { SnippetView } from "@/ipc/index.ts";
 import { SnippetsStore, byFolder, snippetTitle } from "./snippets-store.ts";
 
 const snippet = (name: string, folder: string | null): SnippetView => ({
+  startup_ref: name,
   id: name,
   name,
   folder,
