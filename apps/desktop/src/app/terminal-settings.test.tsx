@@ -309,6 +309,47 @@ describe("Terminal settings in the dialog", () => {
     );
   });
 
+  it("selects the existing preview and counts only the stopped tunnel's tabs", async () => {
+    const forwards = fakeForwards((_host, rule) => rule);
+    const { app, web, db } = await start(async () => {}, { forwards });
+    const host = hostOf(app, "web");
+    await app.hosts.saveHost({
+      ...host,
+      forwards: [
+        {
+          id: "service",
+          label: "Service",
+          kind: "local",
+          bind: "loopback",
+          port: 4310,
+          toHost: "localhost",
+          toPort: 3000,
+          project: "project",
+        },
+      ],
+    });
+    await app.forwards!.start(web, "service");
+    const showPreview = (hostId: string, rule: string) => {
+      app.workspace.newTab({ host: hostId, project: "project", kind: "preview" }, undefined, {
+        previewRule: rule,
+      });
+      return app.workspace.activeTab!.id;
+    };
+    const first = showPreview(web, "service");
+    showPreview(web, "service");
+    showPreview(web, "other");
+    showPreview(db, "service");
+    app.openHostTools(web, false, "Tunnels");
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const card = dialog.getByRole("listitem", { name: "Service" });
+    await expect.element(card.getByText("2 preview tabs use this service.")).toBeVisible();
+    await card.getByRole("button", { name: "Open preview" }).click();
+    expect(app.workspace.activeTab?.id).toBe(first);
+    app.openHostTools(web, false, "Tunnels");
+    await card.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect.element(card.getByText("Stopped. 2 preview tabs lost the service.")).toBeVisible();
+  });
+
   it("keeps the active pane and running work when changing targets or editing inside Host tools", async () => {
     // Slow ticks keep the transfer running for the whole test.
     const files = fakeFiles({ tickMs: 60_000 });
