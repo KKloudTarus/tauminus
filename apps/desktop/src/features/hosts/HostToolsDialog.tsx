@@ -5,6 +5,8 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 
 import type { AppShell, SnippetTarget } from "@/app/shell.ts";
 import { SftpPage } from "@/features/files/SftpPage.tsx";
+import { HistoryPanel } from "@/features/history/HistoryPanel.tsx";
+import { SessionLogsPanel } from "@/features/recording/SessionLogsPanel.tsx";
 import { SnippetsPage } from "@/features/snippets/SnippetsPage.tsx";
 import { TunnelsPage } from "@/features/forwards/TunnelsPage.tsx";
 import { KeysPage } from "@/features/vault/KeysPage.tsx";
@@ -184,7 +186,7 @@ function ReconnectHost({
 const sections = ["Hosts", "SFTP", "Keys & vaults", "Tunnels", "Terminal tools"] as const;
 type Section = (typeof sections)[number];
 const commands = {
-  "Terminal tools": ["history.open", "recordings.open", "triggers.open", "captures.open"],
+  "Terminal tools": ["triggers.open", "captures.open"],
 } as const;
 
 export function HostToolsDialog({
@@ -193,6 +195,7 @@ export function HostToolsDialog({
   initialSection = "Hosts",
   initialEdit = false,
   initialGroup,
+  initialTerminalTab,
   initialSnippet,
   tunnelProject,
   onClose,
@@ -201,6 +204,7 @@ export function HostToolsDialog({
   initialHost: string | null;
   initialSection?: Section | undefined;
   initialEdit?: boolean;
+  initialTerminalTab?: "History" | "Session logs" | undefined;
   initialSnippet?: { id: string; target: SnippetTarget } | undefined;
   tunnelProject?: string | undefined;
   /** Opens the group form: a group's id, or `null` for a new group. */
@@ -219,6 +223,7 @@ export function HostToolsDialog({
       : undefined,
   );
   const [target, setTarget] = useState(initialHost ?? "");
+  const [allRecords, setAllRecords] = useState(false);
   const [paletteSnippet, setPaletteSnippet] = useState(initialSnippet);
   const selected = useRef(target);
   const [dirty, setDirty] = useState(false);
@@ -250,10 +255,35 @@ export function HostToolsDialog({
   const [savingFavourite, setSavingFavourite] = useState<string>();
   const compact = useSyncExternalStore(subscribeCompact, isCompact);
   const [level, setLevel] = useState<"sections" | "page">("page");
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // The host whose delete question this dialog opened: when it leaves the
+  // list the picker comes back, as it did after a delete made here.
+  const [asked, setAsked] = useState<string>();
   const deleting = pendingDeletes.has(target);
   const [tag, setTag] = useState("");
-  const [terminalTab, setTerminalTab] = useState<"Snippets" | "Session logs">("Snippets");
+  const [terminalTab, setTerminalTab] = useState<"Snippets" | "History" | "Session logs">(
+    initialTerminalTab ?? "Snippets",
+  );
+  const [inputTarget] = useState(() => {
+    const pane = shell.workspace.activeTab?.focused;
+    return { pane, session: pane ? shell.workspace.terminal(pane)?.sessionId : undefined };
+  });
+  const [historySession, setHistorySession] = useState<string | null>(null);
+  useEffect(() => {
+    const pane = inputTarget.pane;
+    if (
+      !pane ||
+      terminalTab !== "History" ||
+      shell.workspace.terminal(pane)?.sessionId !== inputTarget.session
+    )
+      return undefined;
+    let current = true;
+    void shell.historySession(pane).then((id) => {
+      if (current) setHistorySession(id);
+    });
+    return () => {
+      current = false;
+    };
+  }, [shell, inputTarget, terminalTab]);
   const [section, setSection] = useState<Section>(initialSection);
   const [newTunnelProject, setNewTunnelProject] = useState(tunnelProject);
   const [message, setMessage] = useState("");
@@ -321,10 +351,10 @@ export function HostToolsDialog({
     if (editor.current(started)) finishEditing();
   };
   const changeTarget = (id: string) => {
+    setAllRecords(false);
     if (id !== selected.current) setPaletteSnippet(undefined);
     selected.current = id;
     setTarget(id);
-    setConfirmDelete(false);
     finishEditing();
     setMessage("");
   };
@@ -351,16 +381,17 @@ export function HostToolsDialog({
     }
   };
 
-  const deleteTarget = async () => {
-    if (!host || deleting) return;
-    try {
-      await shell.hosts.deleteHost(host.id);
-      if (selected.current === host.id) changeTarget("");
-    } catch (failure) {
-      if (selected.current === host.id)
-        setMessage(failure instanceof Error ? failure.message : String(failure));
-    }
+  const askDelete = (id: string) => {
+    setAsked(id);
+    shell.askDeleteHost(id);
   };
+  useEffect(() => {
+    if (asked !== undefined && asked === selected.current && !host && status === "ready") {
+      changeTarget("");
+      setAsked(undefined);
+    }
+    // oxlint-disable-next-line react-hooks-js/exhaustive-deps, react/exhaustive-effect-dependencies -- `changeTarget` only sets state and a ref; it runs when the asked host leaves the list
+  }, [asked, host, status]);
 
   if (editing === "add") {
     return (
@@ -499,12 +530,7 @@ export function HostToolsDialog({
           onDone={finishRun(editor.run)}
           onDirtyChange={setDirty}
           onCancel={() => leave.current?.(finishEditing)}
-          // A list read after a failed delete can drop the host and close
-          // the form; the failure then shows on the Hosts page, unless
-          // another host is chosen since.
-          onDeleteFailed={(failure) => {
-            if (selected.current === host.id) setMessage(failure);
-          }}
+          onAskDelete={() => askDelete(host.id)}
         />
       ) : (
         <div className="tm-host-tools-layout" data-level={level}>
@@ -527,7 +553,6 @@ export function HostToolsDialog({
                   if (compact) {
                     requestAnimationFrame(() => page.current?.focus());
                   }
-                  setConfirmDelete(false);
                   setMessage("");
                 }}
               >
@@ -669,36 +694,16 @@ export function HostToolsDialog({
                       {runtimeFixOf(link)?.label}
                     </button>
                   )}
-                  {host &&
-                    (confirmDelete ? (
-                      <div>
-                        <p>Delete {host.label} from saved hosts?</p>
-                        <button
-                          className="btn"
-                          type="button"
-                          onClick={() => setConfirmDelete(false)}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          className="btn btn-danger"
-                          type="button"
-                          disabled={deleting}
-                          onClick={() => void deleteTarget()}
-                        >
-                          Confirm delete
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        className="btn"
-                        type="button"
-                        disabled={deleting}
-                        onClick={() => setConfirmDelete(true)}
-                      >
-                        Delete host
-                      </button>
-                    ))}
+                  {host && (
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => askDelete(host.id)}
+                    >
+                      Delete host…
+                    </button>
+                  )}
                   {!missing && (
                     <>
                       <HostEnvironment
@@ -792,7 +797,7 @@ export function HostToolsDialog({
               {section === "Terminal tools" && (
                 <>
                   <div role="tablist" aria-label="Terminal tools" className="flex gap-2">
-                    {(["Snippets", "Session logs"] as const).map((tab) => (
+                    {(["Snippets", "Session logs", "History"] as const).map((tab) => (
                       <button
                         key={tab}
                         role="tab"
@@ -805,6 +810,62 @@ export function HostToolsDialog({
                       </button>
                     ))}
                   </div>
+                  {(terminalTab === "Session logs" || terminalTab === "History") && (
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={allRecords}
+                        onChange={(event) => setAllRecords(event.target.checked)}
+                      />
+                      Include all hosts, including removed hosts
+                    </label>
+                  )}
+                  {terminalTab === "Session logs" &&
+                    (shell.recordings ? (
+                      <SessionLogsPanel
+                        key={JSON.stringify([target, allRecords, vault.status?.unlocked])}
+                        client={shell.recordings}
+                        host={target || null}
+                        allHosts={allRecords}
+                        hosts={view.hosts}
+                        locked={vault.status?.unlocked === false}
+                        projects={projects.filter(
+                          (project) => allRecords || project.host === (target || null),
+                        )}
+                        onUnlock={() =>
+                          shell.unlockVaultThen(() =>
+                            shell.openTerminalTools("Session logs", target || null),
+                          )
+                        }
+                      />
+                    ) : (
+                      <p>Session logs unavailable for this target.</p>
+                    ))}
+                  {terminalTab === "History" &&
+                    (shell.history ? (
+                      <HistoryPanel
+                        key={JSON.stringify([target, allRecords, vault.status?.unlocked])}
+                        client={shell.history}
+                        host={allRecords ? null : target}
+                        savedHosts={view.hosts}
+                        projects={projects
+                          .filter((project) => allRecords || project.host === (target || null))
+                          .map((project) => ({ id: project.id, name: project.name }))}
+                        currentSession={historySession}
+                        onUnlock={() =>
+                          shell.unlockVaultThen(() =>
+                            shell.openTerminalTools("History", target || null),
+                          )
+                        }
+                        onCopy={(text) => shell.copyText(text)}
+                        onInsert={(text) => {
+                          onClose();
+                          shell.putHistoryOnInput(inputTarget.pane, inputTarget.session, text);
+                        }}
+                      />
+                    ) : (
+                      <p>History unavailable for this target.</p>
+                    ))}
                   {terminalTab === "Snippets" &&
                     (shell.snippets && !missing ? (
                       <SnippetsPage

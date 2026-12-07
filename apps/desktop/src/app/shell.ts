@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { inheritedConnection } from "@/features/hosts/host-edit.ts";
 import type { GuardRequest } from "@/features/terminal/command-guard.ts";
 import { AutomaticInput, type SendReport } from "@/features/terminal/auto-input.ts";
 import { filePagerCommand } from "./file-pager.ts";
@@ -60,6 +61,7 @@ import { type HostSessions, type LiveSnapshot, snapshotOf } from "@/features/hos
 import type { AddHostMode } from "@/features/hosts/add-host.ts";
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
+import { type HostImpact, computeHostImpact } from "@/features/hosts/host-impact.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
 import { InventoryStore } from "@/features/hosts/inventory-store.ts";
 import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
@@ -78,6 +80,7 @@ import { VaultStore } from "@/features/vault/vault-store.ts";
 import { SyncStore } from "@/features/sync/sync-store.ts";
 import { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ForwardsStore } from "@/features/forwards/forwards-store.ts";
+import { describeRule } from "@/features/forwards/rules.ts";
 import { SnippetsStore, editableInput } from "@/features/snippets/snippets-store.ts";
 import { TriggersStore } from "@/features/triggers/triggers-store.ts";
 import { type Capture, CapturesStore, SendLimiter } from "@/features/triggers/captures-store.ts";
@@ -227,9 +230,12 @@ interface ShellState {
         group?: string | null;
         section?: "SFTP" | "Keys & vaults" | "Tunnels" | "Terminal tools";
         snippet?: { id: string; target: SnippetTarget };
+        terminalTab?: "History" | "Session logs";
         tunnelProject?: string;
       }
     | undefined;
+  /** The saved host whose delete question is open (spec 4.1-R6). */
+  deletingHost?: string | undefined;
   /** The guard helper dialog, on this saved host: Install helper or Update helper. */
   guardHelper?: string | undefined;
   workspaceAction?: WorkspaceAction | undefined;
@@ -801,7 +807,7 @@ export class AppShell {
             : {}),
           ...(spec ? { spec } : {}),
           ...(savedHostId(spec) ? { guard: this.hosts.guardFor(savedHostId(spec) ?? "") } : {}),
-          ...(this.#history ? { record: this.#recorderFor(spec) } : {}),
+          ...(this.#history ? { beginRecord: () => this.#recorderFor(paneId, spec) } : {}),
           ...(this.triggers
             ? {
                 highlights: this.#highlightsFor(spec),
@@ -933,10 +939,25 @@ export class AppShell {
     this.tabNames = new TabNames(this.workspace);
     this.#startSeenWatch();
     this.workspace.subscribe(() => this.#syncWatched());
+    const discardDisabled = () =>
+      this.workspace.forEachTerminal((pane) => {
+        if (!this.#mayRecordHistory(savedHostId(pane.spec))) pane.discardPendingHistory();
+      });
+    const stopApp = this.settings.onAppChange(discardDisabled);
+    const stopHosts = this.hosts.subscribe(discardDisabled);
+    this.#stopHistoryPolicy = () => {
+      stopApp();
+      stopHosts();
+    };
+
     // A closed pane leaves the broadcast. Read from the layout, which
     // changes before the pane is disposed. O(P), P ≤ 64.
     this.workspace.subscribe(() => {
       const open = new Set(this.workspace.getSnapshot().tabs.flatMap((t) => paneIds(t.root)));
+      const allTabs = this.workspace.getSharedSnapshot().tabs;
+      for (const tabId of this.#tabHistory.keys()) {
+        if (!allTabs.some((tab) => tab.id === tabId)) this.#tabHistory.delete(tabId);
+      }
       this.broadcast.retain(open);
       for (const pane of this.#secret.keys()) if (!open.has(pane)) this.#secret.delete(pane);
     });
@@ -1196,6 +1217,7 @@ export class AppShell {
   readonly #toastsHeld: string[] = [];
   /** The room the panes of the shown tab have, once a tab has been drawn. */
   #workArea: { width: number; height: number } | undefined;
+  readonly #stopHistoryPolicy: () => void;
   #stopScheme: (() => void) | undefined;
   #stopLifecycle: (() => void) | undefined;
   #quitRefreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -2109,29 +2131,39 @@ export class AppShell {
    * The very first recording makes the vault's recordings key, so a locked
    * vault is opened first; without a vault there is nothing to seal to.
    */
-  async toggleRecording(): Promise<void> {
+  async toggleRecording(pane = this.workspace.activeTab?.focused): Promise<void> {
     const client = this.recordings;
-    const pane = this.workspace.activeTab?.focused;
     const controller = pane ? this.workspace.terminal(pane) : undefined;
-    if (!client || !controller) return;
+    if (!client || !controller || !pane) return;
     const session = controller.sessionId;
     if (session === undefined || controller.getStatus().kind !== "running") {
       this.hosts.notify("Only a running session can be recorded");
       return;
     }
     if (controller.getRecording()) {
-      await client.stop(session).catch(() => null);
-      controller.setRecording(undefined);
+      try {
+        await client.stop(session);
+        if (controller.sessionId === session) controller.setRecording(undefined);
+      } catch (error) {
+        this.hosts.notify(`Could not stop recording: ${messageOf(error)}`);
+      }
       return;
     }
-    const spec = this.workspace.focusedSpec();
+    const spec = controller.spec;
+    const project =
+      this.workspace.getSharedSnapshot().tabs.find((tab) => paneIds(tab.root).includes(pane))
+        ?.project ?? null;
     try {
+      const sessionKey = await this.historySession(pane);
+      if (this.workspace.terminal(pane) !== controller || controller.sessionId !== session) return;
       const recording = await client.start(
         session,
         { cols: controller.terminal.cols, rows: controller.terminal.rows },
         controller.defaultTitle,
         savedHostId(spec) ?? null,
         controller.screenSnapshot(),
+        project,
+        sessionKey,
       );
       // The session may have ended meanwhile; its recording did with it.
       if (controller.sessionId === session && controller.getStatus().kind === "running") {
@@ -2140,7 +2172,15 @@ export class AppShell {
       }
     } catch (error) {
       if (error instanceof SessionCommandError && error.code === "vault_locked") {
-        this.unlockVaultThen(() => void this.toggleRecording());
+        this.unlockVaultThen(() => {
+          if (
+            this.workspace.terminal(pane) === controller &&
+            controller.sessionId === session &&
+            !controller.getRecording()
+          ) {
+            void this.toggleRecording(pane);
+          }
+        });
       } else if (error instanceof SessionCommandError && error.code === "not_found") {
         this.hosts.notify("Recordings are sealed to the vault: create one first (Open the vault)");
       } else {
@@ -2936,11 +2976,36 @@ export class AppShell {
     return this.#history;
   }
 
-  /** Types `text` into the focused terminal without running it. */
-  insertText(text: string): void {
-    // Bracketed paste: a shell takes it as text, not as keys to run.
-    this.activeController()?.terminal.paste(text);
-    this.focusActivePane();
+  putHistoryOnInput(pane: PaneId | undefined, session: number | undefined, text: string): void {
+    const controller = pane === undefined ? undefined : this.workspace.terminal(pane);
+    if (
+      !controller ||
+      session === undefined ||
+      controller.sessionId !== session ||
+      !editableInput(text)
+    ) {
+      this.hosts.notify("Command cannot be put on this input line");
+      return;
+    }
+    void this.automaticInput.send(
+      controller,
+      "Put on input line",
+      () => controller.type(text),
+      () =>
+        controller.sessionId === session &&
+        this.activeController() === controller &&
+        this.#takesKeys(controller),
+      false,
+      true,
+    );
+  }
+
+  openTerminalTools(tab: "History" | "Session logs", host = this.focusedHost()?.id ?? null): void {
+    this.openHostTools(host, false, "Terminal tools");
+    const tools = this.#state.hostTools;
+    if (tools?.section === "Terminal tools" && tools.host === host) {
+      this.#set({ ...this.#state, hostTools: { ...tools, terminalTab: tab } });
+    }
   }
 
   /** Opens the vault, then runs `retry` once it is unlocked. Retries at
@@ -3929,6 +3994,156 @@ export class AppShell {
     this.#set({ ...this.#state, guardHelper: undefined });
   }
 
+  /**
+   * Opens the question that comes before a saved host is deleted: what is
+   * open on it, and whether to detach or end that. A host already gone, or
+   * with a delete pending, asks nothing.
+   */
+  askDeleteHost(id: string): void {
+    const { view, pendingDeletes } = this.hosts.getSnapshot();
+    if (!view.hosts.some((host) => host.id === id) || pendingDeletes.has(id)) return;
+    this.#set({ ...this.#state, deletingHost: id });
+  }
+
+  /** Closes the delete question and deletes nothing. */
+  cancelDeleteHost(): void {
+    if (this.#state.deletingHost === undefined) return;
+    this.#set({ ...this.#state, deletingHost: undefined });
+  }
+
+  /** Panes that belong to the host, including those in a shared tab under Home. */
+  #hostPanes(id: string): { tab: Tab; panes: PaneId[]; closes: boolean }[] {
+    return this.workspace.getSnapshot().tabs.flatMap((tab) => {
+      const all = paneIds(tab.root);
+      const panes = all.filter((pane) => {
+        const spec = this.workspace.terminal(pane)?.spec;
+        return (sessionHost(spec)?.id ?? (spec ? undefined : tab.host)) === id;
+      });
+      return panes.length ? [{ tab, panes, closes: panes.length === all.length }] : [];
+    });
+  }
+
+  /**
+   * What deleting host `id` touches now: its tabs, the live sessions in
+   * them, the tunnels that listen and the transfers that are not finished.
+   * `transfers` is what the last read of them said. O(T + P) for T tabs and
+   * P panes.
+   */
+  hostImpact(id: string, transfers: QuitTransfersState): HostImpact {
+    const names = this.tabNames.getSnapshot();
+    const tabs = this.#hostPanes(id).map(({ tab, panes, closes }) => ({
+      id: tab.id,
+      name: names.get(tab.id) || "Terminal",
+      closes,
+      panes: panes.map((paneId) => {
+        const pane = this.#closingPane(paneId);
+        return { spec: pane.spec, live: pane.live, detached: pane.detached === true };
+      }),
+    }));
+    const rules = this.hosts.getSnapshot().view.hosts.find((host) => host.id === id)?.forwards;
+    const tunnels: string[] = [];
+    for (const forward of this.forwards?.getSnapshot().running.values() ?? []) {
+      if (forward.host !== id || forward.port === null) continue;
+      const rule = rules?.find((item) => item.id === forward.rule);
+      tunnels.push(rule ? rule.label || describeRule(rule, forward.port) : forward.rule);
+    }
+    return computeHostImpact({
+      host: id,
+      tabs,
+      hostOf: (spec) => sessionHost(spec)?.id,
+      tunnels,
+      transfers,
+    });
+  }
+
+  /**
+   * Deletes saved host `id` after the question was answered: `end` ends
+   * the host's tmux and Herdr sessions first, `detach` leaves them running.
+   * Its other sessions end with their tabs, which close, and the host's
+   * tunnels and transfers stop with it (the backend does that with the
+   * delete). Rejects with the reason, and keeps the host and its tabs, when
+   * a session could not be ended or the delete failed. Nothing on the host's
+   * machine is deleted.
+   */
+  async deleteHost(id: string, how: "detach" | "end"): Promise<void> {
+    if (!this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) {
+      throw new Error("this host was already deleted");
+    }
+    const selected = this.#selectionIsOn(id);
+    const label = this.hosts.getSnapshot().view.hosts.find((host) => host.id === id)?.label ?? id;
+    if (how === "end")
+      await this.#endHostSessions(this.#hostPanes(id).flatMap(({ panes }) => panes));
+    let failure: unknown;
+    try {
+      await this.hosts.deleteHost(id);
+    } catch (error) {
+      // A list read after the failure that still holds the host means it
+      // stays, with its tabs. One that does not means it is gone, and its
+      // tabs have nothing left to run against: they close, and the failure
+      // is said once the dialog is gone.
+      if (this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) throw error;
+      failure = error;
+    }
+    for (const { tab, panes, closes } of this.#hostPanes(id)) {
+      if (closes) this.workspace.closeTab(tab.id);
+      else for (const pane of panes) this.workspace.closePane(pane);
+    }
+    this.workspace.rehomeTerminals(id);
+    if (this.#state.deletingHost === id) this.#set({ ...this.#state, deletingHost: undefined });
+    if (selected) this.#fallBackToHome();
+    if (failure !== undefined) this.#toast(`${label}: ${messageOf(failure)}`);
+  }
+
+  /**
+   * Ends each distinct live runtime session of the selected panes, one after the other
+   * so no two sign-in questions overlap. Throws at the first one it could
+   * not end.
+   */
+  async #endHostSessions(panes: readonly PaneId[]): Promise<void> {
+    const seen = new Set<string>();
+    for (const paneId of this.#runtimeEndPanes(panes)) {
+      const terminal = this.workspace.terminal(paneId);
+      if (terminal?.spec.kind === "runtime-new") {
+        const { label } = terminal.spec;
+        // oxlint-disable-next-line no-await-in-loop -- a create may already own a host session
+        await terminal.waitForOpenOrPrompt();
+        if (terminal.spec.kind === "runtime-new") {
+          throw new Error(`${label}: could not confirm the session ended; the host is kept`);
+        }
+      }
+      const key = this.runtimeTabs.sessionKeyOf(paneId);
+      if (key === undefined || seen.has(key)) continue;
+      seen.add(key);
+      // oxlint-disable-next-line no-await-in-loop -- one session at a time
+      const outcome = await this.runtimeTabs.end(paneId);
+      if (outcome.kind === "failed") throw new Error(`${outcome.message}; the host is kept`);
+      if (outcome.kind === "cancelled") {
+        throw new Error("A session needs you to sign in to end it; the host is kept");
+      }
+    }
+  }
+
+  /** Whether what the person looks at belongs to saved host `id`. */
+  #selectionIsOn(id: string): boolean {
+    const active = this.workspace.activeTab;
+    if (active && this.tabPlace(active).host === id) return true;
+    const { pickedProject, pickedHost } = this.#state;
+    if (pickedHost?.id === id) return true;
+    return (
+      pickedProject !== undefined &&
+      this.projects.getSnapshot().projects.some((p) => p.id === pickedProject && p.host === id)
+    );
+  }
+
+  /** Shows Home once the host that was shown is gone. */
+  #fallBackToHome(): void {
+    const home = this.projects
+      .getSnapshot()
+      .projects.find((p) => p.host === null && p.id === HOME_PROJECT);
+    this.#set({ ...this.#state, pickedProject: undefined, pickedHost: undefined });
+    if (home) this.selectProject(home);
+  }
+
   /** The editor that `addHost` opened closed. */
   addHostDone(): void {
     if (!this.#state.addingHost) return;
@@ -4093,6 +4308,7 @@ export class AppShell {
     this.#stopSaving?.();
     clearInterval(this.#recordingWatch);
     this.#stopQuitRefresh();
+    this.#stopHistoryPolicy();
     this.#stopScheme?.();
     this.#stopLifecycle?.();
     for (const unsub of this.#linkUnsubs.values()) unsub();
@@ -4646,9 +4862,63 @@ export class AppShell {
     };
   }
 
-  /** Where one terminal's commands go: the saved host's id, or none. */
-  #recorderFor(spec: SessionSpec | undefined): (entry: RecordedCommand) => void {
-    const host = savedHostId(spec) ?? null;
+  readonly #historyWindow = crypto.randomUUID();
+  readonly #tabHistory = new Map<string, Set<string>>();
+
+  /** Includes sessions whose pane exited or was removed while this tab stayed open. */
+  async historySessionsForTab(tab: Tab): Promise<string[]> {
+    const live = await Promise.all(paneIds(tab.root).map((pane) => this.historySession(pane)));
+    return [
+      ...new Set([
+        ...(this.#tabHistory.get(tab.id) ?? []),
+        ...live.filter((key): key is string => key !== null),
+      ]),
+    ];
+  }
+
+  #mayRecordHistory(host: string | undefined): boolean {
+    if (!this.settings.recordHistory) return false;
+    if (host === undefined) return true;
+    const { status, view, pendingDeletes } = this.hosts.getSnapshot();
+    const saved = view.hosts.find((candidate) => candidate.id === host);
+    return (
+      status === "ready" &&
+      !!saved &&
+      !pendingDeletes.has(host) &&
+      (saved.settings.history ??
+        inheritedConnection(view.groups, saved.group ?? "", []).history?.enabled ??
+        true)
+    );
+  }
+
+  /** Scope ordinary PTYs to this app instance and persistent runtimes to their canonical key. */
+  async historySession(paneId: PaneId): Promise<string | null> {
+    const tab = this.workspace
+      .getSharedSnapshot()
+      .tabs.find((candidate) => paneIds(candidate.root).includes(paneId));
+    const retained = tab ? (this.#tabHistory.get(tab.id) ?? new Set<string>()) : undefined;
+    if (retained && tab) this.#tabHistory.set(tab.id, retained);
+    const runtime = this.runtimeTabs.sessionKeyOf(paneId);
+    let key: string;
+    if (runtime !== undefined) {
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(runtime));
+      key = `runtime-${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    } else {
+      const id = this.workspace.terminal(paneId)?.sessionId;
+      if (id === undefined) return null;
+      key = `${this.#historyWindow}-${id}`;
+    }
+    retained?.add(key);
+    return key;
+  }
+
+  /** Records against the pane that ran the command, even when another project has focus. */
+  #recorderFor(
+    paneId: PaneId,
+    spec: SessionSpec | undefined,
+  ): ((entry: RecordedCommand) => void) | undefined {
+    const host = savedHostId(spec);
+    if (!this.#mayRecordHistory(host)) return undefined;
     const label =
       spec?.kind === "host" ||
       spec?.kind === "telnet" ||
@@ -4657,16 +4927,26 @@ export class AppShell {
       spec?.kind === "runtime-new"
         ? spec.label
         : "Local";
+    const project =
+      this.workspace.getSharedSnapshot().tabs.find((tab) => paneIds(tab.root).includes(paneId))
+        ?.project ?? null;
+    const sessionKey = this.historySession(paneId);
     return (entry) => {
-      this.#history
-        ?.record({
-          host,
-          label,
-          command: entry.command,
-          output: entry.output,
-          exit: entry.exit,
-          started: Math.floor(entry.startedMs / 1000),
-        })
+      sessionKey
+        .then((session) =>
+          !this.#mayRecordHistory(host)
+            ? undefined
+            : this.#history?.record({
+                host: host ?? null,
+                project,
+                session,
+                label,
+                command: entry.command,
+                output: entry.output,
+                exit: entry.exit,
+                started: Math.floor(entry.startedMs / 1000),
+              }),
+        )
         .catch((error: unknown) => console.warn("history record failed", error));
     };
   }
