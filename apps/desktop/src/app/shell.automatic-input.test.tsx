@@ -260,11 +260,15 @@ it("reports the current prompt when native admission refuses a snippet or its co
   expect(chunks).toEqual(["pwd\r"]);
 });
 
-it("confirms each selected production session in its own project", async () => {
+async function chooseTwoProjectSessions(production: boolean) {
   const hosts = fakeHosts();
   const {
     hosts: [host],
-  } = await hosts.saveHost({ label: "prod", address: "reconnect.test", tags: ["prod"] });
+  } = await hosts.saveHost({
+    label: "shared",
+    address: "reconnect.test",
+    tags: production ? ["prod"] : [],
+  });
   const targetHost = host!;
   const paths = ["/work/api", "/work/web"];
   const projects = fakeProjects({
@@ -286,19 +290,46 @@ it("confirms each selected production session in its own project", async () => {
   if (typeof spec === "string") throw Error(spec);
   for (const path of paths) {
     // oxlint-disable-next-line no-await-in-loop -- mount the tab for each new project
-    const { added } = await shell.projects.add({ host: targetHost.id, path, name: path.slice(6) });
+    const { added } = await shell.projects.add({
+      host: targetHost.id,
+      path,
+      name: path.slice(6),
+    });
     shell.workspace.newTab({ host: targetHost.id, project: added.id, kind: "terminal" }, spec);
     // oxlint-disable-next-line no-await-in-loop
     await mount(shell);
   }
   const panel = await openSnippets(shell, targetHost);
+  expect(panel.getByText(/Run and Paste use/).element().textContent).toContain("/work/web");
   await panel.getByRole("button", { name: "Run on sessions" }).click();
+  for (const path of paths) {
+    expect(panel.getByRole("checkbox", { name: new RegExp(path, "u") }).all()).toHaveLength(1);
+  }
   for (const box of panel.getByRole("checkbox", { name: /pane / }).all()) {
     const input = box.element();
     // oxlint-disable-next-line no-await-in-loop -- wait for the current selection before the next
     if (input instanceof HTMLInputElement && !input.checked) await box.click();
   }
   await panel.getByRole("form").getByRole("button", { name: "Run on sessions" }).click();
+  return { panel, paths };
+}
+
+it("shows each unguarded project's path before sending to same-titled sessions", async () => {
+  const { panel } = await chooseTwoProjectSessions(false);
+  const results = panel.getByRole("region", { name: "Snippet results" });
+  await expect
+    .poll(
+      () =>
+        results
+          .getByRole("listitem")
+          .all()
+          .filter((row) => row.element().textContent?.includes("sent")).length,
+    )
+    .toBe(2);
+});
+
+it("confirms each selected production session in its own project", async () => {
+  const { paths } = await chooseTwoProjectSessions(true);
   const shown = [];
   const guard = page.getByRole("dialog", { name: "Confirm production command" });
   while (shown.length < paths.length) {

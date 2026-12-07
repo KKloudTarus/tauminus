@@ -170,11 +170,26 @@ export function SnippetsPage({
     ),
   );
   const available = includeOthers ? targets : own;
+  const singleTarget =
+    draft?.target ??
+    (choice ? (choice.mode === "Run on sessions" ? undefined : choice.targets[0]) : defaultTarget);
   const blocked = !!deleting || running || !!editor || !!choice || !!draft || changingStartup;
   return (
     <div className="grid gap-3" role="tabpanel" aria-label="Snippets">
       {library.error && <p role="alert">{library.error}</p>}
       {message && <p role="alert">{message}</p>}
+      {singleTarget && (
+        <p>
+          Run and Paste use {singleTarget.label}
+          {singleTarget.project && (
+            <>
+              {" "}
+              in <strong>{singleTarget.project}</strong>
+            </>
+          )}{" "}
+          (pane {singleTarget.pane}).
+        </p>
+      )}
       {!own.length && (
         <div>
           No terminal open on {name}. Snippets run in an open terminal.{" "}
@@ -283,7 +298,7 @@ export function SnippetsPage({
                       ? (shell.hosts.getSnapshot().view.hosts.find((h) => h.id === t.host)?.label ??
                         t.host)
                       : "This computer"}
-                    , pane {t.pane})
+                    {t.project && <>, {t.project}</>}, pane {t.pane})
                   </label>
                 );
               })}

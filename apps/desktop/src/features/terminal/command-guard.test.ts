@@ -213,6 +213,31 @@ it("accepts an unguarded submission only at the next empty primary prompt", asyn
   expect(guard.uncheckedLine).toBe(false);
 });
 
+it.each([true, false])(
+  "refuses a second production run at a continuation prompt (guard %s)",
+  async (active) => {
+    const prompt = { marker: {}, empty: true };
+    const { source, guard, sent } = setup(false, prompt);
+    source.on = active;
+    source.tagged = true;
+    const confirm = vi.fn<(request: GuardRequest) => Promise<boolean>>(async () => true);
+    guard.input("printf foo |\r", undefined, undefined, confirm);
+    await guard.settled();
+    expect(sent).toEqual(["printf foo |\r"]);
+    // A shell redraw or a secondary prompt is insufficient evidence of a clean line.
+    prompt.marker = {};
+    prompt.empty = false;
+    guard.input("wc -c\r", undefined, undefined, confirm);
+    await guard.settled();
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(sent).toEqual(["printf foo |\r"]);
+    guard.interrupt();
+    guard.input("pwd\r", undefined, undefined, confirm);
+    await guard.settled();
+    expect(sent.at(-1)).toBe("pwd\r");
+  },
+);
+
 describe("SECRET_PROMPT", () => {
   // The lines the domain's `secret_prompt` is tested on too, so the two
   // rules cannot drift apart: `yes|<line>|` or `no|<line>|`.

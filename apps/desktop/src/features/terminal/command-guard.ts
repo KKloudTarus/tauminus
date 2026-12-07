@@ -535,8 +535,14 @@ export class CommandGuard {
       if (this.#disposed || epoch !== this.#epoch) return;
       // Where typing started still counts: the next Enter reads from there,
       // not from the whole line, whose prompt could hide the command.
+      const prompt = this.#host.promptMarker?.();
       await this.#sendKeys(data, send, () => {
         this.#typedValid = false;
+        // Enter may have reached a continuation prompt. Only a new, empty
+        // primary prompt or an interrupt establishes what the next run submits.
+        if (snippetAsk && this.#source.prod() && lines.includes("\n")) {
+          this.#uncheckedLine = { prompt, submitted: true };
+        }
       });
     }
   }
