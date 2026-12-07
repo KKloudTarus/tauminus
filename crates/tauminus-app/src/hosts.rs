@@ -909,7 +909,12 @@ impl HostBook {
                     )
                     .await;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                if at.is_none() {
+                    self.settle_failed_save(&mut current).await;
+                }
+                return Err(e.into());
+            }
         };
         let before = self.hold(&mut current, next.clone(), version);
         Ok(HostEdit {
@@ -1025,10 +1030,37 @@ impl HostBook {
         }
         next.carry_policy_revisions(&current)?;
         if *current != next {
-            let version = self.store.save(&next, self.version()).await?;
+            let version = match self.store.save(&next, self.version()).await {
+                Ok(version) => version,
+                Err(error) => {
+                    if !matches!(error, StoreError::Conflict) {
+                        self.settle_failed_save(&mut current).await;
+                    }
+                    return Err(error.into());
+                }
+            };
             self.hold(&mut current, next, version);
         }
         Ok(true)
+    }
+
+    /// After an untimed save failed, reads the file back so the list and
+    /// its version equal what the file holds. The rename can land before
+    /// the directory flush fails, and then the file holds the new list
+    /// while the save reports an error. A failure before the rename leaves
+    /// the file at the version the book holds, and nothing changes. A read
+    /// that fails leaves the list as it was: its version then trails the
+    /// file, so the next save conflicts and reloads. O(H + G).
+    async fn settle_failed_save(&self, current: &mut Inventory) {
+        let Ok((loaded, version)) = self.store.load().await else {
+            return;
+        };
+        if version == self.version() {
+            return;
+        }
+        // A failed repair save leaves the list and version as they were,
+        // which the next save's conflict reloads again.
+        let _ = self.adopt_loaded(current, loaded, version, None).await;
     }
 
     pub async fn resolve(
