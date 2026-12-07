@@ -397,6 +397,8 @@ struct State {
     items: HashMap<u64, Item>,
     /// None while the tree is enumerated, then descendants still able to write.
     directories: HashMap<u64, Option<Vec<u64>>>,
+    /// A detail view saw the child before its outer directory published or was abandoned.
+    staged_acks: HashMap<u64, (u64, u64)>,
     limits: TransferLimits,
     /// Files a transfer is writing: local paths, and `host/remote path` on
     /// a server, so two never share a partial copy or race to rename.
@@ -1110,6 +1112,7 @@ impl Files {
         let gone = state.machine.clear_history_except(&held);
         for id in &gone {
             state.items.remove(id);
+            state.staged_acks.remove(id);
         }
         let count = gone.len();
         drop(state);
@@ -1178,19 +1181,22 @@ impl Files {
     /// the oldest going first.
     pub fn acknowledge(&self, acks: &[(u64, u64)]) {
         let mut state = self.inner.lock();
-        let acks: Vec<(u64, u64)> = acks
-            .iter()
-            .take(2 * MAX_QUEUED)
-            .filter(|(id, _)| {
-                !state.cleaning.contains(id)
-                    && !state.items.get(id).is_some_and(|item| {
-                        item.publication.is_some()
-                            && state.machine.status(*id) == Some(TransferStatus::Completed)
-                    })
-            })
-            .copied()
-            .collect();
-        state.machine.acknowledge(&acks);
+        for &(id, revision) in acks.iter().take(2 * MAX_QUEUED) {
+            if state.cleaning.contains(&id) {
+                continue;
+            }
+            if let Some(owner) = state.items.get(&id).and_then(|item| item.publication)
+                && state.machine.status(id) == Some(TransferStatus::Completed)
+            {
+                // A newer publication revision will need its own acknowledgement. If the
+                // owner is cancelled instead, this still describes the unpublished child.
+                if state.machine.revision(id) == Some(revision) {
+                    state.staged_acks.insert(id, (owner, revision));
+                }
+            } else {
+                state.machine.acknowledge(&[(id, revision)]);
+            }
+        }
         prune(&mut state);
     }
 
@@ -1498,11 +1504,29 @@ fn prune(state: &mut State) {
         machine,
         cleaning,
         items,
+        staged_acks,
         ..
     } = state;
+    staged_acks.retain(|id, (owner, revision)| {
+        if !items
+            .get(id)
+            .is_some_and(|item| item.publication == Some(*owner))
+        {
+            return false;
+        }
+        if matches!(
+            machine.status(*owner),
+            None | Some(TransferStatus::Cancelled)
+        ) {
+            machine.acknowledge(&[(*id, *revision)]);
+            return false;
+        }
+        true
+    });
     held.extend(cleaning.iter().copied());
     for id in machine.prune_history(keep, &held) {
         items.remove(&id);
+        staged_acks.remove(&id);
     }
 }
 

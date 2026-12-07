@@ -701,6 +701,72 @@ async fn completed_children_wait_for_the_outer_directory_to_publish_before_revea
 }
 
 #[tokio::test]
+async fn cancelled_publication_releases_completed_children_but_retryable_failure_keeps_them() {
+    for action in ["cancel", "cancel group", "retry"] {
+        let (connector, files) = files();
+        files.set_limits(TransferLimits {
+            history_keep: 0,
+            ..limits(2)
+        });
+        let session = open(&files).await;
+        let (parent, work) = files
+            .stage_remote_directory(session, &[], "photos", "/photos", 0o755, None)
+            .await
+            .unwrap();
+        let child = files
+            .upload(
+                session,
+                Path::new("/home/me/cat.jpg"),
+                &work,
+                false,
+                PathBuf::new(),
+            )
+            .unwrap();
+        let staged = until(&files, child, |row| row.status == TransferStatus::Completed).await;
+        if action != "cancel" {
+            files.acknowledge(&[(child, staged.revision)]);
+        }
+        assert!(get(&files, child).publication_pending);
+        if action == "retry" {
+            connector.made.lock().unwrap()[0].drop_link();
+            connector.refuse.store(true, Ordering::SeqCst);
+            files.seal_directory(parent, vec![child]).unwrap();
+            until(&files, parent, |row| row.status == TransferStatus::Failed).await;
+            files.acknowledge(&[(child, staged.revision)]);
+            assert!(get(&files, child).publication_pending);
+            connector.refuse.store(false, Ordering::SeqCst);
+            files.retry(parent).unwrap();
+            until(&files, parent, |row| {
+                row.status == TransferStatus::Completed
+            })
+            .await;
+            assert!(!get(&files, child).publication_pending);
+        } else {
+            if action == "cancel group" {
+                assert_eq!(files.cancel_many(&[child, parent]), 1);
+            } else {
+                assert!(files.cancel(parent));
+            }
+            until(&files, parent, |row| {
+                row.status == TransferStatus::Cancelled && !row.cleaning
+            })
+            .await;
+            if action == "cancel group" {
+                assert!(files.transfers().iter().all(|row| row.id != child));
+                continue;
+            }
+            assert!(get(&files, child).publication_pending);
+        }
+        let last = get(&files, child);
+        files.acknowledge(&[(child, last.revision)]);
+        assert!(
+            files.transfers().iter().all(|row| row.id != child),
+            "{action} left completed child in zero-retention history"
+        );
+    }
+}
+
+#[tokio::test]
 async fn ordinary_queue_rejection_discards_its_staged_directory() {
     let (connector, files) = files();
     let session = open(&files).await;

@@ -157,6 +157,18 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
   }
 
   const kind = (job: Job) => job.view.status.kind;
+  const pruneHistory = () => {
+    const finished = [...jobs.values()].filter((job) => {
+      if (!delivered.has(job.view.id)) return false;
+      const owner = job.publication === undefined ? undefined : jobs.get(job.publication);
+      return !owner || kind(owner) === "cancelled";
+    });
+    for (const job of finished.slice(0, Math.max(0, finished.length - historyKeep))) {
+      jobs.delete(job.view.id);
+      delivered.delete(job.view.id);
+    }
+  };
+
   const set = (job: Job, patch: Partial<TransferView>) => {
     job.view = { ...job.view, ...patch, revision: job.view.revision + 1 };
   };
@@ -209,6 +221,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       for (const child of jobs.values()) {
         if (child.publication === job.view.id) {
           delete child.publication;
+          delivered.delete(child.view.id);
           set(child, { publicationPending: false });
         }
       }
@@ -373,6 +386,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         set(job, { cleaning: false, leftover: options.leftoverOnCancel ?? null });
       }, tickMs * 3);
     }
+    pruneHistory();
     schedule();
     return true;
   };
@@ -505,18 +519,12 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
           job &&
           ["completed", "cancelled"].includes(kind(job)) &&
           !job.view.cleaning &&
-          !(kind(job) === "completed" && job.view.publicationPending) &&
           job.view.revision === revision
         ) {
           delivered.add(id);
         }
       }
-      // What was acknowledged may go, beyond what the setting keeps.
-      const gone = [...jobs.values()].filter((j) => delivered.has(j.view.id));
-      for (const job of gone.slice(0, Math.max(0, gone.length - historyKeep))) {
-        jobs.delete(job.view.id);
-        delivered.delete(job.view.id);
-      }
+      pruneHistory();
       return Promise.resolve();
     },
     cancel: (transfer) => Promise.resolve(cancel(transfer)),

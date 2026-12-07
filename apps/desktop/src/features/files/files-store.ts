@@ -656,7 +656,6 @@ export class FilesStore {
       (t) =>
         ["completed", "failed", "cancelled"].includes(t.status.kind) &&
         !t.cleaning &&
-        !(t.status.kind === "completed" && t.publicationPending) &&
         t.revision > (this.#acked.get(t.id) ?? -1),
     );
     if (fresh.length === 0) return;
