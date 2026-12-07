@@ -1668,16 +1668,14 @@ describe("Host tools guard helper", () => {
     expect(manual.elements()).toHaveLength(0);
     expect(copy.elements()).toHaveLength(0);
     release();
-    await expect.element(part).toMatchTextContent("The host's login changed");
-    expect(manual.elements()).toHaveLength(0);
-    await part.getByRole("button", { name: "Check again" }).click();
+    // B's status is read under B's login without a click.
     await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
     expect(manual.elements()).toHaveLength(0);
   });
 
-  it("says a guarded host whose link is down is not connected, with no removal step", async () => {
+  it("says a guarded host whose link is down is not connected, and offers the install once it reconnects", async () => {
     const { app, guard, shown } = await guardedTools();
-    guard.setHost(shown.id, { checkFailed: true });
+    guard.setHost(shown.id, { checkFailed: true, noLink: true });
     setFakeLink(shown.id, {
       kind: "unreachable",
       sinceMs: null,
@@ -1692,6 +1690,12 @@ describe("Host tools guard helper", () => {
     expect(part.getByText(CHECKING_LOGIN).elements()).toHaveLength(0);
     expect(part.getByRole("group", { name: "Remove the file by hand" }).elements()).toHaveLength(0);
     expect(part.getByRole("button", { name: "Copy" }).elements()).toHaveLength(0);
+    // The host has no helper. Reconnect in the same dialog: the status is
+    // read under the new login and offers the install.
+    guard.setHost(shown.id, { checkFailed: false, noLink: false });
+    await page.getByRole("button", { name: "Reconnect" }).click();
+    await expect.element(part.getByRole("button", { name: "Install helper" })).toBeVisible();
+    expect(part.getByText(NO_LINK_REASON).elements()).toHaveLength(0);
   });
 
   it("keeps the offer for the user a vault identity logs in as", async () => {

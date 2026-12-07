@@ -1015,10 +1015,15 @@ another way, the code's way is recorded here.
   link state or the vault's identities takes the next revision and starts a
   lookup; connected, connecting and connected again are three revisions. A
   status, its offer or its `rm` step shows only when the lookup for the latest
-  revision has answered, the link is connected, and the status's binding
-  equals that login's. Otherwise the view says it is checking the current
-  login and shows no command: a pending lookup never falls back to the login
-  read before it. The frontend never derives a login from the host list. The `rm`
+  revision has answered, the link is connected, the status was read under
+  that revision, and the status's binding equals that login's. Each known
+  login reads the status again, and so do Check again and the read after an
+  install; a read that a newer one overtook is dropped. A status that names
+  no login, such as the no-link status, never shows under a known login.
+  While the lookup or the read for it is pending, the view says it is
+  checking the current login and shows no command: it never falls back to
+  the login or the status read before. While the link is down it shows the
+  no-link status. The frontend never derives a login from the host list. The `rm`
   step names the login's `user@host:port` and its jump hosts. The binding
   holds no host key: it is fixed before a connection exists, and the
   known-hosts check refuses a server whose key is not the saved one.

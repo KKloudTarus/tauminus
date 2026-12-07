@@ -65,6 +65,9 @@ export const HELPER_PATH = `${HOME}/.local/share/tauminus/guard/${VERSION}/taumi
 /** The login a manual step names when the host sets no login. */
 export const ENDPOINT = "dev@web.lan:22";
 
+/** The backend's reason when it has no link to the host. */
+export const NO_LINK_STATUS = "The host is not connected.";
+
 /**
  * A login as the backend names it: reaching `endpoint` through the jump
  * hosts `via`. Its binding differs for another route, user or host, as the
@@ -111,9 +114,14 @@ interface HostState {
   /** The host's files cannot be read now. */
   unchecked: boolean;
   /**
+   * The backend has no link to the host: a status says so and names no
+   * login, as `Unavailable::NoLink` does.
+   */
+  noLink: boolean;
+  /**
    * The login the host resolves to now: the one a status names, taken when
-   * the status starts reading. `null` for a host that resolves to none, whose
-   * status names no login.
+   * the status starts reading (`loginAt(ENDPOINT)` at first). `null` for a
+   * host that resolves to none, whose status names no login.
    */
   login: CheckedLoginView | null;
   /** An older version is on the host. */
@@ -173,7 +181,8 @@ export class FakeGuard implements GuardClient {
         checkFailed: false,
         hardlink: true,
         unchecked: false,
-        login: null,
+        noLink: false,
+        login: loginAt(ENDPOINT),
         older: null,
         installed: false,
         confirmName: null,
@@ -208,6 +217,7 @@ export class FakeGuard implements GuardClient {
         | "checkFailed"
         | "hardlink"
         | "unchecked"
+        | "noLink"
         | "installed"
         | "login"
       >
@@ -382,8 +392,24 @@ export class FakeGuard implements GuardClient {
   async helperStatus(hostId: string): Promise<GuardHelperStatusView> {
     // The backend resolves the login first and names it, even when the host
     // is retargeted while it reads.
-    const login = this.#host(hostId).login;
+    const state = this.#host(hostId);
+    const login = state.login;
     await this.#held;
+    if (state.noLink) {
+      return {
+        hostId,
+        broker: { state: "none" },
+        helper: {
+          state: "unavailable",
+          code: "no-link",
+          reason: NO_LINK_STATUS,
+          action: null,
+          offer: null,
+          remove: null,
+        },
+        login: null,
+      };
+    }
     return { ...(await this.#status(hostId, login)), login };
   }
 

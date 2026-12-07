@@ -204,7 +204,7 @@ describe("GuardHelperSection", () => {
     await expect.element(dialog).toMatchTextContent(`Guard helper ${VERSION} is installed.`);
   });
 
-  it("ignores a status read under a login that is not the host's current one", async () => {
+  it("reads the status again under a new login and shows nothing of the old one meanwhile", async () => {
     const guard = new FakeGuard();
     const client = () => Promise.resolve(guard);
     // Host A's file fails its check; A's status is read.
@@ -221,7 +221,7 @@ describe("GuardHelperSection", () => {
     await expect.element(manual).toMatchTextContent("Throughjump@a.lan:22");
     // The host now goes through bastion B to the same address, where the
     // helper works; B's status is slow. A's step goes once the new login is
-    // read, before anything is read from B.
+    // read, and B's status is read without a click.
     const release = guard.holdStatus();
     guard.setHost(HOST, {
       checkFailed: false,
@@ -231,12 +231,30 @@ describe("GuardHelperSection", () => {
     await view.rerender(
       <GuardHelperSection client={client} hostId={HOST} label="web" watch={up("2")} />,
     );
-    await expect.element(part).toMatchTextContent(RETARGETED_REASON);
+    await expect.poll(() => guard.loginAnswers).toBe(2);
+    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
     expect(manual.elements()).toEqual([]);
     expect(part.getByText("rm ").elements()).toEqual([]);
-    await part.getByRole("button", { name: "Check again" }).click();
     release();
     await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
+    expect(manual.elements()).toEqual([]);
+  });
+
+  it("drops the advice of a status read under a login that is not the host's current one", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    guard.setHost(HOST, { checkFailed: true, login: loginAt("dev@a.lan:22") });
+    const view = await render(
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={up()} />,
+    );
+    const part = view.getByRole("region", { name: "Guard helper" });
+    const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual).toMatchTextContent("dev@a.lan:22");
+    // The backend resolves the host to B before the view saw any change:
+    // Check again reads B's status under A's login.
+    guard.setHost(HOST, { login: loginAt("dev@b.lan:22") });
+    await part.getByRole("button", { name: "Check again" }).click();
+    await expect.element(part).toMatchTextContent(RETARGETED_REASON);
     expect(manual.elements()).toEqual([]);
   });
 
@@ -253,11 +271,12 @@ describe("GuardHelperSection", () => {
     await view.rerender(
       <GuardHelperSection client={client} hostId={HOST} label="web" watch={up("2")} />,
     );
-    await expect.poll(() => guard.loginReads).toBe(2);
+    await expect.poll(() => guard.loginAnswers).toBe(2);
     release();
-    const part = view.getByRole("region", { name: "Guard helper" });
-    await expect.element(part).toMatchTextContent(RETARGETED_REASON);
-    expect(part.getByRole("group", { name: "Remove the file by hand" }).elements()).toEqual([]);
+    // A's status arrives late and is dropped; B's, read under B's login, shows.
+    const manual = view.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual).toMatchTextContent("dev@b.lan:22");
+    expect(manual.getByText("dev@a.lan:22").elements()).toEqual([]);
   });
 
   it("keeps the offer for a vault identity's user, which the host list does not name", async () => {
@@ -353,7 +372,7 @@ describe("GuardHelperSection", () => {
     expect(manual.elements()).toEqual([]);
     expect(part.getByRole("button", { name: "Copy" }).elements()).toEqual([]);
     release();
-    await expect.element(part).toMatchTextContent(RETARGETED_REASON);
+    await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
     expect(manual.elements()).toEqual([]);
   });
 
@@ -415,11 +434,75 @@ describe("GuardHelperSection", () => {
     expect(manual.elements()).toEqual([]);
     expect(shown.getByRole("button", { name: "Copy" }).elements()).toEqual([]);
     release();
-    await expect.element(shown).toMatchTextContent(RETARGETED_REASON);
-    expect(manual.elements()).toEqual([]);
     // B's own step shows once B's status is read under B's login.
-    await shown.getByRole("button", { name: "Check again" }).click();
     await expect.element(manual).toMatchTextContent("Throughjump@b.lan:22");
+  });
+
+  it("reads the status when the link comes up, and offers the install", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    const at = (watch: LoginWatch) => (
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={watch} />
+    );
+    guard.setHost(HOST, { noLink: true });
+    const view = await render(at(DOWN));
+    const part = view.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent(NO_LINK_REASON);
+    await expect.poll(() => guard.loginAnswers).toBe(1);
+    guard.setHost(HOST, { noLink: false });
+    await view.rerender(at(up()));
+    await expect.element(part.getByRole("button", { name: "Install helper" })).toBeVisible();
+  });
+
+  it("never shows a no-link status once the host's login is known", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    const at = (watch: LoginWatch) => (
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={watch} />
+    );
+    // The view saw the link up before the backend had it: the status read
+    // then says no link and names no login.
+    guard.setHost(HOST, { noLink: true });
+    const view = await render(at(up()));
+    const part = view.getByRole("region", { name: "Guard helper" });
+    await expect.element(part.getByRole("button", { name: "Check again" })).toBeVisible();
+    expect(part.getByText(NO_LINK_REASON).elements()).toEqual([]);
+    // The link cycles; the next status is slow. The cached no-link status
+    // stays hidden until the status of the new login lands.
+    guard.setHost(HOST, { noLink: false });
+    await view.rerender(at(DOWN));
+    const release = guard.holdStatus();
+    await view.rerender(at(up()));
+    await expect.poll(() => guard.loginAnswers).toBe(3);
+    await settle();
+    expect(part.getByText(NO_LINK_REASON).elements()).toEqual([]);
+    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
+    release();
+    await expect.element(part.getByRole("button", { name: "Install helper" })).toBeVisible();
+  });
+
+  it("offers the install in the launcher's dialog when the link comes up", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    const at = (watch: LoginWatch) => (
+      <HostGuardHelperDialog
+        client={client}
+        hostId={HOST}
+        label="web"
+        watch={watch}
+        onClose={() => {}}
+      />
+    );
+    guard.setHost(HOST, { noLink: true });
+    const view = await render(at(DOWN));
+    await expect
+      .element(view.getByRole("dialog", { name: "Guard helper on web" }))
+      .toMatchTextContent(NO_LINK_REASON);
+    await expect.poll(() => guard.loginAnswers).toBe(1);
+    guard.setHost(HOST, { noLink: false });
+    await view.rerender(at(up()));
+    const offered = view.getByRole("dialog", { name: "Install guard helper on web" });
+    await expect.element(offered.getByRole("button", { name: "Install helper" })).toBeEnabled();
   });
 
   it("keeps the launcher's dialog to the host's current login", async () => {
@@ -448,9 +531,8 @@ describe("GuardHelperSection", () => {
     });
     await view.rerender(dialog("2"));
     const shown = view.getByRole("dialog", { name: "Guard helper on web" });
-    await expect.element(shown).toMatchTextContent(RETARGETED_REASON);
+    await expect.element(shown).toMatchTextContent(CHECKING_LOGIN);
     expect(shown.getByRole("button", { name: "Install helper" }).elements()).toEqual([]);
-    await shown.getByRole("button", { name: "Check again" }).click();
     release();
     const manual = shown.getByRole("group", { name: "Remove the file by hand" });
     await expect.element(manual).toMatchTextContent("deploy@10.0.0.5:22");

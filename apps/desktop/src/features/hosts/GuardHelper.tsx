@@ -18,8 +18,9 @@
 // Each change the view observes in the host, its link or the vault's
 // identities starts a new lookup, and no advice shows until that lookup
 // answers: a pending lookup never falls back to the login read before it.
-// While the link is not connected the views say so, as the backend's no-link
-// status does, and show no advice.
+// Each login the lookup gives reads the status again, and a status shows only
+// under the login it was read for. While the link is not connected the views
+// say so, as the backend's no-link status does, and show no advice.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -100,15 +101,15 @@ const NO_LINK: HelperState = {
 
 /**
  * The helper of `status` under the host's `current` login, as the backend
- * gives both: a status read under another binding is about another server,
- * so its advice is dropped and the user checks again. A status that names no
- * login carries no advice and shows as it is.
+ * gives both. A status read under another binding is about another server,
+ * and one that names no login (a no-link status) was read without one: both
+ * drop their advice, and the user checks again.
  */
 export function helperFor(
   status: GuardHelperStatusView,
   current: CheckedLoginView | null,
 ): HelperState {
-  if (status.login === null || status.login.binding === current?.binding) return status.helper;
+  if (status.login !== null && status.login.binding === current?.binding) return status.helper;
   return RETARGETED;
 }
 
@@ -144,7 +145,12 @@ export function loginWatch(
 export type LoginGate =
   | { readonly kind: "pending" }
   | { readonly kind: "disconnected" }
-  | { readonly kind: "known"; readonly login: CheckedLoginView | null };
+  | {
+      readonly kind: "known";
+      readonly login: CheckedLoginView | null;
+      /** The change the login was looked up for. */
+      readonly revision: number;
+    };
 
 /**
  * The login `hostId` resolves to now, as the backend gives it. Each new
@@ -182,21 +188,81 @@ export function useHostLogin(
     };
   }, [client, hostId, revision]);
   if (!watch.connected) return { kind: "disconnected" };
-  return read?.revision === revision ? { kind: "known", login: read.login } : { kind: "pending" };
+  return read?.revision === revision
+    ? { kind: "known", login: read.login, revision }
+    : { kind: "pending" };
+}
+
+/** A status read, with the login revision it was read under. */
+export interface StatusRead {
+  readonly revision: number;
+  readonly status: GuardHelperStatusView;
+}
+
+/** What a status read gave: the status, or the error it failed with. */
+export type StatusAnswer = StatusRead | { readonly revision: number; readonly error: unknown };
+
+/**
+ * Reads the host's status under the latest known login of `gate`: once for
+ * each login the gate gets, and again on each call of the function it
+ * returns (Check again, the read after an install). Nothing is read while
+ * the login is not known. Only the newest read answers: a read that a newer
+ * one, or a new login, overtook is dropped.
+ */
+export function useStatusReads(
+  client: () => Promise<GuardClient>,
+  hostId: string,
+  gate: LoginGate,
+  answer: (read: StatusAnswer) => void,
+): () => void {
+  const known = gate.kind === "known" ? gate.revision : undefined;
+  const latest = useRef(known);
+  const answerRef = useRef(answer);
+  useEffect(() => {
+    latest.current = known;
+    answerRef.current = answer;
+  });
+  const reads = useRef(0);
+  const read = useCallback(() => {
+    const revision = latest.current;
+    if (revision === undefined) return;
+    const id = ++reads.current;
+    void client()
+      .then((guard) => guard.helperStatus(hostId))
+      .then(
+        (status) => {
+          if (id === reads.current) answerRef.current({ revision, status });
+        },
+        (error: unknown) => {
+          if (id === reads.current) answerRef.current({ revision, error });
+        },
+      );
+  }, [client, hostId]);
+  useEffect(() => {
+    if (known === undefined) return undefined;
+    latest.current = known;
+    read();
+    return () => {
+      reads.current += 1;
+    };
+  }, [read, known]);
+  return read;
 }
 
 /**
- * The helper of `status` as a view shows it under `gate`: the no-link status
- * while the link is down, nothing while the login is looked up (`undefined`),
- * and [`helperFor`] once it is known.
+ * The helper a status read shows under `gate`: the no-link status while the
+ * link is down, nothing (`undefined`) while the login is looked up or the
+ * status was read under an earlier login, and [`helperFor`] otherwise.
  */
 export function helperUnder(
-  status: GuardHelperStatusView | undefined,
+  read: StatusAnswer | undefined,
   gate: LoginGate,
 ): HelperState | undefined {
   if (gate.kind === "disconnected") return NO_LINK;
-  if (gate.kind === "pending" || status === undefined) return undefined;
-  return helperFor(status, gate.login);
+  if (gate.kind === "pending" || read === undefined || read.revision !== gate.revision) {
+    return undefined;
+  }
+  return "status" in read ? helperFor(read.status, gate.login) : undefined;
 }
 
 /** What shows while the host's current login is not known. */
@@ -285,10 +351,10 @@ export function helperSize(bytes: number): string {
 // when it renders, under the host's login then.
 type View =
   | { readonly step: "loading" }
-  | { readonly step: "shown"; readonly status: GuardHelperStatusView }
+  | { readonly step: "shown"; readonly read: StatusRead }
   | {
       readonly step: "review";
-      readonly status: GuardHelperStatusView;
+      readonly read: StatusRead;
       readonly offer: InstallOfferView;
       readonly reason: string;
     }
@@ -297,7 +363,7 @@ type View =
       readonly step: "ended";
       readonly offer: InstallOfferView;
       readonly result: GuardInstallResultView;
-      readonly after: GuardHelperStatusView | undefined;
+      readonly after: StatusRead | undefined;
     }
   | { readonly step: "failed"; readonly message: string; readonly offer?: InstallOfferView };
 
@@ -325,9 +391,9 @@ function shownUnder(view: View, gate: LoginGate): Shown {
       return gate.kind === "disconnected" ? { step: "shown", helper: NO_LINK } : view;
     case "shown":
     case "review": {
-      const helper = helperUnder(view.status, gate);
+      const helper = helperUnder(view.read, gate);
       if (helper === undefined) return { step: "checking" };
-      return view.step === "review" && helper === view.status.helper
+      return view.step === "review" && helper === view.read.status.helper
         ? view
         : { step: "shown", helper };
     }
@@ -376,40 +442,36 @@ export function GuardHelperDialog({
     onChangedRef.current = onChanged;
   }, [onChanged]);
 
-  // Reads the host and shows what it offers. Its state changes only in the
-  // answer's callbacks, so the first read can run from the mount effect.
-  const fetchStatus = useCallback(() => {
-    client()
-      .then((guard) => guard.helperStatus(hostId))
-      .then(
-        (status) => {
-          if (!alive.current) return;
-          const helper = status.helper;
-          const action = helperAction(helper);
-          setView(
-            action?.kind === "offer" && helper.state === "unavailable"
-              ? { step: "review", status, offer: action.offer, reason: helper.reason }
-              : { step: "shown", status },
-          );
-        },
-        (error: unknown) => {
-          if (alive.current) setView({ step: "failed", message: messageOf(error) });
-        },
-      );
-  }, [client, hostId]);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  // Reads the host under each login the gate gets and shows what it offers;
+  // Check again and the read after an install go the same way. A read that
+  // answers while an install runs is dropped: the install reads again.
+  const fetchStatus = useStatusReads(client, hostId, current, (answer) => {
+    setView((before) => {
+      if (before.step === "running") return before;
+      if (!("status" in answer)) {
+        return before.step === "ended"
+          ? before
+          : { step: "failed", message: messageOf(answer.error) };
+      }
+      if (before.step === "ended") return { ...before, after: answer };
+      const helper = answer.status.helper;
+      const action = helperAction(helper);
+      return action?.kind === "offer" && helper.state === "unavailable"
+        ? { step: "review", read: answer, offer: action.offer, reason: helper.reason }
+        : { step: "shown", read: answer };
+    });
+  });
   const load = () => {
     setView({ step: "loading" });
     setTyped("");
     fetchStatus();
   };
-
-  useEffect(() => {
-    alive.current = true;
-    fetchStatus();
-    return () => {
-      alive.current = false;
-    };
-  }, [fetchStatus]);
 
   const confirm = (offer: InstallOfferView) => {
     setView({ step: "running", offer });
@@ -430,12 +492,11 @@ export function GuardHelperDialog({
         return;
       }
       onChangedRef.current();
-      // What the host has now: the installed helper, or the offer to review again.
-      const after = await guard.helperStatus(hostId).then(
-        (status) => status,
-        () => undefined,
-      );
-      if (alive.current) setView({ step: "ended", offer, result, after });
+      if (!alive.current) return;
+      // What the host has now, read under the current login: the installed
+      // helper, or the offer to review again.
+      setView({ step: "ended", offer, result, after: undefined });
+      fetchStatus();
     });
   };
 
@@ -685,34 +746,16 @@ export function GuardHelperSection({
   watch: LoginWatch;
 }) {
   const current = useHostLogin(client, hostId, watch);
-  const [status, setStatus] = useState<GuardHelperStatusView>();
-  const [failure, setFailure] = useState<string>();
+  const [answer, setAnswer] = useState<StatusAnswer>();
   const [open, setOpen] = useState(false);
-  const reads = useRef(0);
-  const fetchStatus = useCallback(() => {
-    // Only the newest read is shown: an older answer that arrives late is dropped.
-    const id = ++reads.current;
-    client()
-      .then((guard) => guard.helperStatus(hostId))
-      .then(
-        (read) => {
-          if (id !== reads.current) return;
-          setFailure(undefined);
-          setStatus(read);
-        },
-        (error: unknown) => {
-          if (id === reads.current) setFailure(messageOf(error));
-        },
-      );
-  }, [client, hostId]);
-  useEffect(() => {
-    fetchStatus();
-    return () => {
-      reads.current += 1;
-    };
-  }, [fetchStatus]);
-  const read = fetchStatus;
-  const helper = helperUnder(status, current);
+  const read = useStatusReads(client, hostId, current, setAnswer);
+  // Only a read under the current login counts; one under an earlier login
+  // is waiting for its successor.
+  const fresh =
+    current.kind === "known" && answer?.revision === current.revision ? answer : undefined;
+  const failure =
+    current.kind === "known" && fresh && !("status" in fresh) ? messageOf(fresh.error) : undefined;
+  const helper = helperUnder(answer, current);
   const action = helper ? helperAction(helper) : null;
   const manual = failure === undefined ? removeStep(helper) : null;
   return (
@@ -721,7 +764,11 @@ export function GuardHelperSection({
         <dt>Guard helper</dt>
         <dd>
           {failure ??
-            (helper ? helperText(helper) : status ? CHECKING_LOGIN : "Reading the host...")}
+            (helper
+              ? helperText(helper)
+              : current.kind === "pending" || answer
+                ? CHECKING_LOGIN
+                : "Reading the host...")}
         </dd>
       </dl>
       {manual ? <ManualStep step={manual} /> : null}
