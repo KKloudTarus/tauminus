@@ -8,6 +8,7 @@ import { GuardQuestion } from "@/features/terminal/GuardQuestion.tsx";
 import type { GuardRequest } from "@/features/terminal/command-guard.ts";
 import type { HostView, SnippetView } from "@/ipc/index.ts";
 import { SnippetEditor } from "./SnippetEditor.tsx";
+import { SnippetHostTargets } from "./SnippetHostTargets.tsx";
 import { SnippetForm } from "./SnippetForm.tsx";
 import { byFolder, editableInput, type SnippetsStore } from "./snippets-store.ts";
 
@@ -49,6 +50,8 @@ export function SnippetsPage({
 }) {
   const library = useSyncExternalStore(store.subscribe, store.getSnapshot);
   useSyncExternalStore(shell.workspace.subscribe, shell.workspace.getSnapshot);
+  const hosts = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
+  const { hostLinks } = useSyncExternalStore(shell.subscribe, shell.getState);
   const targets = shell.snippetTargets();
   const own = targets.filter((t) => t.host === (host?.id ?? null));
   const defaultTarget = own.find((t) => t.pane === shell.workspace.activeTab?.focused) ?? own[0];
@@ -170,7 +173,14 @@ export function SnippetsPage({
       value?.toLowerCase().includes(needle),
     ),
   );
-  const available = includeOthers ? targets : own;
+  const byHost = new Map<string | null, SnippetTarget[]>();
+  if (choice?.mode === "Run on sessions") {
+    for (const target of includeOthers ? targets : own) {
+      const group = byHost.get(target.host);
+      if (group) group.push(target);
+      else byHost.set(target.host, [target]);
+    }
+  }
   const singleTarget =
     draft?.target ??
     (choice ? (choice.mode === "Run on sessions" ? undefined : choice.targets[0]) : defaultTarget);
@@ -276,33 +286,18 @@ export function SnippetsPage({
                 />{" "}
                 Include other hosts
               </label>
-              {available.map((t) => {
-                const key = keyOf(t);
-                const checked = choice.targets.some((x) => keyOf(x) === key);
-                return (
-                  <label className="block" key={key}>
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      disabled={!checked && choice.targets.length >= 16}
-                      onChange={(e) =>
-                        setChoice({
-                          ...choice,
-                          targets: e.target.checked
-                            ? [...choice.targets, t]
-                            : choice.targets.filter((x) => keyOf(x) !== key),
-                        })
-                      }
-                    />{" "}
-                    {t.label} (
-                    {t.host
-                      ? (shell.hosts.getSnapshot().view.hosts.find((h) => h.id === t.host)?.label ??
-                        t.host)
-                      : "This computer"}
-                    {t.project && <>, {t.project}</>}, pane {t.pane})
-                  </label>
-                );
-              })}
+              {Array.from(byHost, ([id, group]) => (
+                <SnippetHostTargets
+                  key={JSON.stringify(id)}
+                  shell={shell}
+                  hostId={id}
+                  host={hosts.view.hosts.find((item) => item.id === id)}
+                  link={id === null ? undefined : hostLinks.get(id)}
+                  targets={group}
+                  selected={choice.targets}
+                  onChange={(selected) => setChoice({ ...choice, targets: selected })}
+                />
+              ))}
             </fieldset>
           )}
           <SnippetForm

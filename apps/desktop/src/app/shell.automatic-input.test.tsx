@@ -260,6 +260,83 @@ it("reports the current prompt when native admission refuses a snippet or its co
   expect(chunks).toEqual(["pwd\r"]);
 });
 
+it.each(["ssh", "telnet", "mosh"] as const)(
+  "shows connection evidence for a second %s host before submitting a selection",
+  async (protocol) => {
+    const hosts = fakeHosts();
+    await hosts.saveHost({ label: "Primary", address: "primary.test" });
+    const saved = await hosts.saveHost({ label: "Secondary", address: "secondary.test", protocol });
+    const primary = saved.hosts.find((host) => host.label === "Primary")!;
+    const secondary = saved.hosts.find((host) => host.label === "Secondary")!;
+    const links = new Set<(id: string, state: LinkView) => void>();
+    const publish = (id: string, state: LinkView) => {
+      for (const notify of links) notify(id, state);
+    };
+    let loseSecondary!: () => void;
+    const sessions: SessionClient = {
+      async open(spec, size, events) {
+        if ("hostId" in spec && spec.hostId === secondary.id)
+          loseSecondary = () => events.onExit(null, true);
+        return fakeSessions.open({ kind: "local", project: "home" }, size, events);
+      },
+    };
+    const shell = make(
+      () => allowed,
+      hosts,
+      fakeSnippets(() => []),
+      sessions,
+      {
+        subscribe(id, listener) {
+          const forward = (changed: string, state: LinkView) => {
+            if (changed === id) listener(state);
+          };
+          links.add(forward);
+          return () => {
+            links.delete(forward);
+          };
+        },
+        reconnect: async () => {},
+        cancel: async () => {},
+        disable: async () => {},
+      },
+    );
+    await shell.hosts.load();
+    await shell.snippets!.save({ id: null, name: "Current folder", folder: null, body: "pwd" });
+    for (const host of [primary, secondary]) {
+      const spec = specFor(host);
+      if (typeof spec === "string") throw Error(spec);
+      shell.workspace.newTab({ host: host.id, project: "home", kind: "terminal" }, spec);
+      // oxlint-disable-next-line no-await-in-loop -- mount each tab while it is active
+      await mount(shell);
+    }
+    publish(primary.id, { kind: "connected" });
+    const send = vi.spyOn(shell, "sendSnippet");
+    const panel = await openSnippets(shell, primary);
+    await panel.getByRole("button", { name: "Run on sessions" }).click();
+    expect(panel.getByRole("group", { name: /Secondary/ }).all()).toHaveLength(0);
+    await panel.getByRole("checkbox", { name: "Include other hosts" }).click();
+    const before =
+      protocol === "ssh"
+        ? "Status unknown"
+        : protocol === "telnet"
+          ? "Connected with 1 session"
+          : "Mosh client running with 1 session. Remote health unknown";
+    await expect.element(panel.getByRole("group", { name: `Secondary · ${before}` })).toBeVisible();
+    loseSecondary();
+    if (protocol === "ssh")
+      publish(secondary.id, { kind: "unreachable", sinceMs: null, reason: "Offline" });
+    const after =
+      protocol === "ssh" ? "Unreachable: Offline" : "Disconnected: the connection was lost";
+    const cached = panel.getByRole("group", { name: `Secondary · ${after}` }).getByRole("checkbox");
+    await cached.click();
+    await expect.element(cached).toBeChecked();
+    await expect
+      .element(panel.getByRole("group", { name: "Primary · Connected" }).getByRole("checkbox"))
+      .toBeChecked();
+    expect(send).not.toHaveBeenCalled();
+  },
+);
+
 async function chooseTwoProjectSessions(production: boolean) {
   const hosts = fakeHosts();
   const {

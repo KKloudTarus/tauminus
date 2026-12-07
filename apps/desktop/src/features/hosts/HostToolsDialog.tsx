@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { SnippetsPage } from "@/features/snippets/SnippetsPage.tsx";
@@ -15,6 +15,7 @@ import { AddHostDialog } from "./AddHostDialog.tsx";
 import { useEditorRun } from "./editor-run.ts";
 import { GroupForm, HostForm } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
+import { useHostSessions } from "./use-host-sessions.ts";
 import { hostAxes, observedAt } from "./host-axes.ts";
 import { isProd } from "./hosts-store.ts";
 import { rescanReason } from "./inventory-store.ts";
@@ -272,23 +273,7 @@ export function HostToolsDialog({
   const hostInventory = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
     host ? shell.inventory?.state(host.id) : undefined,
   );
-  // Only Telnet and Mosh read their panes, and only those opened over the
-  // host's protocol now; SSH reads its link.
-  const panes = host && host.protocol !== "ssh" ? { id: host.id, over: host.protocol } : undefined;
-  const panesId = panes?.id;
-  const panesOver = panes?.over;
-  const watchSessions = useCallback(
-    (listener: () => void) =>
-      panesId === undefined || panesOver === undefined
-        ? () => {}
-        : shell.watchHostSessions(panesId, panesOver, listener),
-    [shell, panesId, panesOver],
-  );
-  const sessions = useSyncExternalStore(watchSessions, () =>
-    panesId === undefined || panesOver === undefined
-      ? undefined
-      : shell.hostSessions(panesId, panesOver),
-  );
+  const sessions = useHostSessions(shell, host);
   const scanning = hostInventory?.scanning ?? false;
   const scanReason =
     shell.inventory && host?.protocol === "ssh"
@@ -638,7 +623,10 @@ export function HostToolsDialog({
                             : "No terminal of this host failed or lost its connection"
                         }
                         onClick={() => {
-                          if (!panesOver || shell.retryFailedPanes(host.id, panesOver) === 0)
+                          if (
+                            host.protocol === "ssh" ||
+                            shell.retryFailedPanes(host.id, host.protocol) === 0
+                          )
                             setMessage("No terminal of this host could be opened again.");
                         }}
                       >
