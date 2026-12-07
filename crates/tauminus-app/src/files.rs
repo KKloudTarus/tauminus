@@ -867,7 +867,8 @@ impl Files {
     /// again resumes it. Returns how many rows went.
     pub fn clear_history(&self) -> usize {
         let mut state = self.inner.lock();
-        let gone = state.machine.clear_history();
+        let held = unresolved_children(&state);
+        let gone = state.machine.clear_history_except(&held);
         for id in &gone {
             state.items.remove(id);
         }
@@ -977,6 +978,13 @@ impl Files {
                 return Err(FilesError::Busy(key));
             }
             check_source(&state, None, &target, &key)?;
+            // A large tree of failed jobs still needs every child's retry state.
+            // Apply backpressure before that state exceeds the queue budget.
+            if state.items.len() >= MAX_QUEUED * 2
+                && unresolved_children(&state).len() >= MAX_QUEUED
+            {
+                return Err(FilesError::TooManyTransfers);
+            }
             let id = if matches!(target, QueuedTarget::Directory(_)) {
                 let id = state.machine.add_deferred()?;
                 state.directories.insert(id, None);
@@ -1141,15 +1149,49 @@ fn release_key(state: &mut State, key: &str, id: u64) {
 }
 
 /// Drops the oldest finished rows past the history setting.
+/// Failed children need their retry state, and cancelled children must still
+/// cancel their parent. Children may finish before the UI seals the directory.
+fn unresolved_children(state: &State) -> HashSet<u64> {
+    if state.directories.is_empty() {
+        return HashSet::new();
+    }
+    let mut held = HashSet::new();
+    let mut first_open = None::<u64>;
+    for (dir, children) in &state.directories {
+        if let Some(children) = children {
+            held.extend(children.iter().copied().filter(|id| {
+                matches!(
+                    state.machine.status(*id),
+                    Some(TransferStatus::Failed | TransferStatus::Cancelled)
+                )
+            }));
+        } else {
+            first_open = Some(first_open.map_or(*dir, |first| first.min(*dir)));
+        }
+    }
+    if let Some(first) = first_open {
+        held.extend(state.items.keys().copied().filter(|id| {
+            *id > first
+                && matches!(
+                    state.machine.status(*id),
+                    Some(TransferStatus::Failed | TransferStatus::Cancelled)
+                )
+        }));
+    }
+    held
+}
+
 fn prune(state: &mut State) {
     let keep = state.limits.history_keep;
+    let mut held = unresolved_children(state);
     let State {
         machine,
         cleaning,
         items,
         ..
     } = state;
-    for id in machine.prune_history(keep, cleaning) {
+    held.extend(cleaning.iter().copied());
+    for id in machine.prune_history(keep, &held) {
         items.remove(&id);
     }
 }

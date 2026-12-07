@@ -189,6 +189,8 @@ it("seals inner and empty folders before their parent and preserves file retries
   const listing = () => client.list(session, "/home/ops");
   expect((await listing()).entries.find((row) => row.name === "photos")?.mode).toBe(0o700);
   const file = (await client.transfers()).find((row) => row.name === "cat.jpg")!;
+  await client.clearHistory();
+  expect((await client.transfers()).find((row) => row.id === file.id)?.status.kind).toBe("failed");
   await client.retry(file.id);
   await vi.waitFor(async () =>
     expect((await listing()).entries.find((row) => row.name === "photos")?.mode).toBe(0o555),

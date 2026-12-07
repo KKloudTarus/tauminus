@@ -576,6 +576,46 @@ async fn cancelling_a_group_cancels_each_member_and_removes_part_files() {
 }
 
 #[tokio::test]
+async fn clearing_history_preserves_a_failed_child_until_its_directory_can_publish() {
+    struct Publication(PathBuf);
+    impl crate::ports::CopyDirectory for Publication {
+        fn finish(&self) -> crate::ports::BoxFuture<'_, Result<(), SftpError>> {
+            Box::pin(async {
+                std::fs::create_dir(&self.0).map_err(|e| SftpError::Server(e.to_string()))
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("published");
+    let (connector, files) = files();
+    let session = open(&files).await;
+    let fake = sftp(&connector);
+    let parent = files
+        .directory(
+            session,
+            target.to_str().unwrap(),
+            "published",
+            Arc::new(Publication(target.clone())),
+        )
+        .unwrap();
+    *fake.fail.lock().unwrap() = Some("Permission denied".into());
+    let child = download(&files, session, "child");
+    until(&files, child, |row| row.status == TransferStatus::Failed).await;
+    assert_eq!(files.clear_history(), 0);
+    files.seal_directory(parent, vec![child]).unwrap();
+    assert_eq!(files.clear_history(), 0);
+    assert!(!target.exists());
+    *fake.fail.lock().unwrap() = None;
+    files.retry(child).unwrap();
+    until(&files, parent, |row| {
+        row.status == TransferStatus::Completed
+    })
+    .await;
+    assert!(target.is_dir());
+    assert_eq!(files.clear_history(), 2);
+}
+
+#[tokio::test]
 async fn clearing_the_history_removes_rows_and_no_file() {
     let dir = std::env::temp_dir().join(format!("tauminus-clear-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

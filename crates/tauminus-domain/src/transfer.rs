@@ -640,7 +640,12 @@ impl Machine {
     /// Drops every finished item and returns their ids: the history. No
     /// file is named here, so none can be deleted by it. O(n).
     pub fn clear_history(&mut self) -> Vec<u64> {
-        self.drop_finished_beyond(0, true, &HashSet::new())
+        self.clear_history_except(&HashSet::new())
+    }
+
+    /// Clears history while keeping outcomes that an unfinished transfer depends on.
+    pub fn clear_history_except(&mut self, held: &HashSet<u64>) -> Vec<u64> {
+        self.drop_finished_beyond(0, true, held)
     }
 
     /// Drops the oldest finished items past `keep` and returns their ids.
@@ -700,8 +705,8 @@ impl Machine {
             else {
                 continue;
             };
-            let stays = !all
-                && (!entry.seen || entry.status == TransferStatus::Failed || held.contains(&id));
+            let stays = held.contains(&id)
+                || (!all && (!entry.seen || entry.status == TransferStatus::Failed));
             if stays {
                 kept.push((id, at));
                 continue;
@@ -711,12 +716,17 @@ impl Machine {
             dropped.push(id);
         }
         // What must stay is bounded too: the oldest go first.
-        while kept.len() > MAX_LIVE {
-            let (id, _) = kept.remove(0);
-            self.items.remove(&id);
+        let mut excess = kept.len().saturating_sub(MAX_LIVE);
+        kept.retain(|(id, _)| {
+            if excess == 0 || held.contains(id) {
+                return true;
+            }
+            excess -= 1;
+            self.items.remove(id);
             self.finished -= 1;
-            dropped.push(id);
-        }
+            dropped.push(*id);
+            false
+        });
         for record in kept.into_iter().rev() {
             self.history.push_front(record);
         }

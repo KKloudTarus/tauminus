@@ -470,7 +470,19 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     retry: (transfer) => attempt(() => move(transfer, ["failed"], "queued", "retry")),
     clearHistory: () => {
       let removed = 0;
+      const directories = [...jobs.values()].filter(
+        (job) => job.directory && !["completed", "cancelled"].includes(kind(job)),
+      );
       for (const [id, job] of jobs) {
+        if (
+          ["failed", "cancelled"].includes(kind(job)) &&
+          directories.some((parent) =>
+            parent.directory?.children
+              ? parent.directory.children.includes(id)
+              : id > parent.view.id,
+          )
+        )
+          continue;
         if (["completed", "failed", "cancelled"].includes(kind(job))) {
           jobs.delete(id);
           delivered.delete(id);
