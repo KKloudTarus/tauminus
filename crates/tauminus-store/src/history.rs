@@ -621,7 +621,9 @@ fn initialize(conn: &mut Connection) -> Result<(), HistoryError> {
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
-    tx.execute_batch("CREATE INDEX IF NOT EXISTS entries_session ON entries(session) WHERE session IS NOT NULL;")?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS entries_session ON entries(session) WHERE session IS NOT NULL;",
+    )?;
     // A clear cut short may have left word-by-word deletion off.
     tx.execute_batch("INSERT INTO entries_fts (entries_fts, rank) VALUES ('secure-delete', 1);")?;
     tx.commit()?;
