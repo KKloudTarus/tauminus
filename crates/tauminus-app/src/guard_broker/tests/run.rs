@@ -1981,22 +1981,42 @@ async fn a_verified_registration_is_refused_when_its_launch_mapping_cannot_be_sa
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_recovered_positive_hook_receipt_is_submitted_as_final_allow_before_spool_ack() {
+async fn replay_records_a_durable_release_and_confirms_delivery_only_on_a_hook_receipt() {
     use super::super::audit::{GuardBatch, GuardEventPhase};
     let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
     let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
     let mut peer = live(&rig).await;
     let request = "00112233445566778899aabbccddeeff";
-    let frame = serde_json::json!({"type":"spooled", "epoch":OTHER,"records":[{"e":OTHER,"n":1,"t":5,"a":AGENT,"q":request,"r":"allow-received","d":null}],"dropped":0,"upto":1});
-    peer.send(&frame.to_string()).await;
-    let (GuardBatch::Spool { records, .. }, durable) = events.recv().await.unwrap() else {
-        panic!("expected hook receipt")
-    };
-    let event = &records[0].1;
-    assert_eq!(event.phase, GuardEventPhase::Final);
-    assert_eq!(event.decision, "allowed");
-    assert_eq!(event.call_id.as_deref(), Some(request));
-    assert!(peer.try_recv().is_none());
-    durable.send(true).unwrap();
-    assert_eq!(peer.recv().await["type"], "spool-ack");
+    for (seq, reason, phase, decision) in [
+        (
+            1,
+            "allow-released",
+            GuardEventPhase::Release,
+            "released-allow",
+        ),
+        (2, "allow-received", GuardEventPhase::Final, "allowed"),
+    ] {
+        let frame = serde_json::json!({"type":"spooled","epoch":OTHER,"records":[{"e":OTHER,"n":seq,"t":5,"a":AGENT,"q":request,"s":OTHER,"r":reason,"d":null}],"dropped":0,"upto":seq});
+        peer.send(&frame.to_string()).await;
+        let (GuardBatch::Spool { records, .. }, durable) = events.recv().await.unwrap() else {
+            panic!("expected replay")
+        };
+        assert_eq!(records.len(), 1);
+        let (number, event) = &records[0];
+        assert_eq!(*number, seq);
+        assert_eq!(event.phase, phase);
+        assert_eq!(event.decision, decision);
+        assert_eq!(event.reason, reason);
+        assert_eq!(event.agent.as_deref(), Some(AGENT));
+        assert_eq!(event.session.as_deref(), Some(OTHER));
+        assert_eq!(event.call_id.as_deref(), Some(request));
+        assert!(event.command.is_none() && event.command_sha256.is_none());
+        assert!(peer.try_recv().is_none());
+        durable.send(true).unwrap();
+        assert_eq!(
+            peer.recv().await,
+            serde_json::json!({"type":"spool-ack","epoch":OTHER,"upto":seq})
+        );
+        assert!(events.try_recv().is_err());
+    }
 }

@@ -345,28 +345,30 @@ fn ask(
             let deadline = (Instant::now() + SPOOL_WRITE).min(total);
             budget.receipt_by = Some(deadline);
             let mut socket = Deadline::new(&stream, deadline);
-            let ready = wire::read_frame(&mut socket, SOCKET_FRAME)
-                .and_then(|body| wire::parse::<wire::ReceiptReady>(&body));
-            if matches!(&ready, Ok(ready) if ready.request == *request && !ready.ready) {
-                budget.broker_spooling = true;
+            for stage in [wire::ReceiptStage::Candidate, wire::ReceiptStage::Release] {
+                let ready = wire::read_frame(&mut socket, SOCKET_FRAME)
+                    .and_then(|body| wire::parse::<wire::ReceiptReady>(&body));
+                match ready {
+                    Ok(ready) if ready.request == *request && ready.stage == stage => {
+                        if !ready.ready {
+                            budget.broker_spooling = true;
+                            return Ok(Outcome::Deny(Reason::RecordingFailed));
+                        }
+                    }
+                    _ => return Ok(Outcome::Deny(Reason::RecordingFailed)),
+                }
+                // The first message requests activation; only the second,
+                // after the broker confirmed its sync, accepts the release.
+                let receipt = wire::HookReceipt {
+                    stage,
+                    request: request.clone(),
+                    decision: Choice::Allow,
+                };
+                if wire::write_frame(&mut socket, &receipt, SOCKET_FRAME).is_err() {
+                    return Ok(Outcome::Deny(Reason::RecordingFailed));
+                }
             }
-            if !matches!(ready, Ok(ready) if ready.request == *request && ready.ready) {
-                return Ok(Outcome::Deny(Reason::RecordingFailed));
-            }
-            // A complete socket write commits this hook to allow. Waiting
-            // for the final disk activation here would reintroduce a race
-            // between a hook timeout and a late positive receipt.
-            let receipt = wire::HookReceipt {
-                request: request.clone(),
-                decision: Choice::Allow,
-            };
-            Ok(
-                if wire::write_frame(&mut socket, &receipt, SOCKET_FRAME).is_ok() {
-                    Outcome::Allow
-                } else {
-                    Outcome::Deny(Reason::RecordingFailed)
-                },
-            )
+            Ok(Outcome::Allow)
         }
         Reply::Verdict {
             decision: Choice::Deny,

@@ -304,14 +304,17 @@ issue #165).
 
 The check sends one request per connection. After a tool allow, the broker
 stages a command-free receipt under the spool lock. It syncs the staged bytes
-before telling the check the receipt is ready. The check has one second to
-receive readiness and send its allow commitment for the same request. If that
-exchange times out it denies with `recording-failed`. A staged receipt is
-ineligible for replay until the broker receives the commitment and activates
-the record. The broker syncs the activation before sending a live confirmation.
-Replay preserves the decision-maker from the matching sealed authorization.
-If the broker dies before receiving or activating the commitment, the sealed
-authorization remains and delivery is unconfirmed. A probe needs only its
+before telling the check the receipt is ready. The check acknowledges readiness.
+The broker then activates and syncs the release before confirming it to the
+check. The check sends its final observation and exits successfully only after
+receiving that confirmation for the same request. Both exchanges share a
+one-second deadline. A failed activation or missing confirmation makes the
+check deny with `recording-failed`.
+
+Replay skips unfinished candidates. A durable release without the check's
+final observation appears as `allow-released`, with delivery unconfirmed.
+An observed delivery appears as `allow-received`. Both refer back to the
+original sealed authorization and its decision-maker. A probe needs only its
 request and reply.
 
 | `type` | Fields | Sent by |

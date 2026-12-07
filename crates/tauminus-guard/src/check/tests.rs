@@ -40,13 +40,15 @@ impl Setup {
     /// A broker stand-in that answers one connection with `reply`, or closes
     /// it unanswered when `reply` is `None`, and hands back what it read.
     fn broker(&self, reply: Option<Reply>) -> Receiver<Result<Request, FrameError>> {
-        self.broker_with_sync(reply, fs::File::sync_data)
+        self.broker_with_sync(reply, crate::spool::persist_stage)
     }
 
     fn broker_with_sync(
         &self,
         reply: Option<Reply>,
-        sync_candidate: impl Fn(&fs::File) -> io::Result<()> + Send + 'static,
+        sync_candidate: impl FnMut(wire::ReceiptStage, &mut fs::File, u64) -> io::Result<()>
+        + Send
+        + 'static,
     ) -> Receiver<Result<Request, FrameError>> {
         let listener = sys::with_umask(0o177, || UnixListener::bind(&self.args.socket)).unwrap();
         let (send, receive) = mpsc::channel();
@@ -292,10 +294,12 @@ fn a_stalled_candidate_sync_times_out_without_a_replayable_allow() {
     let setup = Setup::new();
     let (wrote, staged) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
-    let read = setup.broker_with_sync(Some(Reply::allow()), move |file| {
-        wrote.send(()).unwrap();
-        paused.recv().unwrap();
-        file.sync_data()
+    let read = setup.broker_with_sync(Some(Reply::allow()), move |stage, file, offset| {
+        if stage == wire::ReceiptStage::Candidate {
+            wrote.send(()).unwrap();
+            paused.recv().unwrap();
+        }
+        crate::spool::persist_stage(stage, file, offset)
     });
     let args = setup.args.clone();
     let (done, result) = mpsc::channel();
@@ -337,6 +341,118 @@ fn a_stalled_candidate_sync_times_out_without_a_replayable_allow() {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_failed_activation_after_readiness_denies_and_leaves_no_delivery() {
+    let setup = Setup::new();
+    let (activated, attempted) = mpsc::channel();
+    let read = setup.broker_with_sync(Some(Reply::allow()), move |stage, file, marker| {
+        if stage == wire::ReceiptStage::Release {
+            activated.send(()).unwrap();
+            return Err(io::Error::other("fixture activation write failed"));
+        }
+        crate::spool::persist_stage(stage, file, marker)
+    });
+    assert_eq!(
+        setup.run(&input("echo activation-error"), &env()),
+        Outcome::Deny(Reason::RecordingFailed)
+    );
+    attempted.try_recv().unwrap();
+    read.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    let spool = Spool::new(&setup.args.spool).unwrap();
+    assert!(spool.drain(Instant::now() + SPOOL_WRITE).is_none_or(|b| {
+        b.records
+            .iter()
+            .all(|r| r.r != crate::spool::ALLOW_RECEIVED)
+    }));
+}
+
+#[test]
+fn a_stalled_activation_cannot_become_positive_when_the_writer_resumes() {
+    use std::io::{Seek, SeekFrom};
+    let setup = Setup::new();
+    let (wrote, staged) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let read = setup.broker_with_sync(Some(Reply::allow()), move |stage, file, marker| {
+        if stage == wire::ReceiptStage::Release {
+            file.seek(SeekFrom::Start(marker))?;
+            file.write_all(b"?")?;
+            wrote.send(()).unwrap();
+            paused.recv().unwrap();
+            return file.sync_data();
+        }
+        crate::spool::persist_stage(stage, file, marker)
+    });
+    let args = setup.args.clone();
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let out = run(
+            &args,
+            Cursor::new(input("echo delayed-release").into_bytes()),
+            &env(),
+        );
+        done.send(out).unwrap();
+    });
+    staged.recv_timeout(Duration::from_secs(5)).unwrap();
+    let raw = fs::read_to_string(&setup.args.spool).unwrap();
+    assert!(raw.starts_with('?'));
+    let denied = result.recv_timeout(SPOOL_WRITE + Duration::from_millis(350));
+    resume.send(()).unwrap();
+    assert_eq!(denied.unwrap(), Outcome::Deny(Reason::RecordingFailed));
+    read.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    let spool = Spool::new(&setup.args.spool).unwrap();
+    let records = spool.drain(Instant::now() + SPOOL_WRITE).unwrap().records;
+    assert!(records.iter().any(|r| r.r == crate::spool::ALLOW_RELEASED));
+    assert!(records.iter().all(|r| r.r != crate::spool::ALLOW_RECEIVED));
+}
+
+#[test]
+fn a_disconnected_hook_cannot_turn_a_durable_release_into_a_delivery() {
+    let setup = Setup::new();
+    let read = setup.broker(Some(Reply::allow()));
+    let mut socket = UnixStream::connect(&setup.args.socket).unwrap();
+    let key = Key::new(AGENT).unwrap();
+    wire::write_frame(
+        &mut socket,
+        &Request::Check {
+            protocol: Num(PROTOCOL),
+            request: key.clone(),
+            agent: key.clone(),
+            session: None,
+            cwd: Text::new("/".to_owned()).unwrap(),
+            command: Text::new("echo lost-observation".to_owned()).unwrap(),
+        },
+        SOCKET_FRAME,
+    )
+    .unwrap();
+    let verdict = wire::read_frame(&mut socket, SOCKET_FRAME).unwrap();
+    assert_eq!(wire::parse::<Reply>(&verdict).unwrap(), Reply::allow());
+    let candidate = wire::read_frame(&mut socket, SOCKET_FRAME).unwrap();
+    assert_eq!(
+        wire::parse::<wire::ReceiptReady>(&candidate).unwrap().stage,
+        wire::ReceiptStage::Candidate
+    );
+    wire::write_frame(
+        &mut socket,
+        &wire::HookReceipt {
+            stage: wire::ReceiptStage::Candidate,
+            request: key,
+            decision: Choice::Allow,
+        },
+        SOCKET_FRAME,
+    )
+    .unwrap();
+    let release = wire::read_frame(&mut socket, SOCKET_FRAME).unwrap();
+    let release: wire::ReceiptReady = wire::parse(&release).unwrap();
+    assert!(release.ready && release.stage == wire::ReceiptStage::Release);
+    drop(socket);
+    read.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    let spool = Spool::new(&setup.args.spool).unwrap();
+    let records = spool.drain(Instant::now() + SPOOL_WRITE).unwrap().records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].r, crate::spool::ALLOW_RELEASED);
+    assert!(records[0].d.is_none());
 }
 
 #[test]

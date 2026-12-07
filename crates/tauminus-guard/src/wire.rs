@@ -484,11 +484,21 @@ pub(crate) enum Request {
     },
 }
 
-/// The broker has synced a candidate record. Only a subsequent acceptance
+/// Two distinct, request-bound handoffs on the local socket: preparing a
+/// candidate does not give the hook permission to allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ReceiptStage {
+    Candidate,
+    Release,
+}
+
+/// The broker has synced a candidate or release record. Only a subsequent acceptance
 /// from the hook makes it eligible for positive replay.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReceiptReady {
+    pub(crate) stage: ReceiptStage,
     pub(crate) request: Key,
     pub(crate) ready: bool,
 }
@@ -497,6 +507,7 @@ pub(crate) struct ReceiptReady {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HookReceipt {
+    pub(crate) stage: ReceiptStage,
     pub(crate) request: Key,
     pub(crate) decision: Choice,
 }

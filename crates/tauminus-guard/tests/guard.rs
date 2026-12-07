@@ -559,6 +559,55 @@ fn an_authorized_hook_denies_if_its_durable_delivery_receipt_cannot_be_written()
 }
 
 #[test]
+fn the_real_hook_requires_a_durable_release_confirmation_before_exit_zero() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let dir = Dir::new();
+    let folder = dir.0.join("guard");
+    fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+    let socket = folder.join("guard.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let spool = dir.0.join("spool/00-11.jsonl");
+    let mut child = check(&socket, &spool, 1, "echo release-before-exit");
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let request = read_frame(&mut stream).unwrap();
+    let key = &request["request"];
+    stream
+        .write_all(&frame(
+            &json!({"type":"verdict", "decision":"allow", "reason":""}),
+        ))
+        .unwrap();
+    stream
+        .write_all(&frame(
+            &json!({"request":key,"stage":"candidate","ready":true}),
+        ))
+        .unwrap();
+    let commitment = read_frame(&mut stream).unwrap();
+    assert_eq!(commitment["stage"], "candidate");
+    assert_eq!(&commitment["request"], key);
+    assert!(child.try_wait().unwrap().is_none());
+    // The candidate is ready, but the broker could not activate it.
+    stream
+        .write_all(&frame(
+            &json!({"request":key,"stage":"release","ready":false}),
+        ))
+        .unwrap();
+    let output = output_within(child, Duration::from_secs(3));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).starts_with("recording-failed: "));
+    assert!(output.stdout.is_empty());
+    assert!(
+        !fs::read_to_string(spool)
+            .unwrap_or_default()
+            .contains("allow-received")
+    );
+}
+
+#[test]
 fn concurrent_authorizations_only_confirm_checks_with_durable_receipts() {
     let broker = Broker::start(4);
     broker.auto_record.store(false, Ordering::Release);

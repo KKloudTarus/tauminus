@@ -48,6 +48,8 @@ struct StoredEvent<E> {
 }
 
 const FILE: &str = "guard-events.db";
+// The release phase is a new sealed record kind. Older readers refuse it before writing.
+const SCHEMA_VERSION: i64 = 4;
 // More than the largest accepted wire call, including JSON escaping.
 const MAX_EVENT: usize = 2 * 1024 * 1024;
 const INIT: &str = "
@@ -199,7 +201,7 @@ impl FileGuardEventStore {
         conn.execute_batch("PRAGMA trusted_schema=OFF;")
             .map_err(db_error)?;
         let tx = conn.unchecked_transaction().map_err(db_error)?;
-        if !(1..=3).contains(&version(&tx)?) {
+        if !(1..=SCHEMA_VERSION).contains(&version(&tx)?) {
             return Err("unsupported guard event database version".to_owned());
         }
         let id = identity(&tx)?;
@@ -231,9 +233,7 @@ impl FileGuardEventStore {
                     .entry(binding(&id, &event)?)
                     .or_insert_with(|| event.decided_by.clone());
             }
-            if event.phase == GuardEventPhase::Final
-                && matches!(event.decision.as_str(), "allowed" | "denied")
-            {
+            if authorization_supplies_actor(&event) {
                 let actor = if let Some(sealed) = authorization_actor {
                     let actor = open_sealed(&sealed, &actor_id(&id, &event)?, secret, 256)?;
                     Some(
@@ -248,7 +248,7 @@ impl FileGuardEventStore {
                 };
                 if let Some(actor) = actor {
                     event.decided_by = actor;
-                } else if event.decision == "allowed" {
+                } else if event.decision != "denied" {
                     event.decision = "unverified".into();
                     event.decided_by = "unverified".into();
                 } else {
@@ -302,8 +302,10 @@ impl FileGuardEventStore {
                 .call_id
                 .as_ref()
                 .map(|id| (event.host.clone(), id.clone()));
-            if event.phase == GuardEventPhase::Final
-                && let Some(index) = key.as_ref().and_then(|key| calls.get(key))
+            if matches!(
+                event.phase,
+                GuardEventPhase::Release | GuardEventPhase::Final
+            ) && let Some(index) = key.as_ref().and_then(|key| calls.get(key))
             {
                 inherit_call_fields(&mut event, &events[*index]);
             }
@@ -428,7 +430,9 @@ fn append_batch(
                     let launch_scope = scope::find(tx, event)?;
                     let mut unverified;
                     let observed =
-                        if event.decision == "allowed" && !well_formed_positive_receipt(event) {
+                        if matches!(event.decision.as_str(), "released-allow" | "allowed")
+                            && !well_formed_positive_receipt(event)
+                        {
                             unverified = event.clone();
                             unverified.decision = "unverified".into();
                             unverified.decided_by = "unverified".into();
@@ -521,7 +525,7 @@ fn open_writer(dir: &Path) -> Result<Connection, String> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
     let schema = version(&tx)?;
-    if !(0..=3).contains(&schema) {
+    if !(0..=SCHEMA_VERSION).contains(&schema) {
         return Err("unsupported guard event database version".to_owned());
     }
     if schema == 0 {
@@ -538,8 +542,8 @@ fn open_writer(dir: &Path) -> Result<Connection, String> {
         )
         .map_err(db_error)?;
     }
-    if schema < 3 {
-        tx.pragma_update(None, "user_version", 3)
+    if schema < SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(db_error)?;
     }
     tx.commit().map_err(db_error)?;
@@ -577,6 +581,12 @@ fn cursor(tx: &Transaction<'_>, host: &str, epoch: &str) -> Result<(u64, u64), S
 
 fn check_outcome(event: &GuardEvent) -> Result<(), String> {
     match (event.phase, event.decision.as_str()) {
+        (GuardEventPhase::Release, "released-allow")
+            if event.reason == "allow-released" && event.call_id.is_some() =>
+        {
+            Ok(())
+        }
+        (GuardEventPhase::Release, "unverified") => Ok(()),
         (GuardEventPhase::Proposal, "proposed-allow" | "proposed-deny")
         | (GuardEventPhase::Authorization, "authorized-allow" | "authorized-deny")
         | (GuardEventPhase::Final, "allowed")
@@ -584,9 +594,11 @@ fn check_outcome(event: &GuardEvent) -> Result<(), String> {
         {
             Ok(())
         }
-        (GuardEventPhase::Proposal | GuardEventPhase::Authorization, _) | (_, "allowed") => {
-            Err("invalid guard event outcome".to_owned())
-        }
+        (
+            GuardEventPhase::Proposal | GuardEventPhase::Authorization | GuardEventPhase::Release,
+            _,
+        )
+        | (_, "allowed" | "released-allow") => Err("invalid guard event outcome".to_owned()),
         _ => Ok(()),
     }
 }
@@ -612,12 +624,22 @@ fn binding(database: &str, event: &GuardEvent) -> Result<[u8; 32], String> {
 }
 
 fn well_formed_positive_receipt(event: &GuardEvent) -> bool {
-    event.phase == GuardEventPhase::Final
-        && event.reason == "allow-received"
-        && event.command.is_none()
+    matches!(
+        (event.phase, event.decision.as_str(), event.reason.as_str()),
+        (GuardEventPhase::Release, "released-allow", "allow-released")
+            | (GuardEventPhase::Final, "allowed", "allow-received")
+    ) && event.command.is_none()
         && event.command_sha256.is_none()
         && event.agent.is_some()
         && event.call_id.is_some()
+}
+
+fn authorization_supplies_actor(event: &GuardEvent) -> bool {
+    matches!(
+        (event.phase, event.decision.as_str()),
+        (GuardEventPhase::Release, "released-allow")
+            | (GuardEventPhase::Final, "allowed" | "denied")
+    )
 }
 
 fn actor_id(database: &str, event: &GuardEvent) -> Result<String, String> {
@@ -635,9 +657,7 @@ fn insert(
     let mut unverified;
     let mut authorization_actor = None;
     let mut event = event;
-    if event.phase == GuardEventPhase::Final
-        && matches!(event.decision.as_str(), "allowed" | "denied")
-    {
+    if authorization_supplies_actor(event) {
         let found: Option<Option<Vec<u8>>> = if event.agent.is_some() && event.call_id.is_some() {
             tx.query_row(
                 "SELECT actor FROM authorized_calls WHERE binding=?1",
@@ -651,7 +671,7 @@ fn insert(
         };
         if let Some(actor) = found {
             authorization_actor = actor;
-        } else if event.decision == "allowed" {
+        } else if event.decision != "denied" {
             unverified = event.clone();
             unverified.decision = "unverified".into();
             unverified.decided_by = "unverified".into();

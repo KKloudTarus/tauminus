@@ -34,7 +34,28 @@ pub(crate) const FRAME_RECORDS: usize = 1024;
 /// dropped rather than read.
 const MAX_FILE: u64 = 4 << 20;
 
+pub(crate) const ALLOW_RELEASED: &str = "allow-released";
 pub(crate) const ALLOW_RECEIVED: &str = "allow-received";
+
+/// Storage barriers and the corresponding bounded socket handoffs run under
+/// one spool lock, so another broker cannot consume a half-transitioned row.
+pub(crate) struct ReceiptHandoff<'a> {
+    pub(crate) persist:
+        &'a mut dyn FnMut(crate::wire::ReceiptStage, &mut fs::File, u64) -> io::Result<()>,
+    pub(crate) confirm: &'a mut dyn FnMut(crate::wire::ReceiptStage) -> bool,
+}
+
+pub(crate) fn persist_stage(
+    stage: crate::wire::ReceiptStage,
+    file: &mut fs::File,
+    marker: u64,
+) -> io::Result<()> {
+    if stage == crate::wire::ReceiptStage::Release {
+        file.seek(SeekFrom::Start(marker))?;
+        file.write_all(b"?")?;
+    }
+    file.sync_data()
+}
 
 /// One hook delivery receipt or digest-only denial. Older spools omit the request and session keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +82,7 @@ impl Record {
         (1..=MAX_NUMBER).contains(&self.n)
             && self.t <= MAX_NUMBER
             && (Reason::from_id(&self.r).is_some()
-                || (self.r == ALLOW_RECEIVED
+                || (matches!(self.r.as_str(), ALLOW_RECEIVED | ALLOW_RELEASED)
                     && self.q.is_some()
                     && self.a.is_some()
                     && self.d.is_none()))
@@ -213,7 +234,7 @@ impl Spool {
         session: Option<&Key>,
         request: &Key,
         deadline: Instant,
-        ready: &mut dyn FnMut(&fs::File) -> io::Result<bool>,
+        ready: ReceiptHandoff<'_>,
     ) -> io::Result<bool> {
         self.append_record(
             Some(agent),
@@ -234,10 +255,16 @@ impl Spool {
         request: &Key,
         deadline: Instant,
     ) -> io::Result<()> {
-        self.deliver_allow(agent, session, request, deadline, &mut |file| {
-            file.sync_data()?;
-            Ok(true)
-        })
+        self.deliver_allow(
+            agent,
+            session,
+            request,
+            deadline,
+            ReceiptHandoff {
+                persist: &mut persist_stage,
+                confirm: &mut |_| true,
+            },
+        )
         .map(drop)
     }
 
@@ -253,7 +280,7 @@ impl Spool {
         reason: &str,
         command: Option<&str>,
         deadline: Instant,
-        ready: Option<&mut dyn FnMut(&fs::File) -> io::Result<bool>>,
+        ready: Option<ReceiptHandoff<'_>>,
     ) -> io::Result<bool> {
         let _lock = self
             .lock(deadline)
@@ -312,12 +339,19 @@ impl Spool {
         if let Some(handoff) = ready {
             fs::File::open(&self.folder)?.sync_all()?;
             data.write_all(&line)?;
-            if !handoff(&data)? {
-                return Ok(false);
+            let marker = end + u64::try_from(marker).map_err(io::Error::other)?;
+            for stage in [
+                crate::wire::ReceiptStage::Candidate,
+                crate::wire::ReceiptStage::Release,
+            ] {
+                (handoff.persist)(stage, &mut data, marker)?;
+                if !(handoff.confirm)(stage) {
+                    return Ok(false);
+                }
             }
-            data.seek(SeekFrom::Start(
-                end + u64::try_from(marker).map_err(io::Error::other)?,
-            ))?;
+            // The already-durable '?' evidence records release. Only the
+            // hook's second acknowledgement permits positive delivery replay.
+            data.seek(SeekFrom::Start(marker))?;
             data.write_all(b" ")?;
             data.sync_data()?;
         } else {
@@ -333,10 +367,11 @@ impl Spool {
             let removed = lines.len() - KEEP_RECORDS;
             // Only the durable desktop acknowledgement may consume positive
             // delivery evidence. Refuse a new append if trimming would lose it.
-            if lines[..removed]
-                .iter()
-                .any(|(_, record)| record.as_ref().is_some_and(|r| r.r == ALLOW_RECEIVED))
-            {
+            if lines[..removed].iter().any(|(_, record)| {
+                record
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.r.as_str(), ALLOW_RECEIVED | ALLOW_RELEASED))
+            }) {
                 return Err(io::Error::other("unacknowledged delivery receipts"));
             }
             let mut highest = None;
@@ -452,9 +487,18 @@ impl Spool {
             .lines()
             .filter(|line| !line.is_empty())
             .map(|line| {
-                let record = serde_json::from_str::<Record>(line)
-                    .ok()
-                    .filter(Record::valid);
+                let record = if let Some(json) = line.strip_prefix('?') {
+                    serde_json::from_str::<Record>(json)
+                        .ok()
+                        .filter(|r| r.r == ALLOW_RECEIVED)
+                        .map(|mut r| {
+                            r.r = ALLOW_RELEASED.to_owned();
+                            r
+                        })
+                } else {
+                    serde_json::from_str::<Record>(line).ok()
+                }
+                .filter(Record::valid);
                 (line.to_owned(), record)
             })
             .collect())

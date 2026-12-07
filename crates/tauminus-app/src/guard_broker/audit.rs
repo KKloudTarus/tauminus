@@ -19,6 +19,8 @@ pub enum GuardEventPhase {
     Legacy,
     Proposal,
     Authorization,
+    /// The helper durably released the verdict. Hook delivery is still unknown.
+    Release,
     Final,
 }
 

@@ -816,7 +816,7 @@ fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>, spool: O
                             agent,
                             session.as_ref(),
                             request,
-                            fs::File::sync_data,
+                            crate::spool::persist_stage,
                         ),
                         None => DeliveryReport::RecordingFailed,
                     }
@@ -877,40 +877,55 @@ pub(crate) fn confirm_allow(
     agent: &Key,
     session: Option<&Key>,
     request: &Key,
-    sync_candidate: impl Fn(&fs::File) -> io::Result<()>,
+    mut persist: impl FnMut(wire::ReceiptStage, &mut fs::File, u64) -> io::Result<()>,
 ) -> DeliveryReport {
+    use wire::ReceiptStage::{Candidate, Release};
     let deadline = Instant::now() + crate::check::SPOOL_WRITE;
-    let mut offered = false;
-    let result = spool.deliver_allow(agent, session, request, deadline, &mut |file| {
-        sync_candidate(file)?;
-        let mut socket = Deadline::new(stream, deadline);
-        if Instant::now() >= deadline { return Ok(false); }
-        let ready = wire::ReceiptReady { request: request.clone(), ready: true };
-        if wire::write_frame(&mut socket, &ready, SOCKET_FRAME).is_err() { return Ok(false); }
-        offered = true;
-        // Once offered, accept an already-queued on-time commitment even
-        // if the worker did not get scheduled immediately.
-        let receive = Instant::now() + REQUEST_READ;
-        let receipt = wire::read_frame(&mut Deadline::new(stream, receive), SOCKET_FRAME)
-            .and_then(|body| wire::parse::<wire::HookReceipt>(&body));
-        Ok(matches!(receipt, Ok(receipt) if receipt.request == *request && receipt.decision == Choice::Allow))
-    });
-    match result {
-        Ok(true) => DeliveryReport::Received,
-        _ if offered => DeliveryReport::Unknown,
-        _ => {
-            let ready = wire::ReceiptReady {
-                request: request.clone(),
-                ready: false,
-            };
-            let _ = wire::write_frame(
-                &mut Deadline::new(stream, Instant::now() + POLL),
-                &ready,
-                SOCKET_FRAME,
-            );
-            DeliveryReport::RecordingFailed
+    let mut expected = Candidate;
+    let mut release_offered = false;
+    let mut delivery_observed = false;
+    let result = spool.deliver_allow(agent, session, request, deadline, crate::spool::ReceiptHandoff {
+        persist: &mut persist,
+        confirm: &mut |stage| {
+            if Instant::now() >= deadline { return false; }
+            let ready = wire::ReceiptReady { request: request.clone(), stage, ready: true };
+            if wire::write_frame(&mut Deadline::new(stream, deadline), &ready, SOCKET_FRAME).is_err() { return false; }
+            if stage == Release { release_offered = true; }
+            // The hook uses one absolute deadline for both stages. After
+            // sending a release, also accept an observation already queued
+            // locally when this worker was briefly descheduled.
+            let receive = if stage == Release { Instant::now() + REQUEST_READ } else { deadline };
+            let receipt = wire::read_frame(&mut Deadline::new(stream, receive), SOCKET_FRAME)
+                .and_then(|body| wire::parse::<wire::HookReceipt>(&body));
+            let accepted = matches!(receipt, Ok(r) if r.stage == stage && r.request == *request && r.decision == Choice::Allow);
+            if accepted {
+                expected = Release;
+                delivery_observed = stage == Release;
+            }
+            accepted
         }
+    });
+    if delivery_observed {
+        // Even if a later delivery-marker sync failed, release was durable
+        // before the hook observed it. Its observed acknowledgement is live
+        // evidence; a restart can prove at least the durable release.
+        return DeliveryReport::Received;
     }
+    if release_offered {
+        return DeliveryReport::Unknown;
+    }
+    debug_assert!(!matches!(result, Ok(true)));
+    let refusal = wire::ReceiptReady {
+        request: request.clone(),
+        stage: expected,
+        ready: false,
+    };
+    let _ = wire::write_frame(
+        &mut Deadline::new(stream, Instant::now() + POLL),
+        &refusal,
+        SOCKET_FRAME,
+    );
+    DeliveryReport::RecordingFailed
 }
 
 /// Whether the check closed its end, or sent bytes after its one request,

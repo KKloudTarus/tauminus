@@ -403,7 +403,7 @@ fn earlier_unconfirmed_allows_reopen_as_legacy_proposals() {
     assert_eq!(migrated[0], rows[0]);
     assert_eq!(
         version(&Connection::open(dir.0.join(FILE)).unwrap()).unwrap(),
-        3
+        SCHEMA_VERSION
     );
 }
 
@@ -859,4 +859,70 @@ fn version_two_migration_keeps_the_sealed_actor_and_removes_the_clear_comparison
         .unwrap();
     assert_eq!(raw.len(), 3);
     assert!(raw.iter().all(|e| e.decided_by == "user"));
+}
+
+#[test]
+fn release_alone_is_unconfirmed_and_its_later_hook_receipt_survives_restart() {
+    let dir = Dir::new();
+    let secret = [21; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let mut authorization = event(1, "one", "");
+    authorization.phase = GuardEventPhase::Authorization;
+    authorization.decision = "authorized-allow".into();
+    authorization.call_id = Some("17".repeat(16));
+    authorization.decided_by = "user".into();
+    store
+        .append(&public, &GuardBatch::Call(authorization.clone()))
+        .unwrap();
+    let mut release = authorization;
+    release.phase = GuardEventPhase::Release;
+    release.decision = "released-allow".into();
+    release.reason = "allow-released".into();
+    release.decided_by = "guard-helper".into();
+    release.command = None;
+    release.session = None;
+    release.project = None;
+    let batch = |records| GuardBatch::Spool {
+        host: "build".into(),
+        epoch: "epoch".into(),
+        records,
+        dropped: None,
+        time_ms: 5,
+    };
+    store
+        .append(&public, &batch(vec![(1, release.clone())]))
+        .unwrap();
+    drop(store);
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let open = store.read_session(&secret, "one").unwrap();
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[1].phase, GuardEventPhase::Release);
+    assert_eq!(open[1].decision, "released-allow");
+    assert_eq!(open[1].decided_by, "user");
+    assert!(open.iter().all(|row| row.phase != GuardEventPhase::Final));
+
+    let mut received = release.clone();
+    received.phase = GuardEventPhase::Final;
+    received.decision = "allowed".into();
+    received.reason = "allow-received".into();
+    let both = batch(vec![(1, release.clone()), (2, received)]);
+    store.append(&public, &both).unwrap();
+    store.append(&public, &both).unwrap();
+    let complete = store.read_session(&secret, "one").unwrap();
+    assert_eq!(complete.len(), 3);
+    assert_eq!(complete[..2], open);
+    assert_eq!(complete[2].decision, "allowed");
+    assert_eq!(complete[2].decided_by, "user");
+
+    release.call_id = Some("18".repeat(16));
+    store.append(&public, &batch(vec![(3, release)])).unwrap();
+    let mut unmatched = None;
+    store
+        .for_each(&secret, |row| unmatched = Some(row))
+        .unwrap();
+    let unmatched = unmatched.unwrap();
+    assert_eq!(unmatched.phase, GuardEventPhase::Release);
+    assert_eq!(unmatched.decision, "unverified");
+    assert_eq!(unmatched.decided_by, "unverified");
 }

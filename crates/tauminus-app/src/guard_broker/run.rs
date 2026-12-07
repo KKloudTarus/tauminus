@@ -32,7 +32,7 @@ use super::hub::{
 };
 use super::ports::{BrokerTransport, ExpectedHelper, OpenError, PolicyError, PolicySource};
 use super::wire::{self, Choice, DESKTOP_FRAME, Decoder, Key};
-use super::wire::{Outcome, RecordStatus};
+use super::wire::{AllowReceipt, Outcome, RecordStatus};
 use crate::ports::{TerminalEvent, TerminalInput, TerminalStream, Terminator};
 
 /// How long the exec channel may take to open.
@@ -1190,6 +1190,13 @@ impl<'a> Driver<'a> {
                     let records = records
                         .into_iter()
                         .map(|r| {
+                            let (phase, decision) = match r.allow_receipt() {
+                                Some(AllowReceipt::Released) => {
+                                    (GuardEventPhase::Release, "released-allow")
+                                }
+                                Some(AllowReceipt::Received) => (GuardEventPhase::Final, "allowed"),
+                                None => (GuardEventPhase::Final, "denied"),
+                            };
                             let scope =
                                 r.a.as_ref()
                                     .and_then(|key| self.audit_scope(key, r.s.as_ref()));
@@ -1197,7 +1204,7 @@ impl<'a> Driver<'a> {
                                 r.n.0,
                                 GuardEvent {
                                     call_id: r.q.map(|key| key.as_str().to_owned()),
-                                    phase: GuardEventPhase::Final,
+                                    phase,
                                     time_ms: r.t.0,
                                     host: host.clone(),
                                     project: scope.as_ref().and_then(|s| s.project.clone()),
@@ -1206,12 +1213,7 @@ impl<'a> Driver<'a> {
                                         .or_else(|| r.s.map(|key| key.as_str().to_owned())),
                                     agent: r.a.map(|k| k.as_str().to_owned()),
                                     command_class: Vec::new(),
-                                    decision: if r.r.as_str() == "allow-received" {
-                                        "allowed"
-                                    } else {
-                                        "denied"
-                                    }
-                                    .to_owned(),
+                                    decision: decision.to_owned(),
                                     policy_revision: None,
                                     decided_by: "guard-helper".to_owned(),
                                     reason: r.r.into_string(),

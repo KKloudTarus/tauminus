@@ -278,6 +278,24 @@ pub struct SpoolRecord {
     pub d: Option<Line<64>>,
 }
 
+/// Only the hook's receipt confirms delivery. A release is preserved when
+/// delivery was interrupted or its confirmation was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AllowReceipt {
+    Released,
+    Received,
+}
+
+impl SpoolRecord {
+    pub(super) fn allow_receipt(&self) -> Option<AllowReceipt> {
+        match self.r.as_str() {
+            "allow-released" => Some(AllowReceipt::Released),
+            "allow-received" => Some(AllowReceipt::Received),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RecordStatus {
@@ -542,7 +560,7 @@ impl TryFrom<Raw> for FromBroker {
                 let mut previous = 0;
                 if records.len() > MAX_SPOOLED
                     || !records.iter().all(|record| {
-                        let valid = (record.r.as_str() != "allow-received"
+                        let valid = (record.allow_receipt().is_none()
                             || (record.q.is_some() && record.a.is_some() && record.d.is_none()))
                             && record.e == epoch
                             && record.n.0 > previous
