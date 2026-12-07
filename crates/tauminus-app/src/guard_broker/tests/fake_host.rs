@@ -69,6 +69,9 @@ pub(super) struct FsState {
     pub(super) open_writers: BTreeSet<String>,
     /// The seconds since the epoch each path was last changed; `NOW` when absent.
     pub(super) mtimes: BTreeMap<String, u64>,
+    /// The attributes a look at a path leaves out, as a server may: `mtime`,
+    /// `size`, `mode` or `uid`.
+    pub(super) unreported: BTreeSet<(String, &'static str)>,
     /// The commands that ran: the path of each `<path> version`.
     pub(super) log: Option<Arc<Mutex<Vec<String>>>>,
     /// Runs once, the first time this path is looked at with `lstat`.
@@ -330,9 +333,23 @@ impl FakeFs {
     }
 
     fn stat_of(&self, path: &str, node: &Node) -> FsStat {
-        let modified = self.state().mtimes.get(path).copied().unwrap_or(NOW);
+        let state = self.state();
+        let modified = state.mtimes.get(path).copied().unwrap_or(NOW);
+        let left_out = |field| state.unreported.contains(&(path.to_owned(), field));
         let mut stat = Self::stat_with(path, node);
         stat.entry.modified = Some(modified);
+        if left_out("mtime") {
+            stat.entry.modified = None;
+        }
+        if left_out("size") {
+            stat.known_size = None;
+        }
+        if left_out("mode") {
+            stat.entry.mode = None;
+        }
+        if left_out("uid") {
+            stat.entry.uid = None;
+        }
         stat
     }
 
@@ -1130,6 +1147,10 @@ pub(super) struct Locator {
     kept: Mutex<Kept>,
     /// What the next looks answer, in order, before anything else.
     pub(super) script: Mutex<VecDeque<Located>>,
+    /// The host's files: with no verified path, a file at the helper's path is
+    /// [`Located::Unusable`] and none is [`Located::None`], as the production
+    /// locator's fresh look says.
+    pub(super) fs: std::sync::OnceLock<FakeFs>,
 }
 
 impl Locator {
@@ -1147,8 +1168,8 @@ impl Locator {
 enum Kept {
     #[default]
     Nothing,
-    /// The verified helper's path, or none.
-    Verdict(Option<String>),
+    /// What the look said.
+    Verdict(Located),
 }
 
 impl HelperLocator for Locator {
@@ -1183,18 +1204,25 @@ impl HelperLocator for Locator {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let path = match kept {
-                Kept::Verdict(path) => path,
-                Kept::Nothing => {
-                    let path = self.path(host).await;
-                    if self.keeps.load(Ordering::SeqCst) {
-                        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Kept::Verdict(path.clone());
-                    }
-                    path
+            if let Kept::Verdict(said) = kept {
+                return said;
+            }
+            let said = match self.path(host).await {
+                Some(path) => Located::Verified(path),
+                None if self
+                    .fs
+                    .get()
+                    .is_some_and(|fs| fs.node(&helper_path()).is_some()) =>
+                {
+                    Located::Unusable
                 }
+                None => Located::None,
             };
-            path.map_or(Located::None, Located::Verified)
+            if self.keeps.load(Ordering::SeqCst) {
+                *self.kept.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Kept::Verdict(said.clone());
+            }
+            said
         })
     }
 
@@ -1273,6 +1301,7 @@ pub(super) fn rig() -> Rig {
         AtomicBool::new(false),
     ));
     let locator = Arc::new(Locator::default());
+    let _ = locator.fs.set(fs.clone());
     let bindings = Arc::new(Bindings(Mutex::new("login-a".to_owned())));
     let installer = Arc::new(HelperInstaller::new(InstallerDeps {
         version: VERSION.to_owned(),

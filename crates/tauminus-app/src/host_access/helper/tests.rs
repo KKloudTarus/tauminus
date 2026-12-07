@@ -166,6 +166,12 @@ async fn a_file_that_is_not_a_trusted_helper_is_never_run() {
             None,
             "{name}"
         );
+        // Ruled out by what the server reported, never "none".
+        assert_eq!(
+            HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+            Located::Unusable,
+            "{name}"
+        );
         assert_eq!(version_runs(&hosts), 0, "{name}: it was run");
     }
 }
@@ -198,6 +204,16 @@ async fn a_folder_on_the_way_that_others_could_change_leaves_no_helper() {
                 "{name} at {n}: {folder}"
             );
             assert_eq!(version_runs(&hosts), 0, "{name} at {n}: it was run");
+            let said = if *name == "no mode" {
+                Located::Inconclusive
+            } else {
+                Located::Unusable
+            };
+            assert_eq!(
+                HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+                said,
+                "{name} at {n}"
+            );
         }
     }
     // A folder that is missing.
@@ -213,8 +229,8 @@ async fn a_folder_on_the_way_that_others_could_change_leaves_no_helper() {
 
 /// A file replaced by one of the same size and mode, only with another
 /// modification time, is not the file that was verified: it is not run, and the
-/// verdict is forgotten. A file with no modification time cannot be told apart
-/// and is not used.
+/// verdict is forgotten. A file with no modification time is verified by its
+/// `version` run each time, since no kept verdict could tell it apart.
 #[tokio::test]
 async fn a_replaced_file_with_the_same_size_and_mode_is_not_run() {
     let hosts = helper_hosts("web").await;
@@ -246,9 +262,159 @@ async fn a_replaced_file_with_the_same_size_and_mode_is_not_run() {
     hosts.host.change_file(|m| m.mtime = None);
     assert_eq!(
         HelperLocator::path(&*hosts.hosts, &reference(&hosts)).await,
-        None
+        Some(hosts.host.helper_path())
+    );
+    assert_eq!(version_runs(&hosts), 1);
+}
+
+/// The review's case: a server that leaves the modification time out, over an
+/// intact helper. The locator runs `version`, says verified, and keeps
+/// nothing, so the next look runs it again. The same file saying another
+/// version is ruled out only because the run ended so; a run with no exit
+/// status is no verdict.
+#[tokio::test]
+async fn an_intact_helper_with_no_modification_time_is_verified_by_its_run_and_not_kept() {
+    use crate::ports::Located;
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.change_file(|m| m.mtime = None);
+    let host = reference(&hosts);
+    for runs in 1..=2 {
+        assert_eq!(
+            HelperLocator::locate(&*hosts.hosts, &host).await,
+            Located::Verified(hosts.host.helper_path())
+        );
+        assert_eq!(version_runs(&hosts), runs, "a verdict was kept");
+    }
+    // The broker runs it, checked right before as any helper is.
+    let _feed = hosts.host.next_journal();
+    let broker = SshBroker::new(Arc::clone(&hosts.hosts), "device-a");
+    assert!(
+        crate::guard_broker::BrokerTransport::open(&broker, &hosts.id)
+            .await
+            .is_ok()
+    );
+
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.change_file(|m| m.mtime = None);
+    hosts.host.say_version("tauminus-guard 9.9.9 protocol 1\n");
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+        Located::Unusable
+    );
+    assert_eq!(version_runs(&hosts), 1, "ruled out without a run");
+
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.change_file(|m| m.mtime = None);
+    hosts.host.set_version_unreported(true);
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+        Located::Unknown
+    );
+}
+
+/// A file or folder whose owner, mode or size the server left out cannot be
+/// checked: the locator says inconclusive, runs nothing, and keeps nothing.
+/// It is never "none", which only the server's "no such file" is.
+#[tokio::test]
+async fn an_attribute_left_out_is_inconclusive_and_never_none() {
+    use crate::ports::Located;
+    type Change = Box<dyn Fn(&mut RemoteMetadata)>;
+    let file: [(&str, Change); 3] = [
+        ("no owner", Box::new(|m| m.owner = None)),
+        ("no mode", Box::new(|m| m.mode = None)),
+        ("no size", Box::new(|m| m.len = None)),
+    ];
+    for (name, change) in file {
+        let hosts = helper_hosts("web").await;
+        hosts.host.install_helper();
+        hosts.host.change_file(change);
+        let host = reference(&hosts);
+        assert_eq!(
+            HelperLocator::locate(&*hosts.hosts, &host).await,
+            Located::Inconclusive,
+            "{name}"
+        );
+        assert_eq!(version_runs(&hosts), 0, "{name}: it was run");
+        // Not kept: put right, the next look verifies it.
+        hosts.host.install_helper();
+        assert_eq!(
+            HelperLocator::locate(&*hosts.hosts, &host).await,
+            Located::Verified(hosts.host.helper_path()),
+            "{name}"
+        );
+    }
+    let folder: [(&str, Change); 2] = [
+        ("no owner", Box::new(|m| m.owner = None)),
+        ("no mode", Box::new(|m| m.mode = None)),
+    ];
+    for (name, change) in folder {
+        let hosts = helper_hosts("web").await;
+        hosts.host.install_helper();
+        let folders = hosts.host.helper_folders();
+        hosts.host.change_path(&folders[2], change);
+        assert_eq!(
+            HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+            Located::Inconclusive,
+            "{name}"
+        );
+        assert_eq!(version_runs(&hosts), 0, "{name}: it was run");
+    }
+}
+
+/// Each way the locator says "none" is the server's "no such file": for the
+/// helper's file, and for each folder on the way to it.
+#[tokio::test]
+async fn none_is_only_a_file_or_folder_the_server_says_is_not_there() {
+    use crate::ports::Located;
+    let hosts = helper_hosts("web").await;
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+        Located::None
+    );
+    let probe = helper_hosts("web").await;
+    let folders = probe.host.helper_folders();
+    for (n, folder) in folders.iter().enumerate() {
+        let hosts = helper_hosts("web").await;
+        hosts.host.install_helper();
+        hosts.host.remove_path(folder);
+        assert_eq!(
+            HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+            Located::None,
+            "{n}: {folder}"
+        );
+    }
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.remove_path(&hosts.host.helper_path());
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+        Located::None
     );
     assert_eq!(version_runs(&hosts), 0);
+}
+
+/// A "none" kept from before another desktop installed the helper does not
+/// park the broker as having none: the file found there drops the verdict, the
+/// open is a retried failure, and the next open runs the helper.
+#[tokio::test]
+async fn a_kept_none_contradicted_by_a_file_is_dropped_and_never_parks_the_broker() {
+    use crate::guard_broker::{BrokerTransport, OpenError};
+    let hosts = helper_hosts("web").await;
+    let broker = SshBroker::new(Arc::clone(&hosts.hosts), "device-a");
+    assert_eq!(
+        broker.open(&hosts.id).await.err(),
+        Some(OpenError::NoHelper)
+    );
+    hosts.host.install_helper();
+    assert!(matches!(
+        broker.open(&hosts.id).await.err(),
+        Some(OpenError::Failed(_))
+    ));
+    let _feed = hosts.host.next_journal();
+    assert!(broker.open(&hosts.id).await.is_ok());
 }
 
 /// A helper found is trusted for 30 s and no longer: past it the planning of a
@@ -298,6 +464,12 @@ async fn a_home_that_is_not_a_plain_path_has_no_helper() {
             "{home}"
         );
         assert_eq!(version_runs(&hosts), 0, "{home}");
+        // Nothing was looked at: no verdict on any file.
+        assert_eq!(
+            HelperLocator::locate(&*hosts.hosts, &reference(&hosts)).await,
+            Located::Inconclusive,
+            "{home}"
+        );
         let none = AgentEventSource::open(&*hosts.hosts, &reference(&hosts), None).await;
         assert!(matches!(none, Err(EventSourceError::Refused(_))), "{home}");
         assert!(hosts.host.record(|s| s.journals.is_empty()), "{home}");

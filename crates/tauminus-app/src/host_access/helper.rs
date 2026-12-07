@@ -89,7 +89,9 @@ const RECHECK_AFTER: Duration = Duration::from_secs(30);
 
 /// A helper found on a host: where it is, and the file as it was checked. The
 /// size and the modification time are what tell a file that was replaced (SFTP
-/// v3 has no inode).
+/// v3 has no inode). A server that leaves the modification time out still gets
+/// its helper verified by a `version` run, but the verdict is not kept: with no
+/// time to tell a replaced file by, each look runs `version` again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
     home: String,
@@ -97,7 +99,7 @@ struct Found {
     uid: u32,
     mode: u32,
     len: u64,
-    mtime: u64,
+    mtime: Option<u64>,
 }
 
 /// A verdict that still holds: the helper found, or "none" that is not stale.
@@ -258,36 +260,59 @@ impl Helpers {
     }
 }
 
+/// What the attributes of one entry on the way to the helper say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fit<T> {
+    /// Every attribute the check needs is there, and they fit.
+    Fits(T),
+    /// An attribute the server reported rules the entry out.
+    RuledOut,
+    /// The server left out an attribute the check needs.
+    Unreported,
+}
+
 /// Whether the file's attributes are those of a helper this account may run: a
 /// regular file of the account, with no group or other write bit and an owner
-/// execute bit, not empty, and with a modification time to tell it by. O(1).
-fn trusted(meta: &RemoteMetadata, uid: u32) -> Option<Found> {
-    let mode = meta.mode?;
-    let len = meta.len?;
-    let mtime = meta.mtime?;
-    (meta.kind == EntryKind::File
-        && meta.owner == Some(uid)
-        && mode & 0o022 == 0
-        && mode & 0o100 != 0
-        && len > 0)
-        .then_some(Found {
+/// execute bit, not empty. The kind rules out on its own; the owner, the mode
+/// and the size must be reported to say more. The modification time is kept
+/// when the server reports it, and is not needed to run `version`. O(1).
+fn trusted(meta: &RemoteMetadata, uid: u32) -> Fit<Found> {
+    if meta.kind != EntryKind::File {
+        return Fit::RuledOut;
+    }
+    let (Some(owner), Some(mode), Some(len)) = (meta.owner, meta.mode, meta.len) else {
+        return Fit::Unreported;
+    };
+    if owner == uid && mode & 0o022 == 0 && mode & 0o100 != 0 && len > 0 {
+        Fit::Fits(Found {
             home: String::new(),
             path: String::new(),
             uid,
             mode,
             len,
-            mtime,
+            mtime: meta.mtime,
         })
+    } else {
+        Fit::RuledOut
+    }
 }
 
 /// Whether a folder on the way to the helper is one only the account can
 /// change: a real directory (lstat does not follow a link), owned by the
 /// account, with no group or other write bit. Another party that could write
 /// into it could replace what is below it. O(1).
-fn trusted_dir(meta: &RemoteMetadata, uid: u32) -> bool {
-    meta.kind == EntryKind::Dir
-        && meta.owner == Some(uid)
-        && meta.mode.is_some_and(|mode| mode & 0o022 == 0)
+fn trusted_dir(meta: &RemoteMetadata, uid: u32) -> Fit<()> {
+    if meta.kind != EntryKind::Dir {
+        return Fit::RuledOut;
+    }
+    let (Some(owner), Some(mode)) = (meta.owner, meta.mode) else {
+        return Fit::Unreported;
+    };
+    if owner == uid && mode & 0o022 == 0 {
+        Fit::Fits(())
+    } else {
+        Fit::RuledOut
+    }
 }
 
 /// The folders from the home down to the helper's own: six at most.
@@ -301,32 +326,51 @@ fn folders(home: &str) -> [String; 6] {
     [home.to_owned(), local, share, tauminus, guard, version]
 }
 
+/// What the folders and the file of the helper's place say, by lstat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    /// The server said no such file, for the file or a folder on the way.
+    Absent,
+    /// A reported attribute rules the file or a folder out.
+    RuledOut,
+    /// The server left out an attribute the check needs.
+    Unreported,
+    /// A file fit to be asked its version.
+    Fits(Found),
+}
+
 /// Looks at the folders and then the file of the helper under `home` by
 /// lstat, one call each (seven in all), and says what the file is if all are
 /// as they must be. A link, another owner or a group or other write bit anywhere
-/// is no helper. `Err`: a look failed, so nothing is known.
+/// rules it out. `Err`: a look failed, so nothing is known.
 async fn check_file(
     sftp: &dyn crate::ports::SftpPort,
     home: &str,
     path: &str,
     uid: u32,
-) -> Result<Option<Found>, ()> {
+) -> Result<Place, ()> {
     for folder in folders(home) {
         let Some(meta) = sftp.snapshot_metadata(&folder).await.map_err(drop)? else {
-            return Ok(None);
+            return Ok(Place::Absent);
         };
-        if !trusted_dir(&meta, uid) {
-            return Ok(None);
+        match trusted_dir(&meta, uid) {
+            Fit::Fits(()) => {}
+            Fit::RuledOut => return Ok(Place::RuledOut),
+            Fit::Unreported => return Ok(Place::Unreported),
         }
     }
     let Some(meta) = sftp.snapshot_metadata(path).await.map_err(drop)? else {
-        return Ok(None);
+        return Ok(Place::Absent);
     };
-    Ok(trusted(&meta, uid).map(|found| Found {
-        home: home.to_owned(),
-        path: path.to_owned(),
-        ..found
-    }))
+    Ok(match trusted(&meta, uid) {
+        Fit::Fits(found) => Place::Fits(Found {
+            home: home.to_owned(),
+            path: path.to_owned(),
+            ..found
+        }),
+        Fit::RuledOut => Place::RuledOut,
+        Fit::Unreported => Place::Unreported,
+    })
 }
 
 /// What one look for the helper of a host found.
@@ -334,8 +378,16 @@ async fn check_file(
 enum Probe {
     /// A helper in its place that runs and says this app's version.
     Found(Found),
-    /// The host answered and has no helper this app can use.
-    None,
+    /// Confirmed absence: the server said no such file for the helper's file
+    /// or a folder on the way. The only "none" that is kept.
+    Absent,
+    /// Something is there and is definitively not a helper this app runs: a
+    /// reported attribute rules it out, or its `version` run ended with
+    /// another line or exit status. Never kept.
+    Unusable,
+    /// Something is there and could not be verified: an attribute the check
+    /// needs was not reported, or the path is not a plain word. Never kept.
+    Inconclusive,
     /// A step of the look failed or ran out of time: nothing is known.
     Failed,
 }
@@ -352,12 +404,15 @@ impl SshHosts {
     async fn verified_helper(&self, link: &AgentLink) -> Option<Found> {
         match self.look_for_helper(link).await {
             Probe::Found(found) => Some(found),
-            Probe::None | Probe::Failed => None,
+            Probe::Absent | Probe::Unusable | Probe::Inconclusive | Probe::Failed => None,
         }
     }
 
     /// As [`Self::verified_helper`], telling a host that has no usable helper
-    /// from a look that failed. Only a verdict the host gave is kept.
+    /// from a look that failed. Only a helper found with a modification time
+    /// and a confirmed absence are kept: an unusable or unverifiable file is
+    /// looked at again by the next caller, so no verdict on a file outlives the
+    /// look that made it.
     async fn look_for_helper(&self, link: &AgentLink) -> Probe {
         let epoch = *link.mode.borrow();
         let gate = self.helpers.gate(&link.host);
@@ -365,7 +420,7 @@ impl SshHosts {
         let generation = self.helpers.generation(&link.host);
         match self.helpers.current(&link.host, &link.connection, epoch) {
             Lookup::Fresh(Known(Some(found))) => return Probe::Found(found),
-            Lookup::Fresh(Known(None)) => return Probe::None,
+            Lookup::Fresh(Known(None)) => return Probe::Absent,
             // A helper trusted for [`RECHECK_AFTER`]: its folders and file are
             // looked at again, and a difference forgets it and asks again.
             Lookup::Recheck(found) => {
@@ -380,9 +435,11 @@ impl SshHosts {
             .await
             .unwrap_or(Probe::Failed);
         let found = match &probe {
-            Probe::Found(found) => Some(found.clone()),
-            Probe::None => None,
-            Probe::Failed => return Probe::Failed,
+            Probe::Found(found) if found.mtime.is_some() => Some(found.clone()),
+            Probe::Absent => None,
+            Probe::Found(_) | Probe::Unusable | Probe::Inconclusive | Probe::Failed => {
+                return probe;
+            }
         };
         self.helpers
             .store(&link.host, &link.connection, (epoch, generation), found);
@@ -391,8 +448,10 @@ impl SshHosts {
 
     /// Looks for the helper in the one place the ADR names and checks it. Reads
     /// the host and runs only `<path> version`. A file that is not a trusted
-    /// helper, or a run that exits with another status or line, is no helper;
-    /// a step that fails is [`Probe::Failed`].
+    /// helper, or a run that exits with another status or line, is
+    /// [`Probe::Unusable`]; a file whose attributes were not all reported is
+    /// [`Probe::Inconclusive`]; a step that fails is [`Probe::Failed`]. Only the
+    /// server's "no such file" is [`Probe::Absent`].
     async fn probe_helper(&self, link: &AgentLink) -> Probe {
         let channels = self.exec_channels(&link.host, &link.connection);
         let Ok((sftp, env)) = snapshot_env(&channels, &link.connection).await else {
@@ -405,18 +464,22 @@ impl SshHosts {
         let Ok(home) = sftp.canonicalize(".").await else {
             return Probe::Failed;
         };
+        // A home that is no plain path: no helper is run from it, and nothing
+        // was looked at, so it is no verdict on any file.
         let Some(path) = helper_path(&home) else {
-            return Probe::None;
+            return Probe::Inconclusive;
         };
         let found = match check_file(sftp.as_ref(), &home, &path, env.uid).await {
-            Ok(Some(found)) => found,
-            Ok(None) => return Probe::None,
+            Ok(Place::Fits(found)) => found,
+            Ok(Place::Absent) => return Probe::Absent,
+            Ok(Place::RuledOut) => return Probe::Unusable,
+            Ok(Place::Unreported) => return Probe::Inconclusive,
             Err(()) => return Probe::Failed,
         };
         let request =
             ExecRequest::new(vec![path, "version".into()]).limited(VERSION_OUTPUT, PROBE_TIMEOUT);
         let Ok(command) = super::remote_command(&request) else {
-            return Probe::None;
+            return Probe::Inconclusive;
         };
         let Ok(output) = run_exec_command(
             &channels,
@@ -440,7 +503,7 @@ impl SshHosts {
         if code == 0 && !output.truncated && output.stdout == expected_version_line().as_bytes() {
             Probe::Found(found)
         } else {
-            Probe::None
+            Probe::Unusable
         }
     }
 
@@ -479,7 +542,7 @@ impl SshHosts {
             let now = check_file(sftp.as_ref(), &found.home, &found.path, found.uid)
                 .await
                 .ok()?;
-            Some(now.as_ref() == Some(found))
+            Some(now == Place::Fits(found.clone()))
         };
         let same = tokio::time::timeout(PROBE_TIMEOUT, same)
             .await
@@ -759,14 +822,24 @@ impl crate::guard_broker::BrokerTransport for SshBroker {
                 .map_err(|_| OpenError::NoLink)?;
             let found = match self.hosts.look_for_helper(&link).await {
                 Probe::Found(found) => found,
-                // A probe that failed is tried again.
-                Probe::Failed => return Err(OpenError::Failed("the helper could not be checked")),
-                // The host said it has no usable helper: only a host that has no
-                // file is parked as having none.
-                Probe::None => {
+                // A probe that failed, or a file it could not verify, is tried
+                // again: neither is a verdict on the file.
+                Probe::Failed | Probe::Inconclusive => {
+                    return Err(OpenError::Failed("the helper could not be checked"));
+                }
+                // A look made for this call ruled the file out.
+                Probe::Unusable => return Err(OpenError::Unusable),
+                // No file, perhaps a verdict kept from before another desktop
+                // installed one: only a host that still has no file is parked
+                // as having none. A file there makes the kept verdict stale; it
+                // is dropped and the next try looks afresh.
+                Probe::Absent => {
                     return Err(match self.hosts.helper_presence(&link).await {
                         Presence::Absent => OpenError::NoHelper,
-                        Presence::Present => OpenError::Unusable,
+                        Presence::Present => {
+                            self.hosts.helpers.forget(&link.host);
+                            OpenError::Failed("the helper could not be checked")
+                        }
                         Presence::Unknown => OpenError::Failed("the helper could not be checked"),
                     });
                 }
@@ -843,7 +916,9 @@ impl HelperLocator for SshHosts {
             };
             match self.look_for_helper(&link).await {
                 Probe::Found(found) => Located::Verified(found.path),
-                Probe::None => Located::None,
+                Probe::Absent => Located::None,
+                Probe::Unusable => Located::Unusable,
+                Probe::Inconclusive => Located::Inconclusive,
                 Probe::Failed => Located::Unknown,
             }
         })

@@ -440,6 +440,121 @@ async fn a_file_changed_while_it_was_verified_is_unchecked_with_no_removal() {
     );
 }
 
+/// What a status shows for a file at the helper's path that no look ruled out.
+fn unchecked() -> HelperStatus {
+    HelperStatus::Unavailable {
+        why: Unavailable::Unchecked,
+        offer: None,
+        remove: None,
+    }
+}
+
+/// An intact helper at the path, of the bytes this app installs.
+fn intact(rig: &Rig) {
+    folders(rig);
+    rig.fs.set(
+        &helper_path(),
+        Node::File {
+            bytes: rig.bytes.clone(),
+            mode: 0o700,
+            uid: UID,
+        },
+    );
+}
+
+/// The review's case, as the status sees it: an intact helper on a server
+/// that leaves the modification time out. The locator's fresh look runs
+/// `version` and verifies it (`host_access::helper` tests that), so the
+/// status says installed; had it not run, the status would be unchecked. No
+/// answer of it gives the removal step.
+#[tokio::test]
+async fn an_intact_helper_with_no_modification_time_is_installed_or_unchecked_never_removed() {
+    let rig = rig();
+    intact(&rig);
+    rig.fs.state().unreported.insert((helper_path(), "mtime"));
+    *rig.locator.script.lock().unwrap() =
+        VecDeque::from([Located::None, Located::Verified(helper_path())]);
+    assert_eq!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Installed {
+            path: helper_path(),
+            version: super::fake_host::VERSION.to_owned(),
+        }
+    );
+    for fresh in [Located::Inconclusive, Located::Unknown, Located::None] {
+        *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, fresh.clone()]);
+        assert_eq!(
+            rig.installer.status(&host()).await,
+            unchecked(),
+            "{fresh:?}"
+        );
+    }
+}
+
+/// "None" from the fresh look, over a file this look saw, is a contradiction
+/// and no verdict on the file: unchecked, with no removal, whatever the file.
+#[tokio::test]
+async fn a_fresh_none_over_a_present_file_is_unchecked_and_never_check_failed() {
+    let rig = rig();
+    damaged(&rig);
+    *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, Located::None]);
+    assert_eq!(rig.installer.status(&host()).await, unchecked());
+    // The launch gate shares the diagnosis.
+    *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, Located::None]);
+    assert_eq!(
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::Unchecked
+    );
+}
+
+/// The removal step needs the fresh look to rule the file out: the same file
+/// ruled out shows it, and nothing else does.
+#[tokio::test]
+async fn only_a_fresh_look_that_rules_the_file_out_gives_the_removal_step() {
+    let rig = rig();
+    damaged(&rig);
+    *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, Located::Unusable]);
+    assert_eq!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::CheckFailed,
+            offer: None,
+            remove: Some(helper_path()),
+        }
+    );
+}
+
+/// The two looks at the path show the same file only when both report every
+/// attribute that tells it: one left out by either look is unknown, never
+/// equal, and the status is unchecked with no removal though the locator
+/// ruled the file out.
+#[tokio::test]
+async fn a_file_attribute_left_out_by_either_look_is_unchecked_with_no_removal() {
+    for field in ["mtime", "size", "mode", "uid"] {
+        for nth in [1, 2] {
+            let rig = rig();
+            damaged(&rig);
+            if nth == 1 {
+                rig.fs.state().unreported.insert((helper_path(), field));
+            } else {
+                let fs = rig.fs.clone();
+                rig.fs.on_nth_lstat(
+                    &helper_path(),
+                    2,
+                    Box::new(move || {
+                        fs.state().unreported.insert((helper_path(), field));
+                    }),
+                );
+            }
+            assert_eq!(
+                rig.installer.status(&host()).await,
+                unchecked(),
+                "{field} left out by look {nth}"
+            );
+        }
+    }
+}
+
 /// Two desktops create the helper where nothing is: both pass their last
 /// look, and the host links only one. The other's file stays, the same one.
 #[tokio::test]

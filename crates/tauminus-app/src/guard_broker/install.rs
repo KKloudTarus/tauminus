@@ -81,7 +81,7 @@ use super::ports::{
 use crate::host_install::InstallGuard;
 use crate::ports::{
     BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator,
-    HostAction, Located, ProjectFs, ProjectStage, QueueFence, RemoteEntry, Transport, Withheld,
+    HostAction, Located, ProjectFs, ProjectStage, QueueFence, Transport, Withheld,
 };
 
 /// The mode of the helper file.
@@ -1079,11 +1079,14 @@ impl HelperInstaller {
     /// failed ([`Unavailable::Unchecked`]) are said even when an earlier
     /// install found the home noexec. Only a file the server says is not there
     /// counts as absent. A file at the helper's path is the user's to remove
-    /// ([`Cure::Remove`]) only when a verification of that file, made after
-    /// this look and uncached, ran and failed, and the path still shows the
-    /// same file: the locator's "none" may be a verdict kept from before
-    /// another desktop installed it. A verification that could not finish is
-    /// [`Unavailable::Unchecked`], with no removal. Where the path is empty, a server without [`HARDLINK`]
+    /// ([`Cure::Remove`]) only when the locator, asked again after this look
+    /// with its kept verdict dropped, rules that file out
+    /// ([`Located::Unusable`]: a `version` run that ended with another line or
+    /// exit status, or reported attributes that rule it out), and the path
+    /// still shows the same file by every attribute that tells it. Any other
+    /// answer is [`Unavailable::Unchecked`], with no removal: a verification
+    /// that could not finish, a file it could not verify, and a "none" that
+    /// the file at the path contradicts. Where the path is empty, a server without [`HARDLINK`]
     /// gets no offer, since no install could publish there. The noexec mark
     /// is honoured, for a missing helper and for a trusted file that did not
     /// verify, only for the login, account, version and path it was observed
@@ -1096,7 +1099,8 @@ impl HelperInstaller {
             // The locator's look failed: a trusted file there says nothing about
             // whether it runs, so it is tried again and never parked.
             Located::Unknown => return Err((Unavailable::Unchecked, Cure::Nothing)),
-            Located::Verified(_) | Located::None => {}
+            // The path is looked at below, and a file there is asked again.
+            Located::Verified(_) | Located::None | Located::Unusable | Located::Inconclusive => {}
         }
         let marked = || async {
             self.records
@@ -1109,22 +1113,32 @@ impl HelperInstaller {
             // The account's own private file on a home the last install found
             // noexec: the mount is the cause, and removing the file cures
             // nothing. Anything else there is removed by hand.
-            Look::Occupied { trusted, entry } => {
-                // A file is there although the locator said none: that verdict
-                // is stale, so it is dropped and the file is verified again.
+            Look::Occupied {
+                trusted,
+                seen: first,
+            } => {
+                // A file is there and was not verified: whatever the locator
+                // kept may be from before it, so it is dropped and the file is
+                // asked again.
                 self.locator.forget(&at);
                 match self.locator.locate(&at).await {
                     Located::Verified(path) if path == plan.path => return Ok(path),
-                    Located::None => {}
-                    Located::Verified(_) | Located::Unknown => {
+                    Located::Unusable => {}
+                    // "None" contradicts the file this look saw; a file that
+                    // could not be verified, a failed look and a helper at
+                    // another path say nothing about this one.
+                    Located::Verified(_)
+                    | Located::None
+                    | Located::Inconclusive
+                    | Located::Unknown => {
                         return Err((Unavailable::Unchecked, Cure::Nothing));
                     }
                 }
-                // The verification failed. It was of this file only if the
-                // path still shows it.
-                match seen.fs.lstat(&plan.path).await {
-                    Ok(now) if now.entry == entry => {}
-                    _ => return Err((Unavailable::Unchecked, Cure::Nothing)),
+                // The file was ruled out. It was this file only if the path
+                // still shows it, by every attribute that tells it.
+                let again = seen.fs.lstat(&plan.path).await.ok();
+                if !same_file(Some(&first), again.as_ref()) {
+                    return Err((Unavailable::Unchecked, Cure::Nothing));
                 }
                 if trusted && marked().await {
                     Err((Unavailable::NoExec, Cure::Nothing))
@@ -1182,7 +1196,7 @@ impl HelperInstaller {
                     return Look::Occupied {
                         trusted: stat.entry.kind == EntryKind::File
                             && file_trusted(&stat, &plan.account),
-                        entry: stat.entry,
+                        seen: stat,
                     };
                 }
                 Err(FsError::NotFound(_)) => {}
@@ -1808,10 +1822,30 @@ enum Look {
     Shown(Unavailable),
     /// Something is at the helper's path and the locator did not verify it.
     /// `trusted`: a regular file of the account with no group or other write
-    /// bit. `entry`: what the look saw, to tell the same file again.
-    Occupied { trusted: bool, entry: RemoteEntry },
+    /// bit. `seen`: what the look saw, to tell the same file again.
+    Occupied { trusted: bool, seen: FsStat },
     /// No file: why, and whether an older version is there.
     Missing(Unavailable, bool),
+}
+
+/// Whether two looks at a path show the same file. SFTP v3 has no inode, so
+/// the kind, owner, mode, size and modification time tell it, and each must be
+/// reported by both looks: an attribute missing on either side is unknown and
+/// never equal, and a look that failed shows nothing. O(1).
+fn same_file(first: Option<&FsStat>, again: Option<&FsStat>) -> bool {
+    fn tells(stat: &FsStat) -> Option<(EntryKind, u32, u32, u64, u64)> {
+        Some((
+            stat.entry.kind,
+            stat.entry.uid?,
+            stat.entry.mode?,
+            stat.known_size?,
+            stat.entry.modified?,
+        ))
+    }
+    match (first.and_then(tells), again.and_then(tells)) {
+        (Some(first), Some(again)) => first == again,
+        _ => false,
+    }
 }
 
 /// A real directory of the account with no group or other write bit. `lstat`

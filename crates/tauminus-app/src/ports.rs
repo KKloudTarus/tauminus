@@ -3259,8 +3259,20 @@ pub trait AgentEventSource: Send + Sync + 'static {
 pub enum Located {
     /// The verified helper's absolute path.
     Verified(String),
-    /// The host answered: no helper this app can use is there.
+    /// Confirmed absence: the server said no such file for the helper's file
+    /// or a folder on the way to it. Nothing else is `None`.
     None,
+    /// Something is at the helper's path and is definitively not a helper this
+    /// app runs: its `version` run ended with a wrong line or a non-zero exit,
+    /// or the server reported attributes that rule it out (not a regular file,
+    /// another owner, a group or other write bit, no execute bit, empty), on the
+    /// file or a folder on the way. Never a kept verdict: each is from a look
+    /// made for this call.
+    Unusable,
+    /// Something is at the helper's path and could not be verified: the server
+    /// left out an attribute the check needs, or the path cannot be run as a
+    /// plain word. No verdict on the file, and it is tried again.
+    Inconclusive,
     /// The look failed (a dropped channel, an error, the timeout): nothing is
     /// known, and it is tried again.
     Unknown,
@@ -3271,14 +3283,16 @@ pub trait HelperLocator: Send + Sync + 'static {
     /// be installed there.
     fn path<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Option<String>>;
 
-    /// As [`Self::path`], telling "the host has no usable helper" from "the
-    /// look failed". The default reads [`Self::path`] and never says
-    /// [`Located::Unknown`].
+    /// As [`Self::path`], telling confirmed absence, an unusable file and an
+    /// unverifiable one from a look that failed. The default reads
+    /// [`Self::path`], which cannot tell them apart, so it never says
+    /// [`Located::None`] or [`Located::Unusable`]: no path is
+    /// [`Located::Inconclusive`].
     fn locate<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Located> {
         Box::pin(async move {
             match self.path(host).await {
                 Some(path) => Located::Verified(path),
-                None => Located::None,
+                None => Located::Inconclusive,
             }
         })
     }
