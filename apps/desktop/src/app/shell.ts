@@ -64,7 +64,6 @@ import { VaultStore } from "@/features/vault/vault-store.ts";
 import { SyncStore } from "@/features/sync/sync-store.ts";
 import { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ForwardsStore } from "@/features/forwards/forwards-store.ts";
-import { FilesStore } from "@/features/files/files-store.ts";
 import { SnippetsStore } from "@/features/snippets/snippets-store.ts";
 import { TriggersStore } from "@/features/triggers/triggers-store.ts";
 import { type Capture, CapturesStore, SendLimiter } from "@/features/triggers/captures-store.ts";
@@ -188,7 +187,9 @@ interface ShellState {
    * Host tools, at `host` or This computer. `edit` opens the host's edit
    * form; `group` opens the group form, a group's id or `null` for a new one.
    */
-  hostTools?: { host: string | null; edit: boolean; group?: string | null } | undefined;
+  hostTools?:
+    | { host: string | null; edit: boolean; section?: "SFTP"; group?: string | null }
+    | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   paletteOpen: boolean;
@@ -1174,10 +1175,7 @@ export class AppShell {
   /** Opens the files of a saved host, closing any others first. */
   openFiles(host: HostView): void {
     if (!this.files) return;
-    this.legacy.getState().files?.store.close();
-    const store = new FilesStore(this.files, host.id, (retry) => this.unlockVaultThen(retry));
-    this.legacy.change({ files: { host, store } });
-    void store.open();
+    this.#set({ ...this.#state, hostTools: { host: host.id, edit: false, section: "SFTP" } });
   }
 
   openFileInTerminal(project: ProjectView, path: string, reader: string | null = null): Opened {
@@ -1250,11 +1248,6 @@ export class AppShell {
       });
     else if (pane.getStatus().kind === "running") whenRunning();
     return opened;
-  }
-
-  closeFiles(): void {
-    this.legacy.getState().files?.store.close();
-    this.legacy.change({ files: undefined });
   }
 
   /** Starts or stops a saved rule, with the forwarding list open to show it. */

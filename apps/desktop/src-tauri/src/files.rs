@@ -4,6 +4,8 @@
 //! Files over IPC: SFTP sessions to saved hosts, folders on this machine,
 //! and the transfers between them.
 
+pub(crate) mod local;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -364,23 +366,24 @@ pub(crate) async fn sftp_change(
 #[specta::specta]
 pub(crate) async fn local_list(path: String) -> Result<Listing, CommandError> {
     let path = PathBuf::from(checked(&path)?);
-    tauri::async_runtime::spawn_blocking(move || read_local(&path))
+    tauri::async_runtime::spawn_blocking(move || read_local(&path, MAX_LOCAL_ENTRIES))
         .await
         .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
 }
 
-fn read_local(path: &Path) -> Result<Listing, CommandError> {
+fn read_local(path: &Path, limit: usize) -> Result<Listing, CommandError> {
     let io = |e: std::io::Error| CommandError::new(ErrorCode::NotFound, e.to_string());
     let path = path.canonicalize().map_err(io)?;
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&path).map_err(io)? {
-        if entries.len() == MAX_LOCAL_ENTRIES {
-            break;
+        if entries.len() == limit {
+            return Err(CommandError::new(
+                ErrorCode::LimitReached,
+                format!("The folder contains more than {limit} entries"),
+            ));
         }
-        let Ok(entry) = entry else { continue };
-        let Ok(metadata) = entry.path().symlink_metadata() else {
-            continue;
-        };
+        let entry = entry.map_err(io)?;
+        let metadata = entry.path().symlink_metadata().map_err(io)?;
         let kind = if metadata.file_type().is_symlink() {
             EntryKindSpec::Link
         } else if metadata.is_dir() {

@@ -6,7 +6,6 @@
 
 import { useMemo, useSyncExternalStore } from "react";
 
-import { FilesView } from "@/features/files/FilesView.tsx";
 import { ForwardsDialog } from "@/features/forwards/ForwardsDialog.tsx";
 import { HistoryDialog } from "@/features/history/HistoryDialog.tsx";
 import { RecordingsDialog } from "@/features/recording/RecordingsDialog.tsx";
@@ -24,7 +23,7 @@ import type { AppShell } from "./shell.ts";
 /** The old dialogs, each mounted while the bridge says it is open. */
 export function LegacyDialogs({ shell }: { shell: AppShell }) {
   const { legacy } = shell;
-  const { open, snippetToFill, snippetHosts, files } = useSyncExternalStore(
+  const { open, snippetToFill, snippetHosts } = useSyncExternalStore(
     legacy.subscribe,
     legacy.getState,
   );
@@ -46,14 +45,6 @@ export function LegacyDialogs({ shell }: { shell: AppShell }) {
           onInsert={(command) => shell.insertText(command)}
           onCopy={(text) => shell.copyText(text)}
           onUnlock={(retry) => shell.unlockVaultThen(retry)}
-        />
-      )}
-      {files && shell.files && (
-        <FilesView
-          store={files.store}
-          client={shell.files}
-          hostLabel={files.host.label}
-          onClose={() => shell.closeFiles()}
         />
       )}
       {open.has("forwards") && shell.forwards && (

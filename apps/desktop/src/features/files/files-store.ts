@@ -131,15 +131,55 @@ export class FilesStore {
 
   getSnapshot = (): FilesState => this.#state;
 
+  get session(): number | undefined {
+    return this.#session;
+  }
+
+  async openLocal(): Promise<void> {
+    this.#set({ ...this.#state, status: "open" });
+    try {
+      await this.goLocal(await this.#client.localHome());
+      await this.refreshQueue();
+    } catch (error) {
+      this.setPaneError("local", messageOf(error));
+    }
+  }
+
+  refreshQueue(): Promise<void> {
+    return this.#afterAction();
+  }
+
+  setSelection(side: "local" | "remote", selected: ReadonlySet<string>): void {
+    this.#setSide(side, { selected });
+  }
+
+  setPaneError(side: "local" | "remote", error: string | undefined): void {
+    this.#setSide(side, { error });
+  }
+
+  /** An action may refresh or report on the folder that initiated it while it is still visible. */
+  currentFolder(side: "local" | "remote"): () => boolean {
+    const version = this.#loadVersion[side];
+    const path = this.#state[side].path;
+    return () =>
+      this.#state.status === "open" &&
+      this.#loadVersion[side] === version &&
+      this.#state[side].path === path;
+  }
+
+  readonly #loadVersion = { local: 0, remote: 0 };
+
   /** Signs in (asking what it must) and shows both home folders. */
+  #openVersion = 0;
   async open(): Promise<void> {
+    const version = ++this.#openVersion;
     this.#set({ ...this.#state, status: "opening", error: undefined });
     try {
       const [handle, home] = await Promise.all([
         this.#client.open(this.#host, (prompt, withdrawn) => this.#ask(prompt, withdrawn)),
         this.#client.localHome(),
       ]);
-      if (this.#state.status === "closed") {
+      if (version !== this.#openVersion || this.#state.status === "closed") {
         await this.#client.close(handle.id);
         return;
       }
@@ -151,20 +191,25 @@ export class FilesStore {
       this.#watch();
       await this.#readTransfers();
     } catch (error) {
+      if (version !== this.#openVersion) return;
       if (error instanceof SessionCommandError && error.code === "vault_locked") {
         this.#unlock(() => void this.open());
       }
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
     } finally {
-      this.#state.prompt?.answer(CANCEL);
+      if (version === this.#openVersion) this.#state.prompt?.answer(CANCEL);
     }
   }
 
   close(): void {
+    this.#openVersion++;
+    this.#loadVersion.local++;
+    this.#loadVersion.remote++;
+    this.#state.prompt?.answer(CANCEL);
     this.#stopWatching();
     if (this.#session !== undefined) void this.#client.close(this.#session);
     this.#session = undefined;
-    this.#set({ ...this.#state, status: "closed" });
+    this.#set({ ...this.#state, status: "closed", local: EMPTY_SIDE, remote: EMPTY_SIDE });
   }
 
   async goLocal(path: string): Promise<void> {
@@ -330,9 +375,12 @@ export class FilesStore {
       entries: EntryView[];
     }>,
   ): Promise<void> {
+    if (this.#state.status === "closed") return;
+    const version = ++this.#loadVersion[side];
     this.#setSide(side, { loading: true, error: undefined });
     try {
       const listing = await list(path);
+      if (version !== this.#loadVersion[side]) return;
       const keep = this.#state[side].path === listing.path;
       this.#set({
         ...this.#state,
@@ -346,7 +394,8 @@ export class FilesStore {
         },
       });
     } catch (error) {
-      this.#setSide(side, { loading: false, error: messageOf(error) });
+      if (version === this.#loadVersion[side])
+        this.#setSide(side, { loading: false, error: messageOf(error) });
     }
   }
 
@@ -364,7 +413,7 @@ export class FilesStore {
 
   async #readTransfers(): Promise<void> {
     const session = this.#session;
-    if (session === undefined) return;
+    if (this.#state.status === "closed") return;
     if (this.#reading) {
       this.#readAgain = true;
       return;
@@ -480,6 +529,7 @@ export class FilesStore {
   }
 
   #ask(prompt: PromptKind, withdrawn?: AbortSignal): Promise<AnswerSpec> {
+    if (this.#state.status === "closed") return Promise.resolve(CANCEL);
     this.#state.prompt?.answer(CANCEL);
     return new Promise((resolve) => {
       const pending: PendingPrompt = {

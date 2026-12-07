@@ -19,7 +19,8 @@ fn a_local_listing_shows_links_as_links_and_names_its_parent() {
     std::fs::write(dir.join("file"), b"abc").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
-    let listing = read_local(&dir).unwrap();
+    assert!(read_local(&dir, 1).is_err());
+    let listing = read_local(&dir, MAX_LOCAL_ENTRIES).unwrap();
     let mut kinds: Vec<_> = listing
         .entries
         .iter()
@@ -35,7 +36,7 @@ fn a_local_listing_shows_links_as_links_and_names_its_parent() {
             .any(|k| k.0 == "sub" && k.1 == EntryKindSpec::Dir)
     );
     assert!(listing.parent.is_some());
-    assert!(read_local(&dir.join("missing")).is_err());
+    assert!(read_local(&dir.join("missing"), MAX_LOCAL_ENTRIES).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

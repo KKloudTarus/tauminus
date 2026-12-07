@@ -1,0 +1,263 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { useEffect, useEffectEvent, useMemo, useState, useSyncExternalStore } from "react";
+import type { AppShell } from "@/app/shell.ts";
+import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
+import { messageOf } from "@/features/hosts/hosts-store.ts";
+import type { FilesClient, HostView } from "@/ipc/index.ts";
+import type { LinkView } from "@/ipc/index.ts";
+import { FilesStore } from "./files-store.ts";
+import { FilePane } from "./SftpPane.tsx";
+import { copySelection, type Location } from "./sftp-copy.ts";
+import { Transfers } from "./TransferQueue.tsx";
+import "./sftp.css";
+
+export type PaneName = "Source" | "Destination";
+function useLocation(
+  client: FilesClient,
+  shell: Pick<AppShell, "unlockVaultThen">,
+  host: string,
+  link: LinkView | undefined,
+) {
+  const store = useMemo(
+    () => new FilesStore(client, host, (retry) => shell.unlockVaultThen(retry)),
+    [client, host, shell],
+  );
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const connected = link?.kind === "connected";
+  useEffect(() => {
+    if (!host) void store.openLocal();
+    else if (connected) void store.open();
+    return () => store.close();
+  }, [store, host, connected]);
+  const which = host ? "remote" : "local";
+  const side = snapshot[which];
+  return {
+    host,
+    store,
+    snapshot,
+    which,
+    side,
+    ready: snapshot.status === "open" && Boolean(side.path),
+    location: { host, session: store.session, path: side.path },
+    connect: () => {
+      void store.open();
+    },
+    connection: !host
+      ? "This computer"
+      : snapshot.status === "open"
+        ? "Connected"
+        : (link?.kind ?? "Not connected"),
+  } as const;
+}
+export type PaneModel = ReturnType<typeof useLocation>;
+
+export function SftpPage({
+  client,
+  shell,
+  target,
+  hosts,
+  links,
+  compact,
+}: {
+  client: FilesClient;
+  shell: Pick<AppShell, "unlockVaultThen">;
+  target: string;
+  hosts: readonly HostView[];
+  links: ReadonlyMap<string, LinkView>;
+  compact: boolean;
+}) {
+  const [sourceHost, setSourceHost] = useState("");
+  const [destinationHost, setDestinationHost] = useState(target);
+  const source = useLocation(client, shell, sourceHost, links.get(sourceHost));
+  const destination = useLocation(client, shell, destinationHost, links.get(destinationHost));
+  const [step, setStep] = useState<PaneName>("Source");
+  const [replace, setReplace] = useState(false);
+  const [groups, setGroups] = useState<
+    { ids: number[]; name: PaneName; store: FilesStore; path: string }[]
+  >([]);
+  const [working, setWorking] = useState(false);
+
+  const perform = async (name: PaneName, run: (to: Location, ids: number[]) => Promise<void>) => {
+    const to = name === "Source" ? source : destination;
+    if (working || !to.ready) return;
+    const current = to.store.currentFolder(to.which);
+    setWorking(true);
+    const ids: number[] = [];
+    to.store.setPaneError(to.which, undefined);
+    try {
+      await run(to.location, ids);
+    } catch (error) {
+      if (current()) to.store.setPaneError(to.which, messageOf(error));
+    } finally {
+      if (ids.length)
+        setGroups((prev) => [...prev, { ids, name, store: to.store, path: to.side.path }]);
+      setWorking(false);
+      if (ids.length && current()) {
+        if (to.host) void to.store.goRemote(to.side.path);
+        else void to.store.goLocal(to.side.path);
+      }
+      void source.store.refreshQueue();
+      void destination.store.refreshQueue();
+    }
+  };
+  const copy = (name: PaneName, names?: readonly string[]) => {
+    const from = name === "Destination" ? source : destination;
+    if (!from.ready) return;
+    const selected = names ? new Set(names) : from.side.selected;
+    const entries = from.side.entries.filter((entry) => selected.has(entry.name));
+    void perform(name, (to, ids) =>
+      copySelection(client, from.location, to, entries, replace, ids),
+    );
+  };
+  const upload = (name: PaneName, paths: readonly string[]) =>
+    !paths.length
+      ? Promise.resolve()
+      : perform(name, async (to, ids) => {
+          for (const path of paths) {
+            const at = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+            if (at < 0) throw new Error("The file picker returned an invalid path.");
+            const parent =
+              at === 0 || (at === 2 && path[1] === ":") ? path.slice(0, at + 1) : path.slice(0, at);
+            // oxlint-disable-next-line no-await-in-loop -- each parent must be read before its child is queued.
+            const listing = await client.localList(parent);
+            const entry = listing.entries.find((item) => item.name === path.slice(at + 1));
+            if (!entry) throw new Error("The selected file is missing.");
+            // oxlint-disable-next-line no-await-in-loop -- retain the user's queue order.
+            await copySelection(
+              client,
+              { host: "", path: listing.path },
+              to,
+              [entry],
+              replace,
+              ids,
+            );
+          }
+        });
+  const drop = useEffectEvent(upload);
+
+  useEffect(() => {
+    void client.onDrop(({ paths, x, y }) => {
+      if (x === null || y === null) return;
+      const pane = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-sftp-pane]")
+        ?.dataset["sftpPane"];
+      if (pane === "Source" || pane === "Destination") void drop(pane, paths);
+    });
+    return () => {
+      void client.onDrop(() => {});
+    };
+  }, [client]);
+  const transferRows = source.snapshot.transfers;
+  const pane = (name: PaneName, model: PaneModel, setHost: (id: string) => void) => {
+    const failure = groups
+      .filter((group) => group.store === model.store && group.path === model.side.path)
+      .flatMap((group) => group.ids)
+      .map((id) => transferRows.find((row) => row.id === id)?.status)
+      .find((status) => status?.kind === "failed");
+    return (
+      <FilePane
+        name={name}
+        model={model}
+        hosts={hosts}
+        links={links}
+        setHost={setHost}
+        client={client}
+        failure={failure?.kind === "failed" ? failure.reason : undefined}
+        onCopy={(names) => copy(name, names)}
+        onPick={async (folder) => {
+          try {
+            const current = model.store.currentFolder(model.which);
+            const paths = await client.pick(folder);
+            if (current() && paths.length) await upload(name, paths);
+          } catch (error) {
+            model.store.setPaneError(model.which, messageOf(error));
+          }
+        }}
+      />
+    );
+  };
+  return (
+    <div className="sftp-page">
+      {compact && (
+        <div className="sftp-actions">
+          <button type="button" className="btn" onClick={() => setStep("Source")}>
+            Choose source
+          </button>
+          <button type="button" className="btn" onClick={() => setStep("Destination")}>
+            Choose destination
+          </button>
+        </div>
+      )}
+      <div className="sftp-panes">
+        {(!compact || step === "Source") && pane("Source", source, setSourceHost)}
+        <div className="sftp-arrows">
+          <button
+            className="btn"
+            type="button"
+            aria-label="Copy selected to Destination"
+            disabled={!source.ready || !destination.ready || !source.side.selected.size || working}
+            onClick={() => copy("Destination")}
+          >
+            {compact ? "Send" : "→"}
+          </button>
+          {!compact && (
+            <button
+              className="btn"
+              type="button"
+              aria-label="Copy selected to Source"
+              disabled={
+                !source.ready || !destination.ready || !destination.side.selected.size || working
+              }
+              onClick={() => copy("Source")}
+            >
+              ←
+            </button>
+          )}
+        </div>
+        {(!compact || step === "Destination") &&
+          pane("Destination", destination, setDestinationHost)}
+      </div>
+      <label>
+        <input
+          type="checkbox"
+          checked={replace}
+          disabled={!sourceHost && !destinationHost}
+          onChange={(event) => setReplace(event.target.checked)}
+        />{" "}
+        Replace files of the same name
+      </label>
+      {groups
+        .filter(
+          (group) =>
+            group.ids.length > 1 &&
+            group.ids.some((id) => transferRows.some((row) => row.id === id)),
+        )
+        .map((group) => (
+          <div key={group.ids[0]} className="sftp-actions">
+            <span>
+              {group.ids.length} files → {group.path}
+            </span>
+            <button
+              className="btn"
+              type="button"
+              onClick={() => void source.store.cancelGroup(group.ids)}
+            >
+              Cancel group
+            </button>
+          </div>
+        ))}
+      <Transfers transfers={transferRows} store={source.store} />
+      {[source, destination].map(
+        (model) =>
+          model.snapshot.prompt && (
+            <PromptDialog
+              key={model === source ? "source" : "destination"}
+              prompt={model.snapshot.prompt.prompt}
+              onAnswer={model.snapshot.prompt.answer}
+            />
+          ),
+      )}
+    </div>
+  );
+}

@@ -64,7 +64,7 @@ function listing(nodes: Tree, path: string): Listing {
 
 declare global {
   interface Window {
-    tauminusTestDrop?: (paths: string[]) => void;
+    tauminusTestDrop?: (paths: string[], x?: number, y?: number) => void;
   }
 }
 
@@ -147,7 +147,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
   let drop: ((files: DroppedFiles) => void) | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   if (typeof window !== "undefined") {
-    window.tauminusTestDrop = (paths) => drop?.({ paths, x: 0, y: 0 });
+    window.tauminusTestDrop = (paths, x = 0, y = 0) => drop?.({ paths, x, y });
   }
 
   const kind = (job: Job) => job.view.status.kind;
@@ -223,7 +223,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     into: string,
     overwrite: boolean,
   ): number => {
-    if (!sessions.has(id)) throw new Error("no such file session");
+    if (id !== 0 && !sessions.has(id)) throw new Error("no such file session");
     const source = from.get(path);
     if (!source || source.dir) throw new Error(`${path} is not a file`);
     const name = nameOf(path);
@@ -304,27 +304,27 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     return true;
   };
 
-  const change = (c: ChangeSpec) => {
+  const change = (c: ChangeSpec, nodes = remote) => {
     switch (c.kind) {
       case "mkdir":
-        if (remote.has(c.path)) throw new Error(`${c.path} exists`);
-        remote.set(c.path, DIR);
+        if (nodes.has(c.path)) throw new Error(`${c.path} exists`);
+        nodes.set(c.path, DIR);
         return;
       case "removeFile":
       case "removeDir":
-        if (!remote.delete(c.path)) throw new Error(`no ${c.path}`);
+        if (!nodes.delete(c.path)) throw new Error(`no ${c.path}`);
         return;
       case "rename": {
-        const node = remote.get(c.from);
+        const node = nodes.get(c.from);
         if (!node) throw new Error(`no ${c.from}`);
-        remote.delete(c.from);
-        remote.set(c.to, node);
+        nodes.delete(c.from);
+        nodes.set(c.to, node);
         return;
       }
       case "chmod": {
-        const node = remote.get(c.path);
+        const node = nodes.get(c.path);
         if (!node) throw new Error(`no ${c.path}`);
-        remote.set(c.path, { ...node, mode: c.mode });
+        nodes.set(c.path, { ...node, mode: c.mode });
         return;
       }
     }
@@ -364,6 +364,9 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }
     },
+    localChange: (c) => attempt(() => change(c, local)),
+    pick: (folder) => Promise.resolve([folder ? "/home/me/photos" : "/home/me/notes.txt"]),
+    localCopy: (path, into) => settled(() => start(0, "download", local, path, local, into, false)),
     localHome: () => Promise.resolve("/home/me"),
     download: (id, path, into, overwrite) =>
       settled(() => start(id, "download", remote, path, local, into, overwrite)),

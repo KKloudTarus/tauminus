@@ -496,6 +496,7 @@ export function Root({
         <HostToolsDialog
           shell={shell}
           initialHost={hostTools.host}
+          initialSection={hostTools.section}
           initialEdit={hostTools.edit}
           initialGroup={hostTools.group}
           onClose={() => shell.closeHostTools()}
