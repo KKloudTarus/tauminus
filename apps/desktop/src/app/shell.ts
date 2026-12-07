@@ -248,7 +248,6 @@ interface ShellState {
   /** The Inspector's width, saved per device in `state.db`. */
   inspectorWidth: number;
   capturesOpen: boolean;
-  inspectorRequest: number;
   /** The layout the frame is in; a narrow window shows the rail and the tree as a sheet. */
   frameMode: FrameMode;
   /** Whether the narrow window's tree sheet is open. Never saved. */
@@ -636,7 +635,6 @@ export class AppShell {
       sidebar: legacySidebar(options.storage),
       inspectorWidth: INSPECTOR_WIDTH,
       capturesOpen: false,
-      inspectorRequest: 0,
       frameMode: "wide",
       navSheet: false,
       addingHost: false,
@@ -1051,11 +1049,7 @@ export class AppShell {
 
   openCaptures(): void {
     this.closeStart(false);
-    this.#set({
-      ...this.#state,
-      capturesOpen: true,
-      inspectorRequest: this.#state.inspectorRequest + 1,
-    });
+    this.#set({ ...this.#state, capturesOpen: true });
   }
 
   closeCaptures(): void {

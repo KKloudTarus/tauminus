@@ -77,6 +77,7 @@ test("a capture rule keeps the line, with the secret hidden", async ({ page }) =
   await frame(page).tabs.first().click({ button: "right" });
   await page.getByRole("menuitem", { name: "Captured lines" }).click();
   const panel = page.getByRole("region", { name: "Captured lines" });
+  await expect(panel.getByRole("button", { name: "Close" })).toBeFocused();
   const captured = panel.getByRole("list", { name: "Captured lines" });
   await expect(captured).toContainText("login ok token=");
   await expect(captured).not.toContainText("abc123");
@@ -139,4 +140,50 @@ test("a send rule types nothing at a password prompt", async ({ page }) => {
   await expect(screen(page)).not.toContainText("$ echo");
   const rows = await screen(page).innerText();
   expect(rows.trimEnd().endsWith("[sudo] password for me:")).toBe(true);
+});
+
+test("closing captured lines restores the previous inspector and its draft", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.tauminusSeed = {
+      groups: [],
+      hosts: [],
+      projects: [],
+      folders: [{ host: null, path: "/demo" }],
+    };
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "Add project on This computer" }).click();
+  const project = dialogs(page).named("Add project");
+  await project.getByRole("textbox", { name: "Folder" }).fill("/demo");
+  await project.getByRole("textbox", { name: "Name" }).fill("Draft");
+  await project.getByRole("button", { name: "Add project", exact: true }).click();
+  const inspector = page.getByRole("region", { name: "Project Inspector" });
+  await inspector.getByRole("tab", { name: "Changes" }).click();
+  const message = inspector.getByRole("textbox", { name: /Commit message/ });
+  await message.fill("Keep this commit draft");
+  await palettePage(page).runFromHeader("Captured lines");
+  const close = page
+    .getByRole("region", { name: "Captured lines" })
+    .getByRole("button", { name: "Close" });
+  await expect(close).toBeFocused();
+  await close.press("Enter");
+  await expect(inspector.getByRole("tab", { name: "Changes" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(message).toHaveValue("Keep this commit draft");
+});
+
+test("closing captured lines in a narrow window dismisses its sheet", async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 760 });
+  await frame(page).tabs.first().click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Captured lines" }).click();
+  const sheet = frame(page).inspectorSheet;
+  const close = sheet
+    .getByRole("region", { name: "Captured lines" })
+    .getByRole("button", { name: "Close" });
+  await expect(close).toBeFocused();
+  await close.press("Enter");
+  await expect(sheet).toHaveCount(0);
+  await expect(frame(page).inspectorToggle).toHaveAccessibleName("Show Inspector");
 });

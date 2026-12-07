@@ -92,7 +92,6 @@ export function Root({
     sidebar,
     restorePath,
     inspectorWidth,
-    inspectorRequest,
     capturesOpen,
     addingHost,
     navSheet,
@@ -295,7 +294,6 @@ export function Root({
         }
         sidebarLayout={sidebar}
         onSidebarLayoutChange={(next) => shell.setSidebar(next)}
-        inspectorRequest={inspectorRequest}
         inspectorWidth={inspectorWidth}
         onInspectorWidthChange={(width) => shell.setInspectorWidth(width)}
         treeHeld={addingHost}
@@ -305,14 +303,18 @@ export function Root({
         menu={menu}
         onSearch={() => shell.commands.run("palette.open")}
         onDismiss={() => shell.focusActivePane()}
-        inspector={
+        inspectorOverlay={
           capturesOpen ? (
             <CapturesPanel
               store={shell.captures}
               onCopy={(text) => shell.copyText(text)}
               onClose={() => shell.closeCaptures()}
             />
-          ) : inspector ? (
+          ) : undefined
+        }
+        onCloseInspectorOverlay={() => shell.closeCaptures()}
+        inspector={
+          inspector ? (
             <Inspector
               store={inspector}
               project={project}

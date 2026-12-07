@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { memo, useSyncExternalStore } from "react";
+import { memo, useEffect, useRef, useSyncExternalStore } from "react";
 
 import { visibleText } from "@/features/terminal/visible-text.ts";
 
@@ -19,6 +19,10 @@ export function CapturesPanel({
   onCopy: (text: string) => void;
   onClose: () => void;
 }) {
+  const close = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    close.current?.focus();
+  }, []);
   const captures = useSyncExternalStore(store.subscribe, store.getSnapshot);
   return (
     <section aria-label="Captured lines" className="h-full overflow-auto p-3">
@@ -41,7 +45,7 @@ export function CapturesPanel({
           >
             Clear
           </button>
-          <button type="button" className={BUTTON} onClick={onClose}>
+          <button ref={close} type="button" className={BUTTON} onClick={onClose}>
             Close
           </button>
         </div>
