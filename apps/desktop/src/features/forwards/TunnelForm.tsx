@@ -83,6 +83,7 @@ export function TunnelForm({
         Name
         <input
           className="field"
+          disabled={busy}
           value={row.label}
           {...aria("label")}
           onChange={(e) => setRow({ ...row, label: e.target.value })}
@@ -93,6 +94,7 @@ export function TunnelForm({
         Type
         <select
           className="field"
+          disabled={busy}
           value={row.kind}
           onChange={(e) => {
             if (isKind(e.target.value)) setRow({ ...row, kind: e.target.value });
@@ -107,6 +109,7 @@ export function TunnelForm({
         Bind address
         <input
           className="field"
+          disabled={busy}
           value={row.bind}
           {...aria("bind")}
           onChange={(e) => setRow({ ...row, bind: e.target.value })}
@@ -117,6 +120,7 @@ export function TunnelForm({
         Listen port
         <input
           className="field"
+          disabled={busy}
           inputMode="numeric"
           value={row.port}
           {...aria("port")}
@@ -129,6 +133,7 @@ export function TunnelForm({
           Target
           <input
             className="field"
+            disabled={busy}
             value={target}
             {...aria("target")}
             placeholder="localhost:3000"
@@ -139,7 +144,12 @@ export function TunnelForm({
       )}
       <label>
         Project
-        <select className="field" value={project} onChange={(e) => setProject(e.target.value)}>
+        <select
+          className="field"
+          disabled={busy}
+          value={project}
+          onChange={(e) => setProject(e.target.value)}
+        >
           <option value="">No project</option>
           {projects.map((p) => (
             <option key={p.id} value={p.id}>
@@ -151,6 +161,7 @@ export function TunnelForm({
       <label>
         <input
           type="checkbox"
+          disabled={busy}
           checked={row.autoStart}
           onChange={(e) => setRow({ ...row, autoStart: e.target.checked })}
         />{" "}

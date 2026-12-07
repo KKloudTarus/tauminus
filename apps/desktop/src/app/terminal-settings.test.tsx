@@ -309,6 +309,123 @@ describe("Terminal settings in the dialog", () => {
     );
   });
 
+  it("keeps a stopped tunnel's listener status during a delayed Duplicate", async () => {
+    const forwards = fakeForwards((_host, rule) => rule);
+    const { app, web } = await start(async () => {}, { forwards });
+    const original = {
+      id: "relay",
+      label: "relay",
+      kind: "dynamic" as const,
+      port: 1080,
+      bind: "loopback",
+    };
+    await app.hosts.saveHost({ ...hostOf(app, "web"), forwards: [original] });
+    let release!: () => void;
+    const hold = new Promise<void>((done) => {
+      release = done;
+    });
+    vi.spyOn(forwards, "duplicate").mockImplementationOnce(async () => {
+      await hold;
+      const copy = { ...original, id: null, label: "relay copy" };
+      await app.hosts.editForward(web, { kind: "save", rule: copy });
+      return copy;
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const card = tools.getByRole("listitem", { name: "relay", exact: true });
+    await card.getByText("More", { exact: true }).click();
+    await card.getByRole("button", { name: "Duplicate" }).click();
+    try {
+      await expect.element(card.getByRole("button", { name: "Start", exact: true })).toBeDisabled();
+      await expect.element(card.getByText("Stopped", { exact: true })).toBeVisible();
+    } finally {
+      release();
+    }
+    await expect
+      .element(tools.getByRole("listitem", { name: "relay copy", exact: true }))
+      .toBeVisible();
+    expect(app.forwards!.isRunning(web, original.id)).toBe(false);
+  });
+
+  it("keeps the replacement tunnel draft when the previous save finishes", async () => {
+    const { app, hosts, web } = await start(async () => {}, {
+      forwards: fakeForwards((_host, rule) => rule),
+    });
+    const write = hosts.editForward.bind(hosts);
+    let release!: () => void;
+    const held = new Promise<void>((done) => {
+      release = done;
+    });
+    const first = vi.spyOn(hosts, "editForward").mockImplementationOnce(async (...args) => {
+      await held;
+      return write(...args);
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const create = tools.getByRole("button", { name: "New", exact: true });
+    const form = tools.getByRole("form", { name: "New tunnel" });
+    async function fill(name: string, port: string) {
+      await form.getByLabelText("Name", { exact: true }).fill(name);
+      await form.getByLabelText("Target", { exact: true }).fill("localhost:3000");
+      await form.getByLabelText("Listen port").fill(port);
+    }
+    const save = form.getByRole("button", { name: "Save", exact: true });
+    await create.click();
+    await fill("submitted", "1080");
+    await save.click();
+    expect(first).toHaveBeenCalledOnce();
+    try {
+      await form.getByRole("button", { name: "Cancel", exact: true }).click();
+      await tools.getByRole("button", { name: "Discard", exact: true }).click();
+      await create.click();
+      await fill("still editing", "1081");
+    } finally {
+      release();
+    }
+    const rules = () => hostOf(app, "web").forwards.map((rule) => rule.label);
+    await expect.poll(rules).toEqual(["submitted"]);
+    await expect.element(form.getByLabelText("Name", { exact: true })).toHaveValue("still editing");
+    await form.getByRole("button", { name: "Cancel", exact: true }).click();
+    await tools.getByRole("button", { name: "Keep editing" }).click();
+    await save.click();
+    await expect.poll(rules).toEqual(["submitted", "still editing"]);
+    await app.hosts.load();
+    expect(rules()).toEqual(["submitted", "still editing"]);
+  });
+
+  it("holds the submitted tunnel fields while its save is in flight", async () => {
+    const { app, hosts, web } = await start(async () => {}, {
+      forwards: fakeForwards((_host, rule) => rule),
+    });
+    const write = hosts.editForward.bind(hosts);
+    let release!: () => void;
+    const held = new Promise<void>((done) => {
+      release = done;
+    });
+    vi.spyOn(hosts, "editForward").mockImplementationOnce(async (...args) => {
+      await held;
+      return write(...args);
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    await tools.getByRole("button", { name: "New", exact: true }).click();
+    const form = tools.getByRole("form", { name: "New tunnel" });
+    const name = form.getByLabelText("Name", { exact: true });
+    await name.fill("committed");
+    await form.getByLabelText("Target", { exact: true }).fill("localhost:3000");
+    await form.getByLabelText("Listen port").fill("1080");
+    await form.getByRole("button", { name: "Save", exact: true }).click();
+    try {
+      await expect.element(name).toBeDisabled();
+      await expect.element(form.getByRole("button", { name: "Cancel", exact: true })).toBeEnabled();
+    } finally {
+      release();
+    }
+    await expect.element(form).not.toBeInTheDocument();
+    await app.hosts.load();
+    expect(hostOf(app, "web").forwards.map((rule) => rule.label)).toEqual(["committed"]);
+  });
+
   it("keeps two overlapping tunnel card deletions after reloading the host", async () => {
     const { app, hosts, web } = await start(async () => {}, {
       forwards: fakeForwards((_host, rule) => rule),

@@ -55,13 +55,14 @@ function TunnelCard({
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const menu = useRef<HTMLDetailsElement>(null);
-  const pending = busy || store.isStarting(host.id, rule.id) || state?.applying === true;
+  const starting = store.isStarting(host.id, rule.id);
+  const pending = busy || starting || state?.applying === true;
   const active = state?.port != null;
   const error = store.getSnapshot().errors.get(ruleKey(host.id, rule.id));
   const conflict = state?.failure?.kind === "portInUse" ? state.failure : undefined;
   const status = active
     ? "Running"
-    : pending
+    : starting
       ? "Starting"
       : conflict
         ? "Port in use"
@@ -338,7 +339,7 @@ export function TunnelsPage({
           onDirty={() => onDirty(true)}
           save={async (draft) => {
             await shell.hosts.editForward(owner.id, { kind: "save", rule: draft });
-            setEditor(undefined);
+            setEditor((current) => (current === editor ? undefined : current));
           }}
         />
         {prompt}
