@@ -246,8 +246,8 @@ export function HostToolsDialog({
   // The host form edits the target it opened on, and the target changes only
   // through changeTarget, which closes it. When that host leaves the list,
   // deleted, or gone in a list read after a failed delete, the form closes
-  // and the picker works again.
-  if (editing === "edit" && !host) {
+  // and the picker works again. A list still loading holds no host yet.
+  if (editing === "edit" && !host && status === "ready") {
     setEditing(undefined);
     setDirty(false);
   }
@@ -482,8 +482,11 @@ export function HostToolsDialog({
           onDirtyChange={setDirty}
           onCancel={() => leave.current?.(finishEditing)}
           // A list read after a failed delete can drop the host and close
-          // the form; the failure then shows on the Hosts page.
-          onDeleteFailed={setMessage}
+          // the form; the failure then shows on the Hosts page, unless
+          // another host is chosen since.
+          onDeleteFailed={(failure) => {
+            if (selected.current === host.id) setMessage(failure);
+          }}
         />
       ) : (
         <div className="tm-host-tools-layout" data-level={level}>
