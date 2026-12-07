@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent, useMemo, useState, useSyncExternalStore } fr
 import type { AppShell } from "@/app/shell.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { connectionOf } from "@/features/hosts/host-status.ts";
 import type { FilesClient, HostView } from "@/ipc/index.ts";
 import type { LinkView } from "@/ipc/index.ts";
 import { FilesStore } from "./files-store.ts";
@@ -33,7 +34,8 @@ function useLocation(
     [client, host, shell],
   );
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const connected = link?.kind === "connected";
+  const connection = connectionOf(link)?.kind;
+  const connected = connection === "connected";
   useEffect(() => {
     if (!host) void store.openLocal();
     else if (connected) void store.open();
@@ -56,9 +58,9 @@ function useLocation(
       ? "This computer"
       : snapshot.status === "open"
         ? "Connected"
-        : !link || link.kind === "idle"
-          ? "Not connected"
-          : link.kind,
+        : connection && !connected
+          ? connection
+          : "Not connected",
   } as const;
 }
 export type PaneModel = ReturnType<typeof useLocation>;

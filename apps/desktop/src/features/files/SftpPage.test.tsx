@@ -490,6 +490,37 @@ it.each(["Permissions", "Rename", "Delete", "New folder"])(
   },
 );
 
+it("opens a pane for a supervised connection and clears the listing after link removal", async () => {
+  const client = fakeFiles();
+  const props = { client, shell, target: "db", hosts, compact: false };
+  const view = await render(
+    <SftpPage
+      {...props}
+      links={
+        new Map([
+          [
+            "db",
+            {
+              kind: "status",
+              connection: { kind: "connected" },
+              runtime: { kind: "notRunning" },
+              freshness: { kind: "live", atMs: 1 },
+              runtimes: [],
+              survivesLogout: "unknown",
+              survivesReboot: "unknown",
+            },
+          ],
+        ])
+      }
+    />,
+  );
+  const pane = view.getByRole("region", { name: "Destination", exact: true });
+  await expect.element(pane.getByRole("grid")).toBeVisible();
+  await view.rerender(<SftpPage {...props} links={new Map()} />);
+  await expect.element(pane.getByText("Not connected", { exact: true })).toBeVisible();
+  await expect.element(pane.getByRole("grid")).not.toBeInTheDocument();
+});
+
 it("invalidates an idle standalone pane on transport closure without a refresh", async () => {
   const client = fakeFiles();
   const original = client.open.bind(client);

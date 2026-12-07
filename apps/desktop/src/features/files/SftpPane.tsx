@@ -3,6 +3,7 @@
 
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { connectionOf } from "@/features/hosts/host-status.ts";
 import type { FilesClient, HostView, EntryView, ChangeSpec } from "@/ipc/index.ts";
 import type { LinkView } from "@/ipc/index.ts";
 import type { PaneName, PaneModel } from "./SftpPage.tsx";
@@ -240,7 +241,7 @@ export function FilePane({
               .filter((h) => h.protocol !== "telnet")
               .map((h) => (
                 <option key={h.id} value={h.id}>
-                  {h.label} ({links.get(h.id)?.kind ?? "not connected"})
+                  {h.label} ({connectionOf(links.get(h.id))?.kind ?? "not connected"})
                 </option>
               ))}
           </select>
