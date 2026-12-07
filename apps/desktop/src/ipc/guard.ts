@@ -31,8 +31,8 @@ export type {
 /**
  * The guard of the guarded hosts (ADR 0045, ADR 0043): what a host has of the
  * guard helper, the install the user asks for, the calls that wait for the
- * user, and the reply to one. The view of approvals and the Install button are
- * built on this and are not part of it.
+ * user, and the reply to one. `features/hosts/GuardHelper.tsx` builds the
+ * Install helper and Update helper actions on it.
  */
 export interface GuardClient {
   /**

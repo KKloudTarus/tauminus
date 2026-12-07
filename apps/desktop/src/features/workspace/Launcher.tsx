@@ -16,6 +16,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { type AppShell, type LaunchPlace, type TabLauncher, sessionHost } from "@/app/shell.ts";
 import { AgentMark, Settings, TerminalMark, WebPage } from "@/design/icons.tsx";
+import { type HelperState, helperAction } from "@/features/hosts/GuardHelper.tsx";
 import { Menu, type MenuEntry, type MenuItem } from "@/design/Menu.tsx";
 import type { InventoryView, LocalShellView } from "@/ipc/index.ts";
 
@@ -47,6 +48,7 @@ export function launcherEntries(
   shells: readonly LocalShellView[],
   actions: LaunchActions,
   agents?: MenuEntry[],
+  guard: MenuEntry[] = [],
 ): MenuEntry[] {
   const why = place.unavailable;
   const runs = (run: () => void) => (why === undefined ? { run } : { reason: why });
@@ -77,10 +79,31 @@ export function launcherEntries(
     ...terminals,
     { heading: "Coding agents" },
     ...(agents ?? [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
+    ...guard,
     { heading: "Preview & settings" },
     { label: "Web preview", icon: <WebPage />, reason: NO_PREVIEW },
     { label: "Host settings", icon: <Settings />, hint: place.host, ...settings },
   ];
+}
+
+/**
+ * What a guarded host's helper adds to the Coding agents group (ADR 0045):
+ * the reason agents are unavailable, and the Install helper or Update helper
+ * row that opens the install. A helper with no install to offer (a noexec
+ * home, a Windows host) gives the reason only. `undefined` while the host is
+ * not guarded or its helper is installed or not read yet: the backend still
+ * refuses a start it cannot guard.
+ */
+export function guardEntries(
+  helper: HelperState | undefined,
+  open: () => void,
+): { reason: string | undefined; rows: MenuItem[] } {
+  if (helper?.state !== "unavailable") return { reason: undefined, rows: [] };
+  const action = helperAction(helper);
+  return {
+    reason: helper.reason,
+    rows: action?.kind === "offer" ? [{ label: action.label, hint: "Guard", run: open }] : [],
+  };
 }
 
 const agentTools = [
@@ -172,6 +195,31 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
       active = false;
     };
   }, [shell, hostId]);
+  // A guarded host's agents wait for its guard helper: its status says why,
+  // and which action installs or updates it.
+  const guarded =
+    hostId !== null &&
+    shell.hosts.getSnapshot().view.hosts.some((host) => host.id === hostId && host.guarded);
+  const [helper, setHelper] = useState<{ host: string; helper: HelperState }>();
+  useEffect(() => {
+    if (!guarded || hostId === null) return undefined;
+    let active = true;
+    void shell
+      .guard()
+      .then((guard) => guard.helperStatus(hostId))
+      .then(
+        (status) => {
+          if (active) setHelper({ host: hostId, helper: status.helper });
+        },
+        () => {},
+      );
+    return () => {
+      active = false;
+    };
+  }, [shell, hostId, guarded]);
+  const guard = guardEntries(guarded && helper?.host === hostId ? helper.helper : undefined, () => {
+    if (hostId !== null) shell.openGuardHelper(hostId);
+  });
   const [shells, setShells] = useState<LocalShellView[]>([]);
   useEffect(() => {
     if (hostId !== null) return undefined;
@@ -315,10 +363,11 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
               (url) => {
                 void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
               },
-              place.unavailable,
+              place.unavailable ?? guard.reason,
               (group) => void launch(group),
             )
           : undefined,
+        guard.rows,
       )}
       focusDisabled
       refocusOnOutside

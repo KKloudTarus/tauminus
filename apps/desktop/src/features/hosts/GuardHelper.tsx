@@ -1,0 +1,398 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The guard helper of a guarded host (ADR 0045): what the host has, and the
+// Install helper and Update helper actions. The install starts only from a
+// click here, in Host tools or in the launcher's reason for an unavailable
+// agent, and runs only after the user confirms the offer the dialog shows
+// (and types the host name when the offer asks for it).
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { Button, Dialog, Field, TextInput } from "@/design/index.ts";
+import {
+  type GuardClient,
+  type GuardHelperStatusView,
+  type GuardInstallResultView,
+  type InstallOfferView,
+  installRequest,
+} from "@/ipc/index.ts";
+
+import { messageOf } from "./hosts-store.ts";
+
+import "./guard-helper.css";
+
+export type HelperState = GuardHelperStatusView["helper"];
+
+/** What the user can do about a helper, and the label of its button. */
+export type HelperAction =
+  | { readonly kind: "offer"; readonly label: string; readonly offer: InstallOfferView }
+  | { readonly kind: "check"; readonly label: string }
+  | null;
+
+/**
+ * The action a helper status offers. No helper gives Install helper, one that
+ * fails its check gives Install helper again, an older one gives Update
+ * helper, each with the offer it confirms. A host whose files could not be
+ * read, or a guard that asks for a retry, gives Check again, which reads the
+ * host once more. A noexec home, a Windows host and the other refusals give
+ * nothing: their reason is all the user can act on. An installed helper gives
+ * nothing. The backend's `action` decides, never the offer alone: a noexec
+ * home keeps an offer and names no action.
+ */
+export function helperAction(helper: HelperState): HelperAction {
+  if (helper.state === "installed") return null;
+  const { action, offer, code } = helper;
+  if (action === "update" && offer) return { kind: "offer", label: "Update helper", offer };
+  if (action === "install" && offer) {
+    const label = code === "check-failed" ? "Install helper again" : "Install helper";
+    return { kind: "offer", label, offer };
+  }
+  if (action === "retry" || code === "unchecked") return { kind: "check", label: "Check again" };
+  return null;
+}
+
+/** A status in one line. */
+export function helperText(helper: HelperState): string {
+  return helper.state === "installed"
+    ? `Version ${helper.version} is installed at ${helper.path}.`
+    : helper.reason;
+}
+
+/** `bytes` as the dialog shows it: MiB and the exact count. */
+export function helperSize(bytes: number): string {
+  return `${(bytes / 1_048_576).toFixed(2)} MiB (${bytes} bytes)`;
+}
+
+type View =
+  | { readonly step: "loading" }
+  | { readonly step: "shown"; readonly helper: HelperState }
+  | { readonly step: "review"; readonly offer: InstallOfferView; readonly reason: string }
+  | { readonly step: "running"; readonly offer: InstallOfferView }
+  | {
+      readonly step: "ended";
+      readonly offer: InstallOfferView;
+      readonly result: GuardInstallResultView;
+      readonly after: HelperState | undefined;
+    }
+  | { readonly step: "failed"; readonly message: string; readonly offer?: InstallOfferView };
+
+/**
+ * The install of the guard helper on one host. It reads the host, shows the
+ * offer (host, account, path, version, size, SHA-256 and the steps) and runs
+ * the install after one click, with the host name typed when the offer asks
+ * for it. After the run it reads the host again: the helper shows as
+ * installed, or the dialog offers Review again with the new offer.
+ */
+export function GuardHelperDialog({
+  client,
+  hostId,
+  label,
+  onClose,
+  onChanged,
+}: {
+  client: () => Promise<GuardClient>;
+  hostId: string;
+  /** The host's name, which a guarded install asks the user to type. */
+  label: string;
+  onClose: () => void;
+  /** An install ran, whatever its outcome: what shows the status reads it again. */
+  onChanged: () => void;
+}) {
+  const [view, setView] = useState<View>({ step: "loading" });
+  const [typed, setTyped] = useState("");
+  const alive = useRef(true);
+  const onChangedRef = useRef(onChanged);
+  useEffect(() => {
+    onChangedRef.current = onChanged;
+  }, [onChanged]);
+
+  // Reads the host and shows what it offers. Its state changes only in the
+  // answer's callbacks, so the first read can run from the mount effect.
+  const fetchStatus = useCallback(() => {
+    client()
+      .then((guard) => guard.helperStatus(hostId))
+      .then(
+        ({ helper }) => {
+          if (!alive.current) return;
+          const action = helperAction(helper);
+          setView(
+            action?.kind === "offer" && helper.state === "unavailable"
+              ? { step: "review", offer: action.offer, reason: helper.reason }
+              : { step: "shown", helper },
+          );
+        },
+        (error: unknown) => {
+          if (alive.current) setView({ step: "failed", message: messageOf(error) });
+        },
+      );
+  }, [client, hostId]);
+  const load = () => {
+    setView({ step: "loading" });
+    setTyped("");
+    fetchStatus();
+  };
+
+  useEffect(() => {
+    alive.current = true;
+    fetchStatus();
+    return () => {
+      alive.current = false;
+    };
+  }, [fetchStatus]);
+
+  const confirm = (offer: InstallOfferView) => {
+    setView({ step: "running", offer });
+    const name = offer.confirmRequired ? typed.trim() : null;
+    void client().then(async (guard) => {
+      let result: GuardInstallResultView;
+      try {
+        result = await guard.installHelper(installRequest(hostId, offer, name));
+      } catch (error) {
+        onChangedRef.current();
+        if (alive.current) {
+          setView({
+            step: "failed",
+            offer,
+            message: `The result is unknown. Check the host again. ${messageOf(error)}`,
+          });
+        }
+        return;
+      }
+      onChangedRef.current();
+      // What the host has now: the installed helper, or the offer to review again.
+      const after = await guard.helperStatus(hostId).then(
+        (status) => status.helper,
+        () => undefined,
+      );
+      if (alive.current) setView({ step: "ended", offer, result, after });
+    });
+  };
+
+  // The title names the offer being reviewed, run or just run, so the dialog
+  // keeps its name while the result shows.
+  const offered = "offer" in view ? view.offer : undefined;
+  const title = offered
+    ? `${offered.update ? "Update" : "Install"} guard helper on ${label}`
+    : `Guard helper on ${label}`;
+  const needsName = view.step === "review" && view.offer.confirmRequired;
+  const matches = !needsName || typed.trim() === label;
+  // What the host offers after a run, or in a status with no offer.
+  const next =
+    view.step === "ended" && view.after
+      ? helperAction(view.after)
+      : view.step === "shown"
+        ? helperAction(view.helper)
+        : null;
+  const again = view.step === "ended" && next?.kind === "offer";
+  const check = view.step === "failed" || next?.kind === "check";
+
+  return (
+    <Dialog
+      title={title}
+      size="md"
+      onClose={onClose}
+      destructive={view.step === "review"}
+      footer={
+        view.step === "review" ? (
+          <>
+            <Button onClick={onClose}>Cancel</Button>
+            <Button
+              variant="primary"
+              disabled={!matches}
+              reason={`Type ${label} to confirm`}
+              onClick={() => confirm(view.offer)}
+            >
+              {view.offer.update ? "Update helper" : "Install helper"}
+            </Button>
+          </>
+        ) : view.step === "running" ? (
+          <>
+            <Button onClick={onClose}>Hide</Button>
+            <Button variant="primary" busy disabled reason="The install is running">
+              {view.offer.update ? "Update helper" : "Install helper"}
+            </Button>
+          </>
+        ) : again || check ? (
+          <>
+            <Button onClick={onClose}>Close</Button>
+            <Button variant="primary" onClick={load}>
+              {again ? "Review again" : "Check again"}
+            </Button>
+          </>
+        ) : (
+          <Button variant="primary" onClick={onClose}>
+            {view.step === "ended" ? "Done" : "Close"}
+          </Button>
+        )
+      }
+    >
+      <div data-testid="guard-helper-dialog">
+        {view.step === "loading" ? <output>Reading the host...</output> : null}
+        {view.step === "failed" ? <p role="alert">{view.message}</p> : null}
+        {view.step === "shown" ? (
+          view.helper.state === "installed" ? (
+            <output>{helperText(view.helper)}</output>
+          ) : (
+            <p role="alert">{helperText(view.helper)}</p>
+          )
+        ) : null}
+        {view.step === "review" ? (
+          <Review
+            offer={view.offer}
+            reason={view.reason}
+            label={label}
+            typed={typed}
+            onTyped={setTyped}
+          />
+        ) : null}
+        {view.step === "running" ? (
+          <output>
+            {view.offer.update ? "Updating" : "Installing"} the guard helper on {label}...
+          </output>
+        ) : null}
+        {view.step === "ended" ? (
+          view.result.installed ? (
+            <output>{view.result.message}</output>
+          ) : (
+            <p role="alert">{view.result.message}</p>
+          )
+        ) : null}
+      </div>
+    </Dialog>
+  );
+}
+
+function Review({
+  offer,
+  reason,
+  label,
+  typed,
+  onTyped,
+}: {
+  offer: InstallOfferView;
+  reason: string;
+  label: string;
+  typed: string;
+  onTyped: (value: string) => void;
+}) {
+  return (
+    <>
+      <p>{reason}</p>
+      <dl className="tm-guard-facts" aria-label="What is installed">
+        <dt>Host</dt>
+        <dd>{label}</dd>
+        <dt>Account</dt>
+        <dd>{offer.account}</dd>
+        <dt>Path</dt>
+        <dd className="tm-guard-mono">{offer.path}</dd>
+        <dt>Version</dt>
+        <dd>{offer.version}</dd>
+        <dt>Size</dt>
+        <dd>{helperSize(offer.size)}</dd>
+        <dt>SHA-256</dt>
+        <dd className="tm-guard-mono">{offer.sha256}</dd>
+      </dl>
+      <p className="mt-3">These steps run over SFTP in this order. No shell command runs.</p>
+      <pre aria-label="Steps" className="tm-guard-steps">
+        {offer.steps.join("\n")}
+      </pre>
+      <p className="mt-3">
+        Nothing is written to the host until you confirm. The upload is read back and checked
+        against this SHA-256 before it is used.
+      </p>
+      {offer.confirmRequired ? (
+        <Field label={`Type ${label} to confirm`}>
+          {(control) => (
+            <TextInput
+              {...control}
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              value={typed}
+              onChange={(event) => onTyped(event.target.value)}
+            />
+          )}
+        </Field>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * The guard helper of a guarded host in Host tools: its state in words and
+ * the action that state offers. Reads the host when it mounts and again after
+ * the dialog closes or an install runs.
+ */
+export function GuardHelperSection({
+  client,
+  hostId,
+  label,
+}: {
+  client: () => Promise<GuardClient>;
+  hostId: string;
+  label: string;
+}) {
+  const [helper, setHelper] = useState<HelperState>();
+  const [failure, setFailure] = useState<string>();
+  const [open, setOpen] = useState(false);
+  const reads = useRef(0);
+  const fetchStatus = useCallback(() => {
+    // Only the newest read is shown: an older answer that arrives late is dropped.
+    const id = ++reads.current;
+    client()
+      .then((guard) => guard.helperStatus(hostId))
+      .then(
+        (status) => {
+          if (id !== reads.current) return;
+          setFailure(undefined);
+          setHelper(status.helper);
+        },
+        (error: unknown) => {
+          if (id === reads.current) setFailure(messageOf(error));
+        },
+      );
+  }, [client, hostId]);
+  useEffect(() => {
+    fetchStatus();
+    return () => {
+      reads.current += 1;
+    };
+  }, [fetchStatus]);
+  const read = fetchStatus;
+  const action = helper ? helperAction(helper) : null;
+  return (
+    <section aria-label="Guard helper">
+      <dl>
+        <dt>Guard helper</dt>
+        <dd>{failure ?? (helper ? helperText(helper) : "Reading the host...")}</dd>
+      </dl>
+      {action ? (
+        <button
+          type="button"
+          className="btn"
+          onClick={() => (action.kind === "offer" ? setOpen(true) : read())}
+        >
+          {action.label}
+        </button>
+      ) : failure !== undefined ? (
+        <button type="button" className="btn" onClick={read}>
+          Check again
+        </button>
+      ) : null}
+      {open ? (
+        <GuardHelperDialog
+          client={client}
+          hostId={hostId}
+          label={label}
+          onChanged={read}
+          onClose={() => {
+            setOpen(false);
+            read();
+          }}
+        />
+      ) : null}
+    </section>
+  );
+}

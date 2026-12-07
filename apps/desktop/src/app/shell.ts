@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { filePagerCommand } from "./file-pager.ts";
-import { agentsClient, type AgentsClient, type AgentStartView } from "@/ipc/index.ts";
+import {
+  agentsClient,
+  type AgentsClient,
+  type AgentStartView,
+  type GuardClient,
+  guardClient,
+} from "@/ipc/index.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
@@ -189,6 +195,8 @@ interface ShellState {
    * form; `group` opens the group form, a group's id or `null` for a new one.
    */
   hostTools?: { host: string | null; edit: boolean; group?: string | null } | undefined;
+  /** The guard helper dialog, on this saved host: Install helper or Update helper. */
+  guardHelper?: string | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   paletteOpen: boolean;
@@ -431,6 +439,8 @@ export class AppShell {
   readonly #recents: RecentsClient | undefined;
   readonly preflight: PreflightClient | undefined;
   readonly agents: () => Promise<AgentsClient>;
+  /** The guard of guarded hosts: the helper's status and its install. */
+  readonly guard: () => Promise<GuardClient>;
   readonly dependencies: HostDependenciesClient | undefined;
   readonly installs: InstallClient | undefined;
   readonly platform: Platform;
@@ -439,6 +449,7 @@ export class AppShell {
 
   constructor(options: {
     agents?: () => Promise<AgentsClient>;
+    guard?: () => Promise<GuardClient>;
     preflight?: PreflightClient | undefined;
     dependencies?: HostDependenciesClient | undefined;
     installs?: InstallClient | undefined;
@@ -493,6 +504,7 @@ export class AppShell {
     this.#recents = options.recents;
     this.preflight = options.preflight;
     this.agents = options.agents ?? agentsClient;
+    this.guard = options.guard ?? guardClient;
     this.dependencies = options.dependencies;
     this.installs = options.installs;
     this.hosts = new HostsStore(options.hosts);
@@ -3670,6 +3682,19 @@ export class AppShell {
 
   closeHostTools(): void {
     this.#set({ ...this.#state, hostTools: undefined });
+  }
+
+  /**
+   * Opens the guard helper dialog on saved host `id`: the launcher's action
+   * for an agent that is unavailable for want of the helper (ADR 0045).
+   */
+  openGuardHelper(id: string): void {
+    if (!this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
+    this.#set({ ...this.#state, guardHelper: id });
+  }
+
+  closeGuardHelper(): void {
+    this.#set({ ...this.#state, guardHelper: undefined });
   }
 
   /** The editor that `addHost` opened closed. */

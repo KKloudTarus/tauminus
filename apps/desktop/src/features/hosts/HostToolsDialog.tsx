@@ -10,6 +10,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
+import { GuardHelperSection } from "./GuardHelper.tsx";
 import { useEditorRun } from "./editor-run.ts";
 import { GroupForm, HostForm } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
@@ -658,6 +659,14 @@ export function HostToolsDialog({
                         client={shell.preflight}
                         host={host?.id ?? null}
                       />
+                      {host?.guarded ? (
+                        <GuardHelperSection
+                          key={host.id}
+                          client={shell.guard}
+                          hostId={host.id}
+                          label={host.label}
+                        />
+                      ) : null}
                       <h4>Projects</h4>
                       <ul>
                         {projects

@@ -14,6 +14,7 @@ import { Layers, Power, Settings, StartScreen, TerminalMark } from "@/design/ico
 import { layerOpen } from "@/design/focus.ts";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
+import { GuardHelperDialog } from "@/features/hosts/GuardHelper.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import { isProd, messageOf } from "@/features/hosts/hosts-store.ts";
@@ -85,6 +86,7 @@ export function Root({
     pickedHost,
     workspaceAction,
     hostTools,
+    guardHelper,
     quitDialogOpen,
     quitTransfers,
     hostLinks,
@@ -499,6 +501,18 @@ export function Root({
           initialEdit={hostTools.edit}
           initialGroup={hostTools.group}
           onClose={() => shell.closeHostTools()}
+        />
+      )}
+      {guardHelper && (
+        <GuardHelperDialog
+          key={guardHelper}
+          client={shell.guard}
+          hostId={guardHelper}
+          label={
+            shell.hosts.getSnapshot().view.hosts.find((h) => h.id === guardHelper)?.label ?? ""
+          }
+          onChanged={() => {}}
+          onClose={() => shell.closeGuardHelper()}
         />
       )}
       {workspaceAction && (

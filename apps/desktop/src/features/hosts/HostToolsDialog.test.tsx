@@ -8,7 +8,8 @@ import { type Locator, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
-import { fakeSessionsOver } from "@/ipc/fake.ts";
+import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
+import { FakeGuard, VERSION } from "@/ipc/fake-guard.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
@@ -1565,5 +1566,44 @@ describe("Host tools group form", () => {
     await expect.element(field).toHaveAttribute("aria-invalid", "true");
     expect(alert.element().closest("label")?.contains(field.element())).toBe(true);
     expect(groups()).toHaveLength(0);
+  });
+});
+
+describe("Host tools guard helper", () => {
+  it("installs the helper of a guarded host from its page, and shows nothing for an unguarded one", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "prod-web", address: "p.lan", tags: ["prod"] });
+    await client.saveHost({ label: "dev", address: "d.lan", tags: [] });
+    const guard = new FakeGuard();
+    const app = new AppShell({
+      sessions: fakeSessions,
+      hosts: client,
+      vault: fakeVault(),
+      guard: () => Promise.resolve(guard),
+      userAgent: "test",
+      storage: undefined,
+      root: document.documentElement,
+      clipboard: undefined,
+    });
+    shells.push(app);
+    await app.hosts.load();
+    const id = (label: string) =>
+      app.hosts.getSnapshot().view.hosts.find((host) => host.label === label)!.id;
+    const prod = await render(
+      <HostToolsDialog shell={app} initialHost={id("prod-web")} onClose={() => {}} />,
+    );
+    const part = page.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent("not installed");
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = page.getByRole("dialog", { name: "Install guard helper on prod-web" });
+    await dialog.getByRole("button", { name: "Install helper" }).click();
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
+    expect(guard.written).toEqual([id("prod-web")]);
+    await prod.unmount();
+    await render(<HostToolsDialog shell={app} initialHost={id("dev")} onClose={() => {}} />);
+    await expect.element(page.getByRole("dialog", { name: "Host tools" })).toBeVisible();
+    await expect.element(page.getByText("d.lan").first()).toBeInTheDocument();
+    expect(part.elements()).toHaveLength(0);
   });
 });

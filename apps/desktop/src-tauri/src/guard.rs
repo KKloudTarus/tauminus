@@ -432,7 +432,8 @@ impl TryFrom<InstallRequestView> for InstallRequest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GuardInstallResultView {
     installed: bool,
-    /// A fixed id: `installed`, `rejected`, `corrupted`, `noExec`, `checkFailed`,
+    /// A fixed id: `installed`, `rejected`, `left` (the partial file may remain
+    /// at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
     /// `unsafe` or `failed`.
     kind: String,
     message: String,

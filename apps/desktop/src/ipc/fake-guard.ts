@@ -6,7 +6,9 @@
 // the consent is recorded and only an install the user confirmed writes, an
 // install is refused when what the user saw is not what would be installed, an
 // upload whose checksum differs is removed and reported, a Windows host is
-// unavailable with its reason, a call is delivered once to each listener, a
+// unavailable with its reason, a noexec home found by an install is reported
+// by every later status with no action, a helper that fails its check offers
+// the install again, a call is delivered once to each listener, a
 // reply is refused for a call that ended, for another revision or for another
 // run, a policy change withdraws every held call, and a closed channel does
 // too and replays nothing.
@@ -37,6 +39,15 @@ const HOME = "/home/dev";
 /** What a Windows host says: agents are unavailable on a guarded host, and why. */
 export const WINDOWS_REASON =
   "Agents are unavailable on a guarded Windows host: the guard helper has no Windows build.";
+/** What a host whose home folder runs nothing says, as the backend says it. */
+export const NOEXEC_REASON =
+  "Agents are unavailable on this guarded host: its home folder does not allow running programs (noexec). A sudo-free install has nowhere else to go.";
+/** What a helper whose file or version is wrong says. */
+export const CHECK_FAILED_REASON =
+  "The guard helper on this host cannot be used: its file, folders or version are not what this app expects. Install it again.";
+/** What a host whose files could not be read says: nothing is known. */
+export const UNCHECKED_REASON =
+  "The guard helper on this host could not be checked. Tauminus tries again.";
 
 function outcome(
   kind: string,
@@ -61,7 +72,14 @@ export interface FakeConsent {
 
 interface HostState {
   windows: boolean;
+  /** The home folder runs nothing; an install finds it out. */
   noExec: boolean;
+  /** An install found the home noexec: every later status says so. */
+  noExecMarked: boolean;
+  /** A helper is there that fails its check. */
+  checkFailed: boolean;
+  /** The host's files cannot be read now. */
+  unchecked: boolean;
   /** An older version is on the host. */
   older: string | null;
   installed: boolean;
@@ -107,6 +125,9 @@ export class FakeGuard implements GuardClient {
       state = {
         windows: false,
         noExec: false,
+        noExecMarked: false,
+        checkFailed: false,
+        unchecked: false,
         older: null,
         installed: false,
         confirmName: null,
@@ -123,10 +144,16 @@ export class FakeGuard implements GuardClient {
 
   // -- controls of the test --
 
-  /** The host runs Windows, or its home folder does not allow running programs. */
+  /**
+   * The host runs Windows, its home folder does not allow running programs, it
+   * has an older helper or one that fails its check, its files cannot be read,
+   * or it asks for its typed name.
+   */
   setHost(
     hostId: string,
-    patch: Partial<Pick<HostState, "windows" | "noExec" | "older" | "confirmName">>,
+    patch: Partial<
+      Pick<HostState, "windows" | "noExec" | "older" | "confirmName" | "checkFailed" | "unchecked">
+    >,
   ): void {
     Object.assign(this.#host(hostId), patch);
   }
@@ -251,6 +278,27 @@ export class FakeGuard implements GuardClient {
         },
       });
     }
+    const without = (code: string, reason: string): Promise<GuardHelperStatusView> =>
+      Promise.resolve({
+        hostId,
+        broker,
+        helper: { state: "unavailable", code, reason, action: null, offer: null },
+      });
+    // The backend keeps the offer of a noexec home and names no action for it.
+    if (state.noExecMarked) {
+      return Promise.resolve({
+        hostId,
+        broker,
+        helper: {
+          state: "unavailable",
+          code: "no-exec",
+          reason: NOEXEC_REASON,
+          action: null,
+          offer: this.#offer(state),
+        },
+      });
+    }
+    if (state.unchecked) return without("unchecked", UNCHECKED_REASON);
     if (state.installed) {
       return Promise.resolve({
         hostId,
@@ -259,6 +307,19 @@ export class FakeGuard implements GuardClient {
           state: "installed",
           version: VERSION,
           path: `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus-guard`,
+        },
+      });
+    }
+    if (state.checkFailed) {
+      return Promise.resolve({
+        hostId,
+        broker,
+        helper: {
+          state: "unavailable",
+          code: "check-failed",
+          reason: CHECK_FAILED_REASON,
+          action: "install",
+          offer: this.#offer(state),
         },
       });
     }
@@ -307,13 +368,13 @@ export class FakeGuard implements GuardClient {
       );
     }
     if (state.noExec) {
-      return outcome(
-        "noExec",
-        "Agents are unavailable on this guarded host: its home folder does not allow running programs (noexec). A sudo-free install has nowhere else to go.",
-      );
+      state.noExecMarked = true;
+      return outcome("noExec", NOEXEC_REASON);
     }
     this.written.push(request.hostId);
     state.installed = true;
+    state.checkFailed = false;
+    state.older = null;
     return outcome("installed", `Guard helper ${VERSION} is installed.`, true);
   }
 

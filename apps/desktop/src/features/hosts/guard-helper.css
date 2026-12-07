@@ -1,0 +1,37 @@
+/* SPDX-FileCopyrightText: 2026 Tauminus contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+/* The guard helper dialog: the host, the account, the path and the file. */
+.tm-guard-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--tm-space-1) var(--tm-space-4);
+  margin: 0;
+}
+
+.tm-guard-facts dt {
+  color: var(--tm-text2);
+}
+
+.tm-guard-facts dd {
+  margin: 0;
+}
+
+.tm-guard-mono {
+  font-family: var(--tm-font-mono);
+  font-size: var(--tm-fs-xs);
+  overflow-wrap: anywhere;
+}
+
+.tm-guard-steps {
+  max-height: 12rem;
+  overflow: auto;
+  border: 1px solid var(--tm-line);
+  border-radius: var(--tm-radius);
+  background: var(--color-terminal);
+  padding: var(--tm-space-2);
+  font-family: var(--tm-font-mono);
+  font-size: var(--tm-fs-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

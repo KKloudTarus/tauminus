@@ -1833,7 +1833,8 @@ export type GuardHelperStatusView = {
 export type GuardInstallResultView = {
 	installed: boolean,
 	/**
-	 *  A fixed id: `installed`, `rejected`, `corrupted`, `noExec`, `checkFailed`,
+	 *  A fixed id: `installed`, `rejected`, `left` (the partial file may remain
+	 *  at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
 	 *  `unsafe` or `failed`.
 	 */
 	kind: string,
