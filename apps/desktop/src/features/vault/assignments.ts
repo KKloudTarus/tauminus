@@ -8,7 +8,7 @@ type AssignmentHost = Pick<HostView, "id" | "label" | "group" | "settings" | "pr
 export function indexAssignments(
   hosts: readonly AssignmentHost[],
   groups: readonly GroupView[],
-  connectionIdentity: (host: string) => string | undefined,
+  connectionIdentity: (host: string) => string | null | undefined,
 ) {
   const groupById = new Map(groups.map((group) => [group.id, group]));
   const inherited = new Map<string, string | undefined>();
@@ -31,17 +31,19 @@ export function indexAssignments(
 
   const identityByHost = new Map<string, string>();
   const labelsByIdentity = new Map<string, string[]>();
+  let complete = true;
   for (const host of hosts) {
     if (host.protocol === "telnet") continue;
     const identity =
       host.settings.identity ||
       (host.group && inherited.get(host.group)) ||
       connectionIdentity(host.id);
+    if (identity === null) complete = false;
     if (!identity) continue;
     identityByHost.set(host.id, identity);
     const labels = labelsByIdentity.get(identity);
     if (labels) labels.push(host.label);
     else labelsByIdentity.set(identity, [host.label]);
   }
-  return { identityByHost, labelsByIdentity };
+  return { identityByHost, labelsByIdentity, complete };
 }

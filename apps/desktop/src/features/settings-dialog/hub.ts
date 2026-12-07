@@ -72,8 +72,10 @@ export class SettingsHub {
   readonly #watches = new Set<Watch>();
   /** Told after every change of the App scope, its first read included. */
   readonly #appChanged = new Set<() => void>();
-  #appIdentity: string | undefined;
-  #identityLookup: (host: string) => string | undefined = () => undefined;
+  /** null marks an unread scope; undefined is a successfully read, empty identity. */
+  #appIdentity: string | null | undefined = null;
+  #identityLookup: (host: string) => string | null | undefined = () =>
+    this.client ? null : undefined;
   readonly #identityListeners = new Set<() => void>();
   readonly #connectionWatches = new Set<{
     host: string | null;
@@ -129,6 +131,10 @@ export class SettingsHub {
       this.take(await client.list());
       return true;
     } catch (error) {
+      if (this.#appIdentity !== null) {
+        this.#appIdentity = null;
+        this.#refreshIdentityLookup();
+      }
       console.warn("settings could not be read; using the defaults", error);
       return false;
     }
@@ -141,6 +147,10 @@ export class SettingsHub {
       try {
         this.#takeOverrides(await client.overrides(), startedAt);
       } catch (error) {
+        if (this.#overridesRead) {
+          this.#overridesRead = false;
+          this.#refreshIdentityLookup();
+        }
         console.warn("host overrides could not be read; hosts use the App values", error);
       } finally {
         this.#reading = undefined;
@@ -214,7 +224,12 @@ export class SettingsHub {
       const value = settings.get("connections.identity");
       if (typeof value === "string") byHost.set(host, value);
     }
-    this.#identityLookup = (host) => (byHost.get(host) ?? app) || undefined;
+    const overridesRead = this.#overridesRead;
+    this.#identityLookup = (host) => {
+      if (!overridesRead) return this.client ? null : undefined;
+      const identity = byHost.get(host) ?? app;
+      return identity === "" ? undefined : identity;
+    };
     for (const listener of this.#identityListeners) listener();
   }
 

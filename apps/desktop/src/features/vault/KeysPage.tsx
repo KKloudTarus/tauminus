@@ -285,10 +285,11 @@ function Unlocked({
     shell.settings.subscribeIdentities,
     shell.settings.getIdentityLookup,
   );
-  const assignments = useMemo(
-    () => (hostsReady ? indexAssignments(hosts, groups, connectionIdentity) : undefined),
-    [hostsReady, hosts, groups, connectionIdentity],
-  );
+  const assignments = useMemo(() => {
+    if (!hostsReady) return undefined;
+    const index = indexAssignments(hosts, groups, connectionIdentity);
+    return index.complete ? index : undefined;
+  }, [hostsReady, hosts, groups, connectionIdentity]);
   const identity = identities.find((item) => item.id === selected);
   const { status } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   if (edit)
