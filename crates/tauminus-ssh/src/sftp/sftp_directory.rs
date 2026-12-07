@@ -28,6 +28,12 @@ fn attrs(mode: u32) -> FileAttributes {
     }
 }
 
+fn matches_directory_metadata(actual: &FileAttributes, expected: &FileAttributes) -> bool {
+    actual.is_dir()
+        && actual.permissions.map(|mode| mode & 0o777) == expected.permissions
+        && expected.mtime.is_none_or(|time| actual.mtime == Some(time))
+}
+
 impl Sftp {
     // Each entry is protected by the directory already verified above it.
     async fn protected_sftp_base(&self, base: &str, uid: u32) -> Result<(), SftpError> {
@@ -291,16 +297,10 @@ impl Sftp {
             .await
             .map_err(server_error)?;
         let final_attrs = self.raw.fstat(handle).await.map_err(server_error)?.attrs;
-        let matches = |a: &FileAttributes| {
-            a.is_dir()
-                && a.permissions.map(|m| m & 0o777) == metadata.permissions
-                && metadata.mtime.is_none_or(|time| a.mtime == Some(time))
-        };
-        if !matches(&final_attrs)
-            || !self
-                .copy_lstat(&dir.destination)
-                .await?
-                .is_some_and(|a| matches(&a) && a.uid == final_attrs.uid)
+        if !matches_directory_metadata(&final_attrs, &metadata)
+            || !self.copy_lstat(&dir.destination).await?.is_some_and(|a| {
+                matches_directory_metadata(&a, &metadata) && a.uid == final_attrs.uid
+            })
         {
             return Err(SftpError::Changed);
         }
@@ -342,10 +342,23 @@ impl Sftp {
                 // Some servers allow SETSTAT on directories but reject file
                 // handles for them. Preserve the supported same-parent copy.
                 self.raw
-                    .setstat(&dir.work_path, metadata)
+                    .setstat(&dir.work_path, metadata.clone())
                     .await
                     .map_err(server_error)?;
-                *phase = SftpDirectoryPhase::Publishing;
+                // A server may acknowledge SETSTAT but ignore unsupported fields.
+                // Check the protected staging path while it is still ours. A successful
+                // RENAME then publishes the verified mode and timestamp in one step.
+                let actual = self
+                    .copy_lstat(&dir.work_path)
+                    .await?
+                    .ok_or(SftpError::Changed)?;
+                if !matches_directory_metadata(&actual, &metadata) {
+                    return Err(SftpError::Server(
+                        "The server did not apply the staged directory permissions or timestamp"
+                            .into(),
+                    ));
+                }
+                *phase = SftpDirectoryPhase::PublishingWithoutProof;
                 self.raw
                     .rename(&dir.work_path, &dir.destination)
                     .await
@@ -385,6 +398,9 @@ impl Sftp {
     ) -> Result<(), SftpError> {
         if *phase == SftpDirectoryPhase::Preparing {
             return Err(SftpError::Changed);
+        }
+        if *phase == SftpDirectoryPhase::PublishingWithoutProof {
+            return Err(SftpError::Server("The staged directory metadata was verified, but the server did not confirm its rename. Retry cannot identify the destination. Check it before starting another copy.".into()));
         }
         if self
             .copy_lstat(&remote_join(&dir.destination, marker))

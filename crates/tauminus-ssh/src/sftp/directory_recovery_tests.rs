@@ -14,6 +14,8 @@ enum Cut {
     BeforeMetadata,
     AfterRetirement,
     NoDirectorySetHandle,
+    NoHandleRenameReply,
+    CleanupReply,
 }
 
 async fn frame(input: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
@@ -33,7 +35,7 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> std::io::R
 // two complete SFTP packets. No listener, user account, or external target.
 async fn session(binary: &Path, home: &Path, cut: Cut) -> Sftp {
     let mut command = tokio::process::Command::new(binary);
-    if cut == Cut::NoDirectorySetHandle {
+    if matches!(cut, Cut::NoDirectorySetHandle | Cut::NoHandleRenameReply) {
         command.args(["-P", "fsetstat"]);
     }
     let mut child = command
@@ -64,9 +66,13 @@ async fn session(binary: &Path, home: &Path, cut: Cut) -> Sftp {
             if success && kind == 18 {
                 // RENAME
                 renamed = true;
-                if cut == Cut::RenameReply {
+                if matches!(cut, Cut::RenameReply | Cut::NoHandleRenameReply) {
                     break;
                 }
+            }
+            // REMOVE only retires the private holder's seal, after metadata confirmation.
+            if success && kind == 13 && cut == Cut::CleanupReply {
+                break;
             }
             if success && kind == 15 && cut == Cut::AfterRetirement {
                 break;
@@ -237,4 +243,79 @@ async fn retirement_without_a_final_metadata_ack_retains_the_error() {
         "{error}"
     );
     assert_eq!(std::fs::metadata(dest).unwrap().mode() & 0o777, 0o700);
+}
+
+#[tokio::test]
+async fn lost_fallback_rename_preserves_verified_metadata_and_keeps_the_uncertain_row_failed() {
+    let Some(bin) = binary() else { return };
+    let f = Fixture::new();
+    let dest = f.home.join("copied");
+    let cut = session(&bin, &f.home, Cut::NoHandleRenameReply).await;
+    let stage = cut
+        .prepare_sftp_directory(dest.to_str().unwrap(), 0o555, Some(1_700_000_000))
+        .await
+        .unwrap();
+    std::fs::write(Path::new(&stage.work_path).join("child"), b"contents").unwrap();
+    assert!(cut.publish_sftp_directory(&stage).await.is_err());
+    let attrs = std::fs::metadata(&dest).unwrap();
+    assert_eq!(
+        (attrs.mode() & 0o777, attrs.mtime()),
+        (0o555, 1_700_000_000)
+    );
+    assert_eq!(std::fs::read(dest.join("child")).unwrap(), b"contents");
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+    let error = session(&bin, &f.home, Cut::NoDirectorySetHandle)
+        .await
+        .publish_sftp_directory(&stage)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("did not confirm its rename"),
+        "{error}"
+    );
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn a_confirmed_child_resumes_private_cleanup_before_its_parent_publishes() {
+    let Some(bin) = binary() else { return };
+    let f = Fixture::new();
+    let dest = f.shared.join("copied");
+    let first = session(&bin, &f.home, Cut::None).await;
+    let outer = first
+        .prepare_sftp_directory(dest.to_str().unwrap(), 0o555, Some(1_700_000_000))
+        .await
+        .unwrap();
+    let inner = first
+        .prepare_sftp_directory(
+            &remote_join(&outer.work_path, "nested"),
+            0o555,
+            Some(1_600_000_000),
+        )
+        .await
+        .unwrap();
+    std::fs::write(Path::new(&inner.work_path).join("data"), b"complete child").unwrap();
+    assert!(
+        session(&bin, &f.home, Cut::CleanupReply)
+            .await
+            .publish_sftp_directory(&inner)
+            .await
+            .is_err()
+    );
+    assert!(!dest.exists());
+    let retry = session(&bin, &f.home, Cut::None).await;
+    retry.publish_sftp_directory(&inner).await.unwrap();
+    retry.publish_sftp_directory(&outer).await.unwrap();
+    for (path, mtime) in [
+        (&dest, 1_700_000_000),
+        (&dest.join("nested"), 1_600_000_000),
+    ] {
+        let stat = std::fs::metadata(path).unwrap();
+        assert_eq!((stat.mode() & 0o777, stat.mtime()), (0o555, mtime));
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 1);
+    }
+    assert_eq!(
+        std::fs::read(dest.join("nested/data")).unwrap(),
+        b"complete child"
+    );
 }

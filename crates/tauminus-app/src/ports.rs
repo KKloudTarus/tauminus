@@ -2022,6 +2022,8 @@ impl fmt::Debug for SftpDirectoryProof {
 pub enum SftpDirectoryPhase {
     Preparing,
     Publishing,
+    /// The staged metadata was verified. This server cannot identify a marker-free rename after its reply is lost.
+    PublishingWithoutProof,
     RetiringProof,
     MetadataApplied,
     Complete,
