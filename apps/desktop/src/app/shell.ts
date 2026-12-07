@@ -204,7 +204,7 @@ interface ShellState {
         host: string | null;
         edit: boolean;
         group?: string | null;
-        section?: "SFTP" | "Tunnels";
+        section?: "SFTP" | "Keys & vaults" | "Tunnels";
         tunnelProject?: string;
       }
     | undefined;
@@ -641,9 +641,6 @@ export class AppShell {
     this.legacy = new LegacyBridge(() => this.focusActivePane());
     this.legacy.whenClosed("sync", () => {
       this.#afterReview = undefined;
-    });
-    this.legacy.whenClosed("vault", () => {
-      this.#afterUnlock = undefined;
     });
     // Loaded at start and kept current by each change; a failed load retries.
     this.legacy.whenOpened("snippets", () => {
@@ -3001,15 +2998,15 @@ export class AppShell {
   unlockVaultThen(retry: () => void): void {
     void this.vault.retryOrAsk(retry, () => {
       this.#afterUnlock = retry;
-      this.legacy.open("vault");
+      this.openVault();
     });
   }
 
-  /** The vault dialog unlocked the vault: run what waited for it. */
+  /** Run the action that was waiting for the vault to unlock. */
   vaultUnlocked(): void {
     const retry = this.#afterUnlock;
     if (!retry) return;
-    this.legacy.close("vault");
+    this.closeHostTools();
     retry();
   }
 
@@ -3873,8 +3870,26 @@ export class AppShell {
     this.#set({ ...this.#state, hostTools: { host, edit: false, group: id } });
   }
 
+  openVault(): void {
+    this.settings.controller.close();
+    this.#set({
+      ...this.#state,
+      hostTools: {
+        host: this.#state.hostTools?.host ?? null,
+        edit: false,
+        section: "Keys & vaults",
+      },
+    });
+  }
+
   closeHostTools(): void {
+    this.#afterUnlock = undefined;
+    const openedVault = this.#state.hostTools?.section === "Keys & vaults";
     this.#set({ ...this.#state, hostTools: undefined });
+    if (openedVault)
+      requestAnimationFrame(() => {
+        if (!this.legacy.anyOpen() && !this.#state.hostTools) this.focusActivePane();
+      });
   }
 
   /** The editor that `addHost` opened closed. */

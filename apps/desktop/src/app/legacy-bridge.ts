@@ -8,7 +8,6 @@ import type { SnippetView } from "@/ipc/index.ts";
 
 /** The old dialogs that open by a flag. The two snippet forms carry data, so they have their own fields. */
 export type LegacyDialog =
-  | "vault"
   | "sync"
   | "history"
   | "forwards"
