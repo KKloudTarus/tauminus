@@ -309,6 +309,79 @@ describe("Terminal settings in the dialog", () => {
     );
   });
 
+  it("keeps two overlapping tunnel card deletions after reloading the host", async () => {
+    const { app, hosts, web } = await start(async () => {}, {
+      forwards: fakeForwards((_host, rule) => rule),
+    });
+    const host = hostOf(app, "web");
+    await app.hosts.saveHost({
+      ...host,
+      forwards: ["one", "two", "keep"].map((id) => ({
+        id,
+        label: id,
+        kind: "dynamic",
+        port: 1080,
+        bind: "loopback",
+      })),
+    });
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const mutate = hosts.editForward.bind(hosts);
+    const writing = vi.spyOn(hosts, "editForward").mockImplementation(async (...args) => {
+      await hold;
+      return mutate(...args);
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const remove = async (name: string) => {
+      const card = tools.getByRole("listitem", { name, exact: true });
+      await card.getByText("More", { exact: true }).click();
+      await card.getByRole("button", { name: "Delete", exact: true }).click();
+      await card.getByRole("button", { name: "Confirm delete" }).click();
+    };
+    try {
+      await remove("one");
+      await remove("two");
+      expect(writing).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+    }
+    await expect
+      .element(tools.getByRole("listitem", { name: "two", exact: true }))
+      .not.toBeInTheDocument();
+    await app.hosts.load();
+    expect(hostOf(app, "web").forwards.map((rule) => rule.id)).toEqual(["keep"]);
+  });
+
+  it("keeps a delayed SSH question visible while creating another tunnel", async () => {
+    const forwards = fakeForwards((_host, rule) => rule);
+    let ready!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    vi.spyOn(forwards, "start").mockImplementation(async (_host, _rule, ask) => {
+      await delayed;
+      await ask({ kind: "password", endpoint: "web.test" });
+      return 4310;
+    });
+    const { app, web } = await start(async () => {}, { forwards });
+    await app.hosts.saveHost({
+      ...hostOf(app, "web"),
+      forwards: [{ id: "socks", label: "socks", kind: "dynamic", port: 1080, bind: "loopback" }],
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    await tools.getByRole("button", { name: "Start", exact: true }).click();
+    await tools.getByRole("button", { name: "New", exact: true }).click();
+    ready();
+    await expect.element(page.getByText("web.test", { exact: false }).last()).toBeVisible();
+    const password = page.getByLabelText("Password", { exact: true });
+    await expect.element(password).toBeVisible();
+    await expect.element(tools.getByRole("form", { name: "New tunnel" })).toBeInTheDocument();
+  });
+
   it("selects the existing preview and counts only the stopped tunnel's tabs", async () => {
     const forwards = fakeForwards((_host, rule) => rule);
     const { app, web, db } = await start(async () => {}, { forwards });

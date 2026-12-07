@@ -45,11 +45,18 @@ test("creates and edits tunnel cards in Host tools, and reports a stopped servic
   await expect(page.getByRole("dialog")).toHaveCount(1);
   const edit = tools.getByRole("form", { name: "Edit tunnel" });
   await edit.getByLabel("Type").selectOption("remote");
-  await edit.getByLabel("Bind address").fill("any");
   await edit.getByRole("button", { name: "Save" }).click();
   await expect(card.getByText(/Saved changes are waiting/)).toBeVisible();
   await card.getByRole("button", { name: "Apply" }).click();
   await expect(card).toContainText("dev-box:4310 → localhost:3000");
+  const copyUrl = card.getByRole("button", { name: "Copy URL" });
+  await expect(copyUrl).toBeDisabled();
+  await expect(copyUrl).toHaveAttribute("title", /SSH host/);
+  await card.getByText("More", { exact: true }).click();
+  await card.getByRole("button", { name: "Edit", exact: true }).click();
+  await edit.getByLabel("Bind address").fill("any");
+  await edit.getByRole("button", { name: "Save" }).click();
+  await card.getByRole("button", { name: "Apply" }).click();
   await expect(card).toContainText("Open to the network");
   await card.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(card).toContainText("No preview tabs");
@@ -87,4 +94,23 @@ test("a busy SOCKS listener can use the suggested port, then duplicate and remov
   await tools.getByRole("button", { name: "Close", exact: true }).click();
   await palette(page).run("Stop forward: busy");
   await expect(tools.getByRole("listitem", { name: "busy", exact: true })).toContainText("Stopped");
+});
+test("compact Back keeps or discards the tunnel draft only after an explicit choice", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 560, height: 780 });
+  const tools = await tunnels(page);
+  await tools.getByLabel("Target host").selectOption({ label: "dev-box" });
+  await tools.getByRole("button", { name: "New", exact: true }).click();
+  const name = tools.getByRole("form", { name: "New tunnel" }).getByLabel("Name");
+  await name.fill("unfinished");
+  const back = tools.getByRole("button", { name: "Back to sections" });
+  await back.click();
+  await tools.getByRole("button", { name: "Keep editing" }).click();
+  await expect(name).toHaveValue("unfinished");
+  await back.click();
+  await tools.getByRole("button", { name: "Discard", exact: true }).click();
+  await tools.getByRole("button", { name: "Tunnels", exact: true }).click();
+  await expect(tools.getByRole("form", { name: "New tunnel" })).toHaveCount(0);
+  await expect(tools.getByRole("button", { name: "New", exact: true })).toBeEnabled();
 });

@@ -529,10 +529,12 @@ export function HostToolsDialog({
               <button
                 className="btn tm-host-tools-back"
                 onClick={() => {
-                  setLevel("sections");
-                  requestAnimationFrame(() =>
-                    nav.current?.querySelector<HTMLElement>('[aria-current="page"]')?.focus(),
-                  );
+                  leave.current?.(() => {
+                    setLevel("sections");
+                    requestAnimationFrame(() =>
+                      nav.current?.querySelector<HTMLElement>('[aria-current="page"]')?.focus(),
+                    );
+                  });
                 }}
                 type="button"
               >

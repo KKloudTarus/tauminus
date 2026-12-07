@@ -31,26 +31,6 @@ function serviceHint(state?: ForwardState): string | undefined {
   return undefined;
 }
 
-/** Take the current host again before writing, preserving other saved rules and host settings. */
-async function updateRules(
-  shell: AppShell,
-  hostId: string,
-  update: (rules: ForwardSpec[]) => ForwardSpec[],
-) {
-  const host = shell.hosts.getSnapshot().view.hosts.find((item) => item.id === hostId);
-  if (!host) throw new Error("Saved host unavailable");
-  await shell.hosts.saveHost({
-    id: host.id,
-    label: host.label,
-    address: host.address,
-    group: host.group,
-    tags: host.tags,
-    protocol: host.protocol,
-    settings: host.settings,
-    forwards: update(host.forwards),
-  });
-}
-
 function TunnelCard({
   shell,
   store,
@@ -105,9 +85,7 @@ function TunnelCard({
     }
   };
   const changePort = async (port: number) => {
-    await updateRules(shell, host.id, (rules) =>
-      rules.map((item) => (item.id === rule.id ? { ...item, port } : item)),
-    );
+    await shell.hosts.editForward(host.id, { kind: "port", id: rule.id, port });
     if (active) await store.apply(host.id, rule.id);
     else await store.start(host.id, rule.id);
   };
@@ -212,6 +190,11 @@ function TunnelCard({
           <button
             className="btn"
             disabled={!url}
+            title={
+              shape.kind === "remote" && !url
+                ? "This listener is on the SSH host. Its address may only be reachable there."
+                : undefined
+            }
             onClick={() => {
               if (url) shell.copyText(url);
             }}
@@ -290,9 +273,7 @@ function TunnelCard({
             className="btn"
             disabled={pending || active}
             onClick={() =>
-              void run(() =>
-                updateRules(shell, host.id, (rules) => rules.filter((item) => item.id !== rule.id)),
-              )
+              void run(() => shell.hosts.editForward(host.id, { kind: "delete", id: rule.id }))
             }
           >
             Confirm delete
@@ -342,25 +323,26 @@ export function TunnelsPage({
     item.forwards.filter(identified).map((rule) => ({ host: item, rule })),
   );
   const reason = !host || host.protocol === "telnet" ? "Pick an SSH host as target" : undefined;
+  const prompt = state.prompt && (
+    <PromptDialog prompt={state.prompt.prompt} onAnswer={state.prompt.answer} />
+  );
   if (editor && owner) {
     const original = editor.rule;
     return (
-      <TunnelForm
-        key={original?.id ?? "new"}
-        rule={original}
-        projects={projects.filter((item) => item.host === owner.id)}
-        cancel={() => leave(() => setEditor(undefined))}
-        onDirty={() => onDirty(true)}
-        save={async (draft) => {
-          await updateRules(shell, owner.id, (rules) => {
-            if (!original) return [...rules, { ...draft, id: crypto.randomUUID() }];
-            if (!rules.some((item) => item.id === original.id))
-              throw new Error("This tunnel was deleted");
-            return rules.map((item) => (item.id === original.id ? draft : item));
-          });
-          setEditor(undefined);
-        }}
-      />
+      <>
+        <TunnelForm
+          key={original?.id ?? "new"}
+          rule={original}
+          projects={projects.filter((item) => item.host === owner.id)}
+          cancel={() => leave(() => setEditor(undefined))}
+          onDirty={() => onDirty(true)}
+          save={async (draft) => {
+            await shell.hosts.editForward(owner.id, { kind: "save", rule: draft });
+            setEditor(undefined);
+          }}
+        />
+        {prompt}
+      </>
     );
   }
   return (
@@ -402,7 +384,7 @@ export function TunnelsPage({
           />
         ))}
       </ul>
-      {state.prompt && <PromptDialog prompt={state.prompt.prompt} onAnswer={state.prompt.answer} />}
+      {prompt}
     </>
   );
 }

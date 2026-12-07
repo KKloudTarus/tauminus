@@ -183,6 +183,8 @@ export const commands = {
 	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
 	/**  Adds a host, or replaces the one with the same id. */
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
+	/**  Applies a tunnel card's change to the latest host under the inventory lock. */
+	hostEditForward: (id: string, edit: ForwardEditSpec) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_edit_forward", { id, edit })),
 	/**  Changes the picker flag without resubmitting connection settings or notes. */
 	hostSetFavourite: (id: string, favourite: boolean) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_favourite", { id, favourite })),
 	/**
@@ -1466,6 +1468,8 @@ export type FolderView = {
  *  backend: it can hold a token.
  */
 export type ForgeView = "github" | "gitlab" | "bitbucket";
+
+export type ForwardEditSpec = { kind: "save"; rule: ForwardSpec } | { kind: "port"; id: string; port: number } | { kind: "delete"; id: string };
 
 /**  Why a rule is not running, or why its last Apply did not take. */
 export type ForwardFailure = {

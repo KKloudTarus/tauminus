@@ -3,6 +3,8 @@
 
 import type { ForwardSpec, ForwardState } from "@/ipc/index.ts";
 
+import { opensToNetwork } from "./rules.ts";
+
 const isLocal = (host: string) => ["localhost", "loopback", "127.0.0.1", "::1"].includes(host);
 const address = (name: string, port: number) =>
   (name.includes(":") ? "[" + name + "]" : name) + ":" + port;
@@ -29,7 +31,9 @@ export function tunnelRoute(rule: ForwardSpec, host: string, state?: ForwardStat
 export function tunnelUrl(rule: ForwardSpec, state?: ForwardState) {
   if (state?.port == null) return undefined;
   const shape = state.running ?? rule;
-  if (shape.kind === "dynamic") return undefined;
+  if (shape.kind === "dynamic" || (shape.kind === "remote" && !opensToNetwork(shape.bind)))
+    return undefined;
+  if (shape.kind === "remote" && ["any", "0.0.0.0", "::"].includes(shape.bind)) return undefined;
   const host = isLocal(shape.bind) || shape.bind === "any" ? "localhost" : shape.bind;
   return "http://" + address(host, state.port);
 }
