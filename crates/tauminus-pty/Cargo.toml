@@ -29,5 +29,8 @@ xattr = "1.6.1"
 tauminus-app = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+filedescriptor = "0.8.3"
+
 [lints]
 workspace = true

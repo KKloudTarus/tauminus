@@ -337,6 +337,69 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use tauminus_app::ports::TestOutcome;
+
+    #[tokio::test]
+    async fn an_idle_conpty_accepts_guarded_input() {
+        let mut handle = NativePtyLauncher
+            .launch(&shell("cmd.exe", &["/D", "/Q"]), TerminalSize::default())
+            .unwrap();
+        let (guard, outcome) = InputDelivery::for_test(false, || true);
+        handle
+            .input
+            .send(TerminalInput::Pending(
+                Box::new(TerminalInput::Text("exit 37\r".into())),
+                guard,
+            ))
+            .await
+            .unwrap();
+        let (_, code) = collect_answering_cursor_queries(&mut handle).await;
+        assert_eq!(code, Some(37));
+        assert_eq!(outcome.recv_timeout(TIMEOUT).unwrap(), TestOutcome::Sent);
+    }
+
+    #[test]
+    fn a_full_windows_input_pipe_never_delivers_a_busy_interrupt_after_drain() {
+        let mut pipe = filedescriptor::Pipe::new().unwrap();
+        portable_pty::win::conpty::set_pipe_nowait(&pipe.write).unwrap();
+        let readiness = PtyReadiness { immediate: true };
+        let (admitted, outcome) = InputDelivery::for_test(false, || true);
+        write_input(&mut pipe.write, b"a", Some(&admitted), &readiness).unwrap();
+        assert_eq!(outcome.recv_timeout(TIMEOUT).unwrap(), TestOutcome::Sent);
+        let mut filled = 0;
+        loop {
+            let n = pipe.write.write(&[b'm'; 1024]).unwrap();
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        while pipe.write.write(b"m").unwrap() == 1 {
+            filled += 1;
+        }
+        assert!(filled > 0);
+        for (byte, interrupt) in [(b'x', false), (3, true)] {
+            let (guard, outcome) = InputDelivery::for_test(interrupt, || true);
+            write_input(&mut pipe.write, &[byte], Some(&guard), &readiness).unwrap();
+            assert_eq!(outcome.recv_timeout(TIMEOUT).unwrap(), TestOutcome::Busy);
+        }
+        let drain = thread::spawn(move || {
+            let mut initial = vec![0; filled + 1];
+            pipe.read.read_exact(&mut initial).unwrap();
+            assert_eq!(initial[0], b'a');
+            assert!(initial[1..].iter().all(|byte| *byte == b'm'));
+            let mut tail = Vec::new();
+            pipe.read.read_to_end(&mut tail).unwrap();
+            tail
+        });
+        write_input(&mut pipe.write, b"tail", Some(&admitted), &readiness).unwrap();
+        let (stale, outcome) = InputDelivery::for_test(false, || false);
+        write_input(&mut pipe.write, b"x", Some(&stale), &readiness).unwrap();
+        assert_eq!(outcome.recv_timeout(TIMEOUT).unwrap(), TestOutcome::Refused);
+        write_input(&mut pipe.write, b"end", None, &readiness).unwrap();
+        drop(pipe.write);
+        assert_eq!(drain.join().unwrap(), b"tailend");
+    }
 
     #[test]
     fn cmd_refuses_a_unc_working_directory_for_explicit_and_default_shells() {

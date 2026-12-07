@@ -100,8 +100,8 @@ impl PtyLauncher for NativePtyLauncher {
         drop(pair.slave);
 
         let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-        let writer = pair.master.take_writer().map_err(io::Error::other)?;
         let readiness = PtyReadiness::new(&*pair.master);
+        let writer = pair.master.take_writer().map_err(io::Error::other)?;
         let read_ready = readiness.clone();
         let master = Arc::new(Mutex::new(pair.master));
         let guard = Arc::new(process::ProcessGuard::default());
@@ -368,29 +368,24 @@ fn write_loop(
     }
 }
 
-/// Unix master, reader and writer share one open file description. Set its
-/// mode once, before either thread starts. Ordinary I/O waits outside the
-/// gate on EAGAIN. A platform without a nonblocking writer refuses guarded
-/// input and keeps its ordinary synchronous terminal I/O.
+/// Configure the input transport before the writer is taken. Unix shares
+/// the open file description with the reader. ConPTY changes only the
+/// input pipe's write end. Ordinary writes wait outside the gate.
 #[derive(Clone, Default)]
 struct PtyReadiness {
     #[cfg(unix)]
-    descriptor: Option<Arc<std::fs::File>>,
+    descriptor: Option<Arc<std::os::fd::OwnedFd>>,
+    #[cfg(windows)]
+    immediate: bool,
 }
 
 impl PtyReadiness {
     #[cfg(unix)]
     fn new(master: &dyn MasterPty) -> Self {
         use nix::fcntl::{FcntlArg, OFlag, fcntl};
-        use std::os::fd::{AsRawFd as _, FromRawFd as _};
-        let descriptor = master.as_raw_fd().and_then(|raw| {
-            let duplicate = fcntl(raw, FcntlArg::F_DUPFD_CLOEXEC(0)).ok()?;
-            // SAFETY: F_DUPFD_CLOEXEC returned a fresh descriptor owned here.
-            #[allow(
-                unsafe_code,
-                reason = "nix 0.28 returns an owned descriptor as a raw fd"
-            )]
-            let file = unsafe { std::fs::File::from_raw_fd(duplicate) };
+        use std::os::fd::AsRawFd as _;
+        let descriptor = master.as_fd().and_then(|borrowed| {
+            let file = borrowed.try_clone_to_owned().ok()?;
             let fd = file.as_raw_fd();
             let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).ok()?);
             fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).ok()?;
@@ -399,7 +394,14 @@ impl PtyReadiness {
         Self { descriptor }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn new(master: &dyn MasterPty) -> Self {
+        Self {
+            immediate: master.set_input_nonblocking().is_ok(),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn new(_: &dyn MasterPty) -> Self {
         Self {}
     }
@@ -409,7 +411,11 @@ impl PtyReadiness {
         {
             self.descriptor.is_some()
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.immediate
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             false
         }
@@ -436,9 +442,20 @@ impl PtyReadiness {
         }
     }
 
-    #[cfg(not(unix))]
-    fn wait(&self, _writing: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    fn wait(&self, writing: bool) -> io::Result<()> {
+        if writing && self.immediate {
+            // A synchronous PIPE_NOWAIT write returns zero when its buffer is full.
+            // Only a manual write or an already admitted tail may wait for room.
+            thread::sleep(Duration::from_millis(4));
+            return Ok(());
+        }
         Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn wait(&self, _writing: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -457,6 +474,8 @@ fn write_input(
         // EAGAIN sends nothing and never registers a write for later.
         match guard.poll_start(
             || match writer.write(bytes) {
+                #[cfg(windows)]
+                Ok(0) if !bytes.is_empty() => Poll::Pending,
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -467,15 +486,20 @@ fn write_input(
                 }
                 sent => Poll::Ready(sent),
             },
-            |result| matches!(result,Ok(n) if *n>0),
+            |result| matches!(result, Ok(n) if *n > 0),
         ) {
             Poll::Ready(Some(Ok(n))) => bytes = &bytes[n..],
             Poll::Ready(Some(Err(e))) => return Err(e),
-            Poll::Pending | Poll::Ready(None) => return Ok(()),
+            Poll::Ready(None) => return Ok(()),
+            // A pending first handoff is refused above. Pending here means
+            // an earlier chunk already started this delivery.
+            Poll::Pending => {}
         }
     }
     while !bytes.is_empty() {
         match writer.write(bytes) {
+            #[cfg(windows)]
+            Ok(0) if readiness.nonblocking() => readiness.wait(true)?,
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => bytes = &bytes[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
