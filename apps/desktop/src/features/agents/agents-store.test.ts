@@ -176,7 +176,7 @@ describe("AgentsStore", () => {
       client.publishHeldPermission(key);
       vi.advanceTimersByTime(1_000);
       expect(reason).toHaveBeenCalledExactlyOnceWith(
-        "No confirmation from the agent within 10 seconds",
+        "Cancel not confirmed: no response from the agent within 10 seconds",
       );
       expect(store.getSnapshot().needsInput).toBe(1);
     } finally {
