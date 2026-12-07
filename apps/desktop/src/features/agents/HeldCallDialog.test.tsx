@@ -22,8 +22,14 @@ afterEach(() => app?.dispose());
 
 async function setup(prod: boolean) {
   const hosts = fakeHosts();
-  await hosts.saveHost({ label: "demo-box", address: "demo.test", tags: [] });
-  const projects = fakeProjects({ home: "/home/me", folders: [] });
+  const saved = await hosts.saveHost({ label: "demo-box", address: "demo.test", tags: [] });
+  const host = saved.hosts.find((h) => h.label === "demo-box")!;
+  const projects = fakeProjects({
+    home: "/home/me",
+    hosts: hosts.ids,
+    folders: [{ host: host.id, path: "/srv/demo" }],
+  });
+  const project = await projects.add({ host: host.id, path: "/srv/demo", name: "Storefront" });
   const agents = new FakeAgents();
   const guard = new FakeGuard();
   app = new AppShell({
@@ -40,7 +46,7 @@ async function setup(prod: boolean) {
     clipboard: undefined,
   });
   await app.hosts.load();
-  const host = app.hosts.getSnapshot().view.hosts.find((h) => h.label === "demo-box")!;
+  await app.projects.load();
   const helper = (await guard.helperStatus(host.id)).helper;
   if (helper.state !== "unavailable" || !helper.offer) throw new Error("missing fixture helper");
   await guard.installHelper(installRequest(host.id, helper.offer));
@@ -51,7 +57,7 @@ async function setup(prod: boolean) {
     hostId: host.id,
     cli: "codex",
     args: [],
-    projectId: null,
+    projectId: project.added.id,
     folder: null,
     executable: null,
   });
@@ -84,6 +90,7 @@ it("adds one permission session, opens its exact command, and denies two calls i
   await expect
     .element(dialog().getByText("Codex asks to run this tool call. It is held until you confirm."))
     .toBeVisible();
+  await expect.element(dialog().getByText("Storefront", { exact: true })).toBeVisible();
   expect(dialog().element().querySelector("pre")?.textContent).toBe(a.command);
   await expect.element(dialog().getByRole("button", { name: "Deny" })).toHaveFocus();
   await dialog().getByRole("button", { name: "Deny" }).click();
@@ -101,6 +108,11 @@ it("requires the complete production host name and forgets it for the next reque
   hold("pwd");
   hold("date");
   await page.getByRole("button", { name: "2 held tool calls" }).click();
+  await page
+    .getByRole("dialog", { name: "Needs input" })
+    .getByRole("button", { name: /Codex.*Permission/ })
+    .first()
+    .click();
   const allow = dialog().getByRole("button", { name: "Allow on demo-box" });
   const field = dialog().getByRole("textbox");
   await field.fill("demo");
@@ -119,6 +131,11 @@ it.each([
   const { guard, host, hold, alerts } = await setup(false);
   hold("pwd");
   await page.getByRole("button", { name: "1 held tool call" }).click();
+  await page
+    .getByRole("dialog", { name: "Needs input" })
+    .getByRole("button", { name: /Codex.*Permission/ })
+    .first()
+    .click();
   await expect.element(dialog()).toBeVisible();
   guard[method](host.id);
   await expect.element(dialog()).not.toBeInTheDocument();
@@ -133,6 +150,11 @@ it("occupies the full phone viewport and keeps Deny reachable", async () => {
     const { hold } = await setup(true);
     hold("printf 'phone'");
     await page.getByRole("button", { name: "1 held tool call" }).click();
+    await page
+      .getByRole("dialog", { name: "Needs input" })
+      .getByRole("button", { name: /Codex.*Permission/ })
+      .first()
+      .click();
     await expect.element(dialog()).toBeVisible();
     await expect
       .poll(() => dialog().element().getBoundingClientRect().width)

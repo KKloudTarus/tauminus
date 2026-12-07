@@ -23,6 +23,7 @@ export class HeldCalls {
   #stop?: (() => void) | undefined;
   #retry?: ReturnType<typeof setTimeout> | undefined;
   #generation = 0;
+  #replaying = new Set<string>();
   #client: GuardClient | undefined;
 
   readonly client: () => Promise<GuardClient>;
@@ -68,7 +69,9 @@ export class HeldCalls {
     const current = () => generation === this.#generation;
     const retry = () => {
       if (!current()) return;
+      const replaying = new Set(this.#pending.size ? this.#pending.keys() : this.#replaying);
       this.dispose();
+      this.#replaying = replaying;
       this.#retry = setTimeout(() => this.start(), 1000);
     };
     void this.client()
@@ -76,7 +79,11 @@ export class HeldCalls {
         if (!current()) return;
         this.#client = client;
         const stop = await client.approvals((event) => {
-          if (!current() || event.kind === "alive") return;
+          if (!current()) return;
+          if (event.kind === "alive") {
+            this.#replaying.clear();
+            return;
+          }
           if (event.kind === "closed") {
             retry();
             return;
@@ -85,7 +92,7 @@ export class HeldCalls {
             const key = approvalId(event.approval);
             if (this.#pending.has(key)) return;
             this.#pending.set(key, event.approval);
-            this.requested(event.approval);
+            if (!this.#replaying.delete(key)) this.requested(event.approval);
           } else {
             const key = approvalId(event);
             if (!this.#pending.delete(key)) return;
@@ -116,6 +123,7 @@ export class HeldCalls {
     this.#retry = undefined;
     this.#client = undefined;
     this.#active = undefined;
+    this.#replaying.clear();
     this.#pending.clear();
     this.#publish();
   }

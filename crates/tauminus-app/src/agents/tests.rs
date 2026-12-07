@@ -296,6 +296,9 @@ async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merg
     assert_ne!(first, second);
     assert_eq!(world.agents.rows().len(), 2);
 
+    assert_eq!(row(&world.agents, &first).agent, Some(token(1)));
+    assert_eq!(row(&world.agents, &second).agent, Some(token(2)));
+
     // Evidence of one launch changes its own record only.
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
     assert_eq!(

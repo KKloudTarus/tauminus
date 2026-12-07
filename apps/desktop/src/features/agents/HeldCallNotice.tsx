@@ -5,6 +5,7 @@ import { useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { approvalId } from "@/ipc/guard.ts";
 import { cliName } from "./agents-list.ts";
+import { HeldCallButton } from "./HeldCallButton.tsx";
 import { HeldCallDialog } from "./HeldCallDialog.tsx";
 
 const noSubscribe = () => () => {};
@@ -17,29 +18,34 @@ export function HeldCallNotice({ shell }: { shell: AppShell }) {
   );
   const call = shell.heldCalls.active();
   if (!calls.length) return null;
-  const row =
-    call &&
-    agents?.rows.find((item) => item.key.hostId === call.hostId && item.agent === call.agent);
-  const host = hosts.view.hosts.find((h) => h.id === call?.hostId);
-  const project = projects.projects.find((p) => p.id === row?.projectId && p.host === call?.hostId);
+  const items = calls.map((item) => {
+    const row = agents?.rows.find(
+      (agent) => agent.key.hostId === item.hostId && agent.agent === item.agent,
+    );
+    const host = hosts.view.hosts.find((saved) => saved.id === item.hostId);
+    const project = projects.projects.find(
+      (p) => p.id === row?.projectId && p.host === item.hostId,
+    );
+    return {
+      call: item,
+      name: row ? cliName(row.cli) : item.agent,
+      host: host?.label ?? item.hostId,
+      hostName: host?.label,
+      project: project?.name,
+    };
+  });
+  const active = items.find((item) => item.call === call);
   return (
     <>
-      <button
-        type="button"
-        aria-haspopup="dialog"
-        className="text-status-attention hover:underline"
-        onClick={() => shell.heldCalls.open()}
-      >
-        {calls.length} held tool {calls.length === 1 ? "call" : "calls"}
-      </button>
-      {call && (
+      <HeldCallButton items={items} open={(item) => shell.heldCalls.open(item)} />
+      {call && active && (
         <HeldCallDialog
           key={approvalId(call)}
           call={call}
           count={calls.length}
-          agentName={row ? cliName(row.cli) : call.agent}
-          hostName={host?.label}
-          project={project?.name}
+          agentName={active.name}
+          hostName={active.hostName}
+          project={active.project}
           onClose={() => shell.heldCalls.close()}
           onReply={(decision, typed) => shell.heldCalls.answer(call, decision, typed)}
         />
