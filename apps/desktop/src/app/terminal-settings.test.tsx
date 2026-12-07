@@ -334,10 +334,12 @@ describe("Terminal settings in the dialog", () => {
     expect(await running()).toBe("transferring");
     await app.forwards!.start(web, "db-tunnel");
     expect(app.forwards!.isRunning(web, "db-tunnel")).toBe(true);
-    // The agent runs on a host the fake session reaches.
+    // The managed agent uses tmux on a host the fake session reaches.
     await app.hosts.saveHost({ label: "build", address: "reconnect.test", tags: [] });
-    await fakePreflight().run(hostOf(app, "build").id);
-    app.connectHost(hostOf(app, "build"));
+    const build = hostOf(app, "build");
+    await app.settings.client!.override(build.id, "agents.defaultRuntime", "tmux");
+    await fakePreflight().run(build.id);
+    app.connectHost(build);
     await page.getByLabelText("New tab", { exact: true }).click();
     await page.getByRole("menuitem", { name: "Codex", exact: true }).click();
     const agentPane = () => terminals(app).find((t) => t.controller.spec.kind === "runtime");
