@@ -197,7 +197,19 @@ export class FilesStore {
       this.#state[side].path === path;
   }
 
+  /** The transfer's target stays valid across refreshes of the same folder. */
+  transferFolder(side: "local" | "remote"): () => boolean {
+    const opened = this.#openVersion;
+    const path = this.#state[side].path;
+    return () =>
+      this.#state.status === "open" &&
+      opened === this.#openVersion &&
+      path === this.#state[side].path &&
+      (!this.#state[side].loading || path === this.#loadTarget[side]);
+  }
+
   readonly #loadVersion = { local: 0, remote: 0 };
+  readonly #loadTarget = { local: "", remote: "" };
 
   /** Signs in (asking what it must) and shows both home folders. */
   #openVersion = 0;
@@ -365,6 +377,19 @@ export class FilesStore {
     );
   }
 
+  async resolve(
+    transfer: number,
+    revision: number,
+    choice: Parameters<FilesClient["resolve"]>[2],
+  ): Promise<TransferView | undefined> {
+    await this.#act(() =>
+      this.#client.resolve(transfer, revision, choice, (prompt, withdrawn) =>
+        this.#ask(prompt, withdrawn),
+      ),
+    );
+    return this.#state.transfers.find((row) => row.id === transfer);
+  }
+
   /** Removes the finished rows. Files that were transferred stay. */
   async clearHistory(): Promise<void> {
     await this.#client.clearHistory();
@@ -424,6 +449,7 @@ export class FilesStore {
   ): Promise<void> {
     if (this.#state.status === "closed") return;
     const version = ++this.#loadVersion[side];
+    this.#loadTarget[side] = path;
     this.#setSide(side, { loading: true, error: undefined });
     try {
       const listing = await list(path);
@@ -541,7 +567,7 @@ export class FilesStore {
     // one is too, and a late snapshot of an older one is not.
     const fresh = rows.filter(
       (t) =>
-        ["completed", "failed", "cancelled"].includes(t.status.kind) &&
+        ["completed", "failed", "cancelled", "skipped"].includes(t.status.kind) &&
         !t.cleaning &&
         t.revision > (this.#acked.get(t.id) ?? -1),
     );

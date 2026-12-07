@@ -11,16 +11,18 @@ import type { LinkView } from "@/ipc/index.ts";
 import { FilesStore } from "./files-store.ts";
 import { FilePane } from "./SftpPane.tsx";
 import {
-  copyRoots,
-  copySelection,
+  copyWithConflicts,
   copyRegistry,
   restartGroup,
   type CopyRoot,
   type CopySource,
   type CopyGroup,
+  type ConflictChoice,
+  type CopyConflict,
   type Location,
 } from "./sftp-copy.ts";
 import { Transfers } from "./TransferQueue.tsx";
+import { TransferConflicts } from "./TransferConflicts.tsx";
 import "./sftp.css";
 
 export type PaneName = "Source" | "Destination";
@@ -86,7 +88,64 @@ export function SftpPage({
   const source = useLocation(client, shell, sourceHost, links.get(sourceHost));
   const destination = useLocation(client, shell, destinationHost, links.get(destinationHost));
   const [step, setStep] = useState<PaneName>("Source");
-  const [replace, setReplace] = useState(false);
+  const [pending, setPending] = useState<{
+    conflicts: readonly CopyConflict[];
+    host: string;
+    path: string;
+    resolve: (choices?: ReadonlyMap<number, ConflictChoice>) => void;
+  }>();
+  const [notice, setNotice] = useState("");
+  useEffect(() => () => pending?.resolve(), [pending]);
+  const finishConflicts = (choices?: ReadonlyMap<number, ConflictChoice>) => {
+    pending?.resolve(choices);
+    setPending(undefined);
+    if (!choices) setNotice("Transfer cancelled. No files were copied.");
+  };
+  const prepareCopy = (
+    roots: readonly CopySource[],
+    to: Location,
+    ids: number[],
+    created: () => void,
+    current: () => boolean,
+    subscribe: FilesStore["subscribe"],
+    recordRoots: (roots: CopyRoot[]) => void,
+  ) =>
+    copyWithConflicts(
+      client,
+      roots,
+      to,
+      async (conflicts) => {
+        if (!current()) throw new Error("The destination changed. Start the transfer again.");
+        const choices = await new Promise<ReadonlyMap<number, ConflictChoice> | undefined>(
+          (resolve) => {
+            const unwatch = subscribe(() => {
+              if (!current()) {
+                unwatch();
+                resolve(undefined);
+                setPending(undefined);
+                setNotice("The destination changed. No files were copied.");
+              }
+            });
+            setPending({
+              conflicts,
+              host: to.host
+                ? (hosts.find((host) => host.id === to.host)?.label ?? to.host)
+                : "This computer",
+              path: to.path,
+              resolve: (decisions) => {
+                unwatch();
+                resolve(decisions);
+              },
+            });
+          },
+        );
+        return current() ? choices : undefined;
+      },
+      ids,
+      created,
+      current,
+      recordRoots,
+    );
   const registry = copyRegistry(client);
   const { groups, errors, working } = useSyncExternalStore(
     registry.subscribe,
@@ -98,10 +157,11 @@ export function SftpPage({
     () => new FilesStore(client, "", (retry) => shell.unlockVaultThen(retry)),
     [client, shell],
   );
-  const { transfers: transferRows, prompt: queuePrompt } = useSyncExternalStore(
-    queue.subscribe,
-    queue.getSnapshot,
-  );
+  const {
+    transfers: transferRows,
+    prompt: queuePrompt,
+    notice: queueNotice,
+  } = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
   useEffect(() => {
     void queue.openQueue();
     return () => queue.close();
@@ -112,7 +172,14 @@ export function SftpPage({
 
   const perform = async (
     name: PaneName,
-    run: (to: Location, ids: number[], created: () => void) => Promise<void>,
+    run: (
+      to: Location,
+      ids: number[],
+      created: () => void,
+      current: () => boolean,
+      subscribe: FilesStore["subscribe"],
+      recordRoots: (roots: CopyRoot[]) => void,
+    ) => Promise<void>,
     roots: CopyRoot[],
     sourcePanes: readonly PaneModel[] = [],
     groupPath?: string,
@@ -120,17 +187,29 @@ export function SftpPage({
     const to = name === "Source" ? source : destination;
     if (!to.ready || !registry.begin(name)) return;
     const current = to.store.currentFolder(to.which);
+    const targetIsCurrent = to.store.transferFolder(to.which);
+    let recorded = roots;
     const ids: number[] = [];
     let created = false;
+    setNotice("");
     to.store.setPaneError(to.which, undefined);
     const releases: (() => void)[] = [];
     try {
       for (const pane of new Set([to, ...sourcePanes])) {
         if (pane.host) releases.push(pane.store.retainSession(pane.location.session));
       }
-      await run(to.location, ids, () => {
-        created = true;
-      });
+      await run(
+        to.location,
+        ids,
+        () => {
+          created = true;
+        },
+        targetIsCurrent,
+        to.store.subscribe,
+        (selected) => {
+          recorded = selected;
+        },
+      );
     } catch (error) {
       registry.report(name, { host: to.host, path: to.side.path, message: messageOf(error) });
     } finally {
@@ -143,7 +222,7 @@ export function SftpPage({
           )
         : undefined;
       registry.finish(
-        { ids, name, host: to.host, path: groupPath ?? to.side.path, roots: [...roots] },
+        { ids, name, host: to.host, path: groupPath ?? to.side.path, roots: [...recorded] },
         listed,
       );
       if ((ids.length || created) && current()) {
@@ -161,8 +240,16 @@ export function SftpPage({
     const entries = from.side.entries.filter((entry) => selected.has(entry.name));
     void perform(
       name,
-      (to, ids, created) =>
-        copySelection(client, from.location, to, entries, replace, ids, created),
+      (to, ids, created, current, subscribe, recordRoots) =>
+        prepareCopy(
+          entries.map((entry) => ({ source: from.location, entry })),
+          to,
+          ids,
+          created,
+          current,
+          subscribe,
+          recordRoots,
+        ),
       entries.map((entry) => ({
         host: from.host,
         parent: from.side.path,
@@ -178,7 +265,7 @@ export function SftpPage({
       ? Promise.resolve()
       : perform(
           name,
-          async (to, ids, created) => {
+          async (to, ids, created, current, subscribe, recordRoots) => {
             const sources: CopySource[] = [];
             for (const path of paths) {
               const at = /^[A-Za-z]:|^\\\\/.test(path)
@@ -194,7 +281,7 @@ export function SftpPage({
               roots.push({ host: "", parent, name: entry.name, kind: entry.kind });
               sources.push({ source: { host: "", path: parent }, entry });
             }
-            await copyRoots(client, sources, to, replace, ids, created);
+            await prepareCopy(sources, to, ids, created, current, subscribe, recordRoots);
           },
           roots,
         );
@@ -303,15 +390,15 @@ export function SftpPage({
         {(!compact || step === "Destination") &&
           pane("Destination", destination, setDestinationHost)}
       </div>
-      <label>
-        <input
-          type="checkbox"
-          checked={replace}
-          disabled={!sourceHost && !destinationHost}
-          onChange={(event) => setReplace(event.target.checked)}
-        />{" "}
-        Replace files of the same name
-      </label>
+      {notice && <output>{notice}</output>}
+      {pending && (
+        <TransferConflicts
+          conflicts={pending.conflicts}
+          host={pending.host}
+          path={pending.path}
+          finish={finishConflicts}
+        />
+      )}
       {groups
         .filter((group) =>
           group.ids.some((id) =>
@@ -364,7 +451,7 @@ export function SftpPage({
             }
             void perform(
               group.name,
-              async (location, ids, created) => {
+              async (location, ids, created, _current, _subscribe, recordRoots) => {
                 await restartGroup(
                   client,
                   group,
@@ -374,6 +461,7 @@ export function SftpPage({
                     host === "" ? { host: "", path: "" } : sourcePanes.get(host)?.location,
                   ids,
                   created,
+                  recordRoots,
                 );
                 await queue.cancelGroup(group.ids);
                 setRestart(undefined);
@@ -429,7 +517,19 @@ export function SftpPage({
           </div>
         </form>
       )}
-      <Transfers transfers={transferRows} store={queue} />
+      <Transfers
+        transfers={transferRows}
+        store={queue}
+        onResolved={(before, after) => {
+          if (after.status.kind === "skipped")
+            registry.resolved(after.id, "skipped", after.destination);
+          else if (after.destination !== before.destination)
+            registry.resolved(after.id, "renamed", after.destination);
+          void source.store.refreshQueue();
+          void destination.store.refreshQueue();
+        }}
+      />
+      {queueNotice && <output>{queueNotice}</output>}
       {queuePrompt && (
         <PromptDialog
           key={queuePrompt.instance}

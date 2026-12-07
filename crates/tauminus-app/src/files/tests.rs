@@ -814,6 +814,73 @@ async fn reopened_queue_publication(paused: bool) {
 }
 
 #[tokio::test]
+async fn a_directory_publication_conflict_keeps_the_stage_until_a_new_name_is_chosen() {
+    struct Publication(PathBuf);
+
+    impl crate::ports::CopyDirectory for Publication {
+        fn finish(
+            &self,
+            stop: watch::Receiver<()>,
+        ) -> crate::ports::BoxFuture<'_, Result<(), SftpError>> {
+            self.finish_as("photos".to_owned(), stop)
+        }
+
+        fn finish_as(
+            &self,
+            name: String,
+            _stop: watch::Receiver<()>,
+        ) -> crate::ports::BoxFuture<'_, Result<(), SftpError>> {
+            Box::pin(async move {
+                let target = self.0.join(name);
+                if target.exists() {
+                    return Err(SftpError::Exists(target.display().to_string()));
+                }
+                std::fs::rename(self.0.join("private"), target).map_err(Into::into)
+            })
+        }
+
+        fn sibling_names(&self) -> crate::ports::BoxFuture<'_, Result<Vec<String>, SftpError>> {
+            Box::pin(async { Ok(vec!["photos".into(), "photos (1)".into()]) })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("photos");
+    let stage = root.path().join("private");
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(stage.join("cat.jpg"), b"copied photo").unwrap();
+    let (_, files) = files();
+    let parent = files
+        .directory(
+            0,
+            &[],
+            target.to_str().unwrap(),
+            "photos",
+            Arc::new(Publication(root.path().to_owned())),
+        )
+        .unwrap();
+    // Another operation takes the public name before the private stage is ready.
+    std::fs::create_dir(&target).unwrap();
+    files.seal_directory(parent, vec![]).unwrap();
+    let row = until(&files, parent, |row| row.status == TransferStatus::Conflict).await;
+    assert!(stage.join("cat.jpg").is_file());
+    assert!(!target.join("cat.jpg").exists());
+    files
+        .resolve_conflict(parent, row.revision, ConflictChoice::KeepBoth, prompter())
+        .await
+        .unwrap();
+    until(&files, parent, |row| {
+        row.status == TransferStatus::Completed
+    })
+    .await;
+    assert!(!stage.exists());
+    assert_eq!(
+        std::fs::read(root.path().join("photos (2)/cat.jpg")).unwrap(),
+        b"copied photo"
+    );
+}
+
+#[tokio::test]
 async fn clearing_history_preserves_a_failed_child_until_its_directory_can_publish() {
     struct Publication(PathBuf);
     impl crate::ports::CopyDirectory for Publication {
@@ -1486,6 +1553,75 @@ mod host_to_host {
         assert_eq!(landed.data.len(), 300_000);
         assert_eq!(landed.mode, Some(0o600));
         assert_eq!(landed.modified, Some(77));
+    }
+
+    #[tokio::test]
+    async fn a_late_name_conflict_preserves_the_destination_and_does_not_block_other_files() {
+        let (connector, files, from, to) = two_hosts(300_000).await;
+        let dst = side(&connector, 1);
+        *dst.sftp.store.write_delay.lock().unwrap() = Duration::from_millis(100);
+        let copy = files
+            .copy_as(
+                (from, "/srv/a.bin"),
+                (to, "/out"),
+                false,
+                "/tmp/s".into(),
+                Some(("a.bin", None)),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dst
+                .sftp
+                .store
+                .parts
+                .lock()
+                .unwrap()
+                .contains_key("/out/a.bin")
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        dst.sftp.store.files.lock().unwrap().insert(
+            "/out/a.bin".into(),
+            FakeFile {
+                data: b"existing".to_vec(),
+                ..FakeFile::default()
+            },
+        );
+        let sibling = files
+            .copy_as(
+                (from, "/srv/a.bin"),
+                (to, "/out"),
+                false,
+                "/tmp/s".into(),
+                Some(("sibling.bin", None)),
+            )
+            .unwrap();
+        let conflict = until(&files, copy, |t| t.status == TransferStatus::Conflict).await;
+        until(&files, sibling, |t| t.status == TransferStatus::Completed).await;
+        assert_eq!(files.clear_history(), 1);
+        assert_eq!(get(&files, copy).status, TransferStatus::Conflict);
+        assert!(
+            files
+                .resolve_conflict(
+                    copy,
+                    conflict.revision - 1,
+                    ConflictChoice::Replace,
+                    prompter()
+                )
+                .await
+                .is_err()
+        );
+        files
+            .resolve_conflict(copy, conflict.revision, ConflictChoice::Skip, prompter())
+            .await
+            .unwrap();
+        assert_eq!(get(&files, copy).status, TransferStatus::Skipped);
+        let storage = dst.sftp.store.files.lock().unwrap();
+        assert_eq!(storage["/out/a.bin"].data, b"existing");
+        assert_eq!(storage["/out/sibling.bin"].data.len(), 300_000);
     }
 
     #[tokio::test]

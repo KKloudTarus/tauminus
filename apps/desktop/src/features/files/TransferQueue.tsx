@@ -4,21 +4,22 @@
 import { memo, useCallback } from "react";
 import type { TransferView } from "@/ipc/index.ts";
 import type { FilesStore } from "./files-store.ts";
-import {
-  type TransferAction,
-  actionsFor,
-  isActive,
-  isFinished,
-  statusText,
-} from "./transfer-text.ts";
+import { type TransferAction, actionsFor, isFinished, statusText } from "./transfer-text.ts";
 const BUTTON = "btn btn-sm text-xs";
+const CONFLICT_ACTIONS = [
+  ["replace", "Replace"],
+  ["skip", "Skip"],
+  ["keepBoth", "Keep both"],
+] as const;
 
 export function Transfers({
   transfers,
   store,
+  onResolved,
 }: {
   transfers: readonly TransferView[];
   store: FilesStore;
+  onResolved: (before: TransferView, after: TransferView) => void;
 }) {
   const act = useCallback(
     (id: number, action: TransferAction) => {
@@ -30,7 +31,7 @@ export function Transfers({
     [store],
   );
   if (transfers.length === 0) return null;
-  const active = transfers.filter((t) => isActive(t.status.kind) || t.status.kind === "paused");
+  const active = transfers.filter((t) => !isFinished(t.status.kind));
   const finished = transfers.filter((t) => isFinished(t.status.kind));
   return (
     <section aria-label="Transfer queue" className="border-t border-current/10 px-4 py-2">
@@ -59,19 +60,59 @@ export function Transfers({
         )}
       </div>
       <ul aria-label="Transfers" className="max-h-40 overflow-y-auto">
-        {transfers.map((t) => (
-          <TransferRow
-            key={t.id}
-            id={t.id}
-            name={t.name}
-            route={`${t.source} to ${t.destination}`}
-            download={t.direction === "download"}
-            share={t.total ? Math.round(((t.done ?? 0) / t.total) * 100) : 100}
-            text={statusText(t)}
-            actions={actionsFor(t).join(" ")}
-            onAct={act}
-          />
-        ))}
+        {transfers.map((t) =>
+          t.status.kind === "conflict" ? (
+            <li key={t.id} className="flex flex-wrap items-center gap-2 py-1 text-xs">
+              <div className="min-w-0">
+                <div className="break-all">{t.name}</div>
+                <div className="break-all opacity-70">
+                  {t.source} to {t.destination}
+                </div>
+              </div>
+              <span className="flex-1">{statusText(t)}</span>
+              {CONFLICT_ACTIONS.map(([choice, label]) => (
+                <button
+                  key={choice}
+                  className={BUTTON}
+                  type="button"
+                  disabled={
+                    t.cleaning ||
+                    (choice === "replace" && t.status.kind === "conflict" && !t.status.can_replace)
+                  }
+                  aria-label={`${label} ${t.name}`}
+                  onClick={() =>
+                    void store.resolve(t.id, t.revision, choice).then((after) => {
+                      if (after) onResolved(t, after);
+                    })
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+              <button
+                className={BUTTON}
+                type="button"
+                disabled={t.cleaning}
+                aria-label={`Cancel ${t.name}`}
+                onClick={() => void store.cancel(t.id)}
+              >
+                Cancel
+              </button>
+            </li>
+          ) : (
+            <TransferRow
+              key={t.id}
+              id={t.id}
+              name={t.name}
+              route={`${t.source} to ${t.destination}`}
+              download={t.direction === "download"}
+              share={t.total ? Math.round(((t.done ?? 0) / t.total) * 100) : 100}
+              text={statusText(t)}
+              actions={actionsFor(t).join(" ")}
+              onAct={act}
+            />
+          ),
+        )}
       </ul>
     </section>
   );

@@ -187,6 +187,8 @@
     "allow-transfer-download",
     "allow-transfer-upload",
     "allow-transfer-copy",
+    "allow-transfer-sftp-file",
+    "allow-transfer-resolve",
     "allow-transfers-status",
     "allow-transfer-cancel",
     "allow-transfer-cancel-group",

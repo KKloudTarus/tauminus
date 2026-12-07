@@ -5,11 +5,13 @@ import { Channel } from "@tauri-apps/api/core";
 
 import {
   type ChangeSpec,
+  type ConflictChoiceSpec,
   type DroppedFiles,
   type EntryView,
   type Listing,
   type ResumeSpec,
   type SftpHandle,
+  type SftpCopySpec,
   type TransferView,
   commands,
 } from "./bindings.ts";
@@ -43,6 +45,13 @@ export interface FilesClient {
    * touch no file on it.
    */
   copy(from: number, path: string, to: number, into: string, overwrite: boolean): Promise<number>;
+  copyFile(spec: SftpCopySpec): Promise<number>;
+  resolve(
+    transfer: number,
+    revision: number,
+    choice: ConflictChoiceSpec,
+    onPrompt: PromptHandler,
+  ): Promise<void>;
   transfers(): Promise<TransferView[]>;
   /** Stops a transfer for good and removes its part files; false once it ended. */
   cancel(transfer: number): Promise<boolean>;
@@ -101,6 +110,9 @@ export const tauriFiles: FilesClient = {
     unwrap(commands.transferUpload(id, local, into, overwrite)),
   copy: (from, path, to, into, overwrite) =>
     unwrap(commands.transferCopy(from, path, to, into, overwrite)),
+  copyFile: (spec) => unwrap(commands.transferSftpFile(spec)),
+  resolve: (id, revision, choice, onPrompt) =>
+    unwrap(commands.transferResolve(id, revision, choice, promptChannel(onPrompt))).then(() => {}),
   transfers: () => commands.transfersStatus(),
   cancel: (transfer) => commands.transferCancel(transfer),
   cancelGroup: (transfers) => commands.transferCancelGroup([...transfers]),

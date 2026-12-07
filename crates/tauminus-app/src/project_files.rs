@@ -719,7 +719,8 @@ impl ProjectFiles {
     /// Downloads one confined regular file into a new local destination. Inspect
     /// the prefix of the bytes being copied, including oversized files whose
     /// metadata view need not sniff their contents.
-    pub(crate) async fn download_to(
+    #[cfg(test)]
+    async fn download_to(
         &self,
         scope: &ProjectScope,
         path: &str,
@@ -727,6 +728,20 @@ impl ProjectFiles {
         progress: &tokio::sync::watch::Sender<crate::ports::TransferProgress>,
         cancel: &mut tokio::sync::watch::Receiver<()>,
     ) -> Result<(), String> {
+        self.download_to_with_options(scope, path, destination, (false, None), progress, cancel)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn download_to_with_options(
+        &self,
+        scope: &ProjectScope,
+        path: &str,
+        destination: &std::path::Path,
+        (overwrite, approval): (bool, Option<crate::FileVersion>),
+        progress: &tokio::sync::watch::Sender<crate::ports::TransferProgress>,
+        cancel: &mut tokio::sync::watch::Receiver<()>,
+    ) -> Result<(), DownloadError> {
         use tokio::io::AsyncWriteExt;
         let fs = self.open_root(scope).await.map_err(|e| e.to_string())?;
         let (original, resolved) = confine_existing(fs.as_ref(), &scope.root, path)
@@ -737,7 +752,32 @@ impl ProjectFiles {
             .flatten()
             .any(|name| is_private_key(name, &[]))
         {
-            return Err(ProjectFilesError::PrivateKey.to_string());
+            return Err(ProjectFilesError::PrivateKey.to_string().into());
+        }
+        let existing = if overwrite {
+            match tokio::fs::symlink_metadata(destination).await {
+                Ok(metadata) if metadata.is_file() => Some(metadata),
+                Ok(_) => return Err(DownloadError::Exists),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.to_string().into()),
+            }
+        } else {
+            None
+        };
+        if let Some(approval) = approval
+            && existing.as_ref().and_then(crate::FileVersion::local) != Some(approval)
+        {
+            return Err(DownloadError::Exists);
+        }
+        if overwrite
+            && scope.host == HostRef::Local
+            && tokio::fs::canonicalize(destination)
+                .await
+                .is_ok_and(|target| target == std::path::Path::new(resolved.as_str()))
+        {
+            return Err("Choose a destination different from the source."
+                .to_owned()
+                .into());
         }
         let handle = fs
             .open_read(resolved.as_str())
@@ -812,6 +852,9 @@ impl ProjectFiles {
                 #[cfg(unix)]
                 if let Some(mode) = stat.entry.mode {
                     use std::os::unix::fs::PermissionsExt as _;
+                    let mode = existing
+                        .as_ref()
+                        .map_or(mode, |existing| mode & existing.permissions().mode());
                     file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
                         .map_err(|e| e.to_string())?;
                 }
@@ -827,15 +870,43 @@ impl ProjectFiles {
         let closed = handle.close().await;
         let stage = result?;
         closed.map_err(|e| e.to_string())?;
-        if cancel.has_changed().unwrap_or(true) {
-            return Err("Transfer stopped".to_owned());
-        }
         let destination = destination.to_owned();
-        tokio::task::spawn_blocking(move || stage.persist_noclobber(destination))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.has_changed().unwrap_or(true) {
+                return Err("Transfer stopped".to_owned().into());
+            }
+            if let Some(existing) = existing {
+                let current =
+                    std::fs::symlink_metadata(&destination).map_err(|_| DownloadError::Exists)?;
+                if !current.is_file()
+                    || current.len() != existing.len()
+                    || current.modified().ok() != existing.modified().ok()
+                    || current.permissions() != existing.permissions()
+                {
+                    return Err(DownloadError::Exists);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if current.ino() != existing.ino() || current.dev() != existing.dev() {
+                        return Err(DownloadError::Exists);
+                    }
+                }
+                stage.persist(&destination).map_err(|e| e.to_string())?;
+            } else {
+                stage.persist_noclobber(&destination).map_err(|error| {
+                    if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                        DownloadError::Exists
+                    } else {
+                        error.to_string().into()
+                    }
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// Writes text to a file inside the project root via a staged file beside
@@ -1199,6 +1270,20 @@ fn publish_target(stat: &FsStat) -> PublishTarget {
             .mode
             .filter(|_| stat.entry.kind == EntryKind::File)
             .map(|mode| mode & 0o777),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DownloadError {
+    #[error("The destination already exists or changed during the copy")]
+    Exists,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for DownloadError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
     }
 }
 

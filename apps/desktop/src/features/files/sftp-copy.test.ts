@@ -256,6 +256,7 @@ describe.each([
         return { id: next, workPath: "/stage/" + next };
       });
       const transfer = vi.spyOn(client, "copy").mockImplementation(async () => ++next);
+      const selectedCopy = vi.spyOn(client, "copyFile").mockImplementation(async () => ++next);
       vi.spyOn(client, "localChange").mockResolvedValue();
       const ids: number[] = [];
       if (restarting) {
@@ -281,12 +282,24 @@ describe.each([
       expect(reads).toEqual(
         restarting ? ["/data", "/data/tree", "/data/tree/sub"] : ["/data/tree", "/data/tree/sub"],
       );
-      expect(transfer).toHaveBeenCalledExactlyOnceWith(
-        1,
-        "/data/tree/sub/readme",
-        2,
-        restarting ? "/stage/3" : "/stage/2",
-        false,
+      expect(selectedCopy.mock.calls).toEqual(
+        restarting
+          ? [
+              [
+                {
+                  from: 1,
+                  path: "/data/tree/sub/readme",
+                  to: 2,
+                  into: "/stage/3",
+                  name: "readme",
+                  replace: null,
+                },
+              ],
+            ]
+          : [],
+      );
+      expect(transfer.mock.calls).toEqual(
+        restarting ? [] : [[1, "/data/tree/sub/readme", 2, "/stage/2", false]],
       );
     },
   );

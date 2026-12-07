@@ -110,7 +110,12 @@ describe("statusText", () => {
 });
 
 function actionsOf(kind: TransferKind, stopping = false) {
-  const status: TransferView["status"] = kind === "failed" ? { kind, reason: "x" } : { kind };
+  const status: TransferView["status"] =
+    kind === "conflict"
+      ? { kind, reason: "x", can_replace: true }
+      : kind === "failed"
+        ? { kind, reason: "x" }
+        : { kind };
   return actionsFor({ status, stopping });
 }
 

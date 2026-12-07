@@ -84,6 +84,17 @@ pub async fn copy(
     progress: watch::Sender<TransferProgress>,
     cancel: watch::Receiver<()>,
 ) -> Result<u64, SftpError> {
+    copy_with_approval(from, to, job, progress, cancel, None).await
+}
+
+pub(crate) async fn copy_with_approval(
+    from: &dyn SftpPort,
+    to: &dyn SftpPort,
+    job: &HostCopy,
+    progress: watch::Sender<TransferProgress>,
+    cancel: watch::Receiver<()>,
+    approval: Option<crate::FileVersion>,
+) -> Result<u64, SftpError> {
     copy_within(
         from,
         to,
@@ -91,6 +102,7 @@ pub async fn copy(
         progress,
         cancel,
         Arc::new(Semaphore::new(BUDGET)),
+        approval,
     )
     .await
 }
@@ -104,6 +116,7 @@ async fn copy_within(
     progress: watch::Sender<TransferProgress>,
     mut cancel: watch::Receiver<()>,
     budget: Arc<Semaphore>,
+    approval: Option<crate::FileVersion>,
 ) -> Result<u64, SftpError> {
     if job.from_host == job.to_host {
         let checked = tokio::select! {
@@ -135,8 +148,12 @@ async fn copy_within(
         _ = cancel.changed() => return Err(SftpError::Cancelled),
     };
     let entry = reader.entry().clone();
+    let open = match approval {
+        Some(approval) => to.open_write_interactive(job, &entry, approval),
+        None => to.open_write(job, &entry),
+    };
     let opened = tokio::select! {
-        writer = to.open_write(job, &entry) => Some(writer),
+        writer = open => Some(writer),
         _ = cancel.changed() => None,
     };
     let writer = match opened {

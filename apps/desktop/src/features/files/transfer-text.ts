@@ -39,7 +39,7 @@ export function isActive(kind: TransferKind): boolean {
 }
 
 export function isFinished(kind: TransferKind): boolean {
-  return kind === "completed" || kind === "failed" || kind === "cancelled";
+  return kind === "completed" || kind === "failed" || kind === "cancelled" || kind === "skipped";
 }
 
 export type TransferAction = "pause" | "resume" | "retry" | "cancel";
@@ -100,6 +100,10 @@ function stateText(view: TransferView): string {
     }
     case "completed":
       return "Completed";
+    case "conflict":
+      return `Waiting for a choice: ${view.status.reason}`;
+    case "skipped":
+      return "Skipped";
     default:
       return "Cancelled";
   }

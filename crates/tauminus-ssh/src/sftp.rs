@@ -882,7 +882,7 @@ impl SftpPort for Sftp {
         progress: watch::Sender<TransferProgress>,
         cancel: watch::Receiver<()>,
     ) -> BoxFuture<'a, Result<u64, SftpError>> {
-        Box::pin(transfer::download(self, job, progress, cancel))
+        Box::pin(transfer::download(self, job, progress, cancel, false, None))
     }
 
     fn upload<'a>(
@@ -891,7 +891,31 @@ impl SftpPort for Sftp {
         progress: watch::Sender<TransferProgress>,
         cancel: watch::Receiver<()>,
     ) -> BoxFuture<'a, Result<u64, SftpError>> {
-        Box::pin(transfer::upload(self, job, progress, cancel))
+        Box::pin(transfer::upload(self, job, progress, cancel, false, None))
+    }
+
+    fn download_interactive<'a>(
+        &'a self,
+        job: &'a Download,
+        progress: watch::Sender<TransferProgress>,
+        cancel: watch::Receiver<()>,
+        approval: Option<tauminus_app::FileVersion>,
+    ) -> BoxFuture<'a, Result<u64, SftpError>> {
+        Box::pin(transfer::download(
+            self, job, progress, cancel, true, approval,
+        ))
+    }
+
+    fn upload_interactive<'a>(
+        &'a self,
+        job: &'a Upload,
+        progress: watch::Sender<TransferProgress>,
+        cancel: watch::Receiver<()>,
+        approval: Option<tauminus_app::FileVersion>,
+    ) -> BoxFuture<'a, Result<u64, SftpError>> {
+        Box::pin(transfer::upload(
+            self, job, progress, cancel, true, approval,
+        ))
     }
 
     fn open_read<'a>(
@@ -906,7 +930,21 @@ impl SftpPort for Sftp {
         job: &'a HostCopy,
         source: &'a RemoteEntry,
     ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>> {
-        Box::pin(transfer::open_write(self.clone(), job, source))
+        Box::pin(transfer::open_write(self.clone(), job, source, None))
+    }
+
+    fn open_write_interactive<'a>(
+        &'a self,
+        job: &'a HostCopy,
+        source: &'a RemoteEntry,
+        approval: tauminus_app::FileVersion,
+    ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>> {
+        Box::pin(transfer::open_write(
+            self.clone(),
+            job,
+            source,
+            Some(approval),
+        ))
     }
 
     fn resume_plan<'a>(

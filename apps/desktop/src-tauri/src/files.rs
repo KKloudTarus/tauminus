@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::ports::{EntryKind, RemoteEntry, SftpError};
 use tauminus_app::settings::SettingsBook;
-use tauminus_app::{Direction, Files, FilesError, TransferState, TransferStatus};
+use tauminus_app::{
+    ConflictChoice, Direction, FileVersion, Files, FilesError, ProjectFiles, TransferState,
+    TransferStatus,
+};
 use tauminus_domain::{Start, TransferLimits};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -125,6 +128,11 @@ pub(crate) enum TransferStatusSpec {
     Paused,
     Completed,
     Cancelled,
+    Skipped,
+    Conflict {
+        reason: String,
+        can_replace: bool,
+    },
     /// With the cause, for the row and its tooltip.
     Failed {
         reason: String,
@@ -202,6 +210,11 @@ impl From<TransferState> for TransferView {
                 TransferStatus::Paused => TransferStatusSpec::Paused,
                 TransferStatus::Completed => TransferStatusSpec::Completed,
                 TransferStatus::Cancelled => TransferStatusSpec::Cancelled,
+                TransferStatus::Skipped => TransferStatusSpec::Skipped,
+                TransferStatus::Conflict => TransferStatusSpec::Conflict {
+                    reason: state.cause.unwrap_or_default(),
+                    can_replace: state.conflict_version.is_some(),
+                },
                 TransferStatus::Failed => TransferStatusSpec::Failed {
                     reason: state.cause.unwrap_or_default(),
                 },
@@ -624,6 +637,112 @@ pub(crate) fn transfer_copy(
     )?;
     u32::try_from(transfer)
         .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+}
+
+/// A file picked in the SFTP page. None means this computer.
+#[derive(Debug, Deserialize, Type)]
+pub(crate) struct SftpCopySpec {
+    from: Option<u32>,
+    path: String,
+    to: Option<u32>,
+    into: String,
+    name: String,
+    replace: Option<FileVersionSpec>,
+}
+
+#[derive(Debug, Deserialize, Type)]
+struct FileVersionSpec {
+    size: String,
+    modified: Option<String>,
+    mode: Option<u32>,
+}
+
+impl FileVersionSpec {
+    fn parse(self) -> Result<FileVersion, CommandError> {
+        let number = |value: String| value.parse::<u64>().map_err(invalid);
+        Ok(FileVersion {
+            size: number(self.size)?,
+            modified: self.modified.map(number).transpose()?,
+            mode: self.mode,
+        })
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State by value"
+)]
+pub(crate) fn transfer_sftp_file(
+    files: State<'_, Arc<Files>>,
+    project_files: State<'_, Arc<ProjectFiles>>,
+    state: State<'_, UploadState>,
+    spec: SftpCopySpec,
+) -> Result<u32, CommandError> {
+    let path = checked(&spec.path)?;
+    let into = checked(&spec.into)?;
+    let name = checked(&spec.name)?;
+    let approval = spec.replace.map(FileVersionSpec::parse).transpose()?;
+    let selected = Some((name, approval));
+    let id = match (spec.from, spec.to) {
+        (None, None) => {
+            return local::transfer_local_file(&files, &project_files, path, into, selected);
+        }
+        (Some(from), None) => {
+            files.download_as(session(from), path, Path::new(into), false, selected)?
+        }
+        (None, Some(to)) => files.upload_as(
+            session(to),
+            Path::new(path),
+            into,
+            false,
+            state.0.clone(),
+            selected,
+        )?,
+        (Some(from), Some(to)) => files.copy_as(
+            (session(from), path),
+            (session(to), into),
+            false,
+            state.0.clone(),
+            selected,
+        )?,
+    };
+    u32::try_from(id).map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+}
+
+#[derive(Debug, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ConflictChoiceSpec {
+    Replace,
+    Skip,
+    KeepBoth,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn transfer_resolve(
+    files: State<'_, Arc<Files>>,
+    broker: State<'_, Arc<PromptBroker>>,
+    id: u32,
+    revision: u32,
+    choice: ConflictChoiceSpec,
+    prompts: Channel<PromptRequest>,
+) -> Result<(), CommandError> {
+    let choice = match choice {
+        ConflictChoiceSpec::Replace => ConflictChoice::Replace,
+        ConflictChoiceSpec::Skip => ConflictChoice::Skip,
+        ConflictChoiceSpec::KeepBoth => ConflictChoice::KeepBoth,
+    };
+    files
+        .resolve_conflict(
+            u64::from(id),
+            u64::from(revision),
+            choice,
+            crate::ssh::prompter(&broker, prompts),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]

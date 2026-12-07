@@ -2079,6 +2079,22 @@ pub trait RemoteWrite: Send + Sync + 'static {
 /// A newly created directory held by its handle while its children transfer.
 pub trait CopyDirectory: Send + Sync + 'static {
     fn finish(&self, stop: watch::Receiver<()>) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// Publish a completed stage under a different component in the same parent.
+    fn finish_as(
+        &self,
+        _name: String,
+        _stop: watch::Receiver<()>,
+    ) -> BoxFuture<'_, Result<(), SftpError>> {
+        Box::pin(async { Err(SftpError::Server("This directory cannot be renamed".into())) })
+    }
+    /// Names already present beside the intended destination.
+    fn sibling_names(&self) -> BoxFuture<'_, Result<Vec<String>, SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "The destination folder cannot be read".into(),
+            ))
+        })
+    }
     /// Rebind interactive authentication when a new view retries a remote directory.
     fn with_prompter(&self, _prompter: Arc<dyn Prompter>) -> Option<Arc<dyn CopyDirectory>> {
         None
@@ -2256,6 +2272,28 @@ pub trait SftpPort: Send + Sync + 'static {
         progress: watch::Sender<TransferProgress>,
         cancel: watch::Receiver<()>,
     ) -> BoxFuture<'a, Result<u64, SftpError>>;
+    /// A download whose destination is managed by the conflict queue.
+    fn download_interactive<'a>(
+        &'a self,
+        job: &'a Download,
+        progress: watch::Sender<TransferProgress>,
+        cancel: watch::Receiver<()>,
+        _approval: Option<crate::FileVersion>,
+    ) -> BoxFuture<'a, Result<u64, SftpError>> {
+        self.download(job, progress, cancel)
+    }
+
+    /// An upload whose destination is managed by the conflict queue.
+    fn upload_interactive<'a>(
+        &'a self,
+        job: &'a Upload,
+        progress: watch::Sender<TransferProgress>,
+        cancel: watch::Receiver<()>,
+        _approval: Option<crate::FileVersion>,
+    ) -> BoxFuture<'a, Result<u64, SftpError>> {
+        self.upload(job, progress, cancel)
+    }
+
     /// What running `job` now would do, without moving a byte: continue
     /// the partial copy it left (`Resume`) or start over (`Fresh`). The
     /// check of the last bytes before the resume point runs when the
@@ -2277,6 +2315,16 @@ pub trait SftpPort: Send + Sync + 'static {
         job: &'a HostCopy,
         source: &'a RemoteEntry,
     ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>>;
+    /// Open a relay copy that may replace only the destination version reviewed by the user.
+    fn open_write_interactive<'a>(
+        &'a self,
+        job: &'a HostCopy,
+        source: &'a RemoteEntry,
+        _approval: crate::FileVersion,
+    ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>> {
+        self.open_write(job, source)
+    }
+
     /// Removes the partial copy of `job` and its record, for a cancel.
     /// Never touches a finished file. Nothing to remove is not an error.
     fn discard<'a>(&'a self, job: &'a TransferJob) -> BoxFuture<'a, Result<(), SftpError>>;

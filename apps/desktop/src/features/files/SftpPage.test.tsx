@@ -18,7 +18,7 @@ function deferred<T>() {
 
 it("shows the destination's original write error at that pane", async () => {
   const client = fakeFiles();
-  vi.spyOn(client, "upload").mockRejectedValue(new Error("Permission denied by the destination"));
+  vi.spyOn(client, "copyFile").mockRejectedValue(new Error("Permission denied by the destination"));
   const page = await render(
     <SftpPage
       shell={{ unlockVaultThen: () => {} }}
@@ -75,7 +75,7 @@ it("keeps navigation and a newer editor when a folder change finishes", async ()
 it("keeps the destination on navigation during enqueue and ignores an empty picker", async () => {
   const client = fakeFiles();
   const pending = deferred<number>();
-  const upload = vi.spyOn(client, "upload").mockReturnValue(pending.promise);
+  const upload = vi.spyOn(client, "copyFile").mockReturnValue(pending.promise);
   const pick = vi.spyOn(client, "pick").mockResolvedValue([]);
   const page = await render(
     <SftpPage
@@ -98,7 +98,7 @@ it("keeps the destination on navigation during enqueue and ignores an empty pick
     .filter({ hasText: "notes.txt" })
     .click();
   await page.getByRole("button", { name: "Copy selected to Destination" }).click();
-  expect(upload).toHaveBeenCalledOnce();
+  await expect.poll(() => upload.mock.calls.length).toBe(1);
   await dest.getByRole("row").filter({ hasText: "deploy" }).dblClick();
   await expect.element(dest.getByRole("row").filter({ hasText: "run.sh" })).toBeVisible();
   pending.resolve(42);
@@ -110,6 +110,65 @@ const hosts = [
   { id: "idle", label: "Idle test host", protocol: "ssh" as const },
 ];
 const shell = { unlockVaultThen: () => {} };
+
+it("holds a group until every conflict is decided, then replaces and skips the chosen files", async () => {
+  const client = fakeFiles({ tickMs: 10 });
+  const remote = (await client.open("db", () => Promise.resolve({ kind: "cancel" }))).id;
+  const initial = await client.upload(remote, "/home/me/photos/cat.jpg", "/home/ops", false);
+  await expect
+    .poll(async () => (await client.transfers()).find((row) => row.id === initial)?.status.kind)
+    .toBe("completed");
+  await client.localChange({ kind: "rename", from: "/home/me/notes.txt", to: "/home/me/app.log" });
+  await client.localChange({
+    kind: "rename",
+    from: "/home/me/photos/cat.jpg",
+    to: "/home/me/cat.jpg",
+  });
+  const enqueue = vi.spyOn(client, "copyFile");
+  const page = await render(
+    <SftpPage
+      client={client}
+      shell={shell}
+      hosts={hosts}
+      target="db"
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const destination = page.getByRole("region", { name: "Destination", exact: true });
+  await destination.getByRole("button", { name: "Connect to browse" }).click();
+  const source = page.getByRole("region", { name: "Source", exact: true });
+  await source.getByRole("row").filter({ hasText: "app.log" }).click();
+  await userEvent.keyboard("{Control>}");
+  await source.getByRole("row").filter({ hasText: "cat.jpg" }).click();
+  await userEvent.keyboard("{/Control}");
+  await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+  const dialog = page.getByRole("dialog", { name: "Resolve name conflicts" });
+  await dialog
+    .getByRole("radiogroup", { name: "What to do with app.log" })
+    .getByRole("radio", { name: "Replace" })
+    .click();
+  await expect.element(dialog.getByRole("button", { name: "Continue" })).toBeDisabled();
+  expect(enqueue).not.toHaveBeenCalled();
+  await dialog
+    .getByRole("radiogroup", { name: "What to do with cat.jpg" })
+    .getByRole("radio", { name: "Skip" })
+    .click();
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await expect
+    .poll(
+      async () =>
+        (await client.list(remote, "/home/ops")).entries.find((entry) => entry.name === "app.log")
+          ?.size,
+    )
+    .toBe(1200);
+  expect(enqueue.mock.calls).toHaveLength(1);
+  expect(
+    (await client.list(remote, "/home/ops")).entries.find((entry) => entry.name === "cat.jpg")
+      ?.size,
+  ).toBe(48_000);
+});
+
 async function startFolderCopy(client = fakeFiles({ tickMs: 15 })) {
   await client.localChange({
     kind: "rename",
@@ -118,8 +177,8 @@ async function startFolderCopy(client = fakeFiles({ tickMs: 15 })) {
   });
   const afterFirstChild = deferred<void>();
   const continueQueueing = deferred<void>();
-  const originalUpload = client.upload.bind(client);
-  const upload = vi.spyOn(client, "upload").mockImplementationOnce(async (...args) => {
+  const originalUpload = client.copyFile.bind(client);
+  const upload = vi.spyOn(client, "copyFile").mockImplementationOnce(async (...args) => {
     const id = await originalUpload(...args);
     afterFirstChild.resolve();
     await continueQueueing.promise;
@@ -148,7 +207,7 @@ async function startFolderCopy(client = fakeFiles({ tickMs: 15 })) {
     .click();
   await page.getByRole("button", { name: "Copy selected to Destination" }).click();
   await afterFirstChild.promise;
-  const session = upload.mock.calls[0]![0];
+  const session = upload.mock.calls[0]![0].to!;
   return {
     client,
     dest,
@@ -178,7 +237,7 @@ it.each(["switch hosts", "unmount"] as const)(
     expect(close).not.toHaveBeenCalled();
     continueQueueing.resolve();
     await expect.poll(() => close.mock.calls).toEqual([[session]]);
-    expect(upload.mock.calls.map(([id]) => id)).toEqual([session, session]);
+    expect(upload.mock.calls.map(([spec]) => spec.to)).toEqual([session, session]);
     expect(cleanup).not.toHaveBeenCalled();
     await expect
       .poll(async () => (await client.transfers()).map((t) => t.status.kind))
@@ -246,7 +305,7 @@ it.each(["cancel", "restart"] as const)(
 it("delivers an enqueue rejection to the reopened destination when there are no queue rows", async () => {
   const client = fakeFiles();
   const pending = deferred<void>();
-  const upload = vi.spyOn(client, "upload").mockImplementation(async () => {
+  const upload = vi.spyOn(client, "copyFile").mockImplementation(async () => {
     await pending.promise;
     throw new Error("Destination rejected the write");
   });
@@ -532,12 +591,12 @@ it("restarts the original selection in a fresh folder after reopening Host tools
   await reopened.getByRole("button", { name: "Restart group in a new folder" }).click();
   const form = reopened.getByRole("form", { name: "Restart transfer group" });
   const mkdir = vi.spyOn(client, "change");
-  const upload = vi.spyOn(client, "upload");
+  const upload = vi.spyOn(client, "copyFile");
   await form.getByLabelText("New folder name").fill("Restart");
   await form.getByRole("button", { name: "Restart copy" }).click();
   await expect.poll(() => upload.mock.calls.length).toBe(1);
-  expect(upload.mock.calls[0]?.[2]).toContain(".tauminus-copy-");
-  expect(upload.mock.calls[0]?.[3]).toBe(false);
+  expect(upload.mock.calls[0]?.[0].into).toContain(".tauminus-copy-");
+  expect(upload.mock.calls[0]?.[0].replace).toBeNull();
   expect(
     mkdir.mock.calls.some(
       ([, change]) => change.kind === "transferMkdir" && change.name === "Restart",

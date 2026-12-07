@@ -40,6 +40,8 @@ pub(super) async fn download(
     job: &Download,
     progress: watch::Sender<TransferProgress>,
     mut cancel: watch::Receiver<()>,
+    interactive: bool,
+    approval: Option<tauminus_app::FileVersion>,
 ) -> Result<u64, SftpError> {
     // One stat: the size it reports is the most this copies.
     let remote = sftp.stat_path(&job.remote).await?;
@@ -134,7 +136,17 @@ pub(super) async fn download(
     }
     #[cfg(not(unix))]
     drop(file);
-    let fresh = commit(&part, &job.local, job.overwrite).await?;
+    if let Some(approval) = approval {
+        let current = tokio::fs::symlink_metadata(&job.local)
+            .await
+            .ok()
+            .as_ref()
+            .and_then(tauminus_app::FileVersion::local);
+        if current != Some(approval) {
+            return Err(SftpError::Exists(job.local.display().to_string()));
+        }
+    }
+    let fresh = commit(&part, &job.local, job.overwrite, interactive).await?;
     #[cfg(unix)]
     if fresh && let Some(mode) = remote.mode {
         use std::os::unix::fs::PermissionsExt as _;
@@ -426,7 +438,12 @@ async fn same_file(_open: &tokio::fs::File, path: &Path) -> bool {
 
 /// Puts a finished partial copy in place: replacing what is there only
 /// when asked to. True when the final name was created exclusively.
-async fn commit(part: &Path, local: &Path, overwrite: bool) -> Result<bool, SftpError> {
+async fn commit(
+    part: &Path,
+    local: &Path,
+    overwrite: bool,
+    interactive: bool,
+) -> Result<bool, SftpError> {
     match tokio::fs::hard_link(part, local).await {
         Ok(()) => {
             tokio::fs::remove_file(part).await?;
@@ -438,10 +455,11 @@ async fn commit(part: &Path, local: &Path, overwrite: bool) -> Result<bool, Sftp
         }
         // FAT, exFAT, and some network shares have no hard links.
         Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-            ) =>
+            if !interactive
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
         {
             if tokio::fs::symlink_metadata(local).await.is_ok() {
                 return Err(SftpError::Exists(local.display().to_string()));
@@ -663,6 +681,8 @@ pub(super) async fn upload(
     job: &Upload,
     progress: watch::Sender<TransferProgress>,
     mut cancel: watch::Receiver<()>,
+    interactive: bool,
+    approval: Option<tauminus_app::FileVersion>,
 ) -> Result<u64, SftpError> {
     let local = tokio::fs::metadata(&job.local).await?;
     if !local.is_file() {
@@ -671,16 +691,23 @@ pub(super) async fn upload(
             job.local.display()
         ))));
     }
-    // `lstat`: a link at the target is replaced by the file, never written
-    // through.
-    let existing = sftp
+    let lookup = sftp
         .raw
         .lstat(job.remote.as_str())
         .await
-        .ok()
-        .map(|a| a.attrs);
-    if !job.overwrite && existing.is_some() {
+        .map(|reply| reply.attrs);
+    let existing = if interactive {
+        target_state(lookup, job.overwrite)?
+    } else {
+        lookup.ok()
+    };
+    if !approval_matches(approval, existing.as_ref()) {
         return Err(SftpError::Exists(job.remote.clone()));
+    }
+    if let Some(attrs) = &existing {
+        if !job.overwrite || (interactive && (!attrs.is_regular() || !sftp.posix_rename)) {
+            return Err(SftpError::Exists(job.remote.clone()));
+        }
     }
     let now = Source {
         host: job.host.clone(),
@@ -738,19 +765,41 @@ pub(super) async fn upload(
         let _ = sftp.raw.close(handle.as_str()).await;
         return Err(SftpError::Changed);
     }
-    finish_upload(sftp, &handle, existing, &local).await?;
-    if job.overwrite {
+    finish_upload(sftp, &handle, existing.as_ref(), &local, interactive).await?;
+    if !interactive && job.overwrite {
         sftp.rename_over(&part, &job.remote).await?;
-    } else if sftp
-        .raw
-        .rename(part.as_str(), job.remote.as_str())
-        .await
-        .is_err()
-    {
-        // A file appeared there meanwhile: SFTP 3's rename does not replace
-        // it, and neither does this.
-        let _ = sftp.raw.remove(part.as_str()).await;
-        return Err(SftpError::Exists(job.remote.clone()));
+    } else {
+        match existing {
+            Some(existing) => {
+                let current = target_state(
+                    sftp.raw
+                        .lstat(job.remote.as_str())
+                        .await
+                        .map(|reply| reply.attrs),
+                    true,
+                )?;
+                if !current.is_some_and(|current| {
+                    current.size == existing.size
+                        && current.mtime == existing.mtime
+                        && current.uid == existing.uid
+                        && current.gid == existing.gid
+                        && current.permissions == existing.permissions
+                }) {
+                    return Err(SftpError::Exists(job.remote.clone()));
+                }
+                sftp.posix_rename(&part, &job.remote)
+                    .await
+                    .map_err(server_error)?;
+            }
+            None => {
+                if let Err(error) = sftp.raw.rename(part.as_str(), job.remote.as_str()).await {
+                    if sftp.raw.lstat(job.remote.as_str()).await.is_ok() {
+                        return Err(SftpError::Exists(job.remote.clone()));
+                    }
+                    return Err(server_error(error));
+                }
+            }
+        }
     }
     let _ = tokio::fs::remove_file(&record).await;
     let _ = tokio::fs::remove_file(&part_record).await;
@@ -798,6 +847,36 @@ async fn prepare_part(
     fresh_part(sftp, (&job.remote, job.owner), record, part_record, now).await
 }
 
+fn approval_matches(
+    approval: Option<tauminus_app::FileVersion>,
+    existing: Option<&FileAttributes>,
+) -> bool {
+    approval.is_none_or(|approved| {
+        existing.is_some_and(|attributes| {
+            attributes.is_regular()
+                && attributes.size == Some(approved.size)
+                && attributes.mtime.map(u64::from) == approved.modified
+                && attributes.permissions.map(|mode| mode & 0o7777) == approved.mode
+        })
+    })
+}
+
+fn target_state(
+    lookup: Result<FileAttributes, russh_sftp::client::error::Error>,
+    replacing: bool,
+) -> Result<Option<FileAttributes>, SftpError> {
+    use russh_sftp::client::error::Error as RawError;
+    use russh_sftp::protocol::StatusCode;
+    match lookup {
+        Ok(attrs) if replacing && attrs.permissions.is_none() => Err(SftpError::Server(
+            "the destination host does not report the mode of the file to replace".into(),
+        )),
+        Ok(attrs) => Ok(Some(attrs)),
+        Err(RawError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(error) => Err(server_error(error)),
+    }
+}
+
 /// Sets the finished file's permissions on its handle, so nothing at the
 /// path is followed, and closes it: the target's when it replaces one, the
 /// local file's for a new one, never with setuid, setgid, or sticky bits
@@ -805,8 +884,9 @@ async fn prepare_part(
 async fn finish_upload(
     sftp: &Sftp,
     handle: &str,
-    existing: Option<FileAttributes>,
+    existing: Option<&FileAttributes>,
     local: &std::fs::Metadata,
+    interactive: bool,
 ) -> Result<(), SftpError> {
     let mode = existing
         .filter(|e| !e.is_symlink())
@@ -835,7 +915,30 @@ async fn finish_upload(
     // Best effort: some servers refuse it (AWS Transfer by default), and
     // the file is the point; the handle closes either way.
     let _ = sftp.raw.fsetstat(handle, attrs).await;
-    sftp.raw.close(handle).await.map_err(server_error)?;
+    let verified = if interactive && existing.is_some() {
+        sftp.raw
+            .fstat(handle)
+            .await
+            .map_err(server_error)
+            .and_then(|reply| {
+                if reply
+                    .attrs
+                    .permissions
+                    .is_some_and(|permissions| permissions & 0o7777 == mode)
+                {
+                    Ok(())
+                } else {
+                    Err(SftpError::Server(
+                        "The server did not confirm the replacement permissions.".into(),
+                    ))
+                }
+            })
+    } else {
+        Ok(())
+    };
+    let closed = sftp.raw.close(handle).await.map_err(server_error);
+    verified?;
+    closed?;
     Ok(())
 }
 

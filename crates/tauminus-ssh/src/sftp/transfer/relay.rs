@@ -22,10 +22,10 @@ use tauminus_app::ports::{
 use tauminus_domain::{Source, Start, copy_mode, plan, remote_join, remote_parent};
 
 use super::{
-    OpenGuard, PartRecord, Recorded, copy_hosts, copy_record_name, create_private, fresh_part,
-    is_part_name, may_discard, open_private, open_resumable, owner_path, read_owner,
-    read_part_record, read_record, read_remote, remove_if_file, remove_part, resumable,
-    with_suffix, write_owner,
+    OpenGuard, PartRecord, Recorded, approval_matches, copy_hosts, copy_record_name,
+    create_private, fresh_part, is_part_name, may_discard, open_private, open_resumable,
+    owner_path, read_owner, read_part_record, read_record, read_remote, remove_if_file,
+    remove_part, resumable, target_state, with_suffix, write_owner,
 };
 use crate::sftp::{Sftp, base_name, is_eof, server_error};
 
@@ -186,6 +186,7 @@ struct Slot {
 struct Writer {
     sftp: Sftp,
     job: HostCopy,
+    approval: Option<tauminus_app::FileVersion>,
     now: Source,
     record: PathBuf,
     part_record: PathBuf,
@@ -205,6 +206,7 @@ pub(in crate::sftp) async fn open_write(
     sftp: Sftp,
     job: &HostCopy,
     source: &RemoteEntry,
+    approval: Option<tauminus_app::FileVersion>,
 ) -> Result<Arc<dyn RemoteWrite>, SftpError> {
     tokio::fs::create_dir_all(&job.state).await?;
     // A swap an earlier try left half done is settled before the target is
@@ -216,7 +218,7 @@ pub(in crate::sftp) async fn open_write(
         sftp.raw.lstat(job.to.as_str()).await.map(|a| a.attrs),
         job.overwrite,
     )?;
-    if !job.overwrite && existing.is_some() {
+    if (!job.overwrite && existing.is_some()) || !approval_matches(approval, existing.as_ref()) {
         return Err(SftpError::Exists(job.to.clone()));
     }
     let now = Source {
@@ -265,6 +267,7 @@ pub(in crate::sftp) async fn open_write(
     Ok(Arc::new(Writer {
         sftp,
         job: job.clone(),
+        approval,
         now,
         record,
         part_record,
@@ -285,22 +288,6 @@ pub(in crate::sftp) async fn open_write(
 /// is the lookup's own, and something that is there with no permissions
 /// reported (so not known to be anything but a regular file) cannot be
 /// replaced safely: the copy could widen it.
-fn target_state(
-    lookup: Result<FileAttributes, russh_sftp::client::error::Error>,
-    replacing: bool,
-) -> Result<Option<FileAttributes>, SftpError> {
-    use russh_sftp::client::error::Error as RawError;
-    use russh_sftp::protocol::StatusCode;
-    match lookup {
-        Ok(attrs) if replacing && attrs.permissions.is_none() => Err(SftpError::Server(
-            "the destination host does not report the mode of the file to replace".into(),
-        )),
-        Ok(attrs) => Ok(Some(attrs)),
-        Err(RawError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
-        Err(error) => Err(server_error(error)),
-    }
-}
-
 /// Removes the partial copy an old record names before a new record
 /// replaces it. Copies keep records of their own, so the old one is of a
 /// copy to this same target (maybe of another source): its partial file is
@@ -474,6 +461,9 @@ impl Writer {
     async fn judge_aside(&self, old: &str) -> Result<Option<u32>, SftpError> {
         let looked = target_state(self.sftp.raw.lstat(old).await.map(|a| a.attrs), true);
         match looked {
+            Ok(ref attrs) if !approval_matches(self.approval, attrs.as_ref()) => Err(self
+                .restore(old, SftpError::Exists(self.job.to.clone()))
+                .await),
             Ok(Some(attrs)) if attrs.is_symlink() => Ok(None),
             Ok(Some(attrs)) => Ok(attrs.permissions),
             Ok(None) => Ok(None),
@@ -711,7 +701,9 @@ impl RemoteWrite for Writer {
                     .map(|a| a.attrs),
                 self.job.overwrite,
             )?;
-            if !self.job.overwrite && current.is_some() {
+            if (!self.job.overwrite && current.is_some())
+                || !approval_matches(self.approval, current.as_ref())
+            {
                 return self.conflict(&part, &handle).await;
             }
             // Replacing is a swap that fixes the file whose mode this

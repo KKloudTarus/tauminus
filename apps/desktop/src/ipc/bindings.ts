@@ -763,6 +763,8 @@ export const commands = {
 	 *  The bytes stream through this machine and touch no file on it.
 	 */
 	transferCopy: (from: number, path: string, to: number, into: string, overwrite: boolean) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_copy", { from, path, to, into, overwrite })),
+	transferSftpFile: (spec: SftpCopySpec) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_sftp_file", { spec })),
+	transferResolve: (id: number, revision: number, choice: ConflictChoiceSpec, prompts: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resolve", { id, revision, choice, prompts })),
 	transfersStatus: () => __TAURI_INVOKE<TransferView[]>("transfers_status"),
 	/**
 	 *  Stops a transfer for good and removes its part files. False when it
@@ -1391,6 +1393,8 @@ export type CommandError = {
 	class?: ErrorClassView | null,
 };
 
+export type ConflictChoiceSpec = "replace" | "skip" | "keepBoth";
+
 export type ConnectionView = { kind: "connecting"; 
 /**  The link is up and the host's current state is being read. */
 syncing: boolean } | { kind: "connected" } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null; reason: string; class: ErrorClassView } | { kind: "needsAttention"; reason: string; retryAtMs: number | null; class: ErrorClassView } | { kind: "unreachable"; sinceMs: number | null; reason: string; class: ErrorClassView } | { kind: "disabled" };
@@ -1646,6 +1650,12 @@ export type FailureView = {
 };
 
 export type FamilyView = "posix" | "windows";
+
+export type FileVersionSpec = {
+	size: string,
+	modified: string | null,
+	mode: number | null,
+};
 
 /**  What a pane may offer at a password prompt. */
 export type FillOfferView = {
@@ -3534,6 +3544,16 @@ export type SettledView = {
 
 export type SetupSpec = { kind: "locked" } | { kind: "off" } | { kind: "on"; through: TargetKind; shown: string };
 
+/**  A file picked in the SFTP page. None means this computer. */
+export type SftpCopySpec = {
+	from: number | null,
+	path: string,
+	to: number | null,
+	into: string,
+	name: string,
+	replace: FileVersionSpec | null,
+};
+
 export type SftpHandle = {
 	id: number,
 	/**  The login folder, where browsing starts. */
@@ -3757,7 +3777,7 @@ export type TransferProtocolView = "zmodem" |
 /**  trzsz (ADR 0031). */
 "trzsz";
 
-export type TransferStatusSpec = { kind: "queued" } | { kind: "transferring" } | { kind: "paused" } | { kind: "completed" } | { kind: "cancelled" } | 
+export type TransferStatusSpec = { kind: "queued" } | { kind: "transferring" } | { kind: "paused" } | { kind: "completed" } | { kind: "cancelled" } | { kind: "skipped" } | { kind: "conflict"; reason: string; can_replace: boolean } | 
 /**  With the cause, for the row and its tooltip. */
 { kind: "failed"; reason: string };
 
