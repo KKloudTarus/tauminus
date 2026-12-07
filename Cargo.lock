@@ -5688,6 +5688,8 @@ dependencies = [
  "sha2",
  "tauminus-app",
  "tauminus-domain",
+ "tauminus-store",
+ "tokio",
 ]
 
 [[package]]

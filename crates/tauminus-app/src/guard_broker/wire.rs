@@ -15,7 +15,7 @@
 //! field against its limit while it parses. An error carries no text of the
 //! frame: serde quotes values, and a command may be in one.
 
-use serde::de::{Deserializer, Error as _, IgnoredAny};
+use serde::de::{Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
 use tauminus_domain::agent_journal::HELPER_PROTOCOL;
 
@@ -212,6 +212,16 @@ pub enum ToBroker {
     Unregister {
         agent: Key,
     },
+    CallAck {
+        id: u64,
+        revision: u64,
+        outcome: Outcome,
+        status: RecordStatus,
+    },
+    SpoolAck {
+        epoch: Key,
+        upto: u64,
+    },
     Answer {
         id: u64,
         revision: u64,
@@ -250,6 +260,28 @@ pub struct CallFields {
     pub findings: Vec<Finding>,
 }
 
+/// The compact offline denial from ADR 0045. No command text is present.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpoolRecord {
+    pub e: Key,
+    pub n: Num,
+    #[serde(deserialize_with = "nullable")]
+    pub a: Option<Key>,
+    pub t: Num,
+    pub r: Line<64>,
+    #[serde(deserialize_with = "nullable")]
+    pub d: Option<Line<64>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordStatus {
+    Recorded,
+    RecordingFailed,
+    RecordingBacklog,
+}
+
 /// A frame from the broker to the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FromBroker {
@@ -282,21 +314,25 @@ pub enum FromBroker {
         id: Num,
         reason: Line<64>,
     },
-    /// A finished call, for the sealed event of ADR 0038 (`M6-09`). Parsed and
-    /// checked here, and used by nothing yet.
+    /// A decision which requires a durable record before the helper may allow it.
     Call {
         call: CallFields,
+        outcome: Outcome,
+        reason: Line<64>,
+    },
+    CallFinished {
+        id: Num,
+        revision: Num,
         outcome: Outcome,
         reason: Line<64>,
     },
     Probe {
         agent: Key,
     },
-    /// Denials the broker spooled, for `M6-09`. The records are counted and
-    /// not read.
+    /// Offline denials replayed together in one durable transaction.
     Spooled {
         epoch: Key,
-        records: usize,
+        records: Vec<SpoolRecord>,
         dropped: Option<Num>,
         upto: Num,
     },
@@ -305,7 +341,7 @@ pub enum FromBroker {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
     Allowed,
@@ -369,12 +405,18 @@ enum Raw {
         outcome: Outcome,
         reason: Line<64>,
     },
+    CallFinished {
+        id: Num,
+        revision: Num,
+        outcome: Outcome,
+        reason: Line<64>,
+    },
     Probe {
         agent: Key,
     },
     Spooled {
         epoch: Key,
-        records: Vec<IgnoredAny>,
+        records: Vec<SpoolRecord>,
         #[serde(deserialize_with = "nullable")]
         dropped: Option<Num>,
         upto: Num,
@@ -449,6 +491,17 @@ impl TryFrom<Raw> for FromBroker {
                 outcome,
                 reason,
             },
+            Raw::CallFinished {
+                id,
+                revision,
+                outcome,
+                reason,
+            } => Self::CallFinished {
+                id,
+                revision,
+                outcome,
+                reason,
+            },
             Raw::Probe { agent } => Self::Probe { agent },
             Raw::Spooled {
                 epoch,
@@ -456,12 +509,28 @@ impl TryFrom<Raw> for FromBroker {
                 dropped,
                 upto,
             } => {
-                if records.len() > MAX_SPOOLED {
+                let mut previous = 0;
+                if records.len() > MAX_SPOOLED
+                    || !records.iter().all(|record| {
+                        let valid = record.e == epoch
+                            && record.n.0 > previous
+                            && record.d.as_ref().is_none_or(|digest| {
+                                let value = digest.as_str().as_bytes();
+                                value.len() == 64
+                                    && value
+                                        .iter()
+                                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                            });
+                        previous = record.n.0;
+                        valid
+                    })
+                    || previous != upto.0
+                {
                     return Err(WireError::Invalid);
                 }
                 Self::Spooled {
                     epoch,
-                    records: records.len(),
+                    records,
                     dropped,
                     upto,
                 }

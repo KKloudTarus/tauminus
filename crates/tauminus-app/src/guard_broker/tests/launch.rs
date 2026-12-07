@@ -42,10 +42,15 @@ struct Rig {
 }
 
 fn rig(hook_in_plan: bool) -> Rig {
+    rig_with_audit(hook_in_plan, Arc::new(super::super::audit::MemoryAudit))
+}
+
+fn rig_with_audit(hook_in_plan: bool, audit: Arc<dyn super::super::audit::GuardAudit>) -> Rig {
     let channels = Channels::new();
     let helper = Helper::ok();
     let broker = GuardBroker::new(
         GuardDeps {
+            audit,
             transport: Arc::clone(&channels) as _,
             policy: Policy::at(1) as _,
             helper: Arc::clone(&helper) as _,
@@ -242,7 +247,7 @@ async fn a_failed_start_gives_the_broker_back() {
     let guard = Arc::clone(&rig.guard);
     let task = tokio::spawn(async move {
         guard
-            .start_guarded(&host(), "Claude Code", async {
+            .start_guarded(&host(), None, "Claude Code", async {
                 Err(AgentRuntimeError::Failed("tmux said no".into()))
             })
             .await
@@ -261,7 +266,7 @@ async fn start_guarded_registers_the_agent_it_started() {
     let guard = Arc::clone(&rig.guard);
     let task = tokio::spawn(async move {
         guard
-            .start_guarded(&host(), "Claude Code", async { Ok(started(7)) })
+            .start_guarded(&host(), None, "Claude Code", async { Ok(started(7)) })
             .await
     });
     peer.handshake(1).await;
@@ -480,4 +485,38 @@ async fn a_keep_of_an_older_link_stops_the_newer_broker_after_its_last_session()
     let stopped_at = stay_live(&rig, &mut second, KEEP_STARTING.as_secs() + 5).await;
     assert!(stopped_at.is_some(), "a broker with no user kept running");
     assert!(second.terminated());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sealed_call_belongs_to_the_launch_project_and_runtime_session_after_teardown() {
+    use super::super::audit::GuardBatch;
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(true, Arc::new(super::run::ControlledAudit(writes)));
+    let mut peer = rig.channels.add(16);
+    let guard = Arc::clone(&rig.guard);
+    let task = tokio::spawn(async move {
+        let project = tauminus_domain::ProjectId::parse("example").unwrap();
+        guard
+            .start_guarded(&host(), Some(&project), "Claude Code", async {
+                Ok(started(7))
+            })
+            .await
+    });
+    peer.handshake(1).await;
+    accept(&mut peer, &agent(7)).await;
+    task.await.unwrap().unwrap();
+    peer.send(&serde_json::json!({"type":"call","id":1,"revision":1,"agent":agent(7),"session":null,"cwd":"/work",
+        "command":"echo guard-fixture","findings":[],"outcome":"allowed","reason":""}).to_string()).await;
+    let (GuardBatch::Call(event), done) = events.recv().await.unwrap() else {
+        panic!("expected a call")
+    };
+    rig.guard.session_ended(&session(7));
+    until(|| peer.terminated()).await;
+    done.send(true).unwrap();
+    assert_eq!(event.project.as_deref(), Some("example"));
+    assert_eq!(
+        event.session.as_deref(),
+        Some("web/tmux:4242:1700000000/$7")
+    );
+    assert_eq!(event.agent.as_deref(), Some(agent(7).as_str()));
 }

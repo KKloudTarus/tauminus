@@ -77,6 +77,7 @@ enum Event {
         reply: SyncSender<Reply>,
     },
     Closed(ConnId),
+    Replied(ConnId, bool),
     Evaluated {
         id: u64,
         revision: u64,
@@ -238,8 +239,7 @@ pub(crate) fn run(socket: &Path) -> i32 {
 }
 
 /// The verdict a client gets. Once a frame to the desktop was lost, an allow
-/// becomes `check-failed`: the core queues a call's record before its
-/// verdict, so an allow is given only when its record was queued.
+/// becomes `check-failed`, even if its recording receipt had arrived.
 fn after_loss(reply: Reply, link_lost: bool) -> Reply {
     match reply {
         Reply::Verdict {
@@ -353,6 +353,7 @@ impl Runtime {
                 self.replies.insert(conn, reply);
                 self.core.request(now, read_at, conn, request);
             }
+            Event::Replied(conn, written) => self.core.replied(conn, written),
             Event::Closed(conn) => {
                 self.replies.remove(&conn);
                 self.core.closed(now, conn);
@@ -422,13 +423,16 @@ impl Runtime {
                                 .is_some_and(|bytes| self.outbox.push(bytes));
                         if !pushed {
                             self.link_lost = true;
-                            self.core.exit(Exit::Error("queue-full"));
                             self.spool_lost(&frame);
+                            self.core.exit(Exit::Error("queue-full"));
                         }
                     }
                     Output::Reply(conn, reply) => {
-                        if let Some(sender) = self.replies.remove(&conn) {
-                            let _ = sender.try_send(after_loss(reply, self.link_lost));
+                        let sent = self.replies.remove(&conn).is_some_and(|sender| {
+                            sender.try_send(after_loss(reply, self.link_lost)).is_ok()
+                        });
+                        if !sent {
+                            self.core.replied(conn, false);
                         }
                     }
                     Output::Evaluate {
@@ -489,12 +493,13 @@ impl Runtime {
         else {
             return;
         };
-        let Some(spool) = self.spool.clone() else {
-            return;
-        };
         let reason = match outcome {
             Outcome::Allowed => Reason::CheckFailed,
             Outcome::Denied => Reason::from_id(reason).unwrap_or(Reason::CheckFailed),
+        };
+        self.core.unqueued(call.id, reason);
+        let Some(spool) = self.spool.clone() else {
+            return;
         };
         let lost = self.lost.get_or_insert_with(|| spawn_lost_spool(spool));
         // A full queue loses the record; the verdict stands either way.
@@ -756,11 +761,13 @@ fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>) {
     loop {
         match verdict.recv_timeout(POLL) {
             Ok(reply) => {
-                let _ = wire::write_frame(
+                let written = wire::write_frame(
                     &mut Deadline::new(stream, Instant::now() + REQUEST_READ),
                     &reply,
                     SOCKET_FRAME,
-                );
+                )
+                .is_ok();
+                let _ = events.send(Event::Replied(conn, written));
                 return;
             }
             Err(RecvTimeoutError::Disconnected) => return,

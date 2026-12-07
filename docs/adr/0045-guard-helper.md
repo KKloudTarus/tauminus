@@ -223,12 +223,13 @@ any language reads them exactly.
 
 | `type` | Fields | Broker action |
 |---|---|---|
-| `hello` | `protocol` (1) | Must be the first frame and come once. The broker answers `hello` at once, before it takes the lock. A second `hello` or another protocol number is a protocol error. |
+| `hello` | `protocol` (2) | Must be the first frame and come once. The broker answers `hello` at once, before it takes the lock. A second `hello` or another protocol number is a protocol error. |
 | `policy` | `revision`, `active`, `allow`, `deny` | Replaces the snapshot and answers `applied`. `revision` is at least 1 and must be above the current one, or it is a protocol error. Every held call is denied with `policy-changed` and reported as `cancelled`. |
 | `heartbeat` | `seq`, `revision` | Answers `heartbeat` with the same `seq`. `revision` is that of the last `policy` frame the desktop wrote on this channel, or 0 before the first. |
 | `register` | `agent`, `session` (or `null`), `name` | Adds the agent and answers `registered`, or `register-refused` past 256 agents. |
 | `unregister` | `agent` | Removes the agent and denies its held calls with `agent-ended`. |
 | `answer` | `id`, `revision`, `decision` (`allow` or `deny`) | See "Held calls". An `id` the broker does not hold is dropped, since the call may have ended already. |
+| `call-ack` | `id`, `revision`, `outcome`, `status` | A receipt for the proposed decision on this run. Only `recorded` permits an allow, after the sealed write commits. Both `recording-failed` and `recording-backlog` require a denial. |
 | `spool-ack` | `epoch`, `upto` | Answers one `spooled` frame with the same `epoch` and `upto`. The desktop recorded the records of that epoch numbered up to `upto`; the broker removes them (see "The spool of denials made without a broker"). An ack that names an epoch with no record left in the file changes nothing. |
 
 `revision` is the host's `PolicyRevision` of `M6-02`. It changes whenever the
@@ -272,7 +273,8 @@ reconnects."
 | `heartbeat` | `seq` | Answer to the desktop's heartbeat. |
 | `held` | `id`, `revision`, `agent`, `session`, `cwd`, `command`, `findings` | A call that needs the user. The desktop shows it (`M6-10`). |
 | `cancelled` | `id`, `reason` | A held call ended without an answer: policy change, deadline, agent ended, client gone. The desktop closes its dialog with the reason. |
-| `call` | `id`, `revision`, `agent`, `session`, `cwd`, `command`, `findings`, `outcome` (`allowed` or `denied`), `reason` | One record per finished call, for the sealed event of ADR 0038 (`M6-09`). |
+| `call` | `id`, `revision`, `agent`, `session`, `cwd`, `command`, `findings`, `outcome` (`allowed` or `denied`), `reason` | The proposed decision to seal under ADR 0038. A revoked decision may be followed by a denial for the same id. |
+| `call-finished` | `id`, `revision`, `outcome`, `reason` | Reports the result of delivering the verdict to the check. The desktop uses this result to settle a user's answer. |
 | `probe` | `agent` | The agent's `SessionStart` hook reached the broker. |
 | `spooled` | `epoch`, `records` (at most 1024, all of that epoch), `dropped` (`null` for an older epoch), `upto` | Denials the check, or a broker whose queue to the desktop overflowed, wrote to the spool that no `call` record holds. See "The spool of denials made without a broker". |
 | `error` | `code`: `broker-busy`, `folder-unsafe`, `socket-path-too-long`, `protocol-error`, `heartbeat-lost`, `queue-full` or `helper-changed` | Sent once before the broker exits on a failure it can name. |
@@ -302,8 +304,8 @@ after the reply.
 
 | `type` | Fields | Sent by |
 |---|---|---|
-| `check` | `protocol` (1), `agent`, `session` (or `null`), `cwd`, `command` | the check |
-| `probe` | `protocol` (1), `agent`, `session` (or `null`) | the check with `--probe` |
+| `check` | `protocol` (2), `agent`, `session` (or `null`), `cwd`, `command` | the check |
+| `probe` | `protocol` (2), `agent`, `session` (or `null`) | the check with `--probe` |
 | `verdict` | `decision` (`allow` or `deny`), `reason` (empty on allow) | the broker |
 
 A `probe` gets a `verdict` too. The broker allows it when the agent key is
@@ -519,7 +521,7 @@ folder". The spool survives a reboot, which `XDG_RUNTIME_DIR` does not.
 - Desktop: it records each record as a sealed denial event (`M6-09`) unless
   its number is at or below the highest number it recorded for that host and
   the record's own epoch. It keeps that mark for the 4 most recent epochs of
-  each host in `state.db`
+  each host in the same database transaction as the sealed events
   ([ADR 0042](0042-device-state.md#amendment-guard-helper-records)).
   `dropped` is the current epoch's running total, and the desktop records one
   event for each increase. A frame with `dropped` set to `null` changes no
@@ -552,8 +554,12 @@ folder". The spool survives a reboot, which `XDG_RUNTIME_DIR` does not.
 - A verdict with `incomplete` set is denied with `incomplete`. The command
   ends inside a quote, a heredoc or a continued line, so the shell would read
   part of it as something else.
-- A verdict with no finding allows at once, with no round trip to the desktop.
-  The broker then sends the `call` record.
+- For a verdict with no finding the broker proposes an allow and waits for a
+  matching durable receipt. The desktop's FIFO counts queued and in-flight
+  bytes against a shared 16 MiB limit. A call that exceeds the available
+  space receives a recording-backlog denial. A missing key or a failed
+  commit produces a recording-failed denial. A check spools either denial
+  for replay, with only a digest of the command.
 - A verdict with a finding, an unread part or an opaque part becomes a held
   call. Whether the dialog asks for the typed host name is the desktop's
   choice under the amended [ADR 0006](0006-prod-guard.md#amendment-high-impact-and-the-typed-host-name).
@@ -604,6 +610,7 @@ All deadlines use the monotonic clock.
 | Request read | 2 s | broker: from accept to the full request read | the broker writes `verdict` deny `bad-request` and closes; the check spools it (see the `bad-request` row of the failure table) |
 | Evaluation | 3 s | broker: from the request read to the verdict sent or the `held` frame written, queue time and a second evaluation included | deny `check-timeout` |
 | Hold | 300 s | broker: from the `held` frame written | deny `no-answer` |
+| Recording receipt | 4 s | broker, from proposing a decision | deny `recording-failed` |
 | Check total | 310 s | check: from start to the verdict read | deny `no-verdict` |
 | Spool write | 1 s | check: from the deny decision. The write runs in a thread, and the check stops waiting for it at 1 s, so a hung home folder cannot hold the denial back. A denial made before the verdict was awaited stops waiting at the end of the connect window at the latest, so the check exits by 2 s after the input read whatever the lookup and the spool did. A denial that comes out of the verdict wait (`no-verdict`, and the `broker-full` and `bad-request` verdicts, which the check spools) keeps its own 1 s, however late it arrives | the record is lost uncounted; the check still prints its denial and exits 2 |
 | CLI hook timeout | 330 s | Claude Code, from the hook's `timeout` | the CLI blocks the call (`"onFailure": "block"`, see "Claude Code on a guarded host") |
@@ -615,7 +622,7 @@ All deadlines use the monotonic clock.
 | Lock wait | 16 s | broker: from `hello` sent to `bound` sent; heartbeats are answered meanwhile | exit `broker-busy` |
 | Broker ready | 20 s | desktop: from the exec to `bound`, `applied` for the first policy and `registered` for the launching agent | launch refused |
 
-The 2 s connect, the 3 s evaluation and the 300 s hold add up to 305 s,
+The 2 s connect, 3 s evaluation, 300 s hold and 4 s recording wait add up to 309 s,
 inside the check's 310 s. A denial at 310 s spends at most 1 s more on the
 spool, so the check exits by 311 s, inside the CLI's 330 s. A check still
 running at 330 s is a timeout, which blocks the call. The 16 s lock wait is longer than the 15 s loss, so

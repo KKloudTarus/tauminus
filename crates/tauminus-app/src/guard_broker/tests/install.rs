@@ -665,7 +665,7 @@ fn the_output_of_version_is_read_strictly() {
     );
     for (code, out, err, want) in [
         (Some(0), "tauminus-guard 9.9.9 protocol 1\n", "", "Bad"),
-        (Some(0), "tauminus-guard 1.2.3 protocol 2\n", "", "Bad"),
+        (Some(0), "tauminus-guard 1.2.3 protocol 99\n", "", "Bad"),
         (Some(0), "", "", "Bad"),
         (Some(1), "", "", "Bad"),
         (None, "", "", "Bad"),
@@ -1567,6 +1567,7 @@ async fn launch_gate(rig: &Rig) -> (Result<(), String>, usize) {
     channels.add_error(OpenError::NoLink);
     let broker = GuardBroker::new(
         GuardDeps {
+            audit: Arc::new(super::super::audit::MemoryAudit),
             transport: Arc::clone(&channels) as _,
             policy: Policy::at(1) as _,
             helper: Arc::clone(&rig.installer) as _,

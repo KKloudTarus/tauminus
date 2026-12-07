@@ -23,12 +23,14 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::Unavailable;
+use super::audit::{AuditError, Completion, GuardAudit, GuardBatch, GuardEvent, Receipt, Writer};
 use super::core::{ApprovalId, Close, Core, Expected, In, Out, Ready, ReplyRefusal, Snapshot, Why};
 use super::hub::{
     ApprovalStream, Availability, BrokerState, Claim, Cmd, Hub, LiveInfo, Reservation, TaskEnd,
 };
 use super::ports::{BrokerTransport, ExpectedHelper, OpenError, PolicyError, PolicySource};
 use super::wire::{self, Choice, DESKTOP_FRAME, Decoder, Key};
+use super::wire::{Outcome, RecordStatus};
 use crate::ports::{TerminalEvent, TerminalInput, TerminalStream, Terminator};
 
 /// How long the exec channel may take to open.
@@ -47,6 +49,7 @@ pub const STABLE_RUN: Duration = Duration::from_secs(60);
 
 /// What the broker is built from.
 pub struct GuardDeps {
+    pub audit: Arc<dyn GuardAudit>,
     pub transport: Arc<dyn BrokerTransport>,
     pub policy: Arc<dyn PolicySource>,
     pub helper: Arc<dyn ExpectedHelper>,
@@ -140,6 +143,7 @@ pub enum StartResult {
 
 pub struct GuardBroker {
     deps: GuardDeps,
+    writer: Arc<Writer>,
     hub: Arc<Hub>,
     tasks: AtomicU64,
     runs: AtomicU64,
@@ -170,6 +174,7 @@ impl GuardBroker {
     pub fn new(deps: GuardDeps, seed: u64) -> Arc<Self> {
         Arc::new(Self {
             deps,
+            writer: Arc::new(Writer::default()),
             hub: Arc::new(Hub::default()),
             tasks: AtomicU64::new(0),
             runs: AtomicU64::new(seed),
@@ -372,6 +377,17 @@ impl GuardBroker {
         session: Option<&str>,
         name: &str,
     ) -> Result<(), RegisterError> {
+        self.register_scoped(host, agent, session, name, None).await
+    }
+
+    pub(super) async fn register_scoped(
+        &self,
+        host: &HostId,
+        agent: &str,
+        session: Option<&str>,
+        name: &str,
+        scope: Option<Scope>,
+    ) -> Result<(), RegisterError> {
         let agent = Key::new(agent).ok_or(RegisterError::BadKey)?;
         let session = match session {
             Some(token) => Some(Key::new(token).ok_or(RegisterError::BadKey)?),
@@ -395,12 +411,33 @@ impl GuardBroker {
             agent,
             session,
             name,
+            scope,
             respond,
         })
         .map_err(|_| RegisterError::Refused)?;
         match timeout(ANSWER, answer).await {
             Ok(Ok(true)) => Ok(()),
             _ => Err(RegisterError::Refused),
+        }
+    }
+
+    /// Queue cursor removal behind writes already accepted for this host.
+    pub fn forget_recording_host(
+        &self,
+        host: &HostId,
+    ) -> impl Future<Output = Result<(), AuditError>> + use<> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let batch = GuardBatch::ForgetHost(host.as_str().to_owned());
+        let completed = self.writer.enqueue(&self.deps.audit, batch, Receipt::Forget, &tx, || true);
+        async move {
+            let result = match completed {
+                Some(done) => Some(done),
+                None => rx.recv().await,
+            };
+            match result {
+                Some((Receipt::Forget, RecordStatus::Recorded)) => Ok(()),
+                _ => Err(AuditError::Failed),
+            }
         }
     }
 
@@ -569,13 +606,29 @@ impl Drop for ChannelEnd {
     }
 }
 
+fn unix_ms() -> u64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
 type PolicyRead = Pin<Box<dyn Future<Output = Result<Snapshot, PolicyError>> + Send>>;
 
 /// A reply being carried out: whom to tell, the call it answers and the claim
 /// that decides whether that call is still answered.
 type HeldReply = (oneshot::Sender<Result<(), ReplyRefusal>>, u64, Arc<Claim>);
 
+#[derive(Debug, Clone)]
+pub(super) struct Scope {
+    pub session: String,
+    pub project: Option<String>,
+}
+
 struct Driver<'a> {
+    completion: tokio::sync::mpsc::UnboundedSender<Completion>,
+    completed: tokio::sync::mpsc::UnboundedReceiver<Completion>,
+    scopes: HashMap<Key, Scope>,
     broker: &'a GuardBroker,
     host: &'a HostId,
     task: u64,
@@ -605,7 +658,11 @@ impl<'a> Driver<'a> {
         run: u64,
         stream: TerminalStream,
     ) -> Self {
+        let (completion, completed) = tokio::sync::mpsc::unbounded_channel();
         Self {
+            completion,
+            completed,
+            scopes: HashMap::new(),
             broker,
             host,
             task,
@@ -655,6 +712,19 @@ impl<'a> Driver<'a> {
                 .map(|ms| self.started + Duration::from_millis(ms));
             tokio::select! {
                 biased;
+                Some(done) = self.completed.recv() => {
+                    // The last operation that can release a check is this receipt.
+                    // A policy change during disk I/O must reach the helper first.
+                    let input = if matches!(&done, (Receipt::Call { outcome: Outcome::Allowed, .. }, RecordStatus::Recorded))
+                        && matches!(self.fence(&mut core).await, Fence::Slow | Fence::Ended)
+                    {
+                        In::PolicyUnavailable
+                    } else {
+                        Self::result(done)
+                    };
+                    let out = core.step(input, self.now());
+                    self.apply(&mut core, out, None);
+                }
                 event = self.events.recv() => {
                     self.on_event(&mut core, event);
                 }
@@ -819,12 +889,18 @@ impl<'a> Driver<'a> {
                 agent,
                 session,
                 name,
+                scope,
                 respond,
             } => {
                 let now = self.now();
                 if respond.is_closed() || run != self.run || self.waiters.contains_key(&agent) {
                     let _ = respond.send(false);
                     return;
+                }
+                if let Some(scope) = scope {
+                    if !core.is_registered(&agent) {
+                        self.scopes.insert(agent.clone(), scope);
+                    }
                 }
                 self.waiters.insert(agent.clone(), respond);
                 let out = core.step(
@@ -840,6 +916,7 @@ impl<'a> Driver<'a> {
             Cmd::Unregister { run, agent } => {
                 let now = self.now();
                 if run == self.run {
+                    self.scopes.remove(&agent);
                     let out = core.step(In::Unregister { agent }, now);
                     self.apply(core, out, None);
                 }
@@ -873,6 +950,46 @@ impl<'a> Driver<'a> {
         fence
     }
 
+    fn result(done: Completion) -> In {
+        let (receipt, status) = done;
+        match receipt {
+            Receipt::Call {
+                id,
+                revision,
+                outcome,
+            } => In::Recorded {
+                id,
+                revision,
+                outcome,
+                status,
+            },
+            Receipt::Spool { epoch, upto } => In::SpoolRecorded {
+                epoch,
+                upto,
+                status,
+            },
+            Receipt::Forget => unreachable!("host deletion awaits its own completion"),
+        }
+    }
+
+    fn record(
+        &self,
+        batch: GuardBatch,
+        receipt: Receipt,
+        core: &mut Core,
+        queue: &mut VecDeque<Out>,
+    ) {
+        if let Some(done) = self.broker.writer.enqueue(
+            &self.broker.deps.audit,
+            batch,
+            receipt,
+            &self.completion,
+            || self.broker.hub.is_current(self.host, self.task, self.run),
+        ) {
+            queue.extend(core.step(Self::result(done), self.now()));
+        }
+    }
+
     /// Carries out what the core asked for. A write that fails ends the run
     /// through the core, and what that returns is carried out too. Returns
     /// whether a reply was written, for the step that had one.
@@ -898,6 +1015,82 @@ impl<'a> Driver<'a> {
                         queue.extend(core.step(input, now));
                     }
                 }
+                Out::RecordCall {
+                    call,
+                    outcome,
+                    reason,
+                    user,
+                } => {
+                    let scope = self.scopes.get(&call.agent);
+                    let receipt = Receipt::Call {
+                        id: call.id.0,
+                        revision: call.revision.0,
+                        outcome,
+                    };
+                    let event = GuardEvent {
+                        time_ms: unix_ms(),
+                        host: self.host.as_str().to_owned(),
+                        project: scope.and_then(|s| s.project.clone()),
+                        session: scope
+                            .map(|s| s.session.clone())
+                            .or_else(|| call.session.map(|k| k.as_str().to_owned())),
+                        agent: Some(call.agent.as_str().to_owned()),
+                        command_class: call
+                            .findings
+                            .into_iter()
+                            .map(|f| f.rule.into_string())
+                            .collect(),
+                        decision: match outcome {
+                            Outcome::Allowed => "allowed",
+                            Outcome::Denied => "denied",
+                        }
+                        .to_owned(),
+                        policy_revision: Some(call.revision.0),
+                        decided_by: if user { "user" } else { "guard-helper" }.to_owned(),
+                        reason: reason.into_string(),
+                        command: Some(call.command.into_string()),
+                        command_sha256: None,
+                    };
+                    self.record(GuardBatch::Call(event), receipt, core, &mut queue);
+                }
+                Out::RecordSpool {
+                    epoch,
+                    records,
+                    dropped,
+                    upto,
+                } => {
+                    let host = self.host.as_str().to_owned();
+                    let records = records
+                        .into_iter()
+                        .map(|r| {
+                            (
+                                r.n.0,
+                                GuardEvent {
+                                    time_ms: r.t.0,
+                                    host: host.clone(),
+                                    project: None,
+                                    session: None,
+                                    agent: r.a.map(|k| k.as_str().to_owned()),
+                                    command_class: Vec::new(),
+                                    decision: "denied".to_owned(),
+                                    policy_revision: None,
+                                    decided_by: "guard-helper".to_owned(),
+                                    reason: r.r.into_string(),
+                                    command: None,
+                                    command_sha256: r.d.map(|digest| digest.into_string()),
+                                },
+                            )
+                        })
+                        .collect();
+                    let batch = GuardBatch::Spool {
+                        host,
+                        records,
+                        dropped,
+                        epoch: epoch.as_str().to_owned(),
+                        time_ms: unix_ms(),
+                    };
+                    self.record(batch, Receipt::Spool { epoch, upto }, core, &mut queue);
+                }
                 Out::Approval(approval) => {
                     self.broker.hub.deliver(self.host, self.task, approval);
                 }
@@ -917,6 +1110,9 @@ impl<'a> Driver<'a> {
                     }
                 }
                 Out::RegisterRefused(agent) => {
+                    if !core.is_registered(&agent) {
+                        self.scopes.remove(&agent);
+                    }
                     if let Some(waiter) = self.waiters.remove(&agent) {
                         let _ = waiter.send(false);
                     }

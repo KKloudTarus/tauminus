@@ -406,7 +406,7 @@ fn the_golden_frames_of_the_desktop_link_hold() {
     };
     let written: Vec<String> = [
         ToDesktop::Hello {
-            protocol: 1,
+            protocol: PROTOCOL,
             version: "0.0.0",
             os: "linux",
             arch: "x86_64",
@@ -453,6 +453,12 @@ fn the_golden_frames_of_the_desktop_link_hold() {
         ToDesktop::Error {
             code: "folder-unsafe",
         },
+        ToDesktop::CallFinished {
+            id: 7,
+            revision: 3,
+            outcome: Outcome::Allowed,
+            reason: "",
+        },
     ]
     .iter()
     .map(|frame| serde_json::to_string(frame).unwrap())
@@ -470,5 +476,5 @@ fn the_golden_frames_of_the_desktop_link_hold() {
         parse::<FromDesktop>(line.as_bytes()).unwrap();
         to_broker += 1;
     }
-    assert_eq!(to_broker, 8);
+    assert_eq!(to_broker, 10);
 }

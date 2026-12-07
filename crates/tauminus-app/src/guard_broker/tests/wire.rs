@@ -55,6 +55,16 @@ fn the_frames_the_desktop_writes_are_the_golden_ones() {
             revision: 3,
             decision: Choice::Deny,
         },
+        ToBroker::CallAck {
+            id: 7,
+            revision: 3,
+            outcome: crate::guard_broker::wire::Outcome::Allowed,
+            status: crate::guard_broker::wire::RecordStatus::Recorded,
+        },
+        ToBroker::SpoolAck {
+            epoch: key(OTHER),
+            upto: 0,
+        },
     ];
     let golden = lines("to-broker");
     assert_eq!(golden.len(), written.len());
@@ -71,7 +81,7 @@ fn the_frames_the_desktop_writes_are_the_golden_ones() {
 #[test]
 fn the_frames_the_broker_writes_all_parse() {
     let golden = lines("from-broker");
-    assert_eq!(golden.len(), 12);
+    assert_eq!(golden.len(), 13);
     let frames: Vec<FromBroker> = golden
         .iter()
         .map(|line| parse(line.as_bytes()).unwrap())
@@ -80,6 +90,7 @@ fn the_frames_the_broker_writes_all_parse() {
     assert!(matches!(frames[6], FromBroker::Held(_)));
     assert!(matches!(frames[8], FromBroker::Call { .. }));
     assert!(matches!(frames[11], FromBroker::Error { .. }));
+    assert!(matches!(frames[12], FromBroker::CallFinished { .. }));
 }
 
 #[test]
@@ -210,14 +221,31 @@ fn a_policy_that_does_not_fit_one_frame_is_refused_by_encode() {
 #[test]
 fn spooled_records_are_counted_and_capped() {
     let spooled = |n: usize| {
-        let records = vec![r#"{"e":"x","n":1}"#; n].join(",");
+        let records = (1..=n).map(|seq| format!(r#"{{"e":"{AGENT}","n":{seq},"a":null,"t":10,"r":"policy-unavailable","d":null}}"#)).collect::<Vec<_>>().join(",");
         format!(
-            r#"{{"type":"spooled","epoch":"{AGENT}","records":[{records}],"dropped":null,"upto":1}}"#
+            r#"{{"type":"spooled","epoch":"{AGENT}","records":[{records}],"dropped":null,"upto":{n}}}"#
         )
     };
     assert!(matches!(
         parse(spooled(1024).as_bytes()),
-        Ok(FromBroker::Spooled { records: 1024, .. })
+        Ok(FromBroker::Spooled { records, .. }) if records.len() == 1024
     ));
     assert!(parse(spooled(1025).as_bytes()).is_err());
+}
+
+#[test]
+fn spool_ack_range_must_match_the_validated_records_before_storage() {
+    let record = |epoch: &str, n: u64| serde_json::json!({"e":epoch,"n":n,"a":null,"t":1,"r":"policy-unavailable","d":null});
+    let batch = |records, upto| serde_json::json!({"type":"spooled","epoch":AGENT,"records":records,"upto":upto,"dropped":null});
+    for value in [
+        batch(vec![record(OTHER, 1)], 1),
+        batch(vec![record(AGENT, 1), record(AGENT, 1)], 1),
+        batch(vec![record(AGENT, 2), record(AGENT, 1)], 1),
+        batch(vec![record(AGENT, 1)], 3),
+    ] {
+        assert_eq!(
+            parse(&serde_json::to_vec(&value).unwrap()),
+            Err(WireError::Invalid)
+        );
+    }
 }

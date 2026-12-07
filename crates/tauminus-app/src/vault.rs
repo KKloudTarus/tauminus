@@ -1018,6 +1018,24 @@ impl Vault {
         .await
     }
 
+    /// Supplies the recordings public key for passive sealed writers. An open
+    /// vault can initialize and authenticate it without extending the idle timeout.
+    pub async fn recording_public_key(&self) -> Result<[u8; 32], VaultError> {
+        match self
+            .with_open_as(false, |vault| {
+                let (keys, made) = vault.recording_keys()?;
+                if made {
+                    saved(vault)?;
+                }
+                Ok(keys.public)
+            })
+            .await
+        {
+            Err(VaultError::Locked) => self.recordings_public().await.ok_or(VaultError::Locked),
+            result => result,
+        }
+    }
+
     /// The recordings' public key, while locked too.
     pub async fn recordings_public(&self) -> Option<[u8; 32]> {
         let backend = Arc::clone(&self.backend);

@@ -8,7 +8,8 @@
 //!
 //! Invariants:
 //! - A call allows only on a verdict of the current snapshot with no
-//!   finding, or on an `answer` with its id and the current revision.
+//!   finding, or on an `answer` with its id and the current revision. The
+//!   proposed allow must also receive its matching durable recording receipt.
 //! - Every other end of a call denies it, and a call ends once.
 //! - At most 16 calls are held and at most 4 per agent are queued or
 //!   evaluated; one evaluation runs at a time.
@@ -25,17 +26,20 @@ use tauminus_domain::{CheckFailure, Decision, Policy, PolicyRevision, Verdict, a
 use crate::reason::Reason;
 use crate::spool::Batch;
 use crate::wire::{
-    CallFields, Choice, FromDesktop, Key, Outcome, PROTOCOL, Reply, Request, ToDesktop, WireFinding,
+    CallFields, Choice, FromDesktop, Key, Outcome, PROTOCOL, RecordStatus, Reply, Request,
+    ToDesktop, WireFinding,
 };
 
 /// No frame from the desktop for this long ends the broker.
 pub(crate) const LOSS: Duration = Duration::from_secs(15);
-/// From the request read to the verdict sent or the `held` frame written.
 /// How long a comparison of the helper binary may run before the broker
 /// ends: a stalled folder must not leave the broker vouching for a binary it
 /// cannot read.
 pub(crate) const HELPER_CHECK: Duration = Duration::from_secs(5);
+/// From the request read to the decision proposed or the `held` frame written.
 pub(crate) const EVALUATION: Duration = Duration::from_secs(3);
+/// From the proposed decision to its durable recording receipt.
+pub(crate) const RECORD_WAIT: Duration = Duration::from_secs(4);
 /// From the `held` frame written to the answer.
 pub(crate) const HOLD: Duration = Duration::from_secs(300);
 pub(crate) const MAX_HELD: usize = 16;
@@ -91,6 +95,10 @@ enum State {
     Held {
         since: Instant,
     },
+    Recording {
+        since: Instant,
+        reason: Option<Reason>,
+    },
 }
 
 #[derive(Debug)]
@@ -122,6 +130,8 @@ pub(crate) struct Core {
     agents: HashMap<Key, Option<Key>>,
     calls: HashMap<u64, Call>,
     by_conn: HashMap<ConnId, u64>,
+    /// Verdicts sent to the socket worker, awaiting the result of its write.
+    delivering: HashMap<ConnId, (u64, u64, Option<Reason>)>,
     /// Queued calls per agent, and the agents with a queued call in round
     /// robin order.
     queues: HashMap<Key, VecDeque<u64>>,
@@ -155,6 +165,7 @@ impl Core {
             agents: HashMap::new(),
             calls: HashMap::new(),
             by_conn: HashMap::new(),
+            delivering: HashMap::new(),
             queues: HashMap::new(),
             order: VecDeque::new(),
             busy: HashMap::new(),
@@ -184,6 +195,7 @@ impl Core {
         let calls = self.calls.values().map(|call| match call.state {
             State::New | State::Queued | State::Evaluating => call.read_at + EVALUATION,
             State::Held { since } => since + HOLD,
+            State::Recording { since, .. } => since + RECORD_WAIT,
         });
         let helper = self.helper_pending.map(|since| since + HELPER_CHECK);
         calls
@@ -218,7 +230,7 @@ impl Core {
                 allow,
                 deny,
             } => match crate::wire::policy(revision, active, &allow, &deny) {
-                Some(policy) if revision.0 > self.revision => self.apply(policy),
+                Some(policy) if revision.0 > self.revision => self.apply(now, policy),
                 _ => self.exit(Exit::Error("protocol-error")),
             },
             FromDesktop::Heartbeat { seq, revision } => {
@@ -245,6 +257,9 @@ impl Core {
                         reason: "too-many-agents",
                     }));
                 } else {
+                    if self.agents.get(&agent).is_some_and(|old| old != &session) {
+                        self.end_agent(now, &agent);
+                    }
                     self.agents.insert(agent.clone(), session);
                     self.out
                         .push(Output::Desktop(ToDesktop::Registered { agent }));
@@ -252,16 +267,7 @@ impl Core {
             }
             FromDesktop::Unregister { agent } => {
                 self.agents.remove(&agent);
-                let ids: Vec<u64> = self
-                    .calls
-                    .iter()
-                    .filter(|(_, call)| call.agent == agent)
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in ids {
-                    self.deny(id, Reason::AgentEnded);
-                }
-                self.dispatch();
+                self.end_agent(now, &agent);
             }
             FromDesktop::Answer {
                 id,
@@ -277,10 +283,18 @@ impl Core {
                     return;
                 }
                 match decision {
-                    _ if revision.0 != self.revision => self.deny(id.0, Reason::PolicyChanged),
-                    Choice::Allow => self.allow(id.0),
-                    Choice::Deny => self.deny(id.0, Reason::DeniedByUser),
+                    _ if revision.0 != self.revision => self.deny(now, id.0, Reason::PolicyChanged),
+                    Choice::Allow => self.allow(now, id.0),
+                    Choice::Deny => self.deny(now, id.0, Reason::DeniedByUser),
                 }
+            }
+            FromDesktop::CallAck {
+                id,
+                revision,
+                outcome,
+                status,
+            } => {
+                self.recorded(id.0, revision.0, outcome, status);
             }
             FromDesktop::SpoolAck { epoch, upto } => {
                 if self.spool_sent.as_ref() != Some(&(epoch.clone(), upto.0)) {
@@ -297,9 +311,22 @@ impl Core {
         }
     }
 
+    fn end_agent(&mut self, now: Instant, agent: &Key) {
+        let ids: Vec<u64> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| &call.agent == agent)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.deny(now, id, Reason::AgentEnded);
+        }
+        self.dispatch();
+    }
+
     /// A new snapshot. Held calls end with `policy-changed`: an approval
     /// of one revision never covers another (27-R5).
-    fn apply(&mut self, policy: Policy) {
+    fn apply(&mut self, now: Instant, policy: Policy) {
         self.revision = policy.revision.get();
         self.snapshot = Some(Arc::new(policy));
         self.out.push(Output::Desktop(ToDesktop::Applied {
@@ -308,11 +335,16 @@ impl Core {
         let held: Vec<u64> = self
             .calls
             .iter()
-            .filter(|(_, call)| matches!(call.state, State::Held { .. }))
+            .filter(|(_, call)| {
+                matches!(
+                    call.state,
+                    State::Held { .. } | State::Recording { reason: None, .. }
+                )
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in held {
-            self.deny(id, Reason::PolicyChanged);
+            self.deny(now, id, Reason::PolicyChanged);
         }
     }
 
@@ -426,7 +458,7 @@ impl Core {
                     None
                 };
                 if let Some(reason) = refusal {
-                    self.deny(id, reason);
+                    self.deny(now, id, reason);
                     return;
                 }
                 if let Some(call) = self.calls.get_mut(&id) {
@@ -449,7 +481,7 @@ impl Core {
     pub(crate) fn closed(&mut self, now: Instant, conn: ConnId) {
         self.tick(now);
         if let Some(&id) = self.by_conn.get(&conn) {
-            self.deny(id, Reason::ClientGone);
+            self.deny(now, id, Reason::ClientGone);
             self.dispatch();
         }
     }
@@ -523,9 +555,9 @@ impl Core {
         let current = PolicyRevision::new(self.revision).unwrap_or(PolicyRevision::FIRST);
         let decision = agent_decision(result, current);
         match decision {
-            Decision::Allow => self.allow(id),
-            Decision::Deny(reason) => self.deny(id, reason.into()),
-            Decision::Ask(_) if self.held >= MAX_HELD => self.deny(id, Reason::TooManyHeld),
+            Decision::Allow => self.allow(now, id),
+            Decision::Deny(reason) => self.deny(now, id, reason.into()),
+            Decision::Ask(_) if self.held >= MAX_HELD => self.deny(now, id, Reason::TooManyHeld),
             Decision::Ask(_) => self.hold(now, id),
         }
         self.dispatch();
@@ -570,11 +602,20 @@ impl Core {
                 State::Held { since } if now.saturating_duration_since(since) >= HOLD => {
                     Some((*id, Reason::NoAnswer))
                 }
+                State::Recording { since, .. }
+                    if now.saturating_duration_since(since) >= RECORD_WAIT =>
+                {
+                    Some((*id, Reason::RecordingFailed))
+                }
                 _ => None,
             })
             .collect();
         for (id, reason) in expired {
-            self.deny(id, reason);
+            if reason == Reason::RecordingFailed {
+                self.finish(id, Some(reason));
+            } else {
+                self.deny(now, id, reason);
+            }
         }
         self.dispatch();
     }
@@ -625,53 +666,126 @@ impl Core {
         }
     }
 
-    fn allow(&mut self, id: u64) {
-        self.end(id, None);
+    fn allow(&mut self, now: Instant, id: u64) {
+        self.propose(now, id, None);
     }
 
-    fn deny(&mut self, id: u64, reason: Reason) {
-        self.end(id, Some(reason));
+    fn deny(&mut self, now: Instant, id: u64, reason: Reason) {
+        self.propose(now, id, Some(reason));
     }
 
-    /// Ends call `id`: allows it when `reason` is `None`, denies it
-    /// otherwise. Sends the `cancelled` frame for a held call that was not
-    /// allowed, the `call` record, then the verdict unless its client is
-    /// gone.
-    fn end(&mut self, id: u64, reason: Option<Reason>) {
+    /// Send the proposed decision for durable recording. A policy or identity
+    /// change can revoke a pending allow. Its acknowledgement cannot satisfy
+    /// the corrective denial, even when both have the same policy revision.
+    fn propose(&mut self, now: Instant, id: u64, reason: Option<Reason>) {
+        let Some(call) = self.calls.get_mut(&id) else {
+            return;
+        };
+        let earlier = call.state;
+        if matches!(
+            earlier,
+            State::Recording {
+                reason: Some(_),
+                ..
+            }
+        ) {
+            // An existing denial stands. Once its client is gone, release
+            // its payload and report that no socket could receive it.
+            if reason == Some(Reason::ClientGone) {
+                self.finish(id, reason);
+            }
+            return;
+        }
+        call.state = State::Recording { since: now, reason };
+        let agent = call.agent.clone();
+        let fields = fields(id, call);
+        match earlier {
+            State::New | State::Recording { .. } => {}
+            State::Queued => {
+                self.unqueue(&agent, id);
+                self.release(&agent);
+            }
+            State::Evaluating => self.release(&agent),
+            State::Held { .. } => {
+                self.held -= 1;
+                if let Some(reason) = reason {
+                    self.out.push(Output::Desktop(ToDesktop::Cancelled {
+                        id,
+                        reason: reason.id(),
+                    }));
+                }
+            }
+        }
+        self.out.push(Output::Desktop(ToDesktop::Call {
+            call: fields,
+            outcome: outcome(reason),
+            reason: reason.map_or("", Reason::id),
+        }));
+        if reason == Some(Reason::ClientGone) {
+            self.finish(id, reason);
+        }
+    }
+
+    fn recorded(
+        &mut self,
+        id: u64,
+        revision: u64,
+        recorded_outcome: Outcome,
+        status: RecordStatus,
+    ) {
+        let Some(call) = self.calls.get(&id) else {
+            return;
+        };
+        let State::Recording { reason, .. } = call.state else {
+            return;
+        };
+        if call.revision != revision || outcome(reason) != recorded_outcome {
+            return;
+        }
+        let reason = match status {
+            RecordStatus::Recorded => reason,
+            RecordStatus::RecordingFailed => Some(Reason::RecordingFailed),
+            RecordStatus::RecordingBacklog => Some(Reason::RecordingBacklog),
+        };
+        self.finish(id, reason);
+    }
+
+    /// The runtime spools a denial when it cannot send the proposed record.
+    pub(crate) fn unqueued(&mut self, id: u64, reason: Reason) {
+        self.finish(id, Some(reason));
+    }
+
+    fn finish(&mut self, id: u64, reason: Option<Reason>) {
         let Some(call) = self.calls.remove(&id) else {
             return;
         };
         self.by_conn.remove(&call.conn);
-        match call.state {
-            State::New => {}
-            State::Queued => {
-                self.unqueue(&call.agent, id);
-                self.release(&call.agent);
-            }
-            State::Evaluating => self.release(&call.agent),
-            State::Held { .. } => self.held -= 1,
+        self.delivering
+            .insert(call.conn, (id, call.revision, reason));
+        if reason == Some(Reason::ClientGone) {
+            self.replied(call.conn, false);
+        } else {
+            self.out.push(Output::Reply(
+                call.conn,
+                reason.map_or_else(Reply::allow, Reply::deny),
+            ));
         }
-        let was_held = matches!(call.state, State::Held { .. });
-        if was_held && let Some(reason) = reason {
-            self.out.push(Output::Desktop(ToDesktop::Cancelled {
-                id,
-                reason: reason.id(),
-            }));
-        }
-        // The record goes out before the verdict, so the runtime can turn
-        // an allow into a deny when the record could not be queued.
-        self.out.push(Output::Desktop(ToDesktop::Call {
-            call: fields(id, &call),
-            outcome: if reason.is_none() {
-                Outcome::Allowed
+    }
+
+    /// Confirm delivery to the desktop only after the socket write returns.
+    pub(crate) fn replied(&mut self, conn: ConnId, written: bool) {
+        if let Some((id, revision, reason)) = self.delivering.remove(&conn) {
+            let reason = if written {
+                reason
             } else {
-                Outcome::Denied
-            },
-            reason: reason.map_or("", Reason::id),
-        }));
-        if reason != Some(Reason::ClientGone) {
-            let reply = reason.map_or_else(Reply::allow, Reply::deny);
-            self.out.push(Output::Reply(call.conn, reply));
+                Some(Reason::ClientGone)
+            };
+            self.out.push(Output::Desktop(ToDesktop::CallFinished {
+                id,
+                revision,
+                outcome: outcome(reason),
+                reason: reason.map_or("", Reason::id),
+            }));
         }
     }
 
@@ -692,6 +806,14 @@ impl Core {
                 self.busy.remove(agent);
             }
         }
+    }
+}
+
+fn outcome(reason: Option<Reason>) -> Outcome {
+    if reason.is_some() {
+        Outcome::Denied
+    } else {
+        Outcome::Allowed
     }
 }
 

@@ -16,7 +16,7 @@
 pub const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The wire protocol number of the helper. The helper prints it, and the broker
 /// frames carry it.
-pub const HELPER_PROTOCOL: u64 = 1;
+pub const HELPER_PROTOCOL: u64 = 2;
 /// Where the helper is installed, after the home folder of the host's user
 /// and the version folder: `~/.local/share/tauminus/guard/<version>/` and then
 /// this file name (ADR 0045, "Installing and checking the version").

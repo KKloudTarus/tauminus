@@ -62,6 +62,10 @@ impl Drop for Dir {
     }
 }
 
+fn ack(call: &Value, status: &str) -> Value {
+    json!({"type":"call-ack","id":call["id"],"revision":call["revision"],"outcome":call["outcome"],"status":status})
+}
+
 fn frame(value: &Value) -> Vec<u8> {
     let body = serde_json::to_vec(value).unwrap();
     let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
@@ -90,6 +94,7 @@ struct Broker {
     /// While set, the desktop's end stops reading the broker's stdout after
     /// the frame it is reading.
     paused: Arc<AtomicBool>,
+    auto_record: Arc<AtomicBool>,
 }
 
 impl Broker {
@@ -110,6 +115,10 @@ impl Broker {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let writer = Arc::clone(&stdin);
+        let auto_record = Arc::new(AtomicBool::new(true));
+        let acknowledge = Arc::clone(&auto_record);
         let mut stdout = child.stdout.take().unwrap();
         let (send, frames) = mpsc::channel();
         let paused = Arc::new(AtomicBool::new(false));
@@ -122,12 +131,17 @@ impl Broker {
                 let Some(value) = read_frame(&mut stdout) else {
                     return;
                 };
+                if value["type"] == "call"
+                    && acknowledge.load(Ordering::Acquire)
+                    && let Some(input) = writer.lock().unwrap().as_mut()
+                {
+                    input.write_all(&frame(&ack(&value, "recorded"))).unwrap();
+                }
                 if send.send(value).is_err() {
                     return;
                 }
             }
         });
-        let stdin = Arc::new(Mutex::new(child.stdin.take()));
         let spool = home.join(format!(".local/state/tauminus/guard-spool/{STEM}.jsonl"));
         let broker = Self {
             dir,
@@ -139,12 +153,18 @@ impl Broker {
             home,
             beating: Arc::new(Mutex::new(false)),
             paused,
+            auto_record,
         };
-        broker.send(&json!({"type": "hello", "protocol": 1}));
+        broker.send(
+            &json!({"type": "hello", "protocol": tauminus_domain::agent_journal::HELPER_PROTOCOL}),
+        );
         // A debug broker hashes its own 45 MB binary before it says hello,
         // which takes seconds on a loaded machine; a release one takes ms.
         let hello = broker.expect_within("hello", Duration::from_secs(60));
-        assert_eq!(hello["protocol"], 1);
+        assert_eq!(
+            hello["protocol"],
+            tauminus_domain::agent_journal::HELPER_PROTOCOL
+        );
         assert_eq!(hello["spool"], broker.spool.to_str().unwrap());
         assert_eq!(hello["helper"]["sha256"].as_str().unwrap().len(), 64);
         broker.expect("bound");
@@ -203,7 +223,9 @@ impl Broker {
                 .frames
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("no {kind} frame"));
-            if value["type"] == "heartbeat" && kind != "heartbeat" {
+            if matches!(value["type"].as_str(), Some("heartbeat" | "call-finished"))
+                && value["type"] != kind
+            {
                 continue;
             }
             assert_eq!(value["type"], kind, "{value}");
@@ -281,12 +303,28 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn digest(command: &str) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(command.as_bytes())
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            write!(hex, "{byte:02x}").unwrap();
+            hex
+        })
+}
+
 #[test]
 fn version_prints_the_protocol() {
     let output = Command::new(HELPER).arg("version").output().unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("tauminus-guard ") && text.trim_end().ends_with("protocol 1"));
+    assert!(
+        text.starts_with("tauminus-guard ")
+            && text.trim_end().ends_with(&format!(
+                "protocol {}",
+                tauminus_domain::agent_journal::HELPER_PROTOCOL
+            ))
+    );
     // Exactly what the app compares with before it runs a helper on a host.
     assert_eq!(
         text,
@@ -441,14 +479,25 @@ fn a_closed_stderr_still_denies_with_exit_2() {
 }
 
 #[test]
-fn a_clean_command_is_allowed_without_asking_the_desktop() {
+fn a_clean_command_waits_for_its_own_durable_acknowledgement() {
     let broker = Broker::start(1);
-    let output = broker.check(1, CLEAN).wait_with_output().unwrap();
+    broker.auto_record.store(false, Ordering::Release);
+    let mut child = broker.check(1, CLEAN);
+    let call = broker.expect("call");
+    assert!(child.try_wait().unwrap().is_none());
+    let mut stale = ack(&call, "recorded");
+    stale["id"] = json!(999);
+    broker.send(&stale);
+    broker.send(&json!({"type":"heartbeat","seq":1,"revision":1}));
+    broker.expect("heartbeat");
+    assert!(child.try_wait().unwrap().is_none());
+    broker.send(&ack(&call, "recorded"));
+    let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(output.stderr.is_empty() && output.stdout.is_empty());
-    let call = broker.expect("call");
     assert_eq!(call["outcome"], "allowed");
     assert_eq!(call["command"], CLEAN);
+    assert_eq!(broker.expect("call-finished")["outcome"], "allowed");
     assert!(broker.drain(Duration::from_millis(200)).is_empty());
     let (output, _dir) = broker.finish();
     assert_eq!(output.status.code(), Some(0));
@@ -478,59 +527,89 @@ fn a_flagged_command_waits_for_its_answer() {
     broker.finish();
 }
 
-#[test]
-fn no_allow_is_given_without_its_record_queued_for_the_desktop() {
-    let broker = Broker::start(1);
-    broker.beat();
+/// Fill the stdout queue with benign calls that have no recording receipt.
+/// A JSON-escaped control inside the quoted argument expands each frame,
+/// keeping the test inside the broker's 32-connection limit.
+fn fill_record_queue(broker: &Broker) -> (String, Receiver<(Duration, Output)>) {
+    let command = format!("echo '{}'", "\u{001f}".repeat(60_000));
+    broker.auto_record.store(false, Ordering::Release);
     broker.paused.store(true, Ordering::Release);
-    // A heartbeat answer lands on the reader's current read; after it, the
-    // broker's stdout fills its pipe and then its outbound queue.
-    thread::sleep(Duration::from_millis(1500));
-    // Only call records fill the queue from here; the loss deadline is 15 s.
-    broker.stop_beating();
-    let command = format!("echo {}", "a".repeat(60_000));
-    let mut allowed = 0;
-    let mut denied = None;
-    for _ in 0..200 {
-        let output = broker.check(1, &command).wait_with_output().unwrap();
-        if output.status.code() == Some(0) {
-            allowed += 1;
-        } else {
-            denied = Some(stderr(&output));
-            break;
-        }
+    broker.send(&json!({"type":"heartbeat","seq":1,"revision":1}));
+    let (send, finished) = mpsc::channel();
+    for agent in 1..=20 {
+        let started = Instant::now();
+        let child = broker.check(agent, &command);
+        let send = send.clone();
+        thread::spawn(move || {
+            let output = child.wait_with_output().unwrap();
+            let _ = send.send((started.elapsed(), output));
+        });
     }
-    // The queue holds 64 frames, so the run must end in a deny.
-    let denied = denied.expect("the queue never filled");
-    assert!(denied.starts_with("check-failed: "), "{denied}");
-    // Resume within the broker's 1 s drain at exit and count the records.
+    (command, finished)
+}
+
+#[test]
+fn a_record_that_does_not_fit_the_desktop_queue_denies_and_is_spooled() {
+    let broker = Broker::start(20);
+    let (command, finished) = fill_record_queue(&broker);
+    let mut queue_failures = 0;
+    for (_, output) in finished {
+        assert_eq!(output.status.code(), Some(2));
+        queue_failures += usize::from(stderr(&output).starts_with("check-failed: "));
+    }
+    assert!(queue_failures > 0);
     broker.paused.store(false, Ordering::Release);
-    let records = broker
-        .drain(Duration::from_secs(3))
-        .into_iter()
-        .filter(|frame| frame["type"] == "call" && frame["outcome"] == "allowed")
-        .count();
-    assert_eq!(records, allowed);
     let spool = broker.spool.clone();
     let (output, _dir) = broker.finish();
     assert_eq!(output.status.code(), Some(1));
-    // The denied call's record never reached the desktop, so the broker
-    // spooled it.
-    let digest = Sha256::digest(command.as_bytes())
-        .iter()
-        .fold(String::new(), |mut hex, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        });
-    let spooled: Vec<Value> = fs::read_to_string(&spool)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(spooled.len(), 1, "{spooled:?}");
-    assert_eq!(spooled[0]["r"], "check-failed");
-    assert_eq!(spooled[0]["d"], digest.as_str());
+    let digest = digest(&command);
+    let records = fs::read_to_string(spool).unwrap();
+    assert!(records.lines().any(|line| {
+        let rec: Value = serde_json::from_str(line).unwrap();
+        rec["r"] == "check-failed" && rec["d"] == digest
+    }));
+}
+
+#[test]
+fn a_recording_failure_denies_the_real_hook_and_replays_its_digest() {
+    let broker = Broker::start(1);
+    broker.auto_record.store(false, Ordering::Release);
+    let command = "echo recording-canary-170";
+    for status in ["recording-failed", "recording-backlog"] {
+        let mut child = broker.check(1, command);
+        let call = broker.expect("call");
+        assert!(child.try_wait().unwrap().is_none());
+        broker.send(&ack(&call, status));
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(stderr(&output).starts_with(&format!("{status}: ")));
+        assert!(!stderr(&output).contains(command));
+        let settled = broker.expect("call-finished");
+        assert_eq!(settled["outcome"], "denied");
+        assert_eq!(settled["reason"], status);
+    }
+    for seq in 1..=12 {
+        broker.send(&json!({"type":"heartbeat","seq":seq,"revision":1}));
+    }
+    let batch = broker.expect("spooled");
+    let digest = digest(command);
+    let records = batch["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["r"], "recording-failed");
+    assert_eq!(records[1]["r"], "recording-backlog");
+    assert!(records.iter().all(|r| r["d"] == digest));
+    let data = fs::read_to_string(&broker.spool).unwrap();
+    assert_eq!(data.lines().count(), 2);
+    assert!(!data.contains(command));
+    broker.send(&json!({"type":"spool-ack","epoch":batch["epoch"],"upto":batch["upto"]}));
+    // Drain and acknowledge run asynchronously on the spool worker.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fs::read(&broker.spool).unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fs::read(&broker.spool).unwrap().is_empty());
+    broker.finish();
 }
 
 /// Takes the spool's `flock` and keeps it. The broker drains the spool at
@@ -561,33 +640,25 @@ fn hold_spool_lock(spool: &Path) -> Flock<fs::File> {
 
 #[test]
 fn a_busy_spool_delays_neither_the_denial_nor_the_socket_removal() {
-    let broker = Broker::start(1);
-    broker.beat();
-    // Another process holds the spool's lock for the whole test, as a slow
-    // home folder would hold the broker's write.
+    let broker = Broker::start(20);
     let _lock = hold_spool_lock(&broker.spool);
-    broker.paused.store(true, Ordering::Release);
-    thread::sleep(Duration::from_millis(1500));
-    broker.stop_beating();
-    let command = format!("echo {}", "a".repeat(60_000));
-    let mut taken = None;
-    for _ in 0..200 {
-        let started = Instant::now();
-        let output = broker.check(1, &command).wait_with_output().unwrap();
-        if output.status.code() != Some(0) {
-            taken = Some((started.elapsed(), stderr(&output)));
-            break;
+    let (_, finished) = fill_record_queue(&broker);
+    let mut denials = 0;
+    for (elapsed, output) in finished {
+        assert_eq!(output.status.code(), Some(2));
+        if stderr(&output).starts_with("check-failed: ") {
+            // The check whose record did not fit gets its denial before the
+            // broker's one-second spool lock wait ends.
+            assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
+            let gone = Instant::now() + Duration::from_millis(900);
+            while broker.socket.exists() && Instant::now() < gone {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!broker.socket.exists(), "the socket outlived the denial");
+            denials += 1;
         }
     }
-    let (elapsed, denied) = taken.expect("the queue never filled");
-    assert!(denied.starts_with("check-failed: "), "{denied}");
-    // The write waits up to 1 s for the lock; the denial must not.
-    assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
-    let gone = Instant::now() + Duration::from_millis(900);
-    while broker.socket.exists() && Instant::now() < gone {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!broker.socket.exists(), "the socket outlived the denial");
+    assert!(denials > 0);
     broker.paused.store(false, Ordering::Release);
     let (output, _dir) = broker.finish();
     assert_eq!(output.status.code(), Some(1));

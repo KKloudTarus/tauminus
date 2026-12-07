@@ -33,11 +33,16 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_with_audit(Arc::new(super::super::audit::MemoryAudit))
+}
+
+fn rig_with_audit(audit: Arc<dyn super::super::audit::GuardAudit>) -> Rig {
     let channels = Channels::new();
     let policy = Policy::at(1);
     let helper = Helper::ok();
     let broker = GuardBroker::new(
         GuardDeps {
+            audit,
             transport: Arc::clone(&channels) as _,
             policy: Arc::clone(&policy) as _,
             helper: Arc::clone(&helper) as _,
@@ -89,15 +94,17 @@ async fn register(rig: &Rig, peer: &mut Peer, agent: &str) {
     task.await.unwrap().unwrap();
 }
 
-/// The helper's record of a finished call, which says it acted on an answer.
-/// A denial carries the reason of the user's Deny.
-fn call_json(id: u64, revision: u64, outcome: &str) -> String {
-    let reason = if outcome == "denied" {
-        "denied-by-user"
-    } else {
-        "allowed"
-    };
-    super::support::call_json(id, revision, outcome, reason)
+/// The helper waits for durable recording, writes the verdict to the check,
+/// then confirms that delivery to the desktop.
+async fn finish_call(peer: &mut Peer, id: u64, revision: u64, outcome: &str, reason: &str) {
+    peer.send(&super::support::call_json(id, revision, outcome, reason))
+        .await;
+    let ack = peer.recv().await;
+    assert_eq!(
+        ack,
+        serde_json::json!({"type":"call-ack","id":id,"revision":revision,"outcome":outcome,"status":"recorded"})
+    );
+    peer.send(&serde_json::json!({"type":"call-finished","id":id,"revision":revision,"outcome":outcome,"reason":reason}).to_string()).await;
 }
 
 /// Replies and plays the helper as `tauminus-guard` does: it reads the answer
@@ -130,7 +137,18 @@ async fn confirmed(
         .await;
         "denied"
     };
-    peer.send(&call_json(id.id, revision, outcome)).await;
+    finish_call(
+        peer,
+        id.id,
+        revision,
+        outcome,
+        if choice == Choice::Deny {
+            "denied-by-user"
+        } else {
+            ""
+        },
+    )
+    .await;
     (frame, task.await.unwrap())
 }
 
@@ -176,7 +194,10 @@ async fn a_host_is_live_only_after_the_helper_answered_and_reports_its_hook_path
         Availability::Unavailable(Unavailable::Starting)
     );
     let hello = peer.recv().await;
-    assert_eq!(hello, serde_json::json!({"type": "hello", "protocol": 1}));
+    assert_eq!(
+        hello,
+        serde_json::json!({"type": "hello", "protocol": tauminus_domain::agent_journal::HELPER_PROTOCOL})
+    );
     let policy = peer.recv().await;
     assert_eq!(policy["revision"], 1);
     assert_eq!(policy["active"], true);
@@ -846,6 +867,7 @@ async fn the_policy_is_read_after_the_open_so_an_edit_during_it_is_written_first
     let gate = super::fakes::GatedHelper::new();
     let broker = GuardBroker::new(
         GuardDeps {
+            audit: Arc::new(super::super::audit::MemoryAudit),
             transport: Arc::clone(&channels) as _,
             policy: Arc::clone(&policy) as _,
             helper: Arc::clone(&gate) as _,
@@ -1207,7 +1229,7 @@ async fn a_reply_is_reported_only_when_the_helper_finished_the_call() {
         "the call left the other windows as answered"
     );
     // The helper's record of the call: now it is answered, here and elsewhere.
-    peer.send(&call_json(1, 1, "allowed")).await;
+    finish_call(&mut peer, 1, 1, "allowed", "").await;
     assert_eq!(task.await.unwrap(), Ok(()));
     assert!(matches!(
         next(&mut stream).await,
@@ -1269,8 +1291,7 @@ async fn allow_ended_by_the_helper(
         ))
         .await;
     }
-    peer.send(&super::support::call_json(1, 1, "denied", reason))
-        .await;
+    finish_call(&mut peer, 1, 1, "denied", reason).await;
     let result = task.await.unwrap();
     (result, next(&mut stream).await, peer)
 }
@@ -1362,8 +1383,7 @@ async fn a_user_deny_the_helper_cancels_and_records_is_delivered() {
     assert_eq!(peer.recv().await["decision"], "deny");
     peer.send(r#"{"type":"cancelled","id":1,"reason":"denied-by-user"}"#)
         .await;
-    peer.send(&super::support::call_json(1, 1, "denied", "denied-by-user"))
-        .await;
+    finish_call(&mut peer, 1, 1, "denied", "denied-by-user").await;
     assert_eq!(task.await.unwrap(), Ok(()));
     let event = next(&mut stream).await;
     assert!(
@@ -1420,8 +1440,7 @@ async fn a_deny_the_helper_denied_for_its_own_deadline_is_not_reported_as_the_us
     let broker = Arc::clone(&rig.broker);
     let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Deny, None).await });
     assert_eq!(peer.recv().await["type"], "answer");
-    peer.send(&super::support::call_json(1, 1, "denied", "no-answer"))
-        .await;
+    finish_call(&mut peer, 1, 1, "denied", "no-answer").await;
     assert_eq!(task.await.unwrap(), Err(ReplyError::Ended(Why::NoAnswer)));
 }
 
@@ -1588,4 +1607,204 @@ async fn a_reply_whose_caller_gave_up_during_the_fence_writes_no_answer_and_a_la
     let (frame, result) = confirmed(&rig, &mut peer, id, 1, Choice::Deny, None).await;
     result.unwrap();
     assert_eq!(frame["decision"], "deny");
+}
+
+/// Each write is observed at the adapter boundary and completed by the test.
+pub(super) struct ControlledAudit(
+    pub(super)  tokio::sync::mpsc::UnboundedSender<(
+        super::super::audit::GuardBatch,
+        tokio::sync::oneshot::Sender<bool>,
+    )>,
+);
+
+impl super::super::audit::GuardAudit for ControlledAudit {
+    fn append(
+        &self,
+        batch: super::super::audit::GuardBatch,
+    ) -> crate::ports::BoxFuture<'_, Result<(), super::super::audit::AuditError>> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.0.send((batch, done)).unwrap();
+        Box::pin(async move {
+            if wait.await == Ok(true) {
+                Ok(())
+            } else {
+                Err(super::super::audit::AuditError::Failed)
+            }
+        })
+    }
+}
+
+fn plain_call(id: u64, revision: u64, outcome: &str, reason: &str) -> String {
+    serde_json::json!({"type":"call","id":id,"revision":revision,"agent":AGENT,"session":OTHER,"cwd":"/work",
+        "command":"echo guard-fixture","findings":[],"outcome":outcome,"reason":reason}).to_string()
+}
+
+#[tokio::test(start_paused = true)]
+async fn records_each_policy_unavailable_denial_before_ack_and_keeps_session_order() {
+    use super::super::audit::GuardBatch;
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut peer = live(&rig).await;
+    peer.send(&plain_call(1, 0, "denied", "policy-unavailable"))
+        .await;
+    peer.send(&plain_call(2, 1, "allowed", "")).await;
+    let (GuardBatch::Call(first), done) = events.recv().await.unwrap() else {
+        panic!("expected live call")
+    };
+    assert_eq!(first.reason, "policy-unavailable");
+    assert_eq!(first.decision, "denied");
+    assert_eq!(first.host, host().as_str());
+    assert_eq!(first.session.as_deref(), Some(OTHER));
+    assert_eq!(first.command.as_deref(), Some("echo guard-fixture"));
+    assert_eq!(first.policy_revision, Some(0));
+    assert!(events.try_recv().is_err());
+    assert!(peer.try_recv().is_none());
+    done.send(true).unwrap();
+    assert_eq!(
+        peer.recv().await,
+        serde_json::json!({"type":"call-ack","id":1,"revision":0,"outcome":"denied","status":"recorded"})
+    );
+    let (GuardBatch::Call(second), done) = events.recv().await.unwrap() else {
+        panic!("expected live call")
+    };
+    assert_eq!(second.session, first.session);
+    assert_eq!(second.decision, "allowed");
+    done.send(false).unwrap();
+    assert_eq!(
+        peer.recv().await,
+        serde_json::json!({"type":"call-ack","id":2,"revision":1,"outcome":"allowed","status":"recording-failed"})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn spool_ack_requires_a_durable_write_and_an_interrupted_batch_replays() {
+    use super::super::audit::GuardBatch;
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut peer = live(&rig).await;
+    let frame = serde_json::json!({"type":"spooled","epoch":OTHER,"records":[{"e":OTHER,"n":7,"t":11,"a":null,"r":"policy-unavailable","d":null}],"dropped":2,"upto":7}).to_string();
+    peer.send(&frame).await;
+    let (_, done) = events.recv().await.unwrap();
+    done.send(false).unwrap();
+    until(|| {
+        matches!(
+            rig.broker.availability(&host()),
+            Availability::Unavailable(Unavailable::BrokerLost("recording failed"))
+        )
+    })
+    .await;
+    assert!(peer.try_recv().is_none());
+    let mut replacement = rig.channels.add(16);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    replacement.handshake(1).await;
+    replacement.send(&frame).await;
+    let (
+        GuardBatch::Spool {
+            records, dropped, ..
+        },
+        done,
+    ) = events.recv().await.unwrap()
+    else {
+        panic!("expected spool batch")
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].0, 7);
+    assert_eq!(records[0].1.reason, "policy-unavailable");
+    assert_eq!(records[0].1.time_ms, 11);
+    assert_eq!(dropped, Some(2));
+    assert!(replacement.try_recv().is_none());
+    done.send(true).unwrap();
+    assert_eq!(
+        replacement.recv().await,
+        serde_json::json!({"type":"spool-ack","epoch":OTHER,"upto":7})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_recording_queue_immediately_denies_new_calls_and_resumes_after_drain() {
+    use super::super::audit::GuardBatch;
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut peer = live(&rig).await;
+    // Exactly 256 maximum-sized commands contain 16 MiB of command text.
+    // Their charged metadata makes the last command exceed the shared limit.
+    let command = "x".repeat(super::super::wire::MAX_COMMAND);
+    let mut frame: serde_json::Value =
+        serde_json::from_str(&plain_call(1, 1, "allowed", "")).unwrap();
+    frame["command"] = serde_json::Value::String(command);
+    for id in 1..=256 {
+        frame["id"] = id.into();
+        peer.send(&frame.to_string()).await;
+    }
+    let refusal = peer.recv().await;
+    assert_eq!(refusal["type"], "call-ack");
+    assert_eq!(refusal["status"], "recording-backlog");
+    let first_refused = refusal["id"].as_u64().unwrap();
+    assert!((250..=256).contains(&first_refused));
+    let mut peer_count = 0;
+    for _ in 1..first_refused {
+        let (GuardBatch::Call(_), done) = events.recv().await.unwrap() else {
+            panic!("expected call")
+        };
+        done.send(true).unwrap();
+        loop {
+            let ack = peer.recv().await;
+            if ack["status"] == "recorded" {
+                peer_count += 1;
+                assert_eq!(ack["id"], peer_count);
+                break;
+            }
+            assert_eq!(ack["status"], "recording-backlog");
+        }
+    }
+    peer.send(&plain_call(257, 1, "allowed", "")).await;
+    let (_, done) = events.recv().await.unwrap();
+    done.send(true).unwrap();
+    let ack = peer.recv().await;
+    assert_eq!(ack["id"], 257);
+    assert_eq!(ack["status"], "recorded");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_edit_during_a_sealed_append_precedes_the_receipt_that_could_allow_the_call() {
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut peer = live(&rig).await;
+    peer.send(&plain_call(17, 1, "allowed", "")).await;
+    let (_, done) = events.recv().await.unwrap();
+    rig.policy.set(Ok(snapshot(2)));
+    done.send(true).unwrap();
+    let policy = peer.recv().await;
+    assert_eq!(policy["type"], "policy");
+    assert_eq!(policy["revision"], 2);
+    let receipt = peer.recv().await;
+    assert_eq!(receipt["type"], "call-ack");
+    assert_eq!(receipt["revision"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_link_after_recording_and_enqueuing_its_ack_never_confirms_a_user_allow() {
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    let held = serde_json::json!({"type":"held","id":1,"revision":1,"agent":AGENT,"session":OTHER,"cwd":"/work",
+        "command":"echo guard-fixture","findings":[{"rule":"policy","command":"echo guard-fixture"}]});
+    peer.send(&held.to_string()).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = rig.broker.clone();
+    let answered =
+        tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    assert_eq!(peer.recv().await["type"], "answer");
+    peer.send(&plain_call(1, 1, "allowed", "")).await;
+    let (super::super::audit::GuardBatch::Call(event), done) = events.recv().await.unwrap() else {
+        panic!("expected a call")
+    };
+    assert_eq!(event.decided_by, "user");
+    done.send(true).unwrap();
+    assert_eq!(peer.recv().await["status"], "recorded");
+    assert!(!answered.is_finished());
+    peer.events.send(TerminalEvent::Lost).await.unwrap();
+    assert_eq!(answered.await.unwrap(), Err(ReplyError::Unconfirmed));
 }

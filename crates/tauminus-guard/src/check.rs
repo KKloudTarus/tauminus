@@ -155,10 +155,16 @@ fn run_with(
     outcome
 }
 
-/// Denials no `call` record holds: every one the check makes, and the two a
-/// broker gives before it knows the call.
+/// Preserve denials for which the desktop has no confirmed record.
 fn spooled(reason: Reason) -> bool {
-    !reason.broker_sends() || matches!(reason, Reason::BrokerFull | Reason::BadRequest)
+    !reason.broker_sends()
+        || matches!(
+            reason,
+            Reason::BrokerFull
+                | Reason::BadRequest
+                | Reason::RecordingFailed
+                | Reason::RecordingBacklog
+        )
 }
 
 /// Decides the outcome. `budget` is set to the end of the connect window,

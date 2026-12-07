@@ -297,6 +297,12 @@ pub(crate) enum FromDesktop {
         revision: Num,
         decision: Choice,
     },
+    CallAck {
+        id: Num,
+        revision: Num,
+        outcome: Outcome,
+        status: RecordStatus,
+    },
     SpoolAck {
         epoch: Key,
         upto: Num,
@@ -356,11 +362,19 @@ pub(crate) struct WireFinding {
     pub(crate) command: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Outcome {
     Allowed,
     Denied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RecordStatus {
+    Recorded,
+    RecordingFailed,
+    RecordingBacklog,
 }
 
 /// The helper binary as the broker found it at start.
@@ -420,6 +434,12 @@ pub(crate) enum ToDesktop {
     Call {
         #[serde(flatten)]
         call: CallFields,
+        outcome: Outcome,
+        reason: &'static str,
+    },
+    CallFinished {
+        id: u64,
+        revision: u64,
         outcome: Outcome,
         reason: &'static str,
     },
