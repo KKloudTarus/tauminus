@@ -294,7 +294,7 @@ export function SftpPage({
         .map((group) => (
           <div key={group.ids[0]} className="sftp-actions">
             <span>
-              {group.ids.length} files → {group.path}
+              {group.ids.length} items → {group.path}
             </span>
             <button className="btn" type="button" onClick={() => void queue.cancelGroup(group.ids)}>
               Cancel group

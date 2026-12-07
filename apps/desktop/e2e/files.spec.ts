@@ -51,7 +51,7 @@ test("copies a folder and files in one group", async ({ page }) => {
   await expect(page.getByRole("list", { name: "Transfers" })).toContainText("cat.jpg");
   await expect(page.getByRole("list", { name: "Transfers" })).toContainText("notes.txt");
   await expect(page.getByRole("button", { name: "Cancel group" })).toBeVisible();
-  await expect(page.getByText(/3 files .*\/home\/ops\/deploy/)).toBeVisible();
+  await expect(page.getByText(/4 items .*\/home\/ops\/deploy/)).toBeVisible();
   await expect(row(page, "Destination", "app.log")).toBeVisible();
   await expect(row(page, "Destination", "notes.txt")).toBeVisible();
   await expect(to.getByRole("row").filter({ hasText: "photos" })).toBeVisible();
