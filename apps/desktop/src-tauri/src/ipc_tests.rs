@@ -378,6 +378,17 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
     let held = file.with_extension("held");
     std::fs::rename(&file, &held).unwrap();
+    std::os::unix::fs::symlink(&held, &file).unwrap();
+    assert!(
+        remove(true).is_err(),
+        "removing through a symlink is refused"
+    );
+    assert_eq!(list().as_array().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&held).unwrap(),
+        format!("{original}later = user")
+    );
+    std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
     assert!(
         remove(true).is_err(),
@@ -397,6 +408,20 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     );
     assert_eq!(list(), json!([]));
     assert!(remove(true).is_err());
+    let target = dir.0.join("symlink-target");
+    std::fs::rename(&file, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &file).unwrap();
+    assert_eq!(
+        tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))),
+        Err(tauminus_agents::config_entry::EntryError::Symlink)
+    );
+    assert_eq!(list(), json!([]));
+    assert!(remove(true).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        format!("{user}later = user")
+    );
+    assert!(file.is_symlink());
 }
 
 #[test]

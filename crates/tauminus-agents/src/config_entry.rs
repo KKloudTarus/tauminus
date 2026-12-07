@@ -35,6 +35,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// line that lacks its newline. Created files get mode 0600.
 const ADD: &str = r#"umask 077
 f=$1 l=$2
+[ ! -L "$f" ] || exit 5
 if [ -f "$f" ]; then
     grep -qxF -- "$l" "$f"
     case $? in 0) exit 3;; 1) ;; *) exit 1;; esac
@@ -53,6 +54,11 @@ cd "${parent:-/}" || exit 1
 f=./$name
 [ ! -L "$f" ] || exit 1
 if [ ! -f "$f" ]; then
+    # An abrupt host shutdown can interrupt publication after the name was
+    # claimed. Keep the receipt and the captured config available for recovery.
+    for held in "$f".tauminus.????????/held/"$name"; do
+        if [ -e "$held" ] || [ -L "$held" ]; then exit 7; fi
+    done
     # The recorded path has no control characters. A complete, successful
     # directory listing must lack its basename; any ambiguity keeps it.
     names=$(LC_ALL=C ls -1A .) || exit 1
@@ -60,13 +66,37 @@ if [ ! -f "$f" ]; then
     case $? in 1) exit 0;; *) exit 1;; esac
 fi
 [ -r "$f" ] && [ -w "$f" ] || exit 1
-count=$(grep -xcF -- "$l" "$f")
-case $? in 1) exit 0;; 0) ;; *) exit 1;; esac
+work=$(mktemp -d "${f}.tauminus.XXXXXXXX") || exit 1
+held=$work/held/$name
+next=$work/new/$name
+cleanup() {
+    # A racing save can fill the public name. Never replace it while restoring.
+    # Leave the displaced file in the private directory if both versions exist.
+    if [ -e "$held" ] || [ -L "$held" ]; then
+        if [ "$held" -ef "$work/sentinel" ] || [ "$published" = yes ] ||
+           ln -P "$held" . || { [ -f "$f" ] && unchanged "$held"; }; then
+            rm -f "$held"
+        fi
+    fi
+    rm -f "$work/original" "$work/base" "$work/sentinel" "$next"
+    rmdir "$work/held" "$work/new" "$work" 2>/dev/null || :
+}
+published=no
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+mkdir "$work/held" "$work/new" || exit 1
+# Retain the original inode and a byte snapshot. A writer may change the
+# existing inode or publish an entirely new one while the removal is staged.
+ln -P "$f" "$work/original" || exit 1
+[ ! -L "$work/original" ] && [ -f "$work/original" ] || exit 5
+cp -p "$work/original" "$work/base" || exit 1
+unchanged() {
+    [ ! -L "$1" ] && [ "$1" -ef "$work/original" ] && cmp -s "$work/base" "$1"
+}
+count=$(grep -xcF -- "$l" "$work/base")
+case $? in 1) unchanged "$f" || exit 6; exit 0;; 0) ;; *) exit 1;; esac
 [ "$count" = 1 ] || exit 4
-t=$(mktemp "${f}.tauminus.XXXXXXXX") || exit 1
-stage=$(mktemp "${f}.tauminus.XXXXXXXX") || { rm -f "$t"; exit 1; }
-trap 'rm -f "$t" "$stage"' 0
-cp -p "$f" "$stage" || exit 1
+cp -p "$work/base" "$next" || exit 1
 while :; do
     IFS= read -r current
     s=$?
@@ -76,9 +106,17 @@ while :; do
         if [ "$s" -eq 0 ]; then printf '\n' || exit 1; fi
     fi
     if [ "$s" -ne 0 ]; then break; fi
-done < "$f" > "$t" || exit 1
-cat "$t" > "$stage" || exit 1
-mv -f "$stage" "$f""#;
+done < "$work/base" > "$next" || exit 1
+unchanged "$f" || exit 6
+# Claim the actual directory entry, then validate what the rename captured.
+# The existing regular sentinel also precludes moving a directory into it.
+: > "$work/sentinel" && ln "$work/sentinel" "$held" || exit 1
+mv -f "$f" "$held" || exit 1
+unchanged "$held" || exit 6
+# With a directory operand ln always addresses this exact basename and fails
+# if any writer has published there since the claim, including a symlink.
+ln "$next" . || exit 6
+published=yes"#;
 
 /// One line for one CLI's user config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +171,14 @@ pub enum EntryError {
     AlreadyPresent,
     #[error("the config file contains multiple matching entries")]
     Ambiguous,
+    #[error("choose a regular config file directly instead of a symbolic link")]
+    Symlink,
+    #[error("the config file changed during removal; inspect it and retry")]
+    Changed,
+    #[error(
+        "hook removal was interrupted; the captured config is in the sibling .tauminus directory under held"
+    )]
+    Interrupted,
     #[error("the recorded hook entry was not found on this host")]
     Unknown,
     #[error("ownership is unconfirmed; inspect this entry on its host")]
@@ -209,6 +255,10 @@ impl ConfigEntries {
                 pending.discard()?;
                 return Err(EntryError::AlreadyPresent);
             }
+            Err(EntryError::Failed(Some(5))) => {
+                pending.discard()?;
+                return Err(EntryError::Symlink);
+            }
             result => result?,
         }
         pending.commit()?;
@@ -248,6 +298,9 @@ impl ConfigEntries {
         }
         match Self::run(lease.exec.as_ref(), host, REMOVE, &added.entry).await {
             Err(EntryError::Failed(Some(4))) => Err(EntryError::Ambiguous),
+            Err(EntryError::Failed(Some(5))) => Err(EntryError::Symlink),
+            Err(EntryError::Failed(Some(6))) => Err(EntryError::Changed),
+            Err(EntryError::Failed(Some(7))) => Err(EntryError::Interrupted),
             Ok(()) => owned.retire(),
             Err(error) => Err(error),
         }

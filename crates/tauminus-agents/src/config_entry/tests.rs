@@ -249,6 +249,74 @@ fn a_preexisting_or_ambiguous_line_stays_in_the_file() {
     std::fs::remove_dir(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn removal_preserves_a_concurrent_save_and_can_be_retried() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!(
+        "tauminus-hook-save-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("hooks");
+    let run = || {
+        Command::new("sh")
+            .args(["-c", REMOVE, "sh"])
+            .arg(&file)
+            .arg("owned")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .status()
+            .unwrap()
+            .code()
+    };
+    for (command, behavior) in [
+        (
+            "cmp",
+            "printf 'new setting\\n' >> ./hooks && exec /usr/bin/cmp \"$@\"",
+        ),
+        (
+            "mv",
+            "cp ./hooks ./saved && printf 'new setting\\n' >> ./saved && /bin/mv ./saved ./hooks && exec /bin/mv \"$@\"",
+        ),
+        (
+            "mv",
+            "/bin/mv \"$@\" && printf 'original\\nowned\\nnew setting\\n' > ./hooks",
+        ),
+    ] {
+        std::fs::write(&file, b"original\nowned\n").unwrap();
+        let tool = dir.join(command);
+        std::fs::write(&tool, format!("#!/bin/sh\n{behavior}\n")).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(run(), Some(6));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"original\nowned\nnew setting\n"
+        );
+        std::fs::remove_file(&tool).unwrap();
+        assert_eq!(run(), Some(0));
+        assert_eq!(std::fs::read(&file).unwrap(), b"original\nnew setting\n");
+    }
+    let publish = dir.join("mv");
+    std::fs::write(&file, b"original\nowned\n").unwrap();
+    std::fs::write(
+        &publish,
+        b"#!/bin/sh\n/bin/mv \"$@\" && kill -KILL \"$PPID\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&publish, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(run(), None);
+    std::fs::remove_file(publish).unwrap();
+    assert_eq!(run(), Some(7), "interruption must not validate absence");
+    let backup = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("held/hooks"))
+        .find(|backup| backup.is_file())
+        .unwrap();
+    assert_eq!(std::fs::read(backup).unwrap(), b"original\nowned\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn reopening_receipts_preserves_host_identity_and_rejects_reassignment() {
     let dir = std::env::temp_dir().join(format!(
@@ -270,6 +338,18 @@ async fn reopening_receipts_preserves_host_identity_and_rejects_reassignment() {
         change: Change::Remove,
         ..yes
     };
+    let changed = ConfigEntries::new(
+        Arc::new(TestLeases(
+            FakeExec::new(Some(6)),
+            Mutex::new("account-at-a".into()),
+        )),
+        dir.clone(),
+    );
+    assert_eq!(
+        changed.remove(&origin, &row.id, Some(&remove)).await,
+        Err(EntryError::Changed)
+    );
+    assert_eq!(changed.list(&origin).unwrap()[0].id, row.id);
     assert_eq!(
         entries.remove(&host("other"), &row.id, Some(&remove)).await,
         Err(EntryError::Unknown)
