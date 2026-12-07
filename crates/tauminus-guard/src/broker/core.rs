@@ -689,11 +689,7 @@ impl Core {
                 ..
             }
         ) {
-            // An existing denial stands. Once its client is gone, release
-            // its payload and report that no socket could receive it.
-            if reason == Some(Reason::ClientGone) {
-                self.finish(id, reason);
-            }
+            // Keep the denial and await its recording receipt.
             return;
         }
         call.state = State::Recording { since: now, reason };
@@ -721,9 +717,6 @@ impl Core {
             outcome: outcome(reason),
             reason: reason.map_or("", Reason::id),
         }));
-        if reason == Some(Reason::ClientGone) {
-            self.finish(id, reason);
-        }
     }
 
     fn recorded(
@@ -762,14 +755,10 @@ impl Core {
         self.by_conn.remove(&call.conn);
         self.delivering
             .insert(call.conn, (id, call.revision, reason));
-        if reason == Some(Reason::ClientGone) {
-            self.replied(call.conn, false);
-        } else {
-            self.out.push(Output::Reply(
-                call.conn,
-                reason.map_or_else(Reply::allow, Reply::deny),
-            ));
-        }
+        self.out.push(Output::Reply(
+            call.conn,
+            reason.map_or_else(Reply::allow, Reply::deny),
+        ));
     }
 
     /// Confirm delivery to the desktop only after the socket write returns.

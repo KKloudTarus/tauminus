@@ -428,7 +428,9 @@ impl GuardBroker {
     ) -> impl Future<Output = Result<(), AuditError>> + use<> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let batch = GuardBatch::ForgetHost(host.as_str().to_owned());
-        let completed = self.writer.enqueue(&self.deps.audit, batch, Receipt::Forget, &tx, || true);
+        let completed = self
+            .writer
+            .enqueue(&self.deps.audit, batch, Receipt::Forget, &tx, || true);
         async move {
             let result = match completed {
                 Some(done) => Some(done),

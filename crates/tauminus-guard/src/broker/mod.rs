@@ -354,10 +354,7 @@ impl Runtime {
                 self.core.request(now, read_at, conn, request);
             }
             Event::Replied(conn, written) => self.core.replied(conn, written),
-            Event::Closed(conn) => {
-                self.replies.remove(&conn);
-                self.core.closed(now, conn);
-            }
+            Event::Closed(conn) => self.core.closed(now, conn),
             Event::Evaluated {
                 id,
                 revision,
@@ -392,7 +389,7 @@ impl Runtime {
                 match bind(&paths.socket) {
                     Ok(listener) => {
                         self.bound = true;
-                        spawn_acceptor(listener, self.events.clone());
+                        spawn_acceptor(listener, self.events.clone(), self.spool.clone());
                         let socket = paths.socket.to_string_lossy().into_owned();
                         self.core.bound(socket);
                     }
@@ -687,7 +684,7 @@ fn spawn_spool(spool: Spool, events: SyncSender<Event>) -> SyncSender<SpoolJob> 
     jobs
 }
 
-fn spawn_acceptor(listener: UnixListener, events: SyncSender<Event>) {
+fn spawn_acceptor(listener: UnixListener, events: SyncSender<Event>, spool: Option<Spool>) {
     let open = Arc::new(AtomicUsize::new(0));
     let uid = sys::euid();
     thread::spawn(move || {
@@ -713,8 +710,9 @@ fn spawn_acceptor(listener: UnixListener, events: SyncSender<Event>) {
             next += 1;
             let open = Arc::clone(&open);
             let events = events.clone();
+            let spool = spool.clone();
             thread::spawn(move || {
-                serve(&stream, conn, &events);
+                serve(&stream, conn, &events, spool.as_ref());
                 open.fetch_sub(1, Ordering::AcqRel);
             });
         }
@@ -732,7 +730,7 @@ fn refuse(stream: &UnixStream) {
 }
 
 /// One connection: one request, one verdict.
-fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>) {
+fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>, spool: Option<&Spool>) {
     let accepted = Instant::now();
     let request = wire::read_frame(
         &mut Deadline::new(stream, accepted + REQUEST_READ),
@@ -746,6 +744,22 @@ fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>) {
             SOCKET_FRAME,
         );
         return;
+    };
+    // Keep the inputs needed for a denial when the hook is gone and cannot
+    // spool it itself. The socket still owns its slot until the result.
+    let fallback = match &request {
+        Request::Check { agent, command, .. } => Some((agent.clone(), command.clone())),
+        Request::Probe { .. } => None,
+    };
+    let spool_gone = || {
+        if let (Some(spool), Some((agent, command))) = (spool, &fallback) {
+            let _ = spool.append(
+                Some(agent),
+                Reason::ClientGone,
+                Some(command.as_str()),
+                Instant::now() + SPOOL_LOCK,
+            );
+        }
     };
     let (reply, verdict) = mpsc::sync_channel(1);
     let event = Event::Request {
@@ -761,16 +775,34 @@ fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>) {
     loop {
         match verdict.recv_timeout(POLL) {
             Ok(reply) => {
-                let written = wire::write_frame(
-                    &mut Deadline::new(stream, Instant::now() + REQUEST_READ),
-                    &reply,
-                    SOCKET_FRAME,
-                )
-                .is_ok();
+                let written = !gone
+                    && wire::write_frame(
+                        &mut Deadline::new(stream, Instant::now() + REQUEST_READ),
+                        &reply,
+                        SOCKET_FRAME,
+                    )
+                    .is_ok();
                 let _ = events.send(Event::Replied(conn, written));
+                let Reply::Verdict { decision, reason } = reply;
+                // Persist the actual detached denial when the recorded proposal
+                // allowed, or the writer never persisted a decision.
+                if !written
+                    && (decision == Choice::Allow
+                        || matches!(
+                            Reason::from_id(reason.as_str()),
+                            Some(Reason::RecordingFailed | Reason::RecordingBacklog)
+                        ))
+                {
+                    spool_gone();
+                }
                 return;
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                if gone || peer_gone(stream) {
+                    spool_gone();
+                }
+                return;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if !gone && peer_gone(stream) {
                     gone = true;

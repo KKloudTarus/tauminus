@@ -899,7 +899,11 @@ mod runtime {
         struct Guarded;
         struct NoAudit;
         impl tauminus_app::guard_broker::audit::GuardAudit for NoAudit {
-            fn append(&self, _: tauminus_app::guard_broker::audit::GuardBatch) -> BoxFuture<'_, Result<(), tauminus_app::guard_broker::audit::AuditError>> {
+            fn append(
+                &self,
+                _: tauminus_app::guard_broker::audit::GuardBatch,
+            ) -> BoxFuture<'_, Result<(), tauminus_app::guard_broker::audit::AuditError>>
+            {
                 panic!("a refused launch cannot produce an audit event")
             }
         }

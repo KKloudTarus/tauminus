@@ -612,6 +612,44 @@ fn a_recording_failure_denies_the_real_hook_and_replays_its_digest() {
     broker.finish();
 }
 
+#[test]
+fn a_detached_hook_cannot_lose_its_denial_on_a_failed_recording() {
+    let broker = Broker::start(1);
+    broker.auto_record.store(false, Ordering::Release);
+    let mut stream = UnixStream::connect(&broker.socket).unwrap();
+    let command = "echo detached-recording";
+    stream
+        .write_all(&frame(
+            &json!({"type":"check","protocol":tauminus_domain::agent_journal::HELPER_PROTOCOL,
+        "agent":key(1),"session":null,"cwd":"/","command":command}),
+        ))
+        .unwrap();
+    let proposal = broker.expect("call");
+    assert_eq!(proposal["outcome"], "allowed");
+    drop(stream);
+    let denial = broker.expect("call");
+    assert_eq!(denial["reason"], "client-gone");
+    broker.send(&ack(&proposal, "recorded"));
+    broker.send(&ack(&denial, "recording-failed"));
+    assert_eq!(broker.expect("call-finished")["outcome"], "denied");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let records = fs::read_to_string(&broker.spool).unwrap_or_default();
+        if records.lines().any(|line| {
+            serde_json::from_str::<Value>(line)
+                .is_ok_and(|r| r["r"] == "client-gone" && r["d"] == digest(command))
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no spooled denial for the detached hook"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    broker.finish();
+}
+
 /// Takes the spool's `flock` and keeps it. The broker drains the spool at
 /// bind and may still hold the lock, so this retries until `LOCK_WAIT`.
 fn hold_spool_lock(spool: &Path) -> Flock<fs::File> {

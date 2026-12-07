@@ -1808,3 +1808,32 @@ async fn a_lost_link_after_recording_and_enqueuing_its_ack_never_confirms_a_user
     peer.events.send(TerminalEvent::Lost).await.unwrap();
     assert_eq!(answered.await.unwrap(), Err(ReplyError::Unconfirmed));
 }
+
+#[tokio::test(start_paused = true)]
+async fn deletion_enqueues_cursor_cleanup_before_the_returned_future_is_polled() {
+    use super::super::audit::GuardBatch;
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut peer = live(&rig).await;
+    peer.send(&plain_call(1, 1, "denied", "policy-unavailable"))
+        .await;
+    let (GuardBatch::Call(_), old) = events.recv().await.unwrap() else {
+        panic!("expected old event")
+    };
+    rig.broker.stop(&host(), None);
+    let cleanup = rig.broker.forget_recording_host(&host());
+    let mut replacement = live(&rig).await;
+    replacement.send(&plain_call(2, 1, "allowed", "")).await;
+    old.send(true).unwrap();
+    let (GuardBatch::ForgetHost(deleted), done) = events.recv().await.unwrap() else {
+        panic!("expected cleanup")
+    };
+    assert_eq!(deleted, host().as_str());
+    done.send(true).unwrap();
+    let (GuardBatch::Call(_), new) = events.recv().await.unwrap() else {
+        panic!("expected replacement event")
+    };
+    new.send(true).unwrap();
+    cleanup.await.unwrap();
+    assert_eq!(replacement.recv().await["id"], 2);
+}

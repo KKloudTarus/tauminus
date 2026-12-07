@@ -1310,7 +1310,9 @@ pub(crate) async fn host_delete(
             }
         })
         .await;
-    if let Some(done) = audit_cleanup && done.await.is_err() {
+    if let Some(done) = audit_cleanup
+        && done.await.is_err()
+    {
         tracing::warn!("could not clear the guard event replay marks of a deleted host");
     }
     if removed {

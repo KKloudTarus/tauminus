@@ -665,10 +665,17 @@ fn manage_projects<R: tauri::Runtime>(
         ),
     )));
     manage_host_discovery(app, &access, &saved, &store, &hosts);
-    manage_guard(app, &saved, &hosts, tauminus_store::SealedGuardAudit::new(
-        vault,
-        Arc::new(tauminus_store::FileGuardEventStore::new(config_dir.join("guard-events"))),
-    ));
+    manage_guard(
+        app,
+        &saved,
+        &hosts,
+        tauminus_store::SealedGuardAudit::new(
+            vault,
+            Arc::new(tauminus_store::FileGuardEventStore::new(
+                config_dir.join("guard-events"),
+            )),
+        ),
+    );
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,

@@ -602,7 +602,7 @@ fn a_close_at_the_hold_deadline_ends_the_call_with_its_own_reason() {
     rig.core.closed(rig.now, conn);
     let outputs = rig.take();
     assert_eq!(records(&outputs), [(Outcome::Denied, "no-answer")]);
-    assert_eq!(reply(&outputs, conn), None);
+    assert_eq!(reply(&outputs, conn), denied(Reason::NoAnswer));
 }
 
 #[test]
@@ -859,12 +859,12 @@ fn a_failed_evaluation_denies() {
 }
 
 #[test]
-fn a_gone_client_gets_no_verdict_and_frees_its_slot() {
+fn the_socket_worker_receives_the_detached_denial_and_frees_its_slot() {
     let mut rig = Rig::new();
     let held: Vec<(ConnId, u64)> = (0..MAX_HELD).map(|_| rig.hold()).collect();
     rig.core.closed(rig.now, held[0].0);
     let outputs = rig.take();
-    assert_eq!(reply(&outputs, held[0].0), None);
+    assert_eq!(reply(&outputs, held[0].0), denied(Reason::ClientGone));
     assert_eq!(records(&outputs), [(Outcome::Denied, "client-gone")]);
     rig.hold();
 }
