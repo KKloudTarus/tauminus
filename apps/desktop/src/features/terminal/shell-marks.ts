@@ -134,8 +134,9 @@ export class SnippetPromptMarks extends ShellMarks {
     if (!/^[ABCD](?:;|$)/u.test(data)) return;
     this.#revision += 1;
     if (this.#ambiguous) return;
-    // Fragments of two protocols must never complete one another's prompt.
-    if (this.#phase !== "idle") this.submitted();
+    // Some shells report the same command through both protocols. Once
+    // OSC 633 starts a command, only its completion can end that command.
+    if (this.#phase !== "idle") return;
     super.handle(data);
   }
 
