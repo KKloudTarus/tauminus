@@ -596,12 +596,45 @@ impl HostStore for JsonHostStore {
     }
 }
 
-/// Snippets kept in `path`, usually `snippets.json` in the app's config
-/// directory.
+/// A snippet library saved atomically with a conflict check between writers.
 #[derive(Debug, Clone)]
 pub struct JsonSnippetStore(JsonFile);
 
 impl JsonSnippetStore {
+    /// Seed the upgraded library once. A running older client retains its own
+    /// file, including if it retries a save after a failed reload.
+    pub async fn for_config(directory: &Path) -> Result<Self, StoreError> {
+        let current =
+            Self(JsonFile::new(directory.join("snippets-v2.json"), "snippet library").strict());
+        let (_, mut version) = current
+            .0
+            .load_at(Library::default, snippets::from_json)
+            .await?;
+        if version.0.is_none() {
+            let legacy = Self::new(directory.join("snippets.json"));
+            let library = legacy.load().await?;
+            version = match current
+                .0
+                .save_at(snippets::to_json(&library), version, None, None)
+                .await
+            {
+                Ok(written) => written,
+                // Another window seeded first. Validate its result rather than
+                // assuming the new destination can be parsed.
+                Err(StoreError::Conflict) => {
+                    current
+                        .0
+                        .load_at(Library::default, snippets::from_json)
+                        .await?
+                        .1
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        *lock(&current.0.seen) = Some(version.0);
+        Ok(current)
+    }
+
     pub fn new(path: PathBuf) -> Self {
         Self(JsonFile::new(path, "snippet library"))
     }
@@ -609,7 +642,15 @@ impl JsonSnippetStore {
 
 impl SnippetStore for JsonSnippetStore {
     fn load(&self) -> BoxFuture<'_, Result<Library, StoreError>> {
-        Box::pin(self.0.load(Library::default, snippets::from_json))
+        Box::pin(async move {
+            let (library, version) = self
+                .0
+                .load_at(Library::default, snippets::from_json)
+                .await?;
+            // Keep the live library paired with the version it successfully parsed.
+            *lock(&self.0.seen) = Some(version.0);
+            Ok(library)
+        })
     }
 
     fn save<'a>(&'a self, library: &'a Library) -> BoxFuture<'a, Result<(), StoreError>> {

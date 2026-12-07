@@ -48,10 +48,11 @@ tree editor for no workload that needs them.
 
 ### Storage
 
-The library is its own file, `snippets.json`, written whole and
-atomically as `hosts.json` is, with the same check that refuses to
-overwrite another window's change. Snippets are a different kind of data
-from hosts and change on their own.
+The library lives in `snippets-v2.json`, written whole and atomically with
+the same writer conflict check as `hosts.json`. On first open it takes a
+copy of the previous `snippets.json`. Older clients continue to edit their
+own copy. Edits made after the two libraries split stay with the version
+that made them.
 
 A host lists its startup snippets by id, at most 8, in `hosts.json`. The
 file becomes version 3 only when some host has them, so an older build
