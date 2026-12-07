@@ -347,6 +347,39 @@ describe("Terminal settings in the dialog", () => {
     expect(app.forwards!.isRunning(web, original.id)).toBe(false);
   });
 
+  it("keeps a stopped tunnel's listener status during a delayed Delete", async () => {
+    const { app, hosts, web } = await start(async () => {}, {
+      forwards: fakeForwards((_host, rule) => rule),
+    });
+    await app.hosts.saveHost({
+      ...hostOf(app, "web"),
+      forwards: [{ id: "relay", label: "relay", kind: "dynamic", port: 1080, bind: "loopback" }],
+    });
+    const write = hosts.editForward.bind(hosts);
+    let release!: () => void;
+    const hold = new Promise<void>((done) => {
+      release = done;
+    });
+    vi.spyOn(hosts, "editForward").mockImplementationOnce(async (...args) => {
+      await hold;
+      return write(...args);
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const card = tools.getByRole("listitem", { name: "relay", exact: true });
+    await card.getByText("More", { exact: true }).click();
+    await card.getByRole("button", { name: "Delete", exact: true }).click();
+    await card.getByRole("button", { name: "Confirm delete" }).click();
+    try {
+      await expect.element(card.getByRole("button", { name: "Confirm delete" })).toBeDisabled();
+      await expect.element(card.getByText("Stopped", { exact: true })).toBeVisible();
+    } finally {
+      release();
+    }
+    await expect.element(card).not.toBeInTheDocument();
+    expect(app.forwards!.isRunning(web, "relay")).toBe(false);
+  });
+
   it("keeps the replacement tunnel draft when the previous save finishes", async () => {
     const { app, hosts, web } = await start(async () => {}, {
       forwards: fakeForwards((_host, rule) => rule),
