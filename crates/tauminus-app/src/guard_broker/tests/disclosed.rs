@@ -186,7 +186,8 @@ async fn a_first_install_runs_the_steps_its_offer_showed() {
     assert_eq!(counts_of(&offer, &counts, "mkdir "), [1, 1, 1, 1, 1]);
     assert_eq!(counts_of(&offer, &counts, "rm "), [0]);
     assert_eq!(counts_of(&offer, &counts, "rename "), [1]);
-    assert_eq!(counts_of(&offer, &counts, "posix-rename"), [0]);
+    // Nothing is at the path: the offer shows no replacement at all.
+    assert_eq!(counts_of(&offer, &counts, "posix-rename"), [0; 0]);
     assert_eq!(counts_of(&offer, &counts, "remove "), [0]);
     // Both runs of the helper are SSH exec steps of the list, the partial's
     // before the rename and the published file's after it.
@@ -275,8 +276,37 @@ async fn a_file_that_failed_its_check_is_replaced_by_the_step_its_offer_showed()
         },
     );
     let (offer, counts) = install(&rig).await;
-    assert_eq!(counts_of(&offer, &counts, "rename "), [0]);
+    // Only the replacement is shown, and it ran once.
+    assert_eq!(counts_of(&offer, &counts, "rename "), [0; 0]);
     assert_eq!(counts_of(&offer, &counts, "posix-rename"), [1]);
+    // The failed file's check ran again right before the rename, as shown,
+    // and the shown case names the file by its identity.
+    let path = helper_path();
+    let checks: Vec<&HostAction> = offer
+        .steps
+        .iter()
+        .filter(|step| step.action == format!("{path} version"))
+        .collect();
+    assert_eq!(checks.len(), 2, "{:#?}", offer.steps);
+    let identity =
+        format!("6 bytes, modified at {NOW} (seconds since the epoch), owner uid {UID}, mode 0700");
+    let recheck = checks[0].when.as_deref().unwrap();
+    assert!(recheck.contains("right before the rename"), "{recheck}");
+    assert!(recheck.contains(&identity), "{recheck}");
+    let rename = offer
+        .steps
+        .iter()
+        .find(|step| step.action.starts_with("posix-rename"))
+        .unwrap();
+    assert!(rename.when.as_deref().unwrap().contains(&identity));
+    assert!(
+        checks[1].when.is_none(),
+        "the published file's run always runs"
+    );
+    assert_eq!(
+        counts_of(&offer, &counts, &format!("{path} version")),
+        [1, 1]
+    );
 }
 
 #[tokio::test]
@@ -315,6 +345,7 @@ fn the_offer_digest_holds_the_steps() {
         path: helper_path(),
         partial: format!("{}/tauminus-guard.partial-0000000000000000", helper_dir()),
         binding: "login-a".to_owned(),
+        replaces: None,
     };
     let steps = vec![HostAction::new(Transport::Sftp, "close /a")];
     let digest = offer_digest(&plan, 4, &steps);

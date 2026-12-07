@@ -265,7 +265,7 @@ export class FakeGuard implements GuardClient {
         sftp(`mkdir ${folder}, mode 0700`, "only if it is missing"),
         exec(
           `rm -f -- ${folder}/tauminus-guard.partial-<16 hex>`,
-          "for each such file an earlier install left, at least 60 minutes old, a regular file of the account, never a link",
+          "for each file an earlier install left whose name is exactly that, with 16 lower-case hex digits and nothing after them, at least 60 minutes old, a regular file of the account, never a link",
         ),
         exec(OS_LOOKUP),
         sftp(`create ${partial}, exclusive, mode 0600`),
@@ -274,7 +274,10 @@ export class FakeGuard implements GuardClient {
         sftp(`close ${partial}`),
         sftp(`read ${partial} back and compare its SHA-256 with sha256:${SHA256}`),
         exec(`${partial} version`),
-        sftp(`rename ${partial} ${path}`, `when nothing is at ${path}`),
+        sftp(
+          `rename ${partial} ${path}`,
+          `only if nothing is at ${path}; if a file is there by then, the install stops and leaves it`,
+        ),
         exec(`${path} version`),
         sftp(
           `remove ${partial}`,

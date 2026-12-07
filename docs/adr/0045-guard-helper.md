@@ -948,11 +948,29 @@ another way, the code's way is recorded here.
 - A folder this install creates is made with mode 0700. Every folder from the
   home down must be a real directory of the account with no group or other write
   bit, the rule `HelperLocator` applies, and the install is refused otherwise.
-- After the consent and before the upload, the install removes the
-  `tauminus-guard.partial-*` files in the version folder that are over an hour
-  old, regular files of the account only, each looked at with `lstat` first.
-  The removal is `rm -f -- <path>` over SSH exec. A partial that could not be
-  removed is named in the result, with its path.
+- After the consent and before the upload, the install removes the partial
+  files in the version folder that are over an hour old, regular files of the
+  account only, each looked at with `lstat` first. A partial file's name is
+  exactly `tauminus-guard.partial-` and 16 lower-case hex digits; one function
+  makes the name and one matches it, from one constant, and a file with any
+  other name stays (`tauminus-guard.partial-backup`, 15 or 17 digits, upper
+  case, a suffix). The removal is `rm -f -- <path>` over SSH exec. A partial
+  that could not be removed is named in the result, with its path.
+- A file at the helper's path is replaced only when the offer named it. The
+  offer binds the file it replaces: a regular file of the account with no group
+  or other write bit, at the path where no verified helper is, by its size,
+  modification time, owner and mode from one `lstat` (SFTP v3 carries no inode
+  number). The identity is in the offer digest and in the case of the
+  replacement step. An offer made where nothing is at the path shows the plain
+  `rename`, and one made over a failed file shows the `posix-rename` and the
+  run of `<path> version` before it. Right before the rename, after the policy
+  and login checks, the install looks at the file, runs `<path> version` under
+  the install's fence, and looks again. It replaces the file only when both
+  looks show the bound identity and the run ended without this app's version
+  line. A file that passes its check, another file, a file where the offer saw
+  none, a removed file, or a run that could not reach the host ends the
+  install with the file as it was and asks for a new review. An offer
+  confirmed after the file changed fails its digest before anything is written.
 - The install is SFTP requests and SSH exec commands, and the step list says
   which is which. It replaces the base text above ("SFTP steps and no shell
   argv"). The backend builds the list from the constants and paths the

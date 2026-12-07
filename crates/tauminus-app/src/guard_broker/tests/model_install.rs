@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use crate::guard_broker::install::{
-    Event, ExecVerdict, Install, InstallOutcome, Origin, Plan, Published, Rejected, Step,
+    Event, ExecVerdict, FileId, Install, InstallOutcome, Origin, Plan, Published, Rejected, Step,
     TargetFile,
 };
 use tauminus_domain::HostId;
@@ -33,7 +33,34 @@ fn plan() -> Plan {
         path: "/home/a/.local/share/tauminus/guard/1.2.3/tauminus-guard".to_owned(),
         partial: "/home/a/.local/share/tauminus/guard/1.2.3/tauminus-guard.partial-0".to_owned(),
         binding: "login-a".to_owned(),
+        replaces: None,
     }
+}
+
+/// The file an offer named as failed, and another one.
+const FAILED: FileId = FileId {
+    size: 7,
+    modified: Some(100),
+    uid: Some(1000),
+    mode: Some(0o700),
+};
+const OTHER: FileId = FileId {
+    size: 7,
+    modified: Some(101),
+    uid: Some(1000),
+    mode: Some(0o700),
+};
+
+/// The plans an install runs on: one that creates the file, one that
+/// replaces the failed file the offer named.
+fn plans() -> [Plan; 2] {
+    [
+        plan(),
+        Plan {
+            replaces: Some(FAILED),
+            ..plan()
+        },
+    ]
 }
 
 fn events() -> Vec<Event> {
@@ -49,7 +76,9 @@ fn events() -> Vec<Event> {
         Event::UploadFailed { left: false },
         Event::UploadFailed { left: true },
         Event::Target(TargetFile::Absent),
-        Event::Target(TargetFile::Trusted),
+        Event::Target(TargetFile::Failed(FAILED)),
+        Event::Target(TargetFile::Failed(OTHER)),
+        Event::Target(TargetFile::Changed),
         Event::Target(TargetFile::Unsafe),
         Event::Exec(ExecVerdict::Ok),
         Event::Exec(ExecVerdict::NoExec),
@@ -79,6 +108,8 @@ struct Trace {
     exec_ok: bool,
     target: Option<TargetFile>,
     publishing: bool,
+    /// The file the plan replaces.
+    replaces: Option<FileId>,
 }
 
 fn observe(step: &Step, event_before: &Event, trace: &mut Trace, origin: Origin) {
@@ -100,13 +131,21 @@ fn observe(step: &Step, event_before: &Event, trace: &mut Trace, origin: Origin)
         Step::Inspect => assert!(trace.exec_ok),
         Step::Publish { replace } => {
             assert!(trace.consented && trace.digest_ok && trace.exec_ok);
+            // Created only where the offer saw nothing, and replaced only
+            // over the file it named, failing again.
             match trace.target {
-                Some(TargetFile::Absent) => assert!(!replace),
-                Some(TargetFile::Trusted) => {
+                Some(TargetFile::Absent) => {
+                    assert!(
+                        !replace && trace.replaces.is_none(),
+                        "created over a named file"
+                    );
+                }
+                Some(TargetFile::Failed(id)) => {
                     assert!(
                         *replace && origin == Origin::User,
                         "replaced by a background run"
                     );
+                    assert_eq!(trace.replaces, Some(id), "replaced another file");
                 }
                 other => panic!("published over {other:?}"),
             }
@@ -168,9 +207,15 @@ fn every_ordering_of_install_events_up_to_depth_5_keeps_its_invariants() {
         }
     }
     let events = events();
-    for origin in [Origin::User, Origin::Background] {
-        let mut machine = Install::new(plan(), origin);
-        let mut trace = Trace::default();
+    for (origin, plan) in [Origin::User, Origin::Background]
+        .into_iter()
+        .flat_map(|origin| plans().map(|plan| (origin, plan)))
+    {
+        let mut trace = Trace {
+            replaces: plan.replaces,
+            ..Trace::default()
+        };
+        let mut machine = Install::new(plan, origin);
         let step = machine.next(Event::Start);
         observe(&step, &Event::Start, &mut trace, origin);
         if matches!(step, Step::Done(_)) {
@@ -206,7 +251,9 @@ fn every_complete_install_ends_with_a_known_outcome_and_no_partial_file() {
             ],
             Step::Inspect => vec![
                 Event::Target(TargetFile::Absent),
-                Event::Target(TargetFile::Trusted),
+                Event::Target(TargetFile::Failed(FAILED)),
+                Event::Target(TargetFile::Failed(OTHER)),
+                Event::Target(TargetFile::Changed),
                 Event::Target(TargetFile::Unsafe),
             ],
             Step::Exec => vec![
@@ -249,14 +296,20 @@ fn every_complete_install_ends_with_a_known_outcome_and_no_partial_file() {
         }
         let _ = last;
     }
-    let mut machine = Install::new(plan(), Origin::User);
-    let mut trace = Trace::default();
-    let step = machine.next(Event::Start);
-    observe(&step, &Event::Start, &mut trace, Origin::User);
     let mut ends = BTreeSet::new();
-    go(&machine, &step, &trace, &Event::Start, &mut ends);
+    for plan in plans() {
+        let mut trace = Trace {
+            replaces: plan.replaces,
+            ..Trace::default()
+        };
+        let mut machine = Install::new(plan, Origin::User);
+        let step = machine.next(Event::Start);
+        observe(&step, &Event::Start, &mut trace, Origin::User);
+        go(&machine, &step, &trace, &Event::Start, &mut ends);
+    }
     for outcome in [
         "Installed",
+        "Rejected(TargetChanged)",
         "Left",
         "Corrupted",
         "NoExec",

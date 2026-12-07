@@ -229,6 +229,23 @@ impl FakeFs {
         }
     }
 
+    /// Runs `then` at the `nth` look at `path` with `lstat`, counted from 1.
+    /// An install looks at the helper's path before it compares the offer's
+    /// digest, then in the inspect step (twice when it replaces a file), then
+    /// in the publish.
+    pub(super) fn on_nth_lstat(&self, path: &str, nth: usize, then: Box<dyn FnOnce() + Send>) {
+        if nth <= 1 {
+            self.state().on_lstat = Some((path.to_owned(), then));
+            return;
+        }
+        let fs = self.clone();
+        let at = path.to_owned();
+        self.state().on_lstat = Some((
+            path.to_owned(),
+            Box::new(move || fs.on_nth_lstat(&at, nth - 1, then)),
+        ));
+    }
+
     /// Records an event in the shared log and not among the writes.
     pub(super) fn log_only(&self, what: &str) {
         if let Some(log) = &self.state().log {
@@ -741,6 +758,8 @@ pub(super) fn server(fs: &FakeFs, binding: &str) -> Server {
             uid: Mutex::new(UID),
             refuse: Mutex::default(),
             says: Mutex::default(),
+            working: Mutex::default(),
+            unreachable: Mutex::default(),
             ran: Mutex::default(),
         }),
         binding: binding.to_owned(),
@@ -757,6 +776,12 @@ pub(super) struct Commands {
     pub(super) refuse: Mutex<Option<(i32, String)>>,
     /// What `<path> version` prints in place of the right line.
     pub(super) says: Mutex<Option<String>>,
+    /// The bytes of a working helper: a file with other bytes prints
+    /// something else when it is run, as a damaged helper does. `None`: every
+    /// file runs as a working helper.
+    pub(super) working: Mutex<Option<Vec<u8>>>,
+    /// `<path> version` of this path does not reach the host: it times out.
+    pub(super) unreachable: Mutex<Option<String>>,
     pub(super) ran: Mutex<Vec<Vec<String>>>,
 }
 
@@ -800,6 +825,15 @@ impl HostExec for Commands {
                     Ok(out(0, "", ""))
                 }
                 [path, "version"] => {
+                    if self
+                        .unreachable
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_deref()
+                        == Some(path)
+                    {
+                        return Err(ExecError::TimedOut);
+                    }
                     self.fs.log_only(&format!("exec {path}"));
                     // A file open for writing is busy, as `ETXTBSY` is on Linux.
                     if self.fs.state().open_writers.contains(path) {
@@ -810,6 +844,16 @@ impl HostExec for Commands {
                         None => return Ok(out(127, "", "not found")),
                         Some(Node::File { mode, .. }) if mode & 0o100 == 0 => {
                             return Ok(out(126, "", "sh: Permission denied"));
+                        }
+                        Some(Node::File { bytes, .. })
+                            if self
+                                .working
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .as_ref()
+                                .is_some_and(|working| *working != bytes) =>
+                        {
+                            return Ok(out(0, "damaged\n", ""));
                         }
                         Some(_) => {}
                     }
@@ -1124,6 +1168,7 @@ pub(super) fn rig() -> Rig {
     let first = server(&fs, "login-a");
     let hosts = Arc::clone(&first.hosts);
     let commands = Arc::clone(&first.commands);
+    *commands.working.lock().unwrap() = Some(bytes.clone());
     let links = Arc::new(Links {
         server: Mutex::new(Arc::new(first)),
         given: Mutex::new(0),

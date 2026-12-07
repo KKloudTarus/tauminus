@@ -965,32 +965,31 @@ type Setup = fn(&Rig);
 /// The ways an install ends once the partial is on the host: a name, the
 /// fault, and the outcome the install ends with when the partial is removed.
 fn ends_after_the_upload() -> [(&'static str, Setup, InstallOutcome); 9] {
+    // The first look at the target is before the digest is compared; the
+    // second is the inspect step's; the third is the publish's.
     let bump: Setup = |rig| {
         let guard = Arc::clone(&rig.guard);
-        rig.fs.state().on_lstat = Some((
-            helper_path(),
+        rig.fs.on_nth_lstat(
+            &helper_path(),
+            2,
             Box::new(move || guard.0.lock().unwrap().revision += 1),
-        ));
+        );
     };
     let retarget: Setup = |rig| {
         let bindings = Arc::clone(&rig.bindings);
-        rig.fs.state().on_lstat = Some((
-            helper_path(),
+        rig.fs.on_nth_lstat(
+            &helper_path(),
+            2,
             Box::new(move || *bindings.0.lock().unwrap() = "login-b".to_owned()),
-        ));
+        );
     };
     let bump_at_publish: Setup = |rig| {
-        let fs = rig.fs.clone();
         let guard = Arc::clone(&rig.guard);
-        rig.fs.state().on_lstat = Some((
-            helper_path(),
-            Box::new(move || {
-                fs.state().on_lstat = Some((
-                    helper_path(),
-                    Box::new(move || guard.0.lock().unwrap().revision += 1),
-                ));
-            }),
-        ));
+        rig.fs.on_nth_lstat(
+            &helper_path(),
+            3,
+            Box::new(move || guard.0.lock().unwrap().revision += 1),
+        );
     };
     [
         (
@@ -1034,7 +1033,8 @@ fn ends_after_the_upload() -> [(&'static str, Setup, InstallOutcome); 9] {
         (
             "the link drops while the target is looked at",
             |rig| {
-                rig.fs.state().drop_looks.insert(helper_path(), 1);
+                // The look before the digest, and the inspect step's.
+                rig.fs.state().drop_looks.insert(helper_path(), 2);
             },
             InstallOutcome::Unsafe,
         ),
@@ -1351,10 +1351,12 @@ async fn a_policy_saved_during_the_install_stops_it_before_the_next_write() {
     let rig = rig();
     let asked = request(&offer(&rig).await);
     let guard = Arc::clone(&rig.guard);
-    rig.fs.state().on_lstat = Some((
-        helper_path(),
+    // The second look: the first is before the digest is compared.
+    rig.fs.on_nth_lstat(
+        &helper_path(),
+        2,
         Box::new(move || guard.0.lock().unwrap().revision += 1),
-    ));
+    );
     let outcome = rig.installer.install(asked, Origin::User).await;
     assert_eq!(outcome, InstallOutcome::Rejected(Rejected::PolicyChanged));
     assert!(rig.fs.node(&helper_path()).is_none(), "published");
@@ -1421,19 +1423,14 @@ async fn a_policy_saved_while_the_publish_looks_at_the_target_renames_nothing() 
     // helper is not published.
     let rig = rig();
     let asked = request(&offer(&rig).await);
-    let fs = rig.fs.clone();
     let guard = Arc::clone(&rig.guard);
-    // The first look at the target is the inspect step's; the second is the
-    // publish's.
-    rig.fs.state().on_lstat = Some((
-        helper_path(),
-        Box::new(move || {
-            fs.state().on_lstat = Some((
-                helper_path(),
-                Box::new(move || guard.0.lock().unwrap().revision += 1),
-            ));
-        }),
-    ));
+    // The first look at the target is before the digest is compared, the
+    // second is the inspect step's, the third is the publish's.
+    rig.fs.on_nth_lstat(
+        &helper_path(),
+        3,
+        Box::new(move || guard.0.lock().unwrap().revision += 1),
+    );
     let outcome = rig.installer.install(asked, Origin::User).await;
     assert_eq!(outcome, InstallOutcome::Rejected(Rejected::PolicyChanged));
     assert!(rig.fs.node(&helper_path()).is_none(), "published");
@@ -1814,23 +1811,28 @@ async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_l
         .keeps
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let first = offer(&rig).await;
-    let second = offer(&rig).await;
     assert!(
         rig.installer
             .install(request(&first), Origin::User)
             .await
             .installed()
     );
-    // The locator verifies the helper the install put there, and keeps it.
+    // The home is remounted noexec: a new look does not verify the file, and
+    // nothing about the file changed. The offer made now names it as the file
+    // replaced.
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    let second = offer(&rig).await;
+    // The locator verified the helper before and keeps that verdict.
     *rig.locator.path.lock().unwrap() = Some(helper_path());
+    crate::ports::HelperLocator::forget(
+        rig.locator.as_ref(),
+        &tauminus_domain::HostRef::Saved(host()),
+    );
     assert!(matches!(
         rig.installer.status(&host()).await,
         HelperStatus::Installed { .. }
     ));
-    // The home is remounted noexec: a new look would not verify the file, and
-    // nothing about the file changed.
     *rig.locator.path.lock().unwrap() = None;
-    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
     assert_eq!(
         rig.installer.install(request(&second), Origin::User).await,
         InstallOutcome::NoExec

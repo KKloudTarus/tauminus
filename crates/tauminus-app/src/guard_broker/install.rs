@@ -33,7 +33,12 @@
 //!    nothing left on the host.
 //! 5. The rename replaces a file only if the target is a regular file of the
 //!    account with no group or other write bit, and only under the user's
-//!    install. Every folder from the home down is checked with `lstat`
+//!    install, and only the file the offer named: its identity ([`FileId`])
+//!    is in the offer's digest, and right before the rename it is looked at
+//!    again, its check run again under the install's fence, and looked at
+//!    once more. A file that passes its check now, another file, or a file
+//!    where the offer saw none ends the install with the file left as it is
+//!    ([`Rejected::TargetChanged`]). Every folder from the home down is checked with `lstat`
 //!    (a link, another owner or a group or other write bit refuses the install),
 //!    and is created only when missing. No link is followed.
 //! 6. An older version's folder is never touched: a new version is a new folder.
@@ -99,6 +104,10 @@ const ID: [&str; 2] = ["id", "-u"];
 const NEW_PARTIAL: &str = "<16 random hex>";
 /// How the steps shown name a partial file an earlier install left.
 const OLD_PARTIAL: &str = "<16 hex>";
+/// The random lower-case hex digits that end a partial file's name: one
+/// random `u64`. The generator and the sweep's matcher both use it.
+const PARTIAL_DIGITS: usize = 16;
+const _: () = assert!(PARTIAL_DIGITS == 2 * size_of::<u64>());
 
 /// `<path> version`: asks a helper file what it is.
 const fn version_argv(path: &str) -> [&str; 2] {
@@ -113,6 +122,27 @@ const fn sweep_argv(path: &str) -> [&str; 4] {
 /// The name of a partial file with these 16 hex digits.
 fn partial_name(digits: &str) -> String {
     format!("{HELPER_FILE}.partial-{digits}")
+}
+
+/// A new partial file's name: [`partial_name`] of [`PARTIAL_DIGITS`] random
+/// lower-case hex digits.
+#[must_use]
+pub(crate) fn new_partial_name() -> String {
+    partial_name(&random_hex())
+}
+
+/// Whether `name` is exactly a name [`new_partial_name`] makes: the partial
+/// prefix, then [`PARTIAL_DIGITS`] lower-case hex digits, and nothing else.
+/// The sweep removes only such files. O(length of the name).
+#[must_use]
+pub(crate) fn is_partial_name(name: &str) -> bool {
+    name.strip_prefix(partial_name("").as_str())
+        .is_some_and(|digits| {
+            digits.len() == PARTIAL_DIGITS
+                && digits
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// Who asked for the install.
@@ -141,6 +171,50 @@ pub struct Plan {
     /// account and route, as the app admits them. An offer is for this one, and
     /// a host whose address was changed after it is another host.
     pub binding: String,
+    /// The file at `path` the install replaces, as one `lstat` saw it when
+    /// the offer was made: a regular file of the account that failed its check.
+    /// `None`: nothing is at `path`, and the install only creates it.
+    pub replaces: Option<FileId>,
+}
+
+/// A file on a host as one `lstat` sees it: its size, modification time,
+/// owner and permission bits. SFTP v3 carries no inode number, so this is the
+/// identity the install can bind an offer to. O(1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    pub size: u64,
+    /// Seconds since the epoch.
+    pub modified: Option<u64>,
+    pub uid: Option<u32>,
+    pub mode: Option<u32>,
+}
+
+impl FileId {
+    #[must_use]
+    pub const fn of(stat: &FsStat) -> Self {
+        Self {
+            size: stat.entry.size,
+            modified: stat.entry.modified,
+            uid: stat.entry.uid,
+            mode: stat.entry.mode,
+        }
+    }
+
+    /// The identity as the steps show it and the digest holds it.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let unknown = || "unknown".to_owned();
+        format!(
+            "{} bytes, modified at {}, owner uid {}, mode {}",
+            self.size,
+            self.modified.map_or_else(unknown, |seconds| format!(
+                "{seconds} (seconds since the epoch)"
+            )),
+            self.uid.map_or_else(unknown, |uid| uid.to_string()),
+            self.mode
+                .map_or_else(unknown, |mode| format!("{:04o}", mode & 0o7777)),
+        )
+    }
 }
 
 /// What the executor does next.
@@ -220,12 +294,17 @@ pub enum Published {
     },
 }
 
-/// What `lstat` of the target file found.
+/// What the look at the target file right before the publish found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetFile {
     Absent,
-    /// A regular file of the account with no group or other write bit.
-    Trusted,
+    /// A regular file of the account with no group or other write bit, of
+    /// this identity, whose check failed again just now, and whose identity
+    /// was the same before and after that check.
+    Failed(FileId),
+    /// A regular file of the account that is not the one the user confirmed
+    /// replacing, or that passes its check now, or whose check could not run.
+    Changed,
     /// Anything else: a link, another owner, a folder.
     Unsafe,
 }
@@ -253,6 +332,10 @@ pub enum Rejected {
     NotAsked,
     /// The host's guard policy changed after the user confirmed.
     PolicyChanged,
+    /// The file at the helper's path is not the one the user confirmed: a
+    /// file appeared where none was, the failed helper was replaced or
+    /// removed, or it passes its check now. Nothing was put in its place.
+    TargetChanged,
     Unavailable(Unavailable),
 }
 
@@ -323,6 +406,11 @@ impl InstallOutcome {
             }
             Self::Rejected(Rejected::PolicyChanged) => {
                 "The guard policy of this host changed after you confirmed. Review the install again."
+                    .to_owned()
+            }
+            Self::Rejected(Rejected::TargetChanged) => {
+                "The helper on this host changed after you confirmed, and it was left as it is. \
+                 Review the install again."
                     .to_owned()
             }
             Self::Rejected(Rejected::Unavailable(why)) => why.message(),
@@ -472,18 +560,23 @@ impl Install {
                 self.discard_then(InstallOutcome::CheckFailed)
             }
             (Stage::Inspecting, Event::Target(found)) => match found {
-                TargetFile::Absent => {
+                // Created only where the offer saw nothing.
+                TargetFile::Absent if self.plan.replaces.is_none() => {
                     self.stage = Stage::Publishing;
                     Step::Publish { replace: false }
                 }
-                // The user's own install replaces a file of the same version
-                // that failed its check: nothing else ever does.
-                TargetFile::Trusted if self.origin == Origin::User => {
+                // The user's own install replaces the file of the same version
+                // the offer named as failed, while it is still that file and
+                // still fails: nothing else ever does.
+                TargetFile::Failed(id)
+                    if self.origin == Origin::User && self.plan.replaces == Some(id) =>
+                {
                     self.stage = Stage::Publishing;
                     Step::Publish { replace: true }
                 }
-                TargetFile::Trusted | TargetFile::Unsafe => {
-                    self.discard_then(InstallOutcome::Unsafe)
+                TargetFile::Unsafe => self.discard_then(InstallOutcome::Unsafe),
+                TargetFile::Absent | TargetFile::Failed(_) | TargetFile::Changed => {
+                    self.discard_then(InstallOutcome::Rejected(Rejected::TargetChanged))
                 }
             },
             (Stage::Publishing, Event::Published(Published::Done)) => {
@@ -631,7 +724,8 @@ pub struct InstallOffer {
     /// backend compares what was typed with the host's own name.
     pub confirm_required: bool,
     /// SHA-256 of the offer's facts (host, version, bundled digest, size,
-    /// account, path, folders, the host's policy revision and the steps),
+    /// account, path, folders, the host's policy revision, the identity of the
+    /// failed file it replaces and the steps),
     /// which the install recomputes and compares before it writes anything.
     pub digest: String,
     /// An older version is on the host: the action is **Update helper**.
@@ -648,12 +742,18 @@ pub struct InstallRequest {
 }
 
 /// The digest of what an install would do on `plan.host` under policy
-/// `revision`, taking `steps`. The random name of the partial file is not in
-/// it (the steps name it by [`NEW_PARTIAL`]), so two reads of the same host
-/// give the same digest. O(folders + length of the steps).
+/// `revision`, taking `steps`, over the file it replaces (`plan.replaces`).
+/// The random name of the partial file is not in it (the steps name it by
+/// [`NEW_PARTIAL`]), so two reads of the same host give the same digest.
+/// O(folders + length of the steps).
 #[must_use]
 pub fn offer_digest(plan: &Plan, revision: u64, steps: &[HostAction]) -> String {
-    let mut text = String::from("tauminus-guard-install-offer-2");
+    let mut text = String::from("tauminus-guard-install-offer-3");
+    text.push('\n');
+    text.push_str(&plan.replaces.map_or_else(
+        || "creates".to_owned(),
+        |id| format!("replaces {}", id.describe()),
+    ));
     for part in [
         plan.host.as_str(),
         &plan.version,
@@ -941,7 +1041,7 @@ impl HelperInstaller {
             at_path = format!("{at_path}/{part}");
             chain.push(at_path.clone());
         }
-        let partial = format!("{version}/{}", partial_name(&random_hex()));
+        let partial = format!("{version}/{}", new_partial_name());
         let size = bundled.bytes().len() as u64;
         Ok(Seen {
             target,
@@ -956,6 +1056,7 @@ impl HelperInstaller {
                 path,
                 partial,
                 binding,
+                replaces: None,
             },
             bundled,
             link,
@@ -967,7 +1068,7 @@ impl HelperInstaller {
     /// What the host has. Read-only, so a background caller may ask: it opens
     /// no channel to write, makes no folder and puts no file.
     pub async fn status(&self, host: &HostId) -> HelperStatus {
-        let seen = match self.see(host).await {
+        let mut seen = match self.see(host).await {
             Ok(seen) => seen,
             Err(why) => return HelperStatus::Unavailable { why, offer: None },
         };
@@ -982,10 +1083,15 @@ impl HelperInstaller {
             Err((why, _)) if matches!(why, Unavailable::UnsafeFolder | Unavailable::Unchecked) => {
                 HelperStatus::Unavailable { why, offer: None }
             }
-            Err((why, update)) => HelperStatus::Unavailable {
-                offer: self.offer(&seen, update).await.map(Box::new),
-                why,
-            },
+            // No verified helper is at the path: a file of the account there
+            // failed its check, and the offer names it as the one replaced.
+            Err((why, update)) => {
+                seen.plan.replaces = Self::failed_file(&seen).await;
+                HelperStatus::Unavailable {
+                    offer: self.offer(&seen, update).await.map(Box::new),
+                    why,
+                }
+            }
         }
     }
 
@@ -1118,10 +1224,13 @@ impl HelperInstaller {
     /// Installs the helper on `host`, for a click. Re-reads the host and
     /// compares it with what the user confirmed before the first write.
     pub async fn install(&self, request: InstallRequest, origin: Origin) -> InstallOutcome {
-        let seen = match self.see(&request.host).await {
+        let mut seen = match self.see(&request.host).await {
             Ok(seen) => seen,
             Err(why) => return InstallOutcome::Rejected(Rejected::Unavailable(why)),
         };
+        // The file the offer named as replaced, looked at the way the offer
+        // looked: a file that changed since the offer changes the digest.
+        seen.plan.replaces = Self::failed_file(&seen).await;
         let at = HostRef::Saved(request.host.clone());
         let Ok(read) = self.guard.read(&at).await else {
             return InstallOutcome::Rejected(Rejected::Unavailable(Unavailable::NoPolicy));
@@ -1409,8 +1518,9 @@ impl HelperInstaller {
     }
 
     /// Removes the partial files of earlier installs that are over an hour
-    /// old, in the version folder: regular files of the account that carry the
-    /// partial name, each looked at with `lstat` first and never followed. A
+    /// old, in the version folder: regular files of the account whose name is
+    /// exactly a partial name ([`is_partial_name`]), each looked at with
+    /// `lstat` first and never followed. A
     /// failure leaves the file for the next install. Best effort.
     async fn sweep(&self, seen: &Seen, confirmed: &Confirmed) {
         let plan = &seen.plan;
@@ -1421,9 +1531,10 @@ impl HelperInstaller {
             return;
         };
         let now = self.clock.unix_ms() / 1000;
-        let prefix = partial_name("");
         for entry in entries.into_iter().take(SWEEP_LOOK) {
-            if !entry.name.starts_with(&prefix) || entry.name.contains('/') {
+            // Only a name an install makes: no other file of the folder,
+            // whatever it starts with.
+            if !is_partial_name(&entry.name) {
                 continue;
             }
             let path = format!("{version_dir}/{}", entry.name);
@@ -1449,17 +1560,64 @@ impl HelperInstaller {
         }
     }
 
-    async fn inspect(&self, seen: &Seen) -> TargetFile {
+    /// One `lstat` of the helper's path: `Ok(None)` when the server says
+    /// nothing is there, `Ok(Some)` for a regular file of the account with no
+    /// group or other write bit, `Err` for anything else (a link, another
+    /// account's file, a folder, an error). O(1) requests.
+    async fn look_target(seen: &Seen) -> Result<Option<FileId>, ()> {
         match seen.fs.lstat(&seen.plan.path).await {
             Ok(stat)
                 if stat.entry.kind == EntryKind::File
                     && file_trusted(&stat, &seen.plan.account) =>
             {
-                TargetFile::Trusted
+                Ok(Some(FileId::of(&stat)))
             }
-            Err(FsError::NotFound(_)) => TargetFile::Absent,
-            // A link, another account's file, a folder, an error: not ours to replace.
-            Ok(_) | Err(_) => TargetFile::Unsafe,
+            Err(FsError::NotFound(_)) => Ok(None),
+            Ok(_) | Err(_) => Err(()),
+        }
+    }
+
+    /// The file an offer replaces: a trusted file at the path where no
+    /// verified helper is. The offer and the install's digest both take it
+    /// from here. Read-only.
+    async fn failed_file(seen: &Seen) -> Option<FileId> {
+        Self::look_target(seen).await.ok().flatten()
+    }
+
+    /// Looks at the target right before the publish. A file is replaced only
+    /// while it is the one the offer named: the same identity, its check
+    /// (`<path> version`, run under the install's fence) failing again now,
+    /// and the same identity after that run. Anything else leaves it as it is.
+    async fn inspect(&self, seen: &Seen) -> TargetFile {
+        let found = match Self::look_target(seen).await {
+            Ok(None) => return TargetFile::Absent,
+            Ok(Some(found)) => found,
+            Err(()) => return TargetFile::Unsafe,
+        };
+        if seen.plan.replaces != Some(found) || !self.fails_again(seen).await {
+            return TargetFile::Changed;
+        }
+        match Self::look_target(seen).await {
+            Ok(Some(again)) if again == found => TargetFile::Failed(found),
+            Ok(_) => TargetFile::Changed,
+            Err(()) => TargetFile::Unsafe,
+        }
+    }
+
+    /// Whether `<path> version` fails now, as the check that found it failed
+    /// did: it ran, and did not print this app's version and protocol. A run
+    /// that could not reach the host is not a failed check.
+    async fn fails_again(&self, seen: &Seen) -> bool {
+        match Self::run_fenced(seen, &version_argv(&seen.plan.path)).await {
+            Ok(output) => {
+                output.truncated
+                    || exec_verdict(&self.version, output.code, &output.stdout, &output.stderr)
+                        != ExecVerdict::Ok
+            }
+            Err(ExecError::Spawn(text)) => {
+                exec_verdict(&self.version, None, b"", text.as_bytes()) != ExecVerdict::Ok
+            }
+            Err(_) => false,
         }
     }
 
@@ -1564,8 +1722,9 @@ fn steps(seen: &Seen) -> Vec<HostAction> {
         .collect();
     steps.push(
         HostAction::new(Transport::Exec, sweep_argv(&old).join(" ")).when(format!(
-            "for each such file an earlier install left, at least {} minutes old, a regular \
-             file of the account, never a link",
+            "for each file an earlier install left whose name is exactly that, with \
+             {PARTIAL_DIGITS} lower-case hex digits and nothing after them, at least {} minutes \
+             old, a regular file of the account, never a link",
             PARTIAL_AGE_SECS / 60
         )),
     );
@@ -1587,16 +1746,37 @@ fn steps(seen: &Seen) -> Vec<HostAction> {
             ),
         ),
         HostAction::new(Transport::Exec, version_argv(&partial).join(" ")),
-        HostAction::new(Transport::Sftp, format!("rename {partial} {path}"))
-            .when(format!("when nothing is at {path}")),
-        HostAction::new(
-            Transport::Sftp,
-            format!("posix-rename@openssh.com {partial} {path}"),
-        )
-        .when(format!(
-            "only to replace a file at {path} of the account, with no group or other write \
-             bit, that failed its check"
-        )),
+    ]);
+    match plan.replaces {
+        None => steps.push(
+            HostAction::new(Transport::Sftp, format!("rename {partial} {path}")).when(format!(
+                "only if nothing is at {path}; if a file is there by then, the install stops \
+                 and leaves it"
+            )),
+        ),
+        Some(id) => {
+            let that = format!(
+                "the file at {path} that failed its check ({}), a regular file of the account \
+                 with no group or other write bit",
+                id.describe()
+            );
+            steps.extend([
+                HostAction::new(Transport::Exec, version_argv(path).join(" ")).when(format!(
+                    "right before the rename, only while {path} is still {that}"
+                )),
+                HostAction::new(
+                    Transport::Sftp,
+                    format!("posix-rename@openssh.com {partial} {path}"),
+                )
+                .when(format!(
+                    "only if {path} is still {that}, and its check failed again just before; \
+                     if it passes its check now or is another file, the install stops and \
+                     leaves it"
+                )),
+            ]);
+        }
+    }
+    steps.extend([
         HostAction::new(Transport::Exec, version_argv(path).join(" ")),
         HostAction::new(Transport::Sftp, format!("remove {partial}")).when(
             "only if the install stops after the file was created and the file is still there",
@@ -1640,7 +1820,10 @@ fn lookups(plan: &Plan) -> Vec<HostAction> {
         ),
         HostAction::new(
             Transport::Sftp,
-            format!("stat {partial} while it is written, and lstat {path} before the rename"),
+            format!(
+                "stat {partial} while it is written, and lstat {path} before the rename, and \
+                 again after its check when the install replaces it"
+            ),
         ),
         HostAction::new(Transport::Exec, version_argv(path).join(" ")).when(format!(
             "before this dialog, only when a file of the account is at {path}"
@@ -1685,10 +1868,14 @@ fn file_trusted(stat: &FsStat, account: &str) -> bool {
         && stat.entry.mode.is_some_and(|mode| mode & 0o022 == 0)
 }
 
-/// 16 random lower-case hex digits.
+/// [`PARTIAL_DIGITS`] random lower-case hex digits.
 fn random_hex() -> String {
     use rand::RngExt as _;
-    format!("{:016x}", rand::rng().random::<u64>())
+    format!(
+        "{:0width$x}",
+        rand::rng().random::<u64>(),
+        width = PARTIAL_DIGITS
+    )
 }
 
 impl ExpectedHelper for HelperInstaller {
