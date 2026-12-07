@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { PendingPrompt } from "@/features/forwards/forwards-store.ts";
+import { transferDestination } from "./transfer-text.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AnswerSpec,
@@ -102,6 +103,8 @@ export class FilesStore {
   /** A status read is under way; a tick meanwhile is skipped. */
   #reading = false;
   #queueObservers = 0;
+  #followsQueue = false;
+  readonly #completions = new Set<(row: TransferView) => void>();
   readonly #lastProgress = new WeakMap<TransferView, number>();
   #queueDetails = 0;
   /** A read was asked for while one ran; it runs again after. */
@@ -174,6 +177,25 @@ export class FilesStore {
     } catch (error) {
       if (version === this.#openVersion) this.setPaneError("local", messageOf(error));
     }
+  }
+
+  /** Refresh a browsing pane from the same snapshot the expanded queue acknowledges. */
+  followQueue(queue: FilesStore, side: "local" | "remote"): () => void {
+    this.#followsQueue = true;
+    const landed = (row: TransferView) => {
+      if (
+        this.#state.status === "open" &&
+        this.#state[side].path &&
+        transferDestination(row).host === this.#host
+      ) {
+        this.#reloadSoon(side);
+      }
+    };
+    queue.#completions.add(landed);
+    return () => {
+      queue.#completions.delete(landed);
+      this.#followsQueue = false;
+    };
   }
 
   /** Keep watching across Host tools sessions; the status bar alone never handles history. */
@@ -492,7 +514,7 @@ export class FilesStore {
 
   /** Reads transfers once a second until none is queued or running. */
   #watch(): void {
-    if (this.#state.status === "closed") return;
+    if (this.#followsQueue || this.#state.status === "closed") return;
     this.#watched += 1;
     if (this.#timer !== undefined) return;
     this.#timer = setInterval(() => {
@@ -509,7 +531,7 @@ export class FilesStore {
 
   async #readTransfers(): Promise<void> {
     const session = this.#session;
-    if (this.#state.status === "closed") return;
+    if (this.#followsQueue || this.#state.status === "closed") return;
     if (this.#reading) {
       this.#readAgain = true;
       return;
@@ -542,16 +564,23 @@ export class FilesStore {
     // A store closed while this read was in flight handles nothing and
     // acknowledges nothing, so the outcome stays for the next view.
     if (this.#state.status === "closed") return;
-    const before = new Map(this.#state.transfers.map((t) => [t.id, t.status.kind]));
+    const before = new Map(this.#state.transfers.map((t) => [t.id, t]));
     const landed = new Set<"local" | "remote">();
     for (const t of all) {
       const was = before.get(t.id);
+      if (
+        t.status.kind === "completed" &&
+        !t.publicationPending &&
+        (was?.status.kind !== "completed" || was.publicationPending)
+      ) {
+        for (const listener of this.#completions) listener(t);
+      }
       // A row first seen as completed counts only for this session: older
       // rows of the queue landed before this view existed.
       const mine = was !== undefined || t.session === this.session;
       if (
         t.status.kind === "completed" &&
-        was !== "completed" &&
+        was?.status.kind !== "completed" &&
         mine &&
         (this.#state.local.path || this.#state.remote.path)
       ) {
@@ -627,6 +656,7 @@ export class FilesStore {
       (t) =>
         ["completed", "failed", "cancelled"].includes(t.status.kind) &&
         !t.cleaning &&
+        !(t.status.kind === "completed" && t.publicationPending) &&
         t.revision > (this.#acked.get(t.id) ?? -1),
     );
     if (fresh.length === 0) return;

@@ -101,8 +101,9 @@ pub struct TransferState {
     pub name: String,
     /// Where the bytes come from: a path on this machine or on the host.
     pub source: String,
-    /// Where they go.
+    /// Destination after all enclosing directories are published.
     pub destination: String,
+    pub publication_pending: bool,
     /// The saved hosts it reaches: its own and, for a host-to-host copy, the
     /// source's. None for a project download that stays on this machine.
     pub hosts: Vec<HostId>,
@@ -331,6 +332,8 @@ struct Item {
     name: String,
     source: String,
     destination: String,
+    /// The outermost enclosing staged directory that has yet to publish.
+    publication: Option<u64>,
     target: QueuedTarget,
     progress_tx: watch::Sender<TransferProgress>,
     progress: watch::Receiver<TransferProgress>,
@@ -1137,6 +1140,7 @@ impl Files {
                     name: item.name.clone(),
                     source: item.source.clone(),
                     destination: item.destination.clone(),
+                    publication_pending: item.publication.is_some(),
                     hosts: item.hosts.clone(),
                     progress,
                     status: shown.status,
@@ -1177,7 +1181,13 @@ impl Files {
         let acks: Vec<(u64, u64)> = acks
             .iter()
             .take(2 * MAX_QUEUED)
-            .filter(|(id, _)| !state.cleaning.contains(id))
+            .filter(|(id, _)| {
+                !state.cleaning.contains(id)
+                    && !state.items.get(id).is_some_and(|item| {
+                        item.publication.is_some()
+                            && state.machine.status(*id) == Some(TransferStatus::Completed)
+                    })
+            })
             .copied()
             .collect();
         state.machine.acknowledge(&acks);
@@ -1261,6 +1271,8 @@ impl Files {
             // A new transfer of the file resumes or replaces what a
             // cancelled one could not remove.
             supersede(&mut state, &key, id);
+            let (destination, publication) =
+                published_destination(&state, session, direction, &target, destination);
             state.items.insert(
                 id,
                 Item {
@@ -1271,6 +1283,7 @@ impl Files {
                     name,
                     source,
                     destination,
+                    publication,
                     target,
                     progress_tx,
                     progress,
@@ -1288,6 +1301,49 @@ impl Files {
         };
         pump(&self.inner);
         Ok(id)
+    }
+}
+
+/// Resolve a private directory receipt to the path and publication its descendants share.
+fn published_destination(
+    state: &State,
+    session: u64,
+    direction: Direction,
+    target: &QueuedTarget,
+    destination: String,
+) -> (String, Option<u64>) {
+    let local = session == 0 || direction == Direction::Download;
+    let path = match target.remote().map(|remote| &remote.job) {
+        Some(TransferJob::Copy(job)) => job.to.as_str(),
+        _ => destination.as_str(),
+    };
+    // The most specific receipt already carries its outermost publication and final path.
+    let parent = state
+        .directories
+        .keys()
+        .filter_map(|id| {
+            let dir = state.items.get(id)?;
+            if (local && dir.session != 0) || (!local && dir.session != session) {
+                return None;
+            }
+            let QueuedTarget::Directory(Some(handle)) = &dir.target else {
+                return None;
+            };
+            let work = handle.unpublished()?;
+            let suffix = path.strip_prefix(work)?;
+            if !(suffix.starts_with('/') || (local && cfg!(windows) && suffix.starts_with('\\'))) {
+                return None;
+            }
+            Some((work.len(), dir, *id, suffix))
+        })
+        .max_by_key(|(length, ..)| *length);
+    if let Some((_, dir, id, suffix)) = parent {
+        (
+            format!("{}{suffix}", dir.destination),
+            Some(dir.publication.unwrap_or(id)),
+        )
+    } else {
+        (destination, None)
     }
 }
 
@@ -1955,6 +2011,15 @@ fn start_directory_publication(
                 Err(e) => TransferOutcome::Failed(e.to_string()),
             };
             let status = state.machine.finish(id, outcome);
+            if status == Ok(TransferStatus::Completed) {
+                let State { items, machine, .. } = &mut *state;
+                for (child, item) in items {
+                    if item.publication == Some(id) {
+                        item.publication = None;
+                        machine.touch(*child);
+                    }
+                }
+            }
             let mut cleanup = None;
             if let Some(item) = state.items.get_mut(&id) {
                 item.stop = None;

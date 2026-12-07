@@ -155,7 +155,7 @@ const TransferRow = memo(function TransferRow({
           {LABELS[action]}
         </button>
       ))}
-      {row.status.kind === "completed" && (
+      {row.status.kind === "completed" && !row.publicationPending && (
         <button
           type="button"
           className="btn"

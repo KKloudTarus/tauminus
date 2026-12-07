@@ -209,6 +209,50 @@ it("keeps completion and cancellation history until the mounted queue expands at
   }
 });
 
+it("reveals a staged folder child only at its published destination", async () => {
+  const client = fakeFiles({ tickMs: 20 });
+  const sealStarted = deferred<void>();
+  const publish = deferred<void>();
+  const localChange = client.localChange.bind(client);
+  vi.spyOn(client, "localChange").mockImplementation(async (change) => {
+    if (change.kind === "sealDirectory") {
+      sealStarted.resolve();
+      await publish.promise;
+    }
+    return localChange(change);
+  });
+  const props = {
+    client,
+    shell,
+    hosts,
+    target: "db",
+    links: new Map(),
+    compact: false,
+    initialQueueOpen: true,
+  };
+  const page = await render(<SftpPage {...props} />);
+  const source = page.getByRole("region", { name: "Source", exact: true });
+  const dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await source.getByRole("row").filter({ hasText: "photos" }).click();
+  await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await sealStarted.promise;
+  const row = page.getByRole("listitem").filter({ hasText: "cat.jpg" });
+  try {
+    await expect.element(row.getByText("Completed", { exact: true })).toBeVisible();
+    await expect
+      .element(row.getByRole("button", { name: "Reveal cat.jpg in destination" }))
+      .not.toBeInTheDocument();
+  } finally {
+    publish.resolve();
+  }
+  await row.getByRole("button", { name: "Reveal cat.jpg in destination" }).click();
+  await expect.element(dest.getByLabelText("Destination path")).toHaveValue("/home/ops/photos");
+  await expect
+    .element(dest.getByRole("row").filter({ hasText: "cat.jpg" }))
+    .toHaveAttribute("aria-selected", "true");
+});
+
 async function startFolderCopy(client = fakeFiles({ tickMs: 15 })) {
   await client.localChange({
     kind: "rename",
@@ -1002,3 +1046,34 @@ it.each(["cancel", "withdraw"] as const)(
       .toEqual([{ kind: "cancel" }, { kind: "responses", values: ["second-only"] }]);
   },
 );
+
+it("refreshes the destination when open details read the completion before the panes", async () => {
+  const client = fakeFiles({ historyKeep: 0, tickMs: 25 });
+  const ack = vi.spyOn(client, "ackTransfers");
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const page = await render(
+      <SftpPage
+        client={client}
+        shell={{ unlockVaultThen: () => {} }}
+        hosts={[{ id: "db", label: "db", protocol: "ssh" }]}
+        target="db"
+        links={new Map()}
+        compact={false}
+        initialQueueOpen
+      />,
+    );
+    const source = page.getByRole("region", { name: "Source", exact: true });
+    const dest = page.getByRole("region", { name: "Destination", exact: true });
+    await dest.getByRole("button", { name: "Connect to browse" }).click();
+    await vi.advanceTimersByTimeAsync(500);
+    await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
+    await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(await client.transfers()).toEqual([]);
+    await expect.element(dest.getByRole("row").filter({ hasText: "notes.txt" })).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});

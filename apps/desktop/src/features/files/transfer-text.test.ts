@@ -36,6 +36,7 @@ function view(patch: Partial<TransferView> = {}): TransferView {
     speed: null,
     secondsLeft: null,
     leftover: null,
+    publicationPending: false,
     cleaning: false,
     revision: 0,
     ...patch,

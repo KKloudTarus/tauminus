@@ -96,6 +96,7 @@ export interface FakeFilesOptions {
 /** A transfer the fake runs: its view and what it needs to land the file. */
 interface Job {
   view: TransferView;
+  publication?: number;
   directory?: { mode: number; modified: number; children?: number[]; publishAs?: string };
   source: Node;
   to: Tree;
@@ -205,6 +206,12 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         modified: job.directory.modified,
       });
       set(job, { status: { kind: "completed" } });
+      for (const child of jobs.values()) {
+        if (child.publication === job.view.id) {
+          delete child.publication;
+          set(child, { publicationPending: false });
+        }
+      }
       return;
     }
     const total = job.source.size;
@@ -284,13 +291,21 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     );
     if (taken) throw new Error(`${target} is already being transferred`);
     const transfer = next++;
+    const logical = directory?.publishAs ?? target;
+    const parent = [...jobs.values()]
+      .filter(
+        (job) => job.to === to && job.directory?.publishAs && logical.startsWith(job.target + "/"),
+      )
+      .toSorted((a, b) => b.target.length - a.target.length)[0];
+    const publication = parent && (parent.publication ?? parent.view.id);
     const view: TransferView = {
       id: transfer,
       session: id,
       direction,
-      name,
+      name: nameOf(logical),
       source: path,
-      destination: target,
+      destination: parent ? parent.view.destination + logical.slice(parent.target.length) : logical,
+      publicationPending: publication !== undefined,
       hosts: [...new Set(host === undefined ? sourceHosts : [host, ...sourceHosts])],
       done: 0,
       total: source.size,
@@ -314,6 +329,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       since: 0,
       doneAtStart: 0,
       ...(directory === undefined ? {} : { directory }),
+      ...(publication === undefined ? {} : { publication }),
     });
     run();
     return transfer;
@@ -369,46 +385,25 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     switch (c.kind) {
       case "transferMkdir": {
         const path = join(c.parent, c.name);
-        if (c.mode === 0o700 && c.modified === null) {
-          if (nodes.has(path)) throw new Error(path + " already exists");
-          const workPath = join(c.parent, ".tauminus-copy-" + crypto.randomUUID());
-          nodes.set(workPath, { ...DIR, mode: 0o700 });
-          const id = start(
-            session,
-            "copy",
-            nodes,
-            workPath,
-            nodes,
-            c.parent,
-            true,
-            {
-              mode: 0o700,
-              modified: 0,
-              publishAs: path,
-            },
-            c.source_sessions,
-          );
-          return { id, workPath };
-        }
-        change({ kind: "mkdir", path }, nodes);
-        nodes.set(path, { ...DIR, mode: 0o700 });
-        const mode = c.mode === null ? 0o700 : c.mode & 0o777;
-        if (mode !== 0o700 || c.modified != null)
-          return start(
-            session,
-            "copy",
-            nodes,
-            path,
-            nodes,
-            c.parent,
-            true,
-            {
-              mode,
-              modified: c.modified ?? 0,
-            },
-            c.source_sessions,
-          );
-        return;
+        if (nodes.has(path)) throw new Error(path + " already exists");
+        const workPath = join(c.parent, ".tauminus-copy-" + crypto.randomUUID());
+        nodes.set(workPath, { ...DIR, mode: 0o700 });
+        const id = start(
+          session,
+          "copy",
+          nodes,
+          workPath,
+          nodes,
+          c.parent,
+          true,
+          {
+            mode: (c.mode ?? 0o700) & 0o777,
+            modified: c.modified ?? 0,
+            publishAs: path,
+          },
+          c.source_sessions,
+        );
+        return { id, workPath };
       }
       case "sealDirectory": {
         const job = jobs.get(c.id);
@@ -510,6 +505,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
           job &&
           ["completed", "cancelled"].includes(kind(job)) &&
           !job.view.cleaning &&
+          !(kind(job) === "completed" && job.view.publicationPending) &&
           job.view.revision === revision
         ) {
           delivered.add(id);

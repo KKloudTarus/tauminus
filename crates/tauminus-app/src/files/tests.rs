@@ -656,6 +656,51 @@ async fn retirement_while_staging_never_discards_on_the_original_or_replacement_
 }
 
 #[tokio::test]
+async fn completed_children_wait_for_the_outer_directory_to_publish_before_reveal() {
+    let (_connector, files) = files();
+    files.set_limits(TransferLimits {
+        history_keep: 0,
+        ..limits(2)
+    });
+    let session = open(&files).await;
+    let (outer, root) = files
+        .stage_remote_directory(session, &[], "photos", "/home/ops/photos", 0o755, None)
+        .await
+        .unwrap();
+    let (inner, work) = files
+        .stage_remote_directory(session, &[], "pets", &format!("{root}/pets"), 0o755, None)
+        .await
+        .unwrap();
+    let child = files
+        .upload(
+            session,
+            Path::new("/home/me/cat.jpg"),
+            &work,
+            false,
+            PathBuf::new(),
+        )
+        .unwrap();
+    let complete = until(&files, child, |row| row.status == TransferStatus::Completed).await;
+    assert_eq!(complete.destination, "/home/ops/photos/pets/cat.jpg");
+    assert!(complete.publication_pending);
+    files.acknowledge(&[(child, complete.revision)]);
+    assert_eq!(get(&files, child), complete);
+    files.seal_directory(inner, vec![child]).unwrap();
+    until(&files, inner, |row| row.status == TransferStatus::Completed).await;
+    assert!(get(&files, child).publication_pending);
+    files.seal_directory(outer, vec![inner, child]).unwrap();
+    until(&files, outer, |row| row.status == TransferStatus::Completed).await;
+    let published = get(&files, child);
+    assert!(!published.publication_pending);
+    assert!(published.revision > complete.revision);
+    assert_eq!(published.destination, complete.destination);
+    files.acknowledge(&[(child, complete.revision)]);
+    assert_eq!(get(&files, child), published);
+    files.acknowledge(&[(child, published.revision)]);
+    assert!(files.transfers().iter().all(|row| row.id != child));
+}
+
+#[tokio::test]
 async fn ordinary_queue_rejection_discards_its_staged_directory() {
     let (connector, files) = files();
     let session = open(&files).await;

@@ -32,12 +32,14 @@ function useLocation(
   shell: Pick<AppShell, "unlockVaultThen">,
   host: string,
   link: LinkView | undefined,
+  queue: FilesStore,
   initialFolder?: string,
 ) {
   const store = useMemo(
     () => new FilesStore(client, host, (retry) => shell.unlockVaultThen(retry)),
     [client, host, shell],
   );
+  useEffect(() => store.followQueue(queue, host ? "remote" : "local"), [store, queue, host]);
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const connection = connectionOf(link)?.kind;
   const connected = connection === "connected";
@@ -106,6 +108,10 @@ export function SftpPage({
   compact: boolean;
   initialQueueOpen?: boolean;
 }) {
+  const queue = useMemo(
+    () => sharedQueue(client, (retry) => shell.unlockVaultThen(retry)),
+    [client, shell],
+  );
   const [sourceHost, setSourceHost] = useState("");
   const [destinationHost, setDestinationHost] = useState(target);
   const source = useLocation(
@@ -113,6 +119,7 @@ export function SftpPage({
     shell,
     sourceHost,
     links.get(sourceHost),
+    queue,
     shell.settings?.fileSettings.destination,
   );
   const destination = useLocation(
@@ -120,6 +127,7 @@ export function SftpPage({
     shell,
     destinationHost,
     links.get(destinationHost),
+    queue,
     shell.settings?.fileSettings.destination,
   );
   const [step, setStep] = useState<PaneName>("Source");
@@ -136,10 +144,6 @@ export function SftpPage({
   );
   const [restart, setRestart] = useState<CopyGroup>();
   const [newFolder, setNewFolder] = useState("");
-  const queue = useMemo(
-    () => sharedQueue(client, (retry) => shell.unlockVaultThen(retry)),
-    [client, shell],
-  );
   const {
     transfers: transferRows,
     prompt: queuePrompt,
@@ -225,8 +229,7 @@ export function SftpPage({
         if (to.host) void to.store.goRemote(to.side.path);
         else void to.store.goLocal(to.side.path);
       }
-      void source.store.refreshQueue();
-      void destination.store.refreshQueue();
+      void queue.refreshQueue();
     }
   };
   const copy = (name: PaneName, names?: readonly string[]) => {
