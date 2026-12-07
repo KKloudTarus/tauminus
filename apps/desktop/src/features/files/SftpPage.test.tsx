@@ -1,8 +1,8 @@
-import { userEvent } from "vitest/browser";
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { SftpPage } from "./SftpPage.tsx";
@@ -183,6 +183,35 @@ it("keeps the queue and a destination failure visible after selecting a disconne
   await expect.element(source.getByText("No listing is cached for this host.")).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Retry notes.txt" })).toBeVisible();
   await expect.element(dest.getByRole("alert")).toBeVisible();
+});
+
+it("shows a skipped drop path and a later host write failure on the same destination", async () => {
+  const client = fakeFiles({ failAlways: ["notes.txt"], tickMs: 30 });
+  const onDrop = vi.spyOn(client, "onDrop");
+  const page = await render(
+    <SftpPage
+      shell={shell}
+      client={client}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await expect.element(dest.getByRole("grid")).toBeVisible();
+  const { x, y } = dest.element().getBoundingClientRect();
+  onDrop.mock.lastCall![0]({
+    paths: ["/home/me/notes.txt"],
+    x: x + 2,
+    y: y + 2,
+    error: "Skipped a path that cannot be represented",
+  });
+  await expect.element(page.getByRole("button", { name: "Retry notes.txt" })).toBeVisible();
+  await expect
+    .element(dest.getByRole("alert"))
+    .toHaveTextContent("Skipped a path that cannot be represented the connection closed");
 });
 
 it("keeps a tab stop after scrolling and resets the virtual list on host change", async () => {

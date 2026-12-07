@@ -210,13 +210,14 @@ export function SftpPage({
         links={links}
         setHost={setHost}
         client={client}
-        failure={
-          operation?.host === model.host && operation?.path === model.side.path
+        failure={[
+          operation?.host === model.host && operation.path === model.side.path
             ? operation.message
-            : failure?.kind === "failed"
-              ? failure.reason
-              : undefined
-        }
+            : undefined,
+          failure?.kind === "failed" ? failure.reason : undefined,
+        ]
+          .filter(Boolean)
+          .join(" ")}
         onCopy={(names) => copy(name, names)}
         onPick={async (folder) => {
           try {
