@@ -2809,7 +2809,9 @@ pub trait HelperLocator: Send + Sync + 'static {
     }
 
     /// Forgets what is kept of `host`, so the next [`Self::path`] looks at the
-    /// host again: an install put a helper there, and "none" must not outlive it.
+    /// host again: an install ended there, and what it saw (a helper put there,
+    /// a home that runs nothing) must not lose to a verdict from before it. A
+    /// look that began before the forget does not keep its verdict.
     fn forget(&self, _host: &HostRef) {}
 }
 

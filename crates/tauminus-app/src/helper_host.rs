@@ -63,6 +63,22 @@ pub struct HelperHost {
     me: std::sync::Weak<HelperHost>,
     state: Mutex<HelperState>,
     closed: Notify,
+    on_version: Mutex<OnVersion>,
+}
+
+/// What runs once when the helper is next asked for its version, while the
+/// look that asked is still going.
+#[derive(Default)]
+struct OnVersion(Option<Box<dyn FnOnce() + Send>>);
+
+impl std::fmt::Debug for OnVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "OnVersion(set)"
+        } else {
+            "OnVersion"
+        })
+    }
 }
 
 impl HelperHost {
@@ -171,6 +187,15 @@ impl HelperHost {
 
     pub fn set_version_status(&self, code: u32) {
         self.state().version_code = code;
+    }
+
+    /// Runs `hook` once, the next time the helper is asked for its version,
+    /// before the look that asked has its answer.
+    pub fn on_version(&self, hook: impl FnOnce() + Send + 'static) {
+        self.on_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0 = Some(Box::new(hook));
     }
 
     /// Makes the helper print this on `version`.
@@ -284,6 +309,7 @@ pub async fn helper_hosts(id: &str) -> HelperHosts {
             fail_metadata: false,
         }),
         closed: Notify::new(),
+        on_version: Mutex::default(),
     });
     let destination = Endpoint::new(
         UserName::parse("dev").unwrap(),
@@ -340,6 +366,7 @@ impl ControlChannel for Channel {
         if command.contains("XDG_STATE_HOME") {
             state.env_reads += 1;
         }
+        let asks_version = command.contains("version") && command.contains(HELPER_FILE);
         let (out, code) = if command.contains("XDG_STATE_HOME") {
             // The state paths of the login: home, no runtime or config or state
             // folder of its own, then the uid.
@@ -350,6 +377,18 @@ impl ControlChannel for Channel {
             (String::new(), 127)
         };
         drop(state);
+        if asks_version {
+            let hook = self
+                .host
+                .on_version
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if !out.is_empty() {
             to_app
                 .try_send(TerminalEvent::Output(out.into_bytes()))

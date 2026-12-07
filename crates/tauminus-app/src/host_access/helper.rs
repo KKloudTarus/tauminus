@@ -136,6 +136,11 @@ fn no_helper_wait(misses: u32) -> Duration {
 #[derive(Default)]
 pub(super) struct Helpers {
     verdicts: Mutex<HashMap<HostId, Verdict>>,
+    /// How many times each host's verdict was forgotten. A look stores its
+    /// verdict only if no forget came since it began, so a look that started
+    /// before an install recorded what it saw never puts back a verdict from
+    /// before it. Locked inside `verdicts`, never alone around it.
+    forgets: Mutex<HashMap<HostId, u64>>,
     gates: Mutex<HashMap<HostId, Arc<tokio::sync::Mutex<()>>>>,
     streams: Arc<Mutex<HashSet<HostId>>>,
 }
@@ -188,14 +193,30 @@ impl Helpers {
         }
     }
 
+    /// The forgets of `host` so far: what a look keeps to store its verdict.
+    fn generation(&self, host: &HostId) -> u64 {
+        self.forgets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(host)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Keeps the verdict of a look that began at `generation`, unless the host's
+    /// verdict was forgotten since: then the look's answer was for its caller
+    /// only, and the next look asks the host again.
     fn store(
         &self,
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
-        epoch: u64,
+        (epoch, generation): (u64, u64),
         found: Option<Found>,
     ) {
         let mut verdicts = self.verdicts.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.generation(host) != generation {
+            return;
+        }
         // "None" in a row on the same connection and epoch count up; a helper
         // found, or another connection, starts again.
         let misses = match (&found, verdicts.get(host)) {
@@ -226,10 +247,14 @@ impl Helpers {
     }
 
     fn forget(&self, host: &HostId) {
-        self.verdicts
+        let mut verdicts = self.verdicts.lock().unwrap_or_else(PoisonError::into_inner);
+        verdicts.remove(host);
+        *self
+            .forgets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(host);
+            .entry(host.clone())
+            .or_default() += 1;
     }
 }
 
@@ -337,6 +362,7 @@ impl SshHosts {
         let epoch = *link.mode.borrow();
         let gate = self.helpers.gate(&link.host);
         let _one_probe = gate.lock().await;
+        let generation = self.helpers.generation(&link.host);
         match self.helpers.current(&link.host, &link.connection, epoch) {
             Lookup::Fresh(Known(Some(found))) => return Probe::Found(found),
             Lookup::Fresh(Known(None)) => return Probe::None,
@@ -359,7 +385,7 @@ impl SshHosts {
             Probe::Failed => return Probe::Failed,
         };
         self.helpers
-            .store(&link.host, &link.connection, epoch, found);
+            .store(&link.host, &link.connection, (epoch, generation), found);
         probe
     }
 

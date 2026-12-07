@@ -1650,6 +1650,53 @@ async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_lau
     );
 }
 
+/// Two offers are open. The first installs and status keeps the verified
+/// helper; the home is then remounted noexec with the file's attributes
+/// unchanged, and the second offer's run finds it. The verdict kept from
+/// before does not outrank what the install recorded: status and the launch
+/// both say noexec.
+#[tokio::test(start_paused = true)]
+async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_launch() {
+    let rig = rig();
+    rig.locator
+        .keeps
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = offer(&rig).await;
+    let second = offer(&rig).await;
+    assert!(
+        rig.installer
+            .install(request(&first), Origin::User)
+            .await
+            .installed()
+    );
+    // The locator verifies the helper the install put there, and keeps it.
+    *rig.locator.path.lock().unwrap() = Some(helper_path());
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Installed { .. }
+    ));
+    // The home is remounted noexec: a new look would not verify the file, and
+    // nothing about the file changed.
+    *rig.locator.path.lock().unwrap() = None;
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    assert_eq!(
+        rig.installer.install(request(&second), Origin::User).await,
+        InstallOutcome::NoExec
+    );
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("the verified helper kept from before the noexec run won");
+    };
+    assert_eq!(why, Unavailable::NoExec);
+    assert!(offer.is_some(), "the retry stays offered");
+    assert_eq!(
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::NoExec
+    );
+    let (admitted, opens) = launch_gate(&rig).await;
+    assert_eq!(admitted, Err(Unavailable::NoExec.message()));
+    assert_eq!(opens, 0);
+}
+
 /// The locator's look failed (an exec timeout, a refused channel) over a
 /// trusted helper file: nothing is known, so status and the expected helper say
 /// it could not be checked and nothing parks. The next look that works decides.

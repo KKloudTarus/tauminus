@@ -51,6 +51,44 @@ async fn a_helper_in_its_place_with_this_apps_version_is_verified_once() {
     assert_eq!(version_runs(&hosts), 1, "the verdict was kept");
 }
 
+/// A look that began before the host's verdict was forgotten (an install ended
+/// there while the helper was being run) answers its caller and keeps nothing:
+/// the next look asks the host again.
+#[tokio::test]
+async fn a_look_that_began_before_a_forget_keeps_no_verdict() {
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    let host = reference(&hosts);
+    let locator = Arc::clone(&hosts.hosts);
+    let forgotten = host.clone();
+    hosts
+        .host
+        .on_version(move || HelperLocator::forget(&*locator, &forgotten));
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &host).await,
+        Some(hosts.host.helper_path())
+    );
+    assert_eq!(version_runs(&hosts), 1);
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &host).await,
+        Some(hosts.host.helper_path())
+    );
+    assert_eq!(
+        version_runs(&hosts),
+        2,
+        "a verdict from before the forget was kept"
+    );
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &host).await,
+        Some(hosts.host.helper_path())
+    );
+    assert_eq!(
+        version_runs(&hosts),
+        2,
+        "a look after the forget keeps its verdict"
+    );
+}
+
 /// With no helper nothing is run on the host and the answer is none; a host
 /// that is not connected has none either.
 #[tokio::test]

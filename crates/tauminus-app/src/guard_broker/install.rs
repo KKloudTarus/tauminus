@@ -1184,9 +1184,7 @@ impl HelperInstaller {
             }
         }
         if outcome.installed() {
-            // A verdict of "no helper" kept for the host is stale now, and so is
-            // a noexec home observed before.
-            self.locator.forget(&HostRef::Saved(host.clone()));
+            // A noexec home observed before is stale now.
             let _ = self.records.clear_unsupported(host).await;
         } else if (matches!(&outcome, InstallOutcome::NoExec)
             || matches!(&outcome, InstallOutcome::Left { cause, .. } if **cause == InstallOutcome::NoExec))
@@ -1198,6 +1196,12 @@ impl HelperInstaller {
         {
             tracing::warn!("a noexec home could not be recorded");
         }
+        // Whatever the install ended with, it changed or saw the host after any
+        // verdict the locator kept: a helper verified before a noexec run here,
+        // or "no helper" before one was published. The verdict is forgotten
+        // after what was seen is recorded, and a look that began before is not
+        // kept, so the next look asks the host and the record decides.
+        self.locator.forget(&HostRef::Saved(host.clone()));
         outcome
     }
 

@@ -7,6 +7,7 @@
 //! only.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER};
@@ -949,6 +950,19 @@ pub(super) struct Locator {
     /// The next looks fail, as a dropped channel or a timeout does.
     pub(super) failing: Mutex<usize>,
     pub(super) forgot: Mutex<usize>,
+    /// Keeps each look's verdict until a forget, as the production locator
+    /// keeps one per connection: a `path` set later is not seen until then.
+    pub(super) keeps: AtomicBool,
+    kept: Mutex<Kept>,
+}
+
+/// The verdict the fake locator keeps.
+#[derive(Clone, Default)]
+enum Kept {
+    #[default]
+    Nothing,
+    /// The verified helper's path, or none.
+    Verdict(Option<String>),
 }
 
 impl HelperLocator for Locator {
@@ -970,15 +984,29 @@ impl HelperLocator for Locator {
                     return Located::Unknown;
                 }
             }
-            match self.path(host).await {
-                Some(path) => Located::Verified(path),
-                None => Located::None,
-            }
+            let kept = self
+                .kept
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let path = match kept {
+                Kept::Verdict(path) => path,
+                Kept::Nothing => {
+                    let path = self.path(host).await;
+                    if self.keeps.load(Ordering::SeqCst) {
+                        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Kept::Verdict(path.clone());
+                    }
+                    path
+                }
+            };
+            path.map_or(Located::None, Located::Verified)
         })
     }
 
     fn forget(&self, _host: &HostRef) {
         *self.forgot.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Kept::Nothing;
     }
 }
 
