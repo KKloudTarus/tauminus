@@ -372,6 +372,8 @@ describe("Needs input", () => {
     links.emit(reconnectingLink(1, null));
     app.setSidebarForm("rail");
     app.tree.collapseAll();
+    expect(app.commands.run("app.startScreen")).toEqual({ status: "ran" });
+    expect(app.start.getSnapshot().open).toBe(true);
     await trigger.click();
     await dialog
       .getByRole("region", { name: "Lost connections" })
@@ -581,6 +583,17 @@ describe("Needs input", () => {
       expect(app.tree.isOpen(hostKey(host.id))).toBe(true);
       expect(app.tree.isOpen(projectKey(added.id))).toBe(true);
       expect(revealed).toEqual([tab.id]);
+      await expect
+        .poll(() => document.querySelector(`[role="treeitem"][data-key="t:${tab.id}"]`))
+        .toBeVisible();
+      // Start covers an already active destination, so selecting the tab again cannot dismiss it.
+      expect(app.commands.run("app.startScreen")).toEqual({ status: "ran" });
+      await expect.element(page.getByRole("tree")).not.toBeInTheDocument();
+      await page.getByRole("button", { name: "1 need input", exact: true }).click();
+      await expect.element(row).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      expect(app.workspace.activeTab?.id).toBe(tab.id);
       await expect
         .poll(() => document.querySelector(`[role="treeitem"][data-key="t:${tab.id}"]`))
         .toBeVisible();

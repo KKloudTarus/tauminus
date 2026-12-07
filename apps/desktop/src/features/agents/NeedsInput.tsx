@@ -55,6 +55,7 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
     // Mount the docked tree or its narrow sheet before the reveal scrolls to the row.
     flushSync(() => {
       close(false);
+      shell.closeStart(false);
       shell.showTree();
     });
   };
