@@ -997,25 +997,29 @@ another way, the code's way is recorded here.
   the path. The one exception is the account's own private file on a home an
   earlier install found `noexec`: the status says `no-exec` and shows no
   manual step, since removing the file cures nothing.
-- `check-failed` and its `rm` step rest only on a look at the file now at
-  the path, made after the status found it, that rules the file out: its
-  `<path> version` run ended with another line or a non-zero exit, or the
-  server reported attributes that rule it out (not a regular file, another
-  owner, a group or other write bit, no execute bit, empty, or such a folder
-  on the way). The locator keeps only a helper found and a confirmed absence
-  (the server's "no such file"), and never a verdict that a file is unusable.
-  A file at the path drops any kept verdict before that look. A matching
-  version line reports the helper installed. The rule-out gives
-  `check-failed` only when a second `lstat` shows the same file by kind,
-  owner, mode, size and modification time, each reported by both looks.
-  Anything else gives `unchecked`, with Check again and no manual step: a
-  look that failed or timed out, a run with no exit status, an attribute the
-  server left out, a "none" that the file contradicts, a helper at another
-  path, or a file that changed. A server that leaves out the modification
-  time still gets its helper verified by the `version` run; that verdict is
-  not kept, since no time tells a replaced file, so each look runs `version`
-  again. Every end of an install drops the kept verdict of its host, from
-  one guard that also runs when the install is dropped mid-way.
+- A status, and the launch gate that shares its diagnosis, reads and runs
+  everything over the one lease it took (`InstallLink`): the folders, the
+  file, its `version` run and the second look. It never resolves the host
+  again and never asks the locator, so a host retargeted meanwhile is not
+  asked and no verdict mixes two servers.
+- Every negative verdict rests on facts the server reported. `unsafe-folder`
+  needs a reported kind, owner or mode that rules the folder out. An
+  attribute left out of an otherwise fitting folder or file, a look that
+  failed, a run that did not finish or had no exit status, and a `uname` that
+  named no system and machine give `unchecked`, with Check again. An install
+  stops on such a folder as a failed step, never as unsafe.
+- `check-failed` and its `rm` step need one of two facts about the file now
+  at the path: reported attributes that rule it out (not a regular file,
+  another owner, a group or other write bit, no execute bit, empty), or a
+  `version` run of a file whose attributes all fit that ended with another
+  line or a non-zero exit. A file with an attribute left out is never run.
+  A second `lstat` must then show the same file by kind, owner, mode, size
+  and modification time, each reported by both looks; otherwise `unchecked`.
+  A server that leaves out the modification time still gets its helper
+  verified by the run. The locator, used by the broker, keeps only a helper
+  found with a modification time and a confirmed absence, and every end of
+  an install drops its kept verdict of the host, from one guard that also
+  runs when the install is dropped mid-way.
 - **Update helper** is always a create. A newer helper goes into its own
   version folder, `~/.local/share/tauminus/guard/<version>/`, and the older
   version's folder is never written, so no update replaces a file in place.

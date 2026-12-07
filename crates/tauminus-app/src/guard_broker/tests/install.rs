@@ -577,7 +577,7 @@ async fn systems_and_paths_the_helper_cannot_serve_say_why() {
 #[tokio::test]
 async fn a_verified_helper_is_installed_and_offers_nothing() {
     let rig = rig();
-    *rig.locator.path.lock().unwrap() = Some(helper_path());
+    assert!(install(&rig).await.installed());
     assert_eq!(
         rig.installer.status(&host()).await,
         HelperStatus::Installed {
@@ -585,12 +585,12 @@ async fn a_verified_helper_is_installed_and_offers_nothing() {
             version: VERSION.to_owned()
         }
     );
-    // A verified helper somewhere else than this app's path is not it.
-    *rig.locator.path.lock().unwrap() = Some("/opt/other".to_owned());
-    assert!(matches!(
-        rig.installer.status(&host()).await,
-        HelperStatus::Unavailable { .. }
-    ));
+    // Decided by its own run of the file, never by the locator.
+    assert_eq!(
+        *rig.locator.forgot.lock().unwrap(),
+        1,
+        "only the install forgot"
+    );
 }
 
 #[tokio::test]
@@ -1632,7 +1632,7 @@ async fn the_launch_gate_says_what_the_status_says() {
 
     // A verified helper: the gate lets the launch through to the channel.
     let rig = self::rig();
-    *rig.locator.path.lock().unwrap() = Some(helper_path());
+    assert!(install(&rig).await.installed());
     let (admitted, opens) = launch_gate(&rig).await;
     assert!(admitted.is_err(), "the fake channel never opens");
     assert_eq!(opens, 1);
@@ -1762,17 +1762,9 @@ async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_l
     *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
     rig.fs.state().remove(&helper_path());
     let retry = offer(&rig).await;
-    // The locator verified the helper before and keeps that verdict.
+    // The locator verified the helper before and keeps that verdict; status
+    // never asks it.
     *rig.locator.path.lock().unwrap() = Some(helper_path());
-    crate::ports::HelperLocator::forget(
-        rig.locator.as_ref(),
-        &tauminus_domain::HostRef::Saved(host()),
-    );
-    assert!(matches!(
-        rig.installer.status(&host()).await,
-        HelperStatus::Installed { .. }
-    ));
-    *rig.locator.path.lock().unwrap() = None;
     assert_eq!(
         rig.installer.install(request(&retry), Origin::User).await,
         InstallOutcome::NoExec
@@ -1791,31 +1783,34 @@ async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_l
     assert_eq!(opens, 0);
 }
 
-/// The locator's look failed (an exec timeout, a refused channel) over a
-/// trusted helper file: nothing is known, so status and the expected helper say
-/// it could not be checked and nothing parks. The next look that works decides.
+/// The status's run of a trusted helper file did not finish (an exec timeout,
+/// a refused channel): nothing is known, so status and the expected helper say
+/// it could not be checked and nothing parks. The next run that finishes
+/// decides.
 #[tokio::test]
-async fn a_failed_locator_look_over_a_trusted_file_is_unchecked_and_never_check_failed() {
+async fn a_failed_run_of_a_trusted_file_is_unchecked_and_never_check_failed() {
     let rig = rig();
     assert!(install(&rig).await.installed());
-    *rig.locator.failing.lock().unwrap() = 2;
-    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
+    *rig.commands.unreachable.lock().unwrap() = Some(helper_path());
+    let HelperStatus::Unavailable { why, offer, remove } = rig.installer.status(&host()).await
+    else {
         panic!("installed");
     };
     assert_eq!(why, Unavailable::Unchecked);
     assert!(
         offer.is_none(),
-        "an install is offered over a look that failed"
+        "an install is offered over a run that failed"
     );
+    assert_eq!(remove, None);
     assert_eq!(
         rig.installer.expected(&host()).await.unwrap_err(),
         Unavailable::Unchecked
     );
-    // The locator answers again: it verified the file.
-    *rig.locator.path.lock().unwrap() = Some(helper_path());
+    // The run finishes: the file is the helper.
+    *rig.commands.unreachable.lock().unwrap() = None;
     assert!(rig.installer.expected(&host()).await.is_ok());
-    // It answers that the file does not run: that is a verdict.
-    *rig.locator.path.lock().unwrap() = None;
+    // It says another version: that is a verdict.
+    *rig.commands.says.lock().unwrap() = Some("tauminus-guard 0.0.1 protocol 1\n".to_owned());
     let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
         panic!("installed");
     };

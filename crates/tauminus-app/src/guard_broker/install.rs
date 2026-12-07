@@ -81,7 +81,7 @@ use super::ports::{
 use crate::host_install::InstallGuard;
 use crate::ports::{
     BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator,
-    HostAction, Located, ProjectFs, ProjectStage, QueueFence, Transport, Withheld,
+    HostAction, ProjectFs, ProjectStage, QueueFence, Transport, Withheld,
 };
 
 /// The mode of the helper file.
@@ -966,11 +966,14 @@ impl HelperInstaller {
             .map_err(|_| Unavailable::NoLink)?;
         let text = String::from_utf8_lossy(&uname.stdout).into_owned();
         let mut words = text.split_whitespace();
+        // Unsupported only for a system and machine the host named; a run
+        // that failed or printed something else names nothing.
         let target = match (words.next(), words.next(), words.next(), uname.code) {
-            (Some(system), Some(machine), None, Some(0)) => Target::from_uname(system, machine),
-            _ => None,
-        }
-        .ok_or(Unavailable::UnsupportedTarget)?;
+            (Some(system), Some(machine), None, Some(0)) => {
+                Target::from_uname(system, machine).ok_or(Unavailable::UnsupportedTarget)?
+            }
+            _ => return Err(Unavailable::Unchecked),
+        };
         let bundled = self
             .source
             .helper(target)
@@ -1071,37 +1074,42 @@ impl HelperInstaller {
         HelperStatus::Unavailable { why, offer, remove }
     }
 
+    /// Whether the file at the helper's path is this app's helper, by its
+    /// `version` run over the lease: `Some(false)` only for a run that ended
+    /// with another line or a non-zero exit, `None` for a run that did not
+    /// finish, had no exit status or printed more than a version line.
+    async fn version_on_lease(&self, seen: &Seen) -> Option<bool> {
+        match Self::run(seen.link.as_ref(), &version_argv(&seen.plan.path)).await {
+            Ok(output) if !output.truncated => output.code.map(|code| {
+                code == 0 && output.stdout == expected_version_line(&self.version).as_bytes()
+            }),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
     /// The one diagnosis of a seen host, shared by `status` and the launch gate
     /// so both say the same: the verified helper's path, or why there is none
     /// and what the user can do about it. Read-only.
     ///
-    /// What the host shows now comes first: an unsafe folder and a look that
-    /// failed ([`Unavailable::Unchecked`]) are said even when an earlier
-    /// install found the home noexec. Only a file the server says is not there
-    /// counts as absent. A file at the helper's path is the user's to remove
-    /// ([`Cure::Remove`]) only when the locator, asked again after this look
-    /// with its kept verdict dropped, rules that file out
-    /// ([`Located::Unusable`]: a `version` run that ended with another line or
-    /// exit status, or reported attributes that rule it out), and the path
-    /// still shows the same file by every attribute that tells it. Any other
-    /// answer is [`Unavailable::Unchecked`], with no removal: a verification
-    /// that could not finish, a file it could not verify, and a "none" that
-    /// the file at the path contradicts. Where the path is empty, a server without [`HARDLINK`]
-    /// gets no offer, since no install could publish there. The noexec mark
-    /// is honoured, for a missing helper and for a trusted file that did not
-    /// verify, only for the login, account, version and path it was observed
-    /// with.
+    /// Every read and run below goes over the lease `seen` holds, the one
+    /// connection [`Self::see`] took: a host retargeted meanwhile is never
+    /// asked, and no verdict mixes two servers. Nothing here resolves the host
+    /// again.
+    ///
+    /// Each verdict against the host rests on facts the server reported; an
+    /// attribute it left out, a look that failed and a run with no exit status
+    /// are [`Unavailable::Unchecked`], with Check again. A file at the helper's
+    /// path is the user's to remove ([`Cure::Remove`]) only when its reported
+    /// attributes rule it out, or its `version` run ended with another line or
+    /// a non-zero exit, and a second look shows the same file by every
+    /// attribute that tells it. A file whose attributes all fit is run; one
+    /// with an attribute left out is never run. Where the path is empty, a
+    /// server without [`HARDLINK`] gets no offer, since no install could
+    /// publish there. The noexec mark is honoured, for a missing helper and
+    /// for a fitting file whose run failed, only for the login, account,
+    /// version and path it was observed with.
     async fn diagnose(&self, seen: &Seen) -> Result<String, (Unavailable, Cure)> {
         let plan = &seen.plan;
-        let at = HostRef::Saved(plan.host.clone());
-        match self.locator.locate(&at).await {
-            Located::Verified(path) if path == plan.path => return Ok(path),
-            // The locator's look failed: a trusted file there says nothing about
-            // whether it runs, so it is tried again and never parked.
-            Located::Unknown => return Err((Unavailable::Unchecked, Cure::Nothing)),
-            // The path is looked at below, and a file there is asked again.
-            Located::Verified(_) | Located::None | Located::Unusable | Located::Inconclusive => {}
-        }
         let marked = || async {
             self.records
                 .unsupported(&plan.host)
@@ -1110,29 +1118,15 @@ impl HelperInstaller {
         };
         match self.why_not(seen).await {
             Look::Shown(why) => Err((why, Cure::Nothing)),
-            // The account's own private file on a home the last install found
-            // noexec: the mount is the cause, and removing the file cures
-            // nothing. Anything else there is removed by hand.
-            Look::Occupied {
-                trusted,
-                seen: first,
-            } => {
-                // A file is there and was not verified: whatever the locator
-                // kept may be from before it, so it is dropped and the file is
-                // asked again.
-                self.locator.forget(&at);
-                match self.locator.locate(&at).await {
-                    Located::Verified(path) if path == plan.path => return Ok(path),
-                    Located::Unusable => {}
-                    // "None" contradicts the file this look saw; a file that
-                    // could not be verified, a failed look and a helper at
-                    // another path say nothing about this one.
-                    Located::Verified(_)
-                    | Located::None
-                    | Located::Inconclusive
-                    | Located::Unknown => {
-                        return Err((Unavailable::Unchecked, Cure::Nothing));
-                    }
+            Look::Occupied { fact, seen: first } => {
+                match fact {
+                    Fact::Unknown => return Err((Unavailable::Unchecked, Cure::Nothing)),
+                    Fact::Fails => {}
+                    Fact::Holds => match self.version_on_lease(seen).await {
+                        Some(true) => return Ok(plan.path.clone()),
+                        Some(false) => {}
+                        None => return Err((Unavailable::Unchecked, Cure::Nothing)),
+                    },
                 }
                 // The file was ruled out. It was this file only if the path
                 // still shows it, by every attribute that tells it.
@@ -1140,7 +1134,10 @@ impl HelperInstaller {
                 if !same_file(Some(&first), again.as_ref()) {
                     return Err((Unavailable::Unchecked, Cure::Nothing));
                 }
-                if trusted && marked().await {
+                // The account's own fitting file on a home the last install
+                // found noexec: the mount is the cause, and removing the file
+                // cures nothing.
+                if fact == Fact::Holds && marked().await {
                     Err((Unavailable::NoExec, Cure::Nothing))
                 } else {
                     Err((Unavailable::CheckFailed, Cure::Remove))
@@ -1181,8 +1178,11 @@ impl HelperInstaller {
         let mut parent_exists = true;
         for folder in std::iter::once(&plan.home).chain(&plan.folders) {
             match seen.fs.lstat(folder).await {
-                Ok(stat) if folder_trusted(&stat, &plan.account) => {}
-                Ok(_) => return Look::Shown(Unavailable::UnsafeFolder),
+                Ok(stat) => match folder_fact(&stat, &plan.account) {
+                    Fact::Holds => {}
+                    Fact::Fails => return Look::Shown(Unavailable::UnsafeFolder),
+                    Fact::Unknown => return Look::Shown(Unavailable::Unchecked),
+                },
                 Err(FsError::NotFound(_)) => {
                     parent_exists = false;
                     break;
@@ -1194,8 +1194,7 @@ impl HelperInstaller {
             match seen.fs.lstat(&plan.path).await {
                 Ok(stat) => {
                     return Look::Occupied {
-                        trusted: stat.entry.kind == EntryKind::File
-                            && file_trusted(&stat, &plan.account),
+                        fact: file_fact(&stat, &plan.account),
                         seen: stat,
                     };
                 }
@@ -1467,21 +1466,24 @@ impl HelperInstaller {
     async fn folder(&self, seen: &Seen, folder: &str) -> Event {
         let plan = &seen.plan;
         // The home is checked too: everything below is only as safe as it.
-        if let Ok(stat) = seen.fs.lstat(&plan.home).await {
-            if !folder_trusted(&stat, &plan.account) {
-                return Event::FolderUnsafe;
-            }
-        } else {
-            return Event::FolderFailed;
+        // Unsafe only by what the server reported; an attribute it left out
+        // fails the step, which is retried.
+        let event = |stat: &FsStat| match folder_fact(stat, &plan.account) {
+            Fact::Holds => Event::FolderOk,
+            Fact::Fails => Event::FolderUnsafe,
+            Fact::Unknown => Event::FolderFailed,
+        };
+        match seen.fs.lstat(&plan.home).await.as_ref().map(event) {
+            Ok(Event::FolderOk) => {}
+            Ok(other) => return other,
+            Err(_) => return Event::FolderFailed,
         }
         match seen.fs.lstat(folder).await {
-            Ok(stat) if folder_trusted(&stat, &plan.account) => Event::FolderOk,
-            Ok(_) => Event::FolderUnsafe,
+            Ok(stat) => event(&stat),
             Err(FsError::NotFound(_)) => match seen.fs.mkdir_with_mode(folder, DIR_MODE).await {
                 // Made, or another install made it first: look at what is there.
                 Ok(()) | Err(FsError::AlreadyExists(_)) => match seen.fs.lstat(folder).await {
-                    Ok(stat) if folder_trusted(&stat, &plan.account) => Event::FolderOk,
-                    Ok(_) => Event::FolderUnsafe,
+                    Ok(stat) => event(&stat),
                     Err(_) => Event::FolderFailed,
                 },
                 Err(_) => Event::FolderFailed,
@@ -1820,10 +1822,10 @@ enum Look {
     /// What the host shows now, said before any kept mark: an unsafe folder,
     /// a look that failed.
     Shown(Unavailable),
-    /// Something is at the helper's path and the locator did not verify it.
-    /// `trusted`: a regular file of the account with no group or other write
-    /// bit. `seen`: what the look saw, to tell the same file again.
-    Occupied { trusted: bool, seen: FsStat },
+    /// Something is at the helper's path. `fact`: whether its reported
+    /// attributes fit a helper ([`file_fact`]). `seen`: what the look saw, to
+    /// tell the same file again.
+    Occupied { fact: Fact, seen: FsStat },
     /// No file: why, and whether an older version is there.
     Missing(Unavailable, bool),
 }
@@ -1848,23 +1850,55 @@ fn same_file(first: Option<&FsStat>, again: Option<&FsStat>) -> bool {
     }
 }
 
-/// A real directory of the account with no group or other write bit. `lstat`
-/// does not follow a link, so a link is not a directory here. O(1).
-fn folder_trusted(stat: &FsStat, account: &str) -> bool {
-    stat.entry.kind == EntryKind::Dir
-        && stat.entry.uid.is_some_and(|uid| uid.to_string() == account)
-        && stat.entry.mode.is_some_and(|mode| mode & 0o022 == 0)
+/// What the reported attributes of a path establish about one requirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fact {
+    /// Every attribute it needs was reported, and each fits.
+    Holds,
+    /// A reported attribute rules it out.
+    Fails,
+    /// Nothing reported rules it out, and an attribute it needs was left out.
+    Unknown,
+}
+
+/// The fact from checks of reported attributes: one that fails rules it
+/// out, whatever else was left out; all reported and fitting hold. O(n).
+fn fact_of(checks: &[Option<bool>]) -> Fact {
+    if checks.contains(&Some(false)) {
+        Fact::Fails
+    } else if checks.iter().all(Option::is_some) {
+        Fact::Holds
+    } else {
+        Fact::Unknown
+    }
+}
+
+/// Whether a folder on the way to the helper is safe: a folder, not a link,
+/// of the account, with no group or other write bit. O(1).
+fn folder_fact(stat: &FsStat, account: &str) -> Fact {
+    fact_of(&[
+        Some(stat.entry.kind == EntryKind::Dir),
+        stat.entry.uid.map(|uid| uid.to_string() == account),
+        stat.entry.mode.map(|mode| mode & 0o022 == 0),
+    ])
+}
+
+/// Whether the file at the helper's path may be run as the helper: a regular
+/// file of the account, with no group or other write bit, executable by its
+/// owner and not empty, as the locator requires. O(1).
+fn file_fact(stat: &FsStat, account: &str) -> Fact {
+    fact_of(&[
+        Some(stat.entry.kind == EntryKind::File),
+        stat.entry.uid.map(|uid| uid.to_string() == account),
+        stat.entry.mode.map(|mode| mode & 0o022 == 0),
+        stat.entry.mode.map(|mode| mode & 0o100 != 0),
+        stat.known_size.map(|size| size > 0),
+    ])
 }
 
 /// A file of the account. O(1).
 fn file_owned(stat: &FsStat, account: &str) -> bool {
     stat.entry.uid.is_some_and(|uid| uid.to_string() == account)
-}
-
-/// A file of the account with no group or other write bit. O(1).
-fn file_trusted(stat: &FsStat, account: &str) -> bool {
-    stat.entry.uid.is_some_and(|uid| uid.to_string() == account)
-        && stat.entry.mode.is_some_and(|mode| mode & 0o022 == 0)
 }
 
 /// [`PARTIAL_DIGITS`] random lower-case hex digits.

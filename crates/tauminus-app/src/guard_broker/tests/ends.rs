@@ -18,7 +18,8 @@ use crate::guard_broker::install::{
     FailedAt, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, Origin, Rejected,
 };
 
-/// An offer made while the locator keeps its "no helper" verdict.
+/// An offer made while the locator keeps its "no helper" verdict, from a
+/// look of its own (a broker's): status never asks the locator.
 async fn kept_offer(rig: &Rig) -> InstallOffer {
     rig.locator.keeps.store(true, Ordering::SeqCst);
     let offer = match rig.installer.status(&host()).await {
@@ -27,6 +28,11 @@ async fn kept_offer(rig: &Rig) -> InstallOffer {
         } => *offer,
         other => panic!("no offer: {other:?}"),
     };
+    let _ = crate::ports::HelperLocator::locate(
+        rig.locator.as_ref(),
+        &tauminus_domain::HostRef::Saved(host()),
+    )
+    .await;
     assert!(rig.locator.keeps_a_verdict());
     offer
 }

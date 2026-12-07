@@ -8,7 +8,6 @@
 //! since the publish is a link the host refuses while anything is at the
 //! path.
 
-use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +17,6 @@ use crate::guard_broker::install::{
     is_partial_name, new_partial_name, remove_command,
 };
 use crate::guard_broker::{ExpectedHelper, Unavailable};
-use crate::ports::Located;
 
 async fn offer(rig: &Rig) -> InstallOffer {
     match rig.installer.status(&host()).await {
@@ -256,8 +254,13 @@ async fn a_failed_file_at_the_path_shows_the_manual_step_and_no_install() {
         }
         other @ HelperStatus::Installed { .. } => panic!("{other:?}"),
     }
-    // The verdict rests on a verification made after the look, uncached.
-    assert_eq!(*rig.locator.forgot.lock().unwrap(), 1);
+    // The verdict rests on one run of the file, over the status's lease.
+    assert_eq!(runs_of_target(&rig), 1);
+    assert_eq!(
+        *rig.locator.forgot.lock().unwrap(),
+        0,
+        "status asked the locator"
+    );
     assert_eq!(
         remove_command(&helper_path()),
         format!("rm '{}'", helper_path())
@@ -348,6 +351,12 @@ async fn a_stale_offer_confirmed_after_a_working_helper_was_installed_leaves_it(
     folders(&rig);
     rig.locator.keeps.store(true, Ordering::SeqCst);
     let offer = offer(&rig).await;
+    // A's broker looked and keeps its absence.
+    let _ = crate::ports::HelperLocator::locate(
+        rig.locator.as_ref(),
+        &tauminus_domain::HostRef::Saved(host()),
+    )
+    .await;
     assert!(rig.locator.keeps_a_verdict(), "A keeps its absence");
     install_elsewhere(&rig);
     *rig.locator.path.lock().unwrap() = Some(helper_path());
@@ -367,9 +376,9 @@ async fn a_stale_offer_confirmed_after_a_working_helper_was_installed_leaves_it(
     );
 }
 
-/// A kept "no helper" that a file at the path contradicts is stale, even with
-/// no install of this desktop: the status drops it, verifies the file, and
-/// reports the working helper another desktop installed. No removal step.
+/// A kept "no helper" of the locator never reaches the status: it runs the
+/// file at the path over its own lease, and reports the working helper
+/// another desktop installed. No removal step.
 #[tokio::test]
 async fn a_kept_absence_contradicted_by_a_file_is_verified_again_and_never_told_to_remove() {
     let rig = rig();
@@ -386,7 +395,7 @@ async fn a_kept_absence_contradicted_by_a_file_is_verified_again_and_never_told_
             version: super::fake_host::VERSION.to_owned(),
         }
     );
-    assert_eq!(*rig.locator.forgot.lock().unwrap(), 1);
+    assert_eq!(*rig.locator.forgot.lock().unwrap(), 0);
     // The launch gate shares the diagnosis.
     assert!(rig.installer.expected(&host()).await.is_ok());
 }
@@ -398,8 +407,8 @@ async fn a_kept_absence_contradicted_by_a_file_is_verified_again_and_never_told_
 async fn an_inconclusive_verification_of_a_file_is_unchecked_with_no_removal() {
     let rig = rig();
     damaged(&rig);
-    // The first look says none (kept, perhaps); the uncached one fails.
-    *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, Located::Unknown]);
+    // Its `version` run does not finish.
+    *rig.commands.unreachable.lock().unwrap() = Some(helper_path());
     assert_eq!(
         rig.installer.status(&host()).await,
         HelperStatus::Unavailable {
@@ -408,10 +417,8 @@ async fn an_inconclusive_verification_of_a_file_is_unchecked_with_no_removal() {
             remove: None,
         }
     );
-    assert_eq!(*rig.locator.forgot.lock().unwrap(), 1, "no fresh look");
-    // Nothing was run by the installer, nothing written.
+    // Nothing written.
     assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
-    assert_eq!(runs_of_target(&rig), 0);
 }
 
 /// A file that changes between the look and its verification was not the
@@ -463,17 +470,15 @@ fn intact(rig: &Rig) {
 }
 
 /// The review's case, as the status sees it: an intact helper on a server
-/// that leaves the modification time out. The locator's fresh look runs
-/// `version` and verifies it (`host_access::helper` tests that), so the
-/// status says installed; had it not run, the status would be unchecked. No
-/// answer of it gives the removal step.
+/// that leaves the modification time out. The status runs `version` over its
+/// lease and says installed. A run that does not finish is unchecked. A run
+/// that fails is a removal only where both looks report the modification
+/// time: without it the second look cannot tell the same file, so unchecked.
 #[tokio::test]
 async fn an_intact_helper_with_no_modification_time_is_installed_or_unchecked_never_removed() {
     let rig = rig();
     intact(&rig);
     rig.fs.state().unreported.insert((helper_path(), "mtime"));
-    *rig.locator.script.lock().unwrap() =
-        VecDeque::from([Located::None, Located::Verified(helper_path())]);
     assert_eq!(
         rig.installer.status(&host()).await,
         HelperStatus::Installed {
@@ -481,39 +486,14 @@ async fn an_intact_helper_with_no_modification_time_is_installed_or_unchecked_ne
             version: super::fake_host::VERSION.to_owned(),
         }
     );
-    for fresh in [Located::Inconclusive, Located::Unknown, Located::None] {
-        *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, fresh.clone()]);
-        assert_eq!(
-            rig.installer.status(&host()).await,
-            unchecked(),
-            "{fresh:?}"
-        );
-    }
-}
-
-/// "None" from the fresh look, over a file this look saw, is a contradiction
-/// and no verdict on the file: unchecked, with no removal, whatever the file.
-#[tokio::test]
-async fn a_fresh_none_over_a_present_file_is_unchecked_and_never_check_failed() {
-    let rig = rig();
-    damaged(&rig);
-    *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, Located::None]);
+    assert_eq!(runs_of_target(&rig), 1);
+    *rig.commands.unreachable.lock().unwrap() = Some(helper_path());
     assert_eq!(rig.installer.status(&host()).await, unchecked());
-    // The launch gate shares the diagnosis.
-    *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, Located::None]);
-    assert_eq!(
-        rig.installer.expected(&host()).await.unwrap_err(),
-        Unavailable::Unchecked
-    );
-}
-
-/// The removal step needs the fresh look to rule the file out: the same file
-/// ruled out shows it, and nothing else does.
-#[tokio::test]
-async fn only_a_fresh_look_that_rules_the_file_out_gives_the_removal_step() {
-    let rig = rig();
-    damaged(&rig);
-    *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, Located::Unusable]);
+    *rig.commands.unreachable.lock().unwrap() = None;
+    *rig.commands.says.lock().unwrap() = Some("tauminus-guard 9.9.9 protocol 1\n".to_owned());
+    assert_eq!(rig.installer.status(&host()).await, unchecked());
+    // The same failing run where the server reports the time: removal.
+    rig.fs.state().unreported.clear();
     assert_eq!(
         rig.installer.status(&host()).await,
         HelperStatus::Unavailable {
@@ -521,6 +501,127 @@ async fn only_a_fresh_look_that_rules_the_file_out_gives_the_removal_step() {
             offer: None,
             remove: Some(helper_path()),
         }
+    );
+}
+
+/// The review's retarget: status starts on host A, which has a working
+/// helper, and the saved entry is pointed at host B, with a broken one, while
+/// the status looks at the helper's path. Every read and run of that status
+/// stays on A's lease: it says installed, offers no removal, and B is asked
+/// nothing at all.
+#[tokio::test]
+async fn a_host_retargeted_during_status_is_never_asked_and_its_file_never_removed() {
+    let rig = rig();
+    intact(&rig);
+    let other = super::fake_host::FakeFs::with_home();
+    let mut at = super::fake_host::HOME.to_owned();
+    for part in helper_dir()
+        .trim_start_matches(super::fake_host::HOME)
+        .split('/')
+        .filter(|part| !part.is_empty())
+    {
+        at = format!("{at}/{part}");
+        other.set(
+            &at,
+            Node::Dir {
+                mode: 0o700,
+                uid: UID,
+            },
+        );
+    }
+    other.set(&helper_path(), file(b"broken"));
+    let replacement = super::fake_host::server(&other, "login-b");
+    *replacement.commands.working.lock().unwrap() = Some(rig.bytes.clone());
+    let commands = Arc::clone(&replacement.commands);
+    let links = Arc::clone(&rig.links);
+    let bindings = Arc::clone(&rig.bindings);
+    rig.fs.state().on_lstat = Some((
+        helper_path(),
+        Box::new(move || {
+            *bindings.0.lock().unwrap() = "login-b".to_owned();
+            links.reach(replacement);
+        }),
+    ));
+    let status = rig.installer.status(&host()).await;
+    assert_eq!(
+        status,
+        HelperStatus::Installed {
+            path: helper_path(),
+            version: super::fake_host::VERSION.to_owned(),
+        }
+    );
+    assert!(
+        commands.ran.lock().unwrap().is_empty(),
+        "B was asked: {:?}",
+        commands.ran.lock().unwrap()
+    );
+    assert!(other.writes().is_empty(), "{:?}", other.writes());
+    assert_eq!(runs_of_target(&rig), 1, "A's file was not run on A");
+    assert_eq!(
+        *rig.locator.forgot.lock().unwrap(),
+        0,
+        "status asked the locator"
+    );
+}
+
+/// A folder on the way is unsafe only by what the server reported: owner or
+/// mode left out of an otherwise fitting folder is unchecked, with Check
+/// again and nothing to remove; a folder of another owner is unsafe.
+#[tokio::test]
+async fn a_folder_attribute_left_out_is_unchecked_and_only_a_reported_one_is_unsafe() {
+    let folder = super::fake_host::HOME.to_owned() + "/.local/share";
+    for field in ["uid", "mode"] {
+        let rig = rig();
+        intact(&rig);
+        rig.fs.state().unreported.insert((folder.clone(), field));
+        assert_eq!(rig.installer.status(&host()).await, unchecked(), "{field}");
+        assert_eq!(runs_of_target(&rig), 0, "{field}: the file was run");
+    }
+    // Left out of the home, which every check starts from.
+    let rig = rig();
+    intact(&rig);
+    rig.fs
+        .state()
+        .unreported
+        .insert((super::fake_host::HOME.to_owned(), "uid"));
+    assert_eq!(rig.installer.status(&host()).await, unchecked());
+
+    let rig = self::rig();
+    intact(&rig);
+    rig.fs.set(
+        &folder,
+        Node::Dir {
+            mode: 0o700,
+            uid: UID + 1,
+        },
+    );
+    // Another owner is unsafe even with the mode left out.
+    rig.fs.state().unreported.insert((folder.clone(), "mode"));
+    assert_eq!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::UnsafeFolder,
+            offer: None,
+            remove: None,
+        }
+    );
+}
+
+/// An install is refused as unsafe only by a reported attribute too: a
+/// folder whose owner the server left out stops it as a failed step, which
+/// the user retries.
+#[tokio::test]
+async fn an_install_over_a_folder_with_its_owner_left_out_fails_the_step_and_is_not_unsafe() {
+    let rig = rig();
+    folders(&rig);
+    let asked = request(&offer(&rig).await);
+    rig.fs
+        .state()
+        .unreported
+        .insert((super::fake_host::HOME.to_owned() + "/.local", "uid"));
+    assert_eq!(
+        rig.installer.install(asked, Origin::User).await,
+        InstallOutcome::Failed(crate::guard_broker::install::FailedAt::Folder)
     );
 }
 
