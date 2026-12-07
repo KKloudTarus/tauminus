@@ -5687,8 +5687,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tauminus-agents",
  "tauminus-app",
  "tauminus-domain",
+ "tauminus-ssh",
+ "tokio",
 ]
 
 [[package]]

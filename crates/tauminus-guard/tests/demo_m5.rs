@@ -1,0 +1,310 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A private tmux agent, the real hook helper and two loopback jump hosts.
+
+#![cfg(unix)]
+
+#[path = "../../tauminus-ssh/tests/support/cut.rs"]
+mod cut;
+#[path = "../../tauminus-ssh/tests/support/mod.rs"]
+mod support;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cut::CuttableProxy;
+use support::*;
+use tauminus_agents::journal::{Decoder, Watched};
+use tauminus_app::ports::{
+    AdmissionFence, AgentAdmission, AgentRuntimeError, AgentTmux, AgentTmuxStart, Answer,
+    BoxFuture, Credentials, JournalItem, SshConnection, TerminalEvent,
+};
+use tauminus_app::{Connections, LiveKey, Login, LoginSource, SshHosts};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_status::{Activity, AgentState, Evidence, HostTime, TurnResult};
+use tauminus_domain::{HostId, HostRef, Route, SessionName};
+use tauminus_ssh::{AgentSource, HostKeyStore, RusshConnector};
+use tokio::sync::watch;
+use tokio::time::{Instant, timeout};
+
+struct DemoHost {
+    login: Login,
+    revision: watch::Sender<u64>,
+    order: Arc<Mutex<()>>,
+}
+
+impl LoginSource for DemoHost {
+    fn login<'a>(&'a self, id: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
+        assert_eq!(id, &self.login.host);
+        Box::pin(async { Ok(self.login.clone()) })
+    }
+
+    fn live_key<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
+        Box::pin(async { Ok(LiveKey::of(&self.login)) })
+    }
+}
+
+impl AgentAdmission for DemoHost {
+    fn admit<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> BoxFuture<'a, Result<AdmissionFence, AgentRuntimeError>> {
+        assert_eq!(host, &self.login.host);
+        Box::pin(async {
+            Ok(AdmissionFence::new(
+                self.revision.subscribe(),
+                self.order.clone(),
+            ))
+        })
+    }
+}
+
+async fn connect(
+    host: &Arc<DemoHost>,
+    connector: &RusshConnector,
+) -> (SshHosts, Arc<dyn SshConnection>) {
+    let pool = Arc::new(Connections::new(Arc::new(connector.clone())));
+    let access = SshHosts::new(host.clone(), pool.clone());
+    access.set_agent_admission(host.clone());
+    let trust = ScriptedPrompter::new(
+        (0..3)
+            .map(|_| Answer::TrustHostKey { remember: true })
+            .collect(),
+    );
+    access
+        .connect(&HostRef::Saved(host.login.host.clone()), trust)
+        .await
+        .unwrap();
+    let connection = pool.live(&host.login).unwrap();
+    (access, connection)
+}
+
+/// Keep the decoder and its acknowledged offset when the SSH channel changes.
+async fn read_until_caught_up(
+    connection: &Arc<dyn SshConnection>,
+    decoder: &mut Decoder,
+) -> Vec<JournalItem> {
+    let mut command = String::from("exec \"$HOME/helper\" journal");
+    if let Some(position) = decoder.position() {
+        use std::fmt::Write as _;
+        write!(
+            command,
+            " --generation {} --offset {}",
+            position.generation, position.offset
+        )
+        .unwrap();
+    }
+    let mut stream = connection.open_stdout_control(&command).await.unwrap();
+    decoder.begin();
+    let mut events = Vec::new();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            match stream.events.recv().await {
+                Some(TerminalEvent::Output(bytes)) => {
+                    decoder.feed(&bytes, &mut events);
+                    if matches!(events.last(), Some(JournalItem::CaughtUp { .. })) {
+                        break;
+                    }
+                }
+                other => panic!("journal ended before catch-up: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    events
+}
+
+async fn wait_for(path: &Path) {
+    timeout(Duration::from_secs(15), async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the agent acknowledged its fixture input");
+}
+
+struct Fixture {
+    home: Scratch,
+    source: Arc<DemoHost>,
+    connector: RusshConnector,
+    proxy: CuttableProxy,
+    start: AgentTmuxStart,
+    _sshd: [Sshd; 3],
+}
+
+async fn private_host() -> Option<Fixture> {
+    let sshd = sshd_binary()?;
+    let tmux = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("tmux"))
+        .find(|p| p.is_file());
+    let Some(tmux) = tmux else {
+        assert!(
+            std::env::var_os("CI").is_none() || !cfg!(target_os = "linux"),
+            "CI needs tmux"
+        );
+        return None;
+    };
+    let home = Scratch::new("m5");
+    let key = home.path("id");
+    keygen(&home.0, &["-q", "-t", "ed25519", "-N", "", "-f", "id"]);
+    let public = home.path("id.pub");
+    let jump1 = Sshd::start(&sshd, &[&public], None, SshdOptions::default());
+    let jump2 = Sshd::start(&sshd, &[&public], None, SshdOptions::default());
+    let proxy = CuttableProxy::start(jump1.port).await;
+    let isolated = home.0.display();
+    let destination = Sshd::start(
+        &sshd,
+        &[&public],
+        None,
+        SshdOptions {
+            extra: vec![
+                "Subsystem sftp internal-sftp".to_owned(),
+                format!(
+                    "SetEnv HOME={isolated} TMUX_TMPDIR={isolated} SSH_AUTH_SOCK={isolated}/fixture-agent.sock PATH={}:/usr/bin:/bin",
+                    tmux.parent().unwrap().display()
+                ),
+            ],
+            ..SshdOptions::default()
+        },
+    );
+    let mut target = target(
+        destination.endpoint(),
+        vec![endpoint("127.0.0.1", proxy.port), jump2.endpoint()],
+        Route::Direct,
+        key_auth(&[key]),
+    );
+    target.session.forward_agent = true;
+    let host_id = HostId::parse("m5-demo").unwrap();
+    let credentials = Credentials {
+        password: Some(String::from("m5-vault-fixture-42").into()),
+        ..Credentials::default()
+    };
+    let source = Arc::new(DemoHost {
+        login: Login::new(host_id, target, None, Arc::new(credentials)),
+        revision: watch::Sender::new(0),
+        order: Arc::default(),
+    });
+    let connector = RusshConnector::new(
+        HostKeyStore::new(vec![], home.path("known_hosts")),
+        Some(home.0.clone()),
+        AgentSource::None,
+    );
+    fs::copy(env!("CARGO_BIN_EXE_tauminus-guard"), home.path("helper")).unwrap();
+    let executable = home.path("agent");
+    fs::write(&executable, include_str!("fixtures/m5-agent.sh")).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let start = AgentTmuxStart {
+        name: SessionName::parse("m5-demo").unwrap(),
+        folder: Some(home.0.to_str().unwrap().to_owned()),
+        session: LaunchToken::parse("fedcba9876543210fedcba9876543210").unwrap(),
+        agent: LaunchToken::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        cli: AgentCli::Codex,
+        argv: vec![executable.to_str().unwrap().to_owned()],
+    };
+    Some(Fixture {
+        home,
+        source,
+        connector,
+        proxy,
+        start,
+        _sshd: [jump1, jump2, destination],
+    })
+}
+
+#[tokio::test]
+async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_second_cut() {
+    let Some(fixture) = private_host().await else {
+        return;
+    };
+    let Fixture {
+        home,
+        source,
+        connector,
+        proxy,
+        start,
+        _sshd,
+    } = fixture;
+    let host = HostRef::Saved(source.login.host.clone());
+    let (access, first) = connect(&source, &connector).await;
+    // The login carries a socket marker. The new agent must lose it even when
+    // the saved login requests forwarding. No live agent socket or keys are used.
+    let mut check = first
+        .open_stdout_control("test \"$SSH_AUTH_SOCK\" = \"$HOME/fixture-agent.sock\"")
+        .await
+        .unwrap();
+    assert_eq!(collect(&mut check).await.1, Some(0));
+    let created = access.start(&host, None, &start).await.unwrap();
+    wait_for(&home.path("working")).await;
+    assert_eq!(fs::read(home.path("environment")).unwrap(), b"clean\n");
+    let watched = Watched::default();
+    watched.watch(start.agent.clone());
+    let mut decoder = Decoder::new(host.clone(), watched, None);
+    let mut state = AgentState::launched(HostTime(0));
+    let mut observed = Vec::new();
+    let mut observe = |items: Vec<JournalItem>| -> Vec<(u64, Activity, Option<TurnResult>)> {
+        items
+            .into_iter()
+            .filter_map(|item| match item {
+                JournalItem::Evidence {
+                    agent,
+                    evidence: evidence @ Evidence::Hook(stamp, _),
+                    ..
+                } => {
+                    assert_eq!(agent, start.agent);
+                    state = state.apply(evidence);
+                    Some((stamp.seq, state.activity(), state.result()))
+                }
+                JournalItem::CaughtUp { .. } | JournalItem::Restarted { .. } => None,
+                other => panic!("unexpected journal event {other:?}"),
+            })
+            .collect()
+    };
+    observed.extend(observe(read_until_caught_up(&first, &mut decoder).await));
+    assert_eq!(observed, [(1, Activity::Working, None)]);
+    proxy.set_cut(true);
+    let cut = Instant::now();
+    assert!(
+        timeout(Duration::from_secs(2), first.link().unwrap().ping())
+            .await
+            .is_err()
+    );
+    fs::write(home.path("advance"), []).unwrap();
+    wait_for(&home.path("completed")).await;
+    drop(first);
+    drop(access);
+    tokio::time::sleep_until(cut + Duration::from_secs(30)).await;
+    proxy.set_cut(false);
+    let (access, reconnected) = connect(&source, &connector).await;
+    let found = access
+        .find(&host, None, &start.session, &start.agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (&found.key, found.witness, found.pane),
+        (&created.key, created.witness, created.pane)
+    );
+    observed.extend(observe(
+        read_until_caught_up(&reconnected, &mut decoder).await,
+    ));
+    assert_eq!(
+        observed,
+        [
+            (1, Activity::Working, None),
+            (2, Activity::NeedsInput, None),
+            (3, Activity::Idle, Some(TurnResult::Completed))
+        ]
+    );
+    assert_eq!(
+        observe(read_until_caught_up(&reconnected, &mut decoder).await),
+        []
+    );
+    fs::write(home.path("finish"), []).unwrap();
+    wait_for(&home.path("exited")).await;
+}
