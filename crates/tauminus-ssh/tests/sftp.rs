@@ -540,11 +540,44 @@ fn upload(setup: &Setup, local: &str, remote: &str) -> Upload {
         local: setup.scratch.path(local),
         remote: setup.remote(remote),
         host: "test".into(),
+        destination_login: None,
         overwrite: true,
         state: setup.scratch.path("state"),
         resume: true,
         owner: 0,
     }
+}
+
+#[tokio::test]
+async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
+    let Some(setup) = setup().await else { return };
+    let mut job = upload(&setup, "incoming", "target");
+    job.destination_login = Some("test-login".into());
+    std::fs::write(&job.local, b"incoming content").unwrap();
+    std::fs::write(&job.remote, b"original").unwrap();
+    let version =
+        || tauminus_app::FileVersion::local(&std::fs::symlink_metadata(&job.remote).unwrap());
+    let approval = version();
+    let (report, mut updates) = progress();
+    let (result, ()) = tokio::join!(
+        setup
+            .sftp
+            .upload_interactive(&job, report, never(), approval),
+        async {
+            updates.changed().await.unwrap();
+            assert!(updates.borrow().total > 0);
+            std::fs::write(&job.remote, b"changed original").unwrap();
+        },
+    );
+    assert!(matches!(result, Err(SftpError::Exists(_))));
+    assert_eq!(std::fs::read(&job.remote).unwrap(), b"changed original");
+    setup
+        .sftp
+        .upload_interactive(&job, progress().0, never(), version())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
+    assert_eq!(std::fs::read_dir(&job.state).unwrap().count(), 0);
 }
 
 #[tokio::test]
@@ -2182,6 +2215,7 @@ mod host_to_host {
             local: a.scratch.path("source"),
             remote: b.remote(target),
             host: "b".into(),
+            destination_login: None,
             overwrite: true,
             state: a.scratch.path("state"),
             resume: true,
@@ -2306,6 +2340,7 @@ mod host_to_host {
             local: a.scratch.path("source"),
             remote: b.remote("target"),
             host: "b".into(),
+            destination_login: None,
             overwrite: true,
             state: a.scratch.path("state"),
             resume: true,

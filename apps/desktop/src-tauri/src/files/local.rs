@@ -197,6 +197,19 @@ impl tauminus_app::ports::CopyDirectory for LocalDirectory {
             Ok(names)
         })
     }
+
+    fn sibling_exists<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> tauminus_app::ports::BoxFuture<'a, Result<bool, tauminus_app::ports::SftpError>> {
+        Box::pin(async move {
+            match tokio::fs::symlink_metadata(self.target.with_file_name(name)).await {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
 }
 
 impl LocalDirectory {

@@ -55,7 +55,7 @@ type CopyDecision = {
   replace: Parameters<FilesClient["copyFile"]>[0]["replace"];
 };
 
-type ChooseConflicts = (
+export type ChooseConflicts = (
   conflicts: readonly CopyConflict[],
 ) => Promise<ReadonlyMap<number, ConflictChoice> | undefined>;
 
@@ -165,18 +165,38 @@ export async function copyWithConflicts(
   const { path, entries } = await listAt(client, dest);
   if (canonical(path) !== canonical(dest.path))
     throw new Error("The destination folder changed. Choose it again.");
-  // A Windows local folder usually folds case. Check the filesystem again
-  // at publication, including for remotely mounted case-insensitive folders.
-  const foldCase = !dest.host && /^[a-z]:|^\\\\/i.test(path);
-  const key = (name: string) => (foldCase ? name.toLowerCase() : name);
-  const occupied = new Map<string, Picked>(entries.map((entry) => [key(entry.name), entry]));
+  const occupied = new Map<string, Picked>(entries.map((entry) => [entry.name, entry]));
+  const listedFolded = new Set(entries.map(({ name }) => name.toLowerCase()));
+  const session = dest.host ? handle(dest) : null;
+  const canProbe = (name: string) => session === null || !name.includes("\\");
+  const candidates = new Set<string>();
+  for (const { depth, entry } of plan) {
+    if (
+      depth === 0 &&
+      canProbe(entry.name) &&
+      !occupied.has(entry.name) &&
+      listedFolded.has(entry.name.toLowerCase())
+    )
+      candidates.add(entry.name);
+  }
+  const aliases = new Map<string, Picked>();
+  const names = [...candidates];
+  for (let start = 0; start < names.length; start += 64) {
+    // oxlint-disable-next-line no-await-in-loop -- bound destination lookups.
+    const found = await client.existingEntries(session, path, names.slice(start, start + 64));
+    for (const entry of found) aliases.set(entry.name, entry);
+  }
   const reserved = new Set(occupied.keys());
   const planned = new Set<string>();
+  const plannedFolded = new Set<string>();
+  const aliasKeys = new Set([...aliases.keys()].map((name) => name.toLowerCase()));
+  const reserveFolded = aliases.size > 0 && listedFolded.size === entries.length;
   const conflicts: CopyConflict[] = [];
   for (const [index, { entry, depth }] of plan.entries()) {
     if (depth !== 0) continue;
-    const name = key(entry.name);
-    const existing = occupied.get(name);
+    const { name } = entry;
+    const folded = name.toLowerCase();
+    const existing = occupied.get(name) ?? aliases.get(name);
     if (existing) {
       conflicts.push({
         index,
@@ -186,13 +206,15 @@ export async function copyWithConflicts(
           existing.kind === "file" &&
           existing.size != null &&
           entry.kind === "file" &&
-          !planned.has(name),
+          !planned.has(name) &&
+          !(reserveFolded && aliasKeys.has(folded) && plannedFolded.has(folded)),
       });
     } else {
       occupied.set(name, entry);
     }
     reserved.add(name);
     planned.add(name);
+    plannedFolded.add(name.toLowerCase());
   }
   const choices = conflicts.length ? await choose(conflicts) : new Map<number, ConflictChoice>();
   if (!choices || !canQueue()) return;
@@ -215,20 +237,28 @@ export async function copyWithConflicts(
       });
     } else if (choice === "keepBoth") {
       const original = conflict.incoming.name;
-      const base = key(original);
+      const base = reserveFolded ? original.toLowerCase() : original;
       let number = counters.get(base) ?? 0;
       let name: string;
-      do {
+      for (;;) {
         number += 1;
         name = numberedCopyName(original, number, conflict.incoming.kind === "dir");
-      } while (reserved.has(key(name)));
+        if (reserved.has(name) || (reserveFolded && plannedFolded.has(name.toLowerCase())))
+          continue;
+        if (!canProbe(name) || !listedFolded.has(name.toLowerCase())) break;
+        // oxlint-disable-next-line no-await-in-loop -- check the candidate's spelling before reserving it.
+        const [taken] = await client.existingEntries(session, path, [name]);
+        if (!taken) break;
+      }
       counters.set(base, number);
-      reserved.add(key(name));
+      reserved.add(name);
+      plannedFolded.add(name.toLowerCase());
       copies.set(conflict.index, { name, replace: null });
     } else {
       throw new Error("Choose an action for every name conflict.");
     }
   }
+  if (!canQueue()) return;
   const queuedRoots = new Map<number, CopyRoot>();
   for (const [index, { entry, source, depth }] of plan.entries()) {
     const choice = copies.get(index);

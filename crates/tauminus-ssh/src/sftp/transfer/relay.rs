@@ -145,13 +145,13 @@ impl RemoteRead for Reader {
 /// order. `None` once the bytes are not known from the start: a part file
 /// that was continued (its prefix was written by an earlier run and is not
 /// read back), or a feed out of sequence.
-struct Hashing {
+pub(super) struct Hashing {
     sha: Option<Sha256>,
     upto: u64,
 }
 
 impl Hashing {
-    fn from(offset: u64) -> Self {
+    pub(super) fn from(offset: u64) -> Self {
         Self {
             sha: (offset == 0).then(Sha256::new),
             upto: offset,
@@ -159,7 +159,7 @@ impl Hashing {
     }
 
     /// Takes the bytes at `at`: the next ones, or the digest is dropped.
-    fn feed(&mut self, at: u64, data: &[u8]) {
+    pub(super) fn feed(&mut self, at: u64, data: &[u8]) {
         if self.upto != at {
             self.sha = None;
         }
@@ -197,6 +197,42 @@ struct Writer {
     /// [`RemoteWrite::finish`] ran: nothing is left to keep or remove.
     ended: AtomicBool,
     hashing: Mutex<Hashing>,
+}
+
+/// Publishes the part written by the upload pipeline through the same
+/// swap and recovery path as a host-to-host copy.
+pub(super) async fn finish_upload(
+    sftp: &Sftp,
+    job: HostCopy,
+    approval: Option<tauminus_app::FileVersion>,
+    (now, record, part_record): (Source, PathBuf, PathBuf),
+    (part, handle, owner): (String, String, Option<u32>),
+    hashing: Hashing,
+    meta: CopyMeta,
+) -> Result<(), SftpError> {
+    let size = now.size;
+    let writer = Writer {
+        sftp: sftp.clone(),
+        job,
+        approval,
+        now,
+        record,
+        part_record,
+        slot: Mutex::new(Slot {
+            part,
+            handle,
+            owner,
+        }),
+        offset: AtomicU64::new(size),
+        acked: AtomicU64::new(size),
+        ended: AtomicBool::new(false),
+        hashing: Mutex::new(hashing),
+    };
+    let result = writer.finish(meta).await;
+    if result.is_err() {
+        writer.abort(writer.job.resume).await;
+    }
+    result
 }
 
 /// Opens the destination of `job`: the part file its record names when it
@@ -396,7 +432,7 @@ impl Writer {
     }
 
     fn swap_path(&self) -> PathBuf {
-        with_suffix(&self.record, ".swap")
+        swap_record(&self.job)
     }
 
     async fn clear_swap(&self) {
@@ -757,7 +793,12 @@ impl RemoteWrite for Writer {
                         aside = Some(name);
                     }
                     // Gone meanwhile: nothing was moved.
-                    Err(error) if is_absent(&error) => self.clear_swap().await,
+                    Err(error) if is_absent(&error) => {
+                        self.clear_swap().await;
+                        if self.approval.is_some() {
+                            return self.conflict(&part, &handle).await;
+                        }
+                    }
                     // Maybe done, maybe not: the record stays for the next
                     // try to settle.
                     Err(error) => return Err(server_error(error)),

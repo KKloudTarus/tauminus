@@ -4,9 +4,120 @@
 import { describe, expect, it, vi } from "vitest";
 import type { EntryView } from "@/ipc/index.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
-import { copySelection, restartGroup, type CopyGroup } from "./sftp-copy.ts";
+import {
+  copySelection,
+  copyWithConflicts,
+  restartGroup,
+  type ChooseConflicts,
+  type CopyGroup,
+} from "./sftp-copy.ts";
 
 const cancelPrompt = () => Promise.resolve({ kind: "cancel" as const });
+const replace = () => Promise.resolve(new Map([[0, "replace" as const]]));
+const keepBoth = () => Promise.resolve(new Map([[0, "keepBoth" as const]]));
+
+describe("case-only destination names", () => {
+  const existing = {
+    name: "REPORT.txt",
+    kind: "file",
+    size: 5,
+    modified: 10,
+    mode: 0o600,
+  } as const;
+  const from = { host: "", path: "/home/me" };
+  const to = { host: "db", path: "/home/ops", session: 1 };
+  const roots = [{ source: from, entry: { ...existing, name: "report.txt" } }];
+  const found = { ...existing, name: "report.txt" };
+
+  it.each([true, false])("uses the destination's case rules (alias exists: %s)", async (alias) => {
+    const client = fakeFiles();
+    vi.spyOn(client, "list").mockResolvedValue({ path: to.path, parent: "/", entries: [existing] });
+    const lookup = vi.spyOn(client, "existingEntries").mockResolvedValue(alias ? [found] : []);
+    const queue = vi.spyOn(client, "copyFile").mockResolvedValue(1);
+    const choose = vi.fn<ChooseConflicts>(replace);
+
+    await copyWithConflicts(client, roots, to, choose, [], vi.fn(), () => true, vi.fn());
+
+    expect(lookup).toHaveBeenCalledWith(1, to.path, ["report.txt"]);
+    expect(
+      choose.mock.calls.map(([conflicts]) => conflicts.map((conflict) => conflict.existing)),
+    ).toEqual(alias ? [[found]] : []);
+    expect(queue).toHaveBeenCalledWith({
+      from: null,
+      to: 1,
+      path: "/home/me/report.txt",
+      into: to.path,
+      name: "report.txt",
+      replace: alias ? { size: "5", modified: "10", mode: 0o600 } : null,
+    });
+  });
+
+  it("checks the spelling of a numbered Keep both name against the destination", async () => {
+    const client = fakeFiles();
+    vi.spyOn(client, "list").mockResolvedValue({
+      path: to.path,
+      parent: "/",
+      entries: [existing, { ...existing, name: "REPORT (1).txt" }],
+    });
+    const lookup = vi
+      .spyOn(client, "existingEntries")
+      .mockImplementation((_session, _path, names) =>
+        Promise.resolve(names.map((name) => ({ ...existing, name }))),
+      );
+    const queue = vi.spyOn(client, "copyFile").mockResolvedValue(1);
+    await copyWithConflicts(client, roots, to, keepBoth, [], vi.fn(), () => true, vi.fn());
+
+    expect(lookup).toHaveBeenCalledWith(1, to.path, ["report (1).txt"]);
+    expect(queue).toHaveBeenCalledWith(expect.objectContaining({ name: "report (2).txt" }));
+  });
+
+  it("keeps the lookup version when an exact name appears after listing its case variant", async () => {
+    const client = fakeFiles();
+    vi.spyOn(client, "list").mockResolvedValue({ path: to.path, parent: "/", entries: [existing] });
+    vi.spyOn(client, "existingEntries").mockResolvedValue([{ ...found, size: 17 }]);
+    const queue = vi.spyOn(client, "copyFile").mockResolvedValue(1);
+    await copyWithConflicts(client, roots, to, replace, [], vi.fn(), () => true, vi.fn());
+
+    expect(queue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "report.txt",
+        replace: { size: "17", modified: "10", mode: 0o600 },
+      }),
+    );
+  });
+
+  it("numbers distinct exact spellings independently on a case-sensitive destination", async () => {
+    const client = fakeFiles();
+    vi.spyOn(client, "list").mockResolvedValue({
+      path: to.path,
+      parent: "/",
+      entries: [existing, found],
+    });
+    const queue = vi.spyOn(client, "copyFile").mockResolvedValue(1);
+
+    await copyWithConflicts(
+      client,
+      [...roots, { source: from, entry: existing }],
+      to,
+      () =>
+        Promise.resolve(
+          new Map([
+            [0, "keepBoth"],
+            [1, "keepBoth"],
+          ]),
+        ),
+      [],
+      vi.fn(),
+      () => true,
+      vi.fn(),
+    );
+
+    expect(queue.mock.calls.map(([spec]) => spec.name)).toEqual([
+      "report (1).txt",
+      "REPORT (1).txt",
+    ]);
+  });
+});
 
 describe("copySelection", () => {
   it("enqueues two files and all the files in a folder in a single group", async () => {

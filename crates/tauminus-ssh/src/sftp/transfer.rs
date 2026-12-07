@@ -51,6 +51,20 @@ pub(super) async fn download(
     if job.max.is_some_and(|max| remote.size > max) {
         return Err(SftpError::TooLarge(job.remote.clone()));
     }
+    let baseline = if let Some(approval) = approval {
+        match tokio::fs::symlink_metadata(&job.local).await {
+            Ok(metadata) if tauminus_app::FileVersion::local(&metadata) == Some(approval) => {
+                Some(metadata)
+            }
+            Ok(_) => return Err(SftpError::Exists(job.local.display().to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SftpError::Exists(job.local.display().to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
     if !job.overwrite && tokio::fs::symlink_metadata(&job.local).await.is_ok() {
         return Err(SftpError::Exists(job.local.display().to_string()));
     }
@@ -134,19 +148,34 @@ pub(super) async fn download(
     if let Some(seconds) = remote.modified {
         file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))?;
     }
+    let staged = approval.map(|_| file.metadata()).transpose()?;
     #[cfg(not(unix))]
     drop(file);
-    if let Some(approval) = approval {
-        let current = tokio::fs::symlink_metadata(&job.local)
-            .await
-            .ok()
-            .as_ref()
-            .and_then(tauminus_app::FileVersion::local);
-        if current != Some(approval) {
-            return Err(SftpError::Exists(job.local.display().to_string()));
-        }
+    if cancel.has_changed().unwrap_or(true) {
+        return Err(SftpError::Cancelled);
     }
-    let fresh = commit(&part, &job.local, job.overwrite, interactive).await?;
+    let fresh = if let (Some(approval), Some(baseline), Some(staged)) = (approval, baseline, staged)
+    {
+        let stage = part.clone();
+        let destination = job.local.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.has_changed().unwrap_or(true) {
+                return Err(SftpError::Cancelled);
+            }
+            tauminus_app::publish_local_replacement(
+                (&stage, &staged),
+                &destination,
+                approval,
+                &baseline,
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let _ = tokio::fs::remove_file(&part).await;
+        false
+    } else {
+        commit(&part, &job.local, job.overwrite, interactive).await?
+    };
     #[cfg(unix)]
     if fresh && let Some(mode) = remote.mode {
         use std::os::unix::fs::PermissionsExt as _;
@@ -267,6 +296,9 @@ pub(super) async fn discard(sftp: &Sftp, job: &TransferJob) -> Result<(), SftpEr
             }
         }
         TransferJob::Upload(job) => {
+            if let Some(swap) = upload_swap(job) {
+                relay::reconcile_swap(sftp, &swap).await?;
+            }
             discard_remote(
                 sftp,
                 state_record(&job.state, record_name(&job.host, &job.remote)),
@@ -684,6 +716,14 @@ pub(super) async fn upload(
     interactive: bool,
     approval: Option<tauminus_app::FileVersion>,
 ) -> Result<u64, SftpError> {
+    let swap = upload_swap(job);
+    if let Some(swap) = &swap {
+        relay::reconcile_swap(sftp, swap).await?;
+    } else if interactive && approval.is_some() {
+        return Err(SftpError::Server(
+            "The interactive upload is missing its destination login".into(),
+        ));
+    }
     let local = tokio::fs::metadata(&job.local).await?;
     if !local.is_file() {
         return Err(SftpError::Local(std::io::Error::other(format!(
@@ -705,7 +745,7 @@ pub(super) async fn upload(
         return Err(SftpError::Exists(job.remote.clone()));
     }
     if let Some(attrs) = &existing {
-        if !job.overwrite || (interactive && (!attrs.is_regular() || !sftp.posix_rename)) {
+        if !job.overwrite || (interactive && (approval.is_none() || !attrs.is_regular())) {
             return Err(SftpError::Exists(job.remote.clone()));
         }
     }
@@ -741,8 +781,10 @@ pub(super) async fn upload(
         acked: &acked,
         uid: owner,
     };
+    let mut hashing = relay::Hashing::from(offset);
     let copied = tokio::select! {
-        copied = write_from(sftp, &handle, offset, now.size, &mut file, &progress, &saved) => copied,
+        copied = write_from(sftp, &handle, offset, now.size, &mut file, &progress,
+            (&saved, approval.map(|_| &mut hashing))) => copied,
         _ = cancel.changed() => Err(SftpError::Cancelled),
     };
     let copied = match copied {
@@ -765,46 +807,60 @@ pub(super) async fn upload(
         let _ = sftp.raw.close(handle.as_str()).await;
         return Err(SftpError::Changed);
     }
-    finish_upload(sftp, &handle, existing.as_ref(), &local, interactive).await?;
+    if interactive && cancel.has_changed().unwrap_or(true) {
+        let _ = sftp.raw.close(handle.as_str()).await;
+        let _ = saved.save().await;
+        return Err(SftpError::Cancelled);
+    }
+    if let Some(swap) = swap.filter(|_| interactive && approval.is_some()) {
+        let meta = tauminus_app::ports::CopyMeta {
+            mode: Some(local_mode(&local)),
+            modified: local.modified().ok().and_then(|time| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|elapsed| elapsed.as_secs())
+            }),
+        };
+        relay::finish_upload(
+            sftp,
+            swap,
+            approval,
+            (now, record, part_record),
+            (part, handle, owner),
+            hashing,
+            meta,
+        )
+        .await?;
+        return Ok(copied);
+    }
+    finish_upload(sftp, &handle, existing.as_ref(), &local).await?;
     if !interactive && job.overwrite {
         sftp.rename_over(&part, &job.remote).await?;
-    } else {
-        match existing {
-            Some(existing) => {
-                let current = target_state(
-                    sftp.raw
-                        .lstat(job.remote.as_str())
-                        .await
-                        .map(|reply| reply.attrs),
-                    true,
-                )?;
-                if !current.is_some_and(|current| {
-                    current.size == existing.size
-                        && current.mtime == existing.mtime
-                        && current.uid == existing.uid
-                        && current.gid == existing.gid
-                        && current.permissions == existing.permissions
-                }) {
-                    return Err(SftpError::Exists(job.remote.clone()));
-                }
-                sftp.posix_rename(&part, &job.remote)
-                    .await
-                    .map_err(server_error)?;
-            }
-            None => {
-                if let Err(error) = sftp.raw.rename(part.as_str(), job.remote.as_str()).await {
-                    if sftp.raw.lstat(job.remote.as_str()).await.is_ok() {
-                        return Err(SftpError::Exists(job.remote.clone()));
-                    }
-                    return Err(server_error(error));
-                }
-            }
+    } else if let Err(error) = sftp.raw.rename(part.as_str(), job.remote.as_str()).await {
+        if sftp.raw.lstat(job.remote.as_str()).await.is_ok() {
+            return Err(SftpError::Exists(job.remote.clone()));
         }
+        return Err(server_error(error));
     }
     let _ = tokio::fs::remove_file(&record).await;
     let _ = tokio::fs::remove_file(&part_record).await;
     let _ = tokio::fs::remove_file(owner_path(&record)).await;
     Ok(copied)
+}
+
+fn upload_swap(job: &Upload) -> Option<HostCopy> {
+    Some(HostCopy {
+        from: job.local.display().to_string(),
+        from_host: "local".into(),
+        from_login: String::new(),
+        to: job.remote.clone(),
+        to_host: job.host.clone(),
+        to_login: job.destination_login.clone()?,
+        overwrite: job.overwrite,
+        state: job.state.clone(),
+        resume: job.resume,
+        owner: job.owner,
+    })
 }
 
 /// Continues the partial upload its record names, when it may, or starts
@@ -886,7 +942,6 @@ async fn finish_upload(
     handle: &str,
     existing: Option<&FileAttributes>,
     local: &std::fs::Metadata,
-    interactive: bool,
 ) -> Result<(), SftpError> {
     let mode = existing
         .filter(|e| !e.is_symlink())
@@ -915,31 +970,7 @@ async fn finish_upload(
     // Best effort: some servers refuse it (AWS Transfer by default), and
     // the file is the point; the handle closes either way.
     let _ = sftp.raw.fsetstat(handle, attrs).await;
-    let verified = if interactive && existing.is_some() {
-        sftp.raw
-            .fstat(handle)
-            .await
-            .map_err(server_error)
-            .and_then(|reply| {
-                if reply
-                    .attrs
-                    .permissions
-                    .is_some_and(|permissions| permissions & 0o7777 == mode)
-                {
-                    Ok(())
-                } else {
-                    Err(SftpError::Server(
-                        "The server did not confirm the replacement permissions.".into(),
-                    ))
-                }
-            })
-    } else {
-        Ok(())
-    };
-    let closed = sftp.raw.close(handle).await.map_err(server_error);
-    verified?;
-    closed?;
-    Ok(())
+    sftp.raw.close(handle).await.map(drop).map_err(server_error)
 }
 
 #[cfg(unix)]
@@ -1179,7 +1210,7 @@ async fn write_from(
     size: u64,
     file: &mut tokio::fs::File,
     progress: &watch::Sender<TransferProgress>,
-    saved: &PartRecord<'_>,
+    (saved, mut hashing): (&PartRecord<'_>, Option<&mut relay::Hashing>),
 ) -> Result<u64, SftpError> {
     /// How often the acknowledged prefix is saved, so a crash loses little.
     const SAVE_EVERY: u64 = 32 * 1024 * 1024;
@@ -1205,6 +1236,9 @@ async fn write_from(
         if read < len {
             // Shorter than when the upload began.
             return Err(SftpError::Changed);
+        }
+        if let Some(hashing) = hashing.as_deref_mut() {
+            hashing.feed(at, &chunk);
         }
         let raw = Arc::clone(&sftp.raw);
         let handle = handle.to_owned();
@@ -1463,6 +1497,7 @@ mod tests {
             local: "/home/me/x.txt".into(),
             remote: "/srv/x.txt".into(),
             host: "db".into(),
+            destination_login: None,
             overwrite: true,
             state: "/state".into(),
             resume: true,

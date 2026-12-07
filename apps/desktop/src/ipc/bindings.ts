@@ -750,6 +750,8 @@ export const commands = {
 	transferLocal: (path: string, into: string) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into })),
 	/**  A folder on this machine. Links are listed as links, not followed. */
 	localList: (path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("local_list", { path })),
+	/**  Checks candidate basenames using the destination's own lookup rules. */
+	transferExistingEntries: (id: number | null, folder: string, names: string[]) => typedError<EntryView[], CommandError>(__TAURI_INVOKE("transfer_existing_entries", { id, folder, names })),
 	/**  Inspects only the selected local path without following its final symlink. */
 	localEntry: (path: string) => typedError<EntryView, CommandError>(__TAURI_INVOKE("local_entry", { path })),
 	/**  The user's home folder, where the local side starts. */

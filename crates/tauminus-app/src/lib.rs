@@ -61,7 +61,7 @@ pub use connections::{
 };
 pub use files::{
     ConflictChoice, Direction, FileVersion, Files, FilesError, MAX_QUEUED, MAX_SESSIONS,
-    TransferEffect, TransferState, TransferStatus,
+    TransferEffect, TransferState, TransferStatus, publish_local_replacement,
 };
 pub use fill::{Fill, FillError, Offer};
 pub use forwards::{

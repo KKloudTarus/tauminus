@@ -17,7 +17,7 @@ use tauminus_app::{
     ConflictChoice, Direction, FileVersion, Files, FilesError, ProjectFiles, TransferState,
     TransferStatus,
 };
-use tauminus_domain::{Start, TransferLimits};
+use tauminus_domain::{LocalOs, Start, TransferLimits, local_name, native_transfer_name};
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -466,6 +466,57 @@ pub(crate) async fn local_list(path: String) -> Result<Listing, CommandError> {
         .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
 }
 
+/// Checks candidate basenames using the destination's own lookup rules.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn transfer_existing_entries(
+    files: State<'_, Arc<Files>>,
+    id: Option<u32>,
+    folder: String,
+    names: Vec<String>,
+) -> Result<Vec<EntryView>, CommandError> {
+    let folder = checked(&folder)?;
+    if names.len() > 64 {
+        return Err(invalid("Check at most 64 destination names at a time"));
+    }
+    for name in &names {
+        if id.is_some() {
+            local_name(name, LocalOs::Unix).map_err(invalid)?;
+        } else {
+            native_transfer_name(name, LocalOs::current()).map_err(invalid)?;
+        }
+    }
+    let sftp = id.map(|id| files.sftp(session(id))).transpose()?;
+    let mut existing = Vec::new();
+    for name in names {
+        let entry = if let Some(sftp) = &sftp {
+            let path = tauminus_domain::remote_join(folder, &name);
+            sftp.snapshot_metadata(checked(&path)?)
+                .await
+                .map_err(sftp_failed)?
+                .map(|metadata| EntryView {
+                    name,
+                    kind: if metadata.kind == EntryKind::File && metadata.len.is_none() {
+                        EntryKindSpec::Unknown
+                    } else {
+                        metadata.kind.into()
+                    },
+                    size: metadata.len.map_or(0.0, as_number),
+                    modified: metadata.mtime.map(as_number),
+                    mode: metadata.mode.map(|mode| mode & 0o7777),
+                })
+        } else {
+            match tokio::fs::symlink_metadata(Path::new(folder).join(&name)).await {
+                Ok(metadata) => Some(local_entry_view(name, &metadata)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(sftp_failed(error.into())),
+            }
+        };
+        existing.extend(entry);
+    }
+    Ok(existing)
+}
+
 /// Inspects only the selected local path without following its final symlink.
 #[tauri::command]
 #[specta::specta]
@@ -484,6 +535,10 @@ fn read_local_entry(path: &Path) -> Result<EntryView, CommandError> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("The file name cannot be represented as text"))?;
+    Ok(local_entry_view(name.to_owned(), &metadata))
+}
+
+fn local_entry_view(name: String, metadata: &std::fs::Metadata) -> EntryView {
     let kind = if metadata.file_type().is_symlink() {
         EntryKindSpec::Link
     } else if metadata.is_dir() {
@@ -498,13 +553,13 @@ fn read_local_entry(path: &Path) -> Result<EntryView, CommandError> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| as_number(d.as_secs()));
-    Ok(EntryView {
-        name: name.to_owned(),
+    EntryView {
+        name,
         kind,
         size: as_number(metadata.len()),
         modified,
-        mode: mode_of(&metadata),
-    })
+        mode: mode_of(metadata),
+    }
 }
 
 fn read_local(path: &Path, limit: usize) -> Result<Listing, CommandError> {

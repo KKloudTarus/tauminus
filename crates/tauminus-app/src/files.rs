@@ -46,7 +46,7 @@ use crate::ports::{
 };
 
 mod conflicts;
-pub use conflicts::{ConflictChoice, FileVersion};
+pub use conflicts::{ConflictChoice, FileVersion, publish_local_replacement};
 
 /// Most SFTP sessions open at once.
 pub const MAX_SESSIONS: usize = 16;
@@ -267,6 +267,23 @@ impl crate::ports::CopyDirectory for DirectoryPublication {
                 .into_iter()
                 .map(|entry| entry.name)
                 .collect())
+        })
+    }
+
+    fn sibling_exists<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::ports::BoxFuture<'a, Result<bool, SftpError>> {
+        Box::pin(async move {
+            let queue = self.queue.upgrade().ok_or(SftpError::Closed)?;
+            let session = open_side(&queue, &self.side)
+                .await
+                .map_err(directory_open_error)?;
+            let parent = tauminus_domain::remote_parent(&self.directory.destination).unwrap_or(".");
+            Ok(session
+                .snapshot_metadata(&remote_join(parent, name))
+                .await?
+                .is_some())
         })
     }
 }
@@ -929,6 +946,7 @@ impl Files {
             local: local.to_owned(),
             remote: remote.clone(),
             host: host.to_string(),
+            destination_login: Some(login_fingerprint(&login)),
             overwrite,
             state,
             resume: true,
@@ -2506,7 +2524,9 @@ async fn attempt(
             }
         };
         if let Some(session) = session {
-            if let Some(approval) = run.target.approval {
+            if let Some(approval) = run.target.approval
+                && matches!(run.target.job, TransferJob::Download(_))
+            {
                 match conflicts::destination_version(&run.target, Some(session.as_ref())).await {
                     Ok(current) if current == Some(approval) => {}
                     Ok(_) => {

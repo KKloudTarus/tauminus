@@ -1966,6 +1966,8 @@ pub struct Upload {
     pub local: std::path::PathBuf,
     pub remote: String,
     pub host: String,
+    /// The destination login fingerprint for recovery of an interactive replacement.
+    pub destination_login: Option<String>,
     pub overwrite: bool,
     pub state: std::path::PathBuf,
     /// Continue a partial upload of the same file; off, it starts over.
@@ -2093,6 +2095,16 @@ pub trait CopyDirectory: Send + Sync + 'static {
             Err(SftpError::Server(
                 "The destination folder cannot be read".into(),
             ))
+        })
+    }
+    /// Check a name using the destination filesystem's lookup rules.
+    fn sibling_exists<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool, SftpError>> {
+        Box::pin(async move {
+            Ok(self
+                .sibling_names()
+                .await?
+                .iter()
+                .any(|entry| entry == name))
         })
     }
     /// Rebind interactive authentication when a new view retries a remote directory.

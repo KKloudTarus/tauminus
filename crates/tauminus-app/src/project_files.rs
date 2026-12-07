@@ -841,8 +841,8 @@ impl ProjectFiles {
                 return Err("Source changed during download".to_owned());
             }
             output.flush().await.map_err(|e| e.to_string())?;
+            let file = output.into_std().await;
             if scope.host == HostRef::Local {
-                let file = output.into_std().await;
                 if let Some(stamp) = stat.entry.modified {
                     let time = std::time::UNIX_EPOCH
                         .checked_add(std::time::Duration::from_secs(stamp))
@@ -858,17 +858,16 @@ impl ProjectFiles {
                     file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
                         .map_err(|e| e.to_string())?;
                 }
-            } else {
-                drop(output);
             }
             if cancel.has_changed().unwrap_or(true) {
                 return Err("Transfer stopped".to_owned());
             }
-            Ok(stage)
+            let staged = file.metadata().map_err(|e| e.to_string())?;
+            Ok((stage, staged))
         }
         .await;
         let closed = handle.close().await;
-        let stage = result?;
+        let (stage, staged) = result?;
         closed.map_err(|e| e.to_string())?;
         let destination = destination.to_owned();
         let cancel = cancel.clone();
@@ -876,7 +875,18 @@ impl ProjectFiles {
             if cancel.has_changed().unwrap_or(true) {
                 return Err("Transfer stopped".to_owned().into());
             }
-            if let Some(existing) = existing {
+            if let (Some(approval), Some(existing)) = (approval, existing.as_ref()) {
+                crate::publish_local_replacement(
+                    (&stage, &staged),
+                    &destination,
+                    approval,
+                    existing,
+                )
+                .map_err(|error| match error {
+                    crate::ports::SftpError::Exists(_) => DownloadError::Exists,
+                    error => error.to_string().into(),
+                })?;
+            } else if let Some(existing) = existing {
                 let current =
                     std::fs::symlink_metadata(&destination).map_err(|_| DownloadError::Exists)?;
                 if !current.is_file()

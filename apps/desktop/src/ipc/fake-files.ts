@@ -507,6 +507,13 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
           mode: item.mode,
         };
       }),
+    existingEntries: (session, folder, names) => {
+      const nodes = session === null ? local : remote;
+      const requested = new Set(names);
+      return settled(() =>
+        listing(nodes, folder).entries.filter(({ name }) => requested.has(name)),
+      );
+    },
     localChange: (c) => settled(() => change(c, local)),
     pick: (folder) => Promise.resolve([folder ? "/home/me/photos" : "/home/me/notes.txt"]),
     localCopy: (path, into) => settled(() => start(0, "download", local, path, local, into, false)),

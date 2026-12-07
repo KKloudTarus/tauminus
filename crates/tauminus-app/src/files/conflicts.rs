@@ -46,6 +46,154 @@ impl FileVersion {
     }
 }
 
+/// Publishes a staged local file after checking the object actually moved
+/// out of the destination. Both publish and restore reserve the name with
+/// a hard link, so an entry created meanwhile is left alone.
+///
+/// # Errors
+/// The approved file changed, or the filesystem refused the swap. If the
+/// original could not be restored, the error names its recovery path.
+pub fn publish_local_replacement(
+    stage: (&Path, &std::fs::Metadata),
+    destination: &Path,
+    approval: FileVersion,
+    baseline: &std::fs::Metadata,
+) -> Result<(), SftpError> {
+    publish_local_replacement_with(stage, destination, approval, baseline, || {})
+}
+
+fn publish_local_replacement_with(
+    (stage, staged): (&Path, &std::fs::Metadata),
+    destination: &Path,
+    approval: FileVersion,
+    baseline: &std::fs::Metadata,
+    after_capture: impl FnOnce(),
+) -> Result<(), SftpError> {
+    use std::{fs, io::ErrorKind};
+
+    let exists = || SftpError::Exists(destination.display().to_string());
+    let lookup = |path| {
+        fs::symlink_metadata(path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                exists()
+            } else {
+                error.into()
+            }
+        })
+    };
+    let approved = |metadata: &fs::Metadata| {
+        FileVersion::local(metadata) == Some(approval) && same_local_file(metadata, baseline)
+    };
+    if !approved(&lookup(destination)?) {
+        return Err(exists());
+    }
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".tauminus-replace-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let name = destination
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(ErrorKind::InvalidInput))?;
+    let workspace = builder.tempdir_in(parent)?;
+    let backup = workspace.path().join("original");
+    fs::create_dir(&backup)?;
+    let workspace = workspace.keep();
+    // Keep the original basename in the backup even if the process stops
+    // before it can report where the file was moved.
+    let original = backup.join(name);
+    let replacement = workspace.join("replacement");
+    let publish = || -> Result<(), SftpError> {
+        // Verify hard-link support before moving the original and pin
+        // the replacement independently of its staging name.
+        fs::hard_link(stage, &replacement)?;
+        let staged_link = lookup(&replacement)?;
+        if !staged_link.is_file() || !same_local_file(&staged_link, staged) {
+            return Err(SftpError::Changed);
+        }
+        fs::rename(destination, &original).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                exists()
+            } else {
+                error.into()
+            }
+        })?;
+        after_capture();
+        let result = (|| {
+            let moved = lookup(&original)?;
+            if !approved(&moved) {
+                return Err(exists());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                if staged_link.uid() != moved.uid() {
+                    return Err(
+                        std::io::Error::other("The staged file has a different owner").into(),
+                    );
+                }
+                let mode = staged_link.mode() & moved.mode() & 0o777;
+                let mode = if staged_link.gid() == moved.gid() {
+                    mode
+                } else {
+                    mode & !0o070
+                };
+                fs::set_permissions(&replacement, fs::Permissions::from_mode(mode))?;
+            }
+            fs::hard_link(&replacement, destination).map_err(|error| {
+                if error.kind() == ErrorKind::AlreadyExists {
+                    exists()
+                } else {
+                    error.into()
+                }
+            })
+        })();
+        if let Err(error) = result {
+            fs::hard_link(&original, destination).map_err(|restore| {
+                SftpError::Local(std::io::Error::other(format!(
+                    "{error}; could not restore the original ({restore}), kept at {}",
+                    original.display()
+                )))
+            })?;
+            let _ = fs::remove_file(&original);
+            return Err(error);
+        }
+        let _ = fs::remove_file(&original);
+        Ok(())
+    };
+    let result = publish();
+    let _ = fs::remove_file(&replacement);
+    let _ = fs::remove_dir(&backup);
+    let _ = fs::remove_dir(&workspace);
+    result
+}
+
+fn same_local_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (a.dev(), a.ino(), a.uid(), a.gid()) != (b.dev(), b.ino(), b.uid(), b.gid()) {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if a.creation_time() != b.creation_time() {
+            return false;
+        }
+    }
+    a.len() == b.len()
+        && a.modified().ok() == b.modified().ok()
+        && a.permissions() == b.permissions()
+}
+
 pub(super) async fn local_version(path: &Path) -> Result<Option<FileVersion>, SftpError> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => Ok(FileVersion::local(&metadata)),
@@ -369,44 +517,37 @@ async fn next_copy_name(
     name: &str,
     hint: Option<&Arc<dyn SftpPort>>,
 ) -> Result<String, FilesError> {
-    let (taken, fold, validate, os): (HashSet<_>, _, ValidateName, _) = match target {
+    let mut remote = None;
+    let (taken, validate, os): (HashSet<_>, ValidateName, _) = match target {
         QueuedTarget::Project(project) => (
             local_names(&project.destination).await?,
-            cfg!(any(windows, target_os = "macos")),
             tauminus_domain::native_transfer_name,
             LocalOs::current(),
         ),
         QueuedTarget::Remote(target) => match &target.job {
             TransferJob::Download(job) => (
                 local_names(&job.local).await?,
-                cfg!(any(windows, target_os = "macos")),
                 local_name,
                 LocalOs::current(),
             ),
-            TransferJob::Upload(job) => (
-                remote_names(
-                    inner,
-                    target,
-                    remote_parent(&job.remote).unwrap_or("."),
-                    hint,
-                )
-                .await?,
-                false,
-                tauminus_domain::native_transfer_name,
-                LocalOs::Unix,
-            ),
-            TransferJob::Copy(job) => (
-                remote_names(inner, target, remote_parent(&job.to).unwrap_or("."), hint).await?,
-                false,
-                local_name,
-                LocalOs::Unix,
-            ),
+            job @ (TransferJob::Upload(_) | TransferJob::Copy(_)) => {
+                let (path, validate): (&str, ValidateName) = match job {
+                    TransferJob::Upload(job) => {
+                        (&job.remote, tauminus_domain::native_transfer_name)
+                    }
+                    TransferJob::Copy(job) => (&job.to, local_name),
+                    TransferJob::Download(_) => unreachable!(),
+                };
+                let parent = remote_parent(path).unwrap_or(".");
+                let (taken, session) = remote_names(inner, target, parent, hint).await?;
+                remote = Some((parent, session));
+                (taken, validate, LocalOs::Unix)
+            }
         },
         QueuedTarget::Directory(Some(handle)) => {
             let local = handle.destination_host().is_none();
             (
                 handle.sibling_names().await?.into_iter().collect(),
-                local && cfg!(any(windows, target_os = "macos")),
                 tauminus_domain::native_transfer_name,
                 if local {
                     LocalOs::current()
@@ -430,23 +571,44 @@ async fn next_copy_name(
             .unwrap_or(name.len())
     };
     let (stem, extension) = name.split_at(extension_at);
-    let taken: HashSet<_> = if fold {
-        taken.into_iter().map(|name| name.to_lowercase()).collect()
-    } else {
-        taken
-    };
-    for count in 1..=taken.len() + 1 {
+    for count in 1..=100_001 {
         let candidate = format!("{stem} ({count}){extension}");
-        let key = if fold {
-            candidate.to_lowercase()
+        if taken.contains(&candidate) {
+            continue;
+        }
+        let candidate = checked_component(&candidate, validate, os)?;
+        let occupied = if let Some((parent, sftp)) = &remote {
+            sftp.snapshot_metadata(&remote_join(parent, &candidate))
+                .await?
+                .is_some()
         } else {
-            candidate.clone()
+            match target {
+                QueuedTarget::Project(project) => {
+                    local_sibling_exists(&project.destination, &candidate).await?
+                }
+                QueuedTarget::Remote(target) => match &target.job {
+                    TransferJob::Download(job) => {
+                        local_sibling_exists(&job.local, &candidate).await?
+                    }
+                    _ => return Err(FilesError::NoTransfer),
+                },
+                QueuedTarget::Directory(Some(handle)) => handle.sibling_exists(&candidate).await?,
+                _ => return Err(FilesError::NoTransfer),
+            }
         };
-        if !taken.contains(&key) {
-            return checked_component(&candidate, validate, os);
+        if !occupied {
+            return Ok(candidate);
         }
     }
     Err(SftpError::Server("No available copy name".into()).into())
+}
+
+async fn local_sibling_exists(path: &Path, name: &str) -> Result<bool, SftpError> {
+    match tokio::fs::symlink_metadata(path.with_file_name(name)).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn local_names(path: &Path) -> Result<HashSet<String>, SftpError> {
@@ -471,10 +633,15 @@ async fn remote_names(
     target: &Target,
     parent: &str,
     hint: Option<&Arc<dyn SftpPort>>,
-) -> Result<HashSet<String>, SftpError> {
+) -> Result<(HashSet<String>, Arc<dyn SftpPort>), SftpError> {
     if let Some(sftp) = hint {
         match sftp.list(parent).await {
-            Ok(entries) => return Ok(entries.into_iter().map(|entry| entry.name).collect()),
+            Ok(entries) => {
+                return Ok((
+                    entries.into_iter().map(|entry| entry.name).collect(),
+                    Arc::clone(sftp),
+                ));
+            }
             Err(SftpError::Closed) => {}
             Err(error) => return Err(error),
         }
@@ -487,10 +654,78 @@ async fn remote_names(
         .open_sftp()
         .await
         .map_err(|error| SftpError::Server(error.to_string()))?;
-    Ok(sftp
+    let names = sftp
         .list(parent)
         .await?
         .into_iter()
         .map(|entry| entry.name)
-        .collect())
+        .collect();
+    Ok((names, sftp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_late_entry_is_kept_and_the_original_can_be_recovered() {
+        let folder = tempfile::tempdir().unwrap();
+        let destination = folder.path().join("report.txt");
+        let stage = folder.path().join("stage");
+        fs::write(&destination, "original").unwrap();
+        fs::write(&stage, "replacement").unwrap();
+        let baseline = fs::symlink_metadata(&destination).unwrap();
+        let staged = fs::symlink_metadata(&stage).unwrap();
+        let approval = FileVersion::local(&baseline).unwrap();
+
+        let error = publish_local_replacement_with(
+            (&stage, &staged),
+            &destination,
+            approval,
+            &baseline,
+            || fs::write(&destination, "another copy").unwrap(),
+        )
+        .unwrap_err();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"another copy");
+        let backup = fs::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| entry.is_dir())
+            .unwrap()
+            .join("original")
+            .join("report.txt");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+        assert!(error.to_string().contains(&backup.display().to_string()));
+    }
+
+    #[test]
+    fn replacement_accepts_only_the_approved_destination_and_written_stage() {
+        let folder = tempfile::tempdir().unwrap();
+        let destination = folder.path().join("report.txt");
+        let stage = folder.path().join("stage");
+        fs::write(&destination, "original").unwrap();
+        fs::write(&stage, "replacement").unwrap();
+        let baseline = fs::symlink_metadata(&destination).unwrap();
+        let staged = fs::symlink_metadata(&stage).unwrap();
+        let approval = FileVersion::local(&baseline).unwrap();
+        fs::write(&stage, "different stage").unwrap();
+        assert!(matches!(
+            publish_local_replacement((&stage, &staged), &destination, approval, &baseline),
+            Err(SftpError::Changed),
+        ));
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        let staged = fs::symlink_metadata(&stage).unwrap();
+        fs::write(&destination, "changed original").unwrap();
+        assert!(matches!(
+            publish_local_replacement((&stage, &staged), &destination, approval, &baseline),
+            Err(SftpError::Exists(_)),
+        ));
+        let baseline = fs::symlink_metadata(&destination).unwrap();
+        let approval = FileVersion::local(&baseline).unwrap();
+        publish_local_replacement((&stage, &staged), &destination, approval, &baseline).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"different stage");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+    }
 }
