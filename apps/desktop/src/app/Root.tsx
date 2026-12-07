@@ -15,6 +15,7 @@ import { layerOpen } from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
+import { DeleteHostQuestion } from "@/features/hosts/DeleteHostDialog.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import { connectionOf } from "@/features/hosts/host-status.ts";
@@ -515,6 +516,7 @@ export function Root({
           onClose={() => shell.closeHostTools()}
         />
       )}
+      <DeleteHostQuestion shell={shell} />
       {workspaceAction && (
         <NamedWorkspaceDialog key={workspaceAction} action={workspaceAction} shell={shell} />
       )}
