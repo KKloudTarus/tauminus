@@ -228,6 +228,9 @@ export {
   tauriLifecycle,
 } from "./lifecycle.ts";
 export {
+  type AgentInputConfirmationView,
+  type AgentInputGateView,
+  type AgentInputGuardView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
@@ -692,6 +695,7 @@ export async function inspectorClient(): Promise<InspectorClient> {
   const files = new FakeProjectFilesClient(readSeed()?.files);
   const branches = new Map<string, readonly string[]>();
   return {
+    scanPorts: async () => [{ port: 3000, address: "127.0.0.1", process: "dev server" }],
     context: async (project) => project,
     mutate: (p, scope, action) => files.mutate(p, scope, action),
     list: (project, path) => files.list(project, path),
