@@ -28,6 +28,7 @@ import {
   HostGuardHelperDialog,
   type LoginWatch,
   ManualStep,
+  NO_LINK_REASON,
   RETARGETED_REASON,
   helperAction,
   helperSize,
@@ -275,6 +276,47 @@ describe("GuardHelperSection", () => {
     await expect.element(dialog).toMatchTextContent(`Guard helper ${VERSION} is installed.`);
   });
 
+  it("says a host whose link is down is not connected, with no removal step", async () => {
+    const guard = new FakeGuard();
+    guard.setHost(HOST, { checkFailed: true });
+    const view = await render(
+      <GuardHelperSection
+        client={() => Promise.resolve(guard)}
+        hostId={HOST}
+        label="web"
+        watch={DOWN}
+      />,
+    );
+    const part = view.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent(NO_LINK_REASON);
+    await expect.poll(() => guard.loginAnswers).toBe(1);
+    await settle();
+    expect(part.getByText(CHECKING_LOGIN).elements()).toEqual([]);
+    expect(part.getByRole("group", { name: "Remove the file by hand" }).elements()).toEqual([]);
+    expect(part.getByRole("button").elements()).toEqual([]);
+  });
+
+  it("says in the launcher's dialog that a host whose link is down is not connected", async () => {
+    const guard = new FakeGuard();
+    guard.setHost(HOST, { checkFailed: true });
+    const view = await render(
+      <HostGuardHelperDialog
+        client={() => Promise.resolve(guard)}
+        hostId={HOST}
+        label="web"
+        watch={DOWN}
+        onClose={() => {}}
+      />,
+    );
+    const shown = view.getByRole("dialog", { name: "Guard helper on web" });
+    await expect.element(shown).toMatchTextContent(NO_LINK_REASON);
+    await expect.poll(() => guard.loginAnswers).toBe(1);
+    await settle();
+    expect(shown.getByText(CHECKING_LOGIN).elements()).toEqual([]);
+    expect(shown.getByRole("group", { name: "Remove the file by hand" }).elements()).toEqual([]);
+    expect(shown.getByRole("button", { name: "Copy" }).elements()).toEqual([]);
+  });
+
   it("shows no removal step while the login after a reconnect is looked up", async () => {
     const guard = new FakeGuard();
     const client = () => Promise.resolve(guard);
@@ -292,7 +334,7 @@ describe("GuardHelperSection", () => {
     await expect.element(manual.getByRole("button", { name: "Copy" })).toBeVisible();
     // The link drops while the host still resolves to A: no step shows.
     await view.rerender(at(DOWN));
-    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
+    await expect.element(part).toMatchTextContent(NO_LINK_REASON);
     expect(manual.elements()).toEqual([]);
     await expect.poll(() => guard.loginAnswers).toBe(2);
     await settle();
@@ -358,7 +400,7 @@ describe("GuardHelperSection", () => {
     const manual = shown.getByRole("group", { name: "Remove the file by hand" });
     await expect.element(manual.getByRole("button", { name: "Copy" })).toBeVisible();
     await view.rerender(at(DOWN));
-    await expect.element(shown).toMatchTextContent(CHECKING_LOGIN);
+    await expect.element(shown).toMatchTextContent(NO_LINK_REASON);
     expect(manual.elements()).toEqual([]);
     await expect.poll(() => guard.loginAnswers).toBe(2);
     await settle();

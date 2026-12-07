@@ -27,7 +27,7 @@ import type {
 
 import { GROUP_CHANGING } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
-import { CHECKING_LOGIN } from "./GuardHelper.tsx";
+import { CHECKING_LOGIN, NO_LINK_REASON } from "./GuardHelper.tsx";
 import { HostToolsDialog } from "./HostToolsDialog.tsx";
 
 const shells: AppShell[] = [];
@@ -1658,7 +1658,7 @@ describe("Host tools guard helper", () => {
       login: loginAt("me@10.0.0.5:22", ["j@b.lan:22"]),
     });
     setFakeLink(shown.id, { kind: "connecting", syncing: false });
-    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
+    await expect.element(part).toMatchTextContent(NO_LINK_REASON);
     expect(copy.elements()).toHaveLength(0);
     setFakeLink(shown.id, { kind: "connected" });
     // B is connected and its login is not read yet: A's step and its Copy
@@ -1673,6 +1673,25 @@ describe("Host tools guard helper", () => {
     await part.getByRole("button", { name: "Check again" }).click();
     await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
     expect(manual.elements()).toHaveLength(0);
+  });
+
+  it("says a guarded host whose link is down is not connected, with no removal step", async () => {
+    const { app, guard, shown } = await guardedTools();
+    guard.setHost(shown.id, { checkFailed: true });
+    setFakeLink(shown.id, {
+      kind: "unreachable",
+      sinceMs: null,
+      reason: "Connection refused",
+      class: "networkOrDns",
+    });
+    await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
+    const part = page.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent(NO_LINK_REASON);
+    await expect.poll(() => guard.loginAnswers).toBe(1);
+    await new Promise((done) => setTimeout(done, 50));
+    expect(part.getByText(CHECKING_LOGIN).elements()).toHaveLength(0);
+    expect(part.getByRole("group", { name: "Remove the file by hand" }).elements()).toHaveLength(0);
+    expect(part.getByRole("button", { name: "Copy" }).elements()).toHaveLength(0);
   });
 
   it("keeps the offer for the user a vault identity logs in as", async () => {

@@ -17,8 +17,9 @@
 // advice the moment the new login is read, before any new status arrives.
 // Each change the view observes in the host, its link or the vault's
 // identities starts a new lookup, and no advice shows until that lookup
-// answers and while the link is not connected: a pending lookup never falls
-// back to the login read before it.
+// answers: a pending lookup never falls back to the login read before it.
+// While the link is not connected the views say so, as the backend's no-link
+// status does, and show no advice.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -85,6 +86,18 @@ const RETARGETED: HelperState = {
   remove: null,
 };
 
+/** The backend's no-link status (`Unavailable::NoLink`), word for word. */
+export const NO_LINK_REASON = "The host is not connected.";
+
+const NO_LINK: HelperState = {
+  state: "unavailable",
+  code: "no-link",
+  reason: NO_LINK_REASON,
+  action: null,
+  offer: null,
+  remove: null,
+};
+
 /**
  * The helper of `status` under the host's `current` login, as the backend
  * gives both: a status read under another binding is about another server,
@@ -124,19 +137,28 @@ export function loginWatch(
 }
 
 /**
- * The login `hostId` resolves to now, as the backend gives it, or
- * `undefined` while advice must not show. Each new `watch.key` (connected,
- * connecting and connected again are three) takes the next revision and
- * starts a lookup; the answer counts only when it is for the latest
- * revision, and only while the link is connected. A pending lookup gives
- * `undefined`, never the login an earlier lookup read. `null`: the host
- * resolves to no login, or the lookup failed.
+ * What a view knows of the host's login now: the lookup for the latest change
+ * is `pending`, the link is `disconnected`, or the login is `known` (`null`:
+ * the host resolves to no login, or the lookup failed).
+ */
+export type LoginGate =
+  | { readonly kind: "pending" }
+  | { readonly kind: "disconnected" }
+  | { readonly kind: "known"; readonly login: CheckedLoginView | null };
+
+/**
+ * The login `hostId` resolves to now, as the backend gives it. Each new
+ * `watch.key` (connected, connecting and connected again are three) takes
+ * the next revision and starts a lookup. While the link is not connected the
+ * gate is `disconnected`; otherwise it is `known` only once the lookup for
+ * the latest revision answered, and `pending` until then, never the login an
+ * earlier lookup read.
  */
 export function useHostLogin(
   client: () => Promise<GuardClient>,
   hostId: string,
   watch: LoginWatch,
-): CheckedLoginView | null | undefined {
+): LoginGate {
   const [seen, setSeen] = useState({ host: hostId, key: watch.key, revision: 0 });
   let revision = seen.revision;
   if (seen.host !== hostId || seen.key !== watch.key) {
@@ -159,7 +181,22 @@ export function useHostLogin(
       live = false;
     };
   }, [client, hostId, revision]);
-  return watch.connected && read?.revision === revision ? read.login : undefined;
+  if (!watch.connected) return { kind: "disconnected" };
+  return read?.revision === revision ? { kind: "known", login: read.login } : { kind: "pending" };
+}
+
+/**
+ * The helper of `status` as a view shows it under `gate`: the no-link status
+ * while the link is down, nothing while the login is looked up (`undefined`),
+ * and [`helperFor`] once it is known.
+ */
+export function helperUnder(
+  status: GuardHelperStatusView | undefined,
+  gate: LoginGate,
+): HelperState | undefined {
+  if (gate.kind === "disconnected") return NO_LINK;
+  if (gate.kind === "pending" || status === undefined) return undefined;
+  return helperFor(status, gate.login);
 }
 
 /** What shows while the host's current login is not known. */
@@ -277,26 +314,25 @@ type Shown =
     };
 
 /**
- * `view` under the host's `current` login (`undefined` while it is not
- * known): a status of another login shows Check again in place of its offer
- * or its manual step, and a status shows nothing of itself until the current
- * login is known.
+ * `view` under the host's login `gate`: a status of another login shows
+ * Check again in place of its offer or its manual step, a status shows
+ * nothing of itself while the current login is looked up, and a link that is
+ * down shows the no-link status.
  */
-function shownUnder(view: View, current: CheckedLoginView | null | undefined): Shown {
+function shownUnder(view: View, gate: LoginGate): Shown {
   switch (view.step) {
+    case "loading":
+      return gate.kind === "disconnected" ? { step: "shown", helper: NO_LINK } : view;
     case "shown":
     case "review": {
-      if (current === undefined) return { step: "checking" };
-      const helper = helperFor(view.status, current);
+      const helper = helperUnder(view.status, gate);
+      if (helper === undefined) return { step: "checking" };
       return view.step === "review" && helper === view.status.helper
         ? view
         : { step: "shown", helper };
     }
     case "ended":
-      return {
-        ...view,
-        after: view.after && current !== undefined ? helperFor(view.after, current) : undefined,
-      };
+      return { ...view, after: helperUnder(view.after, gate) };
     default:
       return view;
   }
@@ -321,10 +357,10 @@ export function GuardHelperDialog({
   client: () => Promise<GuardClient>;
   hostId: string;
   /**
-   * The login the host resolves to now (`useHostLogin`), `undefined` while it
-   * is not known: then a status shows no advice.
+   * What is known of the login the host resolves to now (`useHostLogin`):
+   * a status shows advice only under a `known` login that is its own.
    */
-  current: CheckedLoginView | null | undefined;
+  current: LoginGate;
   /** The host's name, which a guarded install asks the user to type. */
   label: string;
   onClose: () => void;
@@ -676,7 +712,7 @@ export function GuardHelperSection({
     };
   }, [fetchStatus]);
   const read = fetchStatus;
-  const helper = status && current !== undefined ? helperFor(status, current) : undefined;
+  const helper = helperUnder(status, current);
   const action = helper ? helperAction(helper) : null;
   const manual = failure === undefined ? removeStep(helper) : null;
   return (
