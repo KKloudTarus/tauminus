@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import { MAX_PATH_BYTES } from "@/ipc/projects.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -319,6 +320,8 @@ export class TerminalController {
   readonly chooseFolder: (() => void) | undefined;
   readonly changeSavedFolder: ((path: string) => string | undefined) | undefined;
   readonly #checkRestoreFolder: (() => Promise<void>) | undefined;
+  /** Resumes the saved conversation after this pane's own session has ended. */
+  readonly resumeConversation: (() => void) | undefined;
   /** Starts a new session after the key this pane held stopped answering. */
   readonly newSession: (() => void) | undefined;
   /** Reads the host's sessions again: what an unconfirmed request did. */
@@ -613,6 +616,7 @@ export class TerminalController {
       runtime?: RuntimeEvents;
       /** Starts a new session in this pane's place, offered once its session is gone. */
       newSession?: () => void;
+      resumeConversation?: () => void;
       rescan?: () => void;
       /** Runs Start core on the host of this pane's Herdr session, asking SSH questions through `ask`. */
       startHerdr?: (
@@ -679,6 +683,7 @@ export class TerminalController {
     this.#checkRestoreFolder = options.checkRestoreFolder;
     this.#runtime = options.runtime;
     this.newSession = options.newSession;
+    this.resumeConversation = options.resumeConversation;
     this.rescan = options.rescan;
     const startHerdr = options.startHerdr;
     this.startHerdr = startHerdr
@@ -1296,6 +1301,51 @@ export class TerminalController {
       this.#specListeners.delete(listener);
     };
   };
+
+  get lostConversation(): ConversationSpec | undefined {
+    const spec = this.#spec;
+    const status = this.#status;
+    if (
+      spec.kind === "unavailable" &&
+      spec.saved.kind === "unavailable" &&
+      status.kind === "failed"
+    ) {
+      const { reason, conversation } = spec.saved;
+      if (
+        reason === "plainAgentExited" ||
+        (reason === "plainAgent" && conversation?.hostId === null)
+      )
+        return conversation ?? undefined;
+    }
+    if (spec.kind === "runtime" || spec.kind === "plain-agent") {
+      const gone =
+        spec.kind === "runtime"
+          ? status.kind === "failed" &&
+            (status.code === "session_changed" || status.code === "session_gone")
+          : spec.exited && status.kind === "exited";
+      if (gone && spec.conversation?.hostId === spec.hostId) return spec.conversation;
+    }
+    return undefined;
+  }
+
+  get keepAfterExit(): boolean {
+    // The PTY may exit before the open reply supplies its conversation.
+    return (
+      this.#spec.kind === "plain-agent" && (this.#opening || this.#spec.conversation !== undefined)
+    );
+  }
+
+  rememberConversation(conversation: ConversationSpec): void {
+    const spec = this.#spec;
+    if (spec.kind !== "plain-agent" && spec.kind !== "runtime") return;
+    if (
+      spec.hostId !== conversation.hostId ||
+      (spec.conversation?.cli === conversation.cli && spec.conversation.id === conversation.id)
+    )
+      return;
+    this.#setSpec({ ...spec, conversation });
+    this.#specChanged?.();
+  }
 
   /** Replaces what this terminal opens, and tells the views that show it. */
   #setSpec(spec: SessionSpec): void {
@@ -2238,6 +2288,12 @@ export class TerminalController {
     return this.#status.kind === "running" ? this.#session?.tmuxPane : undefined;
   }
 
+  /** Pane shown in the last successfully attached stream, including its cached screen. */
+  get lastAttachedTmuxPane(): number | undefined {
+    return this.#lastAttachedTmuxPane;
+  }
+  #lastAttachedTmuxPane: number | undefined;
+
   /**
    * What the pane shows about filling a password: an offer at a prompt
    * (the saved host's login identity, its name `null` while the vault is
@@ -2975,6 +3031,14 @@ export class TerminalController {
             this.#lost();
           } else {
             this.#afterLoss = false;
+            if (
+              !lost &&
+              this.#spec.kind === "plain-agent" &&
+              (this.#spec.hostId === null || code !== null)
+            ) {
+              this.#setSpec({ ...this.#spec, exited: true });
+              this.#specChanged?.();
+            }
             const hostLinkLost = lost && this.spec.kind === "mosh";
             this.#setStatus({ kind: "exited", code, ...(hostLinkLost ? { lost: true } : {}) });
           }
@@ -2992,6 +3056,21 @@ export class TerminalController {
         this.#held = undefined;
         const setAside = this.#setAsideCache;
         this.#setAsideCache = false;
+        if (this.#spec.kind === "plain-agent" && opened.agentKey) {
+          const { label, hostId, hostLabel, exited } = this.#spec;
+          const conversation = opened.conversation ?? this.#spec.conversation;
+          this.#setSpec({
+            kind: "plain-agent",
+            label,
+            hostId,
+            hostLabel,
+            key: opened.agentKey,
+            ...(conversation ? { conversation } : {}),
+            ...(exited ? { exited } : {}),
+          });
+          this.#specChanged?.();
+          if (ended) this.#notify();
+        }
         if (ended) {
           this.#startupClipboard = [];
           this.#startupClipboardBytes = 0;
@@ -3006,15 +3085,7 @@ export class TerminalController {
           trial.confirmed();
           this.#specChanged?.();
         }
-        if (this.#spec.kind === "plain-agent" && opened.agentKey) {
-          this.#setSpec({
-            kind: "plain-agent",
-            label: this.#spec.label,
-            hostId: this.#spec.hostId,
-            hostLabel: this.#spec.hostLabel,
-            key: opened.agentKey,
-          });
-        }
+        this.#lastAttachedTmuxPane = opened.tmuxPane;
         this.#session = opened;
         void this.#drainClipboard(opened.id);
         this.#settleOpened?.(opened);
@@ -3160,7 +3231,8 @@ export class TerminalController {
     if (spec.kind !== "plain-agent") return spec;
     const request = spec.takeRequest?.();
     if (!request) return spec;
-    this.#agentRequest = request;
+    // Starting a new agent after link loss must not replay a previous resume.
+    this.#agentRequest = spec.conversation ? { ...request, args: [] } : request;
     return { ...spec, takeRequest: once(request) };
   }
 

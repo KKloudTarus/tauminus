@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import type { AppShell } from "./shell.ts";
+import { visibleText } from "@/features/terminal/visible-text.ts";
+import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { paneIds, type PaneId } from "@/features/workspace/layout.ts";
+import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
+import { cliName } from "@/features/agents/agents-list.ts";
+import { paneAgent } from "@/features/workspace/AgentTabStatus.tsx";
+import type { AgentStartView } from "@/ipc/agents.ts";
+import type { TerminalController } from "@/features/terminal/controller.ts";
+import type { ConversationSpec } from "@/ipc/workspaces.ts";
+import type { SessionSpec } from "@/ipc/sessions.ts";
+
+/** The persisted reference is data. Only a user's resume action turns it into argv. */
+function resumeArguments({ cli, id }: ConversationSpec): string[] {
+  if (
+    !id ||
+    id.startsWith("-") ||
+    /[\p{Cc}\p{Cs}]/u.test(id) ||
+    new TextEncoder().encode(id).length > 256
+  )
+    throw new Error("The saved conversation ID is invalid.");
+  if (cli === "codex") return ["resume", id];
+  if (cli !== "claude-code")
+    throw new Error("This agent does not support resuming a conversation.");
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id))
+    throw new Error("The saved Claude Code conversation ID is not a UUID.");
+  return ["--resume", id];
+}
+
+/** Copied pane specs share a single launch request. Reopening cannot start a second agent. */
+export function plainAgentSpec(
+  request: AgentStartView,
+  label: string,
+  hostLabel: string,
+  conversation?: ConversationSpec,
+): Extract<SessionSpec, { kind: "plain-agent" }> {
+  let pending: AgentStartView | undefined = request;
+  return {
+    kind: "plain-agent",
+    hostId: request.hostId,
+    label,
+    hostLabel,
+    ...(conversation ? { conversation } : {}),
+    takeRequest() {
+      const first = pending;
+      pending = undefined;
+      return first;
+    },
+  };
+}
+
+/** Keep identity beside the pane before a native removal drops the list row. */
+export function rememberPaneConversation(
+  shell: AppShell,
+  pane: PaneId,
+  terminal: TerminalController,
+): void {
+  // A failed reattachment can share its key with a replacement. Only a live
+  // attachment may supply new metadata for an existing saved runtime.
+  if (terminal.getStatus().kind !== "running") return;
+  const row = paneAgent(shell, pane);
+  if (row?.cli && row.conversation) {
+    terminal.rememberConversation({ cli: row.cli, id: row.conversation, hostId: row.key.hostId });
+  }
+}
+
+/** Replace only the lost pane. Split siblings, tab placement and focus survive the resume. */
+export function resumeLostPane(shell: AppShell, pane: PaneId): void {
+  const original = shell.workspace.terminal(pane);
+  const ref = original?.lostConversation;
+  const tab = shell.workspace.getSnapshot().tabs.find((item) => paneIds(item.root).includes(pane));
+  if (!original || !ref || !tab) return;
+  const host = shell.hosts.getSnapshot().view.hosts.find((item) => item.id === ref.hostId);
+  if (ref.hostId !== null && (!host || host.protocol !== "ssh" || !host.target)) {
+    shell.toast("The saved SSH host for this conversation is unavailable.");
+    return;
+  }
+  const project = shell.projects
+    .getSnapshot()
+    .projects.find((item) => item.host === ref.hostId && item.id === tab.project);
+  if (tab.project !== HOME_PROJECT && !project) {
+    shell.toast("The project for this conversation is unavailable.");
+    return;
+  }
+  const folder = tab.folder ?? project?.path;
+  const place = { ...(project ? { project: project.id } : {}), ...(folder ? { folder } : {}) };
+  const shellSpec: SessionSpec = host?.target
+    ? {
+        kind: "host",
+        hostId: host.id,
+        label: host.label,
+        target: host.target,
+        plain: true,
+        ...place,
+      }
+    : { kind: "local", project: project?.id ?? HOME_PROJECT, ...place };
+  const fallback = (current: PaneId, reason: string) => {
+    const fresh = shell.workspace.replacePane(current, shellSpec);
+    if (fresh === undefined) return;
+    // Print to the emulator only. Diagnostics never enter the shell's input stream.
+    shell.workspace
+      .terminal(fresh)
+      ?.terminal.writeln("Resume conversation failed: " + visibleText(reason));
+  };
+  let args: string[];
+  try {
+    args = resumeArguments(ref);
+  } catch (error) {
+    fallback(pane, messageOf(error));
+    return;
+  }
+  const request: AgentStartView = {
+    hostId: ref.hostId,
+    cli: ref.cli,
+    args,
+    projectId: project?.id ?? null,
+    folder: folder ?? null,
+    executable: null,
+  };
+  const resumed = shell.workspace.replacePane(
+    pane,
+    plainAgentSpec(request, cliName(ref.cli), host?.label ?? "This computer", ref),
+  );
+  const terminal = resumed === undefined ? undefined : shell.workspace.terminal(resumed);
+  if (!terminal || resumed === undefined) return;
+  const check = () => {
+    const state = terminal.getStatus();
+    if (state.kind !== "exited" && state.kind !== "failed" && state.kind !== "cached") return;
+    stop();
+    // Loss of a connection says nothing about whether the resumed process failed.
+    if (
+      state.kind === "cached" ||
+      (state.kind === "failed" && state.agentLost) ||
+      (state.kind === "exited" && (state.lost || state.code === 0 || state.code === null))
+    )
+      return;
+    const cause =
+      state.kind === "failed"
+        ? state.message
+        : cliName(ref.cli) + " exited with code " + String(state.code);
+    queueMicrotask(() => {
+      if (shell.workspace.terminal(resumed) === terminal) fallback(resumed, cause);
+    });
+  };
+  const stop = terminal.subscribe(check);
+  check();
+}
