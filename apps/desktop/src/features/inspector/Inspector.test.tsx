@@ -685,6 +685,66 @@ it("Collapse all cancels a directory link while target resolution is pending", a
   await view.unmount();
 });
 
+it("scans only on request and forwards one suggestion into the selected project's tunnel list", async () => {
+  const f = await fixture();
+  const scan = vi
+    .fn<NonNullable<InspectorClient["scanPorts"]>>()
+    .mockRejectedValueOnce(new Error("Host disconnected"))
+    .mockResolvedValue([{ address: "0.0.0.0", port: 3000, process: "web" }]);
+  f.client.scanPorts = scan;
+  await f.shell.hosts.saveHost({
+    id: "dev",
+    label: "Dev",
+    address: "dev.test",
+    forwards: [
+      {
+        id: "other",
+        project: "other-project",
+        label: "Other service",
+        kind: "dynamic",
+        bind: "loopback",
+        port: 1080,
+      },
+    ],
+  });
+  const view = await render(
+    <Framed f={f} height={400} selectedProject={{ ...project, host: "dev" }} />,
+  );
+  await view.getByRole("button", { name: "Show Inspector" }).click();
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  await expect.element(view.getByText("No services declared")).toBeVisible();
+  expect(view.getByText("Other service").query()).toBeNull();
+  expect(scan).not.toHaveBeenCalled();
+  await view.getByRole("button", { name: "Scan ports" }).click();
+  await expect.element(view.getByText("Host disconnected")).toBeVisible();
+  await view.getByRole("button", { name: "Retry" }).click();
+  await expect.element(view.getByRole("button", { name: "Forward", exact: true })).toBeVisible();
+  expect(f.shell.hosts.getSnapshot().view.hosts[0]?.forwards).toHaveLength(1);
+  await view.getByRole("button", { name: "Forward", exact: true }).click();
+  const service = view.getByRole("listitem", { name: "web", exact: true });
+  await expect.element(service.getByText("Forwarding", { exact: true })).toBeVisible();
+  const rule = f.shell.hosts
+    .getSnapshot()
+    .view.hosts[0]?.forwards.find((r) => r.project === project.id);
+  expect(rule).toMatchObject({
+    kind: "local",
+    bind: "loopback",
+    toHost: "127.0.0.1",
+    toPort: 3000,
+    port: 3000,
+  });
+  expect(f.shell.forwards!.isRunning("dev", rule!.id!)).toBe(true);
+  await service.getByRole("button", { name: "Stop" }).click();
+  await expect.element(service.getByText("Stopped", { exact: true })).toBeVisible();
+  await view.getByRole("button", { name: "Add forward" }).click();
+  expect(f.shell.getState().hostTools).toMatchObject({
+    host: "dev",
+    section: "Tunnels",
+    tunnelProject: project.id,
+  });
+  expect(scan).toHaveBeenCalledTimes(2);
+});
+
 it("scrolls Changes and Ports to their last rows in a short Inspector sheet", async () => {
   const f = await fixture();
   vi.mocked(f.client.status).mockResolvedValue({
@@ -703,33 +763,20 @@ it("scrolls Changes and Ports to their last rows in a short Inspector sheet", as
       state: "modified",
     })),
   });
-  const forwards = f.shell.forwards!;
-  const snapshot = forwards.getSnapshot();
-  vi.spyOn(forwards, "getSnapshot").mockReturnValue({
-    ...snapshot,
-    running: new Map(
-      Array.from({ length: 40 }, (_, i) => [
-        String(i),
-        {
-          host: "saved",
-          rule: String(i),
-          port: 41000 + i,
-          starting: false,
-          open: 0,
-          total: 0,
-          resets: 0,
-          ended: null,
-          transportConnected: true,
-          phase: "active" as const,
-          spaces: [],
-          failure: null,
-          service: { state: "notChecked" as const, at: null, cause: null },
-          running: null,
-          exposed: false,
-          applying: false,
-        },
-      ]),
-    ),
+  await f.shell.hosts.saveHost({
+    id: "saved",
+    label: "dev",
+    address: "dev.test",
+    forwards: Array.from({ length: 40 }, (_, i) => ({
+      id: "rule-" + i,
+      label: "Service " + i,
+      project: project.id,
+      kind: "local",
+      bind: "loopback",
+      port: 41000 + i,
+      toHost: "localhost",
+      toPort: 3000 + i,
+    })),
   });
   const view = await render(
     <Framed f={f} height={360} selectedProject={{ ...project, host: "saved" }} />,
