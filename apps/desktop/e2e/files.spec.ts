@@ -12,7 +12,7 @@ test.beforeEach(async ({ page }) => {
   await frame(page).addHost({ name: "db", address: "db.internal" });
   await frame(page).hostAction("db", "Files");
   const dest = pane(page, "Destination");
-  await expect(dest.getByText(/^(not connected|disconnected)$/i)).toBeVisible();
+  await expect(dest.getByText("connecting", { exact: true })).toBeVisible();
   await expect(dest.getByText("No listing is cached for this host.")).toBeVisible();
   await dest.getByRole("button", { name: "Connect to browse" }).click();
   await expect(row(page, "Destination", "app.log")).toBeVisible();
