@@ -435,12 +435,18 @@ export function SftpPage({
         </form>
       )}
       <Transfers transfers={transferRows} store={queue} />
-      {queuePrompt && <PromptDialog prompt={queuePrompt.prompt} onAnswer={queuePrompt.answer} />}
+      {queuePrompt && (
+        <PromptDialog
+          key={queuePrompt.instance}
+          prompt={queuePrompt.prompt}
+          onAnswer={queuePrompt.answer}
+        />
+      )}
       {[source, destination].map(
         (model) =>
           model.snapshot.prompt && (
             <PromptDialog
-              key={model === source ? "source" : "destination"}
+              key={model.snapshot.prompt.instance}
               prompt={model.snapshot.prompt.prompt}
               onAnswer={model.snapshot.prompt.answer}
             />

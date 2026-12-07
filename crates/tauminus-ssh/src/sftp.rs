@@ -369,6 +369,14 @@ fn sftp_protocol(error: &RawError) -> ConnectError {
 /// server's text; React shows it as text, and it is cut to 512 characters.
 pub(crate) fn server_error(error: RawError) -> SftpError {
     match error {
+        RawError::Status(status)
+            if matches!(
+                status.status_code,
+                StatusCode::NoConnection | StatusCode::ConnectionLost
+            ) =>
+        {
+            SftpError::Closed
+        }
         RawError::Status(status) => {
             let words: String = status.error_message.chars().take(512).collect();
             if words.trim().is_empty() {

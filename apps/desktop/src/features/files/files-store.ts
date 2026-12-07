@@ -24,6 +24,9 @@ export interface Side {
   readonly selected: ReadonlySet<string>;
 }
 
+type FilePrompt = PendingPrompt & { readonly instance: number };
+let promptInstance = 0;
+
 export interface FilesState {
   readonly status: "opening" | "open" | "failed" | "closed";
   readonly error: string | undefined;
@@ -35,7 +38,7 @@ export interface FilesState {
   readonly overwrite: boolean;
   /** Why files could not be queued, until the next copy or dismissal. */
   readonly notice: string | undefined;
-  readonly prompt: PendingPrompt | undefined;
+  readonly prompt: FilePrompt | undefined;
 }
 
 const EMPTY_SIDE: Side = {
@@ -401,8 +404,17 @@ export class FilesStore {
         },
       });
     } catch (error) {
-      if (version === this.#loadVersion[side])
+      if (version !== this.#loadVersion[side]) return;
+      if (
+        side === "remote" &&
+        error instanceof SessionCommandError &&
+        (error.code === "connect_failed" || error.code === "not_found")
+      ) {
+        this.close();
+        this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
+      } else {
         this.#setSide(side, { loading: false, error: messageOf(error) });
+      }
     }
   }
 
@@ -541,13 +553,14 @@ export class FilesStore {
     setTimeout(reload, wait);
   }
 
-  readonly #prompts: PendingPrompt[] = [];
+  readonly #prompts: FilePrompt[] = [];
 
   #ask(prompt: PromptKind, withdrawn?: AbortSignal): Promise<AnswerSpec> {
     if (this.#state.status === "closed" || withdrawn?.aborted) return Promise.resolve(CANCEL);
     return new Promise((resolve) => {
       const withdraw = () => pending.answer(CANCEL);
-      const pending: PendingPrompt = {
+      const pending: FilePrompt = {
+        instance: ++promptInstance,
         prompt,
         answer: (reply) => {
           const index = this.#prompts.indexOf(pending);

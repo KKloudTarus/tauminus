@@ -4,6 +4,7 @@
 import { expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
+import { SessionCommandError } from "@/ipc/sessions.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { SftpPage } from "./SftpPage.tsx";
 
@@ -420,5 +421,82 @@ it.each(["retry", "resume"] as const)(
         (await client.list(session, "/home/ops")).entries.some((e) => e.name === "Copy"),
       )
       .toBe(true);
+  },
+);
+
+it("clears a lost standalone browse session and reconnects from the same pane", async () => {
+  const client = fakeFiles(),
+    close = vi.spyOn(client, "close"),
+    open = vi.spyOn(client, "open");
+  const page = await render(
+    <SftpPage
+      client={client}
+      shell={shell}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const pane = page.getByRole("region", { name: "Destination", exact: true });
+  await pane.getByRole("button", { name: "Connect to browse" }).click();
+  await expect.element(pane.getByRole("grid")).toBeVisible();
+  vi.spyOn(client, "list").mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "The SFTP connection closed" }),
+  );
+  await pane.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(pane.getByRole("alert")).toHaveTextContent("The SFTP connection closed");
+  await expect.element(pane.getByRole("grid")).not.toBeInTheDocument();
+  await expect.element(pane.getByText("Not connected", { exact: true })).toBeVisible();
+  expect(close).toHaveBeenCalledOnce();
+  await pane.getByRole("button", { name: "Connect to browse" }).click();
+  await expect.element(pane.getByRole("grid")).toBeVisible();
+  expect(open).toHaveBeenCalledTimes(2);
+});
+
+it.each(["cancel", "withdraw"] as const)(
+  "clears the challenge form when the first queued prompt ends by %s",
+  async (action) => {
+    const client = fakeFiles();
+    const abort = new AbortController();
+    const answers: unknown[] = [];
+    vi.spyOn(client, "open").mockImplementation(async (_host, ask) => {
+      const show = (endpoint: string, echo: boolean, signal?: AbortSignal) =>
+        ask(
+          {
+            kind: "keyboardInteractive",
+            endpoint,
+            name: "MFA",
+            instructions: "",
+            fields: [{ text: "Code", echo }],
+          },
+          signal,
+        );
+      answers.push(
+        ...(await Promise.all([show("first", false, abort.signal), show("second", true)])),
+      );
+      throw Error("End fixture");
+    });
+    const page = await render(
+      <SftpPage
+        client={client}
+        shell={shell}
+        target="db"
+        hosts={hosts}
+        links={new Map()}
+        compact={false}
+      />,
+    );
+    await page.getByRole("button", { name: "Connect to browse" }).click();
+    await page.getByLabelText("Code", { exact: true }).fill("first-only");
+    if (action === "cancel")
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    else abort.abort();
+    await expect.element(page.getByLabelText("Code", { exact: true })).toHaveValue("");
+    await page.getByLabelText("Code", { exact: true }).fill("second-only");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect
+      .poll(() => answers)
+      .toEqual([{ kind: "cancel" }, { kind: "responses", values: ["second-only"] }]);
   },
 );
