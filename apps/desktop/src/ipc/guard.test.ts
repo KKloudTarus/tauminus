@@ -58,6 +58,7 @@ const offer: InstallOfferView = {
   account: "1000",
   path: "/home/a/.local/share/tauminus/guard/0.5.0/tauminus-guard",
   steps: [],
+  lookups: [],
   confirmRequired: true,
   digest: "cd".repeat(32),
   update: false,

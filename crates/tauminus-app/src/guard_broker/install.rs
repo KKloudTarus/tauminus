@@ -17,7 +17,12 @@
 //!
 //! 1. Nothing is written to the host until the consent record is stored. The
 //!    record names the host, the version, the SHA-256 of the bundled helper, the
-//!    account, the path and the steps shown.
+//!    account, the path and the steps shown. The steps shown are the ones the
+//!    install takes, built by [`steps`] from the words and the constants the
+//!    executor uses and the actions the file adapter says its staged write
+//!    runs: each with its transport (SFTP or SSH exec), its request or command
+//!    and path, and the case it runs in. They are in the offer's digest, so a
+//!    change to them voids a confirmation.
 //! 2. A background caller never writes: [`Install::new`] with
 //!    [`Origin::Background`] ends at once.
 //! 3. The file goes to `tauminus-guard.partial-<16 random hex>`, mode 0700 and
@@ -66,8 +71,8 @@ use super::ports::{
 };
 use crate::host_install::InstallGuard;
 use crate::ports::{
-    BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator, Located,
-    ProjectFs, ProjectStage, PublishTarget, QueueFence, Withheld,
+    BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator,
+    HostAction, Located, ProjectFs, ProjectStage, PublishTarget, QueueFence, Transport, Withheld,
 };
 
 /// The mode of the helper file.
@@ -85,6 +90,30 @@ const COMMAND: Duration = Duration::from_secs(15);
 const COMMAND_OUTPUT: usize = 1024;
 /// Versions listed in a guard folder, at most.
 const MAX_VERSIONS: usize = 64;
+/// The command that reads the host's system and machine.
+const UNAME: [&str; 2] = ["uname", "-sm"];
+/// The command that reads the account's user id.
+const ID: [&str; 2] = ["id", "-u"];
+/// How the steps shown name this install's partial file, whose 16 random hex
+/// digits are picked when it runs.
+const NEW_PARTIAL: &str = "<16 random hex>";
+/// How the steps shown name a partial file an earlier install left.
+const OLD_PARTIAL: &str = "<16 hex>";
+
+/// `<path> version`: asks a helper file what it is.
+const fn version_argv(path: &str) -> [&str; 2] {
+    [path, "version"]
+}
+
+/// `rm -f -- <path>`: removes a partial file an earlier install left.
+const fn sweep_argv(path: &str) -> [&str; 4] {
+    ["rm", "-f", "--", path]
+}
+
+/// The name of a partial file with these 16 hex digits.
+fn partial_name(digits: &str) -> String {
+    format!("{HELPER_FILE}.partial-{digits}")
+}
 
 /// Who asked for the install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,14 +619,20 @@ pub struct InstallOffer {
     pub size: u64,
     pub account: String,
     pub path: String,
-    pub steps: Vec<String>,
+    /// What the install does on the host, in the order it does it: every
+    /// request that changes the host and every command, with the case each
+    /// runs in.
+    pub steps: Vec<HostAction>,
+    /// The read-only lookups, before the offer and during the install, said
+    /// in summary.
+    pub lookups: Vec<HostAction>,
     /// The guard is on for the host: the install asks for its typed name. The
     /// name is not in the offer, so a caller has nothing to echo back; the
     /// backend compares what was typed with the host's own name.
     pub confirm_required: bool,
     /// SHA-256 of the offer's facts (host, version, bundled digest, size,
-    /// account, path, folders and the host's policy revision), which the
-    /// install recomputes and compares before it writes anything.
+    /// account, path, folders, the host's policy revision and the steps),
+    /// which the install recomputes and compares before it writes anything.
     pub digest: String,
     /// An older version is on the host: the action is **Update helper**.
     pub update: bool,
@@ -613,11 +648,12 @@ pub struct InstallRequest {
 }
 
 /// The digest of what an install would do on `plan.host` under policy
-/// `revision`. The random name of the partial file is not in it, so two reads
-/// of the same host give the same digest. O(folders).
+/// `revision`, taking `steps`. The random name of the partial file is not in
+/// it (the steps name it by [`NEW_PARTIAL`]), so two reads of the same host
+/// give the same digest. O(folders + length of the steps).
 #[must_use]
-pub fn offer_digest(plan: &Plan, revision: u64) -> String {
-    let mut text = String::from("tauminus-guard-install-offer-1");
+pub fn offer_digest(plan: &Plan, revision: u64, steps: &[HostAction]) -> String {
+    let mut text = String::from("tauminus-guard-install-offer-2");
     for part in [
         plan.host.as_str(),
         &plan.version,
@@ -634,6 +670,10 @@ pub fn offer_digest(plan: &Plan, revision: u64) -> String {
         text.push('\n');
         text.push_str(part);
     }
+    for step in steps {
+        text.push('\n');
+        text.push_str(&step.line());
+    }
     hex(&Sha256::digest(text.as_bytes()))
 }
 
@@ -646,7 +686,7 @@ pub enum HelperStatus {
     /// install is possible.
     Unavailable {
         why: Unavailable,
-        offer: Option<InstallOffer>,
+        offer: Option<Box<InstallOffer>>,
     },
 }
 
@@ -844,7 +884,7 @@ impl HelperInstaller {
         if link.family() == OsFamily::Windows {
             return Err(Unavailable::WindowsHost);
         }
-        let uname = Self::run(link.as_ref(), &["uname", "-sm"])
+        let uname = Self::run(link.as_ref(), &UNAME)
             .await
             .map_err(|_| Unavailable::NoLink)?;
         let text = String::from_utf8_lossy(&uname.stdout).into_owned();
@@ -860,7 +900,7 @@ impl HelperInstaller {
             .await
             .filter(|bundled| bundled.version() == self.version)
             .ok_or(Unavailable::NoBundledHelper)?;
-        let id = Self::run(link.as_ref(), &["id", "-u"])
+        let id = Self::run(link.as_ref(), &ID)
             .await
             .map_err(|_| Unavailable::NoLink)?;
         let account = String::from_utf8_lossy(&id.stdout).trim().to_owned();
@@ -901,7 +941,7 @@ impl HelperInstaller {
             at_path = format!("{at_path}/{part}");
             chain.push(at_path.clone());
         }
-        let partial = format!("{version}/{HELPER_FILE}.partial-{}", random_hex());
+        let partial = format!("{version}/{}", partial_name(&random_hex()));
         let size = bundled.bytes().len() as u64;
         Ok(Seen {
             target,
@@ -943,7 +983,7 @@ impl HelperInstaller {
                 HelperStatus::Unavailable { why, offer: None }
             }
             Err((why, update)) => HelperStatus::Unavailable {
-                offer: self.offer(&seen, update).await,
+                offer: self.offer(&seen, update).await.map(Box::new),
                 why,
             },
         }
@@ -1059,6 +1099,7 @@ impl HelperInstaller {
             .read(&HostRef::Saved(plan.host.clone()))
             .await
             .ok()?;
+        let steps = steps(seen);
         Some(InstallOffer {
             host: plan.host.clone(),
             version: plan.version.clone(),
@@ -1066,9 +1107,10 @@ impl HelperInstaller {
             size: plan.size,
             account: plan.account.clone(),
             path: plan.path.clone(),
-            steps: steps(plan),
             confirm_required: read.confirm_name.is_some(),
-            digest: offer_digest(plan, read.revision),
+            digest: offer_digest(plan, read.revision, &steps),
+            steps,
+            lookups: lookups(plan),
             update,
         })
     }
@@ -1085,7 +1127,10 @@ impl HelperInstaller {
             return InstallOutcome::Rejected(Rejected::Unavailable(Unavailable::NoPolicy));
         };
         let plan = seen.plan.clone();
-        if request.digest != offer_digest(&plan, read.revision) {
+        // What this install will do, as the offer showed it: the digest holds
+        // it, and the consent record keeps it.
+        let shown = steps(&seen);
+        if request.digest != offer_digest(&plan, read.revision, &shown) {
             return InstallOutcome::Rejected(Rejected::Differs);
         }
         if let Some(name) = &read.confirm_name
@@ -1143,7 +1188,7 @@ impl HelperInstaller {
             }
             let event = match step {
                 Step::Done(outcome) => break outcome,
-                Step::Consent => Event::Consented(self.consent(&plan, &mut record).await),
+                Step::Consent => Event::Consented(self.consent(&plan, &shown, &mut record).await),
                 Step::Folder(folder) => self.folder(&seen, &folder).await,
                 Step::Sweep => {
                     self.sweep(&seen, &confirmed).await;
@@ -1238,8 +1283,13 @@ impl HelperInstaller {
         outcome
     }
 
-    async fn consent(&self, plan: &Plan, record: &mut Option<String>) -> bool {
-        let steps = steps(plan);
+    async fn consent(
+        &self,
+        plan: &Plan,
+        shown: &[HostAction],
+        record: &mut Option<String>,
+    ) -> bool {
+        let steps: Vec<String> = shown.iter().map(HostAction::line).collect();
         let id = random_hex();
         let consent = ConsentRecord {
             id: id.clone(),
@@ -1371,7 +1421,7 @@ impl HelperInstaller {
             return;
         };
         let now = self.clock.unix_ms() / 1000;
-        let prefix = format!("{HELPER_FILE}.partial-");
+        let prefix = partial_name("");
         for entry in entries.into_iter().take(SWEEP_LOOK) {
             if !entry.name.starts_with(&prefix) || entry.name.contains('/') {
                 continue;
@@ -1394,7 +1444,7 @@ impl HelperInstaller {
                 if self.still_confirmed(confirmed).await.is_err() {
                     return;
                 }
-                let _ = Self::run_fenced(seen, &["rm", "-f", "--", &path]).await;
+                let _ = Self::run_fenced(seen, &sweep_argv(&path)).await;
             }
         }
     }
@@ -1417,9 +1467,9 @@ impl HelperInstaller {
     /// final run of the published helper writes nothing and does not.
     async fn verdict(&self, seen: &Seen, path: &str, fenced: bool) -> ExecVerdict {
         let ran = if fenced {
-            Self::run_fenced(seen, &[path, "version"]).await
+            Self::run_fenced(seen, &version_argv(path)).await
         } else {
-            Self::run(seen.link.as_ref(), &[path, "version"]).await
+            Self::run(seen.link.as_ref(), &version_argv(path)).await
         };
         match ran {
             Ok(output) if !output.truncated => {
@@ -1490,20 +1540,112 @@ fn noexec_mark(plan: &Plan) -> Unsupported {
     }
 }
 
-/// The steps the dialog lists and the record keeps. O(folders).
-fn steps(plan: &Plan) -> Vec<String> {
-    let mut steps: Vec<String> = plan
+/// What the install does on the host, in the order it does it, as the dialog
+/// lists it and the record keeps it: every request that changes the host and
+/// every command, from the same words and constants the steps run, with the
+/// staged write as the file adapter says it runs. The partial file is named by
+/// [`NEW_PARTIAL`]. O(folders + length of the paths).
+fn steps(seen: &Seen) -> Vec<HostAction> {
+    let plan = &seen.plan;
+    let version_dir = plan.folders.last().unwrap_or(&plan.home);
+    let partial = format!("{version_dir}/{}", partial_name(NEW_PARTIAL));
+    let old = format!("{version_dir}/{}", partial_name(OLD_PARTIAL));
+    let path = &plan.path;
+    let mut steps: Vec<HostAction> = plan
         .folders
         .iter()
-        .map(|folder| format!("mkdir {folder} (when missing)"))
+        .map(|folder| {
+            HostAction::new(
+                Transport::Sftp,
+                format!("mkdir {folder}, mode {DIR_MODE:04o}"),
+            )
+            .when("only if it is missing")
+        })
         .collect();
-    steps.push(format!(
-        "put {} {} sha256:{}",
-        plan.partial, plan.size, plan.sha256
-    ));
-    steps.push(format!("rename {} {}", plan.partial, plan.path));
-    steps.push(format!("{} version", plan.path));
+    steps.push(
+        HostAction::new(Transport::Exec, sweep_argv(&old).join(" ")).when(format!(
+            "for each such file an earlier install left, at least {} minutes old, a regular \
+             file of the account, never a link",
+            PARTIAL_AGE_SECS / 60
+        )),
+    );
+    steps.extend(
+        seen.fs
+            .staged_write_actions(&partial, plan.size, Some(FILE_MODE)),
+    );
+    steps.extend([
+        HostAction::new(
+            Transport::Sftp,
+            format!("chmod {FILE_MODE:04o} {partial}, through its open handle"),
+        ),
+        HostAction::new(Transport::Sftp, format!("close {partial}")),
+        HostAction::new(
+            Transport::Sftp,
+            format!(
+                "read {partial} back and compare its SHA-256 with sha256:{}",
+                plan.sha256
+            ),
+        ),
+        HostAction::new(Transport::Exec, version_argv(&partial).join(" ")),
+        HostAction::new(Transport::Sftp, format!("rename {partial} {path}"))
+            .when(format!("when nothing is at {path}")),
+        HostAction::new(
+            Transport::Sftp,
+            format!("posix-rename@openssh.com {partial} {path}"),
+        )
+        .when(format!(
+            "only to replace a file at {path} of the account, with no group or other write \
+             bit, that failed its check"
+        )),
+        HostAction::new(Transport::Exec, version_argv(path).join(" ")),
+        HostAction::new(Transport::Sftp, format!("remove {partial}")).when(
+            "only if the install stops after the file was created and the file is still there",
+        ),
+    ]);
     steps
+}
+
+/// The read-only lookups, in summary: what the offer and the install read
+/// from the host and the locator runs, none of which changes it. O(folders).
+fn lookups(plan: &Plan) -> Vec<HostAction> {
+    let version_dir = plan.folders.last().unwrap_or(&plan.home);
+    let guard = plan
+        .folders
+        .get(HELPER_FOLDER.split('/').count() - 1)
+        .unwrap_or(&plan.home);
+    let partial = format!("{version_dir}/{}", partial_name(NEW_PARTIAL));
+    let path = &plan.path;
+    let again = "before this dialog, and again when the install starts";
+    vec![
+        HostAction::new(Transport::Exec, UNAME.join(" ")).when(again),
+        HostAction::new(Transport::Exec, ID.join(" ")).when(again),
+        HostAction::new(
+            Transport::Sftp,
+            "realpath . and realpath of the home folder",
+        )
+        .when(again),
+        HostAction::new(
+            Transport::Sftp,
+            format!(
+                "lstat {} and each folder down to {version_dir}, and {path}",
+                plan.home
+            ),
+        ),
+        HostAction::new(
+            Transport::Sftp,
+            format!(
+                "list {guard} for older versions, and {version_dir} for earlier partial files, \
+                 each looked at with lstat"
+            ),
+        ),
+        HostAction::new(
+            Transport::Sftp,
+            format!("stat {partial} while it is written, and lstat {path} before the rename"),
+        ),
+        HostAction::new(Transport::Exec, version_argv(path).join(" ")).when(format!(
+            "before this dialog, only when a file of the account is at {path}"
+        )),
+    ]
 }
 
 fn map_open(error: &FsError) -> Unavailable {

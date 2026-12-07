@@ -11,6 +11,7 @@ import {
   CHECK_FAILED_REASON,
   FakeGuard,
   NOEXEC_REASON,
+  OS_LOOKUP,
   SHA256,
   UNCHECKED_REASON,
   VERSION,
@@ -49,7 +50,6 @@ describe("GuardHelperSection", () => {
     await expect.element(facts.nth(3)).toMatchTextContent(VERSION);
     await expect.element(facts.nth(4)).toMatchTextContent(helperSize(2_000_000));
     await expect.element(facts.nth(5)).toMatchTextContent(SHA256);
-    await expect.element(dialog.getByLabelText("Steps")).toMatchTextContent(`rename `);
     expect(dialog.getByRole("textbox").elements()).toHaveLength(0);
     expect(guard.written).toEqual([]);
     await dialog.getByRole("button", { name: "Install helper" }).click();
@@ -60,6 +60,48 @@ describe("GuardHelperSection", () => {
     await expect.element(dialog).not.toBeInTheDocument();
     await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed at ${PATH}.`);
     expect(part.getByRole("button").elements()).toHaveLength(0);
+  });
+
+  it("lists the backend's steps in order with their transport and their case", async () => {
+    const guard = new FakeGuard();
+    const state = await helper(guard);
+    const steps = state.state === "unavailable" ? (state.offer?.steps ?? []) : [];
+    expect(steps.length).toBeGreaterThan(0);
+    const { view, part } = await section(guard);
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
+    const list = dialog.getByRole("list", { name: "Steps" });
+    const items = list.getByRole("listitem");
+    await expect.element(items.nth(steps.length - 1)).toBeInTheDocument();
+    expect(items.elements()).toHaveLength(steps.length);
+    // Each item is the offer's step at the same place: its transport, its
+    // action and, for a step that runs only in some case, that case.
+    for (const [index, step] of steps.entries()) {
+      const text = items.nth(index).element().textContent ?? "";
+      expect(text).toBe(
+        `${step.transport === "sftp" ? "SFTP" : "SSH exec"} ${step.action}${step.when ?? ""}`,
+      );
+    }
+    const texts = items.elements().map((item) => item.textContent ?? "");
+    const partial = `${PATH}.partial-<16 random hex>`;
+    // The SSH exec lines: the conditional removal of an earlier partial, the
+    // adapter's system lookup, the run of the partial before the rename and
+    // the run of the published file after it.
+    const rm = texts.findIndex((text) => text.startsWith("SSH exec rm -f -- "));
+    expect(texts[rm]).toContain("an earlier install left");
+    const lookup = texts.indexOf(`SSH exec ${OS_LOOKUP}`);
+    const create = texts.findIndex((text) => text.startsWith("SFTP create "));
+    const first = texts.indexOf(`SSH exec ${partial} version`);
+    const rename = texts.findIndex((text) => text.startsWith(`SFTP rename ${partial} ${PATH}`));
+    const last = texts.indexOf(`SSH exec ${PATH} version`);
+    expect([rm, lookup, create, first, rename, last].every((at) => at >= 0)).toBe(true);
+    expect(rm < lookup && lookup < create && create < first).toBe(true);
+    expect(first < rename && rename < last).toBe(true);
+    // The read-only lookups are listed apart, and said to be a summary.
+    await expect.element(dialog).toMatchTextContent("These lookups change nothing");
+    const lookups = dialog.getByRole("list", { name: "Read-only lookups" }).getByRole("listitem");
+    await expect.element(lookups.nth(0)).toMatchTextContent("SSH exec uname -sm");
+    await expect.element(dialog).not.toMatchTextContent("No shell command");
   });
 
   it("asks for the typed host name when the offer needs it and sends it", async () => {
@@ -184,6 +226,7 @@ describe("helperAction", () => {
     account: "1000",
     path: PATH,
     steps: [],
+    lookups: [],
     confirmRequired: false,
     digest: "d",
     update: false,

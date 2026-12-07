@@ -2540,6 +2540,64 @@ pub struct PublishTarget {
     pub mode: Option<u32>,
 }
 
+/// How an action reaches a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Transport {
+    /// A request on the SFTP channel.
+    Sftp,
+    /// A command on an SSH exec channel, which the account's login shell reads.
+    Exec,
+}
+
+impl Transport {
+    /// How the action is named to a person and in a record.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sftp => "SFTP",
+            Self::Exec => "SSH exec",
+        }
+    }
+}
+
+/// One action on a host, said before it runs: how it gets there, the request
+/// or the command with its path, and when it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostAction {
+    pub transport: Transport,
+    /// The request or the command, with its path.
+    pub action: String,
+    /// The case it runs in, in words; `None` when it always runs.
+    pub when: Option<String>,
+}
+
+impl HostAction {
+    #[must_use]
+    pub fn new(transport: Transport, action: impl Into<String>) -> Self {
+        Self {
+            transport,
+            action: action.into(),
+            when: None,
+        }
+    }
+
+    /// The same action, run only in the case `when` says.
+    #[must_use]
+    pub fn when(mut self, when: impl Into<String>) -> Self {
+        self.when = Some(when.into());
+        self
+    }
+
+    /// One line: the transport, the action and the case. O(length).
+    #[must_use]
+    pub fn line(&self) -> String {
+        match &self.when {
+            Some(when) => format!("{}: {} ({when})", self.transport.label(), self.action),
+            None => format!("{}: {}", self.transport.label(), self.action),
+        }
+    }
+}
+
 /// Unified host filesystem port implemented by the local filesystem adapter
 /// (`tauminus-pty`) and the SFTP adapter (`tauminus-ssh`).
 ///
@@ -2580,6 +2638,17 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// Checks write permission on an existing file by opening it for write
     /// without truncation and closing it (ADR 0041 step 2).
     fn probe_writable<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    /// What a [`ProjectFs::write_staged`] of `size` bytes to `staged_path`
+    /// with `mode` does on the host, in order: every request and command up to
+    /// the last byte written, for a caller that shows it before asking.
+    /// `staged_path` may hold a placeholder for a name not picked yet: it is
+    /// only formatted. Runs nothing.
+    fn staged_write_actions(
+        &self,
+        staged_path: &str,
+        size: u64,
+        mode: Option<u32>,
+    ) -> Vec<HostAction>;
     /// Exclusively creates a private stage, writes and flushes its contents,
     /// applies the requested permissions, and returns the owned stage.
     fn write_staged<'a>(

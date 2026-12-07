@@ -918,7 +918,7 @@ another way, the code's way is recorded here.
 
 - The install is one request, not a plan and a claim. The view sends the digest
   of the offer it showed (host, version, bundled SHA-256, size, account, path,
-  folders and policy revision) and, on a guarded host, the typed host name. The
+  folders, policy revision and the step list below) and, on a guarded host, the typed host name. The
   offer says that a name is wanted and does not carry it. The backend reads the
   host again, recomputes the digest and installs only if it is the same, or
   answers with a rejection and nothing written. Two installs of one host never
@@ -950,8 +950,22 @@ another way, the code's way is recorded here.
   bit, the rule `HelperLocator` applies, and the install is refused otherwise.
 - After the consent and before the upload, the install removes the
   `tauminus-guard.partial-*` files in the version folder that are over an hour
-  old, regular files of the account only, each looked at with `lstat` first. A
-  partial that could not be removed is named in the result, with its path.
+  old, regular files of the account only, each looked at with `lstat` first.
+  The removal is `rm -f -- <path>` over SSH exec. A partial that could not be
+  removed is named in the result, with its path.
+- The install is SFTP requests and SSH exec commands, and the step list says
+  which is which. It replaces the base text above ("SFTP steps and no shell
+  argv"). The backend builds the list from the constants and paths the
+  installer runs: each step has its transport, its action with the path, and
+  the case it runs in when it does not always run. SSH exec carries the sweep's
+  `rm`, the `version` run of the partial and of the published file, and the
+  SFTP adapter's `uname -s` lookup before its first new file. On a macOS host,
+  or for a mode with group or other bits, the adapter also runs a `python3`
+  ACL check of the folder and of the new file over SSH exec. The offer also
+  carries the read-only lookups (`uname -sm`, `id -u`, `realpath`, `lstat`,
+  folder lists and the probe's `<path> version`), which the dialog lists as a
+  summary. The step lines go into the offer digest and the record's `steps` and
+  `steps_digest`, so a changed list rejects an install confirmed on the old one.
 - `<device>` in the socket name is the first 16 hex digits of the SHA-256 of an
   id this desktop makes at first use and keeps in `state.db` (`guard.device`).
   The sync device id has no accessor in the code.

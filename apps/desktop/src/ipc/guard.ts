@@ -12,6 +12,7 @@ import {
   type GuardHelperStatusView,
   type GuardInstallResultView,
   type GuardReplyView,
+  type HostActionView,
   type InstallOfferView,
   type InstallRequestView,
 } from "./bindings.ts";
@@ -24,6 +25,7 @@ export type {
   GuardHelperStatusView,
   GuardInstallResultView,
   GuardReplyView,
+  HostActionView,
   InstallOfferView,
   InstallRequestView,
 };

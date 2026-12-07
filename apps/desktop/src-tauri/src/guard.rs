@@ -26,7 +26,7 @@ use tauminus_app::guard_broker::{
     HelperSource, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, MAX_HELPER_BYTES,
     Origin, PolicyError, PolicySource, ReplyError, Snapshot, Target, Why,
 };
-use tauminus_app::ports::BoxFuture;
+use tauminus_app::ports::{BoxFuture, HostAction, Transport};
 use tauminus_app::state::StateStore;
 use tauminus_domain::agent_journal::HELPER_VERSION;
 use tauminus_domain::{HostId, HostsError};
@@ -266,6 +266,39 @@ impl From<Action> for GuardActionView {
     }
 }
 
+/// How an install step reaches the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TransportView {
+    /// A request on the SFTP channel.
+    Sftp,
+    /// A command on an SSH exec channel, which the account's login shell reads.
+    Exec,
+}
+
+/// One action of an install on the host: how it gets there, the request or the
+/// command with its path, and the case it runs in (`null`: it always runs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostActionView {
+    transport: TransportView,
+    action: String,
+    when: Option<String>,
+}
+
+impl From<HostAction> for HostActionView {
+    fn from(step: HostAction) -> Self {
+        Self {
+            transport: match step.transport {
+                Transport::Sftp => TransportView::Sftp,
+                Transport::Exec => TransportView::Exec,
+            },
+            action: step.action,
+            when: step.when,
+        }
+    }
+}
+
 /// What the dialog of **Install helper** shows and confirms.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -275,13 +308,17 @@ pub(crate) struct InstallOfferView {
     size: u32,
     account: String,
     path: String,
-    steps: Vec<String>,
+    /// What the install does on the host, in the order it does it, as the
+    /// backend builds it from the steps it runs.
+    steps: Vec<HostActionView>,
+    /// The read-only lookups, in summary.
+    lookups: Vec<HostActionView>,
     /// The guard is on for the host: the install asks for its typed name. The
     /// name is not here, so a caller has nothing to echo: the backend compares
     /// what was typed with the host's own name.
     confirm_required: bool,
     /// The digest of this offer (host, version, bundled digest, size, account,
-    /// path, folders and the host's policy revision). The install must carry it
+    /// path, folders, the host's policy revision and the steps). The install must carry it
     /// back and the backend recomputes it, so an install is bound to the offer
     /// the user was shown.
     digest: String,
@@ -301,7 +338,12 @@ impl From<InstallOffer> for InstallOfferView {
             size: u32::try_from(offer.size).unwrap_or(u32::MAX),
             account: offer.account,
             path: offer.path,
-            steps: offer.steps,
+            steps: offer.steps.into_iter().map(HostActionView::from).collect(),
+            lookups: offer
+                .lookups
+                .into_iter()
+                .map(HostActionView::from)
+                .collect(),
             confirm_required: offer.confirm_required,
             digest: offer.digest,
             update: offer.update,
@@ -380,7 +422,7 @@ fn helper_view(status: HelperStatus) -> HelperStateView {
             code: why.code().to_owned(),
             reason: why.message(),
             action: why.action().map(Into::into),
-            offer: offer.map(Into::into),
+            offer: offer.map(|offer| (*offer).into()),
         },
     }
 }

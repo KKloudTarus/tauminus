@@ -22,8 +22,8 @@ use crate::guard_broker::ports::{
 use crate::host_install::{GuardRead, InstallGuard};
 use crate::ports::{
     BoxFuture, Clock, EntryKind, ExecError, ExecOutput, ExecRequest, FsError, FsStat,
-    HelperLocator, HostExec, Located, ProjectFs, ProjectReadHandle, ProjectStage, PublishTarget,
-    QueueFence, RemoteEntry, Withheld,
+    HelperLocator, HostAction, HostExec, Located, ProjectFs, ProjectReadHandle, ProjectStage,
+    PublishTarget, QueueFence, RemoteEntry, Transport, Withheld,
 };
 
 pub(super) const HOME: &str = "/home/a";
@@ -486,6 +486,7 @@ impl ProjectFs for FakeFs {
         path: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn ProjectReadHandle>, FsError>> {
         Box::pin(async move {
+            self.log_only(&format!("read {path}"));
             let state = self.state();
             let Some(Node::File { bytes, .. }) = state.nodes.get(path) else {
                 return Err(FsError::NotFound(path.to_owned()));
@@ -505,6 +506,30 @@ impl ProjectFs for FakeFs {
         Box::pin(async { Err(FsError::Unsupported("probe".into())) })
     }
 
+    /// A check of the folder over exec, as the SFTP adapter's privacy check
+    /// is, then the create and the write.
+    fn staged_write_actions(
+        &self,
+        staged_path: &str,
+        size: u64,
+        _mode: Option<u32>,
+    ) -> Vec<HostAction> {
+        let folder = staged_path
+            .rsplit_once('/')
+            .map_or("", |(folder, _)| folder);
+        vec![
+            HostAction::new(Transport::Exec, format!("check {folder}")),
+            HostAction::new(
+                Transport::Sftp,
+                format!("create {staged_path}, exclusive, mode 0600"),
+            ),
+            HostAction::new(
+                Transport::Sftp,
+                format!("write {size} bytes to {staged_path}"),
+            ),
+        ]
+    }
+
     fn write_staged<'a>(
         &'a self,
         staged_path: &'a str,
@@ -512,6 +537,10 @@ impl ProjectFs for FakeFs {
         mode: Option<u32>,
     ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         Box::pin(async move {
+            let folder = staged_path
+                .rsplit_once('/')
+                .map_or("", |(folder, _)| folder);
+            self.log_only(&format!("exec check {folder}"));
             if self.node(staged_path).is_some() {
                 return Err(FsError::AlreadyExists(staged_path.to_owned()));
             }
@@ -764,6 +793,7 @@ impl HostExec for Commands {
                     Ok(out(0, &format!("{uid}\n"), ""))
                 }
                 ["rm", "-f", "--", path] => {
+                    self.fs.log_only(&format!("exec rm -f -- {path}"));
                     if self.fs.state().nodes.remove(path).is_some() {
                         self.fs.note(format!("sweep {path}"));
                     }

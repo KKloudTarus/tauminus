@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rand::{TryRng as _, rngs::SysRng};
 use russh_sftp::protocol::{OpenFlags, Packet};
 use tauminus_app::ports::{
-    Admission, BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
-    PublishTarget, QueueFence, RemoteEntry, SftpError, submit,
+    Admission, BoxFuture, EntryKind, FsError, FsStat, HostAction, ProjectFs, ProjectReadHandle,
+    ProjectStage, PublishTarget, QueueFence, RemoteEntry, SftpError, Transport, submit,
 };
 use tauminus_domain::{HostPath, OsFamily, family_of_login_dir, from_sftp_path, remote_join};
 
@@ -1491,6 +1491,30 @@ impl ProjectFs for SftpProjectFs {
                 .close()
                 .await
         })
+    }
+
+    fn staged_write_actions(
+        &self,
+        staged_path: &str,
+        size: u64,
+        mode: Option<u32>,
+    ) -> Vec<HostAction> {
+        // As `new_stage` and `write_chunks` run: the privacy checks before the
+        // create, the exclusive create, the checks of the open file, the bytes.
+        let (before, after) = self
+            .stage_privacy
+            .disclosed(staged_path, mode, CLEANUP_TOKEN_LEN);
+        let mut actions = before;
+        actions.push(HostAction::new(
+            Transport::Sftp,
+            format!("create {staged_path}, exclusive, mode {PRIVATE_STAGE_MODE:04o}"),
+        ));
+        actions.extend(after);
+        actions.push(HostAction::new(
+            Transport::Sftp,
+            format!("write {size} bytes to {staged_path}"),
+        ));
+        actions
     }
 
     fn write_staged<'a>(

@@ -14,6 +14,7 @@ import {
   type GuardClient,
   type GuardHelperStatusView,
   type GuardInstallResultView,
+  type HostActionView,
   type InstallOfferView,
   installRequest,
 } from "@/ipc/index.ts";
@@ -79,7 +80,8 @@ type View =
 
 /**
  * The install of the guard helper on one host. It reads the host, shows the
- * offer (host, account, path, version, size, SHA-256 and the steps) and runs
+ * offer (host, account, path, version, size, SHA-256, the backend's steps in
+ * order with their transport, and the read-only lookups) and runs
  * the install after one click, with the host name typed when the offer asks
  * for it. After the run it reads the host again: the helper shows as
  * installed, or the dialog offers Review again with the new offer.
@@ -263,6 +265,39 @@ export function GuardHelperDialog({
   );
 }
 
+/** How a transport is named in the dialog. */
+export function transportText(transport: HostActionView["transport"]): string {
+  return transport === "sftp" ? "SFTP" : "SSH exec";
+}
+
+/** A list of actions on the host, each with its transport and its case. */
+function Actions({
+  label,
+  ordered = false,
+  actions,
+}: {
+  label: string;
+  ordered?: boolean;
+  actions: HostActionView[];
+}) {
+  const items = actions.map((step) => (
+    <li key={`${step.transport} ${step.action} ${step.when ?? ""}`}>
+      <span className="tm-guard-transport">{transportText(step.transport)}</span>{" "}
+      <code className="tm-guard-mono">{step.action}</code>
+      {step.when === null ? null : <span className="tm-guard-when">{step.when}</span>}
+    </li>
+  ));
+  return ordered ? (
+    <ol aria-label={label} className="tm-guard-steps">
+      {items}
+    </ol>
+  ) : (
+    <ul aria-label={label} className="tm-guard-steps tm-guard-lookups">
+      {items}
+    </ul>
+  );
+}
+
 function Review({
   offer,
   reason,
@@ -293,10 +328,12 @@ function Review({
         <dt>SHA-256</dt>
         <dd className="tm-guard-mono">{offer.sha256}</dd>
       </dl>
-      <p className="mt-3">These steps run over SFTP in this order. No shell command runs.</p>
-      <pre aria-label="Steps" className="tm-guard-steps">
-        {offer.steps.join("\n")}
-      </pre>
+      <p className="mt-3">The install takes these steps on the host, in this order.</p>
+      <Actions label="Steps" ordered actions={offer.steps} />
+      <p className="mt-3">
+        It also reads the host. These lookups change nothing and are summarized here.
+      </p>
+      <Actions label="Read-only lookups" actions={offer.lookups} />
       <p className="mt-3">
         Nothing is written to the host until you confirm. The upload is read back and checked
         against this SHA-256 before it is used.

@@ -1947,6 +1947,16 @@ export type HitView = {
 	end: number,
 };
 
+/**
+ *  One action of an install on the host: how it gets there, the request or the
+ *  command with its path, and the case it runs in (`null`: it always runs).
+ */
+export type HostActionView = {
+	transport: TransportView,
+	action: string,
+	when: string | null,
+};
+
 export type HostDependenciesView = {
 	rows: HostDependencyView[],
 };
@@ -2204,7 +2214,13 @@ export type InstallOfferView = {
 	size: number,
 	account: string,
 	path: string,
-	steps: string[],
+	/**
+	 *  What the install does on the host, in the order it does it, as the
+	 *  backend builds it from the steps it runs.
+	 */
+	steps: HostActionView[],
+	/**  The read-only lookups, in summary. */
+	lookups: HostActionView[],
 	/**
 	 *  The guard is on for the host: the install asks for its typed name. The
 	 *  name is not here, so a caller has nothing to echo: the backend compares
@@ -2213,7 +2229,7 @@ export type InstallOfferView = {
 	confirmRequired: boolean,
 	/**
 	 *  The digest of this offer (host, version, bundled digest, size, account,
-	 *  path, folders and the host's policy revision). The install must carry it
+	 *  path, folders, the host's policy revision and the steps). The install must carry it
 	 *  back and the backend recomputes it, so an install is bound to the offer
 	 *  the user was shown.
 	 */
@@ -3499,6 +3515,13 @@ export type TransferView = {
 };
 
 export type TransportSpec = "ssh" | "plainSsh" | "telnet" | "mosh";
+
+/**  How an install step reaches the host. */
+export type TransportView = 
+/**  A request on the SFTP channel. */
+"sftp" | 
+/**  A command on an SSH exec channel, which the account's login shell reads. */
+"exec";
 
 /**  A branch of the sidebar tree. A host with no id is This computer. */
 export type TreeNodeSpec = { kind: "host"; id: string | null } | { kind: "project"; id: string };

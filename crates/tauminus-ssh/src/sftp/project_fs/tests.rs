@@ -3298,3 +3298,117 @@ async fn permissions_cannot_be_applied_after_the_writer_was_closed() {
     stage.discard().await.unwrap();
     assert!(fs.lstat("/project/staged").await.is_err());
 }
+
+/// Answers a stage's privacy check as a host of `os` with no ACL, and keeps
+/// each command it was sent.
+struct Recording {
+    os: &'static str,
+    ran: std::sync::Mutex<Vec<String>>,
+}
+
+impl StageExec for Recording {
+    fn exec<'a>(&'a self, command: &'a str) -> BoxFuture<'a, Result<ExecCapture, String>> {
+        Box::pin(async move {
+            self.ran.lock().unwrap().push(command.to_owned());
+            Ok(if command == REMOTE_OS_COMMAND {
+                os_capture(self.os)
+            } else {
+                acl_capture("OK_ABSENT")
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_staged_write_runs_the_commands_it_says_it_runs_and_no_other() {
+    use super::stage_privacy::ACL_SCRIPT;
+    let path = "/project/stage-file";
+    for os in ["Linux", "Darwin"] {
+        let peer = acl_peer();
+        let creates = Arc::clone(&peer.creates);
+        let writes = Arc::clone(&peer.writes);
+        let nonce_writes = Arc::clone(&peer.nonce_writes);
+        let nonce_expected = Arc::clone(&peer.nonce_expected);
+        let recording = Arc::new(Recording {
+            os,
+            ran: std::sync::Mutex::default(),
+        });
+        let fs = Arc::new(
+            SftpProjectFs::open(
+                connect_sftp(peer).await,
+                false,
+                Some(Arc::new(PeerExec {
+                    exec: Arc::clone(&recording) as Arc<dyn StageExec>,
+                    nonce_expected,
+                })),
+            )
+            .await,
+        );
+        let bound = fs.clone().bind_root("/project").await.unwrap();
+        let shown = bound.staged_write_actions(path, 5, Some(0o700));
+        let stage = bound
+            .write_staged(path, b"bytes", Some(0o700))
+            .await
+            .unwrap();
+        stage.discard().await.unwrap();
+        // A command as the list spells it: the script and the hex arguments
+        // named, the path's before its folder's, which is a prefix of it.
+        let spelled = |command: &str| {
+            let mut command = command
+                .replace(&hex(ACL_SCRIPT.as_bytes()), "<stage_acl.py as hex>")
+                .replace(&hex(path.as_bytes()), &format!("<{path} as hex>"))
+                .replace(&hex(b"/project"), "</project as hex>");
+            if command.contains(" stage ") {
+                let (head, _nonce) = command.rsplit_once(' ').unwrap();
+                command = format!("{head} <the random bytes as hex>");
+            }
+            command
+        };
+        let ran: Vec<String> = recording
+            .ran
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|command| spelled(command))
+            .collect();
+        // Each command that ran is the next SSH exec step of the list; a step
+        // passed over is one shown with its case, and the case is macOS.
+        let mut next = ran.iter().peekable();
+        for step in shown
+            .iter()
+            .filter(|step| step.transport == Transport::Exec)
+        {
+            if next.peek() == Some(&&step.action) {
+                next.next();
+            } else {
+                assert_eq!(os, "Linux", "{} did not run", step.action);
+                assert_eq!(step.when.as_deref(), Some("only on a macOS host"));
+            }
+        }
+        assert_eq!(next.next(), None, "{os}: a command the list does not show");
+        // SFTP: one exclusive create, one write of the bytes, and on macOS the
+        // check token's write the list shows for it.
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        let token = shown
+            .iter()
+            .filter(|step| {
+                step.transport == Transport::Sftp
+                    && step.action.ends_with("random bytes to /project/stage-file")
+            })
+            .count();
+        assert_eq!(token, 1);
+        assert_eq!(
+            nonce_writes.load(Ordering::SeqCst),
+            usize::from(os == "Darwin")
+        );
+        assert_eq!(
+            shown.first().map(|step| step.action.as_str()),
+            Some(REMOTE_OS_COMMAND),
+            "the system lookup comes first"
+        );
+        // Asked again, the session knows the system: its lookup is not shown.
+        let again = bound.staged_write_actions(path, 5, Some(0o700));
+        assert!(again.iter().all(|step| step.action != REMOTE_OS_COMMAND));
+    }
+}

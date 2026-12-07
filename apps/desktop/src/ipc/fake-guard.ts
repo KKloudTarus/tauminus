@@ -35,6 +35,14 @@ export const MAX_HELD = 16;
 export const VERSION = "0.5.0";
 export const SHA256 = "ab".repeat(32);
 const HOME = "/home/dev";
+/** An install step over SFTP, as the backend names it. */
+const sftp = (action: string, when: string | null = null) =>
+  ({ transport: "sftp", action, when }) as const;
+/** An install step over SSH exec, as the backend names it. */
+const exec = (action: string, when: string | null = null) =>
+  ({ transport: "exec", action, when }) as const;
+/** The system lookup the SFTP adapter runs before its first new file. */
+export const OS_LOOKUP = `sh -c 'printf "%s\\n" "__TAUMINUS_OS_BEGIN__"; PATH=/usr/bin:/bin uname -s; rc=$?; printf "%s\\n" "__TAUMINUS_OS_END__"; exit "$rc"'`;
 
 /** What a Windows host says: agents are unavailable on a guarded host, and why. */
 export const WINDOWS_REASON =
@@ -243,7 +251,10 @@ export class FakeGuard implements GuardClient {
   // -- the client --
 
   #offer(state: HostState): InstallOfferView {
-    const path = `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
+    const folder = `${HOME}/.local/share/tauminus/guard/${VERSION}`;
+    const path = `${folder}/tauminus-guard`;
+    const partial = `${folder}/tauminus-guard.partial-<16 random hex>`;
+    // The order and the words of the backend's steps for one host.
     return {
       version: VERSION,
       sha256: SHA256,
@@ -251,10 +262,29 @@ export class FakeGuard implements GuardClient {
       account: "1000",
       path,
       steps: [
-        `mkdir ${HOME}/.local/share/tauminus/guard/${VERSION} (when missing)`,
-        `put ${path}.partial-0 2000000 sha256:${SHA256}`,
-        `rename ${path}.partial-0 ${path}`,
-        `${path} version`,
+        sftp(`mkdir ${folder}, mode 0700`, "only if it is missing"),
+        exec(
+          `rm -f -- ${folder}/tauminus-guard.partial-<16 hex>`,
+          "for each such file an earlier install left, at least 60 minutes old, a regular file of the account, never a link",
+        ),
+        exec(OS_LOOKUP),
+        sftp(`create ${partial}, exclusive, mode 0600`),
+        sftp(`write 2000000 bytes to ${partial}`),
+        sftp(`chmod 0700 ${partial}, through its open handle`),
+        sftp(`close ${partial}`),
+        sftp(`read ${partial} back and compare its SHA-256 with sha256:${SHA256}`),
+        exec(`${partial} version`),
+        sftp(`rename ${partial} ${path}`, `when nothing is at ${path}`),
+        exec(`${path} version`),
+        sftp(
+          `remove ${partial}`,
+          "only if the install stops after the file was created and the file is still there",
+        ),
+      ],
+      lookups: [
+        exec("uname -sm", "before this dialog, and again when the install starts"),
+        exec("id -u", "before this dialog, and again when the install starts"),
+        sftp(`lstat ${HOME} and each folder down to ${folder}, and ${path}`),
       ],
       confirmRequired: state.confirmName !== null,
       digest: `offer:${state.policyRevision}:${state.older ?? "-"}:${SHA256}`,

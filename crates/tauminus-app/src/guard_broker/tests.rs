@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod core;
+mod disclosed;
 mod fake_host;
 mod fakes;
 mod install;

@@ -246,6 +246,7 @@ export {
   type GuardHelperStatusView,
   type GuardInstallResultView,
   type GuardReplyView,
+  type HostActionView,
   type InstallOfferView,
   type InstallRequestView,
   applyApprovalEvent,

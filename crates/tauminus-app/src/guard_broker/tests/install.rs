@@ -26,7 +26,7 @@ async fn offer(rig: &Rig) -> InstallOffer {
     match rig.installer.status(&host()).await {
         HelperStatus::Unavailable {
             offer: Some(offer), ..
-        } => offer,
+        } => *offer,
         other => panic!("no offer: {other:?}"),
     }
 }
@@ -99,8 +99,20 @@ async fn the_helper_is_installed_after_the_consent_record_and_checked() {
     assert_eq!(record.sha256, hex(&Sha256::digest(&rig.bytes)));
     assert_eq!(record.account, UID.to_string());
     assert_eq!(record.path, helper_path());
-    assert!(record.steps.iter().any(|step| step.starts_with("put ")
-        && step.ends_with(&format!("{} sha256:{}", rig.bytes.len(), record.sha256))));
+    assert!(
+        record
+            .steps
+            .iter()
+            .any(|step| step.starts_with("SFTP: write ")
+                && step.contains(&format!(" {} bytes ", rig.bytes.len())))
+    );
+    assert!(
+        record
+            .steps
+            .iter()
+            .any(|step| step.starts_with("SFTP: read ")
+                && step.ends_with(&format!("sha256:{}", record.sha256)))
+    );
     assert_eq!(
         record.steps_digest,
         hex(&Sha256::digest(record.steps.join("\n").as_bytes()))

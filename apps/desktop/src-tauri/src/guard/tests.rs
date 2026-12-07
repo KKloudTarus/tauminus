@@ -42,7 +42,12 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
         size: 2048,
         account: "1000".into(),
         path: "/home/a/.local/share/tauminus/guard/1.2.3/tauminus-guard".into(),
-        steps: vec!["mkdir /home/a/.local (when missing)".into()],
+        steps: vec![
+            HostAction::new(Transport::Sftp, "mkdir /home/a/.local, mode 0700")
+                .when("only if it is missing"),
+            HostAction::new(Transport::Exec, "/home/a/x version"),
+        ],
+        lookups: vec![HostAction::new(Transport::Exec, "uname -sm")],
         confirm_required: true,
         digest: "cd".repeat(32),
         update: true,
@@ -76,7 +81,7 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
             reason,
         } = helper_view(HelperStatus::Unavailable {
             why,
-            offer: Some(offer.clone()),
+            offer: Some(Box::new(offer.clone())),
         })
         else {
             panic!();
@@ -88,6 +93,23 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
         assert_eq!(got_offer.digest, "cd".repeat(32));
         assert!(got_offer.confirm_required);
         assert!(got_offer.update);
+        // The steps keep their order, transport and case.
+        assert_eq!(
+            got_offer.steps,
+            [
+                HostActionView {
+                    transport: TransportView::Sftp,
+                    action: "mkdir /home/a/.local, mode 0700".into(),
+                    when: Some("only if it is missing".into()),
+                },
+                HostActionView {
+                    transport: TransportView::Exec,
+                    action: "/home/a/x version".into(),
+                    when: None,
+                },
+            ]
+        );
+        assert_eq!(got_offer.lookups.len(), 1);
     }
 }
 
