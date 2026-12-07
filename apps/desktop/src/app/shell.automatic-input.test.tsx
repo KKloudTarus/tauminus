@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { connectedLink, reconnectingLink } from "@/features/hosts/test-support.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -559,6 +560,8 @@ it("runs startup on a newly created runtime and reattaches after link recovery w
         if (data.includes("startup-probe")) writes.push(session.id);
         return allowed;
       };
+      // A reattach's client marks its first screen, which opens a cached pane.
+      if (spec.kind === "runtime") setTimeout(() => events.onOutput(new Uint8Array(0)), 0);
       return session;
     },
   };
@@ -579,8 +582,8 @@ it("runs startup on a newly created runtime and reattaches after link recovery w
   await vi.waitFor(() => expect(writes).toEqual([first]));
   drop!();
   expect(pane!.getStatus().kind).toBe("cached");
-  status!({ kind: "reconnecting", attempt: 1, retryAtMs: Date.now() });
-  status!({ kind: "connected" });
+  status!(reconnectingLink(1, Date.now()));
+  status!(connectedLink());
   await vi.waitFor(() => expect(pane!.getStatus().kind).toBe("running"));
   expect(pane!.sessionId).not.toBe(first);
   expect(kinds).toEqual(["runtime-new", "runtime"]);
