@@ -120,9 +120,10 @@ test("a group's set colours its hosts' panes and no other", async ({ page }) => 
 
 test("assigning a set in Host scope colours only the assigned host's pane", async ({ page }) => {
   await frame(page).importSshConfig();
+  await frame(page).focusedPane.click();
   await newSet(page, "Errors", "ERROR");
   await dialog(page).getByRole("button", { name: "Settings scope" }).click();
-  await dialog(page).getByRole("option", { name: "Host: prompt", exact: true }).click();
+  await page.getByRole("option", { name: "Host: prompt", exact: true }).click();
   const assignments = dialog(page).getByRole("group", { name: "Sets for prompt" });
   await assignments.getByText("Highlight sets", { exact: true }).click();
   await assignments.getByLabel("Add a highlight set").selectOption({ label: "Errors" });

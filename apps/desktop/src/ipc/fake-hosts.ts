@@ -397,8 +397,8 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       );
       return view();
     },
-    setHighlightSets: async (id, expected, sets) => {
-      const host = hosts.find((item) => item.id === id);
+    setHighlightSets: async (hostId, expected, sets) => {
+      const host = hosts.find((item) => item.id === hostId);
       if (!host) throw new Error("The saved host was deleted");
       const current = host.settings.triggers ?? [];
       if (current.length !== expected.length || current.some((entry, i) => entry !== expected[i]))
