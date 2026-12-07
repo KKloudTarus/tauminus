@@ -4773,3 +4773,37 @@ async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports
         }
     }
 }
+
+#[tokio::test]
+async fn session_info_keeps_the_rule_on_the_report_that_matched() {
+    use crate::ports::RuleRef;
+    use tauminus_domain::agent_status::ScreenReport;
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 42).await;
+    let signal = PaneSignal::Evidence {
+        evidence: Evidence::Screen(
+            Stamp {
+                seq: 5,
+                at: HostTime(10),
+            },
+            ScreenReport::Working,
+        ),
+        rule: Some(RuleRef {
+            agent: "demo".into(),
+            version: 7,
+            rule: "busy".into(),
+            evidence: "reading file".into(),
+            overridden: false,
+        }),
+    };
+    world.agents.pane(SessionId::new(42), &signal).unwrap();
+    let observed = row(&world.agents, &key);
+    assert_eq!(observed.state.source(), Some(Source::Hook));
+    assert!(observed.confirmed_rule.is_none());
+    assert_eq!(observed.outranked_rule.unwrap().rule, "busy");
+    world.agents.journal(&web, hook(1, 2, HookReport::Idle));
+    let confirmed = row(&world.agents, &key);
+    assert!(confirmed.outranked_rule.is_none());
+    assert!(confirmed.state.outranked().is_none());
+}

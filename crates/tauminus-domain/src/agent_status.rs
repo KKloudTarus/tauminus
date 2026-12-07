@@ -501,6 +501,7 @@ pub struct AgentState {
     /// [`AgentState::resync_hook`].
     hook_resync: bool,
     ended: Option<Ended>,
+    confirmed_evidence: Option<Evidence>,
     outranked: Option<Evidence>,
     /// The last accepted screen report was Needs input, with its kind. See
     /// module rule 8.
@@ -537,6 +538,7 @@ impl AgentState {
             last_seq: [None; Source::ALL.len()],
             hook_resync: false,
             ended: None,
+            confirmed_evidence: None,
             outranked: None,
             screen_danger: None,
         }
@@ -628,6 +630,19 @@ impl AgentState {
         match self.stale {
             Some(Stale::Gap(source)) => Some(source),
             Some(Stale::Connection) | None => None,
+        }
+    }
+
+    /// The normalized report that last confirmed the visible state.
+    pub const fn confirmed_evidence(&self) -> Option<Evidence> {
+        self.confirmed_evidence
+    }
+
+    /// The observed process exit, retained when later evidence settles the turn.
+    pub const fn exit_cause(&self) -> Option<ExitCause> {
+        match self.ended {
+            Some(ended) => Some(ended.cause),
+            None => None,
         }
     }
 
@@ -739,7 +754,11 @@ impl AgentState {
         // sees the state stale.
         let gap_ends = self.stale == Some(Stale::Gap(source));
         let before = (self.activity(), self.input_kind(), self.source());
+        let revision = self.confirmation_revision;
         self.take(evidence);
+        if self.confirmation_revision != revision {
+            self.confirmed_evidence = Some(evidence);
+        }
         if before != (self.activity(), self.input_kind(), self.source()) {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }

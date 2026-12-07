@@ -34,6 +34,7 @@ use tauri::ipc::Channel;
 
 use crate::ipc::{CommandError, ErrorCode, SessionHandle};
 
+mod explanation;
 #[cfg(test)]
 mod model_tests;
 pub(crate) mod plain;
@@ -1384,6 +1385,8 @@ pub(crate) struct AgentRowView {
     pub(crate) input_kind: Option<InputKindView>,
     pub(crate) result: Option<TurnResultView>,
     pub(crate) source: Option<EvidenceSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) explanation: Option<explanation::AgentExplanationView>,
     /// Evidence may have been missed: a lost link, a detach or a journal
     /// gap. The status may be cached.
     pub(crate) stale: bool,
@@ -1440,13 +1443,8 @@ impl From<&AgentRow> for AgentRowView {
                 TurnResult::Interrupted => TurnResultView::Interrupted,
                 TurnResult::Unconfirmed => TurnResultView::Unconfirmed,
             }),
-            source: state.source().map(|source| match source {
-                Source::Hook => EvidenceSourceView::Hook,
-                Source::Osc7501 => EvidenceSourceView::Osc7501,
-                Source::Screen => EvidenceSourceView::Screen,
-                Source::Weak => EvidenceSourceView::Weak,
-                Source::Process => EvidenceSourceView::Process,
-            }),
+            source: state.source().map(Into::into),
+            explanation: explanation::AgentExplanationView::for_row(row),
             stale: state.is_stale(),
             changed_ms,
             confirmed_ms,

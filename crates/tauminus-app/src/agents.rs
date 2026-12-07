@@ -289,6 +289,8 @@ pub struct AgentRow {
     pub cli: Option<AgentCli>,
     pub project: Option<ProjectId>,
     pub state: AgentState,
+    pub confirmed_rule: Option<crate::ports::RuleRef>,
+    pub outranked_rule: Option<crate::ports::RuleRef>,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
     /// The result is Completed or Failed and this device has not shown it.
@@ -558,6 +560,8 @@ struct Record {
     project: Option<ProjectId>,
     folder: Option<String>,
     state: AgentState,
+    confirmed_rule: Option<(Evidence, crate::ports::RuleRef)>,
+    outranked_rule: Option<(Evidence, crate::ports::RuleRef)>,
     attached: Option<SessionId>,
     seen_serial: u64,
     report_after_cancel: bool,
@@ -865,6 +869,16 @@ impl Book {
             cli: record.cli,
             project: record.project.clone(),
             state: record.state,
+            confirmed_rule: record
+                .confirmed_rule
+                .as_ref()
+                .filter(|(report, _)| Some(*report) == record.state.confirmed_evidence())
+                .map(|(_, rule)| rule.clone()),
+            outranked_rule: record
+                .outranked_rule
+                .as_ref()
+                .filter(|(report, _)| Some(*report) == record.state.outranked())
+                .map(|(_, rule)| rule.clone()),
             attached: record.attached,
             unseen: record.state.is_unseen(record.seen_serial),
             cancel_report: record.cancel_report,
@@ -1003,6 +1017,8 @@ impl AgentSessions {
                 witness: started.witness,
                 created_millis: started.created_millis,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: started.conversation,
             },
@@ -1040,6 +1056,8 @@ impl AgentSessions {
                             witness: found.started.witness,
                             created_millis: 0,
                             order: String::new(),
+                            confirmed_rule: None,
+                            outranked_rule: None,
                             applied_restart: 0,
                             conversation: found.started.conversation,
                         },
@@ -1114,6 +1132,8 @@ impl AgentSessions {
                 witness: started.witness,
                 created_millis: started.created_millis,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: started.conversation.or(start.resume),
             },
@@ -1150,6 +1170,8 @@ impl AgentSessions {
                 witness: 0,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: None,
             },
@@ -1194,6 +1216,8 @@ impl AgentSessions {
                 witness,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: None,
             },
@@ -2003,7 +2027,19 @@ impl AgentSessions {
         }
         if let Some(record) = book.records.get_mut(&key) {
             let state = match signal {
-                PaneSignal::Evidence { evidence, .. } => record.state.apply(*evidence),
+                PaneSignal::Evidence { evidence, rule } => {
+                    let state = record.state.apply(*evidence);
+                    if matches!(evidence, Evidence::Screen(..)) {
+                        if state.confirmation_revision() != record.state.confirmation_revision() {
+                            record.confirmed_rule = rule.clone().map(|rule| (*evidence, rule));
+                        } else if state.outranked() != record.state.outranked()
+                            && state.outranked() == Some(*evidence)
+                        {
+                            record.outranked_rule = rule.clone().map(|rule| (*evidence, rule));
+                        }
+                    }
+                    state
+                }
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
             };
             record.accept_evidence(state);
@@ -2128,6 +2164,8 @@ impl AgentSessions {
                 witness: 0,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation,
             },

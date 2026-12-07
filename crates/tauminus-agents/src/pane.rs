@@ -226,6 +226,7 @@ impl PaneScreen {
                 agent: set.agent().to_owned(),
                 version: set.version(),
                 rule: rule.name().to_owned(),
+                evidence: rule.matched_text(self.screen.title(), &self.tail),
                 overridden: *overridden,
             },
             report: rule.report(),

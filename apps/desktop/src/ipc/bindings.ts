@@ -1083,6 +1083,20 @@ export type AgentCapabilitiesView = {
 	preToolHook: SupportView,
 };
 
+export type AgentEvidenceView = {
+	source: EvidenceSourceView,
+	observedMs: number | null,
+	text: string,
+	rule: string | null,
+	version: number | null,
+};
+
+export type AgentExplanationView = {
+	confirmed: AgentEvidenceView,
+	disagreement: AgentEvidenceView | null,
+	cause: string | null,
+};
+
 export type AgentInputConfirmationView = {
 	key: AgentKeyView,
 	stamp: string,
@@ -1134,6 +1148,7 @@ export type AgentRowView = {
 	inputKind: InputKindView | null,
 	result: TurnResultView | null,
 	source: EvidenceSourceView | null,
+	explanation?: AgentExplanationView,
 	/**
 	 *  Evidence may have been missed: a lost link, a detach or a journal
 	 *  gap. The status may be cached.

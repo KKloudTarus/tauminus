@@ -465,6 +465,7 @@ fn the_rule_ref_names_the_set_and_whether_it_is_an_override() {
             agent: "demo".into(),
             version: 7,
             rule: "ready".into(),
+            evidence: ">".into(),
             overridden: true
         }
     );
