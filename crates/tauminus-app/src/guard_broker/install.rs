@@ -998,7 +998,7 @@ impl HelperInstaller {
         }
         let uname = Self::run(link.as_ref(), &UNAME)
             .await
-            .map_err(|error| probe_failed(&error))?;
+            .map_err(|_| failed(link.as_ref()))?;
         let text = String::from_utf8_lossy(&uname.stdout).into_owned();
         let mut words = text.split_whitespace();
         // Unsupported only for a system and machine the host named; a run
@@ -1017,32 +1017,35 @@ impl HelperInstaller {
             .ok_or(Unavailable::NoBundledHelper)?;
         let id = Self::run(link.as_ref(), &ID)
             .await
-            .map_err(|error| probe_failed(&error))?;
+            .map_err(|_| failed(link.as_ref()))?;
         let account = String::from_utf8_lossy(&id.stdout).trim().to_owned();
         if id.code != Some(0) || account.is_empty() || !account.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(Unavailable::Unchecked);
+            return Err(failed(link.as_ref()));
         }
         // The login the connection was authorized for: the offer and the
         // install are for it, and the install checks before each step that the
         // host still resolves to it.
         let binding = link.binding().to_owned();
-        let home = link.home().await.map_err(|error| map_open(&error))?;
+        let home = link
+            .home()
+            .await
+            .map_err(|error| map_open(link.as_ref(), &error))?;
         // Every change made through this session goes out under the fence,
         // which withholds them all until an install is confirmed.
         let fence = Arc::new(ConsentFence::default());
         let fs = link
             .files(Arc::clone(&fence) as Arc<dyn QueueFence>)
             .await
-            .map_err(|error| map_open(&error))?;
+            .map_err(|error| map_open(link.as_ref(), &error))?;
         let fs = Arc::clone(&fs)
             .bind_root(home.as_str())
             .await
-            .map_err(|error| map_open(&error))?;
+            .map_err(|error| map_open(link.as_ref(), &error))?;
         let home = fs
             .canonicalize(home.as_str())
             .await
-            .map_err(|error| map_open(&error))?;
+            .map_err(|error| map_open(link.as_ref(), &error))?;
         let home = home.trim_end_matches('/').to_owned();
         let guard = format!("{home}/{HELPER_FOLDER}");
         let version = format!("{guard}/{}", self.version);
@@ -1869,24 +1872,24 @@ fn lookups(plan: &Plan) -> Vec<HostAction> {
     ]
 }
 
-/// What a failed file read of `see` says: the host is not connected only when
-/// the transport says so. Any other failure on a live link (a timeout, a
-/// refused or odd answer) leaves the helper unchecked, for Check again.
-fn map_open(error: &FsError) -> Unavailable {
+/// What a failed file read of `see` says: a Windows host for an SFTP server
+/// that cannot serve the read, otherwise as [`failed`].
+fn map_open(link: &dyn InstallLink, error: &FsError) -> Unavailable {
     match error {
         FsError::Unsupported(_) => Unavailable::WindowsHost,
-        FsError::Disconnected(_) => Unavailable::NoLink,
-        _ => Unavailable::Unchecked,
+        _ => failed(link),
     }
 }
 
-/// What a failed probe command of `see` says: the host is not connected only
-/// when the command could not reach it. A probe that timed out, was
-/// cancelled or did not start leaves the helper unchecked, for Check again.
-fn probe_failed(error: &ExecError) -> Unavailable {
-    match error {
-        ExecError::Unreachable(_) => Unavailable::NoLink,
-        _ => Unavailable::Unchecked,
+/// What a failed step of `see` on `link` says: the host is not connected only
+/// when the SSH connection is closed. A step that failed on an open connection
+/// (a timeout, a refused or busy channel, an SFTP error, an odd answer) leaves
+/// the helper unchecked, for Check again over the same connection.
+fn failed(link: &dyn InstallLink) -> Unavailable {
+    if link.is_open() {
+        Unavailable::Unchecked
+    } else {
+        Unavailable::NoLink
     }
 }
 

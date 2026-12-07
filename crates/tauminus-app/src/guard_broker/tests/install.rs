@@ -21,7 +21,9 @@ use crate::guard_broker::launch::{LaunchGuard, LinkIncarnations};
 use crate::guard_broker::ports::{BundleError, Bundled, MAX_HELPER_BYTES, RunOutcome, Target, hex};
 use crate::guard_broker::{ExpectedHelper, Unavailable};
 use crate::guard_broker::{GuardBroker, GuardDeps, OpenError};
-use crate::ports::ExecError;
+use std::sync::atomic::Ordering;
+
+use crate::ports::{ExecError, FsError};
 
 async fn offer(rig: &Rig) -> InstallOffer {
     match rig.installer.status(&host()).await {
@@ -1582,7 +1584,7 @@ async fn launch_gate(rig: &Rig) -> (Result<(), String>, usize) {
     );
     (
         admitted,
-        channels.opens.load(std::sync::atomic::Ordering::SeqCst),
+        channels.opens.load(Ordering::SeqCst),
     )
 }
 
@@ -1758,7 +1760,7 @@ async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_l
     let rig = rig();
     rig.locator
         .keeps
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+        .store(true, Ordering::SeqCst);
     assert!(install(&rig).await.installed());
     *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
     rig.fs.state().remove(&helper_path());
@@ -1830,6 +1832,10 @@ async fn a_probe_that_fails_on_a_live_link_is_unchecked_and_the_next_check_offer
         ("id", ExecError::TimedOut),
         ("uname", ExecError::Cancelled),
         ("id", ExecError::Spawn("channel refused".to_owned())),
+        (
+            "uname",
+            ExecError::Unreachable("too many active exec channels on this connection".to_owned()),
+        ),
     ] {
         let rig = rig();
         *rig.commands.probe_fails.lock().unwrap() = Some((program, error.clone()));
@@ -1852,12 +1858,13 @@ async fn a_probe_that_fails_on_a_live_link_is_unchecked_and_the_next_check_offer
     }
 }
 
-/// A probe that could not reach the host is the one failure that says the
-/// link is down.
+/// A probe that failed after the SSH connection ended is the one failure that
+/// says the link is down.
 #[tokio::test]
-async fn a_probe_that_cannot_reach_the_host_says_no_link() {
+async fn a_probe_that_fails_on_a_closed_connection_says_no_link() {
     for program in ["uname", "id"] {
         let rig = rig();
+        rig.hosts.closed.store(true, Ordering::SeqCst);
         *rig.commands.probe_fails.lock().unwrap() = Some((
             program,
             ExecError::Unreachable("connection closed".to_owned()),
@@ -1868,6 +1875,50 @@ async fn a_probe_that_cannot_reach_the_host_says_no_link() {
         };
         assert_eq!(why, Unavailable::NoLink, "{program}");
         assert!(offer.is_none());
+    }
+}
+
+/// A home read or a file session that fails on an open connection (a stalled
+/// or refused SFTP channel, an SFTP error) is Unchecked, and the next check
+/// over the same connection offers the install. The same failure after the
+/// connection ended says no link.
+#[tokio::test]
+async fn a_file_read_that_fails_on_a_live_link_is_unchecked_and_retries() {
+    for home in [true, false] {
+        for error in [
+            FsError::Disconnected("sftp channel open refused".to_owned()),
+            FsError::Io("timed out".to_owned()),
+        ] {
+            let rig = rig();
+            let hosts = &rig.hosts;
+            let set = |error: FsError| {
+                let slot = if home {
+                    &hosts.home_fails
+                } else {
+                    &hosts.files_fail
+                };
+                *slot.lock().unwrap() = Some(error);
+            };
+            set(error.clone());
+            let HelperStatus::Unavailable {
+                why,
+                offer: offered,
+                remove,
+            } = rig.installer.status(&host()).await
+            else {
+                panic!("installed");
+            };
+            assert_eq!(why, Unavailable::Unchecked, "home={home}: {error:?}");
+            assert!(offered.is_none());
+            assert_eq!(remove, None);
+            assert_eq!(offer(&rig).await.host, host(), "home={home}: {error:?}");
+            hosts.closed.store(true, Ordering::SeqCst);
+            set(error.clone());
+            let HelperStatus::Unavailable { why, .. } = rig.installer.status(&host()).await else {
+                panic!("installed");
+            };
+            assert_eq!(why, Unavailable::NoLink, "home={home}: {error:?}");
+        }
     }
 }
 

@@ -268,6 +268,10 @@ pub trait InstallLink: Send + Sync {
     fn via(&self) -> &[String];
     /// The family of the system at the other end.
     fn family(&self) -> OsFamily;
+    /// Whether the SSH connection is still up. A step that failed on an open
+    /// connection (a timeout, a refused or busy channel, an SFTP error) says
+    /// nothing about the link.
+    fn is_open(&self) -> bool;
     /// Runs a command that reads the host over this connection.
     fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>>;
     /// Runs a command that changes the host, or runs a file the install put

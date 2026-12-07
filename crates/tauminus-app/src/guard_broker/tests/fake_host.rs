@@ -733,6 +733,11 @@ pub(super) struct Hosts {
     pub(super) fs: FakeFs,
     pub(super) family: Mutex<OsFamily>,
     pub(super) home: Mutex<String>,
+    /// The SSH connection ended: `is_open` says false.
+    pub(super) closed: AtomicBool,
+    /// The home read, or the file session open, ends with this error once.
+    pub(super) home_fails: Mutex<Option<FsError>>,
+    pub(super) files_fail: Mutex<Option<FsError>>,
 }
 
 /// One server a connection reaches: its files, its commands and the login it
@@ -805,6 +810,10 @@ impl InstallLink for Link {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn is_open(&self) -> bool {
+        !self.0.hosts.closed.load(Ordering::SeqCst)
+    }
+
     fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async move { self.0.commands.run(&HostRef::Saved(host()), request).await })
     }
@@ -825,8 +834,15 @@ impl InstallLink for Link {
         &self,
         fence: Arc<dyn QueueFence>,
     ) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
+        let failed = self
+            .0
+            .hosts
+            .files_fail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let fs = Arc::new(self.0.hosts.fs.fenced(fence)) as Arc<dyn ProjectFs>;
-        Box::pin(async move { Ok(fs) })
+        Box::pin(async move { failed.map_or(Ok(fs), Err) })
     }
 
     fn home(&self) -> BoxFuture<'_, Result<String, FsError>> {
@@ -837,7 +853,14 @@ impl InstallLink for Link {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        Box::pin(async move { Ok(home) })
+        let failed = self
+            .0
+            .hosts
+            .home_fails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        Box::pin(async move { failed.map_or(Ok(home), Err) })
     }
 }
 
@@ -848,6 +871,9 @@ pub(super) fn server(fs: &FakeFs, binding: &str) -> Server {
             fs: fs.clone(),
             family: Mutex::new(OsFamily::Posix),
             home: Mutex::new(HOME.to_owned()),
+            closed: AtomicBool::new(false),
+            home_fails: Mutex::default(),
+            files_fail: Mutex::default(),
         }),
         commands: Arc::new(Commands {
             fs: fs.clone(),

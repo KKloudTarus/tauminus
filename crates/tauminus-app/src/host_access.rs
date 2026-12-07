@@ -488,6 +488,10 @@ impl crate::guard_broker::InstallLink for PreflightLease {
         self.family
     }
 
+    fn is_open(&self) -> bool {
+        self.connection.is_open()
+    }
+
     fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(self.run_on_lease(request, None))
     }
