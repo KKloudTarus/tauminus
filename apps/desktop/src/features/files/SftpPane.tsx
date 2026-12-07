@@ -237,7 +237,7 @@ export function FilePane({
         </label>
         <span>{model.connection}</span>
       </div>
-      {model.ready && (
+      {(!model.host || store.session !== undefined) && (
         <>
           <div className="sftp-crumbs" aria-label={name + " breadcrumbs"}>
             {crumbs(side.path).map((c) => (
@@ -266,7 +266,12 @@ export function FilePane({
               value={typed ?? side.path}
               onChange={(e) => setTyped(e.target.value)}
             />
-            <button type="button" className="btn" onClick={() => go(side.path)}>
+            <button
+              type="button"
+              className="btn"
+              disabled={!side.path}
+              onClick={() => go(side.path)}
+            >
               Refresh
             </button>
           </form>
@@ -277,7 +282,7 @@ export function FilePane({
       )}
       {!model.ready ? (
         <div>
-          {model.host && (
+          {model.host && store.session === undefined && (
             <>
               <p>No listing is cached for this host.</p>
               <button className="btn" type="button" onClick={model.connect}>

@@ -699,7 +699,7 @@ export const commands = {
 	 */
 	transfersAck: (acks: AckSpec[]) => __TAURI_INVOKE<void>("transfers_ack", { acks }),
 	/**  Sends each later drop of files on the window to `on_drop`. */
-	fileDrops: (onDrop: Channel<DroppedFiles>) => __TAURI_INVOKE<void>("file_drops", { onDrop }),
+	fileDrops: (onDrop: Channel<DroppedFiles_Deserialize>) => __TAURI_INVOKE<void>("file_drops", { onDrop }),
 	/**
 	 *  Checks the readings of a command line about to run on a saved host
 	 *  against its prod guard. Lines are never logged: they may hold a secret
@@ -1105,7 +1105,7 @@ export type ChallengeFieldSpec = {
 	echo: boolean,
 };
 
-export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "transferMkdir"; parent: string; name: string } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
+export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "transferMkdir"; parent: string; name: string; mode: number | null } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
 
 export type ChangeView = {
 	path: string,
@@ -1247,8 +1247,19 @@ export type DiscoveryView = {
 	observedMs: number | null,
 };
 
-export type DroppedFiles = {
+export type DroppedFiles = DroppedFiles_Serialize | DroppedFiles_Deserialize;
+
+export type DroppedFiles_Deserialize = {
 	paths: string[],
+	error: string | null,
+	/**  Where they were dropped, in CSS pixels from the window's top left. */
+	x: number | null,
+	y: number | null,
+};
+
+export type DroppedFiles_Serialize = {
+	paths: string[],
+	error?: string | null,
 	/**  Where they were dropped, in CSS pixels from the window's top left. */
 	x: number | null,
 	y: number | null,

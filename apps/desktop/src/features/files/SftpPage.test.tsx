@@ -1,3 +1,4 @@
+import { userEvent } from "vitest/browser";
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -126,7 +127,7 @@ it("keeps a partial-copy error through refreshes and shows newly created empty f
   });
   const original = client.change.bind(client);
   vi.spyOn(client, "change").mockImplementation((id, c) =>
-    c.kind === "mkdir" && c.path.endsWith("/photos")
+    c.kind === "transferMkdir" && c.name === "photos"
       ? Promise.reject(new Error("Directory creation refused"))
       : original(id, c),
   );
@@ -219,4 +220,78 @@ it("keeps a tab stop after scrolling and resets the virtual list on host change"
   await source.getByRole("combobox").selectOptions("db");
   await source.getByRole("button", { name: "Connect to browse" }).click();
   await expect.element(source.getByRole("row").filter({ hasText: "app.log" })).toBeVisible();
+});
+
+it("allows typing a different folder when the signed-in home cannot be listed", async () => {
+  const client = fakeFiles();
+  const list = client.list.bind(client);
+  vi.spyOn(client, "list").mockImplementation((id, path) =>
+    path === "/home/ops" ? Promise.reject(new Error("Home unavailable")) : list(id, path),
+  );
+  const page = await render(
+    <SftpPage
+      shell={shell}
+      client={client}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await expect.element(dest.getByRole("alert")).toHaveTextContent("Home unavailable");
+  await dest.getByLabelText("Destination path").fill("/home/ops/deploy");
+  await dest.getByLabelText("Destination path").click();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(dest.getByRole("row").filter({ hasText: "run.sh" })).toBeVisible();
+});
+it("saves a delayed destination rejection across a same-folder refresh", async () => {
+  const client = fakeFiles();
+  const reject = deferred<void>();
+  vi.spyOn(client, "change").mockImplementation(async () => {
+    await reject.promise;
+    throw new Error("Write refused here");
+  });
+  const page = await render(
+    <SftpPage
+      shell={shell}
+      client={client}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const dest = page.getByRole("region", { name: "Destination", exact: true }),
+    source = page.getByRole("region", { name: "Source", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await source.getByRole("row").filter({ hasText: "photos" }).click();
+  await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await dest.getByRole("button", { name: "Refresh" }).click();
+  reject.resolve();
+  await expect.element(dest.getByRole("alert")).toHaveTextContent("Write refused here");
+});
+it("shows Send only beside the selected compact destination", async () => {
+  const page = await render(
+    <SftpPage
+      shell={shell}
+      client={fakeFiles()}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact
+    />,
+  );
+  await page.getByRole("row").filter({ hasText: "notes.txt" }).click();
+  await page.getByRole("button", { name: "Choose destination" }).click();
+  await page.getByRole("combobox", { name: "Destination host" }).selectOptions("idle");
+  await page.getByRole("button", { name: "Connect to browse" }).click();
+  await expect
+    .element(page.getByRole("button", { name: "Copy selected to Destination" }))
+    .toBeEnabled();
+  await page.getByRole("button", { name: "Choose source" }).click();
+  await expect
+    .element(page.getByRole("button", { name: "Copy selected to Destination" }))
+    .not.toBeInTheDocument();
 });

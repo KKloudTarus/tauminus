@@ -330,12 +330,28 @@ pub(crate) async fn sftp_list(
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum ChangeSpec {
-    Mkdir { path: String },
-    TransferMkdir { parent: String, name: String },
-    RemoveFile { path: String },
-    RemoveDir { path: String },
-    Rename { from: String, to: String },
-    Chmod { path: String, mode: u32 },
+    Mkdir {
+        path: String,
+    },
+    TransferMkdir {
+        parent: String,
+        name: String,
+        mode: Option<u32>,
+    },
+    RemoveFile {
+        path: String,
+    },
+    RemoveDir {
+        path: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Chmod {
+        path: String,
+        mode: u32,
+    },
 }
 
 /// One change to the server's files.
@@ -349,8 +365,10 @@ pub(crate) async fn sftp_change(
     let sftp = files.sftp(session(id))?;
     let result = match &change {
         ChangeSpec::Mkdir { path } => sftp.mkdir(checked(path)?).await,
-        ChangeSpec::TransferMkdir { .. } => {
-            return Err(invalid("This operation requires a local destination"));
+        ChangeSpec::TransferMkdir { parent, name, mode } => {
+            let path = tauminus_domain::remote_join(checked(parent)?, name);
+            sftp.mkdir_mode(checked(&path)?, mode.unwrap_or(0o700) & 0o777)
+                .await
         }
         ChangeSpec::RemoveFile { path } => sftp.remove_file(checked(path)?).await,
         ChangeSpec::RemoveDir { path } => sftp.remove_dir(checked(path)?).await,

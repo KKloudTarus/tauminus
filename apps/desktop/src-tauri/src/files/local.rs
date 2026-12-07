@@ -33,10 +33,18 @@ pub(crate) async fn local_change(change: ChangeSpec) -> Result<(), CommandError>
     }
     tauri::async_runtime::spawn_blocking(move || {
         let result = match change {
-            ChangeSpec::TransferMkdir { parent, name } => {
+            ChangeSpec::TransferMkdir { parent, name, mode } => {
                 let name = tauminus_domain::local_name(&name, tauminus_domain::LocalOs::current())
                     .map_err(invalid)?;
-                std::fs::create_dir(Path::new(checked(&parent)?).join(name))
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    builder.mode(mode.unwrap_or(0o700) & 0o777);
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+                builder.create(Path::new(checked(&parent)?).join(name))
             }
             ChangeSpec::Mkdir { path } => std::fs::create_dir(checked(&path)?),
             ChangeSpec::RemoveFile { path } => std::fs::remove_file(checked(&path)?),

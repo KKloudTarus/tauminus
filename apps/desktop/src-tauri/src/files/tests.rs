@@ -271,10 +271,23 @@ async fn remote_folder_component_uses_the_download_name_policy() {
     let make = |name: &str| ChangeSpec::TransferMkdir {
         parent: dir.to_str().unwrap().into(),
         name: name.into(),
+        mode: Some(0o700),
     };
     assert!(local::local_change(make("notes\u{202e}")).await.is_err());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     local::local_change(make("notes")).await.unwrap();
     assert!(dir.join("notes").is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(dir.join("notes"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

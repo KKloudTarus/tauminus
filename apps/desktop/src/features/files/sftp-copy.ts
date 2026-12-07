@@ -9,7 +9,7 @@ export interface Location {
   session?: number | undefined;
   path: string;
 }
-export type Picked = Pick<EntryView, "name" | "kind">;
+export type Picked = Pick<EntryView, "name" | "kind"> & Partial<Pick<EntryView, "mode">>;
 export async function listAt(client: FilesClient, loc: Location): Promise<Listing> {
   return loc.host ? client.list(handle(loc), loc.path) : client.localList(loc.path);
 }
@@ -70,14 +70,14 @@ export async function copySelection(
     if (entry.kind !== "dir") throw new Error("Only regular files and folders can be copied.");
     // oxlint-disable-next-line no-await-in-loop -- read before creating a destination.
     const children = await listAt(client, { ...source, path });
-    // oxlint-disable-next-line no-await-in-loop -- never traverse a pre-existing link at the destination.
-    await (dest.host
-      ? client.change(handle(dest), { kind: "mkdir", path: target })
-      : client.localChange(
-          source.host
-            ? { kind: "transferMkdir", parent: into, name: entry.name }
-            : { kind: "mkdir", path: target },
-        ));
+    const mkdir = {
+      kind: "transferMkdir" as const,
+      parent: into,
+      name: entry.name,
+      mode: entry.mode ?? null,
+    };
+    // oxlint-disable-next-line no-await-in-loop -- create the parent before queueing its descendants.
+    await (dest.host ? client.change(handle(dest), mkdir) : client.localChange(mkdir));
     onDirectory?.();
     for (const child of children.entries.toReversed())
       if (child.kind === "dir" || child.kind === "file")

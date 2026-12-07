@@ -34,7 +34,12 @@ describe("copySelection", () => {
       ["/home/me/two", "/home/ops"],
       ["/home/me/photos/cat.jpg", "/home/ops/photos"],
     ]);
-    expect(mkdir).toHaveBeenCalledWith(session, { kind: "mkdir", path: "/home/ops/photos" });
+    expect(mkdir).toHaveBeenCalledWith(session, {
+      kind: "transferMkdir",
+      parent: "/home/ops",
+      name: "photos",
+      mode: null,
+    });
   });
   it("rejects copying a directory into itself before creating it", async () => {
     const client = fakeFiles();

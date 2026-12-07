@@ -110,7 +110,10 @@ export function SftpPage({
         created = true;
       });
     } catch (error) {
-      if (current())
+      if (
+        to.store.getSnapshot().status === "open" &&
+        to.store.getSnapshot()[to.which].path === to.side.path
+      )
         setErrors((before) => ({
           ...before,
           [name]: { host: to.host, path: to.side.path, message: messageOf(error) },
@@ -164,14 +167,28 @@ export function SftpPage({
             );
           }
         });
-  const drop = useEffectEvent(upload);
+  const drop = useEffectEvent(
+    async (name: PaneName, paths: readonly string[], error?: string | null) => {
+      const model = name === "Source" ? source : destination;
+      await upload(name, paths);
+      if (error)
+        setErrors((before) => ({
+          ...before,
+          [name]: {
+            host: model.host,
+            path: model.side.path,
+            message: [before[name]?.message, error].filter(Boolean).join(" "),
+          },
+        }));
+    },
+  );
 
   useEffect(() => {
-    void client.onDrop(({ paths, x, y }) => {
+    void client.onDrop(({ paths, x, y, error }) => {
       if (x === null || y === null) return;
       const pane = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-sftp-pane]")
         ?.dataset["sftpPane"];
-      if (pane === "Source" || pane === "Destination") void drop(pane, paths);
+      if (pane === "Source" || pane === "Destination") void drop(pane, paths, error);
     });
     return () => {
       void client.onDrop(() => {});
@@ -227,30 +244,34 @@ export function SftpPage({
       )}
       <div className="sftp-panes">
         {(!compact || step === "Source") && pane("Source", source, setSourceHost)}
-        <div className="sftp-arrows">
-          <button
-            className="btn"
-            type="button"
-            aria-label="Copy selected to Destination"
-            disabled={!source.ready || !destination.ready || !source.side.selected.size || working}
-            onClick={() => copy("Destination")}
-          >
-            {compact ? "Send" : "→"}
-          </button>
-          {!compact && (
+        {(!compact || step === "Destination") && (
+          <div className="sftp-arrows">
             <button
               className="btn"
               type="button"
-              aria-label="Copy selected to Source"
+              aria-label="Copy selected to Destination"
               disabled={
-                !source.ready || !destination.ready || !destination.side.selected.size || working
+                !source.ready || !destination.ready || !source.side.selected.size || working
               }
-              onClick={() => copy("Source")}
+              onClick={() => copy("Destination")}
             >
-              ←
+              {compact ? "Send" : "→"}
             </button>
-          )}
-        </div>
+            {!compact && (
+              <button
+                className="btn"
+                type="button"
+                aria-label="Copy selected to Source"
+                disabled={
+                  !source.ready || !destination.ready || !destination.side.selected.size || working
+                }
+                onClick={() => copy("Source")}
+              >
+                ←
+              </button>
+            )}
+          </div>
+        )}
         {(!compact || step === "Destination") &&
           pane("Destination", destination, setDestinationHost)}
       </div>

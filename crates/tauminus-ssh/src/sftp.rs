@@ -760,6 +760,22 @@ impl SftpPort for Sftp {
         })
     }
 
+    fn mkdir_mode<'a>(&'a self, path: &'a str, mode: u32) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(async move {
+            self.raw
+                .mkdir(
+                    path,
+                    FileAttributes {
+                        permissions: Some(mode & 0o777),
+                        ..FileAttributes::default()
+                    },
+                )
+                .await
+                .map(drop)
+                .map_err(server_error)
+        })
+    }
+
     fn remove_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
         Box::pin(async move { self.raw.remove(path).await.map(drop).map_err(server_error) })
     }

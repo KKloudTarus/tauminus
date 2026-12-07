@@ -1687,6 +1687,18 @@ pub trait SftpPort: Send + Sync + 'static {
     /// The absolute form of `path`; `.` is the login directory.
     fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, SftpError>>;
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>>;
+    /// Creates a transfer directory with restrictive permissions in the mkdir request itself.
+    fn mkdir_mode<'a>(
+        &'a self,
+        _path: &'a str,
+        _mode: u32,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "Creating a directory with permissions is unavailable".into(),
+            ))
+        })
+    }
     fn remove_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>>;
     fn remove_dir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>>;
     /// Fails when `to` exists: renaming never replaces a file.
