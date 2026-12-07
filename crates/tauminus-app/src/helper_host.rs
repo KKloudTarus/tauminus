@@ -40,6 +40,8 @@ pub struct HelperState {
     /// What `<path> version` prints, and its exit status.
     pub version_says: String,
     pub version_code: u32,
+    /// `version` ends with no exit status, as a run ended by a signal does.
+    pub version_unreported: bool,
     /// Every command line run through an exec channel, and every command given to
     /// a stdout-only channel (the journal stream).
     pub execs: Vec<String>,
@@ -189,6 +191,11 @@ impl HelperHost {
         self.state().version_code = code;
     }
 
+    /// Makes `version` end with no exit status, or with one again.
+    pub fn set_version_unreported(&self, unreported: bool) {
+        self.state().version_unreported = unreported;
+    }
+
     /// Runs `hook` once, the next time the helper is asked for its version,
     /// before the look that asked has its answer.
     pub fn on_version(&self, hook: impl FnOnce() + Send + 'static) {
@@ -300,6 +307,7 @@ pub async fn helper_hosts(id: &str) -> HelperHosts {
             files: HashMap::new(),
             version_says: String::new(),
             version_code: 127,
+            version_unreported: false,
             execs: Vec::new(),
             journals: Vec::new(),
             feeds: VecDeque::new(),
@@ -367,6 +375,7 @@ impl ControlChannel for Channel {
             state.env_reads += 1;
         }
         let asks_version = command.contains("version") && command.contains(HELPER_FILE);
+        let unreported = asks_version && state.version_unreported;
         let (out, code) = if command.contains("XDG_STATE_HOME") {
             // The state paths of the login: home, no runtime or config or state
             // folder of its own, then the uid.
@@ -395,7 +404,9 @@ impl ControlChannel for Channel {
                 .unwrap();
         }
         to_app
-            .try_send(TerminalEvent::Exited { code: Some(code) })
+            .try_send(TerminalEvent::Exited {
+                code: (!unreported).then_some(code),
+            })
             .unwrap();
         TerminalStream {
             input,

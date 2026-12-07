@@ -8,14 +8,17 @@
 //! since the publish is a link the host refuses while anything is at the
 //! path.
 
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use super::fake_host::{Fault, NOW, Node, Rig, UID, helper_dir, helper_path, host, rig};
-use crate::guard_broker::Unavailable;
 use crate::guard_broker::install::{
     HARDLINK, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, Origin, Rejected,
     is_partial_name, new_partial_name, remove_command,
 };
+use crate::guard_broker::{ExpectedHelper, Unavailable};
+use crate::ports::Located;
 
 async fn offer(rig: &Rig) -> InstallOffer {
     match rig.installer.status(&host()).await {
@@ -253,6 +256,8 @@ async fn a_failed_file_at_the_path_shows_the_manual_step_and_no_install() {
         }
         other @ HelperStatus::Installed { .. } => panic!("{other:?}"),
     }
+    // The verdict rests on a verification made after the look, uncached.
+    assert_eq!(*rig.locator.forgot.lock().unwrap(), 1);
     assert_eq!(
         remove_command(&helper_path()),
         format!("rm '{}'", helper_path())
@@ -333,11 +338,17 @@ async fn once_the_path_is_empty_the_install_creates_the_helper() {
 /// A working helper installed by another desktop after the offer: the
 /// confirmed offer leaves it, the verdict a broker uses stays, and status
 /// shows it installed.
+/// The case the review raised: desktop A keeps "no helper" from its offer,
+/// desktop B installs a working one, and A confirms the stale offer. The
+/// install leaves B's file, drops the kept verdict, and the refresh reports
+/// the helper installed with no removal step.
 #[tokio::test]
 async fn a_stale_offer_confirmed_after_a_working_helper_was_installed_leaves_it() {
     let rig = rig();
     folders(&rig);
+    rig.locator.keeps.store(true, Ordering::SeqCst);
     let offer = offer(&rig).await;
+    assert!(rig.locator.keeps_a_verdict(), "A keeps its absence");
     install_elsewhere(&rig);
     *rig.locator.path.lock().unwrap() = Some(helper_path());
     let before = broker_id(&rig);
@@ -346,15 +357,87 @@ async fn a_stale_offer_confirmed_after_a_working_helper_was_installed_leaves_it(
     assert_eq!(broker_id(&rig), before, "the working helper changed");
     assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
     assert_eq!(runs_of_target(&rig), 0);
+    assert!(!rig.locator.keeps_a_verdict(), "the kept absence stayed");
     assert_eq!(
-        *rig.locator.forgot.lock().unwrap(),
-        0,
-        "the kept verdict was dropped"
-    );
-    assert!(matches!(
         rig.installer.status(&host()).await,
-        HelperStatus::Installed { .. }
-    ));
+        HelperStatus::Installed {
+            path: helper_path(),
+            version: super::fake_host::VERSION.to_owned(),
+        }
+    );
+}
+
+/// A kept "no helper" that a file at the path contradicts is stale, even with
+/// no install of this desktop: the status drops it, verifies the file, and
+/// reports the working helper another desktop installed. No removal step.
+#[tokio::test]
+async fn a_kept_absence_contradicted_by_a_file_is_verified_again_and_never_told_to_remove() {
+    let rig = rig();
+    folders(&rig);
+    rig.locator.keeps.store(true, Ordering::SeqCst);
+    let _ = offer(&rig).await;
+    install_elsewhere(&rig);
+    *rig.locator.path.lock().unwrap() = Some(helper_path());
+    let status = rig.installer.status(&host()).await;
+    assert_eq!(
+        status,
+        HelperStatus::Installed {
+            path: helper_path(),
+            version: super::fake_host::VERSION.to_owned(),
+        }
+    );
+    assert_eq!(*rig.locator.forgot.lock().unwrap(), 1);
+    // The launch gate shares the diagnosis.
+    assert!(rig.installer.expected(&host()).await.is_ok());
+}
+
+/// A verification of the file at the path that cannot finish (a timeout, an
+/// exec or transport error) is no verdict: the status says unchecked, offers
+/// Check again, and names no removal.
+#[tokio::test]
+async fn an_inconclusive_verification_of_a_file_is_unchecked_with_no_removal() {
+    let rig = rig();
+    damaged(&rig);
+    // The first look says none (kept, perhaps); the uncached one fails.
+    *rig.locator.script.lock().unwrap() = VecDeque::from([Located::None, Located::Unknown]);
+    assert_eq!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::Unchecked,
+            offer: None,
+            remove: None,
+        }
+    );
+    assert_eq!(*rig.locator.forgot.lock().unwrap(), 1, "no fresh look");
+    // Nothing was run by the installer, nothing written.
+    assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
+    assert_eq!(runs_of_target(&rig), 0);
+}
+
+/// A file that changes between the look and its verification was not the
+/// file verified: unchecked, with no removal.
+#[tokio::test]
+async fn a_file_changed_while_it_was_verified_is_unchecked_with_no_removal() {
+    let rig = rig();
+    damaged(&rig);
+    let fs = rig.fs.clone();
+    // The status looks at the path, verifies, then looks again.
+    rig.fs.on_nth_lstat(
+        &helper_path(),
+        2,
+        Box::new(move || {
+            fs.set(&helper_path(), file(b"another"));
+            fs.set_mtime(&helper_path(), NOW - 1);
+        }),
+    );
+    assert_eq!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::Unchecked,
+            offer: None,
+            remove: None,
+        }
+    );
 }
 
 /// Two desktops create the helper where nothing is: both pass their last

@@ -81,7 +81,7 @@ use super::ports::{
 use crate::host_install::InstallGuard;
 use crate::ports::{
     BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator,
-    HostAction, Located, ProjectFs, ProjectStage, QueueFence, Transport, Withheld,
+    HostAction, Located, ProjectFs, ProjectStage, QueueFence, RemoteEntry, Transport, Withheld,
 };
 
 /// The mode of the helper file.
@@ -808,6 +808,22 @@ impl Drop for BusyGuard {
     }
 }
 
+/// Forgets the locator's verdict of a host when an install ends, by any
+/// return, a panic or the caller dropping it. Whatever ended the install, it
+/// saw or changed the host after any verdict the locator kept: a helper
+/// verified before a noexec run here, or "no helper" before this install, or
+/// another desktop's, put one at the path. The next look asks the host.
+struct ForgetOnEnd {
+    locator: Arc<dyn HelperLocator>,
+    host: HostRef,
+}
+
+impl Drop for ForgetOnEnd {
+    fn drop(&mut self) {
+        self.locator.forget(&self.host);
+    }
+}
+
 /// What the user confirmed an install under: the login the host resolved
 /// to, the guard's revision and the host name typed. Checked again before each
 /// step that reaches the host.
@@ -1062,20 +1078,20 @@ impl HelperInstaller {
     /// What the host shows now comes first: an unsafe folder and a look that
     /// failed ([`Unavailable::Unchecked`]) are said even when an earlier
     /// install found the home noexec. Only a file the server says is not there
-    /// counts as absent. Anything at the helper's path that did not verify is
-    /// the user's to remove ([`Cure::Remove`]), since an install never
-    /// replaces it. Where the path is empty, a server without [`HARDLINK`]
+    /// counts as absent. A file at the helper's path is the user's to remove
+    /// ([`Cure::Remove`]) only when a verification of that file, made after
+    /// this look and uncached, ran and failed, and the path still shows the
+    /// same file: the locator's "none" may be a verdict kept from before
+    /// another desktop installed it. A verification that could not finish is
+    /// [`Unavailable::Unchecked`], with no removal. Where the path is empty, a server without [`HARDLINK`]
     /// gets no offer, since no install could publish there. The noexec mark
     /// is honoured, for a missing helper and for a trusted file that did not
     /// verify, only for the login, account, version and path it was observed
     /// with.
     async fn diagnose(&self, seen: &Seen) -> Result<String, (Unavailable, Cure)> {
         let plan = &seen.plan;
-        match self
-            .locator
-            .locate(&HostRef::Saved(plan.host.clone()))
-            .await
-        {
+        let at = HostRef::Saved(plan.host.clone());
+        match self.locator.locate(&at).await {
             Located::Verified(path) if path == plan.path => return Ok(path),
             // The locator's look failed: a trusted file there says nothing about
             // whether it runs, so it is tried again and never parked.
@@ -1093,10 +1109,29 @@ impl HelperInstaller {
             // The account's own private file on a home the last install found
             // noexec: the mount is the cause, and removing the file cures
             // nothing. Anything else there is removed by hand.
-            Look::Occupied { trusted } if trusted && marked().await => {
-                Err((Unavailable::NoExec, Cure::Nothing))
+            Look::Occupied { trusted, entry } => {
+                // A file is there although the locator said none: that verdict
+                // is stale, so it is dropped and the file is verified again.
+                self.locator.forget(&at);
+                match self.locator.locate(&at).await {
+                    Located::Verified(path) if path == plan.path => return Ok(path),
+                    Located::None => {}
+                    Located::Verified(_) | Located::Unknown => {
+                        return Err((Unavailable::Unchecked, Cure::Nothing));
+                    }
+                }
+                // The verification failed. It was of this file only if the
+                // path still shows it.
+                match seen.fs.lstat(&plan.path).await {
+                    Ok(now) if now.entry == entry => {}
+                    _ => return Err((Unavailable::Unchecked, Cure::Nothing)),
+                }
+                if trusted && marked().await {
+                    Err((Unavailable::NoExec, Cure::Nothing))
+                } else {
+                    Err((Unavailable::CheckFailed, Cure::Remove))
+                }
             }
-            Look::Occupied { .. } => Err((Unavailable::CheckFailed, Cure::Remove)),
             Look::Missing(why, update) => {
                 if !seen.fs.publishes_linked() {
                     Err((
@@ -1147,6 +1182,7 @@ impl HelperInstaller {
                     return Look::Occupied {
                         trusted: stat.entry.kind == EntryKind::File
                             && file_trusted(&stat, &plan.account),
+                        entry: stat.entry,
                     };
                 }
                 Err(FsError::NotFound(_)) => {}
@@ -1206,7 +1242,19 @@ impl HelperInstaller {
 
     /// Installs the helper on `host`, for a click. Re-reads the host and
     /// compares it with what the user confirmed before the first write.
+    ///
+    /// Every end forgets the locator's verdict of the host, in one place: a
+    /// guard dropped after the install's last step, so no return, including
+    /// one added later, can leave a verdict from before the install.
     pub async fn install(&self, request: InstallRequest, origin: Origin) -> InstallOutcome {
+        let _forget = ForgetOnEnd {
+            locator: Arc::clone(&self.locator),
+            host: HostRef::Saved(request.host.clone()),
+        };
+        self.install_steps(request, origin).await
+    }
+
+    async fn install_steps(&self, request: InstallRequest, origin: Origin) -> InstallOutcome {
         let seen = match self.see(&request.host).await {
             Ok(seen) => seen,
             Err(why) => return InstallOutcome::Rejected(Rejected::Unavailable(why)),
@@ -1369,12 +1417,9 @@ impl HelperInstaller {
         {
             tracing::warn!("a noexec home could not be recorded");
         }
-        // Whatever the install ended with, it changed or saw the host after any
-        // verdict the locator kept: a helper verified before a noexec run here,
-        // or "no helper" before one was published. The verdict is forgotten
-        // after what was seen is recorded, and a look that began before is not
+        // The locator's verdict is forgotten by `install` once this returns,
+        // after what was seen is recorded: a look that began before is not
         // kept, so the next look asks the host and the record decides.
-        self.locator.forget(&HostRef::Saved(host.clone()));
         outcome
     }
 
@@ -1761,9 +1806,10 @@ enum Look {
     /// What the host shows now, said before any kept mark: an unsafe folder,
     /// a look that failed.
     Shown(Unavailable),
-    /// Something is at the helper's path and did not verify. `trusted`: a
-    /// regular file of the account with no group or other write bit.
-    Occupied { trusted: bool },
+    /// Something is at the helper's path and the locator did not verify it.
+    /// `trusted`: a regular file of the account with no group or other write
+    /// bit. `entry`: what the look saw, to tell the same file again.
+    Occupied { trusted: bool, entry: RemoteEntry },
     /// No file: why, and whether an older version is there.
     Missing(Unavailable, bool),
 }

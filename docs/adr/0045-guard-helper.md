@@ -997,6 +997,18 @@ another way, the code's way is recorded here.
   the path. The one exception is the account's own private file on a home an
   earlier install found `noexec`: the status says `no-exec` and shows no
   manual step, since removing the file cures nothing.
+- `check-failed` and its `rm` step rest only on a check of the file now at
+  the path, run after the look that found it. The locator keeps a "no helper"
+  verdict for up to 10 minutes, so a file at the path contradicts a kept
+  verdict: the status drops it, runs `<path> version` uncached, and looks at
+  the path again. A matching version line reports the helper installed. A
+  wrong line or a non-zero exit, with the second look showing the same file,
+  gives `check-failed`. A check that cannot finish (a timeout, an exec or
+  transport error, a run with no exit status), a helper found at another
+  path, or a file that changed between the looks gives `unchecked` with
+  Check again and no manual step. Every end of an install drops the kept
+  verdict of its host, from one guard that also runs when the install is
+  dropped mid-way, so the status that follows looks afresh.
 - **Update helper** is always a create. A newer helper goes into its own
   version folder, `~/.local/share/tauminus/guard/<version>/`, and the older
   version's folder is never written, so no update replaces a file in place.

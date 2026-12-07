@@ -190,6 +190,23 @@ describe("GuardHelperSection", () => {
     expect(guard.written).toEqual([]);
   });
 
+  it("shows the helper installed, and no removal, when another desktop installed it first", async () => {
+    const guard = new FakeGuard();
+    const { view, part } = await section(guard);
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
+    // Another desktop of the same account installs a working helper.
+    guard.setHost(HOST, { installed: true });
+    await dialog.getByRole("button", { name: "Install helper" }).click();
+    await expect.element(dialog.getByRole("alert")).toMatchTextContent("left as it is");
+    // The refreshed status is the working helper: no offer, no removal.
+    await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
+    expect(dialog.getByRole("button", { name: "Install helper" }).elements()).toEqual([]);
+    expect(dialog.getByRole("group", { name: "Remove the file by hand" }).elements()).toEqual([]);
+    expect(dialog.getByText("rm '").elements()).toEqual([]);
+    expect(guard.written).toEqual([]);
+  });
+
   it("names the missing hardlink extension and offers no install after Check again", async () => {
     const guard = new FakeGuard();
     const { view, part } = await section(guard);

@@ -431,10 +431,13 @@ impl SshHosts {
         else {
             return Probe::Failed;
         };
-        if output.code == Some(0)
-            && !output.truncated
-            && output.stdout == expected_version_line().as_bytes()
-        {
+        // A run the server reported no exit status for (a signal, or a channel
+        // that closed first) says nothing about the file: it is not a verdict
+        // that the file fails its check, which would have the user remove it.
+        let Some(code) = output.code else {
+            return Probe::Failed;
+        };
+        if code == 0 && !output.truncated && output.stdout == expected_version_line().as_bytes() {
             Probe::Found(found)
         } else {
             Probe::None

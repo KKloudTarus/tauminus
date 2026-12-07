@@ -6,7 +6,7 @@
 //! records and the other ports of `HelperInstaller`. Fakes of our own ports
 //! only.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -1062,7 +1062,8 @@ impl GuardRecords for Records {
     }
 }
 
-pub(super) struct Guard(pub(super) Arc<Mutex<GuardRead>>);
+/// The guard of the rig's host: its read, and whether reading it fails.
+pub(super) struct Guard(pub(super) Arc<Mutex<GuardRead>>, pub(super) AtomicBool);
 
 /// The guard's fence: a policy save changes the read under the same lock.
 struct GuardFence {
@@ -1084,6 +1085,9 @@ impl QueueFence for GuardFence {
 impl InstallGuard for Guard {
     fn read<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<GuardRead, ()>> {
         Box::pin(async move {
+            if self.1.load(Ordering::SeqCst) {
+                return Err(());
+            }
             Ok(self
                 .0
                 .lock()
@@ -1124,6 +1128,18 @@ pub(super) struct Locator {
     /// keeps one per connection: a `path` set later is not seen until then.
     pub(super) keeps: AtomicBool,
     kept: Mutex<Kept>,
+    /// What the next looks answer, in order, before anything else.
+    pub(super) script: Mutex<VecDeque<Located>>,
+}
+
+impl Locator {
+    /// Whether a verdict is kept: no forget since the last look that kept one.
+    pub(super) fn keeps_a_verdict(&self) -> bool {
+        matches!(
+            *self.kept.lock().unwrap_or_else(PoisonError::into_inner),
+            Kept::Verdict(_)
+        )
+    }
 }
 
 /// The verdict the fake locator keeps.
@@ -1147,6 +1163,14 @@ impl HelperLocator for Locator {
 
     fn locate<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Located> {
         Box::pin(async move {
+            if let Some(next) = self
+                .script
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+            {
+                return next;
+            }
             {
                 let mut failing = self.failing.lock().unwrap_or_else(PoisonError::into_inner);
                 if *failing > 0 {
@@ -1240,11 +1264,14 @@ pub(super) fn rig() -> Rig {
     });
     let records = Arc::new(Records::default());
     *records.log.lock().unwrap() = Some(Arc::clone(&log));
-    let guard = Arc::new(Guard(Arc::new(Mutex::new(GuardRead {
-        label: "web".to_owned(),
-        confirm_name: None,
-        revision: 4,
-    }))));
+    let guard = Arc::new(Guard(
+        Arc::new(Mutex::new(GuardRead {
+            label: "web".to_owned(),
+            confirm_name: None,
+            revision: 4,
+        })),
+        AtomicBool::new(false),
+    ));
     let locator = Arc::new(Locator::default());
     let bindings = Arc::new(Bindings(Mutex::new("login-a".to_owned())));
     let installer = Arc::new(HelperInstaller::new(InstallerDeps {

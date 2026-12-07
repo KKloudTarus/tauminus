@@ -4,6 +4,7 @@
 mod bound;
 mod core;
 mod disclosed;
+mod ends;
 mod fake_host;
 mod fakes;
 mod install;

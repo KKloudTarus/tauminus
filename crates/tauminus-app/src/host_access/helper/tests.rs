@@ -688,3 +688,30 @@ async fn a_failed_look_is_unknown_and_not_kept_as_none() {
         Located::None
     );
 }
+
+/// A `version` run the server reported no exit status for (a signal, or a
+/// channel that closed first) is no verdict on the file: the locator says it
+/// is unknown and keeps nothing, so a status never tells the user to remove a
+/// helper on its strength. The next look runs it again.
+#[tokio::test]
+async fn a_version_run_with_no_exit_status_is_unknown_and_not_kept() {
+    use crate::ports::Located;
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.say_version(&format!(
+        "tauminus-guard {HELPER_VERSION} protocol {HELPER_PROTOCOL}\n"
+    ));
+    hosts.host.set_version_status(0);
+    hosts.host.set_version_unreported(true);
+    let host = reference(&hosts);
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &host).await,
+        Located::Unknown
+    );
+    hosts.host.set_version_unreported(false);
+    assert_eq!(
+        HelperLocator::locate(&*hosts.hosts, &host).await,
+        Located::Verified(hosts.host.helper_path())
+    );
+    assert_eq!(version_runs(&hosts), 2);
+}

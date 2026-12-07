@@ -166,15 +166,22 @@ export class FakeGuard implements GuardClient {
   /**
    * The host runs Windows, its home folder does not allow running programs, it
    * has an older helper or a file that fails its check at the helper's path,
-   * its SFTP server lacks hardlink@openssh.com, its files cannot be read, or it
-   * asks for its typed name.
+   * its SFTP server lacks hardlink@openssh.com, its files cannot be read, it
+   * asks for its typed name, or another desktop installed the helper.
    */
   setHost(
     hostId: string,
     patch: Partial<
       Pick<
         HostState,
-        "windows" | "noExec" | "older" | "confirmName" | "checkFailed" | "hardlink" | "unchecked"
+        | "windows"
+        | "noExec"
+        | "older"
+        | "confirmName"
+        | "checkFailed"
+        | "hardlink"
+        | "unchecked"
+        | "installed"
       >
     >,
   ): void {
@@ -400,8 +407,9 @@ export class FakeGuard implements GuardClient {
   installHelper(request: InstallRequestView): Promise<GuardInstallResultView> {
     const state = this.#host(request.hostId);
     if (state.windows) return outcome("rejected", WINDOWS_REASON);
-    // A file at the helper's path refuses the install before anything else.
-    if (state.checkFailed) {
+    // A file at the helper's path refuses the install before anything else,
+    // a working helper another desktop put there included.
+    if (state.checkFailed || state.installed) {
       return outcome(
         "rejected",
         "A file is at the helper's path, and it was left as it is. Check the helper again to see how to remove it.",
