@@ -85,6 +85,8 @@ def prepare(parent, name, target):
         return "EXISTS"
     parent_info = os.fstat(target)
     wrapper = b".tauminus-copy-" + secrets.token_hex(20).encode()
+    full = None
+    denied = None
     for base in stage_candidates(parent):
         with ExitStack() as stack:
             try:
@@ -92,7 +94,11 @@ def prepare(parent, name, target):
                 if os.fstat(fd).st_dev != parent_info.st_dev:
                     continue
                 os.mkdir(wrapper, 0o700, dir_fd=fd)
-            except OSError:
+            except OSError as error:
+                if error.errno in (errno.ENOSPC, errno.EDQUOT):
+                    full = error
+                elif error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    denied = error
                 continue
             try:
                 holder = open_directory(stack, wrapper, fd)
@@ -112,6 +118,10 @@ def prepare(parent, name, target):
                     pass
                 os.rmdir(wrapper, dir_fd=fd)
                 raise
+    if full is not None:
+        raise full
+    if denied is not None:
+        raise denied
     return "NO_STAGE"
 
 # Make the final namespace change while the staged directory is owner-writable.
@@ -242,7 +252,12 @@ try:
 except (AttributeError, NotImplementedError):
     result = "UNSUPPORTED"
 except OSError as error:
-    result = "IO %s" % error.errno
+    if error.errno in (errno.ENOSPC, errno.EDQUOT):
+        result = "DISK_FULL"
+    elif error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        result = "DENIED"
+    else:
+        result = "IO %s" % error.errno
 print("__TAUMINUS_DIR_BEGIN__")
 print(result)
 print("__TAUMINUS_DIR_END__")

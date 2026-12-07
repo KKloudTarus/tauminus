@@ -18,13 +18,29 @@ use crate::ipc::{CommandError, ErrorCode};
 pub(crate) async fn local_change(
     files: State<'_, Arc<Files>>,
     change: ChangeSpec,
-) -> Result<Option<u32>, CommandError> {
+) -> Result<Option<super::DirectoryWork>, CommandError> {
     if let ChangeSpec::SealDirectory { id, children } = change {
         files.seal_directory(u64::from(id), children.into_iter().map(u64::from).collect())?;
         return Ok(None);
     }
     match apply_change(change).await? {
-        Some((path, name, handle)) => super::directory_row(&files, 0, &path, &name, handle),
+        Some((path, name, handle)) => {
+            let work_path = handle
+                .unpublished()
+                .ok_or_else(|| invalid("Missing private work path"))?
+                .to_owned();
+            let id = match files.directory(0, &path, &name, Arc::clone(&handle)) {
+                Ok(id) => id,
+                Err(error) => {
+                    handle.discard_empty().await.map_err(super::sftp_failed)?;
+                    return Err(error.into());
+                }
+            };
+            Ok(Some(super::DirectoryWork {
+                id: u32::try_from(id).map_err(invalid)?,
+                work_path,
+            }))
+        }
         None => Ok(None),
     }
 }
@@ -67,54 +83,24 @@ pub(super) async fn apply_change(
                         .map_err(invalid)?;
                 }
                 let path = Path::new(checked(&parent)?).join(&name);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-                    std::fs::DirBuilder::new()
-                        .mode(0o700)
-                        .create(&path)
-                        .map_err(invalid)?;
-                    if mode.is_some_and(|mode| mode & 0o777 != 0o700) || modified.is_some() {
-                        let file = std::fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
-                            .open(&path)
-                            .map_err(invalid)?;
-                        return Ok(Some((
-                            path.to_string_lossy().into_owned(),
-                            name,
-                            Arc::new(LocalDirectory {
-                                file,
-                                mode,
-                                modified,
-                            })
-                                as Arc<dyn tauminus_app::ports::CopyDirectory>,
-                        )));
-                    }
-                    Ok(())
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt as _;
-                    let _ = mode;
-                    std::fs::create_dir(&path).map_err(invalid)?;
-                    if modified.is_some() {
-                        // Open the directory itself for FILE_WRITE_ATTRIBUTES. Reparse
-                        // points are opened as entries rather than followed.
-                        let file = std::fs::OpenOptions::new()
-                            .access_mode(0x0100)
-                            .custom_flags(0x0200_0000 | 0x0020_0000)
-                            .open(&path)
-                            .map_err(invalid)?;
-                        return Ok(Some((
-                            path.to_string_lossy().into_owned(),
-                            name,
-                            Arc::new(LocalDirectory { file, modified })
-                                as Arc<dyn tauminus_app::ports::CopyDirectory>,
-                        )));
-                    }
-                    Ok(())
-                }
+                let stage = tauminus_pty::LocalCopyStage::create(Path::new(&parent), name.as_ref())
+                    .map_err(invalid)?;
+                let work = stage
+                    .path()
+                    .to_str()
+                    .ok_or_else(|| invalid("Invalid staging path"))?
+                    .to_owned();
+                return Ok(Some((
+                    path.to_string_lossy().into_owned(),
+                    name,
+                    Arc::new(LocalDirectory {
+                        stage,
+                        published: std::sync::Mutex::new(false),
+                        work,
+                        mode,
+                        modified,
+                    }) as Arc<dyn tauminus_app::ports::CopyDirectory>,
+                )));
             }
             ChangeSpec::SealDirectory { .. } => unreachable!("handled by transfer queue"),
             ChangeSpec::Mkdir { path } => std::fs::create_dir(checked(&path)?),
@@ -150,21 +136,39 @@ pub(super) async fn apply_change(
 }
 
 struct LocalDirectory {
-    file: std::fs::File,
-    #[cfg(unix)]
+    stage: tauminus_pty::LocalCopyStage,
+    published: std::sync::Mutex<bool>,
+    work: String,
     mode: Option<u32>,
     modified: Option<u32>,
 }
 
 impl tauminus_app::ports::CopyDirectory for LocalDirectory {
+    fn unpublished(&self) -> Option<&str> {
+        Some(&self.work)
+    }
+    fn discard_empty(
+        &self,
+    ) -> tauminus_app::ports::BoxFuture<'_, Result<(), tauminus_app::ports::SftpError>> {
+        Box::pin(async { self.stage.discard_empty().map_err(Into::into) })
+    }
     fn finish(
         &self,
     ) -> tauminus_app::ports::BoxFuture<'_, Result<(), tauminus_app::ports::SftpError>> {
         Box::pin(async {
             let failed =
                 |error: std::io::Error| tauminus_app::ports::SftpError::Server(error.to_string());
+            let mut published = self
+                .published
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !*published {
+                self.stage.publish().map_err(failed)?;
+                *published = true;
+            }
             if let Some(seconds) = self.modified {
-                self.file
+                self.stage
+                    .file()
                     .set_modified(
                         std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds.into()),
                     )
@@ -173,10 +177,13 @@ impl tauminus_app::ports::CopyDirectory for LocalDirectory {
             #[cfg(unix)]
             if let Some(mode) = self.mode {
                 use std::os::unix::fs::PermissionsExt as _;
-                self.file
+                self.stage
+                    .file()
                     .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
                     .map_err(failed)?;
             }
+            #[cfg(not(unix))]
+            let _ = self.mode;
             Ok(())
         })
     }

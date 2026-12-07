@@ -1662,11 +1662,16 @@ pub trait CopyDirectory: Send + Sync + 'static {
 /// A private server-side directory and its publication receipt. These are
 /// retained by the queue independently of the SSH session that created them.
 #[derive(Clone, Debug)]
+pub enum DirectoryIdentity {
+    Native(String),
+    Sftp { uid: u32, nonce: String },
+}
+
+#[derive(Clone, Debug)]
 pub struct RemoteCopyDirectory {
     pub destination: String,
     pub work_path: String,
-    /// Present for a protected stage. Direct SFTP creation never changes metadata by path afterwards.
-    pub identity: Option<String>,
+    pub identity: DirectoryIdentity,
     pub mode: u32,
     pub modified: Option<u64>,
 }

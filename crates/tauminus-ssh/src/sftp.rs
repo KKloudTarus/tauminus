@@ -13,6 +13,7 @@
 
 mod copy_directory;
 mod project_fs;
+mod sftp_directory;
 mod transfer;
 
 pub use project_fs::SftpProjectFs;
@@ -800,10 +801,11 @@ impl SftpPort for Sftp {
         dir: &'a RemoteCopyDirectory,
     ) -> BoxFuture<'a, Result<(), SftpError>> {
         Box::pin(async move {
-            if let Some(identity) = dir.identity.as_deref() {
-                self.directory_request(&["discard", &dir.destination, &dir.work_path, identity])
-                    .await?;
-            }
+            let tauminus_app::ports::DirectoryIdentity::Native(identity) = &dir.identity else {
+                return self.discard_sftp_directory(dir).await;
+            };
+            self.directory_request(&["discard", &dir.destination, &dir.work_path, identity])
+                .await?;
             Ok(())
         })
     }

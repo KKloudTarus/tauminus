@@ -32,7 +32,7 @@ export interface FilesClient {
   localList(path: string): Promise<Listing>;
   localEntry(path: string): Promise<EntryView>;
   localHome(): Promise<string>;
-  localChange(change: ChangeSpec): Promise<void | number>;
+  localChange(change: ChangeSpec): Promise<void | number | { id: number; workPath: string }>;
   pick(folder: boolean): Promise<string[]>;
   localCopy(path: string, into: string): Promise<number>;
   download(id: number, remote: string, into: string, overwrite: boolean): Promise<number>;

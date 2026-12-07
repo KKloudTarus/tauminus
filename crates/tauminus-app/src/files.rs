@@ -154,10 +154,7 @@ struct DirectoryPublication {
 
 impl crate::ports::CopyDirectory for DirectoryPublication {
     fn unpublished(&self) -> Option<&str> {
-        self.directory
-            .identity
-            .as_ref()
-            .map(|_| self.directory.work_path.as_str())
+        Some(&self.directory.work_path)
     }
 
     fn discard_empty(&self) -> crate::ports::BoxFuture<'_, Result<(), SftpError>> {
@@ -179,9 +176,6 @@ impl crate::ports::CopyDirectory for DirectoryPublication {
 
     fn finish(&self) -> crate::ports::BoxFuture<'_, Result<(), SftpError>> {
         Box::pin(async move {
-            if self.directory.identity.is_none() {
-                return Ok(());
-            }
             let queue = self.queue.upgrade().ok_or(SftpError::Closed)?;
             let session = open_side(&queue, &self.side)
                 .await
@@ -537,7 +531,6 @@ impl Files {
     ) -> Result<u64, FilesError> {
         let (host, login, prompter) = self.session_parts(session)?;
         let path = directory.destination.clone();
-        let direct = directory.identity.is_none();
         let job = DirectoryPublication {
             queue: Arc::downgrade(&self.inner),
             side: Side {
@@ -547,11 +540,7 @@ impl Files {
             },
             directory,
         };
-        let row = self.directory(session, &path, name, Arc::new(job))?;
-        if direct && let Some(item) = self.inner.lock().items.get_mut(&row) {
-            item.note = Some("This SFTP server applies directory permissions at creation and cannot safely restore the directory's modification time after copying children.".into());
-        }
-        Ok(row)
+        self.directory(session, &path, name, Arc::new(job))
     }
 
     /// Releases the directory once every descendant has stopped writing or retrying.

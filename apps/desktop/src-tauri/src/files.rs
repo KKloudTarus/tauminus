@@ -428,17 +428,6 @@ pub(crate) async fn sftp_change(
     result.map(|()| None).map_err(sftp_failed)
 }
 
-fn directory_row(
-    files: &Files,
-    session: u32,
-    path: &str,
-    name: &str,
-    handle: Arc<dyn tauminus_app::ports::CopyDirectory>,
-) -> Result<Option<u32>, CommandError> {
-    let id = files.directory(u64::from(session), path, name, handle)?;
-    u32::try_from(id).map(Some).map_err(invalid)
-}
-
 /// A folder on this machine. Links are listed as links, not followed.
 #[tauri::command]
 #[specta::specta]

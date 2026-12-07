@@ -660,7 +660,10 @@ export const commands = {
 	workPath: string,
 } | null, CommandError>(__TAURI_INVOKE("sftp_change", { id, change })),
 	/**  Local changes initiated in a file pane. Removing a directory requires it to be empty. */
-	localChange: (change: ChangeSpec) => typedError<number | null, CommandError>(__TAURI_INVOKE("local_change", { change })),
+	localChange: (change: ChangeSpec) => typedError<{
+	id: number,
+	workPath: string,
+} | null, CommandError>(__TAURI_INVOKE("local_change", { change })),
 	/**  Opens the native multi-file or folder picker for a local transfer source. */
 	transferPick: (folder: boolean) => typedError<string[], CommandError>(__TAURI_INVOKE("transfer_pick", { folder })),
 	/**  Queues a local file through the same anchored reader used for project downloads. */

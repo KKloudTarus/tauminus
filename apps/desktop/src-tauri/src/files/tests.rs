@@ -231,7 +231,12 @@ async fn a_local_folder_keeps_its_native_backslash_component() {
     for invalid in [".", "..", "a/b", "a/", "./a", "/a"] {
         assert!(local::apply_change(make(invalid, true)).await.is_err());
     }
-    local::apply_change(make(name, true)).await.unwrap();
+    let (_, _, stage) = local::apply_change(make(name, true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!dir.join(name).exists());
+    stage.finish().await.unwrap();
     assert_eq!(read_local(&dir, 1).unwrap().entries[0].name, name);
     assert!(dir.join(name).is_dir());
     std::fs::remove_dir_all(dir).unwrap();
@@ -304,7 +309,8 @@ async fn remote_folder_component_uses_the_download_name_policy() {
     };
     assert!(local::apply_change(make("notes\u{202e}")).await.is_err());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    local::apply_change(make("notes")).await.unwrap();
+    let (_, _, stage) = local::apply_change(make("notes")).await.unwrap().unwrap();
+    stage.finish().await.unwrap();
     assert!(dir.join("notes").is_dir());
     #[cfg(unix)]
     {
@@ -367,14 +373,17 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(mode(&target), 0o700);
+        let work = Path::new(&folder.work_path);
+        let folder = folder.id;
+        assert!(!target.exists());
+        assert_eq!(mode(work), 0o700);
         // Reserve the child's final name to exercise a real failure followed by a retry.
-        std::fs::write(target.join(r"work\notes"), b"occupied").unwrap();
+        std::fs::write(work.join(r"work\notes"), b"occupied").unwrap();
         let file = local::transfer_local(
             app.state(),
             app.state(),
             child.to_str().unwrap().into(),
-            target.to_str().unwrap().into(),
+            work.to_str().unwrap().into(),
         )
         .unwrap();
         files.pause(u64::from(folder)).unwrap();
@@ -404,11 +413,11 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
             }
         };
         wait(file, TransferStatus::Failed).await;
-        assert_eq!(mode(&target), 0o700);
-        std::fs::remove_file(target.join(r"work\notes")).unwrap();
+        assert_eq!(mode(work), 0o700);
+        std::fs::remove_file(work.join(r"work\notes")).unwrap();
         files.retry(u64::from(file)).unwrap();
         wait(file, TransferStatus::Completed).await;
-        assert_eq!(mode(&target), 0o700);
+        assert_eq!(mode(work), 0o700);
         files.resume(u64::from(folder)).unwrap();
         wait(folder, TransferStatus::Completed).await;
     });

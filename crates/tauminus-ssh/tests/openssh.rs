@@ -3190,12 +3190,18 @@ async fn a_staged_directory_finishes_on_a_new_connection_after_a_child_upload_is
 }
 
 #[tokio::test]
-async fn an_sftp_only_account_copies_writable_folders_and_refuses_unsafe_metadata_changes() {
+async fn an_sftp_only_account_copies_read_only_and_writable_folders_with_final_times() {
     use std::os::unix::fs::PermissionsExt;
     let Some(sshd_bin) = sshd_binary() else {
         return;
     };
     let client = Client::new("");
+    let home = client.scratch.path("private-home");
+    let shared = client.scratch.path("shared-landing");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
     let key = client.user_key("id", "");
     let sshd = Sshd::start(
         &sshd_bin,
@@ -3204,7 +3210,7 @@ async fn an_sftp_only_account_copies_writable_folders_and_refuses_unsafe_metadat
         SshdOptions {
             extra: vec![
                 "Subsystem sftp internal-sftp".into(),
-                "ForceCommand internal-sftp".into(),
+                format!("ForceCommand internal-sftp -d {}", home.display()),
             ],
             ..SshdOptions::default()
         },
@@ -3221,27 +3227,54 @@ async fn an_sftp_only_account_copies_writable_folders_and_refuses_unsafe_metadat
         .await
         .unwrap();
     let sftp = connection.open_sftp().await.unwrap();
-    let path = client.scratch.path("writable");
-    let receipt = sftp
-        .copy_directory(path.to_str().unwrap(), 0o755, Some(1_700_000_000))
-        .await
-        .unwrap();
-    assert!(receipt.identity.is_none());
-    assert_eq!(receipt.work_path, path.to_str().unwrap());
-    sftp.mkdir(&format!("{}/child", receipt.work_path))
-        .await
-        .unwrap();
-    sftp.publish_directory(&receipt).await.unwrap();
-    assert!(path.join("child").is_dir());
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o755
-    );
-    let read_only = client.scratch.path("read-only");
-    let err = sftp
-        .copy_directory(read_only.to_str().unwrap(), 0o555, None)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("read-only"), "{err}");
-    assert!(!read_only.exists());
+    use std::os::unix::fs::MetadataExt as _;
+    for (mode, landing) in [
+        (0o555, &home),
+        (0o755, &home),
+        (0o555, &shared),
+        (0o755, &shared),
+    ] {
+        let path = landing.join(format!("mode-{mode:o}"));
+        let modified = 1_700_000_000;
+        let stage = sftp
+            .copy_directory(path.to_str().unwrap(), mode, Some(modified))
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        assert!(matches!(
+            stage.identity,
+            tauminus_app::ports::DirectoryIdentity::Sftp { .. }
+        ));
+        assert!(std::path::Path::new(&stage.work_path).starts_with(&home));
+        let source = client.scratch.path(&format!("source-{mode:o}"));
+        std::fs::write(&source, b"child contents").unwrap();
+        let job = tauminus_app::ports::Upload {
+            local: source,
+            remote: format!("{}/child", stage.work_path),
+            host: "fixture".into(),
+            overwrite: false,
+            state: client.scratch.path("state"),
+            resume: true,
+            owner: 0,
+        };
+        let (progress, _) =
+            tokio::sync::watch::channel(tauminus_app::ports::TransferProgress::default());
+        let (_stop, cancel) = tokio::sync::watch::channel(());
+        sftp.upload(&job, progress, cancel).await.unwrap();
+        connection
+            .open_sftp()
+            .await
+            .unwrap()
+            .publish_directory(&stage)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(path.join("child")).unwrap(),
+            b"child contents"
+        );
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, mode);
+        assert_eq!(meta.mtime(), i64::try_from(modified).unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }

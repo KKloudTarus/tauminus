@@ -10,6 +10,43 @@ use std::time::Duration;
 use tauminus_app::ports::{RemoteCopyDirectory, SftpError};
 
 const HELPER: &str = include_str!("copy_directory.py");
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn staging_reports_exhausted_storage_separately_from_a_denied_create() {
+    let fixture = r#"import errno, os, sys, tempfile
+from unittest.mock import patch
+helper = sys.stdin.read()
+with tempfile.TemporaryDirectory() as target:
+    path = os.fsencode(target + '/copy')
+    sys.argv = ['helper', b'prepare'.hex(), path.hex()]
+    for code in (errno.ENOSPC, errno.EDQUOT, errno.EACCES):
+        with patch('ctypes.CDLL'), patch('os.mkdir', side_effect=OSError(code, os.strerror(code))):
+            exec(helper, {})
+"#;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut python = Command::new("python3")
+        .args(["-c", fixture])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    python
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HELPER.as_bytes())
+        .unwrap();
+    let output = python.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<_> = stdout
+        .lines()
+        .filter(|line| !line.starts_with("__"))
+        .collect();
+    assert_eq!(replies, ["DISK_FULL", "DISK_FULL", "DENIED"]);
+}
 const PROBE: &str = r#"import ctypes, sys
 lib = ctypes.CDLL(None)
 supported = (sys.platform.startswith("linux") and hasattr(lib, "renameat2")) or (sys.platform == "darwin" and hasattr(lib, "renameatx_np"))
@@ -56,6 +93,12 @@ impl Sftp {
             )),
             "EXISTS" => Err(SftpError::Exists(destination.into())),
             "CHANGED" => Err(SftpError::Changed),
+            "DISK_FULL" => Err(SftpError::Server(
+                "The destination disk is full or its storage quota was reached".into(),
+            )),
+            "DENIED" => Err(SftpError::Server(
+                "Permission denied when writing the destination directory".into(),
+            )),
             "UNSUPPORTED" => Err(SftpError::Server(
                 "The server does not support exclusive directory publication".into(),
             )),
@@ -87,31 +130,9 @@ impl Sftp {
         modified: Option<u64>,
     ) -> Result<RemoteCopyDirectory, SftpError> {
         if !self.has_directory_helper().await {
-            if mode & 0o300 != 0o300 {
-                return Err(SftpError::Server("This server cannot safely finish a read-only directory copy. Its SSH account needs Python 3 and exclusive directory rename support.".into()));
-            }
-            // MKDIR is exclusive. All metadata is supplied in the create
-            // request; no subsequently resolved path receives a chmod or timestamp.
-            let time = modified.and_then(|s| u32::try_from(s).ok());
-            self.raw
-                .mkdir(
-                    destination,
-                    super::FileAttributes {
-                        permissions: Some(mode & 0o777),
-                        atime: time,
-                        mtime: time,
-                        ..super::FileAttributes::default()
-                    },
-                )
-                .await
-                .map_err(super::server_error)?;
-            return Ok(RemoteCopyDirectory {
-                destination: destination.into(),
-                work_path: destination.into(),
-                mode,
-                modified,
-                identity: None,
-            });
+            return self
+                .prepare_sftp_directory(destination, mode, modified)
+                .await;
         }
         let result = self.directory_request(&["prepare", destination]).await?;
         let mut fields = result.split_ascii_whitespace();
@@ -137,7 +158,7 @@ impl Sftp {
         let receipt = RemoteCopyDirectory {
             destination: destination.into(),
             work_path,
-            identity: Some(identity.into()),
+            identity: tauminus_app::ports::DirectoryIdentity::Native(identity.into()),
             mode,
             modified,
         };
@@ -165,8 +186,8 @@ impl Sftp {
         &self,
         dir: &RemoteCopyDirectory,
     ) -> Result<(), SftpError> {
-        let Some(identity) = dir.identity.as_deref() else {
-            return Ok(());
+        let tauminus_app::ports::DirectoryIdentity::Native(identity) = &dir.identity else {
+            return self.publish_sftp_directory(dir).await;
         };
         let modified = dir.modified.map_or_else(|| "-".into(), |m| m.to_string());
         match self
