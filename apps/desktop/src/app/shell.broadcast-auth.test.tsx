@@ -10,6 +10,7 @@ import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 import { fakeSessions } from "@/ipc/fake.ts";
+import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import { fakeHistory } from "@/ipc/fake-history.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
@@ -21,6 +22,7 @@ import type {
   LinkView,
   SessionClient,
   SessionSpec,
+  WorkspacesClient,
 } from "@/ipc/index.ts";
 import { AppShell } from "./shell.ts";
 
@@ -32,7 +34,12 @@ afterEach(() => {
 
 async function twoPanes(
   gateInput: AgentsClient["gateInput"] = () => ({ kind: "allowed" }),
-  options: { sessions?: SessionClient; spec?: SessionSpec; hostLinks?: HostLinkClient } = {},
+  options: {
+    sessions?: SessionClient;
+    spec?: SessionSpec;
+    hostLinks?: HostLinkClient;
+    workspace?: WorkspacesClient;
+  } = {},
 ) {
   const app = new AppShell({
     gateInput,
@@ -47,6 +54,7 @@ async function twoPanes(
     clipboard: undefined,
   });
   shells.push(app);
+  if (options.workspace) await app.restoreWorkspace(options.workspace);
   app.workspace.newTab(HOME_TERMINAL, options.spec);
   expect(app.workspace.split("row", { kind: "local", project: "home" }).ok).toBe(true);
   const [left, right] = paneIds(app.workspace.activeTab!.root);
@@ -736,6 +744,45 @@ describe("broadcast at authentication prompts", () => {
       );
     },
   );
+
+  it("waits for broadcast withdrawal before hiding retained terminals in a named workspace switch", async () => {
+    const releases: (() => void)[] = [];
+    let holdRemoval = false;
+    const { sessions, writes, held } = heldWrites((apply) => {
+      if (!holdRemoval) return apply();
+      return new Promise<void>((resolve) =>
+        releases.push(() => {
+          apply();
+          resolve();
+        }),
+      );
+    });
+    const store = fakeWorkspace();
+    const { app, one, two } = await twoPanes(undefined, { sessions, workspace: store });
+    await store.saveNamed("Empty", { tabs: [] });
+    const { id } = (await store.listNamed())[0]!;
+    const oldTab = app.workspace.activeTab!.id;
+    broadcastTab(app);
+    one.terminal.input("x");
+    await vi.waitFor(() => expect(held.has(two.sessionId!)).toBe(true));
+    holdRemoval = true;
+    app.setWorkspaceAction("open");
+    const opening = app.openNamedWorkspace(id);
+    await vi.waitFor(() =>
+      expect(releases.length || app.workspace.activeTab?.id !== oldTab).toBeTruthy(),
+    );
+    expect(app.workspace.activeTab?.id).toBe(oldTab);
+    expect(releases).toHaveLength(2);
+    expect(app.workspace.getRetainedTerminals()).toHaveLength(0);
+    for (const release of releases) release();
+    await opening;
+    expect(app.workspace.activeTab?.id).not.toBe(oldTab);
+    expect(app.workspace.getRetainedTerminals().some(({ terminal }) => terminal === two)).toBe(
+      true,
+    );
+    held.get(two.sessionId!)!.answer(true);
+    expect(writes.get(two.sessionId!)).toEqual([]);
+  });
 
   it("carries the source's parsed output with a completion and its peer copies", async () => {
     const { sessions, guarded, held } = heldWrites();

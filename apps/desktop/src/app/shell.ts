@@ -2887,6 +2887,15 @@ export class AppShell {
         throw new Error(`Could not detach the current session: ${messageOf(failure.reason)}`);
       if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
       // A process can exit or a tab can change while the backend detaches its client.
+      for (
+        let pending = this.broadcast.clearForLayoutChange();
+        pending;
+        pending = this.broadcast.clearForLayoutChange()
+      ) {
+        // oxlint-disable-next-line no-await-in-loop -- a pane may rejoin while a previous removal is pending.
+        await pending;
+        if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+      }
       const reuse = this.#planNamedSwitch(loaded);
       this.#stopSaving?.();
       this.#heldWorkspace = undefined;

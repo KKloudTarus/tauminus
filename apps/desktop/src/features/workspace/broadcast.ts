@@ -10,7 +10,7 @@ import type { PaneId } from "./layout.ts";
 export class Broadcast {
   #panes: ReadonlySet<PaneId> = new Set();
   #desired = new Set<PaneId>();
-  readonly #pending = new Map<PaneId, number>();
+  readonly #pending = new Map<PaneId, { acknowledgement?: Promise<void> }>();
   readonly #membership = new Map<PaneId, number>();
   #generation = 0;
   readonly #invalidate: ((pane: PaneId) => void | Promise<void>) | undefined;
@@ -64,6 +64,16 @@ export class Broadcast {
     if (this.#desired.size > 0) this.#set(new Set());
   }
 
+  /** A live terminal may leave the active layout only after its last removal was acknowledged. */
+  clearForLayoutChange(): Promise<void> | undefined {
+    this.clear();
+    if (this.#pending.size === 0) return undefined;
+    const acknowledgements = [...this.#pending.values()].flatMap(
+      (change) => change.acknowledgement ?? [],
+    );
+    return Promise.all(acknowledgements).then(() => {});
+  }
+
   /** A pane can be closed while its request to join is still pending. */
   retain(open: ReadonlySet<PaneId>): void {
     for (const pane of this.#desired) if (!open.has(pane)) this.remove(pane);
@@ -81,12 +91,13 @@ export class Broadcast {
       const joining = panes.has(pane);
       if (previous.has(pane) === joining) continue;
       const generation = ++this.#generation;
-      this.#pending.set(pane, generation);
+      const change: { acknowledgement?: Promise<void> } = {};
+      this.#pending.set(pane, change);
       // Stop routing new keys as soon as the user changes the selection.
       // The badge describes the native decision and changes only after its acknowledgement.
       this.#membership.delete(pane);
       const apply = () => {
-        if (this.#pending.get(pane) !== generation) return;
+        if (this.#pending.get(pane) !== change) return;
         this.#pending.delete(pane);
         if (joining) this.#membership.set(pane, generation);
         const confirmed = new Set(this.#panes);
@@ -97,8 +108,9 @@ export class Broadcast {
       };
       const acknowledgement = this.#invalidate?.(pane);
       if (acknowledgement) {
+        change.acknowledgement = acknowledgement;
         void acknowledgement.then(apply, (error: unknown) => {
-          if (this.#pending.get(pane) !== generation) return;
+          if (this.#pending.get(pane) !== change) return;
           this.#pending.delete(pane);
           if (this.#panes.has(pane)) {
             this.#desired.add(pane);
