@@ -1113,6 +1113,48 @@ mod transfers {
     const OFFER: &[u8] = b"rz\r**\x18B00000000000000\r\x8a\x11";
 
     #[tokio::test]
+    async fn a_transfer_offer_before_handoff_refuses_automatic_input_until_declined() {
+        let mut w = world();
+        let (peer_tx, _peer_input) = mpsc::channel(8);
+        let (_keep_peer, peer_events) = mpsc::channel(8);
+        let peer = attach(&w.sessions, peer_tx, peer_events, &RecordingSink::default());
+        let guards = [crate::agents::InputGuard {
+            session: w.id,
+            epoch: 0,
+            seen: None,
+        }];
+        // A broadcast was ready for both panes before the new offer.
+        assert!(w.sessions.gate(w.id, false).unwrap());
+        w.events
+            .send(TerminalEvent::Output(OFFER.to_vec()))
+            .await
+            .unwrap();
+        until("transfer offer", || {
+            w.host.offers.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        for target in [w.id, peer] {
+            let mut calls = 0;
+            let result = w.sessions.start_guarded_input(target, &guards, &[], || {
+                calls += 1;
+                std::task::Poll::Ready(true)
+            });
+            assert_eq!(result, Err(Refusal::Transferring), "write at {target:?}");
+            assert_eq!(calls, 0);
+        }
+        assert!(w.input.try_recv().is_err());
+        w.sessions
+            .answer_transfer(w.id, 1, TransferAnswer::Decline)
+            .unwrap();
+        until("decline", || w.sessions.gate(w.id, false).is_ok()).await;
+        assert_eq!(
+            w.sessions
+                .start_guarded_input(peer, &guards, &[], || std::task::Poll::Ready(true)),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
     async fn an_offer_waits_for_the_user_and_a_decline_shows_it_as_it_came() {
         let mut w = world();
         let mut printed = b"$ cat notes\r\n".to_vec();

@@ -131,6 +131,7 @@ fn unknown_starting_stale_and_inferred_have_distinct_reasons() {
         Refusal::Failed,
         Refusal::SecretPrompt,
         Refusal::SoftwareFlow,
+        Refusal::Transferring,
         Refusal::Retargeted,
         Refusal::PromptMoved,
     ]

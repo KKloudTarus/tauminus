@@ -139,8 +139,6 @@ struct SessionControl {
     /// `received` when a password was last filled. 0 at first, which no
     /// fill sees: a fill needs a prompt, so output.
     filled_at: AtomicU64,
-    /// A transfer's offer waits, or files come: no keys go to the session.
-    transferring: AtomicBool,
     /// The user's answer to an offer, and the offer's number, for the pump.
     transfer_answer: Mutex<Option<(u64, TransferAnswer)>>,
     transfer_answered: Notify,
@@ -166,6 +164,9 @@ pub const RECENT_OUTPUT: usize = 16 * 1024;
 /// O(min(chunk, `RECENT_OUTPUT`)) and moves nothing already kept.
 #[derive(Debug, Default)]
 struct Recent {
+    /// Held under the output lock so a transfer and the first automatic write
+    /// cannot both take ownership of the terminal.
+    transferring: bool,
     buf: Vec<u8>,
     /// Where the oldest byte is, once `buf` is full.
     start: usize,
@@ -341,7 +342,7 @@ impl SessionManager {
     ) -> Result<(), SessionError> {
         let control = self.control(id)?;
         // Only the offer waiting now: none is kept for one still to come.
-        if !control.transferring.load(Ordering::Acquire)
+        if !lock(&control.recent).transferring
             || control.transfer_offer.load(Ordering::Relaxed) != offer
         {
             return Ok(());
@@ -370,7 +371,7 @@ impl SessionManager {
     /// none runs.
     pub fn cancel_transfer(&self, id: SessionId) -> Result<(), SessionError> {
         let control = self.control(id)?;
-        if control.transferring.load(Ordering::Acquire) {
+        if lock(&control.recent).transferring {
             Self::cancel(&control);
         }
         Ok(())
@@ -554,7 +555,7 @@ impl SessionManager {
     /// instead, and is not sent.
     fn gate(&self, id: SessionId, interrupt: bool) -> Result<bool, SessionError> {
         let control = self.control(id)?;
-        if !control.transferring.load(Ordering::Acquire) {
+        if !lock(&control.recent).transferring {
             return Ok(true);
         }
         if interrupt {
@@ -626,6 +627,9 @@ impl SessionManager {
         for (id, seen) in panes {
             let entry = sessions.get(&id).ok_or(Refusal::Retargeted)?;
             let recent = lock(&entry.control.recent);
+            if recent.transferring {
+                return Err(Refusal::Transferring);
+            }
             let received = entry.control.received.load(Ordering::Relaxed);
             let echo = if id == target { &[][..] } else { source_echo };
             if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo)) {
@@ -1011,9 +1015,7 @@ impl<S: OutputSink> Pump<S> {
             self.control
                 .transfer_waiting
                 .store(wants_code(transfer.waiting()), Ordering::Release);
-            self.control
-                .transferring
-                .store(transfer.busy(), Ordering::Release);
+            lock(&self.control.recent).transferring = transfer.busy();
             transfer.announce();
         }
         if shown.is_empty() {
@@ -1079,9 +1081,7 @@ impl<S: OutputSink> Pump<S> {
                 self.control
                     .transfer_waiting
                     .store(wants_code(transfer.waiting()), Ordering::Release);
-                self.control
-                    .transferring
-                    .store(transfer.busy(), Ordering::Release);
+                lock(&self.control.recent).transferring = transfer.busy();
                 transfer.announce();
                 shown
             }

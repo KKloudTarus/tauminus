@@ -50,6 +50,8 @@ pub enum Refusal {
     /// A serial line under XON/XOFF: the device can hold a write it took
     /// until a later prompt shows, and nothing here can see that.
     SoftwareFlow,
+    /// A file transfer owns the terminal input.
+    Transferring,
     /// The pane left the broadcast it was typed for, or its sign-in state
     /// changed, after the input was decided and before it was sent.
     Retargeted,
@@ -75,6 +77,7 @@ impl Refusal {
             Self::Changed => "status changed since confirmation",
             Self::Failed => "the terminal did not accept the input",
             Self::SecretPrompt => "the terminal is asking for a password or another secret",
+            Self::Transferring => "a file transfer is using the terminal",
             Self::SoftwareFlow => {
                 "the serial line uses XON/XOFF flow control, which can hold input for a later prompt"
             }
