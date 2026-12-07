@@ -3,7 +3,8 @@
 
 import { formatEndpoint } from "@/features/ssh/destination.ts";
 import { labelsOf, type OpenRow } from "@/features/agents/AgentsRegion.tsx";
-import { cliName, inputCountLabel } from "@/features/agents/agents-list.ts";
+import { type AgentsSnapshot, reportedInputLabel } from "@/features/agents/agents-store.ts";
+import { cliName } from "@/features/agents/agents-list.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 import { snippetTitle } from "@/features/snippets/snippets-store.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
@@ -21,6 +22,7 @@ export function paletteCommands(
   names: ReadonlyMap<string, string>,
   snippets: readonly SnippetView[],
   openAgent?: (target: OpenRow) => void,
+  agentList: AgentsSnapshot | undefined = shell.agentSessions?.getSnapshot(),
 ): Command[] {
   const hostNames = new Map(hosts.map((host) => [host.id, host.label]));
   const projectsById = new Map(projects.map((project) => [project.id, project]));
@@ -64,7 +66,7 @@ export function paletteCommands(
   );
   const listedAgents = new Set<string>();
   const agents = openAgent
-    ? (shell.agentSessions?.getSnapshot().rows ?? []).map((row): Command => {
+    ? (agentList?.rows ?? []).map((row): Command => {
         const id = agentKeyId(row.key);
         listedAgents.add(id);
         const listed = labels.session(row);
@@ -90,7 +92,7 @@ export function paletteCommands(
       group: "Navigate",
       label: "Needs input",
       keywords: ["attention", "waiting", "agents"],
-      target: inputCountLabel(shell.agentSessions?.getSnapshot().needsInput ?? 0),
+      target: reportedInputLabel(agentList),
       run: () => shell.setNeedsInputOpen(true),
     },
     ...openTabs,

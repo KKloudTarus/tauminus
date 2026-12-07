@@ -11,17 +11,17 @@ import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { useFlyout } from "@/features/sidebar/HostFlyout.tsx";
 import { agentKeyId, type FilesClient, type TransferView } from "@/ipc/index.ts";
 
+import { reportedInputLabel } from "./agents-store.ts";
 import { labelsOf, useOpenRow } from "./AgentsRegion.tsx";
-import { cliName, inputCountLabel, inputRows, questionTime, statusLabel } from "./agents-list.ts";
+import { cliName, inputRows, questionTime, statusLabel } from "./agents-list.ts";
 
 const noSubscribe = () => () => {};
 
 export function NeedsInputButton({ shell }: { shell: AppShell }) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
-  const count = useSyncExternalStore(
-    shell.agentSessions?.subscribe ?? noSubscribe,
-    () => shell.agentSessions?.getSnapshot().needsInput ?? 0,
+  const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
+    shell.agentSessions?.getSnapshot(),
   );
   return (
     <>
@@ -33,8 +33,11 @@ export function NeedsInputButton({ shell }: { shell: AppShell }) {
         className="inline-flex items-center gap-1 whitespace-nowrap hover:text-foreground"
         onClick={() => shell.setNeedsInputOpen(!open)}
       >
-        <AsksInput aria-hidden className={count ? "size-3 text-status-attention" : "size-3"} />
-        {inputCountLabel(count)}
+        <AsksInput
+          aria-hidden
+          className={snapshot?.needsInput ? "size-3 text-status-attention" : "size-3"}
+        />
+        {reportedInputLabel(snapshot)}
       </button>
       {open && button && <NeedsInputPopover shell={shell} opener={button} />}
     </>
@@ -78,13 +81,18 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
   return (
     <AttentionPanel opener={opener} close={close}>
       <h2 className="tm-flyout-head py-2 font-semibold">
-        Needs input <span className="text-muted">{rows.length}</span>
+        Needs input{" "}
+        {snapshot?.loaded && snapshot.error === undefined && (
+          <span className="text-muted">{rows.length}</span>
+        )}
       </h2>
       <div className="tm-flyout-body">
         {rows.length === 0 && (
           <p className="px-2 py-2 text-muted">
             {snapshot?.error ??
-              (snapshot && !snapshot.loaded ? "Loading agent sessions…" : "Nothing needs input")}
+              (snapshot && !snapshot.loaded
+                ? "Loading agent sessions…"
+                : reportedInputLabel(snapshot))}
           </p>
         )}
         <ul>

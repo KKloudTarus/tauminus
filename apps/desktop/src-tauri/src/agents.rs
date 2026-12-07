@@ -1387,6 +1387,8 @@ pub(crate) struct AgentRowView {
     /// When this question text first appeared, on the host's clock.
     pub(crate) asked_ms: Option<f64>,
     pub(crate) result: Option<TurnResultView>,
+    /// The exact turn-end serial, encoded as decimal for JavaScript.
+    pub(crate) result_serial: String,
     pub(crate) source: Option<EvidenceSourceView>,
     /// Evidence may have been missed: a lost link, a detach or a journal
     /// gap. The status may be cached.
@@ -1442,6 +1444,7 @@ impl From<&AgentRow> for AgentRowView {
                 InputKind::Question => InputKindView::Question,
                 InputKind::SignIn => InputKindView::SignIn,
             }),
+            result_serial: state.result_serial().to_string(),
             result: state.result().map(|result| match result {
                 TurnResult::Completed => TurnResultView::Completed,
                 TurnResult::Failed => TurnResultView::Failed,

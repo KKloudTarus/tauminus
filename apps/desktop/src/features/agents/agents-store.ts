@@ -24,6 +24,7 @@ import {
   type AgentGroupRows,
   type ListedAgent,
   groupOf,
+  inputCountLabel,
   groupRows,
   needsInputCount,
 } from "./agents-list.ts";
@@ -42,6 +43,12 @@ export interface AgentsSnapshot {
   readonly error: string | undefined;
   /** When the last event was applied (`Date.now()`), so relative times can advance. */
   readonly at: number;
+}
+
+/** An empty count is confirmed only after the initial subscription has supplied rows. */
+export function reportedInputLabel(snapshot: AgentsSnapshot | undefined): string {
+  if (!snapshot || snapshot.error !== undefined) return "Input status unavailable";
+  return snapshot.loaded ? inputCountLabel(snapshot.needsInput) : "Checking for input…";
 }
 
 /** The region's own chrome: the divider share and whether the region is collapsed. Memory only. */

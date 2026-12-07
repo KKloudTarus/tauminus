@@ -287,9 +287,14 @@ function TabItem({
     },
     [workspace, tab.root],
   );
-  const activity = useSyncExternalStore(subscribePanes, () =>
+  const fromWindow = useSyncExternalStore(
+    shell.subscribe,
+    () => shell.getState().unshownWindowActivity.get(tab.id) ?? "idle",
+  );
+  const fromPanes = useSyncExternalStore(subscribePanes, () =>
     mostUrgent(paneIds(tab.root).map((id) => workspace.terminal(id)?.getActivity() ?? "idle")),
   );
+  const activity = mostUrgent([fromWindow, fromPanes]);
   const mark = selected || activity === "idle" ? undefined : MARKS[activity];
   const markId = `tab-mark-${tab.id}`;
   // Marked when any of its panes is on a production host, not just the focused one.

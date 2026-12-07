@@ -262,6 +262,53 @@ function deferredInventory() {
 }
 
 describe("Needs input", () => {
+  it.each(["pending", "rejected"] as const)(
+    "keeps the count unknown while the initial list is %s",
+    async (state) => {
+      const agents = new FakeAgents();
+      const original = agents.list.bind(agents);
+      let deliver!: () => void;
+      let fail!: () => void;
+      vi.spyOn(agents, "list").mockImplementation(
+        (onEvent) =>
+          new Promise((resolve, reject) => {
+            deliver = () => resolve(original(onEvent));
+            fail = () => reject(new Error("Agent list unavailable"));
+          }),
+      );
+      const { app } = await setup({ agents });
+      await show(app);
+      if (state === "rejected") fail();
+      const label = state === "pending" ? "Checking for input…" : "Input status unavailable";
+      const trigger = page.getByRole("button", { name: label });
+      await expect.element(trigger).toBeVisible();
+      await trigger.click();
+      const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
+      await expect
+        .element(dialog.getByRole("heading", { name: "Needs input", exact: true }))
+        .toBeVisible();
+      await expect
+        .element(
+          dialog.getByText(
+            state === "pending" ? "Loading agent sessions…" : /Agent list unavailable/,
+          ),
+        )
+        .toBeVisible();
+      await userEvent.keyboard("{Escape}");
+      app.setPaletteOpen(true);
+      await page.getByRole("combobox").fill("Needs input");
+      await expect.element(page.getByRole("option", { name: new RegExp(label) })).toBeVisible();
+      if (state === "pending") deliver();
+      await expect
+        .element(
+          page.getByRole("option", {
+            name: state === "pending" ? /Nothing needs input/ : /Input status unavailable/,
+          }),
+        )
+        .toBeVisible();
+    },
+  );
+
   it("shares its count with the Agents region, rail and palette, and sorts questions by their time", async () => {
     const links = new DrivenLinks();
     const { app, agents, host } = await setup({ links });
@@ -369,6 +416,34 @@ describe("Needs input", () => {
     await expect.element(page.getByRole("img", { name: "Error", exact: true })).toBeVisible();
     app.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
+    app.showTab(other.id);
+    agents.report(key, { activity: "working" });
+    expect(agents.rows().find((row) => row.key.runtimeId === key.runtimeId)?.result).toBe("failed");
+    expect(terminal.getActivity()).toBe("idle");
+    agents.report(key, { activity: "idle", result: "failed" });
+    await expect.element(page.getByRole("img", { name: "Error", exact: true })).toBeVisible();
+    app.showTab(tab.id);
+    await expect.poll(terminal.getActivity).toBe("idle");
+  });
+
+  it("marks an offscreen session tab while the agent's tmux window is outside the pane tree", async () => {
+    const { app, agents, host, key, agentWindow } = await agentWithShells(5);
+    await show(app);
+    await rowButton(/^work/).click();
+    await allRunning(app, 1);
+    const tab = app.workspace.activeTab!;
+    await app.runtimeTabs.switchWindow(tab.id, 0);
+    await waitFor(() => expect(paneOfWindow(app, 0)).toBeDefined());
+    expect(paneOfWindow(app, agentWindow)).toBeUndefined();
+    const shell = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    expect(app.connectHost(host).ok).toBe(true);
+    agents.report(key, { activity: "needsInput", inputKind: "permission", source: "hook" });
+    const mark = page.getByRole("img", { name: "Asks for input" });
+    await expect.element(mark).toBeVisible();
+    expect(shell.getActivity()).not.toBe("waiting");
+    app.showTab(tab.id);
+    await expect.element(mark).not.toBeInTheDocument();
+    expect(paneOfWindow(app, 0)).toBeDefined();
   });
 
   it("Enter attaches the selected agent, focuses its pane and reveals the host, project and tab", async () => {
@@ -938,7 +1013,7 @@ describe("the seen watcher", () => {
     agents.report(key, { activity: "idle", result: "completed", unseen: true });
     await waitFor(() => expect(seen).toHaveBeenCalledTimes(1));
     // A second result arrives while the first seen is pending: it is skipped.
-    agents.now = 1_700_000_000_100;
+    agents.report(key, { activity: "working" });
     agents.report(key, { activity: "idle", result: "completed", unseen: true });
     await settle();
     expect(seen).toHaveBeenCalledTimes(1);

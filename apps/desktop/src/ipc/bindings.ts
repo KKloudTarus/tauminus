@@ -1129,6 +1129,8 @@ export type AgentRowView = {
 	/**  When this question text first appeared, on the host's clock. */
 	askedMs: number | null,
 	result: TurnResultView | null,
+	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
+	resultSerial: string,
 	source: EvidenceSourceView | null,
 	/**
 	 *  Evidence may have been missed: a lost link, a detach or a journal

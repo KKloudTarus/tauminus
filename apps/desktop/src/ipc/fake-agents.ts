@@ -137,7 +137,14 @@ export class FakeAgents implements AgentsClient {
 
   /** Evidence arrived for `key`: the fields it changed. */
   report(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+    const old = this.#row(key);
+    const ended =
+      patch.result != null &&
+      (patch.result !== old.result ||
+        (patch.activity !== undefined && patch.activity !== old.activity) ||
+        old.stale);
     this.#change(key, {
+      resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
       stale: false,
       changedMs: this.now,
       confirmedMs: this.now,
@@ -249,6 +256,7 @@ export class FakeAgents implements AgentsClient {
       confirmedMs: this.now,
       attached: plain,
       unseen: false,
+      resultSerial: "0",
       cancelReport: 0,
       conversation,
       tracked: hooks ? HOOKS_TRACKED : NOTHING_TRACKED,
