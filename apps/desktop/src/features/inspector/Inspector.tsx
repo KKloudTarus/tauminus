@@ -22,6 +22,7 @@ import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
+import type { ListeningService } from "@/ipc/inspector.ts";
 import type { InspectorStore, ProjectTree } from "./inspector-store.ts";
 import {
   CANDIDATE_LIMIT,
@@ -67,6 +68,13 @@ export function Inspector({
   const settingsScope = useSyncExternalStore(connectionFeed.subscribe, connectionFeed.current);
   const [contextTick, setContextTick] = useState(0);
   const [portsProject, setPortsProject] = useState<string>();
+  const projectScope = JSON.stringify([project?.id, project?.host, project?.path]);
+  const [portScans, setPortScans] = useState(() => ({
+    projectScope,
+    results: new WeakMap<ProjectTree, ListeningService[]>(),
+  }));
+  if (portScans.projectScope !== projectScope)
+    setPortScans({ projectScope, results: new WeakMap() });
   const requestKey = JSON.stringify([
     contextTick,
     project?.id,
@@ -123,6 +131,7 @@ export function Inspector({
           gitClient={store.git}
           tree={tree}
           portsSelected={portsProject === project.id}
+          portScans={portScans.results}
           selectPorts={(selected) => setPortsProject(selected ? project.id : undefined)}
           shell={shell}
           visible={active}
@@ -143,6 +152,7 @@ export function Inspector({
 }
 
 function TreePane({
+  portScans,
   portsSelected,
   selectPorts,
   gitClient,
@@ -156,6 +166,7 @@ function TreePane({
   onOpenFile?: () => void;
   gitClient: GitClient | undefined;
   portsSelected: boolean;
+  portScans: WeakMap<ProjectTree, ListeningService[]>;
   selectPorts: (selected: boolean) => void;
   refreshContext: () => void;
   tree: ProjectTree;
@@ -645,7 +656,7 @@ function TreePane({
         </header>
         {state.notice && <output className="inspector-note">{state.notice}</output>}
         {tab === "ports" ? (
-          visible && <ProjectPorts shell={shell} tree={tree} />
+          visible && <ProjectPorts shell={shell} tree={tree} scans={portScans} />
         ) : tab === "changes" && gitClient ? (
           visible && (
             <ChangesPanel

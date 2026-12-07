@@ -139,9 +139,7 @@ mod tests {
         assert_eq!((&*rows[2].address, rows[2].port), ("::", 3030));
     }
 
-    #[tokio::test]
-    async fn local_scan_finds_the_current_users_listening_socket() {
-        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    async fn scan_local() -> Vec<ListeningService> {
         let family = if cfg!(windows) {
             OsFamily::Windows
         } else {
@@ -161,9 +159,57 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!output.truncated && output.stderr.is_empty());
-        let rows = listeners(&output.stdout);
-        assert!(rows.iter().any(
-            |row| row.address == "127.0.0.1" && row.port == socket.local_addr().unwrap().port()
-        ));
+        listeners(&output.stdout)
+    }
+
+    #[tokio::test]
+    async fn local_scan_finds_the_current_users_listening_socket() {
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let rows = scan_local().await;
+        let own = rows
+            .iter()
+            .find(|row| row.address == "127.0.0.1" && row.port == port)
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let name = std::fs::read_to_string("/proc/self/comm").unwrap();
+            assert_eq!(own.process.as_deref(), Some(name.trim()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(own.port, port);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires permission to start a fixture as UID 65534 and Python 3"]
+    async fn scan_excludes_another_accounts_listener() {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let own = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut child = Command::new("python3")
+            .args(["-c", "import socket,sys; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1],flush=True); sys.stdin.read()"])
+            .uid(65534)
+            .gid(65534)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let other: u16 = line.trim().parse().unwrap();
+        let rows = scan_local().await;
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        let port = own.local_addr().unwrap().port();
+        let name = std::fs::read_to_string("/proc/self/comm").unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row.port == port && row.process.as_deref() == Some(name.trim()))
+        );
+        assert!(rows.iter().all(|row| row.port != other));
     }
 }

@@ -9,6 +9,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { userEvent } from "vitest/browser";
 import { AppShell } from "@/app/shell.ts";
+import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -690,7 +691,10 @@ it("scans only on request and forwards one suggestion into the selected project'
   const scan = vi
     .fn<NonNullable<InspectorClient["scanPorts"]>>()
     .mockRejectedValueOnce(new Error("Host disconnected"))
-    .mockResolvedValue([{ address: "0.0.0.0", port: 3000, process: "web" }]);
+    .mockResolvedValue([
+      { address: "0.0.0.0", port: 3000, process: "web" },
+      { address: "127.0.0.1", port: 4100, process: "worker" },
+    ]);
   f.client.scanPorts = scan;
   await f.shell.hosts.saveHost({
     id: "dev",
@@ -718,10 +722,14 @@ it("scans only on request and forwards one suggestion into the selected project'
   await view.getByRole("button", { name: "Scan ports" }).click();
   await expect.element(view.getByText("Host disconnected")).toBeVisible();
   await view.getByRole("button", { name: "Retry" }).click();
-  await expect.element(view.getByRole("button", { name: "Forward", exact: true })).toBeVisible();
+  const suggestions = view.getByRole("list", { name: "Listening ports" });
+  const first = suggestions.getByRole("listitem").filter({ hasText: "web" });
+  await expect.element(first.getByRole("button", { name: "Forward", exact: true })).toBeVisible();
   expect(f.shell.hosts.getSnapshot().view.hosts[0]?.forwards).toHaveLength(1);
-  await view.getByRole("button", { name: "Forward", exact: true }).click();
-  const service = view.getByRole("listitem", { name: "web", exact: true });
+  await first.getByRole("button", { name: "Forward", exact: true }).click();
+  const service = view
+    .getByRole("region", { name: "Project services" })
+    .getByRole("listitem", { name: "web", exact: true });
   await expect.element(service.getByText("Forwarding", { exact: true })).toBeVisible();
   const rule = f.shell.hosts
     .getSnapshot()
@@ -734,14 +742,86 @@ it("scans only on request and forwards one suggestion into the selected project'
     port: 3000,
   });
   expect(f.shell.forwards!.isRunning("dev", rule!.id!)).toBe(true);
+  const second = suggestions.getByRole("listitem").filter({ hasText: "worker" });
+  await second.getByRole("button", { name: "Forward", exact: true }).click();
+  await expect
+    .element(view.getByRole("listitem", { name: "worker", exact: true }).getByText("Forwarding"))
+    .toBeVisible();
+  const openTools = () =>
+    render(
+      <HostToolsDialog
+        shell={f.shell}
+        initialHost="dev"
+        initialSection="Tunnels"
+        onClose={() => {}}
+      />,
+    );
+  const cardIn = (tools: Awaited<ReturnType<typeof openTools>>) =>
+    tools
+      .getByRole("dialog", { name: "Host tools" })
+      .getByRole("listitem", { name: "web", exact: true });
+
+  const tools = await openTools();
+  const card = cardIn(tools);
+  await expect
+    .element(card.getByRole("button", { name: "Stop", exact: true }).first())
+    .toBeVisible();
+  await card.getByRole("button", { name: "Stop", exact: true }).first().click();
+  await expect.element(service.getByText("Stopped", { exact: true })).toBeVisible();
+  await card.getByRole("button", { name: "Start", exact: true }).first().click();
+  await expect.element(service.getByText("Forwarding", { exact: true })).toBeVisible();
+  await tools.unmount();
+
   await service.getByRole("button", { name: "Stop" }).click();
   await expect.element(service.getByText("Stopped", { exact: true })).toBeVisible();
+  const reopened = await openTools();
+  await expect
+    .element(cardIn(reopened).getByRole("button", { name: "Start", exact: true }).first())
+    .toBeVisible();
+  await reopened.unmount();
   await view.getByRole("button", { name: "Add forward" }).click();
   expect(f.shell.getState().hostTools).toMatchObject({
     host: "dev",
     section: "Tunnels",
     tunnelProject: project.id,
   });
+  expect(scan).toHaveBeenCalledTimes(2);
+});
+
+it("clears listening ports when the project or its verified connection changes", async () => {
+  const f = await fixture();
+  let account = "first";
+  f.client.context = async () => account;
+  const scan = vi
+    .fn<NonNullable<InspectorClient["scanPorts"]>>()
+    .mockResolvedValue([{ address: "127.0.0.1", port: 4444, process: "scoped-listener" }]);
+  f.client.scanPorts = scan;
+  await f.shell.hosts.saveHost({ id: "dev", label: "Dev", address: "dev.test" });
+  const original = { ...project, host: "dev" };
+  const pane = (selectedProject: ProjectView) => (
+    <Framed f={f} height={400} selectedProject={selectedProject} />
+  );
+  const view = await render(pane(original));
+  await view.getByRole("button", { name: "Show Inspector" }).click();
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  const results = view.getByRole("list", { name: "Listening ports" });
+  const scanButton = view.getByRole("button", { name: "Scan ports" });
+  await scanButton.click();
+  await expect.element(results.getByText("scoped-listener")).toBeVisible();
+
+  account = "second";
+  await f.shell.hosts.saveHost({ id: "dev", label: "Dev", address: "other.test" });
+  await expect.element(scanButton).toBeVisible();
+  await expect.element(results).not.toBeInTheDocument();
+  await scanButton.click();
+  await expect.element(results.getByText("scoped-listener")).toBeVisible();
+
+  await view.rerender(pane({ ...original, id: "different-project" }));
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  await expect.element(results).not.toBeInTheDocument();
+  await view.rerender(pane(original));
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  await expect.element(results).not.toBeInTheDocument();
   expect(scan).toHaveBeenCalledTimes(2);
 });
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
 import { ruleKey } from "@/features/forwards/forwards-store.ts";
@@ -18,7 +18,15 @@ function destination(ip: string) {
   return ip === "::" ? "::1" : ip;
 }
 
-export function ProjectPorts({ shell, tree }: { shell: AppShell; tree: ProjectTree }) {
+export function ProjectPorts({
+  shell,
+  tree,
+  scans,
+}: {
+  shell: AppShell;
+  tree: ProjectTree;
+  scans: WeakMap<ProjectTree, ListeningService[]>;
+}) {
   const { project, client } = tree;
   const store = shell.forwards;
   const { view } = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
@@ -28,7 +36,14 @@ export function ProjectPorts({ shell, tree }: { shell: AppShell; tree: ProjectTr
   );
   const host = view.hosts.find((item) => item.id === project.host);
   const rules = host?.forwards.filter((r) => r.project === project.id && r.id) ?? [];
-  const [scan, setScan] = useState<ListeningService[]>();
+  const [scan, setScan] = useState(() => scans.get(tree));
+  const active = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
   const [scanError, setScanError] = useState("");
   const [scanning, setScanning] = useState(false);
   const [message, setMessage] = useState("");
@@ -39,8 +54,13 @@ export function ProjectPorts({ shell, tree }: { shell: AppShell; tree: ProjectTr
     setScanning(true);
     setScanError("");
     setScan(undefined);
+    scans.delete(tree);
     try {
-      setScan(await client.scanPorts(project.id));
+      const result = await client.scanPorts(project.id);
+      if (active.current) {
+        scans.set(tree, result);
+        setScan(result);
+      }
     } catch (error) {
       setScanError(messageOf(error));
     } finally {
