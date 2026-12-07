@@ -333,7 +333,7 @@ async function measure(shell: AppShell): Promise<void> {
   const spinner = createRoot(host);
   const reducedMotion =
     window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
-    document.documentElement.dataset.motion === "reduced";
+    document.documentElement.getAttribute("data-motion") === "reduced";
   const spinnerMode = reducedMotion ? "static (reduced motion)" : "animated";
   note(quiet, `showing the busy spinner: ${spinnerMode}`);
   spinner.render(createElement(Spinner));
