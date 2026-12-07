@@ -46,7 +46,7 @@ export function SnippetsPage({
   onEditing: (editing: boolean) => void;
   onSaving: (saving: boolean) => void;
   leave: (then: () => void) => void;
-  initial?: string | undefined;
+  initial?: { id: string; target: SnippetTarget } | undefined;
 }) {
   const library = useSyncExternalStore(store.subscribe, store.getSnapshot);
   useSyncExternalStore(shell.workspace.subscribe, shell.workspace.getSnapshot);
@@ -91,9 +91,9 @@ export function SnippetsPage({
     };
   }, [onDirty, invalidate]);
   if (initialChoice && library.loaded) {
-    const snippet = store.find(initialChoice);
+    const snippet = store.find(initialChoice.id);
     setInitialChoice(undefined);
-    if (snippet && defaultTarget) setChoice({ snippet, mode: "Run", targets: [defaultTarget] });
+    if (snippet) setChoice({ snippet, mode: "Run", targets: [initialChoice.target] });
   }
   const ask = (request: GuardRequest, target: SnippetTarget, epoch: number): Promise<boolean> => {
     if (epoch !== generation.current) return Promise.resolve(false);

@@ -215,7 +215,7 @@ interface ShellState {
         edit: boolean;
         group?: string | null;
         section?: "Tunnels" | "Terminal tools";
-        snippet?: string;
+        snippet?: { id: string; target: SnippetTarget };
         tunnelProject?: string;
       }
     | undefined;
@@ -1616,8 +1616,7 @@ export class AppShell {
         if (!controller) continue;
         const spec = controller.spec;
         const host = sessionHost(spec)?.id ?? savedHostId(spec);
-        if (host === undefined && spec?.kind !== "local" && spec?.kind !== "plain-agent" && spec)
-          continue;
+        if (host === undefined && spec?.kind === "unavailable") continue;
         targets.push({
           pane,
           host: host ?? null,
@@ -1631,9 +1630,12 @@ export class AppShell {
   }
 
   chooseSnippet(id: string): void {
-    this.openHostTools(this.focusedHost()?.id ?? null, false, "Terminal tools");
+    const pane = this.workspace.activeTab?.focused;
+    const target = this.snippetTargets().find((item) => item.pane === pane);
+    if (!target) return;
+    this.openHostTools(target.host, false, "Terminal tools");
     const tools = this.#state.hostTools;
-    if (tools) this.#set({ ...this.#state, hostTools: { ...tools, snippet: id } });
+    if (tools) this.#set({ ...this.#state, hostTools: { ...tools, snippet: { id, target } } });
   }
 
   /** Snapshot the session before rendering variables; a replacement stream cannot inherit a run. */

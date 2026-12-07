@@ -3,7 +3,7 @@
 
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
-import type { AppShell } from "@/app/shell.ts";
+import type { AppShell, SnippetTarget } from "@/app/shell.ts";
 import { SnippetsPage } from "@/features/snippets/SnippetsPage.tsx";
 import { TunnelsPage } from "@/features/forwards/TunnelsPage.tsx";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
@@ -199,7 +199,7 @@ export function HostToolsDialog({
   initialHost: string | null;
   initialEdit?: boolean;
   initialSection?: "Hosts" | "Tunnels" | "Terminal tools" | undefined;
-  initialSnippet?: string | undefined;
+  initialSnippet?: { id: string; target: SnippetTarget } | undefined;
   tunnelProject?: string | undefined;
   /** Opens the group form: a group's id, or `null` for a new group. */
   initialGroup?: string | null | undefined;

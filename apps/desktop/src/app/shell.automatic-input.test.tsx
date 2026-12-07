@@ -18,6 +18,7 @@ import type { AgentsClient } from "@/ipc/agents.ts";
 import { fakeTriggers } from "@/ipc/fake-triggers.ts";
 import type { HostLinkClient, LinkView, SessionClient } from "@/ipc/index.ts";
 import { AppShell, specFor } from "./shell.ts";
+import { paletteCommands } from "./palette-commands.ts";
 
 const shells: AppShell[] = [];
 afterEach(() => {
@@ -67,6 +68,7 @@ async function openSnippets(shell: AppShell, host?: ReturnType<AppShell["focused
       shell={shell}
       store={shell.snippets!}
       host={host}
+      initial={shell.getState().hostTools?.snippet}
       onOpen={async () => {}}
       onDirty={() => {}}
       onEditing={() => {}}
@@ -77,6 +79,48 @@ async function openSnippets(shell: AppShell, host?: ReturnType<AppShell["focused
   return page.getByRole("tabpanel", { name: "Snippets" });
 }
 const allowed = { kind: "allowed" } as const;
+
+it.each([false, true])(
+  "runs a palette snippet on the focused serial console (local shell also open: %s)",
+  async (withLocal) => {
+    const gate = vi.fn<AgentsClient["gateInput"]>(() => allowed);
+    const shell = make(gate);
+    await shell.snippets!.save({ id: null, name: "Console status", folder: null, body: "status" });
+    if (withLocal) {
+      shell.workspace.newTab(HOME_TERMINAL);
+      await mount(shell);
+    }
+    shell.workspace.newTab(HOME_TERMINAL, {
+      kind: "serial",
+      port: { path: "COM7", baud: 9600, dataBits: 8, parity: "none", stopBits: 1, flow: "none" },
+    });
+    const [serial] = await mount(shell);
+    const write = vi.spyOn(serial!, "type");
+    const library = shell.snippets!.getSnapshot().snippets;
+    const choices = paletteCommands(
+      shell,
+      "all",
+      shell.workspace.getSnapshot().tabs,
+      [],
+      [],
+      new Map(),
+      library,
+    );
+    const command = choices.find((item) => item.label === "Run snippet: Console status")!;
+    expect(command.available?.()).toBeUndefined();
+    await command.run();
+    // Focus may move while the library/picker opens. The Run command keeps its captured pane.
+    if (withLocal) shell.workspace.newTab(HOME_TERMINAL);
+    const panel = await openSnippets(shell);
+    const form = panel.getByRole("form");
+    await form.getByRole("button", { name: "Run", exact: true }).click();
+    await expect.poll(() => write.mock.calls.map(([text]) => text)).toEqual(["status\r"]);
+    expect(gate.mock.calls.length).toBeGreaterThan(0);
+    await panel.getByRole("button", { name: "Close results" }).click();
+    await panel.getByRole("button", { name: "Run on sessions" }).click();
+    expect(panel.getByRole("checkbox", { name: /COM7/u }).all()).toHaveLength(1);
+  },
+);
 
 it("cancels a pending lookup before the send gate receives any command", async () => {
   const client = fakeSnippets(() => []);
