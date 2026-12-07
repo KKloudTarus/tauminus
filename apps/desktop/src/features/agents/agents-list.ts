@@ -176,7 +176,7 @@ export function groupRows(rows: readonly ListedAgent[]): AgentGroupRows[] {
 
 /** Only sessions whose current status is Needs input enter the shared count and list. */
 export function waitingForInput(row: ListedAgent): boolean {
-  return !row.cancelling && row.activity === "needsInput";
+  return row.activity === "needsInput";
 }
 
 /** The host gave the text its own time; otherwise use the status transition. */
