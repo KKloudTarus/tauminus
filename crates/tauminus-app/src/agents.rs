@@ -109,7 +109,6 @@ use tauminus_domain::agent_status::{
 };
 use tauminus_domain::{
     AgentRef, HostId, HostRef, LaunchPane, ProjectId, SessionId, SessionKey, TerminalSize,
-    at_secret_prompt,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -2086,11 +2085,9 @@ impl AgentSessions {
         *kept = (*kept).max(epoch);
     }
 
-    /// Whether each guard still holds: its pane's epoch is not newer than
-    /// the one the write carries, which becomes the pane's own, and the
-    /// output since `seen` shows no new line. Under the record lock.
-    /// O(guards × [`crate::session::RECENT_OUTPUT`]).
-    fn guards_hold(&self, book: &mut Book, guards: &[InputGuard]) -> Result<(), Refusal> {
+    /// Adopt a write's epoch for each live pane unless it already knows a
+    /// newer one. Under the record lock.
+    fn accept_epochs(&self, book: &mut Book, guards: &[InputGuard]) -> Result<(), Refusal> {
         for guard in guards {
             if self.sessions.meta(guard.session).is_err() {
                 return Err(Refusal::Retargeted);
@@ -2100,13 +2097,6 @@ impl AgentSessions {
                 return Err(Refusal::Retargeted);
             }
             *kept = guard.epoch;
-        }
-        for guard in guards {
-            if let Some(seen) = guard.seen
-                && self.sessions.moved_on(guard.session, seen).unwrap_or(true)
-            {
-                return Err(Refusal::PromptMoved);
-            }
         }
         Ok(())
     }
@@ -2152,9 +2142,20 @@ impl AgentSessions {
             if let Err(refused) = self.check_locked(&mut book, id, confirmed) {
                 return Ok(Err(refused));
             }
-            if let Err(refusal) = self.guards_hold(&mut book, &guards) {
+            if let Err(refusal) = self.accept_epochs(&mut book, &guards) {
                 return Ok(Err(refused(None, refusal)));
             }
+            for guard in &guards {
+                if let Some(seen) = guard.seen
+                    && self.sessions.moved_on(guard.session, seen).unwrap_or(true)
+                {
+                    return Ok(Err(refused(None, Refusal::PromptMoved)));
+                }
+            }
+            let source_echo = guards
+                .iter()
+                .any(|g| g.session != id && g.seen.is_some())
+                .then(|| text.as_bytes().to_vec());
             let ticket = confirmed.and_then(|_| book.prompt_tickets.get(&id).cloned());
             let agents = Arc::downgrade(self);
             let decide = answer.clone();
@@ -2181,24 +2182,17 @@ impl AgentSessions {
                     // The view's facts as the handoff finds them: a pane
                     // that left the broadcast, or a prompt that moved on,
                     // after the view asked.
-                    if let Err(refusal) = agents.guards_hold(&mut book, &guards) {
+                    if let Err(refusal) = agents.accept_epochs(&mut book, &guards) {
                         decide(Err(refused(None, refusal)));
                         return false;
                     }
-                    // The caller checked its view of the screen before the
-                    // call; a secret prompt that arrived since is in this
-                    // tail first, as output is kept before the view gets it.
-                    if agents
-                        .sessions
-                        .tail(id)
-                        .is_ok_and(|(tail, _)| at_secret_prompt(&tail))
-                    {
-                        decide(Err(refused(None, Refusal::SecretPrompt)));
-                        return false;
-                    }
-                    // Checked after the prompt, so a changed prompt is named.
-                    if admitted.elapsed() > HANDOFF || !start() {
-                        decide(Err(refused(None, Refusal::Busy)));
+                    if let Err(reason) = agents.sessions.start_guarded_input(
+                        id,
+                        &guards,
+                        source_echo.as_deref().unwrap_or_default(),
+                        || admitted.elapsed() <= HANDOFF && start(),
+                    ) {
+                        decide(Err(refused(None, reason)));
                         return false;
                     }
                     // The confirmation is spent by the write it let out, and

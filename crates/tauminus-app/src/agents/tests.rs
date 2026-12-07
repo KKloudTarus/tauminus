@@ -1365,7 +1365,9 @@ async fn write_after(
     guards: Vec<InputGuard>,
     change: impl AsyncFnOnce(),
 ) -> (Result<(), Refusal>, bool) {
-    let writing = world.agents.write_input(peer, "ls\r".into(), None, guards);
+    let writing = world
+        .agents
+        .write_input(peer, "eckout ".into(), None, guards);
     tokio::pin!(writing);
     let message = tokio::select! {
         biased;
@@ -1445,6 +1447,68 @@ async fn a_write_carries_its_epoch_ahead_of_the_view_report() {
 }
 
 #[tokio::test]
+async fn a_sign_in_prompt_on_the_broadcast_source_refuses_the_peer_write_before_the_view_catches_up()
+ {
+    let world = world();
+    let (source, output, _source_input) = gate_stream_with_input(&world, false);
+    let (peer, _peer_output, mut receiver) = gate_stream_with_input(&world, false);
+    let result = write_after(
+        &world,
+        peer,
+        &mut receiver,
+        vec![guard(peer, 1, None), guard(source, 1, None)],
+        async || {
+            output
+                .send(TerminalEvent::Output(b"Password: ".to_vec()))
+                .await
+                .unwrap();
+            shown(&world, source, b"Password: ").await;
+        },
+    )
+    .await;
+    assert_eq!(result, (Err(Refusal::SecretPrompt), false));
+}
+
+#[tokio::test]
+async fn editing_the_completion_prefix_after_admission_refuses_the_suffix() {
+    for on_source in [true, false] {
+        let world = world();
+        let (source, output, mut source_input) = gate_stream_with_input(&world, false);
+        let (peer, _peer_output, mut peer_input) = gate_stream_with_input(&world, false);
+        output
+            .send(TerminalEvent::Output(b"$ git ch".to_vec()))
+            .await
+            .unwrap();
+        shown(&world, source, b"$ git ch").await;
+        let seen = world.sessions.received(source).unwrap();
+        let (target, input) = if on_source {
+            (source, &mut source_input)
+        } else {
+            (peer, &mut peer_input)
+        };
+        let result = write_after(
+            &world,
+            target,
+            input,
+            vec![guard(source, 0, Some(seen))],
+            async || {
+                output
+                    .send(TerminalEvent::Output(b"x".to_vec()))
+                    .await
+                    .unwrap();
+                shown(&world, source, b"x").await;
+            },
+        )
+        .await;
+        assert_eq!(
+            result,
+            (Err(Refusal::PromptMoved), false),
+            "source write: {on_source}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_source_prompt_that_moves_on_before_the_writer_is_ready_refuses_the_write() {
     let world = world();
     let (source, output, _source_input) = gate_stream_with_input(&world, false);
@@ -1471,6 +1535,26 @@ async fn a_source_prompt_that_moves_on_before_the_writer_is_ready_refuses_the_wr
     )
     .await;
     assert_eq!(echoed, (Ok(()), true));
+    // Cursor visibility and color after the host echoed the suffix leave
+    // the accepted line alone.
+    assert_eq!(
+        write_after(
+            &world,
+            peer,
+            &mut receiver,
+            vec![guard(source, 0, Some(seen))],
+            async || {
+                let cursor = b"\x1b[?25l\x1b[0m\x1b[?25h";
+                output
+                    .send(TerminalEvent::Output(cursor.to_vec()))
+                    .await
+                    .unwrap();
+                shown(&world, source, cursor).await;
+            }
+        )
+        .await,
+        (Ok(()), true)
+    );
     // A new prompt after the view asked.
     let moved = write_after(
         &world,

@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tauminus_domain::agent_gate::Refusal;
 use tauminus_domain::{
     FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, SessionId, SessionMeta, TerminalSize,
-    Wants, Watermarks,
+    Wants, Watermarks, at_secret_prompt,
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -192,6 +193,61 @@ impl Recent {
             self.start = (self.start + n) % RECENT_OUTPUT;
             rest = &rest[n..];
         }
+    }
+
+    fn moved_on(&self, received: u64, seen: u64) -> bool {
+        const MARK: &[u8] = b"\x1b]133;A";
+        let Some(gap) = received.checked_sub(seen).filter(|gap| *gap > 0) else {
+            return false;
+        };
+        let Ok(gap) = usize::try_from(gap) else {
+            return true;
+        };
+        if gap > RECENT_OUTPUT {
+            return true;
+        }
+        // A mark that began before `seen` and ends after it counts too.
+        let reach = usize::try_from(received)
+            .unwrap_or(usize::MAX)
+            .min(gap + MARK.len() - 1);
+        let after = self.last(reach);
+        after[after.len() - gap..].contains(&b'\n')
+            || after.windows(MARK.len()).any(|window| window == MARK)
+    }
+
+    /// Since the view accepted a completion, only display modes may
+    /// change. On a peer write the source may also have echoed all or a
+    /// prefix of the suffix it already received.
+    fn still_completing(&self, received: u64, seen: u64, mut echo: &[u8]) -> bool {
+        let gap = received.saturating_sub(seen);
+        if gap > self.buf.len() as u64 {
+            return false;
+        }
+        let bytes = self.last(usize::try_from(gap).unwrap_or(self.buf.len()));
+        let mut rest = bytes.as_slice();
+        while let Some((&byte, next)) = rest.split_first() {
+            if let Some(csi) = rest.strip_prefix(b"\x1b[") {
+                let Some(end) = csi.iter().position(|b| (0x40..=0x7e).contains(b)) else {
+                    return false;
+                };
+                let (params, command) = csi.split_at(end);
+                let appearance = command[0] == b'm'
+                    && params
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'));
+                let mode = matches!(command[0], b'h' | b'l') && matches!(params, b"?25" | b"?2004");
+                if !appearance && !mode {
+                    return false;
+                }
+                rest = &command[1..];
+            } else if !byte.is_ascii_control() && echo.first() == Some(&byte) {
+                echo = &echo[1..];
+                rest = next;
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     /// The last `n` bytes, oldest first. O(n).
@@ -542,26 +598,48 @@ impl SessionManager {
     /// line the view had when it parsed `seen` bytes may be gone.
     /// O(`RECENT_OUTPUT`).
     pub fn moved_on(&self, id: SessionId, seen: u64) -> Result<bool, SessionError> {
-        const MARK: &[u8] = b"\x1b]133;A";
         let control = self.control(id)?;
         let recent = lock(&control.recent);
-        let received = control.received.load(Ordering::Relaxed);
-        let Some(gap) = received.checked_sub(seen).filter(|gap| *gap > 0) else {
-            return Ok(false);
-        };
-        let Ok(gap) = usize::try_from(gap) else {
-            return Ok(true);
-        };
-        if gap > RECENT_OUTPUT {
-            return Ok(true);
+        Ok(recent.moved_on(control.received.load(Ordering::Relaxed), seen))
+    }
+
+    /// Hold every participating pane's output at one point through the
+    /// nonblocking first write. A source prompt can reach the pump before
+    /// the renderer tells us its input epoch changed.
+    pub(crate) fn start_guarded_input(
+        &self,
+        target: SessionId,
+        guards: &[crate::agents::InputGuard],
+        source_echo: &[u8],
+        start: impl FnOnce() -> bool,
+    ) -> Result<(), Refusal> {
+        let mut panes = Vec::with_capacity(guards.len() + 1);
+        panes.push((target, None));
+        panes.extend(guards.iter().map(|guard| (guard.session, guard.seen)));
+        // Lock each ring once, in session order. The oldest seen offset
+        // covers all line guards for the same pane.
+        panes.sort_unstable_by_key(|&(id, seen)| (id, seen.unwrap_or(u64::MAX)));
+        panes.dedup_by_key(|(id, _)| *id);
+
+        let sessions = lock(&self.sessions);
+        let mut outputs = Vec::with_capacity(panes.len());
+        for (id, seen) in panes {
+            let entry = sessions.get(&id).ok_or(Refusal::Retargeted)?;
+            let recent = lock(&entry.control.recent);
+            let received = entry.control.received.load(Ordering::Relaxed);
+            let echo = if id == target { &[][..] } else { source_echo };
+            if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo)) {
+                return Err(Refusal::PromptMoved);
+            }
+            outputs.push(recent);
         }
-        // A mark that began before `seen` and ends after it counts too.
-        let reach = usize::try_from(received)
-            .unwrap_or(usize::MAX)
-            .min(gap + MARK.len() - 1);
-        let after = recent.last(reach);
-        Ok(after[after.len() - gap..].contains(&b'\n')
-            || after.windows(MARK.len()).any(|window| window == MARK))
+        if outputs
+            .iter()
+            .any(|recent| at_secret_prompt(&recent.last(PROMPT_TAIL)))
+        {
+            return Err(Refusal::SecretPrompt);
+        }
+        if start() { Ok(()) } else { Err(Refusal::Busy) }
     }
 
     /// The last [`RECENT_OUTPUT`] bytes of output, kept in memory only.
