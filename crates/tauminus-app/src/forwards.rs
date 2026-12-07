@@ -229,10 +229,13 @@ struct Opened {
 
 impl Opened {
     /// A passive read of this listener's SSH connection, even before its close reaches the listener.
-    fn connected(&self, connections: &Connections) -> bool {
-        connections
-            .check_authorized(&self.login, self.epoch)
-            .is_ok()
+    fn connected(
+        &self,
+        connections: &Connections,
+        reviewed: &[tokio::sync::watch::Receiver<u64>],
+    ) -> bool {
+        let current = self.login.for_status(reviewed);
+        connections.check_authorized(&current, self.epoch).is_ok()
             && self.transport.upgrade().is_some_and(|ssh| ssh.is_open())
     }
 }
@@ -1101,11 +1104,36 @@ impl Forwards {
     /// Every rule that runs, starts, ran, or failed, sorted by host then
     /// rule. O(n log n).
     pub fn list(&self) -> Vec<RuleState> {
+        self.list_reviewed(|_, _| Some(&[]))
+    }
+
+    /// Hosts whose listeners may need fresh sync approval for a status read.
+    pub fn running_hosts(&self) -> HashSet<HostId> {
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry, Entry::Running(r) if r.opened.listener.status().ended.is_none())
+            })
+            .map(|((host, _), _)| host.clone())
+            .collect()
+    }
+
+    /// Lists existing listeners against a current sync approval for the exact
+    /// host and identity. A held host has no approval. No action takes this key.
+    pub fn list_reviewed<'a>(
+        &self,
+        review: impl Fn(&HostId, Option<&IdentityId>) -> Option<&'a [tokio::sync::watch::Receiver<u64>]>,
+    ) -> Vec<RuleState> {
         let mut states: Vec<RuleState> = self
             .lock()
             .entries
             .iter()
-            .map(|((host, rule), entry)| state_of(host, rule, entry, &self.connections))
+            .map(|((host, rule), entry)| {
+                let connected = matches!(entry, Entry::Running(run) if review(host, run.identity.as_ref())
+                    .is_some_and(|checked| run.opened.connected(&self.connections, checked)));
+                state_of(host, rule, entry, connected)
+            })
             .collect();
         states.sort_by(|a, b| (&a.host, &a.rule).cmp(&(&b.host, &b.rule)));
         states
@@ -1150,18 +1178,12 @@ fn initial_service(forward: &Forward) -> ServiceState {
     }
 }
 
-fn state_of(
-    host: &HostId,
-    rule: &ForwardId,
-    entry: &Entry,
-    connections: &Connections,
-) -> RuleState {
+fn state_of(host: &HostId, rule: &ForwardId, entry: &Entry, connected: bool) -> RuleState {
     let base = |phase, port, status, failure, service, running, applying| RuleState {
         host: host.clone(),
         rule: rule.clone(),
         port,
-        transport_connected: phase == Phase::Active
-            && matches!(entry, Entry::Running(run) if run.opened.connected(connections)),
+        transport_connected: phase == Phase::Active && connected,
         starting: phase == Phase::Starting,
         phase,
         status,

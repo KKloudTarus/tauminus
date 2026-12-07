@@ -551,13 +551,24 @@ pub(crate) fn forward_stop(
 /// Every rule that ran or failed since the app started.
 #[tauri::command]
 #[specta::specta]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects State by value into command handlers"
-)]
-pub(crate) fn forwards_status(forwards: State<'_, Arc<Forwards>>) -> Vec<ForwardState> {
+pub(crate) async fn forwards_status<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Vec<ForwardState> {
+    use tauri::Manager;
+    let hosts = app.state::<crate::hosts::Hosts>();
+    let gate = app.state::<crate::sync::Gate>();
+    let forwards = app.state::<Arc<Forwards>>();
+    let book = hosts.book().ok();
+    let mut reviews = std::collections::HashMap::new();
+    if let Some(book) = book {
+        for host in forwards.running_hosts() {
+            if let Ok(review) = gate.save_review(book, &host).await {
+                reviews.insert(host, review);
+            }
+        }
+    }
     forwards
-        .list()
+        .list_reviewed(|id, identity| reviews.get(id)?.transport_review(book?, id, identity))
         .into_iter()
         .map(ForwardState::from)
         .collect()

@@ -220,7 +220,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         forwards::forward_apply,
         forwards::forward_check,
         forwards::forward_duplicate,
-        forwards::forwards_status,
+        forwards::forwards_status::<tauri::Wry>,
         preview::preview_available,
         preview::preview_open,
         preview::preview_navigate,
