@@ -77,6 +77,7 @@ export function HistoryStorage({
     let commands = 0;
     let logs = 0;
     let active = 0;
+    let unclassified = 0;
     try {
       if (confirmation === "tab") {
         for (const session of sessionIds) {
@@ -96,10 +97,14 @@ export function HistoryStorage({
         const result = await recordings.removeScope(recordingScope);
         logs = result.deleted;
         active = result.active;
+        unclassified = result.unclassified;
       }
       setMessage(
         `Deleted ${commands} command${commands === 1 ? "" : "s"} and ${logs} recording${logs === 1 ? "" : "s"}.` +
-          (active ? ` Kept ${active} active recording${active === 1 ? "" : "s"}.` : ""),
+          (active ? ` Kept ${active} active recording${active === 1 ? "" : "s"}.` : "") +
+          (unclassified
+            ? ` Kept ${unclassified} incomplete recording${unclassified === 1 ? "" : "s"} with missing metadata. Choose “Everything on this computer” to include ${unclassified === 1 ? "it" : "them"}.`
+            : ""),
       );
     } catch (error) {
       setMessage(

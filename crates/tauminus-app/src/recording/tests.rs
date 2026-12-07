@@ -117,6 +117,7 @@ impl RecordingStore for MemoryStore {
         Ok(RecordingDeletion {
             deleted: before - finished.len(),
             active: 0,
+            unclassified: 0,
         })
     }
 

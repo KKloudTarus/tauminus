@@ -193,7 +193,11 @@ fn scoped_deletion_reaches_beyond_the_display_list_after_reopen() {
     let remove = |scope, deleted, active| {
         assert_eq!(
             reopened.delete_scope(&scope).unwrap(),
-            RecordingDeletion { deleted, active }
+            RecordingDeletion {
+                deleted,
+                active,
+                unclassified: 0
+            }
         );
     };
     let gone = |id| {
@@ -226,7 +230,80 @@ fn scoped_deletion_reaches_beyond_the_display_list_after_reopen() {
 }
 
 #[test]
-fn scoped_deletion_rejects_unreadable_or_missing_metadata_before_removal() {
+fn interrupted_recording_creation_does_not_block_scoped_deletion() {
+    let dir = Dir::new("scope-orphan");
+    let store = FileRecordingStore::new(dir.0.clone());
+    let (_, public) = keys();
+    let recording = |host: Option<&str>, session: &str| {
+        let mut m = meta(&store, 0);
+        m.host = host.map(str::to_owned);
+        m.session = Some(session.into());
+        store.create(&m, &public).unwrap().finish(&m).unwrap();
+        m.id
+    };
+    let remote = recording(Some("server"), "other");
+    let tab = recording(Some("another"), "tab");
+    let local = recording(None, "other");
+    let kept = recording(Some("unrelated"), "other");
+    let orphan = recording(Some("server"), "tab");
+    for suffix in [
+        ".bookmarks.sealed",
+        ".checkpoints.sealed",
+        ".writer.lock",
+        ".json.0123456789abcdef.tmp",
+    ] {
+        std::fs::write(store.path(&orphan, suffix).unwrap(), []).unwrap();
+    }
+    std::fs::remove_file(store.path(&orphan, ".json").unwrap()).unwrap();
+    let live = meta(&store, 0);
+    let unrelated = dir.0.join(format!("{}.json.not-a-nonce.tmp", orphan));
+    std::fs::write(&unrelated, b"unrelated").unwrap();
+    let writer = store.create(&live, &public).unwrap();
+    std::fs::remove_file(store.path(&live.id, ".json").unwrap()).unwrap();
+    let reopened = FileRecordingStore::new(dir.0.clone());
+    for (scope, id) in [
+        (RecordingScope::Host(Some("server".into())), remote),
+        (RecordingScope::Sessions(["tab".into()].into()), tab),
+        (RecordingScope::Host(None), local),
+    ] {
+        let result = reopened.delete_scope(&scope).unwrap();
+        assert_eq!((result.deleted, result.unclassified), (1, 2));
+        assert!(!store.path(&id, ".cast.sealed").unwrap().exists());
+        assert!(store.path(&kept, ".cast.sealed").unwrap().exists());
+        assert!(store.path(&orphan, ".bookmarks.sealed").unwrap().exists());
+        assert!(store.path(&live.id, ".cast.sealed").unwrap().exists());
+    }
+    let result = reopened.delete_scope(&RecordingScope::All).unwrap();
+    assert_eq!((result.deleted, result.active), (2, 1));
+    assert!(!store.path(&kept, ".cast.sealed").unwrap().exists());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
+    assert!(std::fs::read_dir(&dir.0).unwrap().all(|e| {
+        let entry = e.unwrap();
+        entry.path() == unrelated || !entry.file_name().to_string_lossy().starts_with(&orphan)
+    }));
+    writer.finish(&live).unwrap();
+    assert_eq!(reopened.list().unwrap(), [live]);
+}
+
+#[test]
+fn failed_manifest_publication_cleans_up_only_the_files_it_created() {
+    let dir = Dir::new("scope-create-failure");
+    let store = FileRecordingStore::new(dir.0.clone());
+    store.ensure_dir().unwrap();
+    let (_, public) = keys();
+    let m = meta(&store, 0);
+    let blocked = store.path(&m.id, ".json").unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(store.create(&m, &public).is_err());
+    assert!(blocked.is_dir());
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
+    std::fs::remove_dir(&blocked).unwrap();
+    store.create(&m, &public).unwrap().finish(&m).unwrap();
+    assert_eq!(store.list().unwrap(), [m]);
+}
+
+#[test]
+fn scoped_deletion_rejects_unreadable_metadata_before_removal() {
     let dir = Dir::new("scope-unreadable");
     let store = FileRecordingStore::new(dir.0.clone());
     let (_, public) = keys();
@@ -236,18 +313,12 @@ fn scoped_deletion_rejects_unreadable_or_missing_metadata_before_removal() {
     let manifest = store.path(&other.id, ".json").unwrap();
     std::fs::write(store.path(&other.id, ".cast.sealed").unwrap(), []).unwrap();
     let scope = RecordingScope::Host(m.host.clone());
-    for bytes in [
-        None,
-        Some(b"bad json".to_vec()),
-        Some({
-            let mut record = MetaRecord::of(&other);
-            record.version += 1;
-            serde_json::to_vec(&record).unwrap()
-        }),
-    ] {
-        if let Some(bytes) = bytes {
-            std::fs::write(&manifest, bytes).unwrap();
-        }
+    for bytes in [b"bad json".to_vec(), {
+        let mut record = MetaRecord::of(&other);
+        record.version += 1;
+        serde_json::to_vec(&record).unwrap()
+    }] {
+        std::fs::write(&manifest, bytes).unwrap();
         let error = store.delete_scope(&scope).unwrap_err();
         assert!(error.contains(&other.id), "{error}");
         assert!(store.path(&m.id, ".cast.sealed").unwrap().exists());

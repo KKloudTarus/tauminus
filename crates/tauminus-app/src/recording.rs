@@ -89,6 +89,8 @@ impl RecordingScope {
 pub struct RecordingDeletion {
     pub deleted: usize,
     pub active: usize,
+    /// Retained by a host or session deletion because the manifest is missing.
+    pub unclassified: usize,
 }
 
 /// Where recordings are kept. Calls block on the disk: callers run them

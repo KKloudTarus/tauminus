@@ -356,6 +356,8 @@ pub(crate) struct RecordingDeleteResult {
     deleted: usize,
     #[specta(type = u32)]
     active: usize,
+    #[specta(type = u32)]
+    unclassified: usize,
 }
 
 /// Deletes recordings in the confirmed scope, including those outside the display list.
@@ -376,5 +378,6 @@ pub(crate) async fn recordings_delete_scope(
     Ok(RecordingDeleteResult {
         deleted: result.deleted,
         active: result.active,
+        unclassified: result.unclassified,
     })
 }

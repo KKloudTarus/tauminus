@@ -2808,6 +2808,7 @@ export type RecordedSpec = "stored" | "sealed" | "dropped";
 export type RecordingDeleteResult = {
 	deleted: number,
 	active: number,
+	unclassified: number,
 };
 
 export type RecordingDeleteScope = RecordingDeleteScope_Serialize | RecordingDeleteScope_Deserialize;

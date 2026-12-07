@@ -14,7 +14,7 @@
 //! `sealed_stream`), so only the vault opens them. Files are this user's
 //! only; the folder is too.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -90,8 +90,20 @@ impl FileRecordingStore {
     }
 
     /// Called under the mutation lock. Keep the manifest until all sidecars are gone.
-    fn remove_files(&self, id: &str) -> Result<bool, String> {
+    fn remove_files(&self, id: &str, temporary: &[PathBuf]) -> Result<bool, String> {
         let mut any = false;
+        for path in temporary {
+            match std::fs::remove_file(path) {
+                Ok(()) => any = true,
+                // A writer may have published its final metadata since enumeration.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "could not remove temporary file for recording {id}: {e}"
+                    ));
+                }
+            }
+        }
         for suffix in std::iter::once(".writer.lock").chain(RECORDING_FILES) {
             match std::fs::remove_file(self.path(id, suffix)?) {
                 Ok(()) => any = true,
@@ -102,34 +114,53 @@ impl FileRecordingStore {
         Ok(any)
     }
 
-    fn matching_ids(&self, scope: &RecordingScope) -> Result<Vec<String>, String> {
-        let mut ids = BTreeSet::new();
+    /// Collect the store's recording IDs, including interrupted atomic writes.
+    fn recording_files(&self) -> Result<BTreeMap<String, Vec<PathBuf>>, String> {
+        let mut files = BTreeMap::<String, Vec<PathBuf>>::new();
         for entry in std::fs::read_dir(&self.dir).map_err(|e| e.to_string())? {
-            let name = entry.map_err(|e| e.to_string())?.file_name();
-            if let Some((id, suffix)) = name.to_str().and_then(|s| s.split_at_checked(32))
-                && valid_id(id)
-                && RECORDING_FILES.contains(&suffix)
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let Some((id, suffix)) = name.to_str().and_then(|s| s.split_at_checked(32)) else {
+                continue;
+            };
+            if !valid_id(id) {
+                continue;
+            }
+            if RECORDING_FILES.contains(&suffix) || suffix == ".writer.lock" {
+                files.entry(id.to_owned()).or_default();
+            } else if let Some((base, nonce)) =
+                suffix.strip_suffix(".tmp").and_then(|s| s.rsplit_once('.'))
+                && RECORDING_FILES.contains(&base)
+                && nonce.len() == 16
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             {
-                ids.insert(id.to_owned());
+                files.entry(id.to_owned()).or_default().push(entry.path());
             }
         }
-        let mut matching = Vec::new();
-        for id in ids {
-            let bytes = std::fs::read(self.path(&id, ".json")?)
-                .map_err(|e| format!("could not read metadata for recording {id}: {e}"))?;
-            let meta: MetaRecord = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("could not read metadata for recording {id}: {e}"))?;
-            if meta.version != 1 {
-                return Err(format!(
-                    "unsupported metadata version {} for recording {id}",
-                    meta.version
-                ));
-            }
-            if scope.matches(meta.host.as_deref(), meta.session.as_deref()) {
-                matching.push(id);
-            }
+        Ok(files)
+    }
+
+    /// A crash can leave a cast without publishing its manifest. Its host
+    /// and session are unknown; an explicit device-wide deletion includes it.
+    fn matches_scope(&self, id: &str, scope: &RecordingScope) -> Result<Option<bool>, String> {
+        let bytes = match std::fs::read(self.path(id, ".json")?) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("could not read metadata for recording {id}: {e}")),
+        };
+        let meta: MetaRecord = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("could not read metadata for recording {id}: {e}"))?;
+        if meta.version != 1 {
+            return Err(format!(
+                "unsupported metadata version {} for recording {id}",
+                meta.version
+            ));
         }
-        Ok(matching)
+        Ok(Some(
+            scope.matches(meta.host.as_deref(), meta.session.as_deref()),
+        ))
     }
 }
 
@@ -232,9 +263,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&temp).map_err(|e| e.to_string())?;
-    std::io::Write::write_all(&mut file, bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, path).map_err(|e| e.to_string())
+    let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let published = written.and_then(|()| std::fs::rename(&temp, path));
+    if published.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    published.map_err(|e| e.to_string())
 }
 
 fn save_meta(path: &Path, meta: &RecordingMeta) -> Result<(), String> {
@@ -335,7 +370,13 @@ impl RecordingStore for FileRecordingStore {
         )
         .map_err(sealed)?;
         // Listed while it records, as not complete: a crash leaves it so.
-        save_meta(&meta_path, meta)?;
+        if let Err(error) = save_meta(&meta_path, meta) {
+            drop(writer);
+            std::fs::remove_file(self.path(&meta.id, ".cast.sealed")?).map_err(|cleanup| {
+                format!("{error}; could not remove unfinished cast: {cleanup}")
+            })?;
+            return Err(error);
+        }
         Ok(Box::new(FileSink {
             writer,
             meta_path,
@@ -388,14 +429,22 @@ impl RecordingStore for FileRecordingStore {
         if self.has_writer(id)? {
             return Err("the recording is still being written".into());
         }
-        self.remove_files(id)
+        self.remove_files(id, &[])
     }
 
     fn delete_scope(&self, scope: &RecordingScope) -> Result<RecordingDeletion, String> {
         let _mutation = self.mutation_lock()?;
-        let matching = self.matching_ids(scope)?;
         let mut result = RecordingDeletion::default();
-        for id in matching {
+        let mut matching = Vec::new();
+        for (id, temporary) in self.recording_files()? {
+            match self.matches_scope(&id, scope)? {
+                Some(true) => matching.push((id, temporary)),
+                None if matches!(scope, RecordingScope::All) => matching.push((id, temporary)),
+                None => result.unclassified += 1,
+                Some(false) => {}
+            }
+        }
+        for (id, temporary) in matching {
             let partial = |e: String| {
                 format!(
                     "deleted {} recording(s) before the error: {e}",
@@ -404,7 +453,7 @@ impl RecordingStore for FileRecordingStore {
             };
             if self.has_writer(&id).map_err(partial)? {
                 result.active += 1;
-            } else if self.remove_files(&id).map_err(partial)? {
+            } else if self.remove_files(&id, &temporary).map_err(partial)? {
                 result.deleted += 1;
             }
         }
