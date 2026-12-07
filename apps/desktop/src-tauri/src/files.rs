@@ -338,6 +338,8 @@ pub(crate) enum ChangeSpec {
         name: String,
         local_source: bool,
         mode: Option<u32>,
+        #[serde(default)]
+        modified: Option<u32>,
     },
     SealDirectory {
         id: u32,
@@ -360,26 +362,55 @@ pub(crate) enum ChangeSpec {
 }
 
 /// One change to the server's files.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DirectoryWork {
+    pub(crate) id: u32,
+    pub(crate) work_path: String,
+}
+
+/// One change to the server's files.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn sftp_change(
     files: State<'_, Arc<Files>>,
     id: u32,
     change: ChangeSpec,
-) -> Result<Option<u32>, CommandError> {
+) -> Result<Option<DirectoryWork>, CommandError> {
     let sftp = files.sftp(session(id))?;
     let result = match &change {
         ChangeSpec::Mkdir { path } => sftp.mkdir(checked(path)?).await,
         ChangeSpec::TransferMkdir {
-            parent, name, mode, ..
+            parent,
+            name,
+            mode,
+            modified,
+            ..
         } => {
+            if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains(['/', '\0'])
+            {
+                return Err(invalid("Expected one remote file name"));
+            }
             let path = tauminus_domain::remote_join(checked(parent)?, name);
             let path = checked(&path)?;
-            if let Some(mode) = mode.filter(|mode| mode & 0o777 != 0o700) {
-                let handle = sftp.copy_directory(path, mode).await.map_err(sftp_failed)?;
-                return directory_row(&files, id, path, name, handle);
-            }
-            sftp.mkdir_mode(path, 0o700).await
+            let receipt = sftp
+                .copy_directory(path, mode.unwrap_or(0o700), modified.map(u64::from))
+                .await
+                .map_err(sftp_failed)?;
+            let work_path = receipt.work_path.clone();
+            let row = match files.remote_directory(u64::from(id), name, receipt.clone()) {
+                Ok(row) => row,
+                Err(error) => {
+                    sftp.discard_empty_directory(&receipt)
+                        .await
+                        .map_err(sftp_failed)?;
+                    return Err(error.into());
+                }
+            };
+            return Ok(Some(DirectoryWork {
+                id: u32::try_from(row).map_err(invalid)?,
+                work_path,
+            }));
         }
         ChangeSpec::SealDirectory { .. } => {
             return Err(invalid("Seal the copy through the transfer queue"));
@@ -418,6 +449,47 @@ pub(crate) async fn local_list(path: String) -> Result<Listing, CommandError> {
         .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
 }
 
+/// Inspects only the selected local path without following its final symlink.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn local_entry(path: String) -> Result<EntryView, CommandError> {
+    let path = PathBuf::from(checked(&path)?);
+    tauri::async_runtime::spawn_blocking(move || read_local_entry(&path))
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
+}
+
+fn read_local_entry(path: &Path) -> Result<EntryView, CommandError> {
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|e| CommandError::new(ErrorCode::NotFound, e.to_string()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("The file name cannot be represented as text"))?;
+    let kind = if metadata.file_type().is_symlink() {
+        EntryKindSpec::Link
+    } else if metadata.is_dir() {
+        EntryKindSpec::Dir
+    } else if metadata.is_file() {
+        EntryKindSpec::File
+    } else {
+        EntryKindSpec::Other
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| as_number(d.as_secs()));
+    Ok(EntryView {
+        name: name.to_owned(),
+        kind,
+        size: as_number(metadata.len()),
+        modified,
+        mode: mode_of(&metadata),
+    })
+}
+
 fn read_local(path: &Path, limit: usize) -> Result<Listing, CommandError> {
     let io = |e: std::io::Error| CommandError::new(ErrorCode::NotFound, e.to_string());
     let path = path.canonicalize().map_err(io)?;
@@ -430,30 +502,7 @@ fn read_local(path: &Path, limit: usize) -> Result<Listing, CommandError> {
             ));
         }
         let entry = entry.map_err(io)?;
-        let metadata = entry.path().symlink_metadata().map_err(io)?;
-        let kind = if metadata.file_type().is_symlink() {
-            EntryKindSpec::Link
-        } else if metadata.is_dir() {
-            EntryKindSpec::Dir
-        } else if metadata.is_file() {
-            EntryKindSpec::File
-        } else {
-            EntryKindSpec::Other
-        };
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| as_number(d.as_secs()));
-        entries.push(EntryView {
-            name: entry.file_name().into_string().map_err(|_| {
-                invalid("This folder contains a name that cannot be represented as text")
-            })?,
-            kind,
-            size: as_number(metadata.len()),
-            modified,
-            mode: mode_of(&metadata),
-        });
+        entries.push(read_local_entry(&entry.path())?);
     }
     Ok(Listing {
         parent: path.parent().map(|p| p.to_string_lossy().into_owned()),

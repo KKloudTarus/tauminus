@@ -146,6 +146,53 @@ struct Side {
     prompter: Arc<dyn Prompter>,
 }
 
+struct DirectoryPublication {
+    queue: std::sync::Weak<Inner>,
+    side: Side,
+    directory: crate::ports::RemoteCopyDirectory,
+}
+
+impl crate::ports::CopyDirectory for DirectoryPublication {
+    fn unpublished(&self) -> Option<&str> {
+        self.directory
+            .identity
+            .as_ref()
+            .map(|_| self.directory.work_path.as_str())
+    }
+
+    fn discard_empty(&self) -> crate::ports::BoxFuture<'_, Result<(), SftpError>> {
+        Box::pin(async move {
+            let queue = self.queue.upgrade().ok_or(SftpError::Closed)?;
+            let epoch = queue.connections.host_epoch(&self.side.host);
+            let ssh = queue
+                .connections
+                .authorized_live(&self.side.login, epoch)
+                .map_err(|e| SftpError::Server(e.to_string()))?
+                .ok_or(SftpError::Closed)?;
+            let port = ssh
+                .open_sftp()
+                .await
+                .map_err(|e| SftpError::Server(e.to_string()))?;
+            port.discard_empty_directory(&self.directory).await
+        })
+    }
+
+    fn finish(&self) -> crate::ports::BoxFuture<'_, Result<(), SftpError>> {
+        Box::pin(async move {
+            if self.directory.identity.is_none() {
+                return Ok(());
+            }
+            let queue = self.queue.upgrade().ok_or(SftpError::Closed)?;
+            let session = open_side(&queue, &self.side)
+                .await
+                .map_err(|reason| match reason {
+                    Opened::Refused(message) | Opened::Later(message) => SftpError::Server(message),
+                })?;
+            session.publish_directory(&self.directory).await
+        })
+    }
+}
+
 /// What a transfer needs to reach its host on its own. A host-to-host copy
 /// has the destination here and the source in `origin`.
 #[derive(Clone)]
@@ -436,7 +483,12 @@ impl Files {
         into: &Path,
     ) -> Result<u64, FilesError> {
         let base = path.rsplit('/').next().unwrap_or(path);
-        let name = local_name(base, LocalOs::current())
+        let validate = if scope.host == tauminus_domain::HostRef::Local {
+            tauminus_domain::native_transfer_name
+        } else {
+            local_name
+        };
+        let name = validate(base, LocalOs::current())
             .map_err(|e| FilesError::Name(base.to_owned(), e))?
             .to_owned();
         let destination = into.join(&name);
@@ -474,6 +526,32 @@ impl Files {
             format!("directory/{session}/{path}"),
             QueuedTarget::Directory(Some(handle)),
         )
+    }
+
+    /// Enqueues publication on an authorized connection to the original destination host.
+    pub fn remote_directory(
+        &self,
+        session: u64,
+        name: &str,
+        directory: crate::ports::RemoteCopyDirectory,
+    ) -> Result<u64, FilesError> {
+        let (host, login, prompter) = self.session_parts(session)?;
+        let path = directory.destination.clone();
+        let direct = directory.identity.is_none();
+        let job = DirectoryPublication {
+            queue: Arc::downgrade(&self.inner),
+            side: Side {
+                host,
+                login,
+                prompter,
+            },
+            directory,
+        };
+        let row = self.directory(session, &path, name, Arc::new(job))?;
+        if direct && let Some(item) = self.inner.lock().items.get_mut(&row) {
+            item.note = Some("This SFTP server applies directory permissions at creation and cannot safely restore the directory's modification time after copying children.".into());
+        }
+        Ok(row)
     }
 
     /// Releases the directory once every descendant has stopped writing or retrying.
@@ -1086,6 +1164,7 @@ fn signal(state: &mut State, id: u64) {
 /// that holds no worker is Cancelled at once and its part files go in the
 /// background, with its target kept busy until they are gone.
 fn cancel_one(inner: &Arc<Inner>, id: u64) -> bool {
+    let mut directory = None;
     let discard = {
         let mut state = inner.lock();
         let Ok(effect) = state.machine.cancel(id) else {
@@ -1102,15 +1181,36 @@ fn cancel_one(inner: &Arc<Inner>, id: u64) -> bool {
                     ..
                 }) = state.items.get_mut(&id)
                 {
-                    *handle = None;
+                    directory = handle.take().filter(|h| h.unpublished().is_some());
                 }
                 let job = take_for_discard(&mut state, id);
+                if directory.is_some() {
+                    state.cleaning.insert(id);
+                }
                 prune(&mut state);
                 job
             }
             TransferEffect::None => None,
         }
     };
+    if let Some(directory) = directory {
+        let inner = Arc::clone(inner);
+        tokio::spawn(async move {
+            let note = directory.discard_empty().await.err().map(|e| {
+                format!(
+                    "Unpublished directory retained at {}: {e}",
+                    directory.unpublished().unwrap_or("the staging location")
+                )
+            });
+            {
+                let mut state = inner.lock();
+                set_leftover(&mut state, id, note);
+                state.cleaning.remove(&id);
+                state.machine.touch(id);
+            }
+            pump(&inner);
+        });
+    }
     if let Some((target, key, hint)) = discard {
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
@@ -1378,6 +1478,7 @@ fn pump(inner: &Arc<Inner>) {
     let mut runs = Vec::new();
     let mut project_runs = Vec::new();
     let mut directory_runs = Vec::new();
+    let mut abandoned_directories = Vec::new();
     {
         let mut state = inner.lock();
         let State {
@@ -1391,6 +1492,13 @@ fn pump(inner: &Arc<Inner>) {
                 return false;
             }
             if let Some(children) = waiting {
+                if children
+                    .iter()
+                    .any(|child| matches!(machine.status(*child), Some(TransferStatus::Cancelled)))
+                {
+                    abandoned_directories.push(*id);
+                    return false;
+                }
                 children.retain(|child| {
                     cleaning.contains(child)
                         || !matches!(
@@ -1458,6 +1566,9 @@ fn pump(inner: &Arc<Inner>) {
                 cancel,
             });
         }
+    }
+    for id in abandoned_directories {
+        cancel_one(inner, id);
     }
     for (id, handle) in directory_runs {
         let inner = Arc::clone(inner);

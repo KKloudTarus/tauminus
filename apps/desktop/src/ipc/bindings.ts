@@ -655,7 +655,10 @@ export const commands = {
 	/**  A remote folder's entries, at most 100 000. */
 	sftpList: (id: number, path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
 	/**  One change to the server's files. */
-	sftpChange: (id: number, change: ChangeSpec) => typedError<number | null, CommandError>(__TAURI_INVOKE("sftp_change", { id, change })),
+	sftpChange: (id: number, change: ChangeSpec) => typedError<{
+	id: number,
+	workPath: string,
+} | null, CommandError>(__TAURI_INVOKE("sftp_change", { id, change })),
 	/**  Local changes initiated in a file pane. Removing a directory requires it to be empty. */
 	localChange: (change: ChangeSpec) => typedError<number | null, CommandError>(__TAURI_INVOKE("local_change", { change })),
 	/**  Opens the native multi-file or folder picker for a local transfer source. */
@@ -664,6 +667,8 @@ export const commands = {
 	transferLocal: (path: string, into: string) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into })),
 	/**  A folder on this machine. Links are listed as links, not followed. */
 	localList: (path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("local_list", { path })),
+	/**  Inspects only the selected local path without following its final symlink. */
+	localEntry: (path: string) => typedError<EntryView, CommandError>(__TAURI_INVOKE("local_entry", { path })),
 	/**  The user's home folder, where the local side starts. */
 	localHome: () => typedError<string, CommandError>(__TAURI_INVOKE("local_home")),
 	/**  Copies a remote file into a local folder under its checked name. */
@@ -1107,7 +1112,7 @@ export type ChallengeFieldSpec = {
 	echo: boolean,
 };
 
-export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "transferMkdir"; parent: string; name: string; local_source: boolean; mode: number | null } | { kind: "sealDirectory"; id: number; children: number[] } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
+export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "transferMkdir"; parent: string; name: string; local_source: boolean; mode: number | null; modified?: number | null } | { kind: "sealDirectory"; id: number; children: number[] } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
 
 export type ChangeView = {
 	path: string,
@@ -1238,6 +1243,12 @@ export type Direction =
 export type DirectionSpec = "download" | "upload" | 
 /**  From one host to another, through this machine. */
 "copy";
+
+/**  One change to the server's files. */
+export type DirectoryWork = {
+	id: number,
+	workPath: string,
+};
 
 export type DiscoveryView = {
 	name: string,

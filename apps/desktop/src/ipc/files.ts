@@ -28,8 +28,9 @@ export interface FilesClient {
   open(host: string, onPrompt: PromptHandler): Promise<SftpHandle>;
   close(id: number): Promise<void>;
   list(id: number, path: string): Promise<Listing>;
-  change(id: number, change: ChangeSpec): Promise<void | number>;
+  change(id: number, change: ChangeSpec): Promise<void | number | { id: number; workPath: string }>;
   localList(path: string): Promise<Listing>;
+  localEntry(path: string): Promise<EntryView>;
   localHome(): Promise<string>;
   localChange(change: ChangeSpec): Promise<void | number>;
   pick(folder: boolean): Promise<string[]>;
@@ -88,6 +89,7 @@ export const tauriFiles: FilesClient = {
   list: (id, path) => unwrap(commands.sftpList(id, path)),
   change: (id, change) => unwrap(commands.sftpChange(id, change)).then((row) => row ?? undefined),
   localList: (path) => unwrap(commands.localList(path)),
+  localEntry: (path) => unwrap(commands.localEntry(path)),
   localHome: () => unwrap(commands.localHome()),
   localChange: (change) => unwrap(commands.localChange(change)).then((row) => row ?? undefined),
   pick: (folder) => unwrap(commands.transferPick(folder)),

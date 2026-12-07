@@ -11,6 +11,7 @@
 //! and only `SSH_FX_EOF` ends a file. Every name and size the server sends
 //! is data: the rules for what may become a local file are in the domain.
 
+mod copy_directory;
 mod project_fs;
 mod transfer;
 
@@ -26,7 +27,7 @@ use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as RawError;
 use russh_sftp::protocol::{FileAttributes, FileType, StatusCode};
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, CopyDirectory, Download, EntryKind, HostCopy, RemoteEntry,
+    BoxFuture, ConnectError, Download, EntryKind, HostCopy, RemoteCopyDirectory, RemoteEntry,
     RemoteMetadata, RemoteRead, RemoteWrite, SftpError, SftpPort, TransferJob, TransferProgress,
     Upload,
 };
@@ -79,7 +80,8 @@ pub(crate) struct Sftp {
     write_len: u32,
     /// Transfers running on this session, for [`transfer::Pace`].
     active: Arc<std::sync::atomic::AtomicUsize>,
-    _connection: Option<Arc<Connection>>,
+    connection: Option<Arc<Connection>>,
+    directory_helper: Arc<tokio::sync::OnceCell<bool>>,
 }
 
 struct MonitoredStream<S> {
@@ -530,7 +532,8 @@ impl Sftp {
             read_len: read_len.max(MIN_CHUNK),
             write_len: write_len.max(MIN_CHUNK),
             active: Arc::default(),
-            _connection: connection,
+            connection,
+            directory_helper: Arc::default(),
         })
     }
 
@@ -781,41 +784,27 @@ impl SftpPort for Sftp {
         &'a self,
         path: &'a str,
         mode: u32,
-    ) -> BoxFuture<'a, Result<Arc<dyn CopyDirectory>, SftpError>> {
+        modified: Option<u64>,
+    ) -> BoxFuture<'a, Result<RemoteCopyDirectory, SftpError>> {
+        Box::pin(self.prepare_directory(path, mode, modified))
+    }
+
+    fn publish_directory<'a>(
+        &'a self,
+        dir: &'a RemoteCopyDirectory,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(self.finish_directory(dir))
+    }
+    fn discard_empty_directory<'a>(
+        &'a self,
+        dir: &'a RemoteCopyDirectory,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
         Box::pin(async move {
-            self.mkdir_mode(path, 0o700).await?;
-            // OpenSSH accepts FSETSTAT on file handles, including a directory
-            // opened read-only. Other servers expose the directory via OPENDIR.
-            let handle = match self
-                .raw
-                .open(
-                    path,
-                    russh_sftp::protocol::OpenFlags::READ,
-                    FileAttributes::default(),
-                )
-                .await
-            {
-                Ok(open) => {
-                    let attrs = self.raw.fstat(&open.handle).await;
-                    if !attrs.is_ok_and(|attrs| attrs.attrs.is_dir()) {
-                        let _ = self.raw.close(open.handle).await;
-                        return Err(SftpError::Server(
-                            "The copy destination is no longer a directory".into(),
-                        ));
-                    }
-                    open.handle
-                }
-                Err(_) => self.raw.opendir(path).await.map_err(server_error)?.handle,
-            };
-            Ok(Arc::new(DirectoryMode {
-                _session: self.clone(),
-                guard: CloseOnDrop {
-                    requests: Arc::clone(&self.raw),
-                    handle: Some(handle),
-                    wait: CLOSE_WAIT,
-                },
-                mode,
-            }) as Arc<dyn CopyDirectory>)
+            if let Some(identity) = dir.identity.as_deref() {
+                self.directory_request(&["discard", &dir.destination, &dir.work_path, identity])
+                    .await?;
+            }
+            Ok(())
         })
     }
 
@@ -932,31 +921,6 @@ struct CloseOnDrop<R: DirRequests> {
     requests: Arc<R>,
     handle: Option<String>,
     wait: std::time::Duration,
-}
-
-struct DirectoryMode {
-    _session: Sftp,
-    guard: CloseOnDrop<RawSftpSession>,
-    mode: u32,
-}
-
-impl CopyDirectory for DirectoryMode {
-    fn finish(&self) -> BoxFuture<'_, Result<(), SftpError>> {
-        Box::pin(async move {
-            self.guard
-                .requests
-                .fsetstat(
-                    self.guard.handle.as_deref().expect("directory handle"),
-                    FileAttributes {
-                        permissions: Some(self.mode & 0o777),
-                        ..FileAttributes::default()
-                    },
-                )
-                .await
-                .map(drop)
-                .map_err(server_error)
-        })
-    }
 }
 
 impl<R: DirRequests> Drop for CloseOnDrop<R> {

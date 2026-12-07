@@ -1650,6 +1650,25 @@ pub trait RemoteWrite: Send + Sync + 'static {
 /// A newly created directory held by its handle while its children transfer.
 pub trait CopyDirectory: Send + Sync + 'static {
     fn finish(&self) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// The unpublished location, when an interrupted copy can be recovered.
+    fn unpublished(&self) -> Option<&str> {
+        None
+    }
+    fn discard_empty(&self) -> BoxFuture<'_, Result<(), SftpError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A private server-side directory and its publication receipt. These are
+/// retained by the queue independently of the SSH session that created them.
+#[derive(Clone, Debug)]
+pub struct RemoteCopyDirectory {
+    pub destination: String,
+    pub work_path: String,
+    /// Present for a protected stage. Direct SFTP creation never changes metadata by path afterwards.
+    pub identity: Option<String>,
+    pub mode: u32,
+    pub modified: Option<u64>,
 }
 
 /// Files on one server, over the SFTP subsystem of a connection.
@@ -1704,15 +1723,37 @@ pub trait SftpPort: Send + Sync + 'static {
             ))
         })
     }
-    /// Creates a private directory and retains its handle to apply the final mode.
+    /// Creates a protected directory on the destination filesystem for its children.
     fn copy_directory<'a>(
         &'a self,
         _path: &'a str,
         _mode: u32,
-    ) -> BoxFuture<'a, Result<Arc<dyn CopyDirectory>, SftpError>> {
+        _modified: Option<u64>,
+    ) -> BoxFuture<'a, Result<RemoteCopyDirectory, SftpError>> {
         Box::pin(async {
             Err(SftpError::Server(
                 "Directory handles are unavailable".into(),
+            ))
+        })
+    }
+    /// Applies the metadata to the staged directory and publishes without replacing a name.
+    fn publish_directory<'a>(
+        &'a self,
+        _dir: &'a RemoteCopyDirectory,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "Directory publication is unavailable".into(),
+            ))
+        })
+    }
+    fn discard_empty_directory<'a>(
+        &'a self,
+        _dir: &'a RemoteCopyDirectory,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "Cannot discard the staged directory".into(),
             ))
         })
     }
