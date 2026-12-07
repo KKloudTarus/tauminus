@@ -247,12 +247,17 @@ export class CommandGuard {
   }
 
   /** Input from the terminal: keystrokes, pastes, and terminal replies. */
-  input(data: string, onSent?: () => void, delivery?: GuardDelivery): void {
+  input(
+    data: string,
+    onSent?: () => void,
+    delivery?: GuardDelivery,
+    snippetAsk?: GuardHost["ask"],
+  ): void {
     if (this.#disposed) {
       delivery?.drop();
       return;
     }
-    if (this.#queued === 0 && !this.#source.active()) {
+    if (this.#queued === 0 && !this.#source.active() && !(snippetAsk && this.#source.prod())) {
       this.#forget();
       if (delivery) {
         void delivery.send(data).then((sent) => {
@@ -283,7 +288,7 @@ export class CommandGuard {
     };
     this.#queued += 1;
     this.#tail = this.#tail
-      .then(() => (epoch === this.#epoch ? this.#handle(data, send) : undefined))
+      .then(() => (epoch === this.#epoch ? this.#handle(data, send, snippetAsk) : undefined))
       .catch((error: unknown) => console.error("prod guard failed:", errorKind(error)))
       .finally(() => {
         this.#queued -= 1;
@@ -341,8 +346,12 @@ export class CommandGuard {
     this.#forget();
   }
 
-  async #handle(data: string, send: GuardSend): Promise<void> {
+  async #handle(data: string, send: GuardSend, snippetAsk?: GuardHost["ask"]): Promise<void> {
     if (this.#disposed) return;
+    if (snippetAsk && (this.#source.active() || this.#source.prod())) {
+      await this.#paste(data, send, snippetAsk);
+      return;
+    }
     if (!this.#source.active()) {
       await send(data, () => this.#forget());
       return;
@@ -459,7 +468,7 @@ export class CommandGuard {
     });
   }
 
-  async #paste(data: string, send: GuardSend): Promise<void> {
+  async #paste(data: string, send: GuardSend, snippetAsk?: GuardHost["ask"]): Promise<void> {
     const epoch = this.#epoch;
     const bracketed = data.startsWith(PASTE_START) && data.endsWith(PASTE_END);
     const inner = bracketed ? data.slice(PASTE_START.length, -PASTE_END.length) : data;
@@ -480,7 +489,16 @@ export class CommandGuard {
     const verdict = pieces.length > 0 ? await this.#check(pieces) : undefined;
     if (this.#disposed || epoch !== this.#epoch) return;
     const findings = merge([...(controls ? [CONTROLS] : []), ...(verdict?.findings ?? [])]);
-    if (await this.#host.ask(this.#request("paste", text, findings, verdict?.class ?? "clean"))) {
+    const request = this.#request(
+      snippetAsk ? "command" : "paste",
+      text,
+      findings,
+      verdict?.class ?? "clean",
+    );
+    const accepted = snippetAsk
+      ? await snippetAsk({ ...request, typed: request.typed || this.#source.prod() })
+      : await this.#host.ask(request);
+    if (accepted) {
       // Ctrl+C meanwhile: the text shown is no longer what would run.
       if (this.#disposed || epoch !== this.#epoch) return;
       // Where typing started still counts: the next Enter reads from there,

@@ -21,7 +21,7 @@ export interface SnippetsClient {
   save(snippet: SnippetInput): Promise<SnippetView[]>;
   remove(id: string): Promise<SnippetView[]>;
   /** Filled in from `values` and the defaults, each line ended by Enter. */
-  command(id: string, values: Record<string, string>): Promise<string>;
+  command(id: string, values: Record<string, string>, expectedBody?: string): Promise<string>;
   /** What to type into a new shell on a saved host. */
   startup(host: string): Promise<StartupView>;
 }
@@ -41,6 +41,7 @@ export const tauriSnippets: SnippetsClient = {
   list: () => unwrap(commands.snippetsList()),
   save: (snippet) => unwrap(commands.snippetSave(snippet)),
   remove: (id) => unwrap(commands.snippetDelete(id)),
-  command: (id, values) => unwrap(commands.snippetCommand(id, values)),
+  command: (id, values, expectedBody) =>
+    unwrap(commands.snippetCommand(id, values, expectedBody ?? null)),
   startup: (host) => unwrap(commands.hostStartup(host)),
 };

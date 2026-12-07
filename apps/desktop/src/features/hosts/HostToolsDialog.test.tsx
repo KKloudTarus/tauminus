@@ -36,6 +36,7 @@ const snippet = (id: string): SnippetView => ({
   id,
   name: id,
   folder: null,
+  description: "",
   body: "true",
   variables: [],
 });

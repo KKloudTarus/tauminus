@@ -87,12 +87,8 @@ it("broadcasts to two peers and names the third peer that now needs input", asyn
     },
   ]);
 });
-it("reports each of four snippet targets and rechecks a single confirmation once", async () => {
+it("reports each of three snippet targets and rechecks a single confirmation once", async () => {
   const hosts = fakeHosts();
-  for (const label of ["alpha", "beta", "gamma", "delta"]) {
-    // oxlint-disable-next-line no-await-in-loop -- saves update the same list
-    await hosts.saveHost({ label, address: "reconnect.test" });
-  }
   let denied: number | undefined;
   const token = { key: { hostId: null, instance: "agent", runtimeId: "1" }, stamp: "question-1" };
   const calls: number[] = [];
@@ -128,12 +124,30 @@ it("reports each of four snippet targets and rechecks a single confirmation once
   );
   await shell.hosts.load();
   await shell.snippets!.save({ id: null, name: "up", folder: null, body: "uptime" });
-  const ids = shell.hosts.getSnapshot().view.hosts.map((h) => h.id);
-  await shell.runSnippet("snippet-1", {}, ids);
+  const first = shell.workspace.newTab(HOME_TERMINAL);
+  expect(first.ok).toBe(true);
+  for (let i = 0; i < 2; i++) shell.workspace.split("row");
   await mount(shell);
-  await vi.waitFor(() => expect(shell.automaticInput.getSnapshot()).toHaveLength(4));
+  const targets = shell.snippetTargets();
+  expect(targets).toHaveLength(3);
+  const text = await shell.snippets!.client.command("snippet-1", {});
+  const before = shell.workspace.getSnapshot();
+  await Promise.all(
+    targets.map((target) =>
+      shell.sendSnippet(
+        target,
+        text,
+        false,
+        async () => true,
+        () => {},
+        () => true,
+      ),
+    ),
+  );
+  expect(shell.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual(before.tabs.map((t) => t.id));
+  await vi.waitFor(() => expect(shell.automaticInput.getSnapshot()).toHaveLength(3));
   const reports = shell.automaticInput.getSnapshot();
-  expect(reports.filter((r) => r.outcome === "sent")).toHaveLength(3);
+  expect(reports.filter((r) => r.outcome === "sent")).toHaveLength(2);
   const report = reports.find((r) => r.outcome === "skipped")!;
   expect(report).toMatchObject({ session: denied, action: "Snippet", count: 1, confirmable: true });
   expect(await shell.automaticInput.confirm(report.id)).toBe(true);
@@ -176,7 +190,14 @@ it("reports the current prompt when native admission refuses a snippet or its co
   shell.workspace.newTab(HOME_TERMINAL);
   await mount(shell);
   await shell.snippets!.save({ id: null, name: "status", folder: null, body: "pwd" });
-  await shell.runSnippet("snippet-1", {});
+  await shell.sendSnippet(
+    shell.snippetTargets()[0]!,
+    await shell.snippets!.client.command("snippet-1", {}),
+    false,
+    async () => true,
+    () => {},
+    () => true,
+  );
   const [waiting] = shell.automaticInput.getSnapshot();
   expect(waiting).toMatchObject({ reason: "Waiting for an answer", confirmable: true });
   expect(await shell.automaticInput.confirm(waiting!.id)).toBe(false);
@@ -187,6 +208,86 @@ it("reports the current prompt when native admission refuses a snippet or its co
   expect(await shell.automaticInput.confirm(changed!.id)).toBe(false);
   expect(admissions).toEqual([undefined, "first", "second"]);
   expect(chunks).toEqual(["pwd\r"]);
+});
+
+it("a clean production run asks for its host name, and declining writes no bytes", async () => {
+  const hosts = fakeHosts();
+  const {
+    hosts: [host],
+  } = await hosts.saveHost({ label: "db-prod", address: "reconnect.test", tags: ["prod"] });
+  const chunks: string[] = [];
+  const shell = make(
+    () => allowed,
+    hosts,
+    fakeSnippets(() => []),
+    {
+      async open(spec, size, events) {
+        const stream = await fakeSessions.open(spec, size, events);
+        stream.writeAutomatic = async (data) => {
+          chunks.push(data);
+          return allowed;
+        };
+        return stream;
+      },
+    },
+  );
+  await shell.hosts.load();
+  const spec = specFor(host!);
+  if (typeof spec === "string") throw Error(spec);
+  shell.workspace.newTab(HOME_TERMINAL, spec);
+  await mount(shell);
+  const target = shell.snippetTargets()[0]!;
+  const denied = vi.fn<Parameters<AppShell["sendSnippet"]>[4]>();
+  const confirm = vi.fn<Parameters<AppShell["sendSnippet"]>[3]>(async () => false);
+  await shell.sendSnippet(target, "pwd\r", false, confirm, denied, () => true);
+  expect(confirm).toHaveBeenCalledWith(
+    expect.objectContaining({ typed: true, host: "db-prod", text: "pwd\n" }),
+  );
+  expect(denied).toHaveBeenCalledWith(expect.objectContaining({ outcome: "declined" }));
+  expect(chunks).toEqual([]);
+  await shell.sendSnippet(
+    target,
+    "pwd\r",
+    false,
+    async () => true,
+    () => {},
+    () => true,
+  );
+  expect(chunks).toEqual(["pwd\r"]);
+});
+
+it("pastes printable text with no Enter and rejects multiline or control bytes at the send boundary", async () => {
+  const chunks: string[] = [];
+  const shell = make(
+    () => allowed,
+    fakeHosts(),
+    fakeSnippets(() => []),
+    {
+      async open(spec, size, events) {
+        const stream = await fakeSessions.open(spec, size, events);
+        stream.writeAutomatic = async (data) => {
+          chunks.push(data);
+          return allowed;
+        };
+        return stream;
+      },
+    },
+  );
+  shell.workspace.newTab(HOME_TERMINAL);
+  await mount(shell);
+  const target = shell.snippetTargets()[0]!;
+  for (const text of ["echo one\recho two", "one\ntwo", "echo\tinput", "\u001b", "pwd"]) {
+    // oxlint-disable-next-line no-await-in-loop -- inspect the same session after successive paste attempts
+    await shell.sendSnippet(
+      target,
+      text,
+      true,
+      async () => true,
+      () => {},
+      () => true,
+    );
+  }
+  expect(chunks).toEqual(["pwd"]);
 });
 
 it("counts trigger refusals without typing into an agent that needs input", async () => {

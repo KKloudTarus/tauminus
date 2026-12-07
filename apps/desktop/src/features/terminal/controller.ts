@@ -1551,6 +1551,11 @@ export class TerminalController {
     }
   }
 
+  /** A routine startup command on production also requires the typed host name. */
+  typeStartupSnippet(text: string): void {
+    this.type(text, { snippetAsk: (request) => this.#askGuard(request) });
+  }
+
   /**
    * Sends `data` as typed keys: through the prod guard when the host has
    * one, which asks before anything with Enter in it runs, and into the
@@ -1560,7 +1565,14 @@ export class TerminalController {
    * gated by `terminal.paste`. When `broadcast` is set, pastes are held from
    * broadcast peers until this pane confirms and delivers them.
    */
-  type(data: string, options?: { paste?: boolean; broadcast?: boolean }): void {
+  type(
+    data: string,
+    options?: {
+      paste?: boolean;
+      broadcast?: boolean;
+      snippetAsk?: (request: GuardRequest) => Promise<boolean>;
+    },
+  ): void {
     if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !data)) return;
     if (this.#accepting && !this.#automatic) {
       this.#accepting.follow.push(() => this.type(data, options));
@@ -1575,6 +1587,18 @@ export class TerminalController {
     }
     const fromPaste = options?.paste === true;
     const broadcast = options?.broadcast === true ? () => this.#onInput?.(data) : undefined;
+    if (
+      options?.snippetAsk &&
+      this.#guard &&
+      (this.#guardSource?.active() || this.#guardSource?.prod())
+    ) {
+      if (this.#pasteQueue.length > 0) {
+        delivery?.drop();
+        return;
+      }
+      this.#guard.input(data, undefined, delivery, options.snippetAsk);
+      return;
+    }
     if (this.#pasteQueue.length > 0) {
       if (
         fromPaste &&

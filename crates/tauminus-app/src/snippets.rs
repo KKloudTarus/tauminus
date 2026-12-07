@@ -136,11 +136,15 @@ impl SnippetBook {
         &self,
         id: &SnippetId,
         values: &BTreeMap<String, String>,
+        expected_body: Option<&str>,
     ) -> Result<String, SnippetError> {
         let library = self.library.lock().await;
         let snippet = library
             .get(id)
             .ok_or_else(|| SnippetError::NoSuch(id.clone()))?;
+        if expected_body.is_some_and(|body| body != snippet.body()) {
+            return Err(SnippetError::Changed);
+        }
         snippet.command(values)
     }
 
@@ -238,11 +242,16 @@ mod tests {
             .unwrap();
         let values = BTreeMap::from([("file".to_owned(), "/var/log/syslog".to_owned())]);
         assert_eq!(
-            book.command(&id("logs"), &values).await.unwrap(),
+            book.command(&id("logs"), &values, None).await.unwrap(),
             "tail -n 50 /var/log/syslog\r"
         );
+        assert!(matches!(
+            book.command(&id("logs"), &values, Some("previous body"))
+                .await,
+            Err(SnippetError::Changed)
+        ));
         assert_eq!(
-            book.command(&id("gone"), &values).await,
+            book.command(&id("gone"), &values, None).await,
             Err(SnippetError::NoSuch(id("gone")))
         );
     }

@@ -38,6 +38,10 @@ pub enum SnippetError {
     TooManyVariables,
     #[error("no value for {{{{{0}}}}}")]
     Missing(String),
+    #[error("a snippet description must fit in 1024 bytes and hold no control characters")]
+    Description,
+    #[error("the snippet changed; select it again before sending")]
+    Changed,
     #[error("a snippet needs a command")]
     Empty,
     #[error("at most {MAX_SNIPPETS} snippets, of {MAX_LIBRARY} bytes in all")]
@@ -75,6 +79,7 @@ pub struct Snippet {
     pub name: Label,
     pub folder: Option<Label>,
     body: String,
+    description: String,
 }
 
 impl Snippet {
@@ -98,7 +103,21 @@ impl Snippet {
             name,
             folder,
             body,
+            description: String::new(),
         })
+    }
+
+    /// Attaches the optional one-line description, which is never part of terminal input.
+    pub fn with_description(mut self, description: String) -> Result<Self, SnippetError> {
+        if description.len() > 1024 || description.chars().any(char::is_control) {
+            return Err(SnippetError::Description);
+        }
+        self.description = description;
+        Ok(self)
+    }
+
+    pub fn description(&self) -> &str {
+        &self.description
     }
 
     pub fn body(&self) -> &str {

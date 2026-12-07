@@ -184,7 +184,15 @@ impl<'a> PayloadOut<'a> {
         Self {
             schema: SCHEMA,
             hosts_version: hosts_wire_version(&state.doc),
-            snippets_version: interchange::SNIPPETS_VERSION,
+            snippets_version: if state.doc.records.iter().any(|(key, record)| {
+                key.starts_with("snippet:")
+                    && record.alive()
+                    && record.fields.contains_key("description")
+            }) {
+                interchange::SNIPPETS_VERSION
+            } else {
+                1
+            },
             device: &state.device,
             seq: state.seq,
             written: now,

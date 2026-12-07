@@ -1799,8 +1799,9 @@ mod snippet_file {
         let dir = Dir::new();
         std::fs::create_dir_all(&dir.0).unwrap();
         let path = dir.0.join("snippets.json");
+        let newer = format!(r#"{{"version": {}}}"#, crate::snippets::VERSION + 1);
         for (label, contents) in [
-            ("newer", r#"{"version": 2}"#),
+            ("newer", newer.as_str()),
             (
                 "blank body",
                 r#"{"version": 1, "snippets": [{"id": "a", "name": "a", "body": "  "}]}"#,

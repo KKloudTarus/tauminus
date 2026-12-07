@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
 import type { AppShell } from "@/app/shell.ts";
+import { SnippetsPage } from "@/features/snippets/SnippetsPage.tsx";
 import { TunnelsPage } from "@/features/forwards/TunnelsPage.tsx";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import type { AnswerSpec, HostLinkClient, PromptKind } from "@/ipc/index.ts";
@@ -175,13 +176,7 @@ const sections = ["Hosts", "SFTP", "Keys & vaults", "Tunnels", "Terminal tools"]
 type Section = (typeof sections)[number];
 const commands = {
   "Keys & vaults": ["vault.open"],
-  "Terminal tools": [
-    "snippets.open",
-    "history.open",
-    "recordings.open",
-    "triggers.open",
-    "captures.open",
-  ],
+  "Terminal tools": ["history.open", "recordings.open", "triggers.open", "captures.open"],
 } as const;
 
 export function HostToolsDialog({
@@ -190,13 +185,15 @@ export function HostToolsDialog({
   initialEdit = false,
   initialGroup,
   initialSection = "Hosts",
+  initialSnippet,
   tunnelProject,
   onClose,
 }: {
   shell: AppShell;
   initialHost: string | null;
   initialEdit?: boolean;
-  initialSection?: "Hosts" | "Tunnels" | undefined;
+  initialSection?: "Hosts" | "Tunnels" | "Terminal tools" | undefined;
+  initialSnippet?: string | undefined;
   tunnelProject?: string | undefined;
   /** Opens the group form: a group's id, or `null` for a new group. */
   initialGroup?: string | null | undefined;
@@ -212,6 +209,8 @@ export function HostToolsDialog({
   const selected = useRef(target);
   const [dirty, setDirty] = useState(false);
   const [tunnelEditing, setTunnelEditing] = useState(false);
+  const [snippetEditing, setSnippetEditing] = useState(false);
+  const [snippetSaving, setSnippetSaving] = useState(false);
   const [savingTunnel, setSavingTunnel] = useState(false);
   const leave = useRef<((then: () => void) => void) | null>(null);
   const [editing, setEditing] = useState<"add" | "edit" | "group" | undefined>(
@@ -240,6 +239,7 @@ export function HostToolsDialog({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const deleting = pendingDeletes.has(target);
   const [tag, setTag] = useState("");
+  const [terminalTab, setTerminalTab] = useState<"Snippets" | "Session logs">("Snippets");
   const [section, setSection] = useState<Section>(initialSection);
   const [newTunnelProject, setNewTunnelProject] = useState(tunnelProject);
   const [message, setMessage] = useState("");
@@ -384,8 +384,10 @@ export function HostToolsDialog({
       size="lg"
       title="Host tools"
       className="tm-host-tools"
-      dirty={dirty && !savingTunnel}
-      dismissBlocked={savingTunnel ? "Saving tunnel…" : undefined}
+      dirty={dirty && !savingTunnel && !snippetSaving}
+      dismissBlocked={
+        snippetSaving ? "Saving snippet…" : savingTunnel ? "Saving tunnel…" : undefined
+      }
       leaveRef={leave}
       onClose={onClose}
     >
@@ -394,7 +396,9 @@ export function HostToolsDialog({
           Filter by tag
           <select
             className="field"
-            disabled={Boolean(editing) || tunnelEditing || Boolean(savingFavourite)}
+            disabled={
+              Boolean(editing) || tunnelEditing || snippetEditing || Boolean(savingFavourite)
+            }
             value={tag}
             onChange={(event) => {
               const value = event.target.value;
@@ -412,7 +416,7 @@ export function HostToolsDialog({
           Target host
           <select
             className="field"
-            disabled={Boolean(editing) || tunnelEditing}
+            disabled={Boolean(editing) || tunnelEditing || snippetEditing}
             value={target}
             onChange={(event) => changeTarget(event.target.value)}
           >
@@ -440,7 +444,9 @@ export function HostToolsDialog({
           <input
             type="checkbox"
             checked={onlyFavourites}
-            disabled={Boolean(editing) || tunnelEditing || Boolean(savingFavourite)}
+            disabled={
+              Boolean(editing) || tunnelEditing || snippetEditing || Boolean(savingFavourite)
+            }
             onChange={(event) => {
               setOnlyFavourites(event.target.checked);
               if (event.target.checked && host && !host.favourite) changeTarget("");
@@ -513,7 +519,7 @@ export function HostToolsDialog({
                 type="button"
                 className="btn"
                 aria-current={section === item ? "page" : undefined}
-                disabled={tunnelEditing && section !== item}
+                disabled={(tunnelEditing || snippetEditing) && section !== item}
                 key={item}
                 onClick={() => {
                   if (item !== section) setNewTunnelProject(undefined);
@@ -539,7 +545,7 @@ export function HostToolsDialog({
             >
               <button
                 className="btn tm-host-tools-back"
-                disabled={savingTunnel}
+                disabled={savingTunnel || snippetSaving}
                 onClick={() => {
                   leave.current?.(() => {
                     setLevel("sections");
@@ -738,7 +744,43 @@ export function HostToolsDialog({
                 ) : (
                   <p>Port forwarding is unavailable.</p>
                 ))}
-              {section !== "Hosts" &&
+              {section === "Terminal tools" && (
+                <>
+                  <div role="tablist" aria-label="Terminal tools" className="flex gap-2">
+                    {(["Snippets", "Session logs"] as const).map((tab) => (
+                      <button
+                        key={tab}
+                        role="tab"
+                        aria-selected={terminalTab === tab}
+                        className="btn"
+                        disabled={snippetEditing && tab !== terminalTab}
+                        onClick={() => setTerminalTab(tab)}
+                      >
+                        {tab}
+                      </button>
+                    ))}
+                  </div>
+                  {terminalTab === "Snippets" &&
+                    (shell.snippets && !missing ? (
+                      <SnippetsPage
+                        key={target}
+                        shell={shell}
+                        store={shell.snippets}
+                        host={host}
+                        initial={initialSnippet}
+                        onOpen={openTerminal}
+                        onEditing={setSnippetEditing}
+                        onSaving={setSnippetSaving}
+                        leave={(then) => leave.current?.(then)}
+                        onDirty={setDirty}
+                      />
+                    ) : (
+                      <p>Snippets unavailable for this target.</p>
+                    ))}
+                </>
+              )}
+              {(section !== "Terminal tools" || terminalTab === "Session logs") &&
+                section !== "Hosts" &&
                 section !== "Tunnels" &&
                 section !== "SFTP" &&
                 commands[section].map((id) => {

@@ -926,6 +926,27 @@ pub(crate) async fn host_edit_forward(
     Ok(listed(book))
 }
 
+/// Changes a single startup choice on the current saved host.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_set_startup_snippet(
+    hosts: State<'_, Hosts>,
+    gate: State<'_, crate::sync::Gate>,
+    id: String,
+    snippet: String,
+    enabled: bool,
+) -> Result<HostsView, CommandError> {
+    let id = HostId::parse(&id).map_err(invalid)?;
+    let snippet = tauminus_domain::SnippetId::parse(&snippet).map_err(invalid)?;
+    let library = gate.library_before().await;
+    let book = hosts.book()?;
+    let (before, after) = book
+        .edit_both(|inventory| inventory.set_startup_snippet(&id, snippet, enabled))
+        .await?;
+    gate.hosts_edited(library, &before, &after).await;
+    Ok(listed(book))
+}
+
 /// Changes the picker flag without resubmitting connection settings or notes.
 #[tauri::command]
 #[specta::specta]

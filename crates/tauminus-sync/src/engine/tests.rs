@@ -676,6 +676,41 @@ async fn a_snapshot_is_written_at_the_hosts_version_older_peers_read() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn a_description_raises_the_snippet_wire_version_and_reaches_the_other_device() {
+    let (a, b, root) = pair("snippet-description-wire").await;
+    let target = Folder::new(root.join("target"));
+    let key = join(&target, "correct horse").unwrap();
+    let newest = || {
+        objects(&target, &key)
+            .into_iter()
+            .max_by_key(|(_, p)| p["seq"].as_u64())
+            .unwrap()
+            .1
+    };
+    a.snippets
+        .edit(|lib| lib.put(snippet("s1", "pwd")))
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(newest()["snippetsVersion"], 1);
+    a.snippets
+        .edit(|lib| {
+            lib.put(snippet("s1", "pwd").with_description("Show working directory".into())?)
+        })
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(newest()["snippetsVersion"], 2);
+    b.sync().await;
+    let id = tauminus_domain::SnippetId::parse("s1").unwrap();
+    assert_eq!(
+        b.snippets.snapshot().await.get(&id).unwrap().description(),
+        "Show working directory"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Every object on the target that opens, with its name and payload JSON.
 fn objects(target: &Folder, key: &SyncKey) -> Vec<(String, Value)> {
     target
