@@ -1585,3 +1585,37 @@ async fn held_sync_values_require_the_reviewed_proposal_and_keep_local_edits() {
             .contains_key("terminal.paste")
     );
 }
+
+#[tokio::test]
+async fn replacing_a_held_proposal_invalidates_the_displayed_decision() {
+    let rig = rig_with(Registry::builtin()).await;
+    let book = Arc::new(rig.book);
+    let sync = SharedSettings::new(Arc::clone(&book), Arc::new(MemorySettingsStore::new()));
+    let key = "terminal.clipboard";
+    let before = sync.snapshot().await.unwrap();
+    let mut first = before.clone();
+    first.app.insert(key.into(), Value::Text("both".into()));
+    assert!(
+        sync.replace_if(
+            before,
+            first.clone(),
+            &Default::default(),
+            &Default::default()
+        )
+        .await
+        .unwrap()
+    );
+    let original = sync.reviews().await.unwrap().remove(0);
+    let mut next = first.clone();
+    next.app.insert(key.into(), Value::Text("write".into()));
+    assert!(
+        sync.replace_if(first, next, &Default::default(), &Default::default())
+            .await
+            .unwrap()
+    );
+    assert!(!sync.resolve(original.fingerprint, true).await.unwrap());
+    let current = sync.reviews().await.unwrap().remove(0);
+    assert_eq!(current.incoming, Some(Value::Text("write".into())));
+    assert!(sync.resolve(current.fingerprint, true).await.unwrap());
+    assert_eq!(book.get(key, None).unwrap().0, Value::Text("write".into()));
+}

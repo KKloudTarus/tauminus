@@ -158,7 +158,8 @@ impl SharedSettings {
     }
 
     pub fn enabled(&self, key: &str) -> bool {
-        matches!(self.book.get(key, None), Ok((Value::Bool(true), _)))
+        self.book.device_available()
+            && matches!(self.book.get(key, None), Ok((Value::Bool(true), _)))
     }
 
     /// Reads actual local edits plus previously received proposals awaiting review.
@@ -175,7 +176,9 @@ impl SharedSettings {
 
     pub async fn reviews(&self) -> Result<Vec<SettingReview>, SettingsBookError> {
         let held = Arc::clone(&self.held);
-        self.book.run(move |core| async move { proposals(&core.shared.load().await?,&held.load().await?) }).await
+        self.book.run(move |core| async move {
+            proposals(&core.shared.load().await?, &held.load().await?)
+        }).await
     }
 
     /// A local edit while the target was being read asks sync to merge again.
@@ -201,6 +204,20 @@ impl SharedSettings {
                 let mut reviews = SettingsDoc::default();
                 let mut changed = keys(&prior);
                 changed.extend(keys(&effective));
+                changed.extend(keys(&pending));
+                for (record, id) in alternatives.keys() {
+                    let host = if record == "setting:app" {
+                        None
+                    } else if let Some(host) = record
+                        .strip_prefix("setting:host/")
+                        .and_then(|h| HostId::parse(h).ok())
+                    {
+                        Some(host)
+                    } else {
+                        continue;
+                    };
+                    changed.insert((host, id.clone()));
+                }
                 for (host, id) in changed {
                     let old = get(&prior, host.as_ref(), &id);
                     let new = get(&effective, host.as_ref(), &id);
@@ -209,7 +226,9 @@ impl SharedSettings {
                         |host| format!("setting:host/{host}"),
                     );
                     let key = (record, id.clone());
-                    let alternative = alternatives.get(&key);
+                    let alternative = alternatives
+                        .get(&key)
+                        .filter(|(value, _)| value.as_ref() != old);
                     let previous = get(&pending, host.as_ref(), &id);
                     let prior_proposal = previous.and_then(|value| match value {
                         Value::Opaque(raw) => serde_json::from_str::<Proposal>(raw).ok(),
@@ -292,6 +311,10 @@ impl SharedSettings {
                 }
                 set(&mut pending, review.host.as_ref(), &review.id, None);
                 held.save(&pending).await?;
+                // Keeping the effective value may change the next publication
+                // even when settings.json has nothing to write.
+                core.changes
+                    .send_modify(|revision| *revision = revision.wrapping_add(1));
                 Ok(true)
             })
             .await

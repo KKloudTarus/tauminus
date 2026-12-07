@@ -63,12 +63,14 @@ impl std::fmt::Debug for SharedIdentities<'_> {
 #[derive(Debug, Default)]
 pub struct Syncer {
     settings: Option<Arc<crate::settings::SharedSettings>>,
+    scope_unavailable: bool,
     running: Mutex<()>,
 }
 
 impl Syncer {
     /// Include shared settings when their versioned store opened.
     pub fn with_settings(mut self, settings: Option<Arc<crate::settings::SharedSettings>>) -> Self {
+        self.scope_unavailable = settings.is_none();
         self.settings = settings;
         self
     }
@@ -91,16 +93,21 @@ impl Syncer {
         remote: &dyn SyncRemote,
     ) -> Result<Merged, SyncRunError> {
         let _one = self.running.lock().await;
-        let enabled = |key: &str| self.settings.as_ref().is_none_or(|s| s.enabled(key));
-        let scope = crate::ports::SyncScope {
+        let enabled = |key: &str| {
+            self.settings
+                .as_ref()
+                .map_or(!self.scope_unavailable, |s| s.enabled(key))
+        };
+        let current_scope = || crate::ports::SyncScope {
             exclude_projects: !enabled("sync.projects"),
             exclude_settings: !enabled("sync.settings"),
             exclude_credentials: !enabled("sync.credentials"),
         };
-        let identities = identities.filter(|_| !scope.exclude_credentials);
-        let projects = projects.filter(|_| enabled("sync.projects"));
-        let sync_settings = self.settings.as_ref().filter(|_| enabled("sync.settings"));
         for _ in 0..ATTEMPTS {
+            let scope = current_scope();
+            let identities = identities.filter(|_| !scope.exclude_credentials);
+            let projects = projects.filter(|_| !scope.exclude_projects);
+            let sync_settings = self.settings.as_ref().filter(|_| !scope.exclude_settings);
             let local = SyncData {
                 scope,
                 hosts: hosts.snapshot().await,
@@ -119,6 +126,9 @@ impl Syncer {
                 },
             };
             let mut merged = remote.merge(local.clone()).await?;
+            if current_scope() != scope {
+                continue;
+            }
             let (before, after) = match identities {
                 Some(shared) => {
                     // Read under one lock with the check that the shared
@@ -216,6 +226,11 @@ impl Syncer {
                     continue;
                 }
                 remote.adopt(SyncPart::Settings).await?;
+            }
+            // A category can be switched off while the target is read or a
+            // local part is saved. Start publication using the current choices.
+            if current_scope() != scope {
+                continue;
             }
             remote.publish().await?;
             return Ok(merged);

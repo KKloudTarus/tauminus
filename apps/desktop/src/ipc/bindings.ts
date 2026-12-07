@@ -893,9 +893,9 @@ export const commands = {
 	 *  Lets each host be used as the user saw it. Returns the hosts that
 	 *  changed since they were shown; those still wait.
 	 */
+	syncReviewAccept: (seen: SeenInput[]) => typedError<string[], CommandError>(__TAURI_INVOKE("sync_review_accept", { seen })),
 	syncSettingReviews: () => typedError<SettingReviewView[], CommandError>(__TAURI_INVOKE("sync_setting_reviews")),
 	syncResolveSetting: (fingerprint: string, useIncoming: boolean) => typedError<boolean, CommandError>(__TAURI_INVOKE("sync_resolve_setting", { fingerprint, useIncoming })),
-	syncReviewAccept: (seen: SeenInput[]) => typedError<string[], CommandError>(__TAURI_INVOKE("sync_review_accept", { seen })),
 	/**  Opens the system's folder dialog; `None` when nothing was chosen. */
 	syncChooseFolder: () => typedError<string | null, CommandError>(__TAURI_INVOKE("sync_choose_folder")),
 	/**
@@ -3472,6 +3472,15 @@ export type SessionView = {
 /**  What a setting accepts. */
 export type SettingKindSpec = { type: "bool" } | { type: "int"; min: number; max: number } | { type: "choice"; options: string[] } | { type: "text"; max: number };
 
+export type SettingReviewView = {
+	host: string | null,
+	id: string,
+	previous: string | null,
+	incoming: string | null,
+	device: string,
+	fingerprint: string,
+};
+
 export type SettingSourceSpec = "default" | "app" | "host" | "device";
 
 /**
@@ -3484,15 +3493,6 @@ export type SettingValueSpec = ({ bool: boolean }) & { int?: never; text?: never
  *  One setting as Settings shows it: its definition, its value in the
  *  scope asked for, and where that value comes from.
  */
-export type SettingReviewView = {
-    host: string | null,
-    id: string,
-    previous: string | null,
-    incoming: string | null,
-    device: string,
-    fingerprint: string,
-};
-
 export type SettingView = {
 	id: string,
 	group: string,

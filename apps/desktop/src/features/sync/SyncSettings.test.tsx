@@ -18,6 +18,39 @@ async function unlocked(): Promise<void> {
 }
 
 describe("SyncSettings", () => {
+  it.each([false, true])(
+    "sends the displayed conflict choice to the settings store (%s)",
+    async (usePeer) => {
+      const client = fakeSync();
+      let pending = [
+        {
+          host: null,
+          id: "appearance.theme",
+          previous: "dark",
+          incoming: "light",
+          device: "peer",
+          fingerprint: "shown",
+        },
+      ];
+      const decisions: [string, boolean][] = [];
+      client.settingReviews = async () => pending;
+      client.resolveSetting = async (fingerprint, incoming) => {
+        decisions.push([fingerprint, incoming]);
+        pending = [];
+        return true;
+      };
+      const screen = await render(
+        <SyncSettings store={new SyncStore(client)} onOpenVault={() => {}} />,
+      );
+      const review = screen.getByRole("region", { name: "appearance.theme" });
+      await expect.element(review).toHaveTextContent("dark");
+      await expect.element(review).toHaveTextContent("light");
+      await review.getByRole("button", { name: usePeer ? "Use peer" : "Keep this device" }).click();
+      await expect.element(review).not.toBeInTheDocument();
+      expect(decisions).toEqual([["shown", usePeer]]);
+    },
+  );
+
   it("joins, syncs, and lets a reviewed host through once accepted", async () => {
     await unlocked();
     const store = new SyncStore(fakeSync());
@@ -25,7 +58,6 @@ describe("SyncSettings", () => {
     const screen = await render(
       <SyncSettings
         store={store}
-
         onOpenVault={() => {}}
         onReviewed={(hosts) => (reviewed += hosts.length)}
       />,

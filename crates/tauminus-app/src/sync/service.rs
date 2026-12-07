@@ -144,6 +144,12 @@ impl SyncService {
         self.syncer.settings.as_ref()
     }
 
+    pub(super) fn schedule_enabled(&self) -> bool {
+        self.settings().map_or(!self.syncer.scope_unavailable, |s| {
+            s.enabled("sync.schedule")
+        })
+    }
+
     /// The books' revisions now.
     pub(super) fn revisions(&self) -> (u64, u64, u64, u64) {
         (

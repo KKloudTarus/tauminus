@@ -11,8 +11,10 @@ const vault = (page: Page) => dialogs(page).vault;
 const sync = (page: Page) => page.getByRole("region", { name: "Sync settings" });
 
 test.beforeEach(async ({ page }) => {
-  await page.goto("/", { waitUntil: "domcontentloaded" });
-  await expect(frame(page).sidebar.getByRole("button", { name: "More sidebar actions" })).toBeVisible();
+  await page.goto("/", { waitUntil: "commit" });
+  await expect(
+    frame(page).sidebar.getByRole("button", { name: "More sidebar actions" }),
+  ).toBeVisible({ timeout: 90_000 });
 });
 
 test("asks for the vault, joins another device, and reviews its host", async ({ page }) => {

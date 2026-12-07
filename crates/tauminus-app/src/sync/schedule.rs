@@ -103,7 +103,7 @@ impl SyncService {
                 }
             }
             due = None;
-            if self.settings().is_some_and(|s| !s.enabled("sync.schedule")) {
+            if !self.schedule_enabled() {
                 continue;
             }
             let result = self.run().await;

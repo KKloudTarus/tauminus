@@ -3636,3 +3636,84 @@ async fn disabling_categories_republishes_without_their_values_or_tombstones() {
     assert!(!String::from_utf8_lossy(&bytes).contains("canary-silverado"));
     assert!(a.remote.inner.settings_path("doc").is_file());
 }
+
+#[tokio::test]
+async fn setting_conflict_choices_persist_through_real_stores_and_publication() {
+    use tauminus_app::settings::{SettingsBook, SharedSettings};
+    use tauminus_domain::settings::{Registry, Scope, Value as Setting};
+    use tauminus_store::JsonSettingsStore;
+    async fn open(path: &Path) -> (Arc<SettingsBook>, Arc<SharedSettings>) {
+        let book = Arc::new(
+            SettingsBook::open(
+                Registry::builtin(),
+                Arc::new(JsonSettingsStore::new(path.join("settings.json"))),
+                Arc::new(
+                    tauminus_store::state::SqliteStateStore::open(path)
+                        .unwrap()
+                        .store,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        let settings = Arc::new(SharedSettings::new(
+            Arc::clone(&book),
+            Arc::new(JsonSettingsStore::new(path.join("setting-reviews.json"))),
+        ));
+        (book, settings)
+    }
+    async fn run(device: &Device, settings: &Arc<SharedSettings>) {
+        Syncer::default()
+            .with_settings(Some(Arc::clone(settings)))
+            .run(
+                &device.hosts,
+                &device.snippets,
+                None,
+                None,
+                &device.trust,
+                &device.remote,
+            )
+            .await
+            .unwrap();
+    }
+    let id = "appearance.theme";
+    for use_peer in [true, false] {
+        let (a, b, root) = pair(&format!("settings-choose-{use_peer}")).await;
+        let (left, ls) = open(&root.join("a")).await;
+        let (right, rs) = open(&root.join("b")).await;
+        left.write(&Scope::App, id, Setting::Text("system".into()))
+            .await
+            .unwrap();
+        run(&a, &ls).await;
+        run(&b, &rs).await;
+        left.write(&Scope::App, id, Setting::Text("light".into()))
+            .await
+            .unwrap();
+        right
+            .write(&Scope::App, id, Setting::Text("dark".into()))
+            .await
+            .unwrap();
+        run(&a, &ls).await;
+        run(&b, &rs).await;
+        let reviews = rs.reviews().await.unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].incoming, Some(Setting::Text("light".into())));
+        assert_eq!(right.get(id, None).unwrap().0, Setting::Text("dark".into()));
+        run(&b, &rs).await;
+        let (right, rs) = open(&root.join("b")).await;
+        let fingerprint = reviews[0].fingerprint.clone();
+        assert_eq!(rs.reviews().await.unwrap()[0].fingerprint, fingerprint);
+        assert!(rs.resolve(fingerprint.clone(), use_peer).await.unwrap());
+        assert!(!rs.resolve(fingerprint, !use_peer).await.unwrap());
+        run(&b, &rs).await;
+        let chosen = Setting::Text(if use_peer { "light" } else { "dark" }.into());
+        assert_eq!(right.get(id, None).unwrap().0, chosen);
+        assert!(rs.reviews().await.unwrap().is_empty());
+        let target = Arc::new(Folder::new(root.join("target")));
+        let key = join(target.as_ref(), "correct horse").unwrap();
+        let c = device(&root.join("c"), &target, key).await;
+        let (observer, settings) = open(&root.join("c")).await;
+        run(&c, &settings).await;
+        assert_eq!(observer.get(id, None).unwrap().0, chosen);
+    }
+}

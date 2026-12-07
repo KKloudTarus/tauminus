@@ -256,9 +256,14 @@ impl<'a> PayloadOut<'a> {
                         .untold
                         .iter()
                         .filter(|c| {
-                            !(state.exclude_credentials && c.record.starts_with("identity:")
-                                || state.exclude_projects && projects::is_record(&c.record)
-                                || state.exclude_settings && settings::is_record(&c.record))
+                            includes_clash(
+                                tauminus_app::ports::SyncScope {
+                                    exclude_projects: state.exclude_projects,
+                                    exclude_settings: state.exclude_settings,
+                                    exclude_credentials: state.exclude_credentials,
+                                },
+                                c,
+                            )
                         })
                         .cloned()
                         .collect(),
@@ -268,6 +273,12 @@ impl<'a> PayloadOut<'a> {
             },
         }
     }
+}
+
+fn includes_clash(scope: tauminus_app::ports::SyncScope, clash: &Clash) -> bool {
+    !(scope.exclude_credentials && clash.record.starts_with("identity:")
+        || scope.exclude_projects && projects::is_record(&clash.record)
+        || scope.exclude_settings && settings::is_record(&clash.record))
 }
 
 /// What one object holds, past its [`Header`].
@@ -1293,7 +1304,12 @@ impl Inner {
             };
             sync_clash(doc, clash)
         };
-        let shown_clashes = told.iter().chain(&read.told).map(show).collect();
+        let shown_clashes = told
+            .iter()
+            .chain(&read.told)
+            .filter(|clash| includes_clash(local.scope, clash))
+            .map(show)
+            .collect();
         let pending = Pending {
             merged_at: now,
             state,
