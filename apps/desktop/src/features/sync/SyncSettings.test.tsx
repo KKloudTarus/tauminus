@@ -43,8 +43,8 @@ describe("SyncSettings", () => {
         <SyncSettings store={new SyncStore(client)} onOpenVault={() => {}} />,
       );
       const review = screen.getByRole("region", { name: "appearance.theme" });
-      await expect.element(review).toHaveTextContent("dark");
-      await expect.element(review).toHaveTextContent("light");
+      await expect.element(review.getByText("dark", { exact: true })).toBeVisible();
+      await expect.element(review.getByText("light", { exact: true })).toBeVisible();
       await review.getByRole("button", { name: usePeer ? "Use peer" : "Keep this device" }).click();
       await expect.element(review).not.toBeInTheDocument();
       expect(decisions).toEqual([["shown", usePeer]]);

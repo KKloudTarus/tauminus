@@ -3602,10 +3602,19 @@ async fn two_offline_project_paths_survive_competing_renames() {
 
 #[tokio::test]
 async fn disabling_categories_republishes_without_their_values_or_tombstones() {
-    use tauminus_app::ports::SyncScope;
+    use tauminus_app::ports::{Secret, SyncScope, SyncedIdentity};
     use tauminus_domain::settings::{SettingsDoc, Value as Setting};
     let (a, _, _root) = pair("disable-extra-kinds").await;
     let mut local = project_data("local");
+    local.identities.push(SyncedIdentity {
+        id: "private-key-id".into(),
+        name: "credential-canary".into(),
+        user: None,
+        password: Some(Secret::new("hidden credential".into())),
+        private_key: None,
+        passphrase: None,
+        certificate: None,
+    });
     let mut doc = SettingsDoc::default();
     doc.app.insert(
         "future.canary".into(),
@@ -3616,6 +3625,19 @@ async fn disabling_categories_republishes_without_their_values_or_tombstones() {
     adopt_all(&a.remote).await;
     a.remote.adopt(SyncPart::Settings).await.unwrap();
     a.remote.publish().await.unwrap();
+    // Pending notices from a failed publication are retained locally until
+    // the next publish. An opted-out category must also omit their values.
+    let (mut state, _) = a.remote.inner.load().unwrap();
+    for record in ["setting:app", "project:beta", "identity:private-key-id"] {
+        state.untold.push(Clash {
+            record: record.into(),
+            field: "name".into(),
+            loser: state.device.clone(),
+            kept: serde_json::json!("pending-clash-canary"),
+            lost: serde_json::json!("old-clash-canary"),
+        });
+    }
+    a.remote.inner.save_state(&mut state, None).unwrap();
     let mut disabled = first;
     disabled.scope = SyncScope {
         exclude_projects: true,
@@ -3624,7 +3646,8 @@ async fn disabling_categories_republishes_without_their_values_or_tombstones() {
     };
     disabled.projects_unavailable = true;
     disabled.settings = None;
-    a.remote.merge(disabled).await.unwrap();
+    let excluded = a.remote.merge(disabled).await.unwrap();
+    assert!(excluded.clashes.is_empty());
     adopt_all(&a.remote).await;
     a.remote.publish().await.unwrap();
     let (state, _) = a.remote.inner.load().unwrap();
@@ -3633,7 +3656,19 @@ async fn disabling_categories_republishes_without_their_values_or_tombstones() {
     let bytes = unpack(&a.remote.inner.key.open(&object, &wire).unwrap(), MAX_PLAIN).unwrap();
     let remote: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(remote.get("documents").is_none());
-    assert!(!String::from_utf8_lossy(&bytes).contains("canary-silverado"));
+    let plain = String::from_utf8_lossy(&bytes);
+    for canary in [
+        "canary-silverado",
+        "credential-canary",
+        "private-key-id",
+        "pending-clash-canary",
+        "old-clash-canary",
+    ] {
+        assert!(
+            !plain.contains(canary),
+            "{canary} was published after opt-out"
+        );
+    }
     assert!(a.remote.inner.settings_path("doc").is_file());
 }
 
