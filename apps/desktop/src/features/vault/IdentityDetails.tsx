@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useState } from "react";
-import type { IdentityView, HostView } from "@/ipc/index.ts";
+import type { IdentityView, HostView, SettingsSpec } from "@/ipc/index.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { authSettings, formFrom, withIdentity } from "@/features/hosts/add-host.ts";
 import { managerName } from "./references.ts";
 import { PublicKey, type KeyTools } from "./PublicKey.tsx";
 import type { VaultStore } from "./vault-store.ts";
@@ -84,6 +85,21 @@ export function IdentityDetails({
   const [message, setMessage] = useState("");
   const names = usedBy(identity.id, tools);
   const host = tools.host;
+  const [reviewed, setReviewed] = useState<string>();
+  const login: SettingsSpec =
+    host && (identity.hasKey || identity.hasPassword)
+      ? authSettings(withIdentity(formFrom(host, [identity]), identity))
+      : { identity: identity.id };
+  const methods = host?.settings.methods ?? host?.target?.methods ?? [];
+  const files = host?.settings.identityFiles ?? host?.target?.identityFiles ?? [];
+  const only = host?.settings.identitiesOnly ?? host?.target?.identitiesOnly ?? false;
+  const policyChanges =
+    !!login.methods &&
+    (JSON.stringify(methods) !== JSON.stringify(login.methods) ||
+      JSON.stringify(files) !== JSON.stringify(login.identityFiles ?? []) ||
+      only !== (login.identitiesOnly ?? false));
+  const reviewKey = JSON.stringify([host?.id, identity.id, methods, files, only, login]);
+  const needsReview = policyChanges && (methods.length > 0 || files.length > 0 || only);
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
     setMessage("");
@@ -95,6 +111,22 @@ export function IdentityDetails({
       setBusy(false);
     }
   };
+  async function saveAssignment() {
+    if (!host) return;
+    await run(async () => {
+      await tools.shell.hosts.saveHost({
+        id: host.id,
+        label: host.label,
+        address: host.address,
+        group: host.group,
+        tags: host.tags,
+        protocol: host.protocol,
+        settings: { ...host.settings, ...login },
+      });
+      setReviewed(undefined);
+      setMessage(host.label + " now uses " + identity.name);
+    });
+  }
   return (
     <article>
       <button className="btn" type="button" onClick={onBack}>
@@ -159,24 +191,49 @@ export function IdentityDetails({
           <button
             type="button"
             className="btn"
-            disabled={busy || assigned(host, tools) === identity.id}
-            onClick={() =>
-              void run(async () => {
-                await tools.shell.hosts.saveHost({
-                  id: host.id,
-                  label: host.label,
-                  address: host.address,
-                  group: host.group,
-                  tags: host.tags,
-                  protocol: host.protocol,
-                  settings: { ...host.settings, identity: identity.id },
-                });
-                setMessage(host.label + " now uses " + identity.name);
-              })
+            disabled={
+              busy ||
+              (assigned(host, tools) === identity.id && !policyChanges) ||
+              reviewed === reviewKey
             }
+            onClick={() => {
+              if (needsReview) setReviewed(reviewKey);
+              else void saveAssignment();
+            }}
           >
             Use for {host.label}
           </button>
+        )}
+        {host && needsReview && reviewed === reviewKey && (
+          <fieldset aria-label="Review authentication change">
+            <legend>Change authentication for {host.label}?</legend>
+            <p>
+              Current methods: {methods.join(", ") || "inherited defaults"}. New methods:{" "}
+              {login.methods?.join(", ")}.
+            </p>
+            {files.length > 0 && <p>Key files being replaced: {files.join(", ")}.</p>}
+            <p>
+              {login.identitiesOnly
+                ? "Only the selected identity will be offered for public-key authentication."
+                : "The selected identity will be used for password authentication."}
+            </p>
+            <button
+              className="btn"
+              type="button"
+              disabled={busy}
+              onClick={() => setReviewed(undefined)}
+            >
+              Cancel
+            </button>
+            <button
+              className="btn"
+              type="button"
+              disabled={busy}
+              onClick={() => void saveAssignment()}
+            >
+              Apply authentication change
+            </button>
+          </fieldset>
         )}
         {!confirm && (
           <button type="button" className="btn btn-danger" onClick={() => setConfirm(true)}>

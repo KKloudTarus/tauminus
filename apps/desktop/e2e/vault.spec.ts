@@ -424,7 +424,16 @@ test("locking leaves the open local terminal running offline", async ({ page, co
 });
 
 test("assigns an identity and names the host before deletion", async ({ page }) => {
-  await frame(page).addHost({ name: "build", address: "build.test" });
+  const ui = frame(page);
+  await ui.addHostButton.click();
+  const add = ui.addHostDialog;
+  await add.getByRole("textbox", { name: "Host name or IP", exact: true }).fill("build.test");
+  await add.getByRole("textbox", { name: "User name", exact: true }).fill("me");
+  await add.getByRole("textbox", { name: "Name", exact: true }).fill("build");
+  await add.getByRole("button", { name: "Method" }).click();
+  await page.getByRole("option", { name: "Password", exact: true }).click();
+  await add.getByRole("button", { name: "Save host", exact: true }).click();
+  await expect(add).toHaveCount(0);
   await createVault(page);
   await vault(page).getByLabel("Target host").selectOption({ label: "build" });
   await vault(page).getByRole("button", { name: "Generate key" }).click();
@@ -435,12 +444,22 @@ test("assigns an identity and names the host before deletion", async ({ page }) 
     .getByRole("button", { name: /Release key/ })
     .click();
   await vault(page).getByRole("button", { name: "Use for build" }).click();
+  const review = vault(page).getByRole("group", { name: "Review authentication change" });
+  await expect(review).toContainText("password, keyboardInteractive");
+  await expect(review).toContainText("publicKey, keyboardInteractive");
+  await review.getByRole("button", { name: "Cancel" }).click();
+  await expect(vault(page).getByText("No host yet")).toBeVisible();
+  await vault(page).getByRole("button", { name: "Use for build" }).click();
+  await review.getByRole("button", { name: "Apply authentication change" }).click();
   await expect(vault(page).getByRole("button", { name: "Use for build" })).toBeDisabled();
   await vault(page).getByRole("button", { name: "Delete", exact: true }).click();
   const warning = vault(page).getByRole("group", { name: "Delete identity" });
   await expect(warning).toContainText("Hosts using this identity: build");
   await warning.getByRole("button", { name: "Cancel" }).click();
   await expect(vault(page).getByRole("heading", { name: "Release key" })).toBeVisible();
+  await vault(page).getByRole("button", { name: "Close" }).click();
+  const editor = await ui.editHost("build");
+  await expect(editor.getByLabel("Identity from the vault")).toHaveValue("identity1");
 });
 
 test("deletion includes a host that inherits the Connections default identity", async ({

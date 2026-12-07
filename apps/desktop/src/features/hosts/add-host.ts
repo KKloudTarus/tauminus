@@ -863,7 +863,7 @@ export function toInput(form: HostForm, opened?: SavedForm): HostInput {
   };
 }
 
-function authSettings(form: HostForm): SettingsSpec {
+export function authSettings(form: HostForm): SettingsSpec {
   const none = { identity: null, identityFiles: null, identitiesOnly: null };
   if (form.auth === "agent") return { ...none, methods: ["agent"] };
   // A vault identity's password, or one asked when connecting.
