@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
 import { ruleKey } from "@/features/forwards/forwards-store.ts";
@@ -18,14 +18,42 @@ function destination(ip: string) {
   return ip === "::" ? "::1" : ip;
 }
 
+type ScanOutcome =
+  | { status: "pending" }
+  | { status: "ready"; listeners: ListeningService[] }
+  | { status: "failed"; message: string };
+
+/** Keep the request across verification, but retire it when the verified tree or project changes. */
+export function usePortScan(projectScope: string, tree: ProjectTree | undefined) {
+  const [request, setRequest] = useState<
+    { projectScope: string; tree: ProjectTree; outcome: ScanOutcome } | undefined
+  >();
+  if (request && (request.projectScope !== projectScope || (tree && request.tree !== tree)))
+    setRequest(undefined);
+  const outcome = request?.tree === tree ? request?.outcome : undefined;
+  const start = async () => {
+    if (!tree?.client.scanPorts || outcome?.status === "pending") return;
+    const pending = { projectScope, tree, outcome: { status: "pending" as const } };
+    setRequest(pending);
+    let result: ScanOutcome;
+    try {
+      result = { status: "ready", listeners: await tree.client.scanPorts(tree.project.id) };
+    } catch (error) {
+      result = { status: "failed", message: messageOf(error) };
+    }
+    setRequest((current) => (current === pending ? { ...pending, outcome: result } : current));
+  };
+  return { outcome, start };
+}
+
 export function ProjectPorts({
   shell,
   tree,
-  scans,
+  scan,
 }: {
   shell: AppShell;
   tree: ProjectTree;
-  scans: WeakMap<ProjectTree, ListeningService[]>;
+  scan: ReturnType<typeof usePortScan>;
 }) {
   const { project, client } = tree;
   const store = shell.forwards;
@@ -36,37 +64,12 @@ export function ProjectPorts({
   );
   const host = view.hosts.find((item) => item.id === project.host);
   const rules = host?.forwards.filter((r) => r.project === project.id && r.id) ?? [];
-  const [scan, setScan] = useState(() => scans.get(tree));
-  const active = useRef(false);
-  useEffect(() => {
-    active.current = true;
-    return () => {
-      active.current = false;
-    };
-  }, []);
-  const [scanError, setScanError] = useState("");
-  const [scanning, setScanning] = useState(false);
+  const scanning = scan.outcome?.status === "pending";
+  const scanError = scan.outcome?.status === "failed" ? scan.outcome.message : "";
+  const listeners = scan.outcome?.status === "ready" ? scan.outcome.listeners : undefined;
   const [message, setMessage] = useState("");
   const [pending, setPending] = useState(false);
   useEffect(() => store?.watch(), [store]);
-  const scanPorts = async () => {
-    if (!client.scanPorts || scanning) return;
-    setScanning(true);
-    setScanError("");
-    setScan(undefined);
-    scans.delete(tree);
-    try {
-      const result = await client.scanPorts(project.id);
-      if (active.current) {
-        scans.set(tree, result);
-        setScan(result);
-      }
-    } catch (error) {
-      setScanError(messageOf(error));
-    } finally {
-      setScanning(false);
-    }
-  };
   const changes = async (action: () => Promise<void>) => {
     if (pending) return;
     setPending(true);
@@ -185,18 +188,18 @@ export function ProjectPorts({
       <Button
         size="sm"
         disabled={scanning || !client.scanPorts || (!!project.host && !canForward)}
-        onClick={() => void scanPorts()}
+        onClick={() => void scan.start()}
       >
         {scanError ? "Retry" : "Scan ports"}
       </Button>
       {scanning && <output>Reading listening ports…</output>}
       {scanError && <p role="alert">{scanError}</p>}
-      {scan &&
-        (scan.length === 0 ? (
+      {listeners &&
+        (listeners.length === 0 ? (
           <p>No listening ports found.</p>
         ) : (
           <ul aria-label="Listening ports">
-            {scan.map((item) => {
+            {listeners.map((item) => {
               const linked = rules.some(
                 (r) =>
                   r.kind === "local" &&

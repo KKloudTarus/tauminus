@@ -22,7 +22,6 @@ import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
-import type { ListeningService } from "@/ipc/inspector.ts";
 import type { InspectorStore, ProjectTree } from "./inspector-store.ts";
 import {
   CANDIDATE_LIMIT,
@@ -34,7 +33,7 @@ import {
 } from "./tree.ts";
 import { useFileActions } from "./file-actions.tsx";
 import { ChangesPanel } from "./ChangesPanel.tsx";
-import { ProjectPorts } from "./ProjectPorts.tsx";
+import { ProjectPorts, usePortScan } from "./ProjectPorts.tsx";
 import type { GitClient, GitStatusView } from "@/ipc/git.ts";
 import "./inspector.css";
 
@@ -69,12 +68,6 @@ export function Inspector({
   const [contextTick, setContextTick] = useState(0);
   const [portsProject, setPortsProject] = useState<string>();
   const projectScope = JSON.stringify([project?.id, project?.host, project?.path]);
-  const [portScans, setPortScans] = useState(() => ({
-    projectScope,
-    results: new WeakMap<ProjectTree, ListeningService[]>(),
-  }));
-  if (portScans.projectScope !== projectScope)
-    setPortScans({ projectScope, results: new WeakMap() });
   const requestKey = JSON.stringify([
     contextTick,
     project?.id,
@@ -110,6 +103,7 @@ export function Inspector({
   }, [active, project, requestKey, store]);
   const context = resolved?.key === requestKey ? resolved.context : undefined;
   const tree = project && context !== undefined ? store.tree(project, context) : undefined;
+  const portScan = usePortScan(projectScope, tree);
   return (
     <section className="inspector" aria-label="Project Inspector">
       {!project?.path ? (
@@ -131,7 +125,7 @@ export function Inspector({
           gitClient={store.git}
           tree={tree}
           portsSelected={portsProject === project.id}
-          portScans={portScans.results}
+          portScan={portScan}
           selectPorts={(selected) => setPortsProject(selected ? project.id : undefined)}
           shell={shell}
           visible={active}
@@ -152,7 +146,7 @@ export function Inspector({
 }
 
 function TreePane({
-  portScans,
+  portScan,
   portsSelected,
   selectPorts,
   gitClient,
@@ -166,7 +160,7 @@ function TreePane({
   onOpenFile?: () => void;
   gitClient: GitClient | undefined;
   portsSelected: boolean;
-  portScans: WeakMap<ProjectTree, ListeningService[]>;
+  portScan: ReturnType<typeof usePortScan>;
   selectPorts: (selected: boolean) => void;
   refreshContext: () => void;
   tree: ProjectTree;
@@ -656,7 +650,7 @@ function TreePane({
         </header>
         {state.notice && <output className="inspector-note">{state.notice}</output>}
         {tab === "ports" ? (
-          visible && <ProjectPorts shell={shell} tree={tree} scans={portScans} />
+          visible && <ProjectPorts shell={shell} tree={tree} scan={portScan} />
         ) : tab === "changes" && gitClient ? (
           visible && (
             <ChangesPanel

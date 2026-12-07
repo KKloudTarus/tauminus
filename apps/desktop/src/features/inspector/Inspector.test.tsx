@@ -8,6 +8,7 @@ import { SessionCommandError } from "@/ipc/sessions.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { userEvent } from "vitest/browser";
+import { act } from "react";
 import { AppShell } from "@/app/shell.ts";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { fakeSessions } from "@/ipc/fake.ts";
@@ -17,7 +18,7 @@ import { fakeForwards } from "@/ipc/fake-forwards.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
-import type { InspectorClient, BranchSnapshot } from "@/ipc/inspector.ts";
+import type { InspectorClient, BranchSnapshot, ListeningService } from "@/ipc/inspector.ts";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import { EditorStore } from "@/features/editor/editor-store.ts";
 import { InspectorStore } from "./inspector-store.ts";
@@ -785,6 +786,113 @@ it("scans only on request and forwards one suggestion into the selected project'
     section: "Tunnels",
     tunnelProject: project.id,
   });
+  expect(scan).toHaveBeenCalledTimes(2);
+});
+
+function deferred<T>() {
+  let resolve!: (result: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+async function scanDuringForwardSave() {
+  const f = await fixture();
+  const reply = deferred<ListeningService[]>();
+  const saved = deferred<void>();
+  const verification = deferred<string>();
+  const context = vi.fn<InspectorClient["context"]>().mockResolvedValue("same connection");
+  f.client.context = context;
+  const scan = vi
+    .fn<NonNullable<InspectorClient["scanPorts"]>>()
+    .mockResolvedValueOnce([{ address: "127.0.0.1", port: 3000, process: "web" }])
+    .mockReturnValueOnce(reply.promise)
+    .mockResolvedValue([]);
+  f.client.scanPorts = scan;
+  await f.shell.hosts.saveHost({ id: "dev", label: "Dev", address: "dev.test" });
+  const edit = f.shell.hosts.editForward.bind(f.shell.hosts);
+  vi.spyOn(f.shell.hosts, "editForward").mockImplementation(async (...args) => {
+    await saved.promise;
+    return edit(...args);
+  });
+  const view = await render(
+    <Framed f={f} height={400} selectedProject={{ ...project, host: "dev" }} />,
+  );
+  await view.getByRole("button", { name: "Show Inspector" }).click();
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  const scanButton = view.getByRole("button", { name: "Scan ports" });
+  await scanButton.click();
+  await view.getByRole("button", { name: "Forward", exact: true }).click();
+  await scanButton.click();
+  await expect.element(scanButton).toBeDisabled();
+  context.mockReturnValue(verification.promise);
+  saved.resolve();
+  await expect.element(view.getByText("Verifying connection context...")).toBeVisible();
+  return { reply, verification, scan, view, scanButton };
+}
+
+it("keeps a scan error received during tunnel-save verification and allows retry", async () => {
+  const { reply, verification, view, scan } = await scanDuringForwardSave();
+  reply.reject(new Error("Scan interrupted"));
+  verification.resolve("same connection");
+  await expect.element(view.getByRole("alert")).toHaveTextContent("Scan interrupted");
+  await view.getByRole("button", { name: "Retry" }).click();
+  await expect.element(view.getByText("No listening ports found.")).toBeVisible();
+  expect(scan).toHaveBeenCalledTimes(3);
+});
+
+it("keeps a scan pending after tunnel-save verification and shows the returned listeners", async () => {
+  const { reply, verification, view, scan, scanButton } = await scanDuringForwardSave();
+  verification.resolve("same connection");
+  await expect.element(scanButton).toBeDisabled();
+  await expect.element(view.getByText("Reading listening ports…")).toBeVisible();
+  reply.resolve([{ address: "127.0.0.1", port: 4100, process: "worker" }]);
+  await expect.element(view.getByText("worker")).toBeVisible();
+  await expect.element(scanButton).toBeEnabled();
+  expect(scan).toHaveBeenCalledTimes(2);
+});
+
+it.each(["project", "connection"])("discards a late scan after switching %s", async (change) => {
+  const f = await fixture();
+  const old = deferred<ListeningService[]>();
+  const fresh = deferred<ListeningService[]>();
+  const scan = vi
+    .fn<NonNullable<InspectorClient["scanPorts"]>>()
+    .mockReturnValueOnce(old.promise)
+    .mockReturnValueOnce(fresh.promise);
+  f.client.scanPorts = scan;
+  await f.shell.hosts.saveHost({ id: "dev", label: "Dev", address: "dev.test" });
+  const original = { ...project, host: "dev" };
+  const pane = (selectedProject: ProjectView) => (
+    <Framed f={f} height={400} selectedProject={selectedProject} />
+  );
+  const view = await render(pane(original));
+  await view.getByRole("button", { name: "Show Inspector" }).click();
+  const ports = view.getByRole("tab", { name: "Ports", exact: true });
+  await ports.click();
+  const scanButton = view.getByRole("button", { name: "Scan ports" });
+  await scanButton.click();
+  await expect.element(scanButton).toBeDisabled();
+  if (change === "project") {
+    await view.rerender(pane({ ...original, id: "another-project" }));
+    await ports.click();
+  } else {
+    f.client.context = async () => "another connection";
+    await f.shell.hosts.saveHost({ id: "dev", label: "Dev", address: "other.test" });
+  }
+  await scanButton.click();
+  await expect.element(scanButton).toBeDisabled();
+  fresh.resolve([{ address: "127.0.0.1", port: 4100, process: "new-listener" }]);
+  await expect.element(view.getByText("new-listener")).toBeVisible();
+  await act(async () => {
+    old.resolve([{ address: "127.0.0.1", port: 3000, process: "old-listener" }]);
+    await old.promise;
+  });
+  await expect.element(view.getByText("new-listener")).toBeVisible();
+  await expect.element(view.getByText("old-listener")).not.toBeInTheDocument();
   expect(scan).toHaveBeenCalledTimes(2);
 });
 
