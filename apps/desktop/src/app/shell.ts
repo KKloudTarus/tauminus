@@ -3257,18 +3257,18 @@ export class AppShell {
   }
 
   /**
-   * What the open panes of saved host `hostId` observe of its connection:
+   * What the open panes using the saved host's current protocol observe:
    * how many run, how many are opening, whether one lost its connection
    * and whether one failed to connect. The same counts return the same object, so a view can read
    * it as a store snapshot. O(T) for T terminals.
    */
-  hostSessions(hostId: string): HostSessions {
+  hostSessions(host: HostView): HostSessions {
     let live = 0;
     let opening = 0;
     let lost = false;
     let failed = false;
     this.workspace.forEachTerminal((terminal) => {
-      if (savedHostId(terminal.spec) !== hostId) return;
+      if (terminal.spec?.kind !== host.protocol || savedHostId(terminal.spec) !== host.id) return;
       const status = terminal.getStatus();
       if (status.kind === "running") live += 1;
       else if (status.kind === "starting") opening += 1;
@@ -3282,7 +3282,7 @@ export class AppShell {
         failed = true;
       }
     });
-    const seen = this.#sessionsSeen.get(hostId);
+    const seen = this.#sessionsSeen.get(host.id);
     if (
       seen?.live === live &&
       seen.opening === opening &&
@@ -3292,21 +3292,22 @@ export class AppShell {
       return seen;
     }
     const next = { live, opening, lost, failed };
-    this.#sessionsSeen.set(hostId, next);
+    this.#sessionsSeen.set(host.id, next);
     return next;
   }
 
   /**
-   * Calls `listener` when a pane of `hostId` changes status or the panes
+   * Calls `listener` when a pane using this host's protocol changes status or the panes
    * change. The panes watched follow the workspace. O(T) per workspace change.
    */
-  watchHostSessions(hostId: string, listener: () => void): () => void {
+  watchHostSessions(host: HostView, listener: () => void): () => void {
     let panes: (() => void)[] = [];
     const watchPanes = () => {
       for (const stop of panes) stop();
       panes = [];
       this.workspace.forEachTerminal((terminal) => {
-        if (savedHostId(terminal.spec) === hostId) panes.push(terminal.subscribe(listener));
+        if (terminal.spec?.kind === host.protocol && savedHostId(terminal.spec) === host.id)
+          panes.push(terminal.subscribe(listener));
       });
     };
     watchPanes();
@@ -3318,6 +3319,21 @@ export class AppShell {
       stopWorkspace();
       for (const stop of panes) stop();
     };
+  }
+
+  /** Reopens one failed Telnet pane of this host, keeping its terminal and scrollback. */
+  retryTelnet(hostId: string): void {
+    let failed: TerminalController | undefined;
+    this.workspace.forEachTerminal((pane) => {
+      if (
+        !failed &&
+        pane.spec?.kind === "telnet" &&
+        pane.spec.hostId === hostId &&
+        pane.getStatus().kind === "failed"
+      )
+        failed = pane;
+    });
+    failed?.retry();
   }
 
   /** A live pane outweighs a failed one; an ordinary exit gives no connection evidence. */

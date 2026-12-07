@@ -810,6 +810,9 @@ describe("Terminal settings in the dialog", () => {
       "Live, from open terminals",
     );
     await connection("Connected with 1 session");
+    const reconnect = dialog.getByRole("button", { name: "Reconnect" });
+    await expect.element(reconnect).toBeDisabled();
+    await new Promise<void>((done) => telnet.terminal.write("before disconnect\r\n", done));
     telnet.type("drop\r");
     await axes(
       "Disconnected: the connection was lost",
@@ -817,6 +820,11 @@ describe("Terminal settings in the dialog", () => {
       "Live, from open terminals",
     );
     await connection("Disconnected: the connection was lost");
+    await reconnect.click();
+    await connection("Connected with 1 session");
+    expect(telnet.getStatus().kind).toBe("running");
+    expect(telnet.screenSnapshot()).toContain("before disconnect");
+    await expect.element(reconnect).toBeDisabled();
 
     await dialog.getByRole("combobox", { name: "Target host" }).selectOptions(edge.id);
     const running = "Mosh client running with 1 session. Remote health unknown";
@@ -828,6 +836,33 @@ describe("Terminal settings in the dialog", () => {
       "Not read for Mosh hosts",
       "Live, from open terminals",
     );
+  });
+
+  it("excludes an open pane after the saved host changes protocol", async () => {
+    const { app } = await start(async () => {});
+    await app.hosts.saveHost({
+      label: "router",
+      address: "router.lan",
+      protocol: "telnet",
+      tags: [],
+    });
+    const router = hostOf(app, "router");
+    app.connectHost(router);
+    const telnet = app.activeController()!;
+    await vi.waitFor(() => expect(telnet.getStatus().kind).toBe("running"));
+    app.openHostTools(router.id);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    await dialog.getByRole("button", { name: "Edit host" }).click();
+    await dialog.getByRole("combobox", { name: "Protocol" }).selectOptions("mosh");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect
+      .element(
+        dialog
+          .getByText("No open session. Connects when a terminal opens", { exact: true })
+          .first(),
+      )
+      .toBeVisible();
+    expect(telnet.getStatus().kind).toBe("running");
   });
 
   it("shows connection, runtime and freshness apart across a disconnect with cached facts", async () => {

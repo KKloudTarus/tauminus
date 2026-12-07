@@ -238,7 +238,10 @@ export function HostToolsDialog({
   const [message, setMessage] = useState("");
   const host = view.hosts.find((item) => item.id === target);
   const group = groupId === null ? undefined : view.groups.find((item) => item.id === groupId);
-  if (editing === "group" && groupId !== null && !group) {
+  if (
+    (editing === "group" && groupId !== null && !group) ||
+    (editing === "edit" && !host && status === "ready")
+  ) {
     // Deleted, here or on another device: back to the sections.
     setEditing(undefined);
     setDirty(false);
@@ -258,14 +261,14 @@ export function HostToolsDialog({
     host ? shell.inventory?.state(host.id) : undefined,
   );
   // Only Telnet and Mosh read their panes; SSH reads its link.
-  const hostId = host && host.protocol !== "ssh" ? host.id : undefined;
+  const sessionHost = host && host.protocol !== "ssh" ? host : undefined;
   const watchSessions = useCallback(
     (listener: () => void) =>
-      hostId === undefined ? () => {} : shell.watchHostSessions(hostId, listener),
-    [shell, hostId],
+      sessionHost ? shell.watchHostSessions(sessionHost, listener) : () => {},
+    [shell, sessionHost],
   );
   const sessions = useSyncExternalStore(watchSessions, () =>
-    hostId === undefined ? undefined : shell.hostSessions(hostId),
+    sessionHost ? shell.hostSessions(sessionHost) : undefined,
   );
   const scanning = hostInventory?.scanning ?? false;
   const scanReason =
@@ -466,6 +469,9 @@ export function HostToolsDialog({
           onDone={finishRun(editor.run)}
           onDirtyChange={setDirty}
           onCancel={() => leave.current?.(finishEditing)}
+          onDeleteFailed={(failure) => {
+            if (selected.current === host.id) setMessage(failure);
+          }}
         />
       ) : (
         <div className="tm-host-tools-layout" data-level={level}>
@@ -570,14 +576,25 @@ export function HostToolsDialog({
                       )}
                     </dl>
                   )}
-                  {host && (
-                    <ReconnectHost
-                      key={host.id}
-                      client={shell.hostLinks}
-                      host={host.id}
-                      disabled={host.protocol === "telnet" || link?.kind === "disabled"}
-                      report={setMessage}
-                    />
+                  {host?.protocol === "telnet" ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!sessions?.lost && !sessions?.failed}
+                      onClick={() => shell.retryTelnet(host.id)}
+                    >
+                      Reconnect
+                    </button>
+                  ) : (
+                    host && (
+                      <ReconnectHost
+                        key={host.id}
+                        client={shell.hostLinks}
+                        host={host.id}
+                        disabled={link?.kind === "disabled"}
+                        report={setMessage}
+                      />
+                    )
                   )}
                   {host &&
                     (confirmDelete ? (

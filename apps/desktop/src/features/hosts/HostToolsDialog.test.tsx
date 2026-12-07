@@ -1009,6 +1009,26 @@ describe("Host tools edit form", () => {
     },
   );
 
+  it("returns to a usable target picker with the error after a failed host delete was published", async () => {
+    const base = fakeHosts();
+    await base.saveHost({ label: "db", address: "db.lan" });
+    await base.saveHost({ label: "router", address: "router.lan" });
+    const client: HostsClient = {
+      ...base,
+      async deleteHost(id) {
+        await base.deleteHost(id);
+        throw new Error("directory flush failed");
+      },
+    };
+    const { screen, hosts } = await open(client, { host: "db" });
+    await screen.getByRole("button", { name: "Delete", exact: true }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.element(screen.getByText(/directory flush failed/)).toBeVisible();
+    const target = screen.getByRole("combobox", { name: "Target host" });
+    await target.selectOptions(hosts().find((item) => item.label === "router")!.id);
+    await expect.element(screen.getByRole("heading", { name: "router" })).toBeVisible();
+  });
+
   it("keeps the parent a deleted child group moved the host to, and its user", async () => {
     const { base, parent } = await nested();
     const { screen, hosts, left } = await open(base, { host: "db" });
