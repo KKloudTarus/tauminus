@@ -9,12 +9,14 @@ import { validPort } from "./tunnels.ts";
 export function TunnelForm({
   rule,
   projects,
+  owner,
   save,
   cancel,
   onDirty,
 }: {
   rule: ForwardSpec | undefined;
   projects: readonly ProjectView[];
+  owner: string;
   save: (rule: ForwardSpec) => Promise<void>;
   cancel: () => void;
   onDirty: () => void;
@@ -79,6 +81,7 @@ export function TunnelForm({
       }}
     >
       <h3>{rule ? "Edit tunnel" : "New tunnel"}</h3>
+      <p>{owner}</p>
       <label>
         Name
         <input
@@ -170,11 +173,11 @@ export function TunnelForm({
       {opensToNetwork(row.bind) && <p>Other machines on the network can use this tunnel.</p>}
       {problem("save")}
       <div className="flex gap-2">
-        <button className="btn" type="button" onClick={cancel}>
+        <button className="btn" type="button" disabled={busy} onClick={cancel}>
           Cancel
         </button>
         <button className="btn btn-primary" disabled={busy}>
-          Save
+          {busy ? "Saving tunnel…" : "Save"}
         </button>
       </div>
     </form>

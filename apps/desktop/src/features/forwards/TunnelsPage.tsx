@@ -5,6 +5,8 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import type { HostView, ForwardSpec, ForwardState, ProjectView } from "@/ipc/index.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { sshConnectionText } from "@/features/hosts/host-axes.ts";
+import type { LinkView } from "@/ipc/index.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import { NO_PREVIEW } from "@/features/workspace/Launcher.tsx";
 import { ruleKey, type ForwardsStore } from "./forwards-store.ts";
@@ -38,7 +40,7 @@ function TunnelCard({
   rule,
   state,
   edit,
-  allHosts,
+  owner,
   previews,
 }: {
   shell: AppShell;
@@ -47,7 +49,7 @@ function TunnelCard({
   rule: Saved;
   state: ForwardState | undefined;
   edit: () => void;
-  allHosts: boolean;
+  owner: string | undefined;
   previews: readonly string[];
 }) {
   const [chosen, setChosen] = useState("");
@@ -116,7 +118,7 @@ function TunnelCard({
           )}
         </div>
         <code>{tunnelRoute(rule, host.label, state)}</code>
-        {allHosts && <small>{host.label}</small>}
+        {owner && <small>{owner}</small>}
         {previews.length > 0 && (
           <small>
             {previews.length} {previews.length === 1 ? "preview tab uses" : "preview tabs use"} this
@@ -293,6 +295,9 @@ export function TunnelsPage({
   projects,
   allHosts,
   onEditing,
+  onSaving,
+  links,
+  nowMs,
   onDirty,
   leave,
 }: {
@@ -303,6 +308,9 @@ export function TunnelsPage({
   projects: readonly ProjectView[];
   allHosts: boolean;
   onEditing: (open: boolean) => void;
+  onSaving: (saving: boolean) => void;
+  links: ReadonlyMap<string, LinkView>;
+  nowMs: number;
   onDirty: (dirty: boolean) => void;
   leave: (done: () => void) => void;
 }) {
@@ -312,6 +320,10 @@ export function TunnelsPage({
   const [editor, setEditor] = useState<{ host: string; rule?: Saved }>();
   const selected = allHosts ? hosts : host ? [host] : [];
   const owner = editor && hosts.find((item) => item.id === editor.host);
+  const ownerText = (item: HostView) =>
+    item.protocol === "telnet"
+      ? item.label + " · SSH tunnels unavailable for Telnet hosts"
+      : "SSH host " + item.label + " · " + sshConnectionText(links.get(item.id), nowMs);
   const editing = !!owner;
   useEffect(() => {
     onEditing(editing);
@@ -335,11 +347,17 @@ export function TunnelsPage({
           key={original?.id ?? "new"}
           rule={original}
           projects={projects.filter((item) => item.host === owner.id)}
+          owner={ownerText(owner)}
           cancel={() => leave(() => setEditor(undefined))}
           onDirty={() => onDirty(true)}
           save={async (draft) => {
-            await shell.hosts.editForward(owner.id, { kind: "save", rule: draft });
-            setEditor((current) => (current === editor ? undefined : current));
+            onSaving(true);
+            try {
+              await shell.hosts.editForward(owner.id, { kind: "save", rule: draft });
+              setEditor((current) => (current === editor ? undefined : current));
+            } finally {
+              onSaving(false);
+            }
           }}
         />
         {prompt}
@@ -371,7 +389,7 @@ export function TunnelsPage({
             key={ruleKey(item.id, rule.id)}
             shell={shell}
             host={item}
-            allHosts={allHosts}
+            owner={allHosts || item.protocol !== "ssh" ? ownerText(item) : undefined}
             previews={tabs
               .filter(
                 (tab) =>

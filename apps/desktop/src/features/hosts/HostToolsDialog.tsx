@@ -210,6 +210,7 @@ export function HostToolsDialog({
   const selected = useRef(target);
   const [dirty, setDirty] = useState(false);
   const [tunnelEditing, setTunnelEditing] = useState(false);
+  const [savingTunnel, setSavingTunnel] = useState(false);
   const leave = useRef<((then: () => void) => void) | null>(null);
   const [editing, setEditing] = useState<"add" | "edit" | "group" | undefined>(
     initialGroup !== undefined
@@ -380,7 +381,8 @@ export function HostToolsDialog({
       size="lg"
       title="Host tools"
       className="tm-host-tools"
-      dirty={dirty}
+      dirty={dirty && !savingTunnel}
+      dismissBlocked={savingTunnel ? "Saving tunnel…" : undefined}
       leaveRef={leave}
       onClose={onClose}
     >
@@ -528,6 +530,7 @@ export function HostToolsDialog({
             >
               <button
                 className="btn tm-host-tools-back"
+                disabled={savingTunnel}
                 onClick={() => {
                   leave.current?.(() => {
                     setLevel("sections");
@@ -714,6 +717,9 @@ export function HostToolsDialog({
                     host={host}
                     allHosts={!target}
                     onEditing={setTunnelEditing}
+                    onSaving={setSavingTunnel}
+                    links={hostLinks}
+                    nowMs={openedMs}
                     onDirty={setDirty}
                     leave={(done) => leave.current?.(done)}
                     hosts={view.hosts}
