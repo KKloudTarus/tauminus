@@ -9,7 +9,6 @@ import type { HostView } from "@/ipc/index.ts";
 
 /** The old dialogs that open by a flag. The files view carries its target and store. */
 export type LegacyDialog =
-  | "vault"
   | "sync"
   | "history"
   | "forwards"
