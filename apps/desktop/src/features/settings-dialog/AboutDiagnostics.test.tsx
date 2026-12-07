@@ -13,7 +13,7 @@ import { AboutDiagnostics } from "./AboutDiagnostics.tsx";
 const report = () =>
   page.getByLabelText("Diagnostics", { exact: true }).element().textContent ?? "";
 
-it("shows and copies only confirmed host and identity counts through failed reads and locks", async () => {
+function fixture() {
   const hosts = fakeHosts();
   const vault = fakeVault();
   const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
@@ -26,10 +26,42 @@ it("shows and copies only confirmed host and identity counts through failed read
     storage: localStorage,
     clipboard: { readText: async () => "", writeText },
   });
+  return { hosts, vault, shell, writeText };
+}
+
+it.each(["View", "Copy"])(
+  "%s detects a native idle lock without refocusing or reopening About",
+  async (action) => {
+    const { vault, shell, writeText } = fixture();
+    try {
+      await shell.vault.create("test vault password");
+      await shell.vault.saveIdentity({ name: "Private identity" });
+      await render(<AboutDiagnostics shell={shell} />);
+      await page.getByRole("button", { name: "View diagnostics" }).click();
+      await expect.poll(report).toContain("Identities: 1");
+      if (action === "View") await page.getByRole("button", { name: "Hide diagnostics" }).click();
+
+      // The native timer locks independently of the focused window and its store.
+      await vault.lock();
+      expect(shell.vault.getSnapshot().status?.unlocked).toBe(true);
+      await page.getByRole("button", { name: action + " diagnostics" }).click();
+      await expect.poll(() => shell.vault.getSnapshot().status?.unlocked).toBe(false);
+      await expect.poll(report).toContain("Identities: Unknown");
+      await expect.poll(() => writeText.mock.calls).toEqual(action === "Copy" ? [[report()]] : []);
+    } finally {
+      shell.dispose();
+    }
+  },
+);
+
+it("shows and copies only confirmed host and identity counts through failed reads and locks", async () => {
+  const { hosts, vault, shell, writeText } = fixture();
   const check = async (hostLine: string, identityLine: string) => {
     await expect.poll(() => report().split("\n")).toContain(hostLine);
     await expect.poll(() => report().split("\n")).toContain(identityLine);
+    const calls = writeText.mock.calls.length;
     await page.getByRole("button", { name: "Copy diagnostics" }).click();
+    await expect.poll(() => writeText.mock.calls.length).toBe(calls + 1);
     expect(writeText).toHaveBeenLastCalledWith(report());
   };
   try {

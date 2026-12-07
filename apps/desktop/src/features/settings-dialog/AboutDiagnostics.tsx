@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "@/design/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 import type { HostView } from "@/ipc/index.ts";
 import type { UpdatesState } from "@/features/updates/updates-store.ts";
+import type { HostsState } from "@/features/hosts/hosts-store.ts";
+import type { VaultState } from "@/features/vault/vault-store.ts";
 
 const EMPTY_UPDATE: Pick<UpdatesState, "current"> = {};
 const emptyUpdate = () => EMPTY_UPDATE;
@@ -37,11 +39,21 @@ export function diagnostics(
   ].join("\n");
 }
 
+function reportFrom(version: string, platform: string, hosts: HostsState, vault?: VaultState) {
+  return diagnostics(
+    version,
+    platform,
+    hosts.status === "ready" ? hosts.view.hosts : undefined,
+    vault?.status?.unlocked ? vault.identities.length : undefined,
+  );
+}
+
 export function AboutDiagnostics({ shell }: { shell: AppShell }) {
   const [visible, setVisible] = useState(false);
   const [folder, setFolder] = useState("");
   const [message, setMessage] = useState("");
-  const [checkedVault, setCheckedVault] = useState<AppShell["vault"]>();
+  const [checked, setChecked] = useState<{ vault: AppShell["vault"]; at: Date }>();
+  const latest = useRef<{ report?: symbol; copy?: symbol }>({});
   const update = useSyncExternalStore(
     shell.updates?.subscribe ?? noWatch,
     shell.updates?.getSnapshot ?? emptyUpdate,
@@ -50,20 +62,15 @@ export function AboutDiagnostics({ shell }: { shell: AppShell }) {
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const platform = environment(navigator.userAgent);
   const version = update.current ?? "version unavailable";
-  const report = diagnostics(
+  const report = reportFrom(
     version,
     platform,
-    hosts.status === "ready" ? hosts.view.hosts : undefined,
-    checkedVault === shell.vault && vault.status?.unlocked ? vault.identities.length : undefined,
+    hosts,
+    checked?.vault === shell.vault ? vault : undefined,
   );
   useEffect(() => {
     let current = true;
     void shell.updates?.loadVersion();
-    // An idle lock can have happened since the last window focus.
-    const checked = () => {
-      if (current) setCheckedVault(shell.vault);
-    };
-    void shell.vault.refresh().then(checked, checked);
     void shell.history?.storage().then(
       (path) => {
         if (current) setFolder(path);
@@ -72,6 +79,7 @@ export function AboutDiagnostics({ shell }: { shell: AppShell }) {
     );
     return () => {
       current = false;
+      latest.current = {};
     };
   }, [shell]);
   const copy = async (value: string, success: string) => {
@@ -80,6 +88,34 @@ export function AboutDiagnostics({ shell }: { shell: AppShell }) {
       setMessage(success);
     } catch {
       setMessage("Clipboard unavailable. Select the text to copy it manually.");
+    }
+  };
+  const readDiagnostics = async (action: "view" | "copy") => {
+    const request = Symbol();
+    latest.current.report = request;
+    if (action === "copy") {
+      latest.current.copy = request;
+      setMessage("");
+    } else {
+      setVisible(true);
+    }
+    setChecked(undefined);
+    // The native idle timer can lock the vault while this window stays focused.
+    const confirmed = await shell.vault.refresh().then(
+      () => true,
+      () => false,
+    );
+    if (latest.current.report === request && confirmed) {
+      setChecked({ vault: shell.vault, at: new Date() });
+    }
+    if (action === "copy" && latest.current.copy === request) {
+      const fresh = reportFrom(
+        shell.updates?.getSnapshot().current ?? "version unavailable",
+        platform,
+        shell.hosts.getSnapshot(),
+        confirmed ? shell.vault.getSnapshot() : undefined,
+      );
+      await copy(fresh, "Diagnostics copied.");
     }
   };
   return (
@@ -122,18 +158,30 @@ export function AboutDiagnostics({ shell }: { shell: AppShell }) {
           <p>Addresses, user names and secrets are removed. Logs are never sent automatically.</p>
         </div>
         <div className="tm-set-ctl">
-          <Button size="sm" aria-expanded={visible} onClick={() => setVisible(!visible)}>
+          <Button
+            size="sm"
+            aria-expanded={visible}
+            onClick={() => (visible ? setVisible(false) : void readDiagnostics("view"))}
+          >
             {visible ? "Hide" : "View"} diagnostics
           </Button>
-          <Button size="sm" onClick={() => void copy(report, "Diagnostics copied.")}>
+          <Button size="sm" onClick={() => void readDiagnostics("copy")}>
             Copy diagnostics
           </Button>
         </div>
       </div>
       {visible && (
-        <pre className="tm-set-notes-body" aria-label="Diagnostics">
-          {report}
-        </pre>
+        <>
+          <pre className="tm-set-notes-body" aria-label="Diagnostics">
+            {report}
+          </pre>
+          {checked?.vault === shell.vault && (
+            <p className="tm-set-desc">
+              Vault checked at{" "}
+              <time dateTime={checked.at.toISOString()}>{checked.at.toLocaleTimeString()}</time>.
+            </p>
+          )}
+        </>
       )}
       <output>{message}</output>
     </section>
