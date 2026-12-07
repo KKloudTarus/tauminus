@@ -13,6 +13,9 @@ name: Bench
 
 on:
   workflow_dispatch:
+  # An opt-in bench branch also runs on a fork before the workflow is indexed for dispatch.
+  push:
+    branches: ["bench/**"]
   # Also when the benchmark itself changes, so a change to it is seen to run.
   pull_request:
     paths:
