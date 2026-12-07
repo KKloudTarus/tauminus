@@ -170,6 +170,22 @@ impl HostKeyStore {
         replace_file(&self.remember_in, &kept, staging_names(&self.remember_in)).await
     }
 
+    async fn record_match(
+        &self,
+        known: &KnownHosts,
+        location: &known_hosts::Location,
+        matched: bool,
+    ) {
+        if let Some(record) = known.record_at(location) {
+            let mut changed = self.changed.lock().await;
+            if matched {
+                changed.remove(&record);
+            } else {
+                changed.insert(record);
+            }
+        }
+    }
+
     /// Decides whether to continue with `presented`, given `known` from
     /// [`Self::load`], asking the user only when nothing about the key is on
     /// record. A changed key goes on only when `replace` approves this very
@@ -209,9 +225,7 @@ impl HostKeyStore {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         match known.verify(host, port, &key) {
             Verdict::Known(location) => {
-                if let Some(record) = known.record_at(&location) {
-                    self.changed.lock().await.remove(&record);
-                }
+                self.record_match(known, &location, true).await;
                 return Ok(());
             }
             Verdict::Changed { recorded } => {
@@ -221,9 +235,7 @@ impl HostKeyStore {
                 // by its host field, and with it other pins. A file that
                 // cannot be read again counts as shared, so the advice names
                 // its lines instead of a command.
-                if let Some(record) = known.record_at(&recorded) {
-                    self.changed.lock().await.insert(record);
-                }
+                self.record_match(known, &recorded, false).await;
                 let recorded_bytes = tokio::fs::read(&recorded.file).await;
                 let shared = saved
                     .iter()

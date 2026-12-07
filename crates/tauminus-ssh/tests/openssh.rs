@@ -327,7 +327,7 @@ async fn a_missing_vault_security_key_cannot_fall_back_to_a_listed_file() {
             credentials,
         )
         .await;
-    let error = result.err().expect("unexpectedly signed in");
+    let error = result.expect_err("unexpectedly signed in");
     assert!(
         error.to_string().contains("Connect the security key"),
         "{error}"
@@ -446,7 +446,7 @@ async fn an_expired_vault_certificate_cannot_fall_back_to_an_authorized_plain_ke
             credentials,
         )
         .await;
-    let error = result.err().expect("unexpectedly signed in");
+    let error = result.expect_err("unexpectedly signed in");
     assert!(error.to_string().contains("Renew"), "{error}");
 }
 
