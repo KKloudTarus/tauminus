@@ -641,6 +641,18 @@ it.each([
       {
         async open(spec, size, events) {
           const stream = await fakeSessions.open(spec, size, events);
+          if (markedOrigin) {
+            // SSH can deliver and parse its first prompt before open resolves.
+            const tab = shell.workspace.activeTab!;
+            const terminal = shell.workspace.terminal(paneIds(tab.root)[0]!)!.terminal;
+            await new Promise<void>((resolve) => {
+              const parsed = terminal.onWriteParsed(() => {
+                parsed.dispose();
+                resolve();
+              });
+              events.onOutput(new TextEncoder().encode("\r\n" + osc633("A") + "$ " + osc633("B")));
+            });
+          }
           stream.writeAutomatic = async (data) => {
             writes.push(data);
             await replyBeforeAck?.();
@@ -678,7 +690,6 @@ it.each([
       expect(confirm).toHaveBeenCalledTimes(1);
       return;
     }
-    await show("\r\n" + osc633("A") + "$ " + osc633("B"));
     replyBeforeAck = () => show(primary);
     await run("pwd");
     replyBeforeAck = undefined;
