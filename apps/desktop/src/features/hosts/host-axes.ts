@@ -4,7 +4,8 @@
 /**
  * The Hosts page status of one host on three separate axes (spec 2.4-R1).
  *
- * Connection reads the link alone. Runtime takes each persistent runtime
+ * Connection reads the link alone; Telnet and Mosh hosts keep no link, so
+ * theirs reads the panes open on them. Runtime takes each persistent runtime
  * from its newest observation, the link snapshot or a session scan, and
  * while the link is down reads the last known one as Unverifiable. Freshness
  * says whether the facts are live or when they were last read, so cached
@@ -32,6 +33,8 @@ export interface HostAxesInput {
   readonly lastLive?: LiveSnapshot | undefined;
   /** The session inventory: the last scan the backend kept, on any link. */
   readonly inventory?: HostInventory | undefined;
+  /** What the host's open panes observe; read for Telnet and Mosh, which keep no link. */
+  readonly sessions?: HostSessions | undefined;
   /** The current time, to tell today's times from older ones. */
   readonly nowMs: number;
 }
@@ -91,6 +94,38 @@ function connectionText(link: LinkView | undefined, nowMs: number): string {
     default:
       return "Status unknown";
   }
+}
+
+/** What the open panes of one saved host observe of its connection. */
+export interface HostSessions {
+  /** Panes whose session runs. */
+  readonly live: number;
+  /** Panes whose session is opening. */
+  readonly opening: number;
+  /** Whether a pane shows a session that lost its connection. */
+  readonly lost: boolean;
+  /** Whether a pane shows an attempt that failed to connect. */
+  readonly failed: boolean;
+}
+
+const sessionCount = (n: number) => `${n} session${n === 1 ? "" : "s"}`;
+
+/**
+ * Connection for a host reached only by its terminals, Telnet or Mosh, from
+ * the panes open on it. A running Mosh client keeps its session through a
+ * network loss, so its pane says nothing of the remote end.
+ */
+function sessionConnection(protocol: string, sessions: HostSessions | undefined): string {
+  const { live = 0, opening = 0, lost = false, failed = false } = sessions ?? {};
+  if (live > 0) {
+    return protocol === "mosh"
+      ? `Mosh client running with ${sessionCount(live)}. Remote health unknown`
+      : `Connected with ${sessionCount(live)}`;
+  }
+  if (opening > 0) return "Connecting";
+  if (lost) return "Disconnected: the connection was lost";
+  if (failed) return "Not connected: the last attempt failed";
+  return "No open session. Connects when a terminal opens";
 }
 
 /** What one live link snapshot said of the host's runtimes, and when. */
@@ -185,10 +220,13 @@ export function hostAxes(input: HostAxesInput): HostAxes {
   if (protocol === null) return { connection: "Local", runtime: "Local shells", freshness: "Live" };
   if (protocol !== "ssh") {
     const name = PROTOCOL_NAMES[protocol] ?? protocol.toUpperCase();
+    const { sessions } = input;
+    const seen =
+      !!sessions && (sessions.live > 0 || sessions.opening > 0 || sessions.lost || sessions.failed);
     return {
-      connection: "Connects when a terminal opens",
+      connection: sessionConnection(protocol, sessions),
       runtime: `Not read for ${name} hosts`,
-      freshness: "Not read yet",
+      freshness: seen ? "Live, from open terminals" : "Not read yet",
     };
   }
   const connection = connectionText(link, nowMs);

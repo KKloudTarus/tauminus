@@ -774,6 +774,62 @@ describe("Terminal settings in the dialog", () => {
     },
   );
 
+  it("shows a Telnet host connected while its session runs and disconnected after it drops, and a Mosh client's state", async () => {
+    const { app } = await start(async () => {});
+    await app.hosts.saveHost({
+      label: "router",
+      address: "router.lan",
+      protocol: "telnet",
+      tags: [],
+    });
+    await app.hosts.saveHost({ label: "edge", address: "edge.lan", protocol: "mosh", tags: [] });
+    const router = hostOf(app, "router");
+    const edge = hostOf(app, "edge");
+    const opened = (host: typeof router) => {
+      app.connectHost(host);
+      return app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    };
+    const telnet = opened(router);
+    await vi.waitFor(() => expect(telnet.getStatus().kind).toBe("running"));
+    const mosh = opened(edge);
+    await vi.waitFor(() => expect(mosh.getStatus().kind).toBe("running"));
+    // Another tab is in front of both.
+    expect((await app.newLocalTerminal()).ok).toBe(true);
+    app.openHostTools(router.id);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const axes = statusAxes(dialog);
+    /** The status line beside the host's name and the Connection field. */
+    const connection = async (text: string) => {
+      await expect
+        .poll(() => [...dialog.element().querySelectorAll("output")].map((o) => o.textContent))
+        .toContain(text);
+    };
+    await axes(
+      "Connected with 1 session",
+      "Not read for Telnet hosts",
+      "Live, from open terminals",
+    );
+    await connection("Connected with 1 session");
+    telnet.type("drop\r");
+    await axes(
+      "Disconnected: the connection was lost",
+      "Not read for Telnet hosts",
+      "Live, from open terminals",
+    );
+    await connection("Disconnected: the connection was lost");
+
+    await dialog.getByRole("combobox", { name: "Target host" }).selectOptions(edge.id);
+    const running = "Mosh client running with 1 session. Remote health unknown";
+    await axes(running, "Not read for Mosh hosts", "Live, from open terminals");
+    await connection(running);
+    mosh.type("drop\r");
+    await axes(
+      "Disconnected: the connection was lost",
+      "Not read for Mosh hosts",
+      "Live, from open terminals",
+    );
+  });
+
   it("shows connection, runtime and freshness apart across a disconnect with cached facts", async () => {
     const links = linkHub();
     const { app, web } = await start(async () => {}, { hostLinks: links.client });

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
@@ -257,6 +257,16 @@ export function HostToolsDialog({
   const hostInventory = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
     host ? shell.inventory?.state(host.id) : undefined,
   );
+  // Only Telnet and Mosh read their panes; SSH reads its link.
+  const hostId = host && host.protocol !== "ssh" ? host.id : undefined;
+  const watchSessions = useCallback(
+    (listener: () => void) =>
+      hostId === undefined ? () => {} : shell.watchHostSessions(hostId, listener),
+    [shell, hostId],
+  );
+  const sessions = useSyncExternalStore(watchSessions, () =>
+    hostId === undefined ? undefined : shell.hostSessions(hostId),
+  );
   const scanning = hostInventory?.scanning ?? false;
   const scanReason =
     shell.inventory && host?.protocol === "ssh"
@@ -269,6 +279,7 @@ export function HostToolsDialog({
         link,
         lastLive: host ? lastLive.get(host.id) : undefined,
         inventory: hostInventory,
+        sessions,
         nowMs: openedMs,
       });
   const connection = axes?.connection ?? "Saved host unavailable";

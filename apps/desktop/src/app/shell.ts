@@ -44,7 +44,7 @@ import {
   type Tab,
   Workspace,
 } from "@/features/workspace/workspace.ts";
-import { type LiveSnapshot, snapshotOf } from "@/features/hosts/host-axes.ts";
+import { type HostSessions, type LiveSnapshot, snapshotOf } from "@/features/hosts/host-axes.ts";
 import type { AddHostMode } from "@/features/hosts/add-host.ts";
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
@@ -334,6 +334,8 @@ export class AppShell {
   readonly localOs: LocalOs;
   /** The tab each project showed last, keyed by host and project. */
   readonly #lastTab = new Map<string, string>();
+  /** The last `hostSessions` answer per host, returned again while the counts hold. O(H). */
+  readonly #sessionsSeen = new Map<string, HostSessions>();
   readonly vault: VaultStore;
   /** Sync with other devices, when this window has a backend for it. */
   readonly sync: SyncStore | undefined;
@@ -3252,6 +3254,70 @@ export class AppShell {
     return this.projects
       .getSnapshot()
       .projects.find((p) => p.id === project.id && p.host === project.host);
+  }
+
+  /**
+   * What the open panes of saved host `hostId` observe of its connection:
+   * how many run, how many are opening, whether one lost its connection
+   * and whether one failed to connect. The same counts return the same object, so a view can read
+   * it as a store snapshot. O(T) for T terminals.
+   */
+  hostSessions(hostId: string): HostSessions {
+    let live = 0;
+    let opening = 0;
+    let lost = false;
+    let failed = false;
+    this.workspace.forEachTerminal((terminal) => {
+      if (savedHostId(terminal.spec) !== hostId) return;
+      const status = terminal.getStatus();
+      if (status.kind === "running") live += 1;
+      else if (status.kind === "starting") opening += 1;
+      else if (
+        status.kind === "cached" ||
+        (status.kind === "exited" && status.lost) ||
+        (status.kind === "failed" && status.afterLoss)
+      ) {
+        lost = true;
+      } else if (status.kind === "failed") {
+        failed = true;
+      }
+    });
+    const seen = this.#sessionsSeen.get(hostId);
+    if (
+      seen?.live === live &&
+      seen.opening === opening &&
+      seen.lost === lost &&
+      seen.failed === failed
+    ) {
+      return seen;
+    }
+    const next = { live, opening, lost, failed };
+    this.#sessionsSeen.set(hostId, next);
+    return next;
+  }
+
+  /**
+   * Calls `listener` when a pane of `hostId` changes status or the panes
+   * change. The panes watched follow the workspace. O(T) per workspace change.
+   */
+  watchHostSessions(hostId: string, listener: () => void): () => void {
+    let panes: (() => void)[] = [];
+    const watchPanes = () => {
+      for (const stop of panes) stop();
+      panes = [];
+      this.workspace.forEachTerminal((terminal) => {
+        if (savedHostId(terminal.spec) === hostId) panes.push(terminal.subscribe(listener));
+      });
+    };
+    watchPanes();
+    const stopWorkspace = this.workspace.subscribe(() => {
+      watchPanes();
+      listener();
+    });
+    return () => {
+      stopWorkspace();
+      for (const stop of panes) stop();
+    };
   }
 
   /** A live pane outweighs a failed one; an ordinary exit gives no connection evidence. */

@@ -240,13 +240,50 @@ describe("hostAxes", () => {
 
   it("states that Telnet and Mosh hosts have no host link", () => {
     expect(hostAxes({ protocol: "telnet", link: undefined, nowMs })).toEqual({
-      connection: "Connects when a terminal opens",
+      connection: "No open session. Connects when a terminal opens",
       runtime: "Not read for Telnet hosts",
       freshness: "Not read yet",
     });
     expect(hostAxes({ protocol: "mosh", link: undefined, nowMs }).runtime).toBe(
       "Not read for Mosh hosts",
     );
+  });
+
+  it("reads a Telnet or Mosh host's connection from its open panes", () => {
+    const axes = (protocol: string, live: number, opening: number, lost: boolean, failed = false) =>
+      hostAxes({ protocol, link: undefined, sessions: { live, opening, lost, failed }, nowMs });
+    expect(axes("telnet", 1, 0, false)).toEqual({
+      connection: "Connected with 1 session",
+      runtime: "Not read for Telnet hosts",
+      freshness: "Live, from open terminals",
+    });
+    // A live pane outweighs one that lost its connection.
+    expect(axes("telnet", 2, 0, true).connection).toBe("Connected with 2 sessions");
+    expect(axes("telnet", 0, 1, false).connection).toBe("Connecting");
+    expect(axes("telnet", 0, 0, true)).toEqual({
+      connection: "Disconnected: the connection was lost",
+      runtime: "Not read for Telnet hosts",
+      freshness: "Live, from open terminals",
+    });
+    expect(axes("telnet", 0, 0, false).connection).toBe(
+      "No open session. Connects when a terminal opens",
+    );
+    expect(axes("telnet", 0, 0, false, true).connection).toBe(
+      "Not connected: the last attempt failed",
+    );
+    expect(axes("mosh", 1, 0, false).connection).toBe(
+      "Mosh client running with 1 session. Remote health unknown",
+    );
+    expect(axes("mosh", 0, 0, true).connection).toBe("Disconnected: the connection was lost");
+    // SSH reads its link, never its panes.
+    expect(
+      hostAxes({
+        protocol: "ssh",
+        link: { kind: "idle" },
+        sessions: { live: 1, opening: 0, lost: false, failed: false },
+        nowMs,
+      }).connection,
+    ).toBe("Not connected");
   });
 
   it("dates a time from another day", () => {
