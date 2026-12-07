@@ -255,16 +255,13 @@ export class CommandGuard {
   get uncheckedLine(): boolean {
     if (!this.#uncheckedLine) return false;
     const current = this.#host.promptMarker?.();
-    if (
+    // Recheck the evidence at delivery as well as before opening confirmation.
+    return !(
       this.#uncheckedLine.submitted &&
       current &&
       current !== this.#uncheckedLine.prompt &&
       this.#host.emptyPrompt?.()
-    ) {
-      this.#uncheckedLine = undefined;
-      return false;
-    }
-    return true;
+    );
   }
 
   #noteUnchecked(data: string): void {

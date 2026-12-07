@@ -86,3 +86,52 @@ export class ShellMarks {
     this.#input = undefined;
   }
 }
+
+/** Prompt evidence for explicit snippet runs. OSC 633 also distinguishes a
+ * completed command and a new primary prompt from continuation and redraw. */
+export class SnippetPromptMarks extends ShellMarks {
+  #phase: "idle" | "running" | "ended" | "prompt" = "idle";
+  #revision = 0;
+
+  get revision(): number {
+    return this.#revision;
+  }
+
+  override submitted(): void {
+    super.submitted();
+    this.#phase = "idle";
+  }
+
+  override handle(data: string): void {
+    if (!/^[ABCD](?:;|$)/u.test(data)) return;
+    this.#revision += 1;
+    // Fragments of two protocols must never complete one another's prompt.
+    if (this.#phase !== "idle") this.submitted();
+    super.handle(data);
+  }
+
+  handle633(data: string): void {
+    if (!/^(?:[ABCFG]|D(?:;-?\d+)?)$/u.test(data)) return;
+    this.#revision += 1;
+    if (data === "C") {
+      this.submitted();
+      this.#phase = "running";
+    } else if (data === "D" || /^D;-?\d+$/u.test(data)) {
+      const completed = this.#phase === "running";
+      this.submitted();
+      if (completed) this.#phase = "ended";
+    } else if (data === "A") {
+      const completed = this.#phase === "ended";
+      this.submitted();
+      if (completed) {
+        this.#phase = "prompt";
+        super.handle("A");
+      }
+    } else if (data === "B" && this.#phase === "prompt") {
+      this.#phase = "idle";
+      super.handle("B");
+    } else if (data === "B" || data === "F" || data === "G") {
+      this.submitted();
+    }
+  }
+}
