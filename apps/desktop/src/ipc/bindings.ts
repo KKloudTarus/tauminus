@@ -1947,6 +1947,7 @@ export type HitView = {
 
 export type HookEntryView = {
 	id: string,
+	confirmed: boolean,
 	agent: string,
 	file: string,
 	line: string,

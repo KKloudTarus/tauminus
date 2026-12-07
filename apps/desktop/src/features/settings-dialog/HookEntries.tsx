@@ -13,7 +13,7 @@ export function HookEntries({
   host: string | null;
   label: string;
 }) {
-  const [rows, setRows] = useState<Awaited<ReturnType<AgentsClient["hookEntries"]>>>(
+  const [rows, setRows] = useState<Awaited<ReturnType<AgentsClient["hookEntries"]>> | undefined>(
     agents ? undefined : [],
   );
   const [error, setError] = useState("");
@@ -63,7 +63,11 @@ export function HookEntries({
             <li key={r.id}>
               <strong>{r.agent}</strong> <code>{r.file}</code>
               <pre>{r.line}</pre>
-              {asking === r.id ? (
+              {!r.confirmed ? (
+                <p>
+                  Ownership is unconfirmed. Check this file on {label} before changing the entry.
+                </p>
+              ) : asking === r.id ? (
                 <fieldset aria-label="Confirm hook removal">
                   <legend>Remove this entry from {label}?</legend>
                   <button type="button" disabled={busy} onClick={() => setAsking(undefined)}>

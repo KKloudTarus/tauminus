@@ -118,6 +118,8 @@ pub enum EntryError {
     Ambiguous,
     #[error("the recorded hook entry was not found on this host")]
     Unknown,
+    #[error("ownership is unconfirmed; inspect this entry on its host")]
+    Unconfirmed,
     #[error("the saved host now points to a different login")]
     Replaced,
     #[error("open a connection to the recorded host first")]
@@ -186,7 +188,10 @@ impl ConfigEntries {
             self.registry
                 .reserve(host, entry, consent.at_ms, lease.binding.as_deref())?;
         match Self::run(lease.exec.as_ref(), host, ADD, entry).await {
-            Err(EntryError::Failed(Some(3))) => return Err(EntryError::AlreadyPresent),
+            Err(EntryError::Failed(Some(3))) => {
+                pending.discard()?;
+                return Err(EntryError::AlreadyPresent);
+            }
             result => result?,
         }
         pending.commit()?;

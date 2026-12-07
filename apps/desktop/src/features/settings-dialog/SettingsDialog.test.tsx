@@ -533,11 +533,15 @@ it("reads the host agent inventory and rescans only when requested", async () =>
 
 it("requires a separate confirmation to remove the selected host's recorded hook", async () => {
   const agents = new FakeAgents();
-  const list = vi
-    .spyOn(agents, "hookEntries")
-    .mockResolvedValue([
-      { id: "receipt-1", agent: "Gemini CLI", file: "/fixture/hooks", line: "on_status = test" },
-    ]);
+  const list = vi.spyOn(agents, "hookEntries").mockResolvedValue([
+    {
+      id: "receipt-1",
+      confirmed: true,
+      agent: "Gemini CLI",
+      file: "/fixture/hooks",
+      line: "on_status = test",
+    },
+  ]);
   const remove = vi.spyOn(agents, "removeHook").mockResolvedValue();
   const screen = await render(
     <SettingsDialog
@@ -561,4 +565,33 @@ it("requires a separate confirmation to remove the selected host's recorded hook
   await expect
     .element(region.getByText("No entries added. The supported agents use per-run settings."))
     .toBeVisible();
+});
+
+it("shows the file to inspect when a hook write was never acknowledged", async () => {
+  const agents = new FakeAgents();
+  vi.spyOn(agents, "hookEntries").mockResolvedValue([
+    {
+      id: "uncertain",
+      confirmed: false,
+      agent: "Gemini CLI",
+      file: "/fixture/hooks",
+      line: "pending hook",
+    },
+  ]);
+  const screen = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      group="agents"
+      host="h1"
+      onClose={() => {}}
+      agents={async () => agents}
+    />,
+  );
+  const region = screen.getByRole("region", { name: "Hook entries" });
+  await expect.element(region.getByText("pending hook")).toBeVisible();
+  await expect.element(region.getByText(/Ownership is unconfirmed/)).toBeVisible();
+  await expect
+    .element(region.getByRole("button", { name: "Remove", exact: true }))
+    .not.toBeInTheDocument();
 });

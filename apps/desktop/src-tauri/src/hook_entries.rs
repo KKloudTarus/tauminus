@@ -22,6 +22,7 @@ impl Hooks {
 #[derive(Serialize, Type)]
 pub(crate) struct HookEntryView {
     id: String,
+    confirmed: bool,
     agent: String,
     file: String,
     line: String,
@@ -31,6 +32,7 @@ impl From<Receipt> for HookEntryView {
         let entry = row.added.entry;
         Self {
             id: row.id,
+            confirmed: row.confirmed,
             agent: entry.cli.name().into(),
             file: entry.file,
             line: entry.line,
