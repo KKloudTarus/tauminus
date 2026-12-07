@@ -701,7 +701,11 @@ it.each([
     expect(writes).toEqual(["pwd\r", "hostname\r"]);
     // A nested shell can finish its own commands. Its later primary prompt
     // cannot identify the shell against which the user confirmed this run.
-    await show(osc633("C") + startupMark + "\r\n" + osc633("A") + "$ " + osc633("B"));
+    await show(osc633("C"));
+    // A foreground program can ask for input before the next shell starts.
+    pane!.type("yes");
+    pane!.type("\r");
+    await show(startupMark + "\r\n" + osc633("A") + "$ " + osc633("B"));
     await run("date");
     await show(primary);
     await run("date");

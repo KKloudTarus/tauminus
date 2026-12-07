@@ -110,6 +110,13 @@ export class SnippetPromptMarks extends ShellMarks {
     this.#phase = "idle";
   }
 
+  /** Input changes the editable line, even while a foreground command takes it.
+   * A key or Enter cannot establish that the foreground command has exited. */
+  localInput(): void {
+    if (this.#phase === "running") super.submitted();
+    else this.submitted();
+  }
+
   override handle(data: string): void {
     if (!/^[ABCD](?:;|$)/u.test(data)) return;
     this.#revision += 1;
