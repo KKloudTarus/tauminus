@@ -37,6 +37,8 @@ const stall = () => {
 it.each(["start", "end"])(
   "counts a stalled frame at the %s of a measured scenario",
   async (boundary) => {
+    let polls = 0;
+    let completedAt = 0;
     const result = await scenario(
       "frame boundary fixture",
       undefined,
@@ -45,12 +47,16 @@ it.each(["start", "end"])(
         if (boundary === "start") stall();
       },
       () => {
+        polls += 1;
+        if (polls < 4) return false;
         if (boundary === "end") stall();
+        completedAt = performance.timeOrigin + performance.now();
         return true;
       },
       2000,
     );
     expect(result.completed).toBe(true);
+    expect(result.endedAt).toBeGreaterThanOrEqual(completedAt);
     expect(result.maxGapMs).toBeGreaterThan(140);
     expect(result.droppedShare).toBeGreaterThan(0.05);
   },

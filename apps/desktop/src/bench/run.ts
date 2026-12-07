@@ -127,15 +127,17 @@ export async function scenario(
   timeoutMs: number,
 ): Promise<ScenarioResult> {
   const counter = new FrameCounter();
-  let running = true;
-  const frame = (at: number) => {
-    if (!running) return;
-    counter.tick(at);
-    requestAnimationFrame(frame);
-  };
+  let workFinished = Number.POSITIVE_INFINITY;
   const firstFrame = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
   counter.tick(firstFrame);
-  requestAnimationFrame(frame);
+  const finalFrame = new Promise<number>((resolve) => {
+    const frame = (at: number) => {
+      counter.tick(at);
+      if (at >= workFinished) resolve(at);
+      else requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  });
   const startedAt = performance.timeOrigin + firstFrame;
   start();
   const latencies: number[] = [];
@@ -160,9 +162,9 @@ export async function scenario(
     // oxlint-disable-next-line no-await-in-loop -- paces the probes
     await sleep(250);
   }
-  running = false;
-  const lastFrame = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
-  counter.tick(lastFrame);
+  // A frame already queued before completion can carry an earlier timestamp.
+  workFinished = performance.now();
+  const lastFrame = await finalFrame;
   return {
     name,
     startedAt,
