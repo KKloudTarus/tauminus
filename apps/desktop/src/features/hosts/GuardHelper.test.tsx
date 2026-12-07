@@ -12,6 +12,7 @@ import {
   FakeGuard,
   NOEXEC_REASON,
   OS_LOOKUP,
+  PUBLISH_UNSUPPORTED_REASON,
   SHA256,
   UNCHECKED_REASON,
   VERSION,
@@ -19,7 +20,7 @@ import {
 } from "@/ipc/fake-guard.ts";
 import type { GuardHelperStatusView } from "@/ipc/index.ts";
 
-import { GuardHelperSection, helperAction, helperSize } from "./GuardHelper.tsx";
+import { GuardHelperSection, ManualStep, helperAction, helperSize } from "./GuardHelper.tsx";
 
 const HOST = "web-id";
 const PATH = `/home/dev/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
@@ -84,14 +85,14 @@ describe("GuardHelperSection", () => {
     }
     const texts = items.elements().map((item) => item.textContent ?? "");
     const partial = `${PATH}.partial-<16 random hex>`;
-    // The SSH exec lines: the conditional removal of an earlier partial and of
-    // a file an earlier install moved aside, the adapter's system lookup, the
-    // run of the partial before the link and the run of the published file
-    // after it.
+    // The SSH exec lines: the conditional removal of an earlier partial, the
+    // adapter's system lookup, the run of the partial before the link and the
+    // run of the published file after it. Only one removal is listed, and no
+    // step renames onto the helper's path.
     const rm = texts.findIndex((text) => text.startsWith("SSH exec rm -f -- "));
     expect(texts[rm]).toContain("an earlier install left");
-    expect(texts[rm + 1]).toMatch(/^SSH exec rm -f -- \S+\.failed-<seconds>-<16 hex>/);
-    expect(texts[rm + 1]).toContain("an earlier install moved aside");
+    expect(texts.filter((text) => text.startsWith("SSH exec rm "))).toHaveLength(1);
+    expect(texts.some((text) => text.includes("rename"))).toBe(false);
     const lookup = texts.indexOf(`SSH exec ${OS_LOOKUP}`);
     const create = texts.findIndex((text) => text.startsWith("SFTP create "));
     const first = texts.indexOf(`SSH exec ${partial} version`);
@@ -102,7 +103,7 @@ describe("GuardHelperSection", () => {
     expect(texts[link + 1]?.startsWith(`SFTP remove ${partial}right after the link`)).toBe(true);
     const last = texts.indexOf(`SSH exec ${PATH} version`);
     expect([rm, lookup, create, first, link, last].every((at) => at >= 0)).toBe(true);
-    expect(rm + 1 < lookup && lookup < create && create < first).toBe(true);
+    expect(rm < lookup && lookup < create && create < first).toBe(true);
     expect(first < link && link < last).toBe(true);
     // The read-only lookups are listed apart, and said to be a summary.
     await expect.element(dialog).toMatchTextContent("These lookups change nothing");
@@ -146,15 +147,65 @@ describe("GuardHelperSection", () => {
     await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
   });
 
-  it("offers the install again for a helper that fails its check", async () => {
+  it("shows the manual step and no install for a file that fails its check", async () => {
     const guard = new FakeGuard();
     guard.setHost(HOST, { checkFailed: true });
     const { view, part } = await section(guard);
     await expect.element(part).toMatchTextContent(CHECK_FAILED_REASON);
-    await part.getByRole("button", { name: "Install helper again" }).click();
+    const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual).toMatchTextContent(PATH);
+    await expect.element(manual.getByLabelText("Command")).toHaveTextContent(`rm '${PATH}'`);
+    await expect.element(manual).toMatchTextContent("Stop the agents on this host first");
+    // No action installs, replaces or repairs: Check again and Copy only.
+    const names = part
+      .getByRole("button")
+      .elements()
+      .map((button) => button.textContent);
+    expect(names).toEqual(["Copy", "Check again"]);
+    expect(guard.consents).toEqual([]);
+    // The user removed the file; Check again offers the ordinary install.
+    guard.setHost(HOST, { checkFailed: false });
+    await part.getByRole("button", { name: "Check again" }).click();
+    await part.getByRole("button", { name: "Install helper" }).click();
     const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
     await dialog.getByRole("button", { name: "Install helper" }).click();
     await expect.element(dialog).toMatchTextContent(`Guard helper ${VERSION} is installed.`);
+  });
+
+  it("refuses an install confirmed before a failed file arrived and shows the manual step", async () => {
+    const guard = new FakeGuard();
+    const { view, part } = await section(guard);
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
+    guard.setHost(HOST, { checkFailed: true });
+    await dialog.getByRole("button", { name: "Install helper" }).click();
+    await expect.element(dialog.getByRole("alert")).toMatchTextContent("left as it is");
+    const manual = dialog.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual.getByLabelText("Command")).toHaveTextContent(`rm '${PATH}'`);
+    expect(
+      dialog.getByRole("button", { name: /Install|Replace|Repair|Review/ }).elements(),
+    ).toEqual([]);
+    await expect.element(dialog.getByRole("button", { name: "Check again" })).toBeInTheDocument();
+    expect(guard.consents).toEqual([]);
+    expect(guard.written).toEqual([]);
+  });
+
+  it("names the missing hardlink extension and offers no install after Check again", async () => {
+    const guard = new FakeGuard();
+    const { view, part } = await section(guard);
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
+    // The session changed after the offer: the server no longer links.
+    guard.setHost(HOST, { hardlink: false });
+    await dialog.getByRole("button", { name: "Install helper" }).click();
+    const alert = dialog.getByRole("alert");
+    await expect.element(alert).toMatchTextContent("hardlink@openssh.com");
+    await expect.element(alert).toMatchTextContent("OpenSSH 5.7");
+    await expect.element(alert).toMatchTextContent("The partial file was removed.");
+    expect(guard.written).toEqual([]);
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect.element(part).toMatchTextContent(PUBLISH_UNSUPPORTED_REASON);
+    expect(part.getByRole("button").elements()).toHaveLength(0);
   });
 
   it("gives only the reason on a Windows host", async () => {
@@ -225,6 +276,32 @@ describe("GuardHelperSection", () => {
 /** The label of the action `state` offers, or null. */
 const label = (state: GuardHelperStatusView["helper"]) => helperAction(state)?.label ?? null;
 
+describe("ManualStep", () => {
+  const step = { path: PATH, command: `rm '${PATH}'` };
+
+  it("copies the exact command and says so", async () => {
+    const copied: string[] = [];
+    const write = (text: string) => {
+      copied.push(text);
+      return Promise.resolve();
+    };
+    const view = await render(<ManualStep step={step} write={write} />);
+    await view.getByRole("button", { name: "Copy" }).click();
+    await expect.element(view.getByRole("status")).toHaveTextContent("Copied.");
+    expect(copied).toEqual([`rm '${PATH}'`]);
+  });
+
+  it("says when the copy failed, so the command can be selected by hand", async () => {
+    const view = await render(
+      <ManualStep step={step} write={() => Promise.reject(new Error("denied"))} />,
+    );
+    await view.getByRole("button", { name: "Copy" }).click();
+    await expect
+      .element(view.getByRole("status"))
+      .toHaveTextContent("Copy failed. Select the command and copy it.");
+  });
+});
+
 describe("helperAction", () => {
   const offer = {
     version: VERSION,
@@ -248,12 +325,25 @@ describe("helperAction", () => {
     reason: code,
     action,
     offer: withOffer ? offer : null,
+    remove: null,
   });
 
   it("follows the backend's action for every status, never the offer alone", () => {
     expect(label(unavailable("not-installed", "install"))).toBe("Install helper");
     expect(label(unavailable("too-old", "update"))).toBe("Update helper");
-    expect(label(unavailable("check-failed", "install"))).toBe("Install helper again");
+    // A file at the path that fails its check is never replaced: the user
+    // removes it by hand and checks again.
+    expect(
+      label({
+        state: "unavailable",
+        code: "check-failed",
+        reason: "check-failed",
+        action: null,
+        offer: null,
+        remove: { path: PATH, command: `rm '${PATH}'` },
+      }),
+    ).toBe("Check again");
+    expect(label(unavailable("publish-unsupported", null, false))).toBeNull();
     expect(label(unavailable("no-exec", null))).toBeNull();
     expect(label(unavailable("windows-host", null, false))).toBeNull();
     expect(label(unavailable("unsafe-folder", null, false))).toBeNull();

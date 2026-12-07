@@ -15,6 +15,7 @@ import {
   type HostActionView,
   type InstallOfferView,
   type InstallRequestView,
+  type RemoveStepView,
 } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
@@ -28,6 +29,7 @@ export type {
   HostActionView,
   InstallOfferView,
   InstallRequestView,
+  RemoveStepView,
 };
 
 /**

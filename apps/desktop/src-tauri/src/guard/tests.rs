@@ -17,12 +17,14 @@ fn a_windows_host_says_agents_are_unavailable_and_offers_no_action() {
     let view = helper_view(HelperStatus::Unavailable {
         why: Unavailable::WindowsHost,
         offer: None,
+        remove: None,
     });
     let HelperStateView::Unavailable {
         code,
         reason,
         action,
         offer,
+        remove,
     } = view
     else {
         panic!("not unavailable");
@@ -31,6 +33,72 @@ fn a_windows_host_says_agents_are_unavailable_and_offers_no_action() {
     assert!(reason.contains("unavailable") && reason.contains("no Windows build"));
     assert_eq!(action, None);
     assert_eq!(offer, None);
+    assert_eq!(remove, None);
+}
+
+#[test]
+fn a_failed_file_at_the_helper_path_carries_the_manual_step_and_no_action() {
+    let path = "/home/a/.local/share/tauminus/guard/1.2.3/tauminus-guard";
+    let HelperStateView::Unavailable {
+        code,
+        reason,
+        action,
+        offer,
+        remove,
+    } = helper_view(HelperStatus::Unavailable {
+        why: Unavailable::CheckFailed,
+        offer: None,
+        remove: Some(path.into()),
+    })
+    else {
+        panic!("not unavailable");
+    };
+    assert_eq!(code, "check-failed");
+    assert!(reason.contains("Remove it by hand"), "{reason}");
+    assert_eq!((action, offer), (None, None));
+    assert_eq!(
+        remove,
+        Some(RemoveStepView {
+            path: path.into(),
+            command: format!("rm '{path}'"),
+        })
+    );
+}
+
+#[test]
+fn a_server_without_hardlink_names_the_extension_and_offers_nothing() {
+    let HelperStateView::Unavailable {
+        code,
+        reason,
+        action,
+        offer,
+        remove,
+    } = helper_view(HelperStatus::Unavailable {
+        why: Unavailable::PublishUnsupported {
+            extension: tauminus_app::guard_broker::HARDLINK,
+        },
+        offer: None,
+        remove: None,
+    })
+    else {
+        panic!("not unavailable");
+    };
+    assert_eq!(code, "publish-unsupported");
+    assert!(
+        reason.contains("hardlink@openssh.com") && reason.contains("OpenSSH 5.7"),
+        "{reason}"
+    );
+    assert_eq!((action, offer, remove), (None, None, None));
+    let ended = install_view(&InstallOutcome::PublishUnsupported {
+        extension: tauminus_app::guard_broker::HARDLINK,
+    });
+    assert_eq!(ended.kind, "publishUnsupported");
+    assert!(!ended.installed);
+    assert!(
+        ended.message.contains("hardlink@openssh.com") && ended.message.contains("removed"),
+        "{}",
+        ended.message
+    );
 }
 
 #[test]
@@ -66,11 +134,7 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
             "too-old",
             Some(GuardActionView::Update),
         ),
-        (
-            Unavailable::CheckFailed,
-            "check-failed",
-            Some(GuardActionView::Install),
-        ),
+        (Unavailable::CheckFailed, "check-failed", None),
         (Unavailable::NoExec, "no-exec", None),
         (Unavailable::Unchecked, "unchecked", None),
     ] {
@@ -79,15 +143,18 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
             action: got_action,
             offer: got_offer,
             reason,
+            remove,
         } = helper_view(HelperStatus::Unavailable {
             why,
             offer: Some(Box::new(offer.clone())),
+            remove: None,
         })
         else {
             panic!();
         };
         assert_eq!((got.as_str(), got_action), (code, action));
         assert!(!reason.is_empty(), "a reason");
+        assert_eq!(remove, None);
         let got_offer = got_offer.unwrap();
         assert_eq!(got_offer.size, 2048);
         assert_eq!(got_offer.digest, "cd".repeat(32));
@@ -156,26 +223,6 @@ fn an_install_result_has_a_fixed_kind_and_a_message() {
     });
     assert!(done.installed);
     assert_eq!(done.kind, "installed");
-    // A file moved aside from the helper's path that remains is named, and
-    // the helper is in place only when the install under it was.
-    let aside = "/h/tauminus-guard.failed-1700000000-0123456789abcdef";
-    let kept = install_view(&InstallOutcome::Aside {
-        path: aside.into(),
-        cause: Box::new(InstallOutcome::Corrupted),
-    });
-    assert_eq!(kept.kind, "aside");
-    assert!(!kept.installed);
-    assert!(kept.message.contains(aside), "{}", kept.message);
-    let cleared = install_view(&InstallOutcome::Aside {
-        path: aside.into(),
-        cause: Box::new(InstallOutcome::Installed {
-            path: "/x".into(),
-            version: "1.2.3".into(),
-            recorded: true,
-        }),
-    });
-    assert!(cleared.installed);
-    assert_eq!(cleared.kind, "aside");
 }
 
 #[test]

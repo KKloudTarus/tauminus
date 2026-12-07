@@ -54,3 +54,30 @@
   display: block;
   color: var(--tm-text2);
 }
+
+/* The manual step for a file that fails its check at the helper's path. */
+.tm-guard-manual {
+  margin: var(--tm-space-2) 0 0;
+  border: 1px solid var(--tm-line);
+  border-radius: var(--tm-radius);
+  padding: var(--tm-space-2);
+}
+
+.tm-guard-manual legend {
+  padding: 0 var(--tm-space-1);
+  color: var(--tm-text2);
+}
+
+.tm-guard-command {
+  display: flex;
+  align-items: center;
+  gap: var(--tm-space-2);
+  margin: var(--tm-space-2) 0;
+  border-radius: var(--tm-radius);
+  background: var(--color-terminal);
+  padding: var(--tm-space-2);
+}
+
+.tm-guard-command code {
+  flex: 1;
+}

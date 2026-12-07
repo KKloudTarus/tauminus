@@ -955,13 +955,7 @@ another way, the code's way is recorded here.
   makes the name and one matches it, from one constant, and a file with any
   other name stays (`tauminus-guard.partial-backup`, 15 or 17 digits, upper
   case, a suffix). The removal is `rm -f -- <path>` over SSH exec. A partial
-  that could not be removed is named in the result, with its path. The same
-  sweep removes files an earlier install moved aside (below), named exactly
-  `tauminus-guard.failed-`, the seconds since the epoch in decimal with no
-  leading zero, `-` and 16 lower-case hex digits, when the time in the name is
-  at least an hour ago. The name carries the time because a rename keeps the
-  modification time of the file it moves and SFTP v3 shows no change time. A
-  time ahead of now is never old.
+  that could not be removed is named in the result, with its path.
 - The helper is published with the `hardlink@openssh.com` SFTP extension, one
   `link(2)` on the server, which fails while anything is at the path. OpenSSH
   `sftp-server` runs it with no fallback (`process_extended_hardlink`, lines
@@ -971,61 +965,47 @@ another way, the code's way is recorded here.
   file that is not regular, it falls back to `stat` then `rename(2)`, which
   replaces a file that arrives in between (`process_rename`, lines 1268 to
   1325 in `V_9_6_P1`); the client cannot tell which ran. A server without the
-  `hardlink@openssh.com` extension, or a file system where `link` fails, gets
-  no install: the partial is removed and the dialog shows why. After the link
+  `hardlink@openssh.com` extension (OpenSSH before 5.7, or a server that does
+  not advertise it) gets no install. The host status says so with the code
+  `publish-unsupported` and names the extension, and no install is offered, as
+  for a `noexec` home. The status reads the extensions the SFTP session
+  advertised at each look, so a server upgraded later is seen at the next one,
+  and no mark is kept. An install whose session lost the extension after the
+  offer ends with `publishUnsupported`, names the extension, and removes its
+  partial (or names it when that fails). A file system where `link` fails
+  ends the install as failed, with the partial removed. After the link
   the install looks at both names and removes the partial's name while both
   show the same file; a name it cannot remove is logged and the sweep removes
   it once it is old. Two installs over an empty path publish at most one
   helper, and a file that arrives at any moment before the link stays, the
   same inode, whatever time either install paused.
-- A file at the helper's path is replaced only when the offer named it. The
-  offer binds the file it replaces: a regular file of the account with no group
-  or other write bit, at the path where no verified helper is, by its size,
-  modification time, owner and mode from one `lstat` (SFTP v3 carries no inode
-  number). The identity is in the offer digest and in the case of the
-  replacement steps. An offer made where nothing is at the path shows the link
-  alone. One made over a failed file shows, in order: the run of
-  `<path> version`; `posix-rename@openssh.com <path> <aside>`, where `<aside>`
-  is `tauminus-guard.failed-<seconds>-<16 random hex>` in the same folder; the
-  run of `<aside> version`; the link of the partial; the removal of the
-  partial's name; the link of `<aside>` back to `<path>`; and
-  `rm -f -- <aside>`, each with the case it runs in. Right before the move,
-  after the policy and login checks, the install looks at the file, runs
-  `<path> version` under the install's fence, and looks again; it moves the
-  file only when both looks show the bound identity and the run ended without
-  this app's version line, and only after an `lstat` finds nothing at the new
-  name. The move takes whatever is at the path when it runs, so the install
-  looks at what moved: it publishes only when that is a regular file of the
-  account with the bound identity whose `<aside> version` run fails again.
-  Anything else goes back with a link, which keeps its inode, and the install
-  stops with a new review. A link back that finds a file at the path leaves
-  that file and the moved one where they are, and the result names the moved
-  file's path. The moved-aside name is removed once the helper is linked, or
-  once another install's helper is found at the path, or once what moved is
-  back; it is a second name, and the file another name holds stays. A failed
-  link of the partial puts the moved file back the same way. A file that
-  passes its check, a file where the offer saw none, a removed file, or a run
-  that could not reach the host ends the install with the file as it was. An
-  offer confirmed after the file changed fails its digest before anything is
-  written.
-- What this leaves. A broker whose helper is moved aside, between the move and
-  the link back, sees a changed file at its heartbeat if one falls in that
-  window, and ends with `helper-changed`; it fails closed and the next call
-  starts a new one. An install paused for over an hour can have its
-  moved-aside file removed by another install's sweep; the file at the path is
-  never touched by that, and the paused install's link back then fails and
-  names the path. A policy or login change found before the move or the link
-  stops the install; putting the moved file back and removing the moved-aside
-  name are not refused for one, since they undo the install's own change. A
-  policy saved while a step runs, which the fence withholds, stops the install,
-  and the result names the moved file's path when one remains.
+- Nothing at the helper's path is ever moved, replaced or removed by the app.
+  An earlier draft of this amendment moved a failed file aside and linked the
+  new helper in its place. A broker running the file at the path, started by
+  another desktop between that install's last check and its move, saw the path
+  empty at its heartbeat and ended with `helper-changed`, dropping its held
+  calls; SFTP has no lock that serializes two desktops on one path through a
+  pause. So the install refuses instead. When a file at the path fails its
+  check, the status says so (`check-failed`), offers no install, and carries
+  the manual step: the path, and the command `rm '<path>'` to run on the host
+  once the agents on it are stopped. The dialog shows both, with a Copy
+  button, and the only action is Check again. Once the path is empty, the
+  install is the create above. An install looks at the path with `lstat` when
+  it starts, before the digest compare, the consent record or any write, and
+  ends with nothing changed when anything is there. A file that arrives after
+  that look is left by the link, which the server refuses while anything is at
+  the path. The one exception is the account's own private file on a home an
+  earlier install found `noexec`: the status says `no-exec` and shows no
+  manual step, since removing the file cures nothing.
+- **Update helper** is always a create. A newer helper goes into its own
+  version folder, `~/.local/share/tauminus/guard/<version>/`, and the older
+  version's folder is never written, so no update replaces a file in place.
 - The install is SFTP requests and SSH exec commands, and the step list says
   which is which. It replaces the base text above ("SFTP steps and no shell
   argv"). The backend builds the list from the constants and paths the
   installer runs: each step has its transport, its action with the path, and
   the case it runs in when it does not always run. SSH exec carries the sweep's
-  `rm` and the removal of the moved-aside name, the `version` run of the
-  partial, of a moved file and of the published file, and the
+  `rm`, the `version` run of the partial and of the published file, and the
   SFTP adapter's `uname -s` lookup before its first new file. On a macOS host,
   or for a mode with group or other bits, the adapter also runs a `python3`
   ACL check of the folder and of the new file over SSH exec. The offer also

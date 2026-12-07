@@ -297,7 +297,7 @@ async fn an_older_helper_is_never_replaced_by_a_background_connection() {
     // helper the broker would expect.
     for _ in 0..3 {
         let status = rig.installer.status(&host()).await;
-        let HelperStatus::Unavailable { why, offer } = status else {
+        let HelperStatus::Unavailable { why, offer, .. } = status else {
             panic!("installed");
         };
         assert_eq!(
@@ -346,51 +346,6 @@ async fn an_older_helper_is_never_replaced_by_a_background_connection() {
 }
 
 #[tokio::test]
-async fn only_the_users_install_replaces_a_file_of_the_same_version() {
-    let rig = rig();
-    trusted_dirs(&rig);
-    rig.fs.set(
-        &helper_dir(),
-        Node::Dir {
-            mode: 0o700,
-            uid: UID,
-        },
-    );
-    rig.fs.set(
-        &helper_path(),
-        Node::File {
-            bytes: b"damaged".to_vec(),
-            mode: 0o700,
-            uid: UID,
-        },
-    );
-    // Not usable: the status says so and offers the install, and reading it
-    // writes nothing.
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
-        panic!("installed");
-    };
-    assert_eq!(why, Unavailable::CheckFailed);
-    let asked = request(&offer.unwrap());
-    assert!(rig.fs.writes().is_empty(), "expected nothing");
-    assert_eq!(
-        rig.installer
-            .install(asked.clone(), Origin::Background)
-            .await,
-        InstallOutcome::Rejected(Rejected::NotAsked)
-    );
-    assert!(matches!(
-        rig.fs.node(&helper_path()),
-        Some(Node::File { ref bytes, .. }) if bytes == b"damaged"
-    ));
-    assert!(rig.installer.install(asked, Origin::User).await.installed());
-    let Some(Node::File { bytes, .. }) = rig.fs.node(&helper_path()) else {
-        panic!();
-    };
-    assert_eq!(bytes, rig.bytes);
-    assert!(rig.fs.writes().iter().any(|w| w.starts_with("move ")));
-}
-
-#[tokio::test]
 async fn a_target_that_is_a_link_or_another_accounts_is_never_replaced() {
     for node in [
         Node::Link,
@@ -419,11 +374,23 @@ async fn a_target_that_is_a_link_or_another_accounts_is_never_replaced() {
             },
         );
         rig.fs.set(&helper_path(), node);
-        let outcome = install(&rig).await;
-        assert_eq!(outcome, InstallOutcome::Unsafe);
-        assert!(rig.fs.partials().is_empty(), "expected nothing");
-        assert!(!rig.fs.writes().iter().any(|w| w.starts_with("move ")));
-        assert!(!rig.fs.writes().iter().any(|w| w.starts_with("link ")));
+        // Status names the manual step and offers no install.
+        let HelperStatus::Unavailable {
+            why,
+            offer: shown,
+            remove,
+        } = rig.installer.status(&host()).await
+        else {
+            panic!("installed");
+        };
+        assert_eq!(why, Unavailable::CheckFailed);
+        assert!(shown.is_none() && remove == Some(helper_path()));
+        // An install asked with a clean host's digest is refused before any
+        // write.
+        let asked = request(&offer(&self::rig()).await);
+        let outcome = rig.installer.install(asked, Origin::User).await;
+        assert_eq!(outcome, InstallOutcome::Rejected(Rejected::TargetChanged));
+        assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
     }
 }
 
@@ -516,7 +483,7 @@ async fn a_publish_that_fails_leaves_no_partial_and_the_old_file() {
     rig.fs.state().faults.insert(Fault::Publish);
     assert_eq!(
         install(&rig).await,
-        InstallOutcome::Failed(FailedAt::Rename)
+        InstallOutcome::Failed(FailedAt::Publish)
     );
     assert!(rig.fs.partials().is_empty(), "expected nothing");
     assert!(rig.fs.node(&helper_path()).is_none());
@@ -526,7 +493,7 @@ async fn a_publish_that_fails_leaves_no_partial_and_the_old_file() {
 async fn on_a_windows_host_the_launcher_says_agents_are_unavailable_and_why() {
     let rig = rig();
     *rig.hosts.family.lock().unwrap() = OsFamily::Windows;
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
         panic!("installed");
     };
     assert_eq!(why, Unavailable::WindowsHost);
@@ -561,7 +528,8 @@ async fn systems_and_paths_the_helper_cannot_serve_say_why() {
         rig.installer.status(&host()).await,
         HelperStatus::Unavailable {
             why: Unavailable::UnsupportedTarget,
-            offer: None
+            offer: None,
+            remove: None,
         }
     ));
     // Linux on another architecture: supported system, no bundled helper.
@@ -570,7 +538,8 @@ async fn systems_and_paths_the_helper_cannot_serve_say_why() {
         rig.installer.status(&host()).await,
         HelperStatus::Unavailable {
             why: Unavailable::NoBundledHelper,
-            offer: None
+            offer: None,
+            remove: None,
         }
     ));
     // A bundled helper of another version is not this app's.
@@ -649,10 +618,6 @@ async fn one_install_runs_per_host() {
     assert!(rig.fs.writes().is_empty(), "expected nothing");
     gate.notify_one();
     assert!(first.await.unwrap().installed());
-    // The host is free again.
-    *rig.records.gate.lock().unwrap() = None;
-    let again = request(&offer(&rig).await.clone());
-    let _ = again;
     assert_eq!(rig.records.begun.lock().unwrap().len(), 1);
 }
 
@@ -967,9 +932,9 @@ type Setup = fn(&Rig);
 
 /// The ways an install ends once the partial is on the host: a name, the
 /// fault, and the outcome the install ends with when the partial is removed.
-fn ends_after_the_upload() -> [(&'static str, Setup, InstallOutcome); 9] {
-    // The first look at the target is before the digest is compared; the
-    // second is the inspect step's; the third is the publish's.
+fn ends_after_the_upload() -> [(&'static str, Setup, InstallOutcome); 7] {
+    // The first look at the target is when the install starts; the second is
+    // the publish's, the last one before the link.
     let bump: Setup = |rig| {
         let guard = Arc::clone(&rig.guard);
         rig.fs.on_nth_lstat(
@@ -978,21 +943,12 @@ fn ends_after_the_upload() -> [(&'static str, Setup, InstallOutcome); 9] {
             Box::new(move || guard.0.lock().unwrap().revision += 1),
         );
     };
+    // While the partial runs: the publish's confirmation sees it.
     let retarget: Setup = |rig| {
         let bindings = Arc::clone(&rig.bindings);
-        rig.fs.on_nth_lstat(
-            &helper_path(),
-            2,
-            Box::new(move || *bindings.0.lock().unwrap() = "login-b".to_owned()),
-        );
-    };
-    let bump_at_publish: Setup = |rig| {
-        let guard = Arc::clone(&rig.guard);
-        rig.fs.on_nth_lstat(
-            &helper_path(),
-            3,
-            Box::new(move || guard.0.lock().unwrap().revision += 1),
-        );
+        *rig.commands.on_partial_run.lock().unwrap() = Some(Box::new(move || {
+            *bindings.0.lock().unwrap() = "login-b".to_owned();
+        }));
     };
     [
         (
@@ -1034,15 +990,7 @@ fn ends_after_the_upload() -> [(&'static str, Setup, InstallOutcome); 9] {
             InstallOutcome::NoExec,
         ),
         (
-            "the link drops while the target is looked at",
-            |rig| {
-                // The look before the digest, and the inspect step's.
-                rig.fs.state().drop_looks.insert(helper_path(), 2);
-            },
-            InstallOutcome::Unsafe,
-        ),
-        (
-            "the policy is saved before the publish",
+            "the policy is saved during the publish's last look",
             bump,
             InstallOutcome::Rejected(Rejected::PolicyChanged),
         ),
@@ -1050,11 +998,6 @@ fn ends_after_the_upload() -> [(&'static str, Setup, InstallOutcome); 9] {
             "the host is retargeted before the publish",
             retarget,
             InstallOutcome::Rejected(Rejected::Differs),
-        ),
-        (
-            "the policy is saved during the publish's last look",
-            bump_at_publish,
-            InstallOutcome::Rejected(Rejected::PolicyChanged),
         ),
     ]
 }
@@ -1160,7 +1103,7 @@ async fn a_failed_rename_whose_cleanup_failed_too_names_the_partial() {
     let InstallOutcome::Left { path, cause } = &outcome else {
         panic!("{outcome:?}");
     };
-    assert_eq!(**cause, InstallOutcome::Failed(FailedAt::Rename));
+    assert_eq!(**cause, InstallOutcome::Failed(FailedAt::Publish));
     assert!(path.contains(".partial-"));
     let message = outcome.message();
     assert!(message.contains("may remain"), "{message}");
@@ -1171,7 +1114,7 @@ async fn a_failed_rename_whose_cleanup_failed_too_names_the_partial() {
     let rig = self::rig();
     rig.fs.state().faults.insert(Fault::Publish);
     let outcome = install(&rig).await;
-    assert_eq!(outcome, InstallOutcome::Failed(FailedAt::Rename));
+    assert_eq!(outcome, InstallOutcome::Failed(FailedAt::Publish));
     assert!(outcome.message().contains("was removed"));
     assert!(
         rig.fs.partials().is_empty(),
@@ -1187,7 +1130,7 @@ async fn a_noexec_home_stays_unsupported_on_the_next_status_until_a_retry_works(
     assert_eq!(install(&rig).await, InstallOutcome::NoExec);
     // The next read says the same, not "not installed", and still offers the
     // install: running it again is the user's retry.
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
         panic!("installed");
     };
     assert_eq!(why, Unavailable::NoExec);
@@ -1427,11 +1370,11 @@ async fn a_policy_saved_while_the_publish_looks_at_the_target_renames_nothing() 
     let rig = rig();
     let asked = request(&offer(&rig).await);
     let guard = Arc::clone(&rig.guard);
-    // The first look at the target is before the digest is compared, the
-    // second is the inspect step's, the third is the publish's.
+    // The first look at the target is when the install starts, the second
+    // is the publish's.
     rig.fs.on_nth_lstat(
         &helper_path(),
-        3,
+        2,
         Box::new(move || guard.0.lock().unwrap().revision += 1),
     );
     let outcome = rig.installer.install(asked, Origin::User).await;
@@ -1554,6 +1497,7 @@ async fn a_folder_made_unsafe_after_a_noexec_install_is_said_and_offers_nothing(
         HelperStatus::Unavailable {
             why: Unavailable::UnsafeFolder,
             offer: None,
+            remove: None,
         }
     );
     assert_eq!(
@@ -1579,7 +1523,7 @@ async fn a_noexec_mark_of_another_login_is_not_applied_to_a_retargeted_host() {
     // The saved address now resolves to another server with the same uid, home
     // and version: the mark was observed on the other one.
     rig.retarget(server(&rig.fs, "login-b"));
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
         panic!("installed");
     };
     assert_eq!(why, Unavailable::NotInstalled);
@@ -1724,6 +1668,7 @@ async fn a_look_at_the_host_that_failed_is_unchecked_and_offers_nothing() {
             HelperStatus::Unavailable {
                 why: Unavailable::Unchecked,
                 offer: None,
+                remove: None,
             },
             "{at}"
         );
@@ -1740,7 +1685,8 @@ async fn a_look_at_the_host_that_failed_is_unchecked_and_offers_nothing() {
         assert!(refused.contains("could not be checked"), "{at}: {refused}");
         assert_eq!(opens, 0);
         // The next look answers: the server says what is there.
-        let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await
+        else {
             panic!("installed");
         };
         assert_eq!(why, Unavailable::NotInstalled, "{at}");
@@ -1752,29 +1698,20 @@ async fn a_look_at_the_host_that_failed_is_unchecked_and_offers_nothing() {
 async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_launch() {
     let rig = rig();
     assert!(install(&rig).await.installed());
-    // The helper file stays where the install put it, a private file of the
-    // account. The home is remounted noexec: the file no longer verifies, and
-    // the user's retry finds the home noexec.
-    rig.fs.set(
-        &helper_path(),
-        Node::File {
-            mode: 0o700,
-            uid: UID,
-            bytes: rig.bytes.clone(),
-        },
-    );
+    // The home is remounted noexec: the file no longer verifies. A file at the
+    // path is never replaced, so status shows the step that removes it.
     *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+    let HelperStatus::Unavailable { why, offer, remove } = rig.installer.status(&host()).await
+    else {
         panic!("installed");
     };
     assert_eq!(why, Unavailable::CheckFailed);
-    let offer = offer.expect("an install is offered");
-    assert_eq!(
-        rig.installer.install(request(&offer), Origin::User).await,
-        InstallOutcome::NoExec
-    );
-    // Status and the launch say why, not "cannot be used".
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+    assert!(offer.is_none(), "an install is offered over a file");
+    assert_eq!(remove, Some(helper_path()));
+    // The user removed it; the retry finds the home noexec.
+    rig.fs.state().remove(&helper_path());
+    assert_eq!(install(&rig).await, InstallOutcome::NoExec);
+    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
         panic!("installed");
     };
     assert_eq!(why, Unavailable::NoExec);
@@ -1786,45 +1723,45 @@ async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_lau
     let (admitted, opens) = launch_gate(&rig).await;
     assert_eq!(admitted, Err(Unavailable::NoExec.message()));
     assert_eq!(opens, 0);
+    // The account's own private file at the path, on that home: the mount is
+    // the cause, so status says noexec and offers neither step.
+    let private = |mode| Node::File {
+        mode,
+        uid: UID,
+        bytes: rig.bytes.clone(),
+    };
+    rig.fs.set(&helper_path(), private(0o700));
+    assert_eq!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::NoExec,
+            offer: None,
+            remove: None,
+        }
+    );
     // A file the account does not keep private is said first: the mark does
     // not hide it.
-    rig.fs.set(
-        &helper_path(),
-        Node::File {
-            mode: 0o722,
-            uid: UID,
-            bytes: rig.bytes.clone(),
-        },
-    );
+    rig.fs.set(&helper_path(), private(0o722));
     assert_eq!(
         rig.installer.expected(&host()).await.unwrap_err(),
         Unavailable::CheckFailed
     );
 }
 
-/// Two offers are open. The first installs and status keeps the verified
-/// helper; the home is then remounted noexec with the file's attributes
-/// unchanged, and the second offer's run finds it. The verdict kept from
-/// before does not outrank what the install recorded: status and the launch
-/// both say noexec.
-#[tokio::test(start_paused = true)]
+/// The first install succeeds and the locator keeps its verdict; the home is
+/// then remounted noexec, the user removes the file, and the retry finds it.
+/// The verdict kept from before does not outrank what the install recorded:
+/// status and the launch both say noexec.
+#[tokio::test]
 async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_launch() {
     let rig = rig();
     rig.locator
         .keeps
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let first = offer(&rig).await;
-    assert!(
-        rig.installer
-            .install(request(&first), Origin::User)
-            .await
-            .installed()
-    );
-    // The home is remounted noexec: a new look does not verify the file, and
-    // nothing about the file changed. The offer made now names it as the file
-    // replaced.
+    assert!(install(&rig).await.installed());
     *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
-    let second = offer(&rig).await;
+    rig.fs.state().remove(&helper_path());
+    let retry = offer(&rig).await;
     // The locator verified the helper before and keeps that verdict.
     *rig.locator.path.lock().unwrap() = Some(helper_path());
     crate::ports::HelperLocator::forget(
@@ -1837,10 +1774,10 @@ async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_l
     ));
     *rig.locator.path.lock().unwrap() = None;
     assert_eq!(
-        rig.installer.install(request(&second), Origin::User).await,
+        rig.installer.install(request(&retry), Origin::User).await,
         InstallOutcome::NoExec
     );
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
         panic!("the verified helper kept from before the noexec run won");
     };
     assert_eq!(why, Unavailable::NoExec);
@@ -1862,7 +1799,7 @@ async fn a_failed_locator_look_over_a_trusted_file_is_unchecked_and_never_check_
     let rig = rig();
     assert!(install(&rig).await.installed());
     *rig.locator.failing.lock().unwrap() = 2;
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
         panic!("installed");
     };
     assert_eq!(why, Unavailable::Unchecked);
@@ -1879,11 +1816,11 @@ async fn a_failed_locator_look_over_a_trusted_file_is_unchecked_and_never_check_
     assert!(rig.installer.expected(&host()).await.is_ok());
     // It answers that the file does not run: that is a verdict.
     *rig.locator.path.lock().unwrap() = None;
-    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
         panic!("installed");
     };
     assert_eq!(why, Unavailable::CheckFailed);
-    assert!(offer.is_some());
+    assert!(offer.is_none(), "an install is offered over a file");
 }
 
 /// A policy saved after the helper is published does not undo the install:

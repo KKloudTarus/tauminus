@@ -3037,40 +3037,12 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// Creates a single new empty regular file with `O_CREAT | O_EXCL`,
     /// failing with [`FsError::AlreadyExists`] if it already exists.
     fn create_empty_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
-    /// Moves whatever is at `from` to `to` with one `rename(2)`
-    /// (`posix-rename@openssh.com` on SFTP): the entry the server finds at
-    /// `from` when it runs the request moves whole, and no other name changes.
-    /// `to` is looked at first and must be absent; it is the caller's to pick a
-    /// name no one else uses, as `rename(2)` itself replaces. Fails with
-    /// [`FsError::Unsupported`], with nothing sent, where the transport has no
-    /// such request.
-    fn move_to_new<'a>(
-        &'a self,
-        _from: &'a str,
-        _to: &'a str,
-    ) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async {
-            Err(FsError::Unsupported(
-                "this filesystem cannot move a file in one rename".into(),
-            ))
-        })
-    }
-    /// Makes `to` a second name of the file at `from` with one `link(2)`
-    /// (`hardlink@openssh.com` on SFTP), which the server carries out or
-    /// refuses whole: anything at `to`, a dangling link included, refuses it
-    /// with [`FsError::AlreadyExists`], and nothing is replaced. Fails with
-    /// [`FsError::Unsupported`], with nothing sent, where the transport has no
-    /// such request.
-    fn link_no_replace<'a>(
-        &'a self,
-        _from: &'a str,
-        _to: &'a str,
-    ) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async {
-            Err(FsError::Unsupported(
-                "this filesystem cannot make a hard link".into(),
-            ))
-        })
+    /// Whether a stage of this filesystem can be published by
+    /// [`ProjectStage::publish_linked`]: the transport has the request
+    /// (`hardlink@openssh.com` on SFTP, as the server advertised it). O(1),
+    /// sends nothing.
+    fn publishes_linked(&self) -> bool {
+        false
     }
 }
 
@@ -3105,17 +3077,17 @@ pub trait ProjectStage: Send + Sync + 'static {
     /// and the staged name could not be removed, so it stays a second name of
     /// the published file. A failure removes the staged file as the other
     /// publishes do. [`FsError::Unsupported`] where the transport has no such
-    /// request.
+    /// request ([`ProjectFs::publishes_linked`]), still that variant when the
+    /// removal of the staged file failed too.
     fn publish_linked(self: Box<Self>, _to: &str) -> BoxFuture<'static, Result<bool, FsError>> {
         Box::pin(async move {
-            let unsupported =
-                FsError::Unsupported("this stage cannot be published by a hard link".into());
-            match self.discard().await {
-                Ok(()) => Err(unsupported),
-                Err(error) => Err(FsError::Io(format!(
-                    "{unsupported}; {STAGE_MAY_REMAIN} the staged path: {error}"
-                ))),
-            }
+            let unsupported = "this stage cannot be published by a hard link";
+            Err(FsError::Unsupported(match self.discard().await {
+                Ok(()) => unsupported.to_owned(),
+                Err(error) => {
+                    format!("{unsupported}; {STAGE_MAY_REMAIN} the staged path: {error}")
+                }
+            }))
         })
     }
     /// Gives the staged file the permissions `write_staged` was asked for now,

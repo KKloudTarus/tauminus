@@ -252,6 +252,7 @@ export {
   type HostActionView,
   type InstallOfferView,
   type InstallRequestView,
+  type RemoveStepView,
   applyApprovalEvent,
   approvalId,
   installRequest,

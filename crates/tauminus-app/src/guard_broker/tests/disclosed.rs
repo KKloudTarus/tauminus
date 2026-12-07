@@ -31,20 +31,6 @@ fn shown(path: &str, digits: &str) -> String {
     }
 }
 
-/// A moved-aside name with its time and digits as the steps shown spell
-/// them: this install's own, or one an earlier install left.
-fn shown_aside(path: &str, mine: bool) -> String {
-    let stamp = if mine {
-        "<seconds since the epoch>-<16 random hex>"
-    } else {
-        "<seconds>-<16 hex>"
-    };
-    match path.rsplit_once(".failed-") {
-        Some((stem, _)) => format!("{stem}.failed-{stamp}"),
-        None => path.to_owned(),
-    }
-}
-
 /// What the host saw from the consent on, in the words of the steps shown:
 /// the in-memory host logs each request and command as it runs it.
 fn executed(rig: &Rig) -> Vec<HostAction> {
@@ -55,8 +41,6 @@ fn executed(rig: &Rig) -> Vec<HostAction> {
         .expect("no consent record");
     let sha = hex(&Sha256::digest(&rig.bytes));
     let new = |path: &str| shown(path, "<16 random hex>");
-    // The name this install moved a file aside to.
-    let mut aside = String::new();
     let mut done = Vec::new();
     for line in &log[start + 1..] {
         let Some(line) = line.strip_prefix("fs:") else {
@@ -67,13 +51,9 @@ fn executed(rig: &Rig) -> Vec<HostAction> {
         let exec = |action: String| HostAction::new(Transport::Exec, action);
         match verb {
             "mkdir" => done.push(sftp(format!("mkdir {rest}, mode 0700"))),
-            "exec" if rest.starts_with("rm ") && rest.contains(".failed-") => {
-                let mine = rest.ends_with(&format!(" {aside}"));
-                done.push(exec(shown_aside(rest, mine)));
-            }
             "exec" if rest.starts_with("rm ") => done.push(exec(shown(rest, "<16 hex>"))),
             "exec" if rest.starts_with("check ") => done.push(exec(rest.to_owned())),
-            "exec" => done.push(exec(format!("{} version", shown_aside(&new(rest), true)))),
+            "exec" => done.push(exec(format!("{} version", new(rest)))),
             "write" => {
                 let (path, size) = rest.rsplit_once(' ').unwrap();
                 done.push(sftp(format!("create {}, exclusive, mode 0600", new(path))));
@@ -88,20 +68,9 @@ fn executed(rig: &Rig) -> Vec<HostAction> {
                 "read {} back and compare its SHA-256 with sha256:{sha}",
                 new(rest)
             ))),
-            "move" => {
-                let (from, to) = rest.split_once(' ').unwrap();
-                aside = to.to_owned();
-                done.push(sftp(format!(
-                    "posix-rename@openssh.com {from} {}",
-                    shown_aside(to, true)
-                )));
-            }
             "link" => {
                 let (from, to) = rest.split_once(' ').unwrap();
-                done.push(sftp(format!(
-                    "hardlink@openssh.com {} {to}",
-                    shown_aside(&new(from), true)
-                )));
+                done.push(sftp(format!("hardlink@openssh.com {} {to}", new(from))));
             }
             "unlink" | "discard" => done.push(sftp(format!("remove {}", new(rest)))),
             // The `rm` above, said again by the host as the file it removed.
@@ -213,9 +182,9 @@ async fn a_first_install_runs_the_steps_its_offer_showed() {
     // Every folder made, nothing swept, the file linked into a free place
     // and its staged name removed.
     assert_eq!(counts_of(&offer, &counts, "mkdir "), [1, 1, 1, 1, 1]);
-    assert_eq!(counts_of(&offer, &counts, "rm "), [0, 0]);
+    assert_eq!(counts_of(&offer, &counts, "rm "), [0]);
     assert_eq!(counts_of(&offer, &counts, "hardlink@openssh.com "), [1]);
-    // Nothing is at the path: the offer shows no move aside, and no rename.
+    // The helper's path is only ever created: no step renames onto it.
     assert_eq!(counts_of(&offer, &counts, "posix-rename"), [0; 0]);
     assert_eq!(counts_of(&offer, &counts, "rename "), [0; 0]);
     assert_eq!(counts_of(&offer, &counts, "remove "), [1, 0]);
@@ -252,10 +221,16 @@ async fn an_update_runs_the_steps_its_offer_showed() {
     );
     let (offer, counts) = install(&rig).await;
     assert!(offer.update);
-    // Only the new version's folder is made.
+    // Only the new version's folder is made: an update creates its helper in
+    // a folder of its own, and the older one stays as it was.
     assert_eq!(counts_of(&offer, &counts, "mkdir "), [0, 0, 0, 0, 1]);
-    assert_eq!(counts_of(&offer, &counts, "rm "), [0, 0]);
+    assert_eq!(counts_of(&offer, &counts, "rm "), [0]);
     assert_eq!(counts_of(&offer, &counts, "hardlink@openssh.com "), [1]);
+    assert_eq!(counts_of(&offer, &counts, "posix-rename"), [0; 0]);
+    assert!(matches!(
+        rig.fs.node(&dir(".local/share/tauminus/guard/1.2.2/tauminus-guard")),
+        Some(Node::File { bytes, .. }) if bytes == b"old helper"
+    ));
 }
 
 #[tokio::test]
@@ -282,107 +257,14 @@ async fn an_install_over_a_stale_partial_runs_the_rm_its_offer_showed() {
         .iter()
         .filter(|step| step.action.starts_with("rm "))
         .collect();
-    assert_eq!(rm.len(), 2);
+    assert_eq!(rm.len(), 1);
     assert_eq!(rm[0].transport, Transport::Exec);
     assert_eq!(
         rm[0].action,
         format!("rm -f -- {}/tauminus-guard.partial-<16 hex>", helper_dir())
     );
     assert!(rm[0].when.as_deref().unwrap().contains("earlier install"));
-    assert_eq!(rm[1].transport, Transport::Exec);
-    assert_eq!(
-        rm[1].action,
-        format!(
-            "rm -f -- {}/tauminus-guard.failed-<seconds>-<16 hex>",
-            helper_dir()
-        )
-    );
-    let when = rm[1].when.as_deref().unwrap();
-    assert!(when.contains("earlier install moved aside"), "{when}");
-    assert!(when.contains("after the time in its name"), "{when}");
-    assert_eq!(counts_of(&offer, &counts, "rm "), [1, 0]);
-}
-
-#[tokio::test]
-async fn an_install_over_an_old_moved_aside_file_runs_the_rm_its_offer_showed() {
-    let rig = rig();
-    trusted_dirs(&rig, &ABOVE);
-    trusted_dirs(&rig, &[&format!(".local/share/tauminus/guard/{VERSION}")]);
-    let old = format!(
-        "{}/tauminus-guard.failed-{}-aaaaaaaaaaaaaaaa",
-        helper_dir(),
-        NOW - 7200
-    );
-    rig.fs.set(
-        &old,
-        Node::File {
-            bytes: b"x".to_vec(),
-            mode: 0o700,
-            uid: UID,
-        },
-    );
-    let (offer, counts) = install(&rig).await;
-    assert!(
-        rig.fs.node(&old).is_none(),
-        "the old moved-aside file stays"
-    );
-    assert_eq!(counts_of(&offer, &counts, "rm "), [0, 1]);
-}
-
-#[tokio::test]
-async fn a_file_that_failed_its_check_is_replaced_by_the_step_its_offer_showed() {
-    let rig = rig();
-    trusted_dirs(&rig, &ABOVE);
-    trusted_dirs(&rig, &[&format!(".local/share/tauminus/guard/{VERSION}")]);
-    rig.fs.set(
-        &helper_path(),
-        Node::File {
-            bytes: b"broken".to_vec(),
-            mode: 0o700,
-            uid: UID,
-        },
-    );
-    let (offer, counts) = install(&rig).await;
-    // The move aside ran once, then its check there, the link of the
-    // partial, the removal of its staged name and of the moved-aside name.
-    // Nothing went back.
-    let aside = format!(
-        "{}/tauminus-guard.failed-<seconds since the epoch>-<16 random hex>",
-        helper_dir()
-    );
-    assert_eq!(counts_of(&offer, &counts, "posix-rename"), [1]);
-    assert_eq!(counts_of(&offer, &counts, &format!("{aside} version")), [1]);
-    assert_eq!(counts_of(&offer, &counts, "hardlink@openssh.com "), [1, 0]);
-    assert_eq!(counts_of(&offer, &counts, "rm "), [0, 0, 1]);
-    assert_eq!(counts_of(&offer, &counts, "remove "), [1, 0]);
-    // The failed file's check ran again right before the move, as shown,
-    // and the shown case names the file by its identity.
-    let path = helper_path();
-    let checks: Vec<&HostAction> = offer
-        .steps
-        .iter()
-        .filter(|step| step.action == format!("{path} version"))
-        .collect();
-    assert_eq!(checks.len(), 2, "{:#?}", offer.steps);
-    let identity =
-        format!("6 bytes, modified at {NOW} (seconds since the epoch), owner uid {UID}, mode 0700");
-    let recheck = checks[0].when.as_deref().unwrap();
-    assert!(recheck.contains("right before the move"), "{recheck}");
-    assert!(recheck.contains(&identity), "{recheck}");
-    let rename = offer
-        .steps
-        .iter()
-        .find(|step| step.action.starts_with("posix-rename"))
-        .unwrap();
-    assert!(rename.when.as_deref().unwrap().contains(&identity));
-    assert!(
-        checks[1].when.is_none(),
-        "the published file's run always runs"
-    );
-    assert_eq!(
-        counts_of(&offer, &counts, &format!("{path} version")),
-        [1, 1]
-    );
+    assert_eq!(counts_of(&offer, &counts, "rm "), [1]);
 }
 
 #[tokio::test]
@@ -421,7 +303,6 @@ fn the_offer_digest_holds_the_steps() {
         path: helper_path(),
         partial: format!("{}/tauminus-guard.partial-0000000000000000", helper_dir()),
         binding: "login-a".to_owned(),
-        replaces: None,
     };
     let steps = vec![HostAction::new(Transport::Sftp, "close /a")];
     let digest = offer_digest(&plan, 4, &steps);

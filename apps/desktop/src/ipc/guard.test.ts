@@ -122,6 +122,7 @@ describe("tauriGuard", () => {
         reason: "The guard helper is not installed on this host. Install it to use agents here.",
         action: "install",
         offer,
+        remove: null,
       },
       broker: { state: "none" },
     };

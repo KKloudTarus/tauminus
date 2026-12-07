@@ -1885,10 +1885,9 @@ export type GuardInstallResultView = {
 	installed: boolean,
 	/**
 	 *  A fixed id: `installed`, `rejected`, `left` (the partial file may remain
-	 *  at the path `message` names), `aside` (a file moved aside from the
-	 *  helper's path remains at the path `message` names; `installed` says
-	 *  whether the helper is in place), `corrupted`, `noExec`, `checkFailed`,
-	 *  `unsafe` or `failed`.
+	 *  at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
+	 *  `unsafe`, `publishUnsupported` (the host's SFTP server lacks the
+	 *  extension `message` names) or `failed`.
 	 */
 	kind: string,
 	message: string,
@@ -1940,9 +1939,11 @@ export type HelperStateView = { state: "installed"; path: string; version: strin
 /**
  *  Agents are unavailable on the host: `reason` says why in words and `code`
  *  is a fixed id. `action` is what the user can do, and `offer` is the
- *  install that action confirms.
+ *  install that action confirms. `remove` is the step the user takes by
+ *  hand when a file that fails its check is at the helper's path: the app
+ *  never replaces it.
  */
-{ state: "unavailable"; code: string; reason: string; action: GuardActionView | null; offer: InstallOfferView | null };
+{ state: "unavailable"; code: string; reason: string; action: GuardActionView | null; offer: InstallOfferView | null; remove: RemoveStepView | null };
 
 /**  A Herdr terminal's name, and the space its label names. */
 export type HerdrOriginView = {
@@ -2897,6 +2898,15 @@ export type RefusalView = {
 	id: string,
 	message: string,
 	manual: string | null,
+};
+
+/**
+ *  The manual step that clears the helper's path: the file, and the command
+ *  that removes it, quoted for a POSIX shell.
+ */
+export type RemoveStepView = {
+	path: string,
+	command: string,
 };
 
 export type ReportView = {

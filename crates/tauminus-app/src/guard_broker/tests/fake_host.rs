@@ -56,14 +56,10 @@ pub(super) enum Node {
     Link,
 }
 
-/// What runs right after a move, with the path the file moved to.
-pub(super) type OnMove = Box<dyn FnOnce(&str) + Send>;
-
 #[derive(Default)]
 pub(super) struct FsState {
     pub(super) nodes: BTreeMap<String, Node>,
-    /// Every write: `mkdir`, `write`, `link`, `unlink`, `move`, `sweep`,
-    /// `discard`.
+    /// Every write: `mkdir`, `write`, `link`, `unlink`, `sweep`, `discard`.
     pub(super) writes: Vec<String>,
     /// The faults the files show: each makes one kind of request fail.
     pub(super) faults: BTreeSet<Fault>,
@@ -79,14 +75,8 @@ pub(super) struct FsState {
     pub(super) on_lstat: Option<(String, Box<dyn FnOnce() + Send>)>,
     /// Runs once, right after a staged file is published.
     pub(super) on_publish: Option<Box<dyn FnOnce() + Send>>,
-    /// Runs once, when `move_to_new` is asked, before anything moves: after
-    /// the install's last look at the helper's path.
-    pub(super) before_move: Option<Box<dyn FnOnce() + Send>>,
-    /// Runs once, right after a file is moved with `move_to_new`, with the
-    /// path it moved to.
-    pub(super) on_move: Option<OnMove>,
-    /// The inode of each path, given on the first ask: a move carries it, a
-    /// link shares it, and a new file at a path gets a new one.
+    /// The inode of each path, given on the first ask: a link shares it, and
+    /// a new file at a path gets a new one.
     pub(super) inodes: BTreeMap<String, u64>,
     pub(super) last_inode: u64,
     /// The looks (`lstat`, `list`) at a path that fail with a dropped link
@@ -127,22 +117,6 @@ impl FsState {
         };
     }
 
-    /// `rename(2)` of `from` to a free `to`: the same file, inode and time.
-    fn move_entry(&mut self, from: &str, to: &str) -> Result<(), FsError> {
-        let inode = self.inode(from);
-        let node = self
-            .nodes
-            .remove(from)
-            .ok_or_else(|| FsError::NotFound(from.to_owned()))?;
-        self.inodes.remove(from);
-        self.carry_mtime(from, to);
-        self.nodes.insert(to.to_owned(), node);
-        if let Some(inode) = inode {
-            self.inodes.insert(to.to_owned(), inode);
-        }
-        Ok(())
-    }
-
     /// `link(2)`: `to` becomes a second name of `from`'s file, or nothing
     /// changes. The file's bytes and mode are copied, as nothing here
     /// changes a published file through one name.
@@ -168,10 +142,9 @@ pub(super) enum Fault {
     CorruptRead,
     /// The link that publishes a staged file fails.
     Publish,
-    /// The move of the file at the helper's path aside fails.
-    Move,
-    /// A link that puts a moved-aside file back fails.
-    PutBack,
+    /// The server does not advertise `hardlink@openssh.com`: the files say
+    /// they cannot publish by a link, and a link is refused with nothing sent.
+    NoHardlink,
     /// Removing a staged file fails.
     Discard,
     /// The upload's write fails after the file is created, as a link that
@@ -226,16 +199,6 @@ impl FakeFs {
     /// The inode of the file at `path`.
     pub(super) fn inode(&self, path: &str) -> Option<u64> {
         self.state().inode(path)
-    }
-
-    /// The paths of the moved-aside files left.
-    pub(super) fn asides(&self) -> Vec<String> {
-        self.state()
-            .nodes
-            .keys()
-            .filter(|path| path.contains(".failed-"))
-            .cloned()
-            .collect()
     }
 
     pub(super) fn node(&self, path: &str) -> Option<Node> {
@@ -296,10 +259,16 @@ impl FakeFs {
             let mut state = self.state();
             state.open_writers.remove(path);
             if state.faults.contains(&Fault::Discard) {
-                return Err(FsError::Io(format!(
-                    "{failed}; {} {path}: the link dropped",
+                // As the adapter does: the detail joins the error's own text.
+                let detail = format!(
+                    "; {} {path}: the link dropped",
                     crate::ports::STAGE_MAY_REMAIN
-                )));
+                );
+                return Err(match failed {
+                    FsError::AlreadyExists(text) => FsError::AlreadyExists(text + &detail),
+                    FsError::Unsupported(text) => FsError::Unsupported(text + &detail),
+                    other => FsError::Io(format!("{other}{detail}")),
+                });
             }
             state.remove(path);
         }
@@ -326,9 +295,8 @@ impl FakeFs {
     }
 
     /// Runs `then` at the `nth` look at `path` with `lstat`, counted from 1.
-    /// An install looks at the helper's path before it compares the offer's
-    /// digest, then in the inspect step (twice when it replaces a file), then
-    /// in the publish.
+    /// An install looks at the helper's path when it starts, then in the
+    /// publish.
     pub(super) fn on_nth_lstat(&self, path: &str, nth: usize, then: Box<dyn FnOnce() + Send>) {
         if nth <= 1 {
             self.state().on_lstat = Some((path.to_owned(), then));
@@ -429,6 +397,11 @@ impl Stage {
         self.fs.look_hook(to);
         let fs = self.fs.clone();
         let path = self.path.clone();
+        if fs.state().faults.contains(&Fault::NoHardlink) {
+            let unsupported =
+                FsError::Unsupported("server does not support hardlink@openssh.com".into());
+            return fs.take_back(&path, unsupported).map(|()| false);
+        }
         let link = || {
             let mut state = fs.state();
             state.open_writers.remove(&path);
@@ -688,52 +661,8 @@ impl ProjectFs for FakeFs {
         Box::pin(async { Err(FsError::Unsupported("rename".into())) })
     }
 
-    /// `rename(2)` to a free name under the fence, then the `on_move` hook.
-    fn move_to_new<'a>(&'a self, from: &'a str, to: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async move {
-            let hook = self.state().before_move.take();
-            if let Some(hook) = hook {
-                hook();
-            }
-            if self.node(to).is_some() {
-                return Err(FsError::AlreadyExists(to.to_owned()));
-            }
-            self.sent(|| {
-                let mut state = self.state();
-                if state.faults.contains(&Fault::Move) {
-                    return Err(FsError::Io("rename refused".into()));
-                }
-                state.move_entry(from, to)?;
-                drop(state);
-                self.note(format!("move {from} {to}"));
-                Ok(())
-            })??;
-            let hook = self.state().on_move.take();
-            if let Some(hook) = hook {
-                hook(to);
-            }
-            Ok(())
-        })
-    }
-
-    /// `link(2)` under the fence: refused while anything is at `to`.
-    fn link_no_replace<'a>(
-        &'a self,
-        from: &'a str,
-        to: &'a str,
-    ) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async move {
-            self.sent(|| {
-                let mut state = self.state();
-                if state.faults.contains(&Fault::PutBack) {
-                    return Err(FsError::Io("link refused".into()));
-                }
-                state.link_entry(from, to)?;
-                drop(state);
-                self.note(format!("link {from} {to}"));
-                Ok(())
-            })?
-        })
+    fn publishes_linked(&self) -> bool {
+        !self.state().faults.contains(&Fault::NoHardlink)
     }
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
@@ -882,6 +811,7 @@ pub(super) fn server(fs: &FakeFs, binding: &str) -> Server {
             says: Mutex::default(),
             working: Mutex::default(),
             unreachable: Mutex::default(),
+            on_partial_run: Mutex::default(),
             ran: Mutex::default(),
         }),
         binding: binding.to_owned(),
@@ -904,6 +834,9 @@ pub(super) struct Commands {
     pub(super) working: Mutex<Option<Vec<u8>>>,
     /// `<path> version` of this path does not reach the host: it times out.
     pub(super) unreachable: Mutex<Option<String>>,
+    /// Runs once, when a partial file is run: after the upload, before the
+    /// publish.
+    pub(super) on_partial_run: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) ran: Mutex<Vec<Vec<String>>>,
 }
 
@@ -957,6 +890,16 @@ impl HostExec for Commands {
                         return Err(ExecError::TimedOut);
                     }
                     self.fs.log_only(&format!("exec {path}"));
+                    if path.contains(".partial-") {
+                        let hook = self
+                            .on_partial_run
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
                     // A file open for writing is busy, as `ETXTBSY` is on Linux.
                     if self.fs.state().open_writers.contains(path) {
                         return Ok(out(126, "", "sh: Text file busy"));

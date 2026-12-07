@@ -3,7 +3,15 @@
 
 import { beforeEach, expect, it } from "vitest";
 
-import { FakeGuard, MAX_HELD, MAX_STREAMS, SHA256, WINDOWS_REASON } from "./fake-guard.ts";
+import {
+  FakeGuard,
+  HELPER_PATH,
+  MAX_HELD,
+  MAX_STREAMS,
+  PUBLISH_UNSUPPORTED_REASON,
+  SHA256,
+  WINDOWS_REASON,
+} from "./fake-guard.ts";
 import {
   type ApprovalView,
   type GuardApprovalEventView,
@@ -121,6 +129,40 @@ it("reports a noexec home as unsupported with the reason", async () => {
   expect(guard.written).toEqual([]);
 });
 
+it("never replaces a file that fails its check: no offer, the manual step, a refused install", async () => {
+  const seen = await offer();
+  guard.setHost("web", { checkFailed: true });
+  const status = await guard.helperStatus("web");
+  expect(status.helper).toMatchObject({
+    state: "unavailable",
+    code: "check-failed",
+    action: null,
+    offer: null,
+    remove: { path: HELPER_PATH, command: `rm '${HELPER_PATH}'` },
+  });
+  const result = await guard.installHelper(installRequest("web", seen));
+  expect(result).toMatchObject({ installed: false, kind: "rejected" });
+  expect(result.message).toContain("left as it is");
+  expect(guard.consents).toEqual([]);
+  expect(guard.written).toEqual([]);
+});
+
+it("reports a server without hardlink@openssh.com as unsupported with no install", async () => {
+  const seen = await offer();
+  guard.setHost("web", { hardlink: false });
+  const result = await guard.installHelper(installRequest("web", seen));
+  expect(result).toMatchObject({ installed: false, kind: "publishUnsupported" });
+  expect(result.message).toContain("hardlink@openssh.com");
+  expect(guard.written).toEqual([]);
+  expect((await guard.helperStatus("web")).helper).toMatchObject({
+    code: "publish-unsupported",
+    reason: PUBLISH_UNSUPPORTED_REASON,
+    action: null,
+    offer: null,
+    remove: null,
+  });
+});
+
 it("says on a Windows host that agents are unavailable on guarded hosts and why", async () => {
   guard.setHost("pc", { windows: true });
   const status = await guard.helperStatus("pc");
@@ -130,6 +172,7 @@ it("says on a Windows host that agents are unavailable on guarded hosts and why"
     reason: WINDOWS_REASON,
     action: null,
     offer: null,
+    remove: null,
   });
   expect(WINDOWS_REASON).toContain("guarded Windows host");
   const result = await guard.installHelper({

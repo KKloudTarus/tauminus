@@ -762,75 +762,42 @@ async fn linked_publish_keeps_a_destination_that_appears_and_removes_the_stage()
 #[tokio::test]
 async fn linked_publish_without_hardlink_is_refused_and_removes_the_stage() {
     let fs = connect(acl_peer()).await;
+    assert!(!fs.publishes_linked());
     let stage = fs
         .write_staged("/project/staged", b"private", None)
         .await
         .unwrap();
-    assert!(matches!(
-        stage.publish_linked("/project/new").await,
-        Err(FsError::Unsupported(_))
-    ));
+    let error = stage.publish_linked("/project/new").await.unwrap_err();
+    assert!(
+        matches!(&error, FsError::Unsupported(text) if text.contains("hardlink@openssh.com")),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains(STAGE_MAY_REMAIN), "{error}");
     for path in ["/project/new", "/project/staged"] {
         assert!(matches!(fs.lstat(path).await, Err(FsError::NotFound(_))));
     }
-}
-
-#[tokio::test]
-async fn move_to_new_moves_by_posix_rename_only_to_a_free_name() {
     let mut peer = Peer::new(true, false);
-    peer.original();
-    let fs = connect(peer).await;
-    fs.move_to_new("/project/original", "/project/aside")
-        .await
-        .unwrap();
-    assert!(matches!(
-        fs.lstat("/project/original").await,
-        Err(FsError::NotFound(_))
-    ));
-    assert_eq!(read_file(&fs, "/project/aside").await, b"original bytes");
-    let mut peer = Peer::new(true, false);
-    peer.original();
-    peer.files
-        .insert("/project/aside".into(), Node::new(0o100_644));
-    let fs = connect(peer).await;
-    assert!(matches!(
-        fs.move_to_new("/project/original", "/project/aside").await,
-        Err(FsError::AlreadyExists(_))
-    ));
-    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
-    // SFTP v3 rename is `link` then `unlink(from)` in OpenSSH: never used.
-    let mut peer = Peer::new(false, false);
-    peer.original();
-    let fs = connect(peer).await;
-    assert!(matches!(
-        fs.move_to_new("/project/original", "/project/aside").await,
-        Err(FsError::Unsupported(_))
-    ));
-    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
-}
-
-#[tokio::test]
-async fn link_no_replace_refuses_any_existing_name() {
-    let mut peer = Peer::new(true, false);
-    peer.original();
     peer.extensions.hardlink = true;
+    assert!(connect(peer).await.publishes_linked());
+}
+
+#[tokio::test]
+async fn linked_publish_without_hardlink_stays_unsupported_when_the_stage_remains() {
+    let mut peer = acl_peer();
+    peer.deny_remove = true;
     let fs = connect(peer).await;
-    fs.link_no_replace("/project/original", "/project/back")
-        .await
-        .unwrap();
-    assert_eq!(read_file(&fs, "/project/back").await, b"original bytes");
+    let staged = "/project/staged";
+    let stage = fs.write_staged(staged, b"private", None).await.unwrap();
+    let error = stage.publish_linked("/project/new").await.unwrap_err();
+    assert!(
+        matches!(&error, FsError::Unsupported(text)
+            if text.contains("hardlink@openssh.com")
+                && text.contains(&format!("{STAGE_MAY_REMAIN} {staged}"))),
+        "{error:?}"
+    );
     assert!(matches!(
-        fs.link_no_replace("/project/original", "/project/back")
-            .await,
-        Err(FsError::AlreadyExists(_))
-    ));
-    let mut peer = Peer::new(true, false);
-    peer.original();
-    let fs = connect(peer).await;
-    assert!(matches!(
-        fs.link_no_replace("/project/original", "/project/back")
-            .await,
-        Err(FsError::Unsupported(_))
+        fs.lstat("/project/new").await,
+        Err(FsError::NotFound(_))
     ));
 }
 

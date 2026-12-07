@@ -7,8 +7,11 @@
 // install is refused when what the user saw is not what would be installed, an
 // upload whose checksum differs is removed and reported, a Windows host is
 // unavailable with its reason, a noexec home found by an install is reported
-// by every later status with no action, a helper that fails its check offers
-// the install again, a call is delivered once to each listener, a
+// by every later status with no action, a file that fails its check at the
+// helper's path is never replaced (status shows the command that removes it by
+// hand and offers no install, and an install is refused before it writes), a
+// host whose SFTP server lacks hardlink@openssh.com is unsupported with no
+// install, a call is delivered once to each listener, a
 // reply is refused for a call that ended, for another revision or for another
 // run, a policy change withdraws every held call, and a closed channel does
 // too and replays nothing.
@@ -50,9 +53,14 @@ export const WINDOWS_REASON =
 /** What a host whose home folder runs nothing says, as the backend says it. */
 export const NOEXEC_REASON =
   "Agents are unavailable on this guarded host: its home folder does not allow running programs (noexec). A sudo-free install has nowhere else to go.";
-/** What a helper whose file or version is wrong says. */
+/** What a file that fails its check at the helper's path says. */
 export const CHECK_FAILED_REASON =
-  "The guard helper on this host cannot be used: its file, folders or version are not what this app expects. Install it again.";
+  "The guard helper on this host fails its check: the file at its path is not the helper this app expects. Tauminus never replaces it. Remove it by hand, then check again.";
+/** What a host whose SFTP server cannot publish by a link says. */
+export const PUBLISH_UNSUPPORTED_REASON =
+  "Agents are unavailable on this guarded host: its SFTP server does not support hardlink@openssh.com, which puts the helper in place without replacing a file. OpenSSH 5.7 and later support it.";
+/** The helper's path on every fake host. */
+export const HELPER_PATH = `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
 /** What a host whose files could not be read says: nothing is known. */
 export const UNCHECKED_REASON =
   "The guard helper on this host could not be checked. Tauminus tries again.";
@@ -84,8 +92,10 @@ interface HostState {
   noExec: boolean;
   /** An install found the home noexec: every later status says so. */
   noExecMarked: boolean;
-  /** A helper is there that fails its check. */
+  /** A file is at the helper's path that fails its check. */
   checkFailed: boolean;
+  /** The SFTP server has hardlink@openssh.com, which publishes the helper. */
+  hardlink: boolean;
   /** The host's files cannot be read now. */
   unchecked: boolean;
   /** An older version is on the host. */
@@ -135,6 +145,7 @@ export class FakeGuard implements GuardClient {
         noExec: false,
         noExecMarked: false,
         checkFailed: false,
+        hardlink: true,
         unchecked: false,
         older: null,
         installed: false,
@@ -154,13 +165,17 @@ export class FakeGuard implements GuardClient {
 
   /**
    * The host runs Windows, its home folder does not allow running programs, it
-   * has an older helper or one that fails its check, its files cannot be read,
-   * or it asks for its typed name.
+   * has an older helper or a file that fails its check at the helper's path,
+   * its SFTP server lacks hardlink@openssh.com, its files cannot be read, or it
+   * asks for its typed name.
    */
   setHost(
     hostId: string,
     patch: Partial<
-      Pick<HostState, "windows" | "noExec" | "older" | "confirmName" | "checkFailed" | "unchecked">
+      Pick<
+        HostState,
+        "windows" | "noExec" | "older" | "confirmName" | "checkFailed" | "hardlink" | "unchecked"
+      >
     >,
   ): void {
     Object.assign(this.#host(hostId), patch);
@@ -267,10 +282,6 @@ export class FakeGuard implements GuardClient {
           `rm -f -- ${folder}/tauminus-guard.partial-<16 hex>`,
           "for each file an earlier install left whose name is exactly that, with 16 lower-case hex digits and nothing after them, at least 60 minutes old, a regular file of the account, never a link",
         ),
-        exec(
-          `rm -f -- ${folder}/tauminus-guard.failed-<seconds>-<16 hex>`,
-          "for each file an earlier install moved aside whose name is exactly that, the seconds in decimal and 16 lower-case hex digits and nothing after them, at least 60 minutes after the time in its name, a regular file of the account, never a link",
-        ),
         exec(OS_LOOKUP),
         sftp(`create ${partial}, exclusive, mode 0600`),
         sftp(`write 2000000 bytes to ${partial}`),
@@ -316,6 +327,7 @@ export class FakeGuard implements GuardClient {
           reason: WINDOWS_REASON,
           action: null,
           offer: null,
+          remove: null,
         },
       });
     }
@@ -323,7 +335,7 @@ export class FakeGuard implements GuardClient {
       Promise.resolve({
         hostId,
         broker,
-        helper: { state: "unavailable", code, reason, action: null, offer: null },
+        helper: { state: "unavailable", code, reason, action: null, offer: null, remove: null },
       });
     // The backend keeps the offer of a noexec home and names no action for it.
     if (state.noExecMarked) {
@@ -336,6 +348,7 @@ export class FakeGuard implements GuardClient {
           reason: NOEXEC_REASON,
           action: null,
           offer: this.#offer(state),
+          remove: null,
         },
       });
     }
@@ -347,7 +360,7 @@ export class FakeGuard implements GuardClient {
         helper: {
           state: "installed",
           version: VERSION,
-          path: `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus-guard`,
+          path: HELPER_PATH,
         },
       });
     }
@@ -359,11 +372,13 @@ export class FakeGuard implements GuardClient {
           state: "unavailable",
           code: "check-failed",
           reason: CHECK_FAILED_REASON,
-          action: "install",
-          offer: this.#offer(state),
+          action: null,
+          offer: null,
+          remove: { path: HELPER_PATH, command: `rm '${HELPER_PATH}'` },
         },
       });
     }
+    if (!state.hardlink) return without("publish-unsupported", PUBLISH_UNSUPPORTED_REASON);
     const older = state.older;
     return Promise.resolve({
       hostId,
@@ -377,6 +392,7 @@ export class FakeGuard implements GuardClient {
             : `This app needs guard helper ${VERSION}; the host has ${older}. Update the helper to use agents here.`,
         action: older === null ? "install" : "update",
         offer: this.#offer(state),
+        remove: null,
       },
     });
   }
@@ -384,6 +400,13 @@ export class FakeGuard implements GuardClient {
   installHelper(request: InstallRequestView): Promise<GuardInstallResultView> {
     const state = this.#host(request.hostId);
     if (state.windows) return outcome("rejected", WINDOWS_REASON);
+    // A file at the helper's path refuses the install before anything else.
+    if (state.checkFailed) {
+      return outcome(
+        "rejected",
+        "A file is at the helper's path, and it was left as it is. Check the helper again to see how to remove it.",
+      );
+    }
     const offer = this.#offer(state);
     if (request.digest !== offer.digest) {
       return outcome("rejected", "What you confirmed no longer matches. Review the install again.");
@@ -412,9 +435,15 @@ export class FakeGuard implements GuardClient {
       state.noExecMarked = true;
       return outcome("noExec", NOEXEC_REASON);
     }
+    // Written, verified and run, then the link is refused: the partial goes.
+    if (!state.hardlink) {
+      return outcome(
+        "publishUnsupported",
+        "The helper could not be put in place: the SFTP server of this host does not support hardlink@openssh.com, which puts the helper in place without replacing a file. OpenSSH 5.7 and later support it. The partial file was removed.",
+      );
+    }
     this.written.push(request.hostId);
     state.installed = true;
-    state.checkFailed = false;
     state.older = null;
     return outcome("installed", `Guard helper ${VERSION} is installed.`, true);
   }

@@ -1147,6 +1147,7 @@ impl SftpStage {
             | FsError::NotADirectory(reason)
             | FsError::NotAFile(reason)
             | FsError::Disconnected(reason)
+            | FsError::Unsupported(reason)
             | FsError::Io(reason) => reason.push_str(&details),
             _ => return FsError::Io(format!("{primary}{details}")),
         }
@@ -1661,45 +1662,8 @@ impl ProjectFs for SftpProjectFs {
         })
     }
 
-    fn move_to_new<'a>(&'a self, from: &'a str, to: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async move {
-            self.ensure_supported()?;
-            // SFTP v3's own rename is `link` then `unlink(from)` in OpenSSH:
-            // the unlink removes whatever is at `from` by then. Only
-            // `rename(2)` moves the one entry it finds.
-            if !self.sftp.posix_rename {
-                return Err(FsError::Unsupported(
-                    "server does not support posix-rename@openssh.com".into(),
-                ));
-            }
-            let from = &self.checked_entry(from).await?;
-            let to = &self.checked_entry(to).await?;
-            self.ensure_absent(to).await?;
-            self.sent(self.sftp.posix_rename(from, to))
-                .await?
-                .map_err(|error| self.raw_error(from, error))
-        })
-    }
-
-    fn link_no_replace<'a>(
-        &'a self,
-        from: &'a str,
-        to: &'a str,
-    ) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async move {
-            self.ensure_supported()?;
-            if !self.sftp.hardlink {
-                return Err(FsError::Unsupported(
-                    "server does not support hardlink@openssh.com".into(),
-                ));
-            }
-            let from = &self.checked_entry(from).await?;
-            let to = &self.checked_entry(to).await?;
-            match self.sent(self.sftp.hardlink(from, to)).await? {
-                Ok(()) => Ok(()),
-                Err(error) => Err(self.create_error(to, error).await),
-            }
-        })
+    fn publishes_linked(&self) -> bool {
+        self.sftp.hardlink
     }
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {

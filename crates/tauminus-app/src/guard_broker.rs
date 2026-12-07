@@ -107,8 +107,8 @@ mod tests;
 pub use self::core::{Approval, ApprovalId, Expected, Snapshot, Why};
 pub use self::hub::{ApprovalEvent, ApprovalStream, Availability, BrokerState, LiveInfo};
 pub use self::install::{
-    HelperInstaller, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, InstallerDeps,
-    Origin, classify_versions, parse_version,
+    HARDLINK, HelperInstaller, HelperStatus, InstallOffer, InstallOutcome, InstallRequest,
+    InstallerDeps, Origin, classify_versions, parse_version, remove_command,
 };
 pub use self::launch::{Admission, LaunchGuard, LinkIncarnations};
 pub use self::ports::{
@@ -144,8 +144,12 @@ pub enum Unavailable {
     NotInstalled,
     /// Only an older version: **Update helper**. Versions are parsed numbers.
     TooOld { have: String, need: String },
-    /// A file is there and cannot be used: **Install helper** again.
+    /// Something at the helper's path fails its check: the user removes it
+    /// by hand. An install never replaces it.
     CheckFailed,
+    /// The host's SFTP server does not have `extension`, which the helper is
+    /// published with: no install is offered.
+    PublishUnsupported { extension: &'static str },
     /// The host's files could not be read to say what it has: a link that
     /// dropped or timed out, or another I/O error. Nothing is known, so the
     /// broker tries again and offers no install.
@@ -183,6 +187,7 @@ impl Unavailable {
             Self::NotInstalled => "not-installed",
             Self::TooOld { .. } => "too-old",
             Self::CheckFailed => "check-failed",
+            Self::PublishUnsupported { .. } => "publish-unsupported",
             Self::Unchecked => "unchecked",
             Self::Starting => "starting",
             Self::BrokerLost(_) => "broker-lost",
@@ -228,9 +233,12 @@ impl Unavailable {
                 "This app needs guard helper {need}; the host has {have}. Update the helper to use agents here."
             ),
             Self::CheckFailed => {
-                "The guard helper on this host cannot be used: its file, folders or version are not what this app expects. Install it again."
+                "The guard helper on this host fails its check: the file at its path is not the helper this app expects. Tauminus never replaces it. Remove it by hand, then check again."
                     .to_owned()
             }
+            Self::PublishUnsupported { extension } => format!(
+                "Agents are unavailable on this guarded host: its SFTP server does not support {extension}, which puts the helper in place without replacing a file. OpenSSH 5.7 and later support it."
+            ),
             Self::Unchecked => {
                 "The guard helper on this host could not be checked. Tauminus tries again."
                     .to_owned()
@@ -250,7 +258,7 @@ impl Unavailable {
     #[must_use]
     pub const fn action(&self) -> Option<Action> {
         match self {
-            Self::NotInstalled | Self::CheckFailed => Some(Action::Install),
+            Self::NotInstalled => Some(Action::Install),
             Self::TooOld { .. } => Some(Action::Update),
             Self::NeedsAttention(_) => Some(Action::Retry),
             _ => None,

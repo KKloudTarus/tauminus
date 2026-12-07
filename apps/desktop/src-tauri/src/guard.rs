@@ -24,7 +24,7 @@ use tauminus_app::guard_broker::wire::Choice;
 use tauminus_app::guard_broker::{
     Action, Approval, ApprovalEvent, BrokerState, Bundled, GuardBroker, HelperInstaller,
     HelperSource, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, MAX_HELPER_BYTES,
-    Origin, PolicyError, PolicySource, ReplyError, Snapshot, Target, Why,
+    Origin, PolicyError, PolicySource, ReplyError, Snapshot, Target, Why, remove_command,
 };
 use tauminus_app::ports::{BoxFuture, HostAction, Transport};
 use tauminus_app::state::StateStore;
@@ -360,13 +360,25 @@ pub(crate) enum HelperStateView {
     },
     /// Agents are unavailable on the host: `reason` says why in words and `code`
     /// is a fixed id. `action` is what the user can do, and `offer` is the
-    /// install that action confirms.
+    /// install that action confirms. `remove` is the step the user takes by
+    /// hand when a file that fails its check is at the helper's path: the app
+    /// never replaces it.
     Unavailable {
         code: String,
         reason: String,
         action: Option<GuardActionView>,
-        offer: Option<InstallOfferView>,
+        offer: Option<Box<InstallOfferView>>,
+        remove: Option<RemoveStepView>,
     },
+}
+
+/// The manual step that clears the helper's path: the file, and the command
+/// that removes it, quoted for a POSIX shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoveStepView {
+    path: String,
+    command: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
@@ -418,11 +430,15 @@ fn broker_view(state: Option<BrokerState>) -> BrokerStateView {
 fn helper_view(status: HelperStatus) -> HelperStateView {
     match status {
         HelperStatus::Installed { path, version } => HelperStateView::Installed { path, version },
-        HelperStatus::Unavailable { why, offer } => HelperStateView::Unavailable {
+        HelperStatus::Unavailable { why, offer, remove } => HelperStateView::Unavailable {
             code: why.code().to_owned(),
             reason: why.message(),
             action: why.action().map(Into::into),
-            offer: offer.map(|offer| (*offer).into()),
+            offer: offer.map(|offer| Box::new((*offer).into())),
+            remove: remove.map(|path| RemoveStepView {
+                command: remove_command(&path),
+                path,
+            }),
         },
     }
 }
@@ -475,10 +491,9 @@ impl TryFrom<InstallRequestView> for InstallRequest {
 pub(crate) struct GuardInstallResultView {
     installed: bool,
     /// A fixed id: `installed`, `rejected`, `left` (the partial file may remain
-    /// at the path `message` names), `aside` (a file moved aside from the
-    /// helper's path remains at the path `message` names; `installed` says
-    /// whether the helper is in place), `corrupted`, `noExec`, `checkFailed`,
-    /// `unsafe` or `failed`.
+    /// at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
+    /// `unsafe`, `publishUnsupported` (the host's SFTP server lacks the
+    /// extension `message` names) or `failed`.
     kind: String,
     message: String,
 }
@@ -488,11 +503,11 @@ fn install_view(outcome: &InstallOutcome) -> GuardInstallResultView {
         InstallOutcome::Installed { .. } => "installed",
         InstallOutcome::Rejected(_) => "rejected",
         InstallOutcome::Left { .. } => "left",
-        InstallOutcome::Aside { .. } => "aside",
         InstallOutcome::Corrupted => "corrupted",
         InstallOutcome::NoExec => "noExec",
         InstallOutcome::CheckFailed => "checkFailed",
         InstallOutcome::Unsafe => "unsafe",
+        InstallOutcome::PublishUnsupported { .. } => "publishUnsupported",
         InstallOutcome::Failed(_) => "failed",
     };
     GuardInstallResultView {

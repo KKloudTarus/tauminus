@@ -5,7 +5,9 @@
 // Install helper and Update helper actions. The install starts only from a
 // click here, in Host tools or in the launcher's reason for an unavailable
 // agent, and runs only after the user confirms the offer the dialog shows
-// (and types the host name when the offer asks for it).
+// (and types the host name when the offer asks for it). A file that fails its
+// check at the helper's path is never replaced: the dialog shows the command
+// that removes it by hand.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -16,7 +18,9 @@ import {
   type GuardInstallResultView,
   type HostActionView,
   type InstallOfferView,
+  type RemoveStepView,
   installRequest,
+  textClipboard,
 } from "@/ipc/index.ts";
 
 import { messageOf } from "./hosts-store.ts";
@@ -32,25 +36,80 @@ export type HelperAction =
   | null;
 
 /**
- * The action a helper status offers. No helper gives Install helper, one that
- * fails its check gives Install helper again, an older one gives Update
- * helper, each with the offer it confirms. A host whose files could not be
- * read, or a guard that asks for a retry, gives Check again, which reads the
- * host once more. A noexec home, a Windows host and the other refusals give
- * nothing: their reason is all the user can act on. An installed helper gives
- * nothing. The backend's `action` decides, never the offer alone: a noexec
- * home keeps an offer and names no action.
+ * The action a helper status offers. No helper gives Install helper, an older
+ * one gives Update helper, each with the offer it confirms. A file that fails
+ * its check at the helper's path gives Check again, for after the user removed
+ * it by hand: no action replaces it. A host whose files could not be read, or
+ * a guard that asks for a retry, gives Check again too. A noexec home, a
+ * Windows host, a server without the link extension and the other refusals
+ * give nothing: their reason is all the user can act on. An installed helper
+ * gives nothing. The backend's `action` decides, never the offer alone: a
+ * noexec home keeps an offer and names no action.
  */
 export function helperAction(helper: HelperState): HelperAction {
   if (helper.state === "installed") return null;
-  const { action, offer, code } = helper;
+  const { action, offer, code, remove } = helper;
   if (action === "update" && offer) return { kind: "offer", label: "Update helper", offer };
-  if (action === "install" && offer) {
-    const label = code === "check-failed" ? "Install helper again" : "Install helper";
-    return { kind: "offer", label, offer };
+  if (action === "install" && offer) return { kind: "offer", label: "Install helper", offer };
+  if (remove || action === "retry" || code === "unchecked") {
+    return { kind: "check", label: "Check again" };
   }
-  if (action === "retry" || code === "unchecked") return { kind: "check", label: "Check again" };
   return null;
+}
+
+/** The step that clears the helper's path, when a file there fails its check. */
+export function removeStep(helper: HelperState | undefined): RemoveStepView | null {
+  return helper?.state === "unavailable" ? helper.remove : null;
+}
+
+async function writeClipboard(text: string): Promise<void> {
+  const clipboard = await textClipboard();
+  if (!clipboard) throw new Error("no clipboard");
+  await clipboard.writeText(text);
+}
+
+/**
+ * The manual step for a file that fails its check at the helper's path: the
+ * path, the command that removes it, and a button that copies the command.
+ */
+export function ManualStep({
+  step,
+  write = writeClipboard,
+}: {
+  step: RemoveStepView;
+  /** Puts text on the clipboard; tests pass their own. */
+  write?: (text: string) => Promise<void>;
+}) {
+  const [copied, setCopied] = useState<string>();
+  const copy = () => {
+    void write(step.command).then(
+      () => setCopied("Copied."),
+      () => setCopied("Copy failed. Select the command and copy it."),
+    );
+  };
+  return (
+    <fieldset className="tm-guard-manual">
+      <legend>Remove the file by hand</legend>
+      <p>
+        Tauminus does not replace this file. Stop the agents on this host first, then remove it on
+        the host:
+      </p>
+      <dl className="tm-guard-facts">
+        <dt>Path</dt>
+        <dd>
+          <code className="tm-guard-mono">{step.path}</code>
+        </dd>
+      </dl>
+      <div className="tm-guard-command">
+        <code className="tm-guard-mono" aria-label="Command">
+          {step.command}
+        </code>
+        <Button onClick={copy}>Copy</Button>
+      </div>
+      {copied === undefined ? null : <output>{copied}</output>}
+      <p>When the path is empty, check again and install the helper.</p>
+    </fieldset>
+  );
 }
 
 /** A status in one line. */
@@ -187,6 +246,12 @@ export function GuardHelperDialog({
         ? helperAction(view.helper)
         : null;
   const again = view.step === "ended" && next?.kind === "offer";
+  const manual =
+    view.step === "shown"
+      ? removeStep(view.helper)
+      : view.step === "ended"
+        ? removeStep(view.after)
+        : null;
   const check = view.step === "failed" || next?.kind === "check";
 
   return (
@@ -239,6 +304,7 @@ export function GuardHelperDialog({
             <p role="alert">{helperText(view.helper)}</p>
           )
         ) : null}
+        {manual ? <ManualStep step={manual} /> : null}
         {view.step === "review" ? (
           <Review
             offer={view.offer}
@@ -399,12 +465,14 @@ export function GuardHelperSection({
   }, [fetchStatus]);
   const read = fetchStatus;
   const action = helper ? helperAction(helper) : null;
+  const manual = failure === undefined ? removeStep(helper) : null;
   return (
     <section aria-label="Guard helper">
       <dl>
         <dt>Guard helper</dt>
         <dd>{failure ?? (helper ? helperText(helper) : "Reading the host...")}</dd>
       </dl>
+      {manual ? <ManualStep step={manual} /> : null}
       {action ? (
         <button
           type="button"
