@@ -149,10 +149,14 @@ impl SyncConnector for Connector {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&self.dir).map_err(|e| target_error(&e))?;
-        Ok(Arc::new(Remote::new(
+        Ok(Arc::new(Remote::with_library(
             self.target(target)?,
             SyncKey::from_bytes(**key),
             self.dir.join("state"),
+            self.dir
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .to_owned(),
         )))
     }
 

@@ -198,6 +198,271 @@ async fn both_clients_keep_the_upgraded_library() {
     }
 }
 
+async fn sync(remote: &Remote, store: &JsonSnippetStore) -> Library {
+    let merged = remote
+        .merge(SyncData {
+            snippets: store.load().await.unwrap(),
+            ..SyncData::default()
+        })
+        .await
+        .unwrap();
+    store.save(&merged.data.snippets).await.unwrap();
+    for part in [
+        SyncPart::Hosts,
+        SyncPart::Projects,
+        SyncPart::Snippets,
+        SyncPart::Identities,
+    ] {
+        remote.adopt(part).await.unwrap();
+    }
+    remote.publish().await.unwrap();
+    merged.data.snippets
+}
+
+#[tokio::test]
+async fn old_edits_after_upgrade_opens_survive_the_first_upgraded_sync() {
+    for mode in ["complete", "header-only", "missing-header"] {
+        let root = std::env::temp_dir().join(format!(
+            "tauminus-snippet-delay-{mode}-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let folder = Arc::new(Folder::new(root.join("target")));
+        let key = create(&*folder, "correct horse", Kdf::LEAST).unwrap();
+        let state = root.join("state");
+        let old = Remote::at_profile(folder.clone(), key, state.clone());
+        let legacy = JsonSnippetStore::new(root.join("snippets.json"));
+        let mut library = Library::new(vec![
+            snippet("first", "initial"),
+            snippet("removed", "intentional deletion"),
+            snippet("local-edit", "before"),
+        ])
+        .unwrap();
+        legacy.save(&library).await.unwrap();
+        sync(&old, &legacy).await;
+        let current = JsonSnippetStore::for_config(&root).await.unwrap();
+        library.put(snippet("old-only", "first edit")).unwrap();
+        legacy.save(&library).await.unwrap();
+        sync(&old, &legacy).await;
+        library.put(snippet("old-only", "second edit")).unwrap();
+        library.put(snippet("first", "legacy body")).unwrap();
+        legacy.save(&library).await.unwrap();
+        sync(&old, &legacy).await;
+        let upgraded_library = Library::new(vec![
+            snippet("first", "initial")
+                .with_description("upgraded description".into())
+                .unwrap(),
+            snippet("new-only", "added in upgraded library"),
+            snippet("local-edit", "after"),
+        ])
+        .unwrap();
+        current.save(&upgraded_library).await.unwrap();
+        if mode == "header-only" {
+            fs::remove_file(state.with_extension("doc")).unwrap();
+        } else if mode == "missing-header" {
+            fs::remove_file(&state).unwrap();
+        }
+        let upgraded = Remote::new(
+            folder.clone(),
+            join(&*folder, "correct horse").unwrap(),
+            state,
+        );
+        let merged = sync(&upgraded, &current).await;
+        let id = |name| SnippetId::parse(name).unwrap();
+        assert_eq!(
+            merged.get(&id("old-only")).unwrap().body(),
+            "second edit",
+            "{mode}"
+        );
+        assert_eq!(
+            merged.get(&id("first")).unwrap().body(),
+            "legacy body",
+            "{mode}"
+        );
+        assert_eq!(
+            merged.get(&id("first")).unwrap().description(),
+            "upgraded description",
+            "{mode}"
+        );
+        assert!(merged.get(&id("new-only")).is_some(), "{mode}");
+        assert_eq!(
+            merged.get(&id("local-edit")).unwrap().body(),
+            "after",
+            "{mode}"
+        );
+        assert!(merged.get(&id("removed")).is_none(), "{mode}");
+        assert!(!root.join("snippets-v2.seed").exists());
+        let observer = Remote::at_profile(
+            folder.clone(),
+            join(&*folder, "correct horse").unwrap(),
+            root.join("observer"),
+        );
+        assert_eq!(
+            observer
+                .merge(SyncData::default())
+                .await
+                .unwrap()
+                .data
+                .snippets,
+            merged
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn partial_backups_preserve_uncertain_records_and_empty_files_apply_deletions() {
+    for mode in ["no-ancestor", "no-previous", "neither", "empty"] {
+        let root = std::env::temp_dir().join(format!(
+            "tauminus-snippet-partial-{mode}-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let folder = Arc::new(Folder::new(root.join("target")));
+        let key = create(&*folder, "correct horse", Kdf::LEAST).unwrap();
+        let state = root.join("state");
+        let old = Remote::at_profile(folder.clone(), key, state.clone());
+        let legacy = JsonSnippetStore::new(root.join("snippets.json"));
+        let mut data = Library::new(vec![snippet("known", "original")]).unwrap();
+        legacy.save(&data).await.unwrap();
+        sync(&old, &legacy).await;
+        let current = JsonSnippetStore::for_config(&root).await.unwrap();
+        data.put(snippet("late", "old client")).unwrap();
+        legacy.save(&data).await.unwrap();
+        sync(&old, &legacy).await;
+        let peer = Remote::at_profile(
+            folder.clone(),
+            join(&*folder, "correct horse").unwrap(),
+            root.join("peer"),
+        );
+        let peer_store = JsonSnippetStore::new(root.join("peer.json"));
+        peer_store
+            .save(&Library::new(vec![snippet("remote", "fresh peer")]).unwrap())
+            .await
+            .unwrap();
+        sync(&peer, &peer_store).await;
+        if mode == "no-ancestor" || mode == "neither" {
+            fs::remove_file(root.join("snippets-v2.seed")).unwrap();
+            current.save(&Library::default()).await.unwrap();
+        }
+        if mode == "no-previous" || mode == "neither" {
+            fs::remove_file(root.join("snippets.json")).unwrap();
+        } else if mode == "empty" {
+            legacy.save(&Library::default()).await.unwrap();
+        }
+        let upgraded = Remote::new(
+            folder.clone(),
+            join(&*folder, "correct horse").unwrap(),
+            state,
+        );
+        let merged = sync(&upgraded, &current).await;
+        for (name, present) in [
+            ("known", mode != "empty"),
+            ("late", mode != "empty"),
+            ("remote", true),
+        ] {
+            assert_eq!(
+                merged.get(&SnippetId::parse(name).unwrap()).is_some(),
+                present,
+                "{mode}: {name}"
+            );
+        }
+        let observer = Remote::at_profile(
+            folder.clone(),
+            join(&*folder, "correct horse").unwrap(),
+            root.join("observer"),
+        );
+        assert_eq!(
+            observer
+                .merge(SyncData::default())
+                .await
+                .unwrap()
+                .data
+                .snippets,
+            merged
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_durable_fork_retries_cleanup_only_for_its_own_ancestor() {
+    for replace in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "tauminus-snippet-clean-{replace}-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let folder = Arc::new(Folder::new(root.join("target")));
+        let key = create(&*folder, "correct horse", Kdf::LEAST).unwrap();
+        let state = root.join("state");
+        let legacy = JsonSnippetStore::new(root.join("snippets.json"));
+        legacy
+            .save(&Library::new(vec![snippet("known", "stored")]).unwrap())
+            .await
+            .unwrap();
+        let _current = JsonSnippetStore::for_config(&root).await.unwrap();
+        let remote = Remote::new(folder.clone(), key, state.clone());
+        remote.inner.prepare_snippet_profile().unwrap();
+        let seed = root.join("snippets-v2.seed");
+        assert!(seed.is_file());
+        if replace {
+            fs::remove_file(root.join("snippets-v2.json")).unwrap();
+            let _new = JsonSnippetStore::for_config(&root).await.unwrap();
+        }
+        let contents = fs::read(&seed).unwrap();
+        let restarted = Remote::new(
+            folder.clone(),
+            join(&*folder, "correct horse").unwrap(),
+            state,
+        );
+        let loaded = restarted.inner.load();
+        if replace {
+            assert!(
+                matches!(loaded, Err(super::SyncError::Target(message)) if message.contains("different upgrades"))
+            );
+            assert_eq!(fs::read(&seed).unwrap(), contents);
+        } else {
+            loaded.unwrap();
+            assert!(!seed.exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_pre_upgrade_staged_value_keeps_its_stamp_against_a_later_peer_edit() {
+    let root = std::env::temp_dir().join(format!("tauminus-snippet-stage-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let folder = Arc::new(Folder::new(root.join("target")));
+    let key = create(&*folder, "correct horse", Kdf::LEAST).unwrap();
+    let state = root.join("state");
+    let old = Remote::at_profile(folder.clone(), key, state.clone());
+    let legacy = JsonSnippetStore::new(root.join("snippets.json"));
+    sync(&old, &legacy).await;
+    let peer = Remote::at_profile(
+        folder.clone(),
+        join(&*folder, "correct horse").unwrap(),
+        root.join("other"),
+    );
+    let peer_store = JsonSnippetStore::new(root.join("other-snippets.json"));
+    let library = |body| Library::new(vec![snippet("p", body)]).unwrap();
+    peer_store.save(&library("before")).await.unwrap();
+    sync(&peer, &peer_store).await;
+    let staged = old.merge(SyncData::default()).await.unwrap();
+    legacy.save(&staged.data.snippets).await.unwrap();
+    let current = JsonSnippetStore::for_config(&root).await.unwrap();
+    peer_store.save(&library("after")).await.unwrap();
+    sync(&peer, &peer_store).await;
+    let upgraded = Remote::new(
+        folder.clone(),
+        join(&*folder, "correct horse").unwrap(),
+        state,
+    );
+    assert_eq!(sync(&upgraded, &current).await, library("after"));
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn a_header_only_legacy_backup_recovers_its_published_snippets() {
     let root = std::env::temp_dir().join(format!("tauminus-snippet-header-{}", std::process::id()));

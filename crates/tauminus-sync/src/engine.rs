@@ -259,6 +259,8 @@ struct State {
     /// objects. Its own-object cleanup otherwise removes that newer format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snippet_fork: Option<snippet_profile::LibraryFork>,
     /// Earlier local publishers also receive conflicts on their original stamps.
     /// A sequence marks cleanup still owed through the last locally committed snapshot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -373,6 +375,7 @@ impl State {
         });
         Ok(Self {
             previous_publisher: None,
+            snippet_fork: None,
             publisher_history: BTreeMap::new(),
             local_schema: BASE_SCHEMA,
             clock: Clock::new(device.clone()),
@@ -459,6 +462,7 @@ struct Inner {
     key: SyncKey,
     state_path: PathBuf,
     legacy_path: Option<PathBuf>,
+    snippet_directory: Option<PathBuf>,
     pending: Mutex<Option<Pending>>,
     /// Wall-clock milliseconds; a test moves it.
     now: fn() -> u64,
@@ -473,6 +477,16 @@ impl Remote {
     /// `state_path` for the independently editable v2 snippet library.
     #[must_use]
     pub fn new(target: Arc<dyn Target>, key: SyncKey, state_path: PathBuf) -> Self {
+        let directory = state_path.parent().unwrap_or(Path::new(".")).to_owned();
+        Self::with_library(target, key, state_path, directory)
+    }
+
+    pub(crate) fn with_library(
+        target: Arc<dyn Target>,
+        key: SyncKey,
+        state_path: PathBuf,
+        directory: PathBuf,
+    ) -> Self {
         let mut dir = state_path.as_os_str().to_owned();
         dir.push(".snippets-v2");
         Self {
@@ -482,6 +496,7 @@ impl Remote {
                 key,
                 state_path: PathBuf::from(dir).join("state"),
                 legacy_path: Some(state_path),
+                snippet_directory: Some(directory),
                 pending: Mutex::new(None),
                 now: now_ms,
             }),
@@ -508,6 +523,7 @@ impl Remote {
                 key,
                 state_path,
                 legacy_path: None,
+                snippet_directory: None,
                 pending: Mutex::new(None),
                 now,
             }),
@@ -777,12 +793,22 @@ fn merge_legacy(
     notices: &mut Vec<String>,
 ) -> Result<LegacyMerge, SyncError> {
     let mut flat = encoded.flat()?;
+    let deleted = state
+        .snippet_fork
+        .as_ref()
+        .map(|fork| fork.reconcile(&mut flat, &state.doc, staged))
+        .transpose()?
+        .unwrap_or_default();
     let stamp_base = if state.joined { &state.doc } else { theirs };
     keep_legacy_fields(&mut flat, stamp_base);
     carry_empty_host_order(&mut flat, &state.doc, staged);
-    let (merged, found, edited) = join_docs(
+    let (mut merged, found, mut edited) = join_docs(
         JoinInput {
             base: &state.doc,
+            ancestor: state
+                .snippet_fork
+                .as_ref()
+                .and_then(|fork| fork.seed.as_ref()),
             theirs,
             flat: &flat,
             staged,
@@ -793,6 +819,14 @@ fn merge_legacy(
         now,
         notices,
     );
+    for key in deleted {
+        let record = merged.records.entry(key).or_default();
+        if record.alive() {
+            record.fields.clear();
+            record.gone = Some(state.clock.tick(now));
+            edited = true;
+        }
+    }
     let (data, repairs, cut) = lists_of(&merged)?;
     notices.extend(cut);
     // Changes made by legacy list validation and repair also travel to peers.
@@ -857,7 +891,18 @@ impl Inner {
     fn load(&self) -> Result<(State, bool), SyncError> {
         self.prepare_snippet_profile()?;
         let header = self.read_local(&self.state_path, "state")?;
-        self.decode_header(header.as_deref().map(Vec::as_slice))
+        let (state, present) = self.decode_header(header.as_deref().map(Vec::as_slice))?;
+        if let (Some(directory), Some(generation)) = (
+            self.snippet_directory.as_deref(),
+            state
+                .snippet_fork
+                .as_ref()
+                .and_then(|fork| fork.generation.as_deref()),
+        ) {
+            tauminus_store::JsonSnippetStore::finish_fork(directory, generation)
+                .map_err(|error| SyncError::Target(error.to_string()))?;
+        }
+        Ok((state, present))
     }
 
     fn decode_header(&self, header: Option<&[u8]>) -> Result<(State, bool), SyncError> {
@@ -1422,6 +1467,9 @@ impl Inner {
             SyncPart::Snippets => ("snippets", &["snippet:"]),
             SyncPart::Identities => ("identities", &["identity:"]),
         };
+        if part == SyncPart::Snippets {
+            pending.state.snippet_fork = None;
+        }
         let of_part = |key: &String| kinds.iter().any(|k| key.starts_with(k));
         pending.adopted.insert(name);
         let whole = pending.adopted.len() == PARTS;
@@ -1780,6 +1828,7 @@ fn unpack(packed: &[u8], limit: u64) -> Result<zeroize::Zeroizing<Vec<u8>>, Sync
 /// target's values, and each of this device's that lost is a clash; what
 /// only this device holds stays a change of its own. O(c log n).
 fn take_theirs(
+    ancestor: Option<&Flat>,
     theirs: &Doc,
     mine: &mut Doc,
     changed: &mut BTreeSet<(String, String)>,
@@ -1788,6 +1837,14 @@ fn take_theirs(
 ) {
     for (key, field) in std::mem::take(changed) {
         let cell = theirs.records.get(&key).and_then(|r| r.fields.get(&field));
+        // A first sync with a known snippet ancestor can distinguish a real
+        // local edit from a peer field that still holds the original value.
+        if let Some(original) = ancestor.and_then(|records| records.get(&key))
+            && cell.is_some_and(|old| original.get(&field) == Some(&old.value))
+        {
+            changed.insert((key, field));
+            continue;
+        }
         match (cell, mine.records.get_mut(&key)) {
             (Some(cell), Some(record)) => {
                 if let Some(lost) = record.fields.insert(field.clone(), cell.clone()) {
@@ -1861,6 +1918,7 @@ impl Read {
 
 #[derive(Clone, Copy)]
 struct JoinInput<'a> {
+    ancestor: Option<&'a Flat>,
     base: &'a Doc,
     theirs: &'a Doc,
     flat: &'a Flat,
@@ -1881,6 +1939,7 @@ fn join_docs(
     notices: &mut Vec<String>,
 ) -> (Doc, Vec<Clash>, bool) {
     let JoinInput {
+        ancestor,
         base,
         theirs,
         flat,
@@ -1892,7 +1951,14 @@ fn join_docs(
     let (mut mine, mut changed) = stamp_with(base, staged, flat, clock, now, !first);
     let mut found = Vec::new();
     if first {
-        take_theirs(theirs, &mut mine, &mut changed, device, &mut found);
+        take_theirs(
+            ancestor,
+            theirs,
+            &mut mine,
+            &mut changed,
+            device,
+            &mut found,
+        );
     }
     // What clashes need of this device's side: the records it changed.
     // Each record once: `changed` holds it once per field. O(c + r·s).

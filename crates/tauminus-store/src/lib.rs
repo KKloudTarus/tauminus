@@ -610,6 +610,27 @@ impl HostStore for JsonHostStore {
 #[derive(Debug, Clone)]
 pub struct JsonSnippetStore(JsonFile, Option<JsonFile>);
 
+/// Inputs retained across the local library split and a later first sync.
+#[derive(Debug)]
+pub struct SnippetForkLibraries {
+    pub generation: Option<String>,
+    pub seed: Option<Library>,
+    pub previous: Option<Library>,
+}
+
+fn split_snippet_seed(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
+    let invalid = || StoreError::Corrupt("invalid snippet migration ancestor".into());
+    let end = bytes.iter().position(|b| *b == b'\n').ok_or_else(invalid)?;
+    let generation = std::str::from_utf8(&bytes[..end]).map_err(|_| invalid())?;
+    if generation.is_empty()
+        || generation.len() > 64
+        || !generation.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(invalid());
+    }
+    Ok((generation, &bytes[end + 1..]))
+}
+
 impl JsonSnippetStore {
     /// Seed the upgraded library once. A running older client retains its own
     /// file, including if it retries a save after a failed reload.
@@ -623,28 +644,92 @@ impl JsonSnippetStore {
             .load_at(Library::default, snippets::from_json)
             .await?;
         if version.0.is_none() {
-            let legacy = Self::new(directory.join("snippets.json"));
-            let library = legacy.load().await?;
-            version = match current
-                .0
-                .save_at(snippets::to_json(&library), version, None, None)
-                .await
-            {
-                Ok(written) => written,
-                // Another window seeded first. Validate its result rather than
-                // assuming the new destination can be parsed.
-                Err(StoreError::Conflict) => {
-                    current
-                        .0
-                        .load_at(Library::default, snippets::from_json)
-                        .await?
-                        .1
+            let dir = directory.to_owned();
+            version = blocking(move || {
+                let path = dir.join("snippets-v2.json");
+                let _writer = lock_writers(&path, "snippet library")?;
+                if let Some(bytes) = read_with(&path, true)? {
+                    snippets::from_json(&bytes).map_err(StoreError::Corrupt)?;
+                    return Ok(StoreVersion(Some(fingerprint(&bytes))));
                 }
-                Err(error) => return Err(error),
-            };
+                let legacy = read_with(&dir.join("snippets.json"), true)?;
+                let seed = legacy
+                    .as_deref()
+                    .map(snippets::from_json)
+                    .transpose()
+                    .map_err(StoreError::Corrupt)?
+                    .unwrap_or_default();
+                let bytes = snippets::to_json(&seed).map_err(std::io::Error::other)?;
+                if bytes.len() as u64 > MAX_FILE {
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "upgraded snippet library exceeds the file size limit",
+                    )));
+                }
+                // Write the shared ancestor before exposing the independently editable copy.
+                // It contains only snippet fields and needs no unlocked sync key.
+                let mut snapshot = new_id().into_bytes();
+                snapshot.push(b'\n');
+                snapshot.extend_from_slice(&bytes);
+                write_atomic(&dir.join("snippets-v2.seed"), &snapshot, &new_id())?;
+                write_atomic(&path, &bytes, &new_id())?;
+                Ok(StoreVersion(Some(fingerprint(&bytes))))
+            })
+            .await?;
         }
         *lock(&current.0.seen) = Some(version.0);
         Ok(current)
+    }
+
+    /// The common ancestor and the old writer's current library, for the first upgraded sync.
+    ///
+    /// # Errors
+    /// Returns an error if a present library is unreadable or invalid.
+    pub fn fork_libraries(directory: &Path) -> Result<Option<SnippetForkLibraries>, StoreError> {
+        if !directory.join("snippets-v2.json").try_exists()? {
+            return Ok(None);
+        }
+        let snapshot = read_with_limit(&directory.join("snippets-v2.seed"), true, MAX_FILE + 65)?;
+        let (generation, seed) = match snapshot.as_deref() {
+            Some(bytes) => {
+                let (generation, library) = split_snippet_seed(bytes)?;
+                (
+                    Some(generation.to_owned()),
+                    Some(snippets::from_json(library).map_err(StoreError::Corrupt)?),
+                )
+            }
+            None => (None, None),
+        };
+        let previous = read_with(&directory.join("snippets.json"), true)?
+            .as_deref()
+            .map(snippets::from_json)
+            .transpose()
+            .map_err(StoreError::Corrupt)?;
+        Ok(Some(SnippetForkLibraries {
+            generation,
+            seed,
+            previous,
+        }))
+    }
+
+    /// Remove only the ancestor identified in the durable sync header.
+    ///
+    /// # Errors
+    /// Returns an error if a present ancestor cannot be inspected or removed.
+    pub fn finish_fork(directory: &Path, generation: &str) -> Result<(), StoreError> {
+        let path = directory.join("snippets-v2.seed");
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let _writer = lock_writers(&directory.join("snippets-v2.json"), "snippet library")?;
+        if let Some(bytes) = read_with_limit(&path, true, MAX_FILE + 65)? {
+            if split_snippet_seed(&bytes)?.0 != generation {
+                return Err(StoreError::Corrupt(
+                    "the snippet library and sync state come from different upgrades; restore a matching library and sync profile before syncing".into()
+                ));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
     }
 
     pub fn new(path: PathBuf) -> Self {
@@ -892,6 +977,10 @@ fn read_limited(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
 /// its type is then checked on the handle. The messages carry no path: they
 /// cross IPC.
 fn read_with(path: &Path, strict: bool) -> Result<Option<Vec<u8>>, StoreError> {
+    read_with_limit(path, strict, MAX_FILE)
+}
+
+fn read_with_limit(path: &Path, strict: bool, limit: u64) -> Result<Option<Vec<u8>>, StoreError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     if strict {
@@ -924,11 +1013,11 @@ fn read_with(path: &Path, strict: bool) -> Result<Option<Vec<u8>>, StoreError> {
         ));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE {
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(StoreError::Corrupt(format!(
             "the file is larger than {} MiB",
-            MAX_FILE / 1024 / 1024
+            limit / 1024 / 1024
         )));
     }
     Ok(Some(bytes))
