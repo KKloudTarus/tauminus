@@ -291,6 +291,7 @@ async fn a_local_folder_keeps_its_native_backslash_component() {
         parent: dir.to_str().unwrap().into(),
         name: name.into(),
         local_source,
+        source_sessions: vec![],
         mode: Some(0o700),
         modified: None,
     };
@@ -372,6 +373,7 @@ async fn remote_folder_component_uses_the_download_name_policy() {
         parent: dir.to_str().unwrap().into(),
         name: name.into(),
         local_source: false,
+        source_sessions: vec![],
         mode: Some(0o700),
         modified: None,
     };
@@ -435,6 +437,7 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
                 parent: parent.to_str().unwrap().into(),
                 name: "folder".into(),
                 local_source: true,
+                source_sessions: vec![],
                 mode: Some(mode(&source)),
                 modified: Some(1_600_000_000),
             },
