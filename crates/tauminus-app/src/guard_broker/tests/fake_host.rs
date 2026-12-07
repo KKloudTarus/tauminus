@@ -75,6 +75,8 @@ pub(super) struct FsState {
     pub(super) log: Option<Arc<Mutex<Vec<String>>>>,
     /// Runs once, the first time this path is looked at with `lstat`.
     pub(super) on_lstat: Option<(String, Box<dyn FnOnce() + Send>)>,
+    /// Runs once, right after a staged file is published.
+    pub(super) on_publish: Option<Box<dyn FnOnce() + Send>>,
     /// The looks (`lstat`, `list`) at a path that fail with a dropped link
     /// before it answers again: the count left for each path.
     pub(super) drop_looks: BTreeMap<String, usize>,
@@ -265,11 +267,15 @@ impl Stage {
             });
         }
         state.nodes.insert(to.to_owned(), node.expect("staged"));
+        let hook = state.on_publish.take();
         drop(state);
         self.fs.note(format!(
             "{} {to}",
             if replace { "replace" } else { "publish" }
         ));
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(())
     }
 }

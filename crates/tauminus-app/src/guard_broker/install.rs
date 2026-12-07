@@ -1041,8 +1041,12 @@ impl HelperInstaller {
             // a host retargeted meanwhile, or a policy saved while the consent
             // record was being stored, is refused, and nothing more is written.
             // Removing this install's own partial is not refused: it goes over
-            // the same connection to the same host.
-            let reaches_host = !matches!(step, Step::Done(_) | Step::Consent | Step::Discard);
+            // the same connection to the same host. Neither is the final run:
+            // the helper is published by then, and the run writes nothing.
+            let reaches_host = !matches!(
+                step,
+                Step::Done(_) | Step::Consent | Step::Discard | Step::Final
+            );
             if reaches_host && let Err(why) = self.still_confirmed(&confirmed).await {
                 break InstallOutcome::Rejected(why);
             }

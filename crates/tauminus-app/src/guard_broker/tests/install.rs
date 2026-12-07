@@ -1598,3 +1598,18 @@ async fn a_failed_locator_look_over_a_trusted_file_is_unchecked_and_never_check_
     assert_eq!(why, Unavailable::CheckFailed);
     assert!(offer.is_some());
 }
+
+/// A policy saved after the helper is published does not undo the install:
+/// the final run writes nothing, so the install reports the helper it put in
+/// place, closes its record as done and forgets the "none" kept for the host.
+#[tokio::test]
+async fn a_policy_saved_after_the_publish_still_reports_the_installed_helper() {
+    let rig = rig();
+    let asked = request(&offer(&rig).await);
+    let guard = Arc::clone(&rig.guard);
+    rig.fs.state().on_publish = Some(Box::new(move || guard.0.lock().unwrap().revision += 1));
+    let outcome = rig.installer.install(asked, Origin::User).await;
+    assert!(outcome.installed(), "{outcome:?}");
+    assert!(rig.fs.node(&helper_path()).is_some());
+    assert_eq!(*rig.locator.forgot.lock().unwrap(), 1);
+}
