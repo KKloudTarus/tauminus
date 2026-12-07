@@ -499,6 +499,7 @@ export function Root({
           controller={shell.settings.controller}
           client={shell.settings.client}
           hosts={settingsHosts}
+          historyShell={shell}
           preflight={shell.preflight}
           agents={shell.agents}
           installs={shell.installs}
@@ -531,6 +532,7 @@ export function Root({
           initialSection={hostTools.section}
           initialEdit={hostTools.edit}
           initialGroup={hostTools.group}
+          initialTerminalTab={hostTools.terminalTab}
           initialSnippet={hostTools.snippet}
           tunnelProject={hostTools.tunnelProject}
           onClose={() => shell.closeHostTools()}

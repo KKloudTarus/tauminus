@@ -606,7 +606,7 @@ export class TerminalController {
       /** The prod guard for the saved host behind this terminal. */
       guard?: GuardSource;
       /** Where the commands this terminal runs are recorded. */
-      record?: (entry: RecordedCommand) => void;
+      beginRecord?: () => ((entry: RecordedCommand) => void) | undefined;
       /** The highlight rules for this pane's host, or the defaults. */
       highlights?: HighlightSource;
       /** The trigger rules for this pane's host, and what to do when one fires. */
@@ -822,12 +822,12 @@ export class TerminalController {
       for (const waiter of this.#parseWaiters) waiter();
       this.#parseWaiters.clear();
     });
-    const record = options.record;
-    this.#recorder = record
+    const beginRecord = options.beginRecord;
+    this.#recorder = beginRecord
       ? new CommandRecorder({
           screen: () => this.terminal.buffer.active,
           mark: () => this.terminal.registerMarker(0),
-          record,
+          beginRecord,
           now: () => Date.now(),
         })
       : undefined;
@@ -2489,6 +2489,10 @@ export class TerminalController {
         })
         .catch(() => {});
     }, OFFER_MS);
+  }
+
+  discardPendingHistory(): void {
+    this.#recorder?.discard();
   }
 
   /** The recording of this pane in progress, if any. For `useSyncExternalStore`. */
