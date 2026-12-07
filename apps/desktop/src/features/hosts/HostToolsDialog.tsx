@@ -4,6 +4,7 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
 import type { AppShell, SnippetTarget } from "@/app/shell.ts";
+import { SftpPage } from "@/features/files/SftpPage.tsx";
 import { HistoryPanel } from "@/features/history/HistoryPanel.tsx";
 import { SessionLogsPanel } from "@/features/recording/SessionLogsPanel.tsx";
 import { SnippetsPage } from "@/features/snippets/SnippetsPage.tsx";
@@ -15,6 +16,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
+import { GuardHelperSection, loginWatch } from "./GuardHelper.tsx";
 import { useEditorRun } from "./editor-run.ts";
 import { GroupForm, HostForm } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
@@ -190,9 +192,9 @@ const commands = {
 export function HostToolsDialog({
   shell,
   initialHost,
+  initialSection = "Hosts",
   initialEdit = false,
   initialGroup,
-  initialSection = "Hosts",
   initialTerminalTab,
   initialSnippet,
   tunnelProject,
@@ -200,8 +202,8 @@ export function HostToolsDialog({
 }: {
   shell: AppShell;
   initialHost: string | null;
-  initialEdit?: boolean;
   initialSection?: Section | undefined;
+  initialEdit?: boolean;
   initialTerminalTab?: "History" | "Session logs" | undefined;
   initialSnippet?: { id: string; target: SnippetTarget } | undefined;
   tunnelProject?: string | undefined;
@@ -361,10 +363,8 @@ export function HostToolsDialog({
     else setMessage(result.reason);
   };
   const browse = () => {
-    if (host) {
-      onClose();
-      shell.openFiles(host);
-    }
+    setSection("SFTP");
+    setLevel("page");
   };
   const toggleFavourite = async () => {
     if (!host || savingFavourite) return;
@@ -499,7 +499,7 @@ export function HostToolsDialog({
         <output>
           {section === "Tunnels" &&
             host &&
-            (host.protocol === "ssh" ? "Supervised SSH link · " : "Terminal connection · ")}
+            (host.protocol === "ssh" ? "Supervised SSH link � " : "Terminal connection � ")}
           {connection}
         </output>
       </div>
@@ -735,6 +735,15 @@ export function HostToolsDialog({
                         client={shell.preflight}
                         host={host?.id ?? null}
                       />
+                      {host?.guarded ? (
+                        <GuardHelperSection
+                          key={host.id}
+                          client={shell.guard}
+                          hostId={host.id}
+                          label={host.label}
+                          watch={loginWatch(host, link, vault.identities)}
+                        />
+                      ) : null}
                       <h4>Projects</h4>
                       <ul>
                         {projects
@@ -766,7 +775,18 @@ export function HostToolsDialog({
                   )}
                 </>
               )}
-              {(section === "SFTP" || (section === "Hosts" && host)) && (
+              {section === "SFTP" && shell.files && (
+                <SftpPage
+                  key={target}
+                  client={shell.files}
+                  shell={shell}
+                  target={target}
+                  hosts={view.hosts}
+                  links={hostLinks}
+                  compact={compact}
+                />
+              )}
+              {section === "Hosts" && host && (
                 <button
                   type="button"
                   className="btn"
