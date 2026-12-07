@@ -215,6 +215,8 @@
     "allow-history-search",
     "allow-history-output",
     "allow-history-clear",
+    "allow-history-clear-session",
+    "allow-history-storage",
     "allow-sync-status",
     "allow-sync-listen",
     "allow-sync-create",

@@ -217,6 +217,8 @@ const COMMANDS: &[&str] = &[
     "history_search",
     "history_output",
     "history_clear",
+    "history_clear_session",
+    "history_storage",
     "sync_status",
     "sync_listen",
     "sync_create",

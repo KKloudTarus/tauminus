@@ -617,11 +617,11 @@ fn initialize(conn: &mut Connection) -> Result<(), HistoryError> {
         // Older commands have no reliable association with a project or session.
         tx.execute_batch(
             "ALTER TABLE entries ADD COLUMN project TEXT;
-             ALTER TABLE entries ADD COLUMN session TEXT;
-             CREATE INDEX entries_session ON entries(session) WHERE session IS NOT NULL;",
+             ALTER TABLE entries ADD COLUMN session TEXT;",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS entries_session ON entries(session) WHERE session IS NOT NULL;")?;
     // A clear cut short may have left word-by-word deletion off.
     tx.execute_batch("INSERT INTO entries_fts (entries_fts, rank) VALUES ('secure-delete', 1);")?;
     tx.commit()?;
