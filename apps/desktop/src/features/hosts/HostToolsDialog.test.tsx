@@ -15,7 +15,13 @@ import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeTriggers } from "@/ipc/fake-triggers.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { ForwardSpec, HostsClient, SnippetView, TriggerSetView } from "@/ipc/index.ts";
+import type {
+  ForwardSpec,
+  HostsClient,
+  SessionEvents,
+  SnippetView,
+  TriggerSetView,
+} from "@/ipc/index.ts";
 
 import { GROUP_CHANGING } from "./HostEditForm.tsx";
 import { HostToolsDialog } from "./HostToolsDialog.tsx";
@@ -82,10 +88,18 @@ async function open(
   at: At,
   snippets?: readonly SnippetView[],
   sets?: readonly TriggerSetView[],
+  track?: (spec: string, events: SessionEvents) => void,
 ) {
   const projects = fakeProjects({ home: "/home/me", folders: [{ host: null, path: "/home/me" }] });
+  const sessions = fakeSessionsOver(projects);
   const app = new AppShell({
-    sessions: fakeSessionsOver(projects),
+    sessions: {
+      ...sessions,
+      open: (spec, size, events) => {
+        track?.(spec.kind, events);
+        return sessions.open(spec, size, events);
+      },
+    },
     projects,
     hosts: client,
     layout: fakeLayout(),
@@ -837,6 +851,95 @@ describe("Host tools edit form", () => {
       env: [{ name: "LANG", value: "C" }],
     });
   });
+
+  it("rebases a stale draft after a published group deletion and a failed first save", async () => {
+    const base = fakeHosts();
+    await base.saveGroup({ name: "ops", settings: { port: 2222 } });
+    const group = (await base.list()).groups[0]!.id;
+    await base.saveHost({ label: "db", address: "db.lan", group });
+    const stale = await base.list();
+    let reloaded = false;
+    let saves = 0;
+    const client: HostsClient = {
+      ...base,
+      list: () => (reloaded ? base.list() : Promise.resolve(stale)),
+      async deleteGroup(id) {
+        await base.deleteGroup(id);
+        throw new Error("directory flush failed");
+      },
+      async saveHost(host) {
+        saves += 1;
+        if (!reloaded) {
+          reloaded = true;
+          throw new Error("host list changed; retry");
+        }
+        return base.saveHost(host);
+      },
+    };
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.element(screen.getByText(/directory flush failed/)).toBeVisible();
+    await screen.getByRole("button", { name: "Cancel" }).click();
+    await screen.getByRole("combobox", { name: "Group" }).selectOptions("");
+    const save = screen.getByRole("button", { name: "Save", exact: true });
+    await save.click();
+    await expect.element(screen.getByRole("textbox", { name: /^Port/u })).toHaveValue("2222");
+    await save.click();
+    await expect.poll(left).toBe(true);
+    expect(saves).toBe(2);
+    expect(hosts()[0]!.settings.port).toBe(2222);
+  });
+
+  it.each(["telnet", "mosh"] as const)(
+    "tracks the selected %s host across background tabs and last-session loss",
+    async (protocol) => {
+      const base = fakeHosts();
+      await base.saveHost({ label: "db", address: "db.lan", protocol });
+      let lose: (() => void) | undefined;
+      const { app, screen, hosts } = await open(
+        base,
+        { host: "db" },
+        undefined,
+        undefined,
+        (kind, events) => {
+          if (kind === protocol) lose = () => events.onExit(null, true);
+        },
+      );
+      await screen.getByRole("button", { name: "Cancel" }).click();
+      const field = screen.getByText("Connection", { exact: true }).first();
+      const value = () => field.element().nextElementSibling?.textContent;
+      expect(app.connectHost(hosts()[0]!).ok).toBe(true);
+      const terminal = app.activeController()!;
+      const container = document.createElement("div");
+      document.body.append(container);
+      try {
+        terminal.attach(container);
+        await expect.poll(() => terminal.getStatus().kind).toBe("running");
+        await app.newLocalTerminal();
+        expect(app.activeController()).not.toBe(terminal);
+        await expect
+          .poll(value)
+          .toBe(
+            protocol === "telnet"
+              ? "Connected with 1 session"
+              : "Mosh client running with 1 session. Remote health unknown",
+          );
+        await expect
+          .element(
+            screen.getByText(
+              protocol === "mosh" ? "Not read for Mosh hosts" : "Not read for Telnet hosts",
+            ),
+          )
+          .toBeVisible();
+        lose!();
+        await expect.poll(value).toBe("Disconnected: the connection was lost");
+      } finally {
+        container.remove();
+      }
+    },
+  );
 
   it("waits for a committed group delete's reply before it saves the host", async () => {
     const base = fakeHosts();

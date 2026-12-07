@@ -925,6 +925,45 @@ async fn login_revisions_follow_effective_inheritance_instead_of_inventory_edits
     assert!(!override_changes.has_changed().unwrap());
 }
 
+#[tokio::test]
+async fn a_published_group_delete_with_a_failed_flush_updates_the_live_host_before_retry() {
+    let (store, book) = book().await;
+    let (host_id, group_id) = guarded_host(&book).await;
+    book.edit(|inventory| {
+        let mut group = inventory.group(&group_id).unwrap().clone();
+        group.settings.port = Some(2222);
+        inventory.put_group(group)
+    })
+    .await
+    .unwrap();
+    *store.import_fault.lock().unwrap() = Some(ImportFault::DirectoryFlush);
+    let error = book
+        .edit(|inventory| inventory.remove_group(&group_id).map(drop))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("directory flush failed"));
+    assert!(book.snapshot().await.group(&group_id).is_none());
+    let mut host = book.snapshot().await.host(&host_id).unwrap().clone();
+    assert_eq!(host.settings.port, Some(2222));
+    host.label = Label::parse("db renamed").unwrap();
+    book.edit(|inventory| inventory.put_host(host))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .saved
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .host(&host_id)
+            .unwrap()
+            .settings
+            .port,
+        Some(2222)
+    );
+}
+
 fn deny(patterns: &[&str]) -> tauminus_domain::GuardSettings {
     let patterns = patterns
         .iter()
