@@ -66,6 +66,7 @@ import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
 import { InventoryStore } from "@/features/hosts/inventory-store.ts";
 import { plainAgentSpec, rememberPaneConversation, resumeLostPane } from "./agent-conversation.ts";
 import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
+import { HeldCalls } from "@/features/agents/held-calls.ts";
 import { AgentsStore } from "@/features/agents/agents-store.ts";
 import { AvatarStore } from "@/features/hosts/avatar-store.ts";
 import { ProjectsStore } from "@/features/hosts/projects-store.ts";
@@ -253,6 +254,7 @@ interface ShellState {
   sidebar: SidebarLayout;
   /** The Inspector's width, saved per device in `state.db`. */
   inspectorWidth: number;
+  capturesOpen: boolean;
   /** The layout the frame is in; a narrow window shows the rail and the tree as a sheet. */
   frameMode: FrameMode;
   /** Whether the narrow window's tree sheet is open. Never saved. */
@@ -386,6 +388,7 @@ export class AppShell {
    * the tab strip reads a tab's live status through.
    */
   readonly agentSessions: AgentsStore | undefined;
+  readonly heldCalls: HeldCalls;
   /** The projects the host tree shows. */
   readonly projects: ProjectsStore;
   /** Each project row's forge mark and GitHub owner avatar. */
@@ -578,7 +581,30 @@ export class AppShell {
         )
       : undefined;
     this.agentSessions = options.agentSessions ? new AgentsStore(options.agentSessions) : undefined;
-    this.agentSessions?.start();
+    this.heldCalls = new HeldCalls(
+      this.guard,
+      (reason) => this.toast(reason),
+      (call) => {
+        const row = this.agentSessions
+          ?.backendRows()
+          .find((agent) => agent.key.hostId === call.hostId && agent.agent === call.agent);
+        const key = row && agentKeyId(row.key);
+        if (key && (this.#watchShownKey === key || this.agentSessions?.isCancelling(key))) return;
+        const scope = JSON.stringify([
+          "held tool call",
+          call.hostId,
+          row?.projectId ?? key ?? call.agent,
+        ]);
+        if (this.#notices.allow(scope, Date.now()) === true)
+          this.toast("An agent needs permission to run a tool call.");
+      },
+    );
+    if (this.agentSessions) {
+      const agents = this.agentSessions;
+      this.heldCalls.subscribe(() => agents.setHeldCalls(this.heldCalls.getSnapshot()));
+      this.heldCalls.start();
+      agents.start();
+    }
     this.projects = new ProjectsStore(options.projects);
     this.avatars = new AvatarStore(options.projects);
     // Each list the backend sends drops the avatars of projects and paths
@@ -641,6 +667,7 @@ export class AppShell {
       tabLauncher: undefined,
       sidebar: legacySidebar(options.storage),
       inspectorWidth: INSPECTOR_WIDTH,
+      capturesOpen: false,
       frameMode: "wide",
       navSheet: false,
       addingHost: false,
@@ -707,10 +734,6 @@ export class AppShell {
     this.legacy = new LegacyBridge(() => this.focusActivePane());
     this.legacy.whenClosed("sync", () => {
       this.#afterReview = undefined;
-    });
-    // Loaded at start and kept current by each change; a failed load retries.
-    this.legacy.whenOpened("triggers", () => {
-      if (!this.triggers?.getSnapshot().loaded) void this.triggers?.load();
     });
     // Under "system" the OS can switch light and dark at any time; the
     // terminals re-read their colors then, as they do for a chosen theme.
@@ -1065,6 +1088,16 @@ export class AppShell {
       }
     });
     registerCommands(this);
+  }
+
+  openCaptures(): void {
+    this.closeStart(false);
+    this.#set({ ...this.#state, capturesOpen: true });
+  }
+
+  closeCaptures(): void {
+    this.#set({ ...this.#state, capturesOpen: false });
+    this.focusActivePane();
   }
 
   /**
@@ -4341,6 +4374,7 @@ export class AppShell {
     this.inventory?.dispose();
     this.#stopConversations?.();
     this.#stopSeenWatch?.();
+    this.heldCalls.dispose();
     this.agentSessions?.dispose();
     this.tabNames.dispose();
     this.workspace.dispose();

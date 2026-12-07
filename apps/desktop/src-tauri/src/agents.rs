@@ -1376,6 +1376,10 @@ pub(crate) enum EvidenceSourceView {
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentRowView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard_held: Option<bool>,
     pub(crate) key: AgentKeyView,
     /// The agent CLI's id; `null` for a session found without a launch.
     pub(crate) cli: Option<String>,
@@ -1427,6 +1431,8 @@ impl From<&AgentRow> for AgentRowView {
             row.question.as_ref().map(|(at, _)| at.0 as f64),
         );
         Self {
+            guard_held: row.guard_held.then_some(true),
+            agent: row.agent.as_ref().map(|token| token.as_str().to_owned()),
             key: (&row.key).into(),
             cli: row.cli.map(|cli| cli.id().to_owned()),
             project_id: row.project.as_ref().map(|id| id.as_str().to_owned()),
