@@ -196,21 +196,25 @@ impl Authenticator<'_> {
         let mut stored = None;
         for _ in 0..MAX_PASSES {
             server.partial = false;
-            if identity_pending && server.permits(MethodKind::PublicKey) {
-                identity_pending = false;
-                match self.identity_key(&user, &mut server).await? {
-                    Outcome::Done => return Ok(()),
-                    Outcome::Tried => tried.push(method_name(AuthMethod::PublicKey).to_owned()),
-                    Outcome::Skipped => {}
+            let mut methods = self.options.methods.clone().into_iter();
+            loop {
+                // A rejection may advertise keys for the first time, even when
+                // the last configured method ran without partial success.
+                if identity_pending && server.permits(MethodKind::PublicKey) {
+                    identity_pending = false;
+                    match self.identity_key(&user, &mut server).await? {
+                        Outcome::Done => return Ok(()),
+                        Outcome::Tried => tried.push(method_name(AuthMethod::PublicKey).to_owned()),
+                        Outcome::Skipped => {}
+                    }
+                    if server.partial {
+                        break;
+                    }
                 }
-                if server.partial {
-                    continue;
+                if self.credentials.password.is_some() && !self.read.taken {
+                    self.take_password(&user, &mut stored).await;
                 }
-            }
-            if self.credentials.password.is_some() && !self.read.taken {
-                self.take_password(&user, &mut stored).await;
-            }
-            for method in self.options.methods.clone() {
+                let Some(method) = methods.next() else { break };
                 if !server.permits(kind(method)) {
                     continue;
                 }

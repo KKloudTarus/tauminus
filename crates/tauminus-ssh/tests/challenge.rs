@@ -42,7 +42,7 @@ static ROTATED_LAST_TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 #[derive(Clone)]
 struct Server {
     password_then_cert: Option<russh::keys::Certificate>,
-    password_accepted: bool,
+    password_seen: bool,
     allowed_key: Option<russh::keys::PublicKey>,
     rounds: Option<usize>,
     asked: usize,
@@ -63,7 +63,7 @@ impl Server {
     const fn new() -> Self {
         Self {
             password_then_cert: None,
-            password_accepted: false,
+            password_seen: false,
             allowed_key: None,
             rounds: Some(1),
             asked: 0,
@@ -99,7 +99,7 @@ impl server::Handler for Server {
         cert: &russh::keys::Certificate,
     ) -> Result<Auth, Self::Error> {
         Ok(
-            if self.password_accepted
+            if self.password_seen
                 && self
                     .password_then_cert
                     .as_ref()
@@ -131,11 +131,11 @@ impl server::Handler for Server {
     }
 
     async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
-        if self.password_then_cert.is_some() && password == PASSWORD {
-            self.password_accepted = true;
+        if self.password_then_cert.is_some() {
+            self.password_seen = true;
             return Ok(Auth::Reject {
                 proceed_with_methods: Some(MethodSet::from(&[MethodKind::PublicKey][..])),
-                partial_success: true,
+                partial_success: password == PASSWORD,
             });
         }
         if let Some(cut) = &self.cut {
@@ -1124,6 +1124,96 @@ async fn a_selected_certificate_is_used_after_the_password_factor() {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_newly_advertised_key_method_checks_the_selected_identity_in_either_order() {
+    use tauminus_app::ports::Credentials;
+    use tauminus_domain::SecretSlot;
+
+    let scratch = Scratch::new("newly-advertised-key");
+    for name in ["key", "ca", "fallback"] {
+        keygen(&scratch.0, &["-q", "-t", "ed25519", "-N", "", "-f", name]);
+    }
+    let sign = |validity, id| {
+        keygen(
+            &scratch.0,
+            &[
+                "-q", "-s", "ca", "-I", id, "-V", validity, "-n", "alice", "key.pub",
+            ],
+        );
+        std::fs::read_to_string(scratch.path("key-cert.pub")).unwrap()
+    };
+    let valid = sign("-1h:+1h", "current");
+    let expired = sign("-2h:-1h", "expired");
+    let mut server = Server::new();
+    server.password_then_cert = Some(russh::keys::Certificate::from_openssh(valid.trim()).unwrap());
+    server.allowed_key = Some(
+        russh::keys::PublicKey::from_openssh(
+            &std::fs::read_to_string(scratch.path("fallback.pub")).unwrap(),
+        )
+        .unwrap(),
+    );
+    let port = start_with(&scratch, server).await;
+    let prompts = || {
+        dyn_prompter(&ScriptedPrompter::new(vec![Answer::TrustHostKey {
+            remember: false,
+        }]))
+    };
+    let password = || Some(secret("switch to public key"));
+    let selected = |cert| {
+        Arc::new(Credentials {
+            password: password(),
+            private_key: Some(std::fs::read_to_string(scratch.path("key")).unwrap().into()),
+            certificate: Some(cert),
+            ..Default::default()
+        })
+    };
+
+    for methods in [
+        vec![AuthMethod::Password, AuthMethod::PublicKey],
+        vec![AuthMethod::PublicKey, AuthMethod::Password],
+    ] {
+        let mut target = target(port, methods);
+        connector(&scratch)
+            .connect_with(&target, size(), prompts(), selected(valid.clone()))
+            .await
+            .unwrap();
+
+        target.auth.identity_files = vec![scratch.path("fallback")];
+        if target.auth.methods.first() == Some(&AuthMethod::Password) {
+            let ordinary = Arc::new(Credentials {
+                password: password(),
+                ..Default::default()
+            });
+            connector(&scratch)
+                .connect_with(&target, size(), prompts(), ordinary)
+                .await
+                .unwrap();
+        }
+        let error = connector(&scratch)
+            .connect_with(&target, size(), prompts(), selected(expired.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ConnectError::AuthFailed { ref tried, .. } if tried.iter().any(|reason| reason.contains("validity period"))),
+            "{error}"
+        );
+
+        let manager = Arc::new(Manager {
+            secrets: vec![],
+            locked: true,
+            asked: std::sync::Mutex::default(),
+        });
+        let mut unavailable = referenced(&manager, &[SecretSlot::PrivateKey]);
+        Arc::get_mut(&mut unavailable).unwrap().password = password();
+        let error = connector(&scratch)
+            .connect_with(&target, size(), prompts(), unavailable)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ConnectError::Secret(_)), "{error}");
+        assert_eq!(manager.asked(), [SecretSlot::PrivateKey]);
+    }
 }
 
 #[tokio::test]

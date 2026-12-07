@@ -935,6 +935,34 @@ async fn staging_names_are_hidden_siblings_that_differ() {
 }
 
 #[tokio::test]
+async fn a_shared_record_tracks_each_host_and_port_until_its_key_matches_again() {
+    let f = Fixture::new("shared-observations", &format!("db,web,[db]:2222 {ED1}\n"));
+    let prompts = as_dyn(&ScriptedPrompter::answering(vec![]));
+    for (host, port, public, status) in [
+        ("db", 22, ED2, "Changed"),
+        ("web", 22, ED1, "Changed"),
+        ("DB", 2222, ED2, "Changed"),
+        ("DB", 22, ED1, "Changed"),
+        ("db", 2222, ED1, "Trusted"),
+    ] {
+        let result = check_with(
+            &f.store,
+            host,
+            port,
+            &Presented::Key(&key(public)),
+            &prompts,
+        )
+        .await;
+        if public == ED1 {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(ConnectError::HostKeyChanged { .. })));
+        }
+        assert_eq!(f.store.records().await.unwrap()[0].status, status);
+    }
+}
+
+#[tokio::test]
 async fn removing_an_owned_record_preserves_every_other_byte_and_rejects_stale_rows() {
     let f = Fixture::new("remove", "");
     std::fs::create_dir_all(f.own().parent().unwrap()).unwrap();

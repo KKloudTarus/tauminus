@@ -381,7 +381,7 @@ impl Entry {
 }
 
 /// The name as OpenSSH writes it: `host` on port 22, `[host]:port` otherwise.
-fn host_name(host: &str, port: u16) -> String {
+pub(crate) fn host_name(host: &str, port: u16) -> String {
     let host = host.to_ascii_lowercase();
     if port == 22 {
         host

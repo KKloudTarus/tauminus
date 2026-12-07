@@ -6,6 +6,7 @@
 //! Tauminus reads the user's and the system's `known_hosts` files and writes
 //! only to its own file, so it never edits `~/.ssh`.
 
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +21,9 @@ use tracing::{debug, warn};
 
 use crate::known_hosts::{self, KnownHosts, Verdict};
 
+/// Each record can cover multiple endpoints, including on different ports.
+type ChangedEndpoints = HashMap<(PathBuf, String), HashSet<String>>;
+
 /// Where host keys are read from and remembered to.
 #[derive(Debug, Clone)]
 pub struct HostKeyStore {
@@ -28,7 +32,7 @@ pub struct HostKeyStore {
     /// Held for each write to `remember_in`, so a key appended while
     /// another is being replaced is not lost.
     writing: Arc<Mutex<()>>,
-    changed: Arc<Mutex<std::collections::HashSet<(PathBuf, String)>>>,
+    changed: Arc<Mutex<ChangedEndpoints>>,
 }
 
 impl HostKeyStore {
@@ -46,7 +50,7 @@ impl HostKeyStore {
     /// Lists public trust records. A refused changed key is associated with its recorded line.
     pub async fn records(&self) -> Result<Vec<known_hosts::TrustRecord>, ConnectError> {
         let store = self.clone();
-        let changed = self.changed.lock().await.clone();
+        let changed = self.changed.lock().await.keys().cloned().collect();
         tokio::task::spawn_blocking(move || {
             let mut rows = Vec::new();
             for file in store
@@ -174,14 +178,22 @@ impl HostKeyStore {
         &self,
         known: &KnownHosts,
         location: &known_hosts::Location,
+        host: &str,
+        port: u16,
         matched: bool,
     ) {
         if let Some(record) = known.record_at(location) {
             let mut changed = self.changed.lock().await;
+            let endpoint = known_hosts::host_name(host, port);
             if matched {
-                changed.remove(&record);
+                if let Entry::Occupied(mut entry) = changed.entry(record) {
+                    entry.get_mut().remove(&endpoint);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
+                }
             } else {
-                changed.insert(record);
+                changed.entry(record).or_default().insert(endpoint);
             }
         }
     }
@@ -225,7 +237,7 @@ impl HostKeyStore {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         match known.verify(host, port, &key) {
             Verdict::Known(location) => {
-                self.record_match(known, &location, true).await;
+                self.record_match(known, &location, host, port, true).await;
                 return Ok(());
             }
             Verdict::Changed { recorded } => {
@@ -235,7 +247,7 @@ impl HostKeyStore {
                 // by its host field, and with it other pins. A file that
                 // cannot be read again counts as shared, so the advice names
                 // its lines instead of a command.
-                self.record_match(known, &recorded, false).await;
+                self.record_match(known, &recorded, host, port, false).await;
                 let recorded_bytes = tokio::fs::read(&recorded.file).await;
                 let shared = saved
                     .iter()
