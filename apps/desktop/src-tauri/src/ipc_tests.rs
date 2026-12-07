@@ -433,6 +433,22 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
         format!("{user}later = user\ndescriptor = saved")
     );
     assert!(file.is_symlink());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::rename(&target, &file).unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    assert_eq!(
+        tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))),
+        Err(tauminus_agents::config_entry::EntryError::OpenWriter)
+    );
+    assert_eq!(list(), json!([]));
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{user}later = user\ndescriptor = saved")
+    );
+    drop(writer);
 }
 
 #[test]

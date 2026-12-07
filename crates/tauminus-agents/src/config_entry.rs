@@ -33,18 +33,28 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Adds the line unless the file already holds it, after ending a last
 /// line that lacks its newline. Created files get mode 0600.
-const ADD: &str = r#"umask 077
+const ADD: &str = concat!(
+    r#"umask 077
 f=$1 l=$2
 [ ! -L "$f" ] || exit 5
 if [ -f "$f" ]; then
     grep -qxF -- "$l" "$f"
     case $? in 0) exit 3;; 1) ;; *) exit 1;; esac
 fi
+command -v python3 >/dev/null 2>&1 || exit 9
+python3 -I - "$f" <<'PY'
+"#,
+    include_str!("config_entry/lease.py"),
+    r#"PY
+status=$?
+[ "$status" -eq 0 ] || exit "$status"
 if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then printf '\n' >> "$f" || exit 1; fi
-printf '%s\n' "$l" >> "$f""#;
+printf '%s\n' "$l" >> "$f""#
+);
 
 /// Removes the recorded line only if it is unambiguous, keeping the file and its mode.
-const REMOVE: &str = r#"umask 077
+const REMOVE: &str = concat!(
+    r#"umask 077
 f=$1 l=$2 receipt=$3
 # Walk the parent before treating a missing name as absent. A refused
 # traversal or directory read keeps the receipt for another attempt.
@@ -53,26 +63,30 @@ cd "${parent:-/}" || exit 1
 [ -x . ] || exit 1
 f=./$name
 [ ! -L "$f" ] || exit 1
-if [ ! -e "$f" ]; then
-    # A killed remover may have captured the file without publishing yet.
-    # Restore only this receipt's verified regular inode, without replacing
-    # any newer public file. A still-running remover owns its transaction.
-    for previous in "./.tauminus-hook-$receipt-"????????; do
-        [ -d "$previous" ] && [ ! -L "$previous" ] || continue
-        old=$previous/held/$name
-        [ -f "$old" ] && [ ! -L "$old" ] || exit 7
-        IFS= read -r pid < "$previous/pid" || exit 7
-        case $pid in ''|*[!0-9]*) exit 7;; esac
-        kill -0 "$pid" 2>/dev/null && exit 7
-        [ ! -L "$previous/held" ] && [ ! -L "$previous/new" ] && [ ! -L "$previous/original" ] &&
-            [ "$old" -ef "$previous/original" ] || exit 7
+# A killed remover may have captured the file without publishing yet.
+# Restore only this receipt's verified regular inode, without replacing
+# any newer public file. A still-running remover owns its transaction.
+for previous in "./.tauminus-hook-$receipt-"????????; do
+    [ -d "$previous" ] && [ ! -L "$previous" ] || continue
+    old=$previous/held/$name
+    if [ ! -e "$old" ] && [ ! -L "$old" ]; then continue; fi
+    [ -f "$old" ] && [ ! -L "$old" ] || exit 7
+    IFS= read -r pid < "$previous/pid" || exit 7
+    case $pid in ''|*[!0-9]*) exit 7;; esac
+    kill -0 "$pid" 2>/dev/null && exit 7
+    [ ! -L "$previous/held" ] && [ ! -L "$previous/new" ] && [ ! -L "$previous/original" ] &&
+        [ "$old" -ef "$previous/original" ] || exit 7
+    if [ -e "$f" ]; then
+        # A replacement may contain only the racing writer's settings.
+        # Preserve both versions until the user reconciles them.
+        [ "$f" -ef "$old" ] || [ "$f" -ef "$previous/new/$name" ] || exit 7
+    else
         ln -P "$old" . || exit 7
-        rm -f "$old" "$previous/original" "$previous/base" "$previous/sentinel" \
-            "$previous/new/$name" "$previous/pid"
-        rmdir "$previous/held" "$previous/new" "$previous" || exit 7
-        break
-    done
-fi
+    fi
+    rm -f "$old" "$previous/original" "$previous/base" "$previous/sentinel" \
+        "$previous/new/$name" "$previous/pid"
+    rmdir "$previous/held" "$previous/new" "$previous" || exit 7
+done
 if [ ! -f "$f" ]; then
     # An abrupt host shutdown can interrupt publication after the name was
     # claimed. Keep the receipt and the captured config available for recovery.
@@ -94,8 +108,10 @@ cleanup() {
     # Leave the displaced file in the private directory if both versions exist.
     if [ -e "$held" ] || [ -L "$held" ]; then
         if [ "$held" -ef "$work/sentinel" ] || [ "$published" = yes ] ||
-           ln -P "$held" . || { [ -f "$f" ] && unchanged "$held"; }; then
+           ln -P "$held" .; then
             rm -f "$held"
+        else
+            exit 7
         fi
     fi
     rm -f "$work/original" "$work/base" "$work/sentinel" "$work/pid" "$next"
@@ -139,38 +155,13 @@ unchanged "$held" || exit 6
 # Hold it across the final byte comparison and the no-replace publication.
 command -v python3 >/dev/null 2>&1 || exit 9
 python3 -I - "$held" "$work/base" "$next" "$f" <<'PY'
-import errno
-import fcntl
-import os
-import sys
-
-held, base, staged, target = sys.argv[1:]
-if sys.platform == 'darwin':
-    # XNU F_SETLEASE with expected write count zero.
-    set_lease = 106
-elif sys.platform.startswith('linux') and hasattr(fcntl, 'F_SETLEASE'):
-    set_lease = fcntl.F_SETLEASE
-else:
-    sys.exit(9)
-with open(held, 'rb') as original, open(base, 'rb') as snapshot:
-    try:
-        fcntl.fcntl(original, set_lease, fcntl.F_RDLCK)
-    except OSError as error:
-        sys.exit(8 if error.errno in (errno.EAGAIN, errno.EBUSY) else 9)
-    while True:
-        chunk = original.read(65536)
-        if chunk != snapshot.read(65536):
-            sys.exit(6)
-        if not chunk:
-            break
-    try:
-        os.link(staged, target)
-    except FileExistsError:
-        sys.exit(6)
-PY
+"#,
+    include_str!("config_entry/lease.py"),
+    r#"PY
 status=$?
 [ "$status" -eq 0 ] || exit "$status"
-published=yes"#;
+published=yes"#
+);
 
 /// One line for one CLI's user config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +309,14 @@ impl ConfigEntries {
             Err(EntryError::Failed(Some(5))) => {
                 pending.discard()?;
                 return Err(EntryError::Symlink);
+            }
+            Err(EntryError::Failed(Some(code @ (8 | 9)))) => {
+                pending.discard()?;
+                return Err(if code == 8 {
+                    EntryError::OpenWriter
+                } else {
+                    EntryError::LeaseUnavailable
+                });
             }
             result => result?,
         }

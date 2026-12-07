@@ -209,6 +209,53 @@ async fn a_malformed_entry_or_a_failed_write_is_reported() {
         failing.add(&web, &entry(), Some(&yes)).await,
         Err(EntryError::Failed(Some(1)))
     );
+    let unsupported = entries_for_test(FakeExec::new(Some(9)));
+    assert_eq!(
+        unsupported.add(&web, &entry(), Some(&yes)).await,
+        Err(EntryError::LeaseUnavailable)
+    );
+    assert!(unsupported.list(&web).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_without_python_neither_installs_a_hook_nor_needs_python_to_confirm_absence() {
+    use std::process::Command;
+    let scratch = std::env::temp_dir().join(format!(
+        "tauminus-hook-no-python-{:032x}",
+        rand::random::<u128>()
+    ));
+    let bin = scratch.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in [
+        "grep", "ls", "mktemp", "cp", "ln", "mkdir", "rm", "rmdir", "cmp",
+    ] {
+        let source = ["/usr/bin", "/bin"]
+            .into_iter()
+            .map(|prefix| std::path::Path::new(prefix).join(tool))
+            .find(|candidate| candidate.is_file())
+            .unwrap();
+        std::os::unix::fs::symlink(source, bin.join(tool)).unwrap();
+    }
+    let file = scratch.join("hooks");
+    let run = |script: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", script, "sh"])
+            .arg(&file)
+            .args(["owned", "test"])
+            .env("PATH", &bin)
+            .status()
+            .unwrap()
+            .code()
+    };
+    assert_eq!(run(ADD), Some(9));
+    assert!(!file.exists());
+    assert_eq!(run(REMOVE), Some(0));
+    std::fs::write(&file, b"original\n").unwrap();
+    assert_eq!(run(ADD), Some(9));
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
+    assert_eq!(run(REMOVE), Some(0));
+    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 #[cfg(unix)]
@@ -282,10 +329,6 @@ fn removal_preserves_a_concurrent_save_and_can_be_retried() {
             "mv",
             "cp ./hooks ./saved && printf 'new setting\\n' >> ./saved && /bin/mv ./saved ./hooks && exec /bin/mv \"$@\"",
         ),
-        (
-            "mv",
-            "/bin/mv \"$@\" && printf 'original\\nowned\\nnew setting\\n' > ./hooks",
-        ),
     ] {
         std::fs::write(&file, b"original\nowned\n").unwrap();
         let tool = dir.join(command);
@@ -301,6 +344,39 @@ fn removal_preserves_a_concurrent_save_and_can_be_retried() {
         assert_eq!(std::fs::read(&file).unwrap(), b"original\nnew setting\n");
     }
     let publish = dir.join("mv");
+    std::fs::write(&file, b"original\nowned\n").unwrap();
+    std::fs::write(
+        &publish,
+        b"#!/bin/sh\n/bin/mv \"$@\" && printf 'new setting\\n' > ./hooks\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&publish, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(run(), Some(7));
+    std::fs::remove_file(&publish).unwrap();
+    assert_eq!(
+        run(),
+        Some(7),
+        "a replacement missing the hook cannot retire this receipt"
+    );
+    let captured = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("held/hooks"))
+        .find(|backup| backup.is_file())
+        .unwrap();
+    assert_eq!(std::fs::read(&captured).unwrap(), b"original\nowned\n");
+    let later = std::fs::read(&file).unwrap();
+    assert_eq!(later, b"new setting\n");
+    // A user restores the captured file and reconciles the other writer's edit.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::hard_link(&captured, &file).unwrap();
+    let mut restored = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    std::io::Write::write_all(&mut restored, &later).unwrap();
+    drop(restored);
+    assert_eq!(run(), Some(0));
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\nnew setting\n");
     std::fs::write(&file, b"original\nowned\n").unwrap();
     std::fs::write(
         &publish,
