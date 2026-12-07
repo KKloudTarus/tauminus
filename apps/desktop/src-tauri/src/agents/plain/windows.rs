@@ -42,21 +42,25 @@
 //!    why. Nothing has started at that point.
 //!
 //! Windows gives a mapping no identity of its own, so the script holds a
-//! handle on the root of the letter it mapped from right after the
-//! mapping until cmd.exe has exited. While that handle is open the mapping
-//! cannot be removed without force, and a forced removal closes the
-//! handle's open on the server, so a query on the handle fails from then
-//! on, even once the letter maps the same share again. After cmd.exe
-//! exits the script queries the handle. When the query fails the letter
-//! is no longer the one the script mapped, and stays. When it succeeds the
-//! script closes the handle and at once removes the letter, never by
-//! force, so a file open on it keeps it. Between the close and the removal
-//! lie a few microseconds in which a forced removal and a new mapping of
-//! the same letter would be taken for the script's. A removal that fails,
-//! as while a stopped process tree is still closing its files, holds the
-//! root again at once and is tried up to four times in a second, each
-//! time only while the query on the new handle succeeds; then the letter
-//! stays. `popd` is not used: Windows does not document how it removes the
+//! handle on the project folder through the letter it mapped, the folder
+//! cmd.exe starts in, from right after the mapping until cmd.exe has
+//! exited. The handle asks only to read attributes, so a share whose root
+//! the user may not list gives it too. While that handle is open the
+//! mapping cannot be removed without force, and a forced removal closes
+//! every open on the share's connection, so a query on the handle fails
+//! from then on, even once the letter maps the same share again. After
+//! cmd.exe exits the script waits, still holding the handle and for two
+//! seconds at most, until no other file is open through the letter, as
+//! while a stopped process tree is still closing its files. Then it
+//! queries the handle. When the query fails the letter is no longer the
+//! one the script mapped, and stays. When it succeeds the script closes
+//! the handle and at once removes the letter, never by force, so a file
+//! open on it keeps it. That removal is the script's last use of the
+//! letter: a refused one is not tried again, since once the handle is
+//! closed nothing tells the script's mapping from a new one. Between the
+//! close and the removal lie a few microseconds in which a forced removal
+//! and a new mapping of the same letter would be taken for the script's.
+//! `popd` is not used: Windows does not document how it removes the
 //! letter, and a forced removal would close the user's files.
 //!
 //! On This computer a stop asks the script first, through a named pipe
@@ -117,25 +121,40 @@ const SHIM_TAIL: &str = "\" %*\r\n";
 const SHIM_PATH: &str = r"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\._-@+~ ";
 /// The longest launcher read: the template and a long script path.
 const SHIM_BYTES: usize = 4096;
-/// The P/Invoke the script compiles to hold the root of the letter it
-/// maps and to query that handle later. `Hold` opens the root with
-/// `FILE_LIST_DIRECTORY` and `FILE_READ_ATTRIBUTES`, every share mode,
-/// `OPEN_EXISTING` and `FILE_FLAG_BACKUP_SEMANTICS`, which a directory
-/// handle needs, and returns null when the open fails. `Alive` runs
-/// `GetFileInformationByHandle`, whose `BY_HANDLE_FILE_INFORMATION` is 52
-/// bytes. C# 5 for `PowerShell` 5.1, on one line, as a `PowerShell` string:
-/// it holds no `'`.
+/// The P/Invoke the script compiles to hold the project folder through
+/// the letter it maps, to query that handle later, and to count the files
+/// open through the letter. `Hold` opens the folder with
+/// `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` only, the two rights
+/// `CreateFileW` asks for on every open, every share mode, `OPEN_EXISTING`
+/// and `FILE_FLAG_BACKUP_SEMANTICS`, which a directory handle needs, and
+/// returns null when the open fails. It never asks for
+/// `FILE_LIST_DIRECTORY`, and reaching the folder needs no right on the
+/// share's root but traverse, which the bypass traverse checking privilege
+/// grants every account by default. `Alive` reads the 40-byte
+/// `FILE_BASIC_INFO`, which needs `FILE_READ_ATTRIBUTES` and nothing else.
+/// `Opens` returns `ui1_refcount` of the letter's `USE_INFO_1`, the files
+/// and folders open through it, or -1. C# 5 for `PowerShell` 5.1, on one
+/// line, as a `PowerShell` string: it holds no `'`.
 const DRIVE_API: &str = concat!(
     "[DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] ",
     "private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); ",
     "[DllImport(\"kernel32.dll\", SetLastError = true)] ",
-    "private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, byte[] information); ",
-    "public static Microsoft.Win32.SafeHandles.SafeFileHandle Hold(string root) { ",
-    "Microsoft.Win32.SafeHandles.SafeFileHandle file = CreateFileW(root, 0x81, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero); ",
+    "private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle file, int type, byte[] information, int size); ",
+    "[DllImport(\"netapi32.dll\", CharSet = CharSet.Unicode)] ",
+    "private static extern int NetUseGetInfo(string server, string name, int level, out IntPtr information); ",
+    "[DllImport(\"netapi32.dll\")] ",
+    "private static extern int NetApiBufferFree(IntPtr information); ",
+    "public static Microsoft.Win32.SafeHandles.SafeFileHandle Hold(string folder) { ",
+    "Microsoft.Win32.SafeHandles.SafeFileHandle file = CreateFileW(folder, 0x100080, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero); ",
     "if (file.IsInvalid) { file.Dispose(); return null; } ",
     "return file; } ",
     "public static bool Alive(Microsoft.Win32.SafeHandles.SafeFileHandle file) { ",
-    "return GetFileInformationByHandle(file, new byte[52]); }",
+    "return GetFileInformationByHandleEx(file, 0, new byte[40], 40); } ",
+    "public static int Opens(string letter) { ",
+    "IntPtr information; ",
+    "if (NetUseGetInfo(null, letter, 1, out information) != 0) { return -1; } ",
+    "try { return Marshal.ReadInt32(information, 3 * IntPtr.Size + 8); } ",
+    "finally { NetApiBufferFree(information); } }",
 );
 /// The rights the stop pipe grants this account, and all its client asks
 /// for: `FILE_WRITE_DATA`, then `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE`,
@@ -233,7 +252,8 @@ const SCRIPT: &str = r#"try {
                     }
                 }
                 if ($letter) {
-                    try { $held = [Tauminus.Drive]::Hold($letter + '\') } catch { }
+                    $folder = $letter + $below
+                    try { $held = [Tauminus.Drive]::Hold($folder) } catch { }
                 } else {
                     $companion = [IO.Path]::ChangeExtension($p.program, '.ps1')
                     if ([IO.File]::Exists($companion) -and [string](Get-ExecutionPolicy) -notin 'Restricted', 'Undefined') {
@@ -244,7 +264,6 @@ const SCRIPT: &str = r#"try {
                     [Console]::Error.WriteLine('NO_DRIVE')
                     exit 1
                 }
-                $folder = $letter + $below
                 if ($p.stop) {
                     try {
                         $security = New-Object IO.Pipes.PipeSecurity
@@ -280,20 +299,14 @@ const SCRIPT: &str = r#"try {
         if ($letter) {
             [Environment]::CurrentDirectory = [Environment]::SystemDirectory
             $ours = $false
-            if ($held) { try { $ours = [Tauminus.Drive]::Alive($held) } catch { } }
-            for ($try = 0; $ours -and $try -lt 4; $try++) {
+            if ($held) {
+                for ($wait = 0; $wait -lt 20 -and [Tauminus.Drive]::Opens($letter) -gt 1; $wait++) { Start-Sleep -Milliseconds 100 }
+                try { $ours = [Tauminus.Drive]::Alive($held) } catch { }
                 $held.Dispose()
-                $held = $null
-                $ours = $false
-                try {
-                    $network.RemoveNetworkDrive($letter, $false, $false)
-                } catch {
-                    try { $held = [Tauminus.Drive]::Hold($letter + '\') } catch { }
-                    Start-Sleep -Milliseconds 250
-                    if ($held) { try { $ours = [Tauminus.Drive]::Alive($held) } catch { } }
-                }
             }
-            if ($held) { $held.Dispose() }
+            if ($ours) {
+                try { $network.RemoveNetworkDrive($letter, $false, $false) } catch { }
+            }
         }
     }
     exit $code
@@ -1211,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn the_script_maps_the_first_free_letter_and_holds_its_root_at_once() {
+    fn the_script_maps_the_first_free_letter_and_holds_the_folder_at_once() {
         let script = script();
         let mapped = block(&script, MAPPED);
         // The API compiles before any letter is mapped. When it does not,
@@ -1233,10 +1246,10 @@ mod tests {
         let map = mapped
             .find("$network.MapNetworkDrive($name, $share, $false)\n                            $letter = $name\n                        } catch { }")
             .unwrap();
-        // The root is held right after the mapping, before the pipe and
-        // before cmd.exe starts.
+        // The folder cmd.exe starts in is held through the letter right
+        // after the mapping, before the pipe and before cmd.exe starts.
         let hold = mapped
-            .find("if ($letter) {\n                    try { $held = [Tauminus.Drive]::Hold($letter + '\\') } catch { }")
+            .find("if ($letter) {\n                    $folder = $letter + $below\n                    try { $held = [Tauminus.Drive]::Hold($folder) } catch { }")
             .unwrap();
         let pipe = mapped.find("if ($p.stop) {").unwrap();
         assert!(api < used && used < each && each < map && map < hold && hold < pipe);
@@ -1246,18 +1259,48 @@ mod tests {
         // Only the mapping sets the letter the script may remove.
         assert_eq!(script.matches("$letter = ").count(), 2);
         assert!(script.contains("$letter = ''\n    $held = $null"));
-        // One line of C# 5 that a `PowerShell` string holds: the root with
-        // FILE_LIST_DIRECTORY and FILE_READ_ATTRIBUTES, every share mode,
-        // OPEN_EXISTING and FILE_FLAG_BACKUP_SEMANTICS, null on failure,
-        // and a query of the 52-byte BY_HANDLE_FILE_INFORMATION.
+        // One line of C# 5 that a `PowerShell` string holds.
         assert!(!DRIVE_API.contains(['\'', '\n', '\r']));
-        for part in [
-            "CreateFileW(root, 0x81, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)",
-            "if (file.IsInvalid) { file.Dispose(); return null; }",
-            "public static bool Alive(Microsoft.Win32.SafeHandles.SafeFileHandle file) { return GetFileInformationByHandle(file, new byte[52]); }",
-        ] {
-            assert!(DRIVE_API.contains(part), "{part}");
-        }
+    }
+
+    const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    #[test]
+    fn the_letter_is_held_through_the_project_folder_with_read_attributes_only() {
+        let script = script();
+        // The one open of the hold is the folder cmd.exe starts in, never
+        // the share's root, which the user may not be allowed to list.
+        assert_eq!(script.matches("[Tauminus.Drive]::Hold(").count(), 1);
+        assert!(script.contains("[Tauminus.Drive]::Hold($folder)"));
+        assert_eq!(script.matches("$folder = $letter + $below").count(), 1);
+        assert!(script.contains("$start.WorkingDirectory = $folder"));
+        assert!(!script.contains("Hold($letter"));
+        // `Hold` makes one `CreateFileW` call on its argument.
+        assert_eq!(DRIVE_API.matches("CreateFileW(").count(), 2);
+        let call = "CreateFileW(folder, ";
+        let at = DRIVE_API.find(call).unwrap() + call.len();
+        let mask = &DRIVE_API[at..at + DRIVE_API[at..].find(',').unwrap()];
+        let mask = u32::from_str_radix(mask.strip_prefix("0x").unwrap(), 16).unwrap();
+        assert_eq!(mask, FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        assert_eq!(mask & FILE_LIST_DIRECTORY, 0);
+        // Every share mode, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+        // and null when the open fails.
+        assert!(DRIVE_API.contains(
+            "public static Microsoft.Win32.SafeHandles.SafeFileHandle Hold(string folder) { Microsoft.Win32.SafeHandles.SafeFileHandle file = CreateFileW(folder, 0x100080, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero); if (file.IsInvalid) { file.Dispose(); return null; } return file; }"
+        ));
+        // The query reads FILE_BASIC_INFO (class 0, 40 bytes), which needs
+        // FILE_READ_ATTRIBUTES and no other right.
+        assert!(DRIVE_API.contains(
+            "public static bool Alive(Microsoft.Win32.SafeHandles.SafeFileHandle file) { return GetFileInformationByHandleEx(file, 0, new byte[40], 40); }"
+        ));
+        assert!(!DRIVE_API.contains("GetFileInformationByHandle("));
+        // The count of opens reads ui1_refcount, after three pointers and
+        // two DWORDs of USE_INFO_1, and frees the buffer.
+        assert!(DRIVE_API.contains(
+            "public static int Opens(string letter) { IntPtr information; if (NetUseGetInfo(null, letter, 1, out information) != 0) { return -1; } try { return Marshal.ReadInt32(information, 3 * IntPtr.Size + 8); } finally { NetApiBufferFree(information); } }"
+        ));
     }
 
     #[test]
@@ -1405,25 +1448,65 @@ mod tests {
         let off = cleanup
             .find("[Environment]::CurrentDirectory = [Environment]::SystemDirectory")
             .unwrap();
-        // The held root must answer a query first: after a forced removal
+        // While the handle is still open, the script waits up to two
+        // seconds for the other files open through the letter to close.
+        let idle = cleanup
+            .find("$ours = $false\n            if ($held) {\n                for ($wait = 0; $wait -lt 20 -and [Tauminus.Drive]::Opens($letter) -gt 1; $wait++) { Start-Sleep -Milliseconds 100 }")
+            .unwrap();
+        // The held folder must then answer a query: after a forced removal
         // it does not, whatever maps the letter now. Without a handle the
         // letter stays.
-        let first = cleanup
-            .find("$ours = $false\n            if ($held) { try { $ours = [Tauminus.Drive]::Alive($held) } catch { } }")
+        let query = cleanup
+            .find("try { $ours = [Tauminus.Drive]::Alive($held) } catch { }\n                $held.Dispose()\n            }")
             .unwrap();
-        // Then the handle closes and the letter goes at once, with force
-        // and profile off, which fails while a file is open on it.
-        let tries = cleanup
-            .find("for ($try = 0; $ours -and $try -lt 4; $try++) {\n                $held.Dispose()\n                $held = $null\n                $ours = $false\n                try {\n                    $network.RemoveNetworkDrive($letter, $false, $false)\n                } catch {")
+        // Then the handle is closed and the letter goes at once, with
+        // force and profile off, which fails while a file is open on it.
+        let remove = cleanup
+            .find("if ($ours) {\n                try { $network.RemoveNetworkDrive($letter, $false, $false) } catch { }\n            }")
             .unwrap();
-        // A refused removal holds the root again at once and tries again
-        // only while that handle answers, four times in a second at most.
-        let again = cleanup
-            .find("try { $held = [Tauminus.Drive]::Hold($letter + '\\') } catch { }\n                    Start-Sleep -Milliseconds 250\n                    if ($held) { try { $ours = [Tauminus.Drive]::Alive($held) } catch { } }")
-            .unwrap();
-        let last = cleanup.find("if ($held) { $held.Dispose() }").unwrap();
-        assert!(off < first && first < tries && tries < again && again < last);
-        assert_eq!(cleanup.matches("Start-Sleep").count(), 1);
+        assert!(off < idle && idle < query && query < remove);
+    }
+
+    #[test]
+    fn a_refused_removal_is_final_and_nothing_resolves_the_letter_after_it() {
+        let script = script();
+        let cleanup = block(&script, CLEANUP);
+        // After the handle is closed the letter is used once, by the
+        // removal, whose failure ends the cleanup: no second open by
+        // letter, no second removal, no wait, no loop.
+        let closed = cleanup.find("$held.Dispose()").unwrap();
+        let after = &cleanup[closed..];
+        assert_eq!(after.matches("$letter").count(), 1);
+        assert_eq!(
+            after
+                .matches("$network.RemoveNetworkDrive($letter, $false, $false)")
+                .count(),
+            1
+        );
+        assert!(after.contains("try { $network.RemoveNetworkDrive($letter, $false, $false) } catch { }\n            }\n        }"));
+        for absent in [
+            "Hold",
+            "Alive",
+            "Opens",
+            "Start-Sleep",
+            "for (",
+            "while",
+            "Map",
+        ] {
+            assert!(!after.contains(absent), "{absent}");
+        }
+        // In the whole script: one hold, one query, one removal, and the
+        // retry of the earlier design is gone.
+        assert_eq!(script.matches("[Tauminus.Drive]::Hold(").count(), 1);
+        assert_eq!(script.matches("[Tauminus.Drive]::Alive(").count(), 1);
+        assert_eq!(script.matches("RemoveNetworkDrive").count(), 1);
+        assert_eq!(script.matches("$held.Dispose()").count(), 1);
+        assert!(!script.contains("$try"));
+        // Before the close, the letter is read only to count its opens.
+        let before = &cleanup[..closed];
+        assert_eq!(before.matches("$letter").count(), 2);
+        assert!(before.starts_with("} finally {\n        if ($letter) {"));
+        assert!(before.contains("[Tauminus.Drive]::Opens($letter)"));
     }
 
     #[test]
@@ -2537,6 +2620,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&run.dir);
         assert!(!after.contains(&run.drive));
         assert_eq!(after, before);
+    }
+
+    /// A share whose root the user may traverse but not list, with full
+    /// access to the project folder below it: a launch maps a letter, runs,
+    /// and removes the letter when it ends, and the next launch, over SSH,
+    /// maps and removes it again.
+    #[cfg(windows)]
+    #[test]
+    fn a_share_whose_root_the_user_may_not_list_frees_its_letter_each_launch() {
+        let _launches = one_launcher();
+        let before = mapped();
+        let free = free_letters();
+        let dir = scratch("unlisted");
+        let root = dir.join("root");
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let name = format!("tauminus-unlisted-{}", std::process::id());
+        let user = ps("[Security.Principal.WindowsIdentity]::GetCurrent().Name").remove(0);
+        ps(&format!(
+            "$null = New-SmbShare -Name '{name}' -Path '{}' -FullAccess '{user}'",
+            root.display()
+        ));
+        // Deny listing on the root only: the ACE does not inherit, so the
+        // project folder keeps the access it inherits from the temp folder.
+        let icacls = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("icacls.exe")
+                    .arg(&root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        icacls(&["/deny", format!("{user}:(RD)").as_str()]);
+        let work = std::path::PathBuf::from(format!(r"\\localhost\{name}\work"));
+        let listed = ps(&format!(
+            r"try {{ $null = [IO.Directory]::GetFileSystemEntries('\\localhost\{name}\'); 'listed' }} catch {{ 'refused' }}"
+        ));
+        let reached = work.is_dir();
+        let first = letter_of_run(&dir, &work, false);
+        let between = mapped();
+        let second = letter_of_run(&dir, &work, true);
+        let after = mapped();
+        icacls(&["/remove:d", user.as_str()]);
+        ps(&format!("Remove-SmbShare -Name '{name}' -Force"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The premise: the root refuses a listing, the project does not.
+        assert_eq!(listed, ["refused"]);
+        assert!(reached);
+        assert_eq!(first, free[0]);
+        assert_eq!(between, before);
+        assert_eq!(second, first);
+        assert_eq!(after, before);
+    }
+
+    /// Ends a waiting launch normally with a file open through its letter,
+    /// then closes the file and maps the letter to another share, idle,
+    /// which a retry by letter would remove. With `during`, that happens
+    /// as soon as cmd.exe has exited, while the script is still cleaning
+    /// up; else once the script has exited, after its one removal was
+    /// refused. Returns whether the letter still mapped the launch's share
+    /// when the script exited (`None` with `during`) and whether the new
+    /// mapping survived.
+    #[cfg(windows)]
+    fn replaced_after_a_busy_end(tag: &str, during: bool) -> (Option<bool>, bool) {
+        let _launches = one_launcher();
+        let before = mapped();
+        let mut run = start_waiting(tag);
+        let (letter, share) = run.drive.clone();
+        let below = &run.share[share.len()..];
+        let file = format!(r"{letter}{below}\held.txt");
+        std::fs::write(&file, b"held").unwrap();
+        let held = std::fs::File::open(&file).unwrap();
+        let other = share_of(&by_name(&run.dir.join("work")));
+        assert_ne!(other, share);
+        let script = run.child.id();
+        child_named(script, "cmd.exe");
+        std::fs::write(run.dir.join("go"), b"").unwrap();
+        // The script may have removed its letter already once the file
+        // closed, so the forced removal may find nothing to remove.
+        let replace = || {
+            ps(&format!(
+                "$n = New-Object -ComObject WScript.Network; try {{ $n.RemoveNetworkDrive('{letter}', $true, $false) }} catch {{ }}; $n.MapNetworkDrive('{letter}', '{other}', $false)"
+            ));
+        };
+        let (refused, status) = if during {
+            eventually("the batch launcher never exited", || {
+                children(script).is_empty()
+            });
+            drop(held);
+            replace();
+            (None, run.child.wait().unwrap())
+        } else {
+            let status = run.child.wait().unwrap();
+            let refused = mapped().contains(&run.drive);
+            drop(held);
+            replace();
+            (Some(refused), status)
+        };
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let kept = mapped().contains(&(letter.clone(), other.clone()));
+        unmap(&letter, false);
+        let _ = std::fs::remove_dir_all(&run.dir);
+        assert!(status.success());
+        assert_eq!(mapped(), before);
+        (refused, kept)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mapping_made_after_a_refused_removal_survives() {
+        assert_eq!(
+            replaced_after_a_busy_end("refused", false),
+            (Some(true), true)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mapping_made_while_a_busy_letter_is_cleaned_up_survives() {
+        assert_eq!(replaced_after_a_busy_end("busy", true), (None, true));
     }
 
     /// A letter the person mapped to the share is used by local and SSH
