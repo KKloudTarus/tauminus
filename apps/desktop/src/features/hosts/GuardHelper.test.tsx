@@ -23,8 +23,10 @@ import {
 import type { GuardHelperStatusView } from "@/ipc/index.ts";
 
 import {
+  CHECKING_LOGIN,
   GuardHelperSection,
   HostGuardHelperDialog,
+  type LoginWatch,
   ManualStep,
   RETARGETED_REASON,
   helperAction,
@@ -32,6 +34,19 @@ import {
 } from "./GuardHelper.tsx";
 
 const HOST = "web-id";
+
+/** A connected link, as the views observe it under `key`. */
+function up(key = "up"): LoginWatch {
+  return { key, connected: true };
+}
+
+/** Lets an answer that arrived render. */
+function settle(): Promise<void> {
+  return new Promise((done) => setTimeout(done, 50));
+}
+
+/** The link while it reconnects. */
+const DOWN: LoginWatch = { key: "down", connected: false };
 const PATH = `/home/dev/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
 
 async function section(guard: FakeGuard, label = "web") {
@@ -40,7 +55,7 @@ async function section(guard: FakeGuard, label = "web") {
       client={() => Promise.resolve(guard)}
       hostId={HOST}
       label={label}
-      revision=""
+      watch={up()}
     />,
   );
   return { view, part: view.getByRole("region", { name: "Guard helper" }) };
@@ -197,7 +212,7 @@ describe("GuardHelperSection", () => {
       login: loginAt("dev@10.0.0.5:22", ["jump@a.lan:22"]),
     });
     const view = await render(
-      <GuardHelperSection client={client} hostId={HOST} label="web" revision="1" />,
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={up("1")} />,
     );
     const part = view.getByRole("region", { name: "Guard helper" });
     const manual = part.getByRole("group", { name: "Remove the file by hand" });
@@ -213,7 +228,7 @@ describe("GuardHelperSection", () => {
       login: loginAt("dev@10.0.0.5:22", ["jump@b.lan:22"]),
     });
     await view.rerender(
-      <GuardHelperSection client={client} hostId={HOST} label="web" revision="2" />,
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={up("2")} />,
     );
     await expect.element(part).toMatchTextContent(RETARGETED_REASON);
     expect(manual.elements()).toEqual([]);
@@ -230,12 +245,12 @@ describe("GuardHelperSection", () => {
     guard.setHost(HOST, { checkFailed: true, login: loginAt("dev@a.lan:22") });
     const release = guard.holdStatus();
     const view = await render(
-      <GuardHelperSection client={client} hostId={HOST} label="web" revision="1" />,
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={up("1")} />,
     );
     // The status started under A; the host resolves to B before it ends.
     guard.setHost(HOST, { login: loginAt("dev@b.lan:22") });
     await view.rerender(
-      <GuardHelperSection client={client} hostId={HOST} label="web" revision="2" />,
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={up("2")} />,
     );
     await expect.poll(() => guard.loginReads).toBe(2);
     release();
@@ -251,13 +266,118 @@ describe("GuardHelperSection", () => {
     // which has no helper. The backend's login is deploy's.
     guard.setHost(HOST, { login: loginAt("deploy@web.lan:22") });
     const view = await render(
-      <GuardHelperSection client={client} hostId={HOST} label="web" revision="ops" />,
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={up("ops")} />,
     );
     const part = view.getByRole("region", { name: "Guard helper" });
     await part.getByRole("button", { name: "Install helper" }).click();
     const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
     await dialog.getByRole("button", { name: "Install helper" }).click();
     await expect.element(dialog).toMatchTextContent(`Guard helper ${VERSION} is installed.`);
+  });
+
+  it("shows no removal step while the login after a reconnect is looked up", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    const at = (watch: LoginWatch) => (
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={watch} />
+    );
+    // A's file fails its check: its removal step shows with Copy.
+    guard.setHost(HOST, {
+      checkFailed: true,
+      login: loginAt("dev@10.0.0.5:22", ["jump@a.lan:22"]),
+    });
+    const view = await render(at(up()));
+    const part = view.getByRole("region", { name: "Guard helper" });
+    const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual.getByRole("button", { name: "Copy" })).toBeVisible();
+    // The link drops while the host still resolves to A: no step shows.
+    await view.rerender(at(DOWN));
+    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
+    expect(manual.elements()).toEqual([]);
+    await expect.poll(() => guard.loginAnswers).toBe(2);
+    await settle();
+    expect(manual.elements()).toEqual([]);
+    // The host now goes through bastion B, where the helper works, and the
+    // link comes back as it was. B's lookup is slow: nothing of A shows.
+    const release = guard.holdLogin();
+    guard.setHost(HOST, {
+      checkFailed: false,
+      installed: true,
+      login: loginAt("dev@10.0.0.5:22", ["jump@b.lan:22"]),
+    });
+    await view.rerender(at(up()));
+    await expect.poll(() => guard.loginReads).toBe(3);
+    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
+    expect(manual.elements()).toEqual([]);
+    expect(part.getByRole("button", { name: "Copy" }).elements()).toEqual([]);
+    release();
+    await expect.element(part).toMatchTextContent(RETARGETED_REASON);
+    expect(manual.elements()).toEqual([]);
+  });
+
+  it("shows the removal step again once the login after a reconnect is read and is the status's", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    const at = (watch: LoginWatch) => (
+      <GuardHelperSection client={client} hostId={HOST} label="web" watch={watch} />
+    );
+    guard.setHost(HOST, { checkFailed: true, login: loginAt("dev@a.lan:22") });
+    const view = await render(at(up()));
+    const part = view.getByRole("region", { name: "Guard helper" });
+    const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual).toMatchTextContent("dev@a.lan:22");
+    await view.rerender(at(DOWN));
+    await expect.poll(() => guard.loginReads).toBe(2);
+    const release = guard.holdLogin();
+    await view.rerender(at(up()));
+    await expect.poll(() => guard.loginReads).toBe(3);
+    expect(manual.elements()).toEqual([]);
+    release();
+    await expect.element(manual.getByRole("button", { name: "Copy" })).toBeVisible();
+    await expect.element(manual).toMatchTextContent("dev@a.lan:22");
+  });
+
+  it("shows no removal step in the launcher's dialog while the login after a reconnect is looked up", async () => {
+    const guard = new FakeGuard();
+    const client = () => Promise.resolve(guard);
+    const at = (watch: LoginWatch) => (
+      <HostGuardHelperDialog
+        client={client}
+        hostId={HOST}
+        label="web"
+        watch={watch}
+        onClose={() => {}}
+      />
+    );
+    guard.setHost(HOST, {
+      checkFailed: true,
+      login: loginAt("dev@10.0.0.5:22", ["jump@a.lan:22"]),
+    });
+    const view = await render(at(up()));
+    const shown = view.getByRole("dialog", { name: "Guard helper on web" });
+    const manual = shown.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual.getByRole("button", { name: "Copy" })).toBeVisible();
+    await view.rerender(at(DOWN));
+    await expect.element(shown).toMatchTextContent(CHECKING_LOGIN);
+    expect(manual.elements()).toEqual([]);
+    await expect.poll(() => guard.loginAnswers).toBe(2);
+    await settle();
+    expect(manual.elements()).toEqual([]);
+    // Through bastion B the same address is another server whose file also
+    // fails its check. B's lookup is slow.
+    const release = guard.holdLogin();
+    guard.setHost(HOST, { login: loginAt("dev@10.0.0.5:22", ["jump@b.lan:22"]) });
+    await view.rerender(at(up()));
+    await expect.poll(() => guard.loginReads).toBe(3);
+    await expect.element(shown).toMatchTextContent(CHECKING_LOGIN);
+    expect(manual.elements()).toEqual([]);
+    expect(shown.getByRole("button", { name: "Copy" }).elements()).toEqual([]);
+    release();
+    await expect.element(shown).toMatchTextContent(RETARGETED_REASON);
+    expect(manual.elements()).toEqual([]);
+    // B's own step shows once B's status is read under B's login.
+    await shown.getByRole("button", { name: "Check again" }).click();
+    await expect.element(manual).toMatchTextContent("Throughjump@b.lan:22");
   });
 
   it("keeps the launcher's dialog to the host's current login", async () => {
@@ -268,7 +388,7 @@ describe("GuardHelperSection", () => {
         client={client}
         hostId={HOST}
         label="web"
-        revision={revision}
+        watch={up(revision)}
         onClose={() => {}}
       />
     );

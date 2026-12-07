@@ -136,6 +136,7 @@ export class FakeGuard implements GuardClient {
   #runs = 0;
   #corrupt = false;
   #held: Promise<void> | undefined;
+  #loginHeld: Promise<void> | undefined;
   /** The consent of every install, in order. */
   readonly consents: FakeConsent[] = [];
   /** The helper files written on hosts: the host id of each, in order. */
@@ -146,6 +147,8 @@ export class FakeGuard implements GuardClient {
   readonly consentedBeforeWrite: boolean[] = [];
   /** How many times a host's current login was read. */
   loginReads = 0;
+  /** Login lookups that answered. */
+  loginAnswers = 0;
 
   reset(): void {
     this.#hosts.clear();
@@ -157,6 +160,7 @@ export class FakeGuard implements GuardClient {
     this.answers.length = 0;
     this.consentedBeforeWrite.length = 0;
     this.loginReads = 0;
+    this.loginAnswers = 0;
   }
 
   #host(hostId: string): HostState {
@@ -223,6 +227,21 @@ export class FakeGuard implements GuardClient {
     });
     return () => {
       this.#held = undefined;
+      resolve?.();
+    };
+  }
+
+  /**
+   * Holds every login lookup until the returned function is called. A held
+   * lookup answers with the login the host has when it is released.
+   */
+  holdLogin(): () => void {
+    let resolve: (() => void) | undefined;
+    this.#loginHeld = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return () => {
+      this.#loginHeld = undefined;
       resolve?.();
     };
   }
@@ -368,9 +387,11 @@ export class FakeGuard implements GuardClient {
     return { ...(await this.#status(hostId, login)), login };
   }
 
-  helperLogin(hostId: string): Promise<CheckedLoginView | null> {
+  async helperLogin(hostId: string): Promise<CheckedLoginView | null> {
     this.loginReads += 1;
-    return Promise.resolve(this.#host(hostId).login);
+    await this.#loginHeld;
+    this.loginAnswers += 1;
+    return this.#host(hostId).login;
   }
 
   #status(

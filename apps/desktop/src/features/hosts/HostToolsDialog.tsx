@@ -13,7 +13,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
-import { GuardHelperSection, loginRevision } from "./GuardHelper.tsx";
+import { GuardHelperSection, loginWatch } from "./GuardHelper.tsx";
 import { useEditorRun } from "./editor-run.ts";
 import { GroupForm, HostForm } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
@@ -713,7 +713,7 @@ export function HostToolsDialog({
                           client={shell.guard}
                           hostId={host.id}
                           label={host.label}
-                          revision={loginRevision(host, link, vault.identities)}
+                          watch={loginWatch(host, link, vault.identities)}
                         />
                       ) : null}
                       <h4>Projects</h4>

@@ -1010,12 +1010,15 @@ another way, the code's way is recorded here.
   the destination with the user an identity sets in place of the saved one,
   and the port) and the identity, so the same address behind another bastion
   is another binding. `guard_helper_login` gives the login the host resolves
-  to now, without connecting. Host tools and the launcher's dialog read it
-  again when the host's entry, its link state or the vault's identities
-  change, and show a status, its offer or its `rm` step only while the
-  status's binding equals the current one. A change of route, user or
-  identity drops the advice as soon as the new login is read, before any new
-  status. The frontend never derives a login from the host list. The `rm`
+  to now, without connecting. Host tools and the launcher's dialog share one
+  gate (`useHostLogin`). Each change they observe in the host's entry, its
+  link state or the vault's identities takes the next revision and starts a
+  lookup; connected, connecting and connected again are three revisions. A
+  status, its offer or its `rm` step shows only when the lookup for the latest
+  revision has answered, the link is connected, and the status's binding
+  equals that login's. Otherwise the view says it is checking the current
+  login and shows no command: a pending lookup never falls back to the login
+  read before it. The frontend never derives a login from the host list. The `rm`
   step names the login's `user@host:port` and its jump hosts. The binding
   holds no host key: it is fixed before a connection exists, and the
   known-hosts check refuses a server whose key is not the saved one.

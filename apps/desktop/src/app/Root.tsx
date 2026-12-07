@@ -15,7 +15,7 @@ import { layerOpen } from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
-import { HostGuardHelperDialog, loginRevision } from "@/features/hosts/GuardHelper.tsx";
+import { HostGuardHelperDialog, loginWatch } from "@/features/hosts/GuardHelper.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import { connectionOf } from "@/features/hosts/host-status.ts";
@@ -526,7 +526,7 @@ export function Root({
           client={shell.guard}
           hostId={guardHelper}
           label={hostSnapshot.view.hosts.find((h) => h.id === guardHelper)?.label ?? ""}
-          revision={loginRevision(
+          watch={loginWatch(
             hostSnapshot.view.hosts.find((h) => h.id === guardHelper),
             hostLinks.get(guardHelper),
             vault.identities,

@@ -10,7 +10,7 @@ import { render } from "vitest-browser-react";
 import { AppShell } from "@/app/shell.ts";
 import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
 import { FakeGuard, VERSION, loginAt } from "@/ipc/fake-guard.ts";
-import { fakeHostLinks } from "@/ipc/fake-host-links.ts";
+import { fakeHostLinks, setFakeLink } from "@/ipc/fake-host-links.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
@@ -27,6 +27,7 @@ import type {
 
 import { GROUP_CHANGING } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
+import { CHECKING_LOGIN } from "./GuardHelper.tsx";
 import { HostToolsDialog } from "./HostToolsDialog.tsx";
 
 const shells: AppShell[] = [];
@@ -1590,6 +1591,7 @@ async function guardedTools(settings: { user?: string } = {}) {
   shells.push(app);
   await app.hosts.load();
   const shown = app.hosts.getSnapshot().view.hosts[0]!;
+  setFakeLink(shown.id, { kind: "connected" });
   return { app, guard, shown };
 }
 
@@ -1602,6 +1604,7 @@ describe("Host tools guard helper", () => {
     const app = new AppShell({
       sessions: fakeSessions,
       hosts: client,
+      hostLinks: fakeHostLinks,
       vault: fakeVault(),
       guard: () => Promise.resolve(guard),
       userAgent: "test",
@@ -1613,6 +1616,7 @@ describe("Host tools guard helper", () => {
     await app.hosts.load();
     const id = (label: string) =>
       app.hosts.getSnapshot().view.hosts.find((host) => host.label === label)!.id;
+    setFakeLink(id("prod-web"), { kind: "connected" });
     const prod = await render(
       <HostToolsDialog shell={app} initialHost={id("prod-web")} onClose={() => {}} />,
     );
@@ -1631,7 +1635,7 @@ describe("Host tools guard helper", () => {
     expect(part.elements()).toHaveLength(0);
   });
 
-  it("clears a manual step when a reconnect goes through another jump host", async () => {
+  it("hides a manual step from a reconnect until the login it goes through is read", async () => {
     const { app, guard, shown } = await guardedTools();
     guard.setHost(shown.id, {
       checkFailed: true,
@@ -1640,23 +1644,33 @@ describe("Host tools guard helper", () => {
     await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
     const part = page.getByRole("region", { name: "Guard helper" });
     const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    const copy = part.getByRole("button", { name: "Copy" });
     await expect.element(manual).toMatchTextContent("me@10.0.0.5:22");
     await expect.element(manual).toMatchTextContent("Throughj@a.lan:22");
+    await expect.element(copy).toBeVisible();
     // A settings save routes the host through bastion B, which reaches
-    // another server at the same address; B's status is slow. The host list
-    // does not change.
-    const release = guard.holdStatus();
+    // another server at the same address where the helper works. The host
+    // list does not change. The link reconnects while B's login is looked up.
+    const release = guard.holdLogin();
     guard.setHost(shown.id, {
       checkFailed: false,
       installed: true,
       login: loginAt("me@10.0.0.5:22", ["j@b.lan:22"]),
     });
-    await page.getByRole("button", { name: "Reconnect" }).click();
-    // A's step is gone before anything is read from B.
+    setFakeLink(shown.id, { kind: "connecting", syncing: false });
+    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
+    expect(copy.elements()).toHaveLength(0);
+    setFakeLink(shown.id, { kind: "connected" });
+    // B is connected and its login is not read yet: A's step and its Copy
+    // are already gone.
+    await expect.poll(() => guard.loginReads).toBe(3);
+    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
+    expect(manual.elements()).toHaveLength(0);
+    expect(copy.elements()).toHaveLength(0);
+    release();
     await expect.element(part).toMatchTextContent("The host's login changed");
     expect(manual.elements()).toHaveLength(0);
     await part.getByRole("button", { name: "Check again" }).click();
-    release();
     await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
     expect(manual.elements()).toHaveLength(0);
   });
