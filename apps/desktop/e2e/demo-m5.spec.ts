@@ -12,7 +12,9 @@ interface FixtureAgents {
   report(key: AgentKeyView, update: Partial<AgentRowView>): void;
 }
 
-test("M5 launches a project agent and keeps its waiting row after detach", async ({ page }) => {
+test("M5 keeps the agent across detach, answers its question and opens its completed turn", async ({
+  page,
+}) => {
   test.slow();
   await page.addInitScript(() => {
     localStorage.setItem(
@@ -51,13 +53,24 @@ test("M5 launches a project agent and keeps its waiting row after detach", async
       }, fixturePath),
     )
     .toMatchObject([{ hostId: "demo", cli: "codex", folder: "/srv/sample" }]);
-  await page.evaluate(async (path) => {
+  const key = await page.evaluate(async (path) => {
     const { fakeAgents }: { fakeAgents: FixtureAgents } = await import(path);
     const [row] = fakeAgents.rows();
     if (!row) throw new Error("launcher did not create an agent");
-    fakeAgents.report(row.key, { activity: "needsInput", inputKind: "permission", source: "hook" });
+    return row.key;
   }, fixturePath);
+  const report = (update: Partial<AgentRowView>) =>
+    page.evaluate(
+      async ({ path, key: target, update: patch }) => {
+        const { fakeAgents }: { fakeAgents: FixtureAgents } = await import(path);
+        fakeAgents.report(target, patch);
+      },
+      { path: fixturePath, key, update },
+    );
   const region = page.getByRole("region", { name: "Agents", exact: true });
+  await report({ activity: "working", source: "hook" });
+  await expect(region.getByRole("button", { name: /Codex.*Working/u })).toBeVisible();
+  await report({ activity: "needsInput", inputKind: "permission", source: "hook" });
   const waiting = region.getByRole("button", { name: /Codex.*Needs input/u });
   await expect(waiting).toHaveCount(1);
   await expect(ui.tabs).toHaveCount(1);
@@ -72,4 +85,32 @@ test("M5 launches a project agent and keeps its waiting row after detach", async
   await expect(ui.closeTabDialog).toHaveCount(0);
   await expect(ui.tabs).toHaveCount(0);
   await expect(waiting).toHaveCount(1);
+  await waiting.click();
+  await expect(ui.tabs).toHaveCount(1);
+  const reopenedTab = await ui.tabs.getAttribute("data-tab-id");
+  if (!reopenedTab) throw new Error("reattached tab has no id");
+  await ui.terminalInput.focus();
+  await ui.run("ask Continue the fixture?");
+  await ui.run("continue");
+  await expect(ui.focusedScreen).toContainText("answer: continue");
+  await ui.project("Home").click();
+  await report({
+    activity: "idle",
+    inputKind: null,
+    result: "completed",
+    unseen: true,
+    source: "hook",
+  });
+  const completed = region.getByRole("button", { name: /Codex.*Completed/u });
+  await expect(completed).toHaveAccessibleName(/Not opened yet/u);
+  await completed.click();
+  await expect(ui.tabs).toHaveCount(1);
+  await expect(ui.tabs).toHaveAttribute("data-tab-id", reopenedTab);
+  await expect(ui.tabs).toHaveAttribute("aria-selected", "true");
+  await expect(completed).not.toHaveAccessibleName(/Not opened yet/u);
+  const starts = await page.evaluate(async (path) => {
+    const { fakeAgents }: { fakeAgents: FixtureAgents } = await import(path);
+    return fakeAgents.starts.length;
+  }, fixturePath);
+  expect(starts).toBe(1);
 });

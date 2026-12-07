@@ -247,6 +247,7 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
     let mut decoder = Decoder::new(host.clone(), watched, None);
     let mut state = AgentState::launched(HostTime(0));
     let mut observed = Vec::new();
+    let mut first_hook = None;
     let mut observe = |items: Vec<JournalItem>| -> Vec<(u64, Activity, Option<TurnResult>)> {
         items
             .into_iter()
@@ -257,6 +258,7 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
                     ..
                 } => {
                     assert_eq!(agent, start.agent);
+                    first_hook.get_or_insert(evidence);
                     state = state.apply(evidence);
                     Some((stamp.seq, state.activity(), state.result()))
                 }
@@ -304,6 +306,11 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
     assert_eq!(
         observe(read_until_caught_up(&reconnected, &mut decoder).await),
         []
+    );
+    assert_eq!(
+        state.apply(first_hook.unwrap()),
+        state,
+        "a delayed Working hook must preserve the newer Completed result"
     );
     fs::write(home.path("finish"), []).unwrap();
     wait_for(&home.path("exited")).await;
