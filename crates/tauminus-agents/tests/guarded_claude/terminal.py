@@ -11,12 +11,15 @@ from pathlib import Path
 import pty
 import re
 import select
+import shutil
 import signal
 import struct
 import sys
 import termios
 import threading
 import time
+
+from batch import run_batch
 
 
 ROOT = Path(sys.argv[1])
@@ -38,6 +41,9 @@ class Model(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.split("?")[0] != "/v1/messages":
             self.send_error(404)
+            return
+        if getattr(self.server, "batch", None) is not None:
+            self.respond(body, self.server.batch.respond(body))
             return
         prompts = set()
         results = set()
@@ -66,27 +72,26 @@ class Model(http.server.BaseHTTPRequestHandler):
                      "input": {"file_path": str(NOTE), "old_string": "before", "new_string": "after"}}
         else:
             block = {"type": "text", "text": "Fixture turn finished."}
-        self.respond(body, block)
+        self.respond(body, [block])
 
-    def respond(self, request, block):
-        is_tool = block["type"] == "tool_use"
+    def respond(self, request, blocks):
+        is_tool = blocks[-1]["type"] == "tool_use"
         stop = "tool_use" if is_tool else "end_turn"
         usage = {"input_tokens": 10, "output_tokens": 5}
         message = {"id": "msg_fixture", "type": "message", "role": "assistant",
-                   "model": request["model"], "content": [block], "stop_reason": stop,
+                   "model": request["model"], "content": blocks, "stop_reason": stop,
                    "stop_sequence": None, "usage": usage}
         if request.get("stream"):
-            start = {**block, **({"input": {}} if is_tool else {"text": ""})}
-            delta = ({"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
-                     if is_tool else {"type": "text_delta", "text": block["text"]})
-            events = [
-                ("message_start", {"message": {**message, "content": [], "stop_reason": None}}),
-                ("content_block_start", {"index": 0, "content_block": start}),
-                ("content_block_delta", {"index": 0, "delta": delta}),
-                ("content_block_stop", {"index": 0}),
-                ("message_delta", {"delta": {"stop_reason": stop, "stop_sequence": None}, "usage": usage}),
-                ("message_stop", {}),
-            ]
+            events = [("message_start", {"message": {**message, "content": [], "stop_reason": None}})]
+            for i, block in enumerate(blocks):
+                start = {**block, **({"input": {}} if is_tool else {"text": ""})}
+                delta = ({"type": "input_json_delta", "partial_json": json.dumps(block["input"])} if is_tool
+                         else {"type": "text_delta", "text": block["text"]})
+                events.extend([("content_block_start", {"index": i, "content_block": start}),
+                               ("content_block_delta", {"index": i, "delta": delta}),
+                               ("content_block_stop", {"index": i})])
+            events.extend([("message_delta", {"delta": {"stop_reason": stop, "stop_sequence": None}, "usage": usage}),
+                           ("message_stop", {})])
             payload = "".join(f"event: {name}\ndata: {json.dumps(dict(type=name, **event))}\n\n"
                               for name, event in events).encode()
             content_type = "text/event-stream"
@@ -151,8 +156,7 @@ def main():
     settings.write_text(json.dumps({"permissions": {"defaultMode": "bypassPermissions"},
                                     "disableAllHooks": True}))
     guard = ROOT / "guard"
-    guard.write_text("#!/bin/sh\ncase \" $* \" in *' --probe '*) exit 0;; esac\n"
-                     f"echo '{DENIAL}' >&2\nexit 2\n")
+    shutil.copyfile(Path(__file__).with_name("observe.py"), guard)
     guard.chmod(0o700)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -176,6 +180,9 @@ def main():
             terminal.expect(r"❯")
             terminal.submit(SHELL_PROMPT)
             terminal.expect(DENIAL)
+            observed = [json.loads(path.read_text()) for path in ROOT.glob("observed-*")]
+            assert [(event["hook_event_name"], event["tool_name"], event["tool_input"]["command"])
+                    for event in observed] == [("PreToolUse", "Bash", SHELL)]
             assert not (WORK / "ran-shell.txt").exists()
             terminal.expect("Fixture turn finished")
             terminal.submit(EDIT_PROMPT)
@@ -195,7 +202,7 @@ def main():
                 pass
             os.waitpid(pid, 0)
             os.close(fd)
-            server.shutdown()
+        run_batch(server, ROOT, WORK, sys.argv[2:], env)
 
 
 if __name__ == "__main__":

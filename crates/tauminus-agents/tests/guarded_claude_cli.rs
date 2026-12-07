@@ -15,7 +15,7 @@ use tauminus_domain::{
 // TAUMINUS_CLAUDE_CLI=/absolute/path/to/claude cargo test -p tauminus-agents
 // --test guarded_claude_cli -- --ignored --nocapture
 #[test]
-#[ignore = "requires the official Linux Claude Code 2.1.332 executable and python3"]
+#[ignore = "requires the official Linux Claude Code 2.1.332 executable, python3, and pwsh"]
 #[expect(
     clippy::disallowed_methods,
     reason = "this synchronous fixture checks the external CLI's version before running it"
@@ -60,6 +60,9 @@ fn guarded_plan_keeps_file_approval_and_displays_shell_denial() {
         .args(plan.argv)
         .env_clear()
         .envs(plan.env)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PATH", env::var_os("PATH").unwrap_or_default())
+        .envs(env::var_os("TAUMINUS_TEST_PWSH").map(|path| ("TAUMINUS_TEST_PWSH", path)))
         .status();
     fs::remove_dir_all(dir).unwrap();
     assert!(
