@@ -1335,8 +1335,9 @@ export class TerminalController {
     );
   }
 
-  /** The launched CLI has presented its own prompt, turn or result. */
+  /** A status report or an interactive exchange established the resumed CLI. */
   agentReady = false;
+  #awaitingAgentResponse = false;
 
   rememberConversation(conversation: ConversationSpec): void {
     const spec = this.#spec;
@@ -2026,7 +2027,18 @@ export class TerminalController {
       return;
     }
     const delivery = this.#claimDelivery();
-    if (!TERMINAL_REPLY.test(data)) this.#used = true;
+    if (!TERMINAL_REPLY.test(data)) {
+      this.#used = true;
+      // A process-only agent has no status signal. Count input entered at
+      // its displayed output, then wait for the same PTY to answer it.
+      if (
+        this.#spec.kind === "plain-agent" &&
+        this.#status.kind === "running" &&
+        this.#sessionParsed > 0
+      ) {
+        this.#awaitingAgentResponse = true;
+      }
+    }
     // Broadcast keys and snippets type on the line as the user's own do.
     if (!delivery) {
       this.#noteTyping(data);
@@ -2962,6 +2974,7 @@ export class TerminalController {
     // may be parsed before `open` returns.
     this.#parsedBytes = 0;
     this.agentReady = false;
+    this.#awaitingAgentResponse = false;
     // The new session's first screen is its own to mark.
     this.#sessionWritten = 0;
     this.#sessionParsed = 0;
@@ -3324,6 +3337,10 @@ export class TerminalController {
       this.#drawnAt ??= this.#sessionWritten;
       this.#checkDrawn();
       return;
+    }
+    if (this.#awaitingAgentResponse) {
+      this.agentReady = true;
+      this.#awaitingAgentResponse = false;
     }
     this.#sessionWritten += data.byteLength;
     if (this.#controlPane) {

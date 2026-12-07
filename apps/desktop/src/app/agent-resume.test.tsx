@@ -289,10 +289,15 @@ it.each(["typed input", "agent prompt"] as const)(
     const original = terminal();
     const spec = original.spec;
     if (spec.kind !== "plain-agent" || !spec.key) throw new Error("Expected the resumed agent key");
-    fakeAgents.report(spec.key, { source: "screen", activity: "idle" });
     if (ready === "typed input") {
-      original.terminal.input("echo retained-transcript\r", true);
-      await vi.waitUntil(() => screenText().includes("retained-transcript"));
+      fakeAgents.report(spec.key, { source: "process", activity: "unknown" });
+      await vi.waitUntil(() => original.outputSeen > 0);
+      original.terminal.input("ask Continue?\r", true);
+      await vi.waitUntil(() => screenText().includes("Continue?"));
+      original.terminal.input("retained-transcript\r", true);
+      await vi.waitUntil(() => screenText().includes("answer: retained-transcript"));
+    } else {
+      fakeAgents.report(spec.key, { source: "screen", activity: "idle" });
     }
     const beforeExit = screenText();
     exitAgent(23);
