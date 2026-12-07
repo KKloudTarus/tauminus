@@ -1621,13 +1621,14 @@ impl Inner {
             let mut candidates = objects.remove(device).unwrap_or_default();
             candidates.retain(|(seq, _)| *seq <= through);
             // The last local publication may still hold a deleted credential.
-            // Give it first chance, then try previously unread objects before retries.
+            // Break ties in its favor, but let less-tried objects go first once
+            // it fails. A slow sync may find every backoff expired each time.
             let failures = state.failed.get(device);
             candidates.sort_unstable_by_key(|(seq, _)| {
                 let tries = failures
                     .and_then(|f| f.get(seq))
                     .map_or(0, |(_, tries)| *tries);
-                (*seq != through, tries, std::cmp::Reverse(*seq))
+                (tries, *seq != through, std::cmp::Reverse(*seq))
             });
             let mut failed = peer_failures.get(device).copied().unwrap_or_default();
             let mut pending = false;

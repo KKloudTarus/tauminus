@@ -1483,6 +1483,134 @@ async fn retirement_prioritizes_the_committed_snapshot_and_shares_the_peer_failu
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Leave real prior revisions on the folder target, with only the oldest still readable.
+async fn leave_damaged_snapshots(
+    remote: &Remote,
+    folder: &Folder,
+    mut data: SyncData,
+    old: &str,
+    snapshot: &[u8],
+) -> (SyncData, Vec<String>) {
+    let mut damaged = Vec::new();
+    for label in ["second", "third", "fourth"] {
+        data.hosts
+            .put_host(new_host("h1", label, "db.internal"))
+            .unwrap();
+        data = sync_projects(remote, data).await.data;
+        let state = remote.inner.load().unwrap().0;
+        damaged.push(object_name(&state.device, state.seq));
+    }
+    folder.put_new(old, snapshot).unwrap();
+    for name in &damaged {
+        std::fs::write(folder.root().join(name), b"partial").unwrap();
+    }
+    (data, damaged)
+}
+
+#[tokio::test]
+async fn a_damaged_watermark_yields_to_older_snapshots_after_backoff_expires() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tauminus_app::ports::{Secret, SyncedIdentity};
+
+    static NOW: AtomicU64 = AtomicU64::new(1_700_000_000_000);
+    let clock = || NOW.load(Ordering::SeqCst);
+    let root = scratch("rotation-slow-retry");
+    let target = Arc::new(Counting {
+        folder: Folder::new(root.join("target")),
+        gets: 0.into(),
+    });
+    let key = create(&target.folder, "correct horse", Kdf::LEAST).unwrap();
+    let profile = root.join("state");
+    let remote = Remote::with_clock(target.clone(), key, profile.clone(), clock);
+    let mut data = project_data("local");
+    let credential = SyncedIdentity {
+        id: "retired".into(),
+        name: "Retired".into(),
+        user: None,
+        password: None,
+        private_key: Some(Secret::new("fixture key".into())),
+        passphrase: None,
+        certificate: None,
+    };
+    data.identities = vec![credential.clone()];
+    let data = sync_projects(&remote, data).await.data;
+    let first = remote.inner.load().unwrap().0;
+    let old = object_name(&first.device, first.seq);
+    let snapshot = target.folder.get(&old, MAX_OBJECT).unwrap();
+    let (mut data, damaged) =
+        leave_damaged_snapshots(&remote, &target.folder, data, &old, &snapshot).await;
+    let before = remote.inner.load().unwrap().0;
+    data.identities = vec![SyncedIdentity {
+        id: "replacement".into(),
+        certificate: Some("fixture certificate".into()),
+        ..credential
+    }];
+    let mut data = remote.merge(data).await.unwrap().data;
+    adopt_all(&remote).await;
+    target.gets.store(0, Ordering::SeqCst);
+    remote.publish().await.unwrap();
+    assert_eq!(target.gets.load(Ordering::SeqCst), TRIES);
+    assert!(
+        remote
+            .inner
+            .read_object(&before.device, first.seq, &old)
+            .unwrap()
+            .doc
+            .records["identity:retired"]
+            .alive()
+    );
+    let rotated = remote.inner.load().unwrap().0;
+    let successor = object_name(&rotated.device, rotated.seq);
+    let published = target.folder.get(&successor, MAX_OBJECT).unwrap();
+    let future = [before.seq + 1, before.seq + 2].map(|n| object_name(&before.device, n));
+    for name in &future {
+        target.put_new(name, b"later partial").unwrap();
+    }
+    drop(remote);
+    for _ in 0..3 {
+        NOW.fetch_add(33 * RETRY_MS, Ordering::SeqCst);
+        let retry = Remote::with_clock(
+            target.clone(),
+            join(&target.folder, "correct horse").unwrap(),
+            profile.clone(),
+            clock,
+        );
+        let prior = retry.inner.load().unwrap().0;
+        let tries = |s: &State| {
+            s.failed[&before.device]
+                .values()
+                .map(|(_, attempts)| attempts)
+                .sum::<u32>()
+        };
+        target.gets.store(0, Ordering::SeqCst);
+        data = sync_projects(&retry, data).await.data;
+        let after = retry.inner.load().unwrap().0;
+        assert!(tries(&after) - tries(&prior) <= u32::try_from(TRIES).unwrap());
+        assert!(target.gets.load(Ordering::SeqCst) <= TRIES + 1);
+        if !target.folder.root().join(&old).exists() {
+            break;
+        }
+    }
+    assert!(
+        !target.folder.root().join(&old).exists(),
+        "the readable older credential must retire"
+    );
+    assert_eq!(
+        target.folder.get(&successor, MAX_OBJECT).unwrap(),
+        published
+    );
+    for name in &future {
+        assert_eq!(
+            target.folder.get(name, MAX_OBJECT).unwrap(),
+            b"later partial"
+        );
+    }
+    for name in &damaged {
+        assert_eq!(target.folder.get(name, MAX_OBJECT).unwrap(), b"partial");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn unreadable_predecessors_retry_after_restart_without_republishing() {
     use std::sync::atomic::{AtomicU64, Ordering};
