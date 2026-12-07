@@ -92,6 +92,14 @@ export class ShellMarks {
 export class SnippetPromptMarks extends ShellMarks {
   #phase: "idle" | "running" | "ended" | "prompt" = "idle";
   #revision = 0;
+  // Once another shell may own the pane, its prompt marks cannot identify
+  // the original shell. Only explicit recovery or a new session clears this.
+  #ambiguous = false;
+
+  reset(): void {
+    this.#ambiguous = false;
+    this.submitted();
+  }
 
   get revision(): number {
     return this.#revision;
@@ -105,6 +113,7 @@ export class SnippetPromptMarks extends ShellMarks {
   override handle(data: string): void {
     if (!/^[ABCD](?:;|$)/u.test(data)) return;
     this.#revision += 1;
+    if (this.#ambiguous) return;
     // Fragments of two protocols must never complete one another's prompt.
     if (this.#phase !== "idle") this.submitted();
     super.handle(data);
@@ -113,13 +122,15 @@ export class SnippetPromptMarks extends ShellMarks {
   handle633(data: string): void {
     if (!/^(?:[ABCFG]|D(?:;-?\d+)?)$/u.test(data)) return;
     this.#revision += 1;
+    if (this.#ambiguous) return;
     if (data === "C") {
       this.submitted();
       this.#phase = "running";
     } else if (data === "D" || /^D;-?\d+$/u.test(data)) {
       // A shell's first prompt can begin with bare D, including when a
       // foreground process opens another shell on this same terminal.
-      const completed = this.#phase === "running" && data !== "D";
+      this.#ambiguous = data === "D" && this.#phase === "running";
+      const completed = this.#phase === "running" && !this.#ambiguous;
       this.submitted();
       if (completed) this.#phase = "ended";
     } else if (data === "A") {

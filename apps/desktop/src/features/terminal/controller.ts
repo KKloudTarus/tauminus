@@ -1726,6 +1726,12 @@ export class TerminalController {
       // A fast shell may already have started or completed this command
       // before the native write acknowledgement reached the pane.
       if (promptRevision === this.#snippetMarks.revision) this.#snippetMarks.submitted();
+    } else if (data === "\u0003") {
+      this.#snippetMarks.reset();
+    } else if (data !== "") {
+      // A local edit can reach the shell before it echoes. This prompt can
+      // no longer prove the editable line is empty.
+      this.#snippetMarks.submitted();
     }
   }
 
@@ -3024,7 +3030,7 @@ export class TerminalController {
             key: opened.agentKey,
           });
         }
-        this.#snippetMarks.submitted();
+        this.#snippetMarks.reset();
         this.#session = opened;
         void this.#drainClipboard(opened.id);
         this.#settleOpened?.(opened);

@@ -672,11 +672,6 @@ it("requires a completed command and an empty primary prompt for a second OSC 63
   await refused();
   await show("pwd\r\n" + osc633("C") + "/srv\r\n$ ");
   await refused();
-  // A newly opened shell can publish its first prompt with no command status.
-  await show(osc633("D") + "\r\n" + osc633("A") + "$ " + osc633("B"));
-  await refused();
-  await show(osc633("D;0") + "\r\n" + osc633("A") + "$ " + osc633("B"));
-  await refused();
   await show(osc633("F") + "> " + osc633("G"));
   await refused();
   await show(osc633("C") + osc633("D;0"));
@@ -699,6 +694,24 @@ it("requires a completed command and an empty primary prompt for a second OSC 63
   );
   expect(confirm).toHaveBeenCalledTimes(4);
   expect(writes).toEqual(["pwd\r", "hostname\r"]);
+  // A nested shell can finish its own commands. Its later primary prompt
+  // cannot identify the shell against which the user confirmed this run.
+  await show(osc633("C") + osc633("D") + "\r\n" + osc633("A") + "$ " + osc633("B"));
+  await run("date");
+  await show(primary);
+  await run("date");
+  expect(confirm).toHaveBeenCalledTimes(4);
+  expect(writes).toEqual(["pwd\r", "hostname\r"]);
+
+  pane!.interrupt();
+  await run("date");
+  await show(primary);
+  expect(pane!.snippetLineUnknown).toBe(false);
+  // Keep the key echo off screen while trying a recovered production run.
+  pane!.type("x");
+  await run("whoami");
+  expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "skipped" }));
+  expect(writes).toEqual(["pwd\r", "hostname\r", "date\r"]);
 });
 
 it("pastes printable text with no Enter and rejects multiline or control bytes at the send boundary", async () => {
