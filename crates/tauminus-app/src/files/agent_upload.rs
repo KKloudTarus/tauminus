@@ -69,12 +69,16 @@ impl Files {
         let id = self
             .queue(
                 0,
+                &[],
                 Direction::Upload,
                 name.clone(),
                 name,
                 path.clone(),
                 format!("agent-upload:{:?}:{path}", scope.host),
-                QueuedTarget::Project(ProjectTransfer::Upload(upload)),
+                QueuedTarget::Project(ProjectTransfer::Upload {
+                    host: scope.host.clone(),
+                    handle: Some(upload),
+                }),
             )
             .map_err(|e| e.to_string())?;
         Ok((id, path))

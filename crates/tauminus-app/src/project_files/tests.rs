@@ -662,8 +662,11 @@ async fn agent_upload_reports_a_private_sanitized_destination_in_the_transfer_qu
     ))));
     let mut source = tempfile::tempfile().unwrap();
     source.write_all(b"fixture").unwrap();
+    let host = tauminus_domain::HostId::parse("agent-upload-target").unwrap();
+    let mut target = scope();
+    target.host = HostRef::Saved(host.clone());
     let (id, path) = queue
-        .upload_for_agent(&project, &scope(), source, "flight plan!.txt", "/tmp")
+        .upload_for_agent(&project, &target, source, "flight plan!.txt", "/tmp")
         .await
         .unwrap();
     let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -683,6 +686,7 @@ async fn agent_upload_reports_a_private_sanitized_destination_in_the_transfer_qu
     assert_eq!(row.status, TransferStatus::Completed, "{:?}", row.cause);
     assert_eq!(row.destination, path);
     assert_eq!(row.source, "flight_plan_.txt");
+    assert_eq!(row.hosts, [host]);
     assert!(path.starts_with("/tmp/tauminus-agent-"));
     assert!(path.ends_with("/flight_plan_.txt"));
     let (parent, _) = path.rsplit_once('/').unwrap();

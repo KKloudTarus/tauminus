@@ -307,14 +307,16 @@ enum QueuedTarget {
 #[derive(Clone)]
 enum ProjectTransfer {
     Download(ProjectDownload),
-    Upload(agent_upload::AgentUpload),
-    FinishedUpload,
+    Upload {
+        host: HostRef,
+        handle: Option<agent_upload::AgentUpload>,
+    },
 }
 
 impl ProjectTransfer {
     fn release_upload(&mut self) {
-        if matches!(self, Self::Upload(_)) {
-            *self = Self::FinishedUpload;
+        if let Self::Upload { handle, .. } = self {
+            *handle = None;
         }
     }
 }
@@ -1510,10 +1512,16 @@ fn hosts_of(target: &QueuedTarget) -> Vec<HostId> {
             .cloned()
             .into_iter()
             .collect(),
-        QueuedTarget::Project(download) => match &download.scope.host {
-            HostRef::Saved(host) => vec![host.clone()],
-            HostRef::Local => Vec::new(),
-        },
+        QueuedTarget::Project(project) => {
+            let host = match project {
+                ProjectTransfer::Download(download) => &download.scope.host,
+                ProjectTransfer::Upload { host, .. } => host,
+            };
+            match host {
+                HostRef::Saved(host) => vec![host.clone()],
+                HostRef::Local => Vec::new(),
+            }
+        }
     }
 }
 
@@ -2013,8 +2021,13 @@ fn start_project_transfer(
 ) {
     let worker = tokio::spawn(async move {
         match project {
-            ProjectTransfer::FinishedUpload => Err("This upload has already ended".into()),
-            ProjectTransfer::Upload(upload) => upload.run(&progress, &mut cancel).await,
+            ProjectTransfer::Upload { handle: None, .. } => {
+                Err("This upload has already ended".into())
+            }
+            ProjectTransfer::Upload {
+                handle: Some(upload),
+                ..
+            } => upload.run(&progress, &mut cancel).await,
             ProjectTransfer::Download(project) => {
                 project
                     .files
