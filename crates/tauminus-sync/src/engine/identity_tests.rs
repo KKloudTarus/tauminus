@@ -142,10 +142,12 @@ async fn device(dir: &Path, target: &Arc<Folder>, key: SyncKey) -> Device {
                 parallelism: 1,
             });
     let vault = Vault::new(Arc::new(backend), tauminus_app::vault::DEFAULT_IDLE);
-    vault
-        .create(Secret::new("vault password".into()))
-        .await
-        .unwrap();
+    let password = Secret::new("vault password".into());
+    if dir.join("vault.json").is_file() {
+        vault.unlock(password).await.unwrap();
+    } else {
+        vault.create(password).await.unwrap();
+    }
     Device {
         hosts: HostBook::open(Arc::new(JsonHostStore::new(dir.join("hosts.json"))))
             .await
@@ -197,6 +199,124 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+struct FixtureKey;
+impl KeyDeriver for FixtureKey {
+    fn public_key(&self, key: &str, passphrase: Option<&str>) -> Result<String, String> {
+        Derive.public_key(key, passphrase)
+    }
+    fn check_certificate(&self, public: &str, certificate: &str) -> Result<(), String> {
+        if public == "ssh-ed25519 22" && certificate == "fixture-certificate" {
+            Ok(())
+        } else {
+            Err("different fixture key".into())
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restored_profile_recovers_an_unreplicated_certificate_after_rollback() {
+    let root = scratch("restored-publisher");
+    let target = Arc::new(Folder::new(root.join("target")));
+    let key = create(target.as_ref(), "correct horse", Kdf::LEAST).unwrap();
+    let old = std::env::var_os("TAUMINUS_PREVIOUS_SYNC_TEST");
+    let legacy = |phase: &str| {
+        let result = std::process::Command::new(old.as_ref().unwrap())
+            .args([
+                "--exact",
+                "engine::identity_tests::previous_certificate_client",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TAUMINUS_ROLLBACK_FIXTURE", &root)
+            .env("TAUMINUS_ROLLBACK_PHASE", phase)
+            .status()
+            .unwrap();
+        assert!(
+            result.success() && root.join(format!("verified-{phase}")).is_file(),
+            "previous client did not complete {phase}"
+        );
+    };
+    let main = root.join("profile");
+    let restored = root.join("restored");
+    if old.is_some() {
+        legacy("initialize");
+    }
+    let a = device(&main, &target, key).await;
+    if old.is_none() {
+        a.vault
+            .save_identity(identity("ordinary", "one", true))
+            .await
+            .unwrap();
+        a.sync().await;
+    }
+    let (prior, _) = a.remote.inner.load().unwrap();
+    for file in files_under(&main) {
+        let dest = restored.join(file.strip_prefix(&main).unwrap());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(file, dest).unwrap();
+    }
+    let mut input = identity("certified", "two", true);
+    input.public_key = Some("ssh-ed25519 22".into());
+    input.certificate = Some("fixture-certificate".into());
+    let id = a.vault.save_identity(input).await.unwrap();
+    a.sync_with(Arc::new(FixtureKey)).await;
+    let (upgraded, _) = a.remote.inner.load().unwrap();
+    assert_ne!(upgraded.device, prior.device);
+    let object = object_name(&upgraded.device, upgraded.seq);
+    let bytes = target.get(&object, MAX_OBJECT).unwrap();
+    drop(a);
+    let key = join(target.as_ref(), "correct horse").unwrap();
+    let mut recovered = device(&restored, &target, key).await;
+    assert_eq!(
+        recovered.remote.inner.load().unwrap().0.device,
+        prior.device
+    );
+    if old.is_some() {
+        legacy("rollback");
+        let saved = device(
+            &main,
+            &target,
+            join(target.as_ref(), "correct horse").unwrap(),
+        )
+        .await;
+        assert_eq!(
+            saved
+                .vault
+                .credentials(&id)
+                .await
+                .unwrap()
+                .certificate
+                .as_deref(),
+            Some("fixture-certificate")
+        );
+    } else {
+        Arc::get_mut(&mut recovered.remote.inner)
+            .unwrap()
+            .max_schema = BASE_SCHEMA;
+        assert!(matches!(
+            recovered.remote.merge(SyncData::default()).await,
+            Err(SyncError::Newer(_))
+        ));
+        Arc::get_mut(&mut recovered.remote.inner)
+            .unwrap()
+            .max_schema = SCHEMA;
+    }
+    assert_eq!(target.get(&object, MAX_OBJECT).unwrap(), bytes);
+    recovered.sync_with(Arc::new(FixtureKey)).await;
+    assert_eq!(
+        recovered
+            .vault
+            .credentials(&id)
+            .await
+            .unwrap()
+            .certificate
+            .as_deref(),
+        Some("fixture-certificate")
+    );
+    assert_eq!(recovered.vault.synced_identities().await.unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]

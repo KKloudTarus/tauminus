@@ -217,6 +217,10 @@ struct Payload {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct State {
+    /// A restored schema-one profile must see certificate snapshots as peer
+    /// objects. Its own-object cleanup otherwise removes that newer format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_publisher: Option<String>,
     /// The installed header also protects any staged document until adoption finishes.
     #[serde(skip)]
     local_schema: u32,
@@ -306,6 +310,7 @@ impl State {
             hex
         });
         Ok(Self {
+            previous_publisher: None,
             local_schema: BASE_SCHEMA,
             clock: Clock::new(device.clone()),
             device,
@@ -862,6 +867,9 @@ impl Inner {
             schema = schema.max(state.local_schema);
         }
         state.local_schema = schema;
+        if schema == BASE_SCHEMA {
+            state.previous_publisher = None;
+        }
         if schema > BASE_SCHEMA {
             self.save_local(&self.state_path, "state", &VersionedState { schema, state })
         } else {
@@ -1390,12 +1398,26 @@ impl Inner {
         Ok(())
     }
 
+    fn switch_publisher(&self, state: &mut State, previous_seq: u64) -> Result<(), SyncError> {
+        // A restored profile must see this as a peer, even when it is the
+        // only copy. Persist the successor before sending its first object.
+        let successor = State::new()?.device;
+        let previous = std::mem::replace(&mut state.device, successor.clone());
+        state.clock.change_device(successor);
+        state.seen.insert(previous.clone(), previous_seq);
+        state.seq = 0;
+        state.stuck.clear();
+        state.previous_publisher = Some(previous);
+        state.published = false;
+        self.save_state(state, None)
+    }
+
     fn publish(&self) -> Result<(), SyncError> {
         let Some(Pending {
             mut state,
-            own_seq,
+            mut own_seq,
             adopted,
-            forged,
+            mut forged,
             ..
         }) = self
             .pending
@@ -1422,6 +1444,11 @@ impl Inner {
             && now.saturating_sub(state.written) < KEEPALIVE_MS
         {
             return Ok(());
+        }
+        if wire_schema(&state.doc) == CERTIFICATE_SCHEMA && state.previous_publisher.is_none() {
+            self.switch_publisher(&mut state, own_seq)?;
+            own_seq = 0;
+            forged.clear();
         }
         // What the target planted goes first: it may hold the next name.
         // One that will not go (a folder it cannot empty) is stepped past.
