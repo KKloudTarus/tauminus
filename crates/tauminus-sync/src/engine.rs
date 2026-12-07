@@ -319,6 +319,22 @@ impl State {
         self.publisher_history.values().any(Option::is_some)
     }
 
+    /// Leave retirement a read while any object under this publisher's
+    /// watermark is eligible, even after the last committed snapshot is gone.
+    fn peer_failure_limit(&self, device: &str, list: &[(u64, String)], now: u64) -> usize {
+        let reserved = self
+            .publisher_history
+            .get(device)
+            .copied()
+            .flatten()
+            .is_some_and(|through| {
+                list.iter().any(|(seq, _)| {
+                    *seq <= through && !failed_lately(&self.failed, device, *seq, now)
+                })
+            });
+        TRIES - usize::from(reserved)
+    }
+
     /// Whether this state needs nothing done: joined, published, nothing
     /// kept back, and written lately.
     fn idle(&self, now: u64) -> bool {
@@ -391,6 +407,8 @@ struct Pending {
     /// failed, kept once every part is adopted.
     seen: BTreeMap<String, u64>,
     failed: Failed,
+    /// Failed peer reads in this pass also count against retirement's per-device limit.
+    peer_failures: BTreeMap<String, usize>,
     /// The devices whose objects this sync read, and those to read again
     /// next time: their objects held what was declined.
     read_from: BTreeSet<String>,
@@ -1043,13 +1061,7 @@ impl Inner {
             now,
             !local.projects_unavailable && (!state.project_sync.enabled || files.base.is_none()),
         )?;
-        let mut notices = std::mem::take(&mut read.notices);
-        if lost_base {
-            notices.push(
-                "this device's sync state was incomplete; the sync target's values were kept"
-                    .into(),
-            );
-        }
+        let mut notices = read.take_notices(lost_base);
         let LegacyMerge {
             base,
             mut data,
@@ -1098,6 +1110,7 @@ impl Inner {
             own,
             seen: read.seen,
             failed: read.failed,
+            peer_failures: read.failure_counts,
             read_from: read.from,
             echo_set: false,
             offered: identity_records(read.theirs),
@@ -1182,6 +1195,7 @@ impl Inner {
             list.sort_unstable_by_key(|(seq, _)| std::cmp::Reverse(*seq));
             let seen = state.seen.get(device).copied();
             let known = seen.is_some();
+            let limit = state.peer_failure_limit(device, list, now);
             let (mut failed, mut last_error) = (0, None);
             for (seq, name) in list.iter() {
                 // Read before: what it held is in the base already.
@@ -1204,7 +1218,7 @@ impl Inner {
                     untried += 1;
                     break;
                 }
-                if failed == TRIES {
+                if failed == limit {
                     break;
                 }
                 match self.read_object(device, *seq, name) {
@@ -1225,6 +1239,7 @@ impl Inner {
                     Err(newer @ SyncError::Newer(_)) => return Err(newer),
                     // The target could not be read: tried again next time.
                     Err(error @ SyncError::Target(_)) => {
+                        failed += 1;
                         last_error = Some(error);
                         break;
                     }
@@ -1243,6 +1258,9 @@ impl Inner {
                         last_error = Some(error);
                     }
                 }
+            }
+            if failed > 0 {
+                read.failure_counts.insert(device.clone(), failed);
             }
             if let Some(error) = last_error {
                 failures.push((device.clone(), failed, error));
@@ -1473,6 +1491,7 @@ impl Inner {
             merged_at,
             mut state,
             mut own_seq,
+            peer_failures,
             adopted,
             mut forged,
             ..
@@ -1503,7 +1522,7 @@ impl Inner {
             // A pending echo may cover a predecessor only in the local merge.
             // Wait until those records have reached the published successor.
             if state.cleanup_due() && state.echo_due.is_none() {
-                self.retire_predecessors(&mut state, merged_at)?;
+                self.retire_predecessors(&mut state, merged_at, &peer_failures)?;
                 self.save_state(&mut state, None)?;
             }
             return Ok(());
@@ -1577,7 +1596,7 @@ impl Inner {
         self.target.flush().map_err(|e| target_error(&e))?;
         // The successor is durable, including on Git targets, before any
         // credential snapshot under a predecessor's name can be retired.
-        self.retire_predecessors(&mut state, merged_at)?;
+        self.retire_predecessors(&mut state, merged_at, &peer_failures)?;
         state.published = true;
         state.written = now;
         state.untold.clear();
@@ -1585,54 +1604,71 @@ impl Inner {
         self.save_state(&mut state, None)
     }
 
-    fn retire_predecessors(&self, state: &mut State, now: u64) -> Result<(), SyncError> {
+    fn retire_predecessors(
+        &self,
+        state: &mut State,
+        now: u64,
+        peer_failures: &BTreeMap<String, usize>,
+    ) -> Result<(), SyncError> {
         if !state.cleanup_due() {
             return Ok(());
         }
         let names = self.target.list().map_err(|e| target_error(&e))?;
-        let mut pending = BTreeSet::new();
-        for name in names {
-            let Some((device, seq)) = parse_object(&name) else {
-                continue;
-            };
-            let Some(Some(through)) = state.publisher_history.get(device) else {
-                continue;
-            };
-            if seq > *through {
-                continue;
-            }
-            if failed_lately(&state.failed, device, seq, now) {
-                pending.insert(device.to_owned());
-                continue;
-            }
-            let payload = match self.read_object(device, seq, &name) {
-                Ok(payload) => payload,
-                Err(error @ SyncError::Target(_)) => return Err(error),
-                // A listed object may still be copying or temporarily unreadable.
-                // Keep its watermark until we can authenticate and check coverage.
-                Err(_) => {
-                    record_failure(&mut state.failed, device, seq, now);
-                    pending.insert(device.to_owned());
+        let mut objects = others_objects(&state.device, &names);
+        let mut completed = Vec::new();
+        for (device, watermark) in &state.publisher_history {
+            let Some(through) = *watermark else { continue };
+            let mut candidates = objects.remove(device).unwrap_or_default();
+            candidates.retain(|(seq, _)| *seq <= through);
+            // The last local publication may still hold a deleted credential.
+            // Give it first chance, then try previously unread objects before retries.
+            let failures = state.failed.get(device);
+            candidates.sort_unstable_by_key(|(seq, _)| {
+                let tries = failures
+                    .and_then(|f| f.get(seq))
+                    .map_or(0, |(_, tries)| *tries);
+                (*seq != through, tries, std::cmp::Reverse(*seq))
+            });
+            let mut failed = peer_failures.get(device).copied().unwrap_or_default();
+            let mut pending = false;
+            for (seq, name) in candidates {
+                if failed >= TRIES {
+                    pending = true;
+                    break;
+                }
+                if failed_lately(&state.failed, device, seq, now) {
+                    pending = true;
                     continue;
                 }
-            };
-            if let Some(failures) = state.failed.get_mut(device) {
-                failures.remove(&seq);
-                if failures.is_empty() {
-                    state.failed.remove(device);
+                let payload = match self.read_object(device, seq, &name) {
+                    Ok(payload) => payload,
+                    Err(error @ SyncError::Target(_)) => return Err(error),
+                    Err(_) => {
+                        record_failure(&mut state.failed, device, seq, now);
+                        failed += 1;
+                        pending = true;
+                        continue;
+                    }
+                };
+                if let Some(failures) = state.failed.get_mut(device) {
+                    failures.remove(&seq);
+                    if failures.is_empty() {
+                        state.failed.remove(device);
+                    }
+                }
+                if payload.covered_by(state, now) {
+                    self.target.remove(&name).map_err(|e| target_error(&e))?;
+                } else {
+                    pending = true;
                 }
             }
-            if payload.covered_by(state, now) {
-                self.target.remove(&name).map_err(|e| target_error(&e))?;
-            } else {
-                pending.insert(device.to_owned());
+            if !pending {
+                completed.push(device.clone());
             }
         }
         self.target.flush().map_err(|e| target_error(&e))?;
-        for (device, through) in &mut state.publisher_history {
-            if !pending.contains(device) {
-                *through = None;
-            }
+        for device in completed {
+            state.publisher_history.insert(device, None);
         }
         Ok(())
     }
@@ -1752,11 +1788,24 @@ struct Read {
     notices: Vec<String>,
     seen: BTreeMap<String, u64>,
     failed: Failed,
+    /// Failed object reads during this merge, shared with retirement.
+    failure_counts: BTreeMap<String, usize>,
     /// The devices whose objects this sync read.
     from: BTreeSet<String>,
 }
 
 impl Read {
+    fn take_notices(&mut self, lost_base: bool) -> Vec<String> {
+        let mut notices = std::mem::take(&mut self.notices);
+        if lost_base {
+            notices.push(
+                "this device's sync state was incomplete; the sync target's values were kept"
+                    .into(),
+            );
+        }
+        notices
+    }
+
     fn accept(&mut self, payload: Payload, device: &str, state: &State, legacy: bool) {
         if legacy {
             self.theirs.merge(&payload.doc);
