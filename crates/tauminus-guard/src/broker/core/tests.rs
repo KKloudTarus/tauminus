@@ -47,6 +47,7 @@ fn register(agent: &Key) -> FromDesktop {
 
 fn check(agent: &Key, command: &str) -> Request {
     Request::Check {
+        request: Key::new("00112233445566778899aabbccddeeff").unwrap(),
         protocol: Num(PROTOCOL),
         agent: agent.clone(),
         session: None,
@@ -944,6 +945,8 @@ fn the_spool_drains_after_bound_after_an_ack_and_every_12th_heartbeat() {
     let epoch = key(7);
     let record = Record {
         e: epoch.clone(),
+        q: None,
+        s: None,
         n: 3,
         a: None,
         t: 0,

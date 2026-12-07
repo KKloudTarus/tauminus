@@ -104,7 +104,7 @@ async fn finish_call(peer: &mut Peer, id: u64, revision: u64, outcome: &str, rea
         ack,
         serde_json::json!({"type":"call-ack","id":id,"revision":revision,"outcome":outcome,"status":"recorded"})
     );
-    peer.send(&serde_json::json!({"type":"call-finished","id":id,"revision":revision,"outcome":outcome,"reason":reason}).to_string()).await;
+    peer.send(&serde_json::json!({"type":"call-finished","id":id,"request":format!("{id:032x}"),"revision":revision,"agent":AGENT,"session":null,"outcome":outcome,"reason":reason}).to_string()).await;
 }
 
 /// Replies and plays the helper as `tauminus-guard` does: it reads the answer
@@ -1635,7 +1635,7 @@ impl super::super::audit::GuardAudit for ControlledAudit {
 }
 
 fn plain_call(id: u64, revision: u64, outcome: &str, reason: &str) -> String {
-    serde_json::json!({"type":"call","id":id,"revision":revision,"agent":AGENT,"session":OTHER,"cwd":"/work",
+    serde_json::json!({"type":"call","id":id,"request":format!("{id:032x}"),"revision":revision,"agent":AGENT,"session":OTHER,"cwd":"/work",
         "command":"echo guard-fixture","findings":[],"outcome":outcome,"reason":reason}).to_string()
 }
 
@@ -1652,7 +1652,8 @@ async fn records_each_policy_unavailable_denial_before_ack_and_keeps_session_ord
         panic!("expected live call")
     };
     assert_eq!(first.reason, "policy-unavailable");
-    assert_eq!(first.decision, "denied");
+    assert_eq!(first.phase, super::super::audit::GuardEventPhase::Proposal);
+    assert_eq!(first.decision, "proposed-deny");
     assert_eq!(first.host, host().as_str());
     assert_eq!(first.session.as_deref(), Some(OTHER));
     assert_eq!(first.command.as_deref(), Some("echo guard-fixture"));
@@ -1668,7 +1669,8 @@ async fn records_each_policy_unavailable_denial_before_ack_and_keeps_session_ord
         panic!("expected live call")
     };
     assert_eq!(second.session, first.session);
-    assert_eq!(second.decision, "allowed");
+    assert_eq!(second.phase, super::super::audit::GuardEventPhase::Proposal);
+    assert_eq!(second.decision, "proposed-allow");
     done.send(false).unwrap();
     assert_eq!(
         peer.recv().await,
@@ -1789,7 +1791,7 @@ async fn a_lost_link_after_recording_and_enqueuing_its_ack_never_confirms_a_user
     let mut stream = rig.broker.subscribe();
     let mut peer = live(&rig).await;
     register(&rig, &mut peer, AGENT).await;
-    let held = serde_json::json!({"type":"held","id":1,"revision":1,"agent":AGENT,"session":OTHER,"cwd":"/work",
+    let held = serde_json::json!({"type":"held","id":1,"request":"00000000000000000000000000000001","revision":1,"agent":AGENT,"session":OTHER,"cwd":"/work",
         "command":"echo guard-fixture","findings":[{"rule":"policy","command":"echo guard-fixture"}]});
     peer.send(&held.to_string()).await;
     let id = id_of(&next(&mut stream).await);
@@ -1814,7 +1816,7 @@ async fn deletion_enqueues_cursor_cleanup_before_the_returned_future_is_polled()
     use super::super::audit::GuardBatch;
     let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
     let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
-    let mut peer = live(&rig).await;
+    let peer = live(&rig).await;
     peer.send(&plain_call(1, 1, "denied", "policy-unavailable"))
         .await;
     let (GuardBatch::Call(_), old) = events.recv().await.unwrap() else {
@@ -1836,4 +1838,46 @@ async fn deletion_enqueues_cursor_cleanup_before_the_returned_future_is_polled()
     new.send(true).unwrap();
     cleanup.await.unwrap();
     assert_eq!(replacement.recv().await["id"], 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_user_answer_is_confirmed_only_by_a_durably_recorded_terminal_outcome() {
+    use super::super::audit::{GuardBatch, GuardEventPhase};
+    let (writes, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let rig = rig_with_audit(Arc::new(ControlledAudit(writes)));
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    let request = format!("{:032x}", 1);
+    let mut hold: serde_json::Value =
+        serde_json::from_str(&plain_call(1, 1, "allowed", "")).unwrap();
+    hold.as_object_mut().unwrap().remove("outcome");
+    hold.as_object_mut().unwrap().remove("reason");
+    hold["type"] = "held".into();
+    peer.send(&hold.to_string()).await;
+    let id = id_of(&next(&mut stream).await);
+    let broker = rig.broker.clone();
+    let answer =
+        tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    assert_eq!(peer.recv().await["type"], "answer");
+    peer.send(&plain_call(1, 1, "allowed", "")).await;
+    let (GuardBatch::Call(proposal), write) = events.recv().await.unwrap() else {
+        panic!("expected proposal")
+    };
+    assert_eq!(proposal.phase, GuardEventPhase::Proposal);
+    assert_eq!(proposal.decision, "proposed-allow");
+    assert!(peer.try_recv().is_none());
+    write.send(true).unwrap();
+    assert_eq!(peer.recv().await["status"], "recorded");
+    assert!(!answer.is_finished());
+    peer.send(&serde_json::json!({"type":"call-finished","id":1,"request":request,"revision":1,"agent":AGENT,"session":OTHER,"outcome":"allowed","reason":""}).to_string()).await;
+    let (GuardBatch::Call(outcome), written) = events.recv().await.unwrap() else {
+        panic!("expected final outcome")
+    };
+    assert_eq!(outcome.phase, GuardEventPhase::Final);
+    assert_eq!(outcome.decision, "allowed");
+    assert_eq!(outcome.call_id, proposal.call_id);
+    assert!(!answer.is_finished());
+    written.send(true).unwrap();
+    assert_eq!(answer.await.unwrap(), Ok(()));
 }

@@ -90,6 +90,8 @@ pub(crate) fn run(args: &Args, stdin: impl Read + Send + 'static, env: &Env) -> 
         // A failed write loses the record; the denial stands either way.
         let _ = spool.append(
             record.agent.as_ref(),
+            record.session.as_ref(),
+            record.request.as_ref(),
             record.reason,
             record.command.as_deref(),
             record.deadline,
@@ -99,6 +101,8 @@ pub(crate) fn run(args: &Args, stdin: impl Read + Send + 'static, env: &Env) -> 
 
 /// A denial for the spool.
 pub(crate) struct Record {
+    pub(crate) session: Option<Key>,
+    pub(crate) request: Option<Key>,
     pub(crate) agent: Option<Key>,
     pub(crate) reason: Reason,
     pub(crate) command: Option<String>,
@@ -128,8 +132,13 @@ fn run_with(
 ) -> Outcome {
     let start = Instant::now();
     let agent = env.agent.as_deref().and_then(Key::new);
+    let request = if args.probe {
+        None
+    } else {
+        sys::random_hex(16).ok().and_then(|value| Key::new(&value))
+    };
     let mut budget = None;
-    let (outcome, command) = decide(args, stdin, env, start, &mut budget, find);
+    let (outcome, command) = decide(args, stdin, env, request.as_ref(), start, &mut budget, find);
     if let Outcome::Deny(reason) = outcome
         && !args.probe
         && spooled(reason)
@@ -142,6 +151,11 @@ fn run_with(
         let (finished, done) = mpsc::sync_channel::<()>(1);
         let record = Record {
             agent,
+            session: match &env.session {
+                Session::Set(value) => Key::new(value),
+                _ => None,
+            },
+            request,
             reason,
             command,
             deadline,
@@ -174,6 +188,7 @@ fn decide(
     args: &Args,
     stdin: impl Read + Send + 'static,
     env: &Env,
+    request_key: Option<&Key>,
     start: Instant,
     budget: &mut Option<Instant>,
     find: Lookup,
@@ -218,13 +233,19 @@ fn decide(
         Session::NotText => return deny(Reason::BadSession),
     };
     let request = match fields {
-        Some((cwd, command)) => Request::Check {
-            protocol: Num(PROTOCOL),
-            agent,
-            session,
-            cwd,
-            command,
-        },
+        Some((cwd, command)) => {
+            let Some(request) = request_key.cloned() else {
+                return deny(Reason::RecordingFailed);
+            };
+            Request::Check {
+                protocol: Num(PROTOCOL),
+                request,
+                agent,
+                session,
+                cwd,
+                command,
+            }
+        }
         None => Request::Probe {
             protocol: Num(PROTOCOL),
             agent,

@@ -271,17 +271,20 @@ reconnects."
 | `applied` | `revision` | The snapshot now holds this revision. |
 | `registered`, `register-refused` | `agent`, and `reason` for a refusal | Answer to `register`. |
 | `heartbeat` | `seq` | Answer to the desktop's heartbeat. |
-| `held` | `id`, `revision`, `agent`, `session`, `cwd`, `command`, `findings` | A call that needs the user. The desktop shows it (`M6-10`). |
+| `held` | `id`, `request`, `revision`, `agent`, `session`, `cwd`, `command`, `findings` | A call that needs the user. The desktop shows it (`M6-10`). |
 | `cancelled` | `id`, `reason` | A held call ended without an answer: policy change, deadline, agent ended, client gone. The desktop closes its dialog with the reason. |
-| `call` | `id`, `revision`, `agent`, `session`, `cwd`, `command`, `findings`, `outcome` (`allowed` or `denied`), `reason` | The proposed decision to seal under ADR 0038. A revoked decision may be followed by a denial for the same id. |
-| `call-finished` | `id`, `revision`, `outcome`, `reason` | Reports the result of delivering the verdict to the check. The desktop uses this result to settle a user's answer. |
+| `call` | `id`, `request`, `revision`, `agent`, `session`, `cwd`, `command`, `findings`, `outcome` (`allowed` or `denied`), `reason` | The proposed decision to seal under ADR 0038. A revoked decision may be followed by a denial for the same id. |
+| `call-finished` | `id`, `request`, `revision`, `agent`, `session`, `outcome`, `reason` | Reports the result of delivering the verdict to the check. The desktop uses this result to settle a user's answer. |
 | `probe` | `agent` | The agent's `SessionStart` hook reached the broker. |
 | `spooled` | `epoch`, `records` (at most 1024, all of that epoch), `dropped` (`null` for an older epoch), `upto` | Denials the check, or a broker whose queue to the desktop overflowed, wrote to the spool that no `call` record holds. See "The spool of denials made without a broker". |
 | `error` | `code`: `broker-busy`, `folder-unsafe`, `socket-path-too-long`, `protocol-error`, `heartbeat-lost`, `queue-full` or `helper-changed` | Sent once before the broker exits on a failure it can name. |
 
 `id` counts up from 1 for each broker run. An answer travels on the same
 channel as the `held` frame it answers, and that channel dies with its broker,
-so an answer cannot reach a later broker whose ids start at 1 again. When the
+so an answer cannot reach a later broker whose ids start at 1 again.
+The sealed proposal, final delivery result and replayed denial share the
+request ID on that host. A proposal without confirmed delivery remains a
+proposal in the session history. When the
 channel closes, the desktop drops every dialog of that host with the reason
 "guard link lost".
 
@@ -304,7 +307,7 @@ after the reply.
 
 | `type` | Fields | Sent by |
 |---|---|---|
-| `check` | `protocol` (2), `agent`, `session` (or `null`), `cwd`, `command` | the check |
+| `check` | `protocol` (2), `request`, `agent`, `session` (or `null`), `cwd`, `command` | the check |
 | `probe` | `protocol` (2), `agent`, `session` (or `null`) | the check with `--probe` |
 | `verdict` | `decision` (`allow` or `deny`), `reason` (empty on allow) | the broker |
 
@@ -464,8 +467,10 @@ folder". The spool survives a reboot, which `XDG_RUNTIME_DIR` does not.
   holds. The digest is `null` when the request carries no command, such as
   a Monitor call denied with `bad-input`, and the agent key is `null` when
   the request was cut off before it, as with `bad-request`. The desktop
-  records such a denial with the fields it has. The values take at most 181 bytes (32, 16, 32, 13, 24 and 64), and
-  with one-letter field names a record is under 256 bytes. The digest lets
+  records such a denial with the fields it has. For a tool call, the check
+  generates a random 128-bit request ID. The optional `q` and `s` fields
+  preserve that ID and the session token through offline replay. Older rows
+  omit both. The encoded record is at most 320 bytes including its newline. The digest lets
   the user match a denial with a command they know; for a short command it
   is no secret, because anyone can hash guesses.
 - Lock: every reader and writer of the three files takes `flock(2)`
@@ -485,7 +490,7 @@ folder". The spool survives a reboot, which `XDG_RUNTIME_DIR` does not.
   only then appends the record with the old `next`. A crash between the two
   leaves an unused number and loses that one record uncounted. A number is
   never used twice.
-- Trim: an append that would pass 4096 records (1 MiB at 256 bytes each)
+- Trim: an append that would pass 4096 records (up to 1.25 MiB)
   trims first. The check writes the newest 2048 records to
   `<device>-<host>.jsonl.new`. Of the removed records, those of the current
   epoch numbered at or above `low` are added to `dropped`, and `low` becomes
@@ -644,15 +649,15 @@ The evaluation deadline equals the 3 s after which the pane marks a check
 | Registered agents per broker | 256 | `register-refused`; the launch is refused |
 | Outbound queue to the desktop | 64 frames and 4 MiB | broker exits `queue-full` |
 | Hook input on stdin | 1 MiB | denied `bad-input` |
-| Spool | 4096 records, under 1 MiB | trimmed to the newest 2048; the removed ones are counted in `dropped` |
+| Spool | 4096 records, at most 1.25 MiB | trimmed to the newest 2048; the removed ones are counted in `dropped` |
 
 Memory budget of a broker, which `M6-04` tests: 32 connections × 512 KiB
 (16 MiB), one inbound frame (1 MiB), the outbound queue (4 MiB), the
 snapshot (under 1 MiB), one evaluation's working memory (4 MiB) and one
-drain (256 KiB). The sum is under 27 MiB. An evaluation lexes at most
+drain (320 KiB). The sum is under 27 MiB. An evaluation lexes at most
 `MAX_WORK`, 8 × 64 KiB characters or 2 MiB of UTF-8, and only one runs at a
 time; the 4 MiB covers that text and the words and commands built from it,
-and `M6-04` measures it. A drain holds at most 1024 records of 256 bytes, and
+and `M6-04` measures it. A drain holds at most 1024 records of at most 320 bytes, and
 its rewrite of the data file streams it line by line. The `spooled` frame it
 builds waits in the outbound queue counted above.
 

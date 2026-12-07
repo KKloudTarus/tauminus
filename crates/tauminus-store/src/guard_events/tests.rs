@@ -31,6 +31,8 @@ impl Drop for Dir {
 fn event(time_ms: u64, session: &str, reason: &str) -> GuardEvent {
     GuardEvent {
         time_ms,
+        call_id: None,
+        phase: GuardEventPhase::Final,
         host: "build".into(),
         project: Some("project-a".into()),
         session: Some(session.into()),
@@ -294,4 +296,160 @@ fn a_history_reader_does_not_block_writes_or_include_later_appends() {
         .unwrap();
     assert_eq!(seen, [1]);
     assert_eq!(reasons(&store, &secret), ["first", "second"]);
+}
+
+#[test]
+fn stalled_allow_stays_a_proposal_and_its_replayed_denial_recovers_the_original_scope() {
+    let dir = Dir::new();
+    let secret = [12; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let request = "0123456789abcdef0123456789abcdef";
+    let mut proposal = event(10, "one", "clean");
+    proposal.call_id = Some(request.into());
+    proposal.phase = GuardEventPhase::Proposal;
+    let store = FileGuardEventStore::new(dir.0.clone());
+    proposal.decision = "allowed".into();
+    assert!(
+        store
+            .append(&public, &GuardBatch::Call(proposal.clone()))
+            .is_err()
+    );
+    proposal.decision = "proposed-allow".into();
+    store
+        .append(&public, &GuardBatch::Call(proposal.clone()))
+        .unwrap();
+    let mut other = proposal.clone();
+    other.host = "other-host".into();
+    other.project = Some("different-project".into());
+    other.session = Some("two".into());
+    store.append(&public, &GuardBatch::Call(other)).unwrap();
+    drop(store);
+    let store = FileGuardEventStore::new(dir.0.clone());
+    assert_eq!(
+        store.read_session(&secret, "one").unwrap(),
+        [proposal.clone()]
+    );
+
+    let mut denied = event(40, "one", "recording-failed");
+    denied.call_id = Some(request.into());
+    denied.session = None;
+    denied.project = None;
+    denied.agent = None;
+    denied.command = None;
+    denied.command_class.clear();
+    denied.policy_revision = None;
+    denied.command_sha256 = Some("cd".repeat(32));
+    store
+        .append(
+            &public,
+            &GuardBatch::Spool {
+                host: denied.host.clone(),
+                epoch: "fixture-epoch".into(),
+                records: vec![(1, denied)],
+                dropped: None,
+                time_ms: 50,
+            },
+        )
+        .unwrap();
+    let events = store.read_session(&secret, "one").unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], proposal);
+    let final_event = &events[1];
+    assert_eq!(final_event.call_id, proposal.call_id);
+    assert_eq!(final_event.phase, GuardEventPhase::Final);
+    assert_eq!(final_event.decision, "denied");
+    assert_eq!(final_event.reason, "recording-failed");
+    assert_eq!(final_event.command, proposal.command);
+    assert_eq!(final_event.command_class, proposal.command_class);
+    assert_eq!(final_event.policy_revision, proposal.policy_revision);
+    assert_eq!(final_event.project, proposal.project);
+    assert_eq!(final_event.session, proposal.session);
+    assert_eq!(final_event.agent, proposal.agent);
+    assert!(final_event.command_sha256.is_some());
+    assert_eq!(store.read_session(&secret, "two").unwrap().len(), 1);
+}
+
+#[test]
+fn earlier_unconfirmed_allows_reopen_as_legacy_proposals() {
+    let dir = Dir::new();
+    let secret = [13; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let store = FileGuardEventStore::new(dir.0.clone());
+    // The old on-disk payload had neither a phase nor a hook request ID.
+    let old = br#"{"time_ms":3,"host":"build","project":null,"session":"one","agent":"old","command_class":[],"decision":"allowed","policy_revision":1,"decided_by":"guard-helper","reason":"clean","command":"pwd","command_sha256":null}"#;
+    store
+        .write(|tx| {
+            let id = format!("{}/1", identity(tx)?);
+            let sealed = seal_event(&id, &public, old).unwrap();
+            tx.execute("INSERT INTO events (id, sealed) VALUES (1, ?1)", [sealed])
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let rows = store.read_session(&secret, "one").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phase, GuardEventPhase::Legacy);
+    assert_eq!(rows[0].decision, "proposed-allow");
+    assert_eq!(rows[0].call_id, None);
+    assert_eq!(rows[0].command.as_deref(), Some("pwd"));
+}
+
+#[test]
+fn replay_enriches_the_first_matching_final_and_preserves_other_calls_and_outcomes() {
+    let dir = Dir::new();
+    let secret = [14; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let mut live = event(1, "one", "recording-failed");
+    live.call_id = Some("01".repeat(16));
+    store
+        .append(&public, &GuardBatch::Call(live.clone()))
+        .unwrap();
+    let mut same_command = live.clone();
+    same_command.call_id = Some("02".repeat(16));
+    same_command.time_ms = 2;
+    store
+        .append(&public, &GuardBatch::Call(same_command.clone()))
+        .unwrap();
+    let mut replay = live.clone();
+    replay.session = None;
+    replay.time_ms = 3;
+    replay.command = None;
+    replay.command_sha256 = Some("ab".repeat(32));
+    let mut other_replay = replay.clone();
+    other_replay.call_id.clone_from(&same_command.call_id);
+    let mut other_reason = replay.clone();
+    other_reason.reason = "no-verdict".to_owned();
+    store
+        .append(
+            &public,
+            &GuardBatch::Spool {
+                host: "build".into(),
+                epoch: "fixture-epoch".into(),
+                records: vec![(1, replay), (2, other_replay), (3, other_reason)],
+                dropped: None,
+                time_ms: 4,
+            },
+        )
+        .unwrap();
+    let rows = store.read_session(&secret, "one").unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!((rows[0].time_ms, &rows[0].call_id), (1, &live.call_id));
+    assert_eq!(
+        (rows[1].time_ms, &rows[1].call_id),
+        (2, &same_command.call_id)
+    );
+    assert_eq!(rows[2].reason, "no-verdict");
+    assert_eq!(rows[2].call_id, live.call_id);
+    assert!(
+        rows.iter()
+            .all(|row| row.command_sha256 == Some("ab".repeat(32)))
+    );
+    assert_eq!(
+        reasons(&store, &secret).len(),
+        5,
+        "raw sealed observations are preserved"
+    );
 }

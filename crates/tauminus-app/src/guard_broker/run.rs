@@ -23,7 +23,9 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::Unavailable;
-use super::audit::{AuditError, Completion, GuardAudit, GuardBatch, GuardEvent, Receipt, Writer};
+use super::audit::{
+    AuditError, Completion, GuardAudit, GuardBatch, GuardEvent, GuardEventPhase, Receipt, Writer,
+};
 use super::core::{ApprovalId, Close, Core, Expected, In, Out, Ready, ReplyRefusal, Snapshot, Why};
 use super::hub::{
     ApprovalStream, Availability, BrokerState, Claim, Cmd, Hub, LiveInfo, Reservation, TaskEnd,
@@ -144,6 +146,7 @@ pub enum StartResult {
 pub struct GuardBroker {
     deps: GuardDeps,
     writer: Arc<Writer>,
+    recent_scopes: std::sync::Mutex<RecentScopes>,
     hub: Arc<Hub>,
     tasks: AtomicU64,
     runs: AtomicU64,
@@ -175,6 +178,7 @@ impl GuardBroker {
         Arc::new(Self {
             deps,
             writer: Arc::new(Writer::default()),
+            recent_scopes: std::sync::Mutex::default(),
             hub: Arc::new(Hub::default()),
             tasks: AtomicU64::new(0),
             runs: AtomicU64::new(seed),
@@ -426,6 +430,10 @@ impl GuardBroker {
         &self,
         host: &HostId,
     ) -> impl Future<Output = Result<(), AuditError>> + use<> {
+        self.recent_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget(host);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let batch = GuardBatch::ForgetHost(host.as_str().to_owned());
         let completed = self
@@ -623,8 +631,35 @@ type HeldReply = (oneshot::Sender<Result<(), ReplyRefusal>>, u64, Arc<Claim>);
 
 #[derive(Debug, Clone)]
 pub(super) struct Scope {
+    pub token: Option<Key>,
     pub session: String,
     pub project: Option<String>,
+}
+
+/// Attribution of recent launches survives a lost run and a late spool replay.
+#[derive(Default)]
+struct RecentScopes {
+    scopes: HashMap<(HostId, Key), Scope>,
+    order: VecDeque<(HostId, Key)>,
+}
+
+impl RecentScopes {
+    fn remember(&mut self, host: &HostId, agent: &Key, scope: &Scope) {
+        let key = (host.clone(), agent.clone());
+        if self.scopes.insert(key.clone(), scope.clone()).is_none() {
+            self.order.push_back(key);
+        }
+        if self.order.len() > 4096
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.scopes.remove(&oldest);
+        }
+    }
+
+    fn forget(&mut self, host: &HostId) {
+        self.scopes.retain(|(id, _), _| id != host);
+        self.order.retain(|(id, _)| id != host);
+    }
 }
 
 struct Driver<'a> {
@@ -899,10 +934,11 @@ impl<'a> Driver<'a> {
                     let _ = respond.send(false);
                     return;
                 }
-                if let Some(scope) = scope {
-                    if !core.is_registered(&agent) {
-                        self.scopes.insert(agent.clone(), scope);
-                    }
+                if let Some(mut scope) = scope
+                    && !core.is_registered(&agent)
+                {
+                    scope.token.clone_from(&session);
+                    self.scopes.insert(agent.clone(), scope);
                 }
                 self.waiters.insert(agent.clone(), respond);
                 let out = core.step(
@@ -918,6 +954,9 @@ impl<'a> Driver<'a> {
             Cmd::Unregister { run, agent } => {
                 let now = self.now();
                 if run == self.run {
+                    if core.is_registered(&agent) {
+                        self.remember_scope(&agent);
+                    }
                     self.scopes.remove(&agent);
                     let out = core.step(In::Unregister { agent }, now);
                     self.apply(core, out, None);
@@ -952,6 +991,32 @@ impl<'a> Driver<'a> {
         fence
     }
 
+    fn remember_scope(&self, agent: &Key) {
+        if let Some(scope) = self.scopes.get(agent) {
+            let mut recent = self
+                .broker
+                .recent_scopes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.broker.hub.is_current(self.host, self.task, self.run) {
+                recent.remember(self.host, agent, scope);
+            }
+        }
+    }
+
+    fn audit_scope(&self, agent: &Key, token: Option<&Key>) -> Option<Scope> {
+        let scope = self.scopes.get(agent).cloned().or_else(|| {
+            self.broker
+                .recent_scopes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .scopes
+                .get(&(self.host.clone(), agent.clone()))
+                .cloned()
+        });
+        scope.filter(|s| token.is_none_or(|token| s.token.as_ref() == Some(token)))
+    }
+
     fn result(done: Completion) -> In {
         let (receipt, status) = done;
         match receipt {
@@ -970,6 +1035,7 @@ impl<'a> Driver<'a> {
                 upto,
                 status,
             },
+            Receipt::Finished(finished) => In::Finalized { finished, status },
             Receipt::Forget => unreachable!("host deletion awaits its own completion"),
         }
     }
@@ -1023,16 +1089,18 @@ impl<'a> Driver<'a> {
                     reason,
                     user,
                 } => {
-                    let scope = self.scopes.get(&call.agent);
+                    let scope = self.audit_scope(&call.agent, call.session.as_ref());
                     let receipt = Receipt::Call {
                         id: call.id.0,
                         revision: call.revision.0,
                         outcome,
                     };
                     let event = GuardEvent {
+                        call_id: Some(call.request.as_str().to_owned()),
+                        phase: GuardEventPhase::Proposal,
                         time_ms: unix_ms(),
                         host: self.host.as_str().to_owned(),
-                        project: scope.and_then(|s| s.project.clone()),
+                        project: scope.as_ref().and_then(|s| s.project.clone()),
                         session: scope
                             .map(|s| s.session.clone())
                             .or_else(|| call.session.map(|k| k.as_str().to_owned())),
@@ -1043,8 +1111,8 @@ impl<'a> Driver<'a> {
                             .map(|f| f.rule.into_string())
                             .collect(),
                         decision: match outcome {
-                            Outcome::Allowed => "allowed",
-                            Outcome::Denied => "denied",
+                            Outcome::Allowed => "proposed-allow",
+                            Outcome::Denied => "proposed-deny",
                         }
                         .to_owned(),
                         policy_revision: Some(call.revision.0),
@@ -1054,6 +1122,37 @@ impl<'a> Driver<'a> {
                         command_sha256: None,
                     };
                     self.record(GuardBatch::Call(event), receipt, core, &mut queue);
+                }
+                Out::RecordFinished { finished, user } => {
+                    let scope = self.audit_scope(&finished.agent, finished.session.as_ref());
+                    let event = GuardEvent {
+                        call_id: Some(finished.request.as_str().to_owned()),
+                        phase: GuardEventPhase::Final,
+                        time_ms: unix_ms(),
+                        host: self.host.as_str().to_owned(),
+                        project: scope.as_ref().and_then(|s| s.project.clone()),
+                        session: scope
+                            .map(|s| s.session)
+                            .or_else(|| finished.session.as_ref().map(|k| k.as_str().to_owned())),
+                        agent: Some(finished.agent.as_str().to_owned()),
+                        command_class: Vec::new(),
+                        decision: match finished.outcome {
+                            Outcome::Allowed => "allowed",
+                            Outcome::Denied => "denied",
+                        }
+                        .to_owned(),
+                        policy_revision: Some(finished.revision.0),
+                        decided_by: if user { "user" } else { "guard-helper" }.to_owned(),
+                        reason: finished.reason.as_str().to_owned(),
+                        command: None,
+                        command_sha256: None,
+                    };
+                    self.record(
+                        GuardBatch::Call(event),
+                        Receipt::Finished(finished),
+                        core,
+                        &mut queue,
+                    );
                 }
                 Out::RecordSpool {
                     epoch,
@@ -1065,13 +1164,20 @@ impl<'a> Driver<'a> {
                     let records = records
                         .into_iter()
                         .map(|r| {
+                            let scope =
+                                r.a.as_ref()
+                                    .and_then(|key| self.audit_scope(key, r.s.as_ref()));
                             (
                                 r.n.0,
                                 GuardEvent {
+                                    call_id: r.q.map(|key| key.as_str().to_owned()),
+                                    phase: GuardEventPhase::Final,
                                     time_ms: r.t.0,
                                     host: host.clone(),
-                                    project: None,
-                                    session: None,
+                                    project: scope.as_ref().and_then(|s| s.project.clone()),
+                                    session: scope
+                                        .map(|s| s.session)
+                                        .or_else(|| r.s.map(|key| key.as_str().to_owned())),
                                     agent: r.a.map(|k| k.as_str().to_owned()),
                                     command_class: Vec::new(),
                                     decision: "denied".to_owned(),
@@ -1107,6 +1213,7 @@ impl<'a> Driver<'a> {
                     self.ready = Some(ready);
                 }
                 Out::Registered(agent) => {
+                    self.remember_scope(&agent);
                     if let Some(waiter) = self.waiters.remove(&agent) {
                         let _ = waiter.send(true);
                     }

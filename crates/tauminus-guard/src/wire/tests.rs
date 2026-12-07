@@ -14,6 +14,7 @@ fn frame(json: &str) -> Vec<u8> {
 fn check_json(command: &str) -> String {
     serde_json::json!({
         "type": "check",
+        "request": "00112233445566778899aabbccddeeff",
         "protocol": 1,
         "agent": AGENT,
         "session": null,
@@ -124,18 +125,27 @@ fn strict_parsing_refuses_every_malformed_request() {
     let cases = [
         // Unknown, missing and repeated fields.
         format!(
-            r#"{{"type":"check","protocol":1,"agent":"{AGENT}","session":null,"cwd":"/","command":"ls","x":1}}"#
+            r#"{{"type":"check","protocol":1,"request":"{AGENT}","agent":"{AGENT}","session":null,"cwd":"/","command":"ls","x":1}}"#
         ),
-        format!(r#"{{"type":"check","protocol":1,"agent":"{AGENT}","session":null,"cwd":"/"}}"#),
-        format!(r#"{{"type":"check","protocol":1,"agent":"{AGENT}","cwd":"/","command":"ls"}}"#),
         format!(
-            r#"{{"type":"check","protocol":1,"agent":"{AGENT}","session":null,"cwd":"/","command":"ls","command":"rm"}}"#
+            r#"{{"type":"check","protocol":1,"request":"{AGENT}","agent":"{AGENT}","session":null,"cwd":"/"}}"#
+        ),
+        format!(
+            r#"{{"type":"check","protocol":1,"request":"{AGENT}","agent":"{AGENT}","cwd":"/","command":"ls"}}"#
+        ),
+        format!(
+            r#"{{"type":"check","protocol":1,"request":"{AGENT}","agent":"{AGENT}","session":null,"cwd":"/","command":"ls","command":"rm"}}"#
         ),
         format!(
             r#"{{"type":"check","type":"probe","protocol":1,"agent":"{AGENT}","session":null}}"#
         ),
         format!(r#"{{"protocol":1,"agent":"{AGENT}","session":null}}"#),
         format!(r#"{{"type":"other","protocol":1,"agent":"{AGENT}","session":null}}"#),
+        // Every valid check has its own 128-bit request key.
+        format!(
+            r#"{{"type":"check","protocol":2,"agent":"{AGENT}","session":null,"cwd":"/","command":"ls"}}"#
+        ),
+        check_json("ls").replace("00112233445566778899aabbccddeeff", "short"),
         // Wrong types and numbers out of range.
         format!(r#"{{"type":"probe","protocol":"1","agent":"{AGENT}","session":null}}"#),
         format!(r#"{{"type":"probe","protocol":1.0,"agent":"{AGENT}","session":null}}"#),
@@ -266,6 +276,7 @@ fn the_writer_escapes_only_control_characters() {
         text.push(char::from_u32(code).unwrap());
     }
     let reply = Request::Check {
+        request: Key::new("00112233445566778899aabbccddeeff").unwrap(),
         protocol: Num(1),
         agent: Key::new(AGENT).unwrap(),
         session: None,
@@ -308,6 +319,7 @@ fn property_requests_round_trip() {
             .map(|_| alphabet[rng.below(alphabet.len())])
             .collect();
         let request = Request::Check {
+            request: Key::new("00112233445566778899aabbccddeeff").unwrap(),
             protocol: Num(rng.next() & MAX_NUMBER),
             agent: Key::new(&format!("{:016x}{:016x}", rng.next(), rng.next())).unwrap(),
             session: None,
@@ -394,6 +406,7 @@ fn the_golden_frames_of_the_desktop_link_hold() {
     let epoch = key("fedcba9876543210fedcba9876543210");
     let call = CallFields {
         id: 7,
+        request: Key::new("00112233445566778899aabbccddeeff").unwrap(),
         revision: 3,
         agent: agent.clone(),
         session: None,
@@ -455,6 +468,9 @@ fn the_golden_frames_of_the_desktop_link_hold() {
         },
         ToDesktop::CallFinished {
             id: 7,
+            request: Key::new("00112233445566778899aabbccddeeff").unwrap(),
+            agent: key(AGENT),
+            session: None,
             revision: 3,
             outcome: Outcome::Allowed,
             reason: "",

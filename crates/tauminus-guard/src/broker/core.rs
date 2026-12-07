@@ -102,7 +102,18 @@ enum State {
 }
 
 #[derive(Debug)]
+struct Delivery {
+    id: u64,
+    request: Key,
+    revision: u64,
+    agent: Key,
+    session: Option<Key>,
+    reason: Option<Reason>,
+}
+
+#[derive(Debug)]
 struct Call {
+    request: Key,
     conn: ConnId,
     agent: Key,
     session: Option<Key>,
@@ -131,7 +142,7 @@ pub(crate) struct Core {
     calls: HashMap<u64, Call>,
     by_conn: HashMap<ConnId, u64>,
     /// Verdicts sent to the socket worker, awaiting the result of its write.
-    delivering: HashMap<ConnId, (u64, u64, Option<Reason>)>,
+    delivering: HashMap<ConnId, Delivery>,
     /// Queued calls per agent, and the agents with a queued call in round
     /// robin order.
     queues: HashMap<Key, VecDeque<u64>>,
@@ -423,6 +434,7 @@ impl Core {
             }
             Request::Check {
                 protocol,
+                request,
                 agent,
                 session,
                 cwd,
@@ -435,6 +447,7 @@ impl Core {
                     id,
                     Call {
                         conn,
+                        request,
                         agent: agent.clone(),
                         session,
                         cwd: cwd.into_string().into(),
@@ -753,25 +766,38 @@ impl Core {
             return;
         };
         self.by_conn.remove(&call.conn);
-        self.delivering
-            .insert(call.conn, (id, call.revision, reason));
+        let conn = call.conn;
+        self.delivering.insert(
+            conn,
+            Delivery {
+                id,
+                request: call.request,
+                revision: call.revision,
+                agent: call.agent,
+                session: call.session,
+                reason,
+            },
+        );
         self.out.push(Output::Reply(
-            call.conn,
+            conn,
             reason.map_or_else(Reply::allow, Reply::deny),
         ));
     }
 
     /// Confirm delivery to the desktop only after the socket write returns.
     pub(crate) fn replied(&mut self, conn: ConnId, written: bool) {
-        if let Some((id, revision, reason)) = self.delivering.remove(&conn) {
+        if let Some(call) = self.delivering.remove(&conn) {
             let reason = if written {
-                reason
+                call.reason
             } else {
                 Some(Reason::ClientGone)
             };
             self.out.push(Output::Desktop(ToDesktop::CallFinished {
-                id,
-                revision,
+                id: call.id,
+                request: call.request,
+                revision: call.revision,
+                agent: call.agent,
+                session: call.session,
                 outcome: outcome(reason),
                 reason: reason.map_or("", Reason::id),
             }));
@@ -809,6 +835,7 @@ fn outcome(reason: Option<Reason>) -> Outcome {
 fn fields(id: u64, call: &Call) -> CallFields {
     CallFields {
         id,
+        request: call.request.clone(),
         revision: call.revision,
         agent: call.agent.clone(),
         session: call.session.clone(),

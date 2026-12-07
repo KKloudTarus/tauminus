@@ -7,6 +7,7 @@
 //! Each spool acknowledgement covers a single durable transaction containing
 //! both its events and their cursor, including when two brokers race a replay.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +16,9 @@ use parking_lot::Mutex;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use tauminus_app::guard_broker::audit::{AuditError, GuardAudit, GuardBatch, GuardEvent};
+use tauminus_app::guard_broker::audit::{
+    AuditError, GuardAudit, GuardBatch, GuardEvent, GuardEventPhase,
+};
 use tauminus_app::ports::BoxFuture;
 use tauminus_app::vault::Vault;
 use zeroize::Zeroizing;
@@ -189,13 +192,24 @@ impl FileGuardEventStore {
             if !within_limit || ending != Ending::Complete {
                 return Err("incomplete or oversized guard event".to_owned());
             }
-            let event = serde_json::from_slice(&plain).map_err(|_| "invalid guard event")?;
+            let mut event: GuardEvent =
+                serde_json::from_slice(&plain).map_err(|_| "invalid guard event")?;
+            // Earlier writers recorded an allow before the helper sent the
+            // verdict. Its delivery cannot be established from that row.
+            if event.phase == GuardEventPhase::Legacy && event.decision == "allowed" {
+                event.decision = "proposed-allow".to_owned();
+            }
+            check_outcome(&event)?;
             each(event);
         }
         Ok(())
     }
 
-    /// Reads all events for one session, in commit order.
+    /// Reads all events for one session, in commit order. A final denial
+    /// replayed from the digest-only spool inherits missing call details
+    /// from its sealed proposal, even after the originating agent has left.
+    /// Matching live and replayed final outcomes appear once at their first
+    /// position; different decisions or reasons remain separate evidence.
     ///
     /// # Errors
     /// As for [`Self::for_each`].
@@ -204,13 +218,71 @@ impl FileGuardEventStore {
         secret: &[u8; 32],
         session: &str,
     ) -> Result<Vec<GuardEvent>, String> {
-        let mut events = Vec::new();
-        self.for_each(secret, |event| {
-            if event.session.as_deref() == Some(session) {
-                events.push(event);
+        let mut events: Vec<GuardEvent> = Vec::new();
+        let mut calls: HashMap<(String, String), usize> = HashMap::new();
+        let mut finals = HashMap::new();
+        self.for_each(secret, |mut event| {
+            if event
+                .session
+                .as_deref()
+                .is_some_and(|scope| scope != session)
+            {
+                return;
             }
+            let key = event
+                .call_id
+                .as_ref()
+                .map(|id| (event.host.clone(), id.clone()));
+            if event.phase == GuardEventPhase::Final
+                && let Some(index) = key.as_ref().and_then(|key| calls.get(key))
+            {
+                inherit_call_fields(&mut event, &events[*index]);
+            }
+            if event.session.as_deref() != Some(session) {
+                return;
+            }
+            if let Some(key) = key {
+                calls.entry(key.clone()).or_insert(events.len());
+                if event.phase == GuardEventPhase::Final {
+                    let outcome = (key, event.decision.clone(), event.reason.clone());
+                    match finals.entry(outcome) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            inherit_call_fields(&mut events[*entry.get()], &event);
+                            return;
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(events.len());
+                        }
+                    }
+                }
+            }
+            events.push(event);
         })?;
         Ok(events)
+    }
+}
+
+fn inherit_call_fields(event: &mut GuardEvent, proposal: &GuardEvent) {
+    if event.session.is_none() {
+        event.session.clone_from(&proposal.session);
+    }
+    if event.project.is_none() {
+        event.project.clone_from(&proposal.project);
+    }
+    if event.agent.is_none() {
+        event.agent.clone_from(&proposal.agent);
+    }
+    if event.command.is_none() {
+        event.command.clone_from(&proposal.command);
+    }
+    if event.command_sha256.is_none() {
+        event.command_sha256.clone_from(&proposal.command_sha256);
+    }
+    if event.command_class.is_empty() {
+        event.command_class.clone_from(&proposal.command_class);
+    }
+    if event.policy_revision.is_none() {
+        event.policy_revision = proposal.policy_revision;
     }
 }
 
@@ -243,6 +315,8 @@ fn append_batch(tx: &Transaction<'_>, public: &[u8; 32], batch: &GuardBatch) -> 
             if total > last_dropped {
                 let event = GuardEvent {
                     time_ms: *time_ms,
+                    call_id: None,
+                    phase: GuardEventPhase::Final,
                     host: host.clone(),
                     project: None,
                     session: None,
@@ -356,12 +430,28 @@ fn cursor(tx: &Transaction<'_>, host: &str, epoch: &str) -> Result<(u64, u64), S
     .map_err(db_error)
 }
 
+fn check_outcome(event: &GuardEvent) -> Result<(), String> {
+    match (event.phase, event.decision.as_str()) {
+        (GuardEventPhase::Proposal, "proposed-allow" | "proposed-deny")
+        | (GuardEventPhase::Final, "allowed")
+            if event.call_id.is_some() =>
+        {
+            Ok(())
+        }
+        (GuardEventPhase::Proposal, _) | (_, "allowed") => {
+            Err("invalid guard event outcome".to_owned())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn insert(
     tx: &Transaction<'_>,
     id: &str,
     public: &[u8; 32],
     event: &GuardEvent,
 ) -> Result<(), String> {
+    check_outcome(event)?;
     let plain =
         Zeroizing::new(serde_json::to_vec(event).map_err(|_| "could not encode guard event")?);
     if plain.len() > MAX_EVENT {

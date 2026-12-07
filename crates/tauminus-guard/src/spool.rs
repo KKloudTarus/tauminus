@@ -5,12 +5,12 @@
 //! a record for each denial no `call` record holds; the broker drains them
 //! to the desktop and removes what the desktop acknowledged.
 //!
-//! A record holds the epoch, a sequence number, the agent key, the time, the
-//! reason code and the SHA-256 of the command: never the command, its
+//! A record holds the epoch, a sequence number, the available request, session
+//! and agent keys, the time, reason and SHA-256 of the command: never the command, its
 //! working directory or a pattern (G4). Every reader and writer takes
 //! `flock(2)` on the `.lock` file first. Each operation reads the data file
-//! once and writes it at most once, O(F) for F ≤ 4096 records of under 256
-//! bytes, so at most about 1 MiB.
+//! once and writes it at most once, O(F) for F ≤ 4096 records of at most
+//! 320 bytes including the newline (1.25 MiB altogether).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -34,13 +34,17 @@ pub(crate) const FRAME_RECORDS: usize = 1024;
 /// dropped rather than read.
 const MAX_FILE: u64 = 4 << 20;
 
-/// One denial. One-letter names keep a record under 256 bytes.
+/// One digest-only denial. Older spools omit the request and session keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
     /// The epoch of the counter that numbered it.
     pub(crate) e: Key,
     pub(crate) n: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) q: Option<Key>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) s: Option<Key>,
     /// The agent key, `null` when the request had none.
     pub(crate) a: Option<Key>,
     /// Host time in milliseconds since 1970.
@@ -166,6 +170,8 @@ impl Spool {
     pub(crate) fn append(
         &self,
         agent: Option<&Key>,
+        session: Option<&Key>,
+        request: Option<&Key>,
         reason: Reason,
         command: Option<&str>,
         deadline: Instant,
@@ -198,6 +204,8 @@ impl Spool {
             e: counter.epoch,
             n: number,
             a: agent.cloned(),
+            s: session.cloned(),
+            q: request.cloned(),
             t: now_ms(),
             r: reason.id().to_owned(),
             d: command.map(digest),

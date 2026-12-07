@@ -90,7 +90,7 @@ fn the_frames_the_broker_writes_all_parse() {
     assert!(matches!(frames[6], FromBroker::Held(_)));
     assert!(matches!(frames[8], FromBroker::Call { .. }));
     assert!(matches!(frames[11], FromBroker::Error { .. }));
-    assert!(matches!(frames[12], FromBroker::CallFinished { .. }));
+    assert!(matches!(frames[12], FromBroker::CallFinished(_)));
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn strict_parsing_refuses_what_the_host_may_send() {
         // A relative path for a socket.
         r#"{"type":"bound","socket":"sock"}"#,
         // A held call without its `session` field.
-        r#"{"type":"held","id":1,"revision":1,"agent":"0123456789abcdef0123456789abcdef","cwd":"/","command":"x","findings":[]}"#,
+        r#"{"type":"held","id":1,"request":"00112233445566778899aabbccddeeff","revision":1,"agent":"0123456789abcdef0123456789abcdef","cwd":"/","command":"x","findings":[]}"#,
         // Not an object.
         "[1]",
         "3",
@@ -174,7 +174,7 @@ fn strict_parsing_refuses_what_the_host_may_send() {
 fn control_escapes_are_read_and_escaped_backslashes_are_not_escapes() {
     let held = |command: &str| {
         format!(
-            r#"{{"type":"held","id":1,"revision":1,"agent":"{AGENT}","session":null,"cwd":"/","command":"{command}","findings":[]}}"#
+            r#"{{"type":"held","id":1,"request":"00112233445566778899aabbccddeeff","revision":1,"agent":"{AGENT}","session":null,"cwd":"/","command":"{command}","findings":[]}}"#
         )
     };
     assert!(parse(held(r#"a\u0001b\n\"q\""#).as_bytes()).is_ok());
@@ -188,7 +188,7 @@ fn control_escapes_are_read_and_escaped_backslashes_are_not_escapes() {
 fn field_limits_hold_at_their_boundary() {
     let held = |command: &str, cwd: &str, findings: &str| {
         format!(
-            r#"{{"type":"held","id":1,"revision":1,"agent":"{AGENT}","session":null,"cwd":"{cwd}","command":"{command}","findings":[{findings}]}}"#
+            r#"{{"type":"held","id":1,"request":"00112233445566778899aabbccddeeff","revision":1,"agent":"{AGENT}","session":null,"cwd":"{cwd}","command":"{command}","findings":[{findings}]}}"#
         )
     };
     let max = crate::guard_broker::wire::MAX_COMMAND;

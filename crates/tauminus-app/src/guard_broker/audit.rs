@@ -11,10 +11,24 @@ use crate::ports::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuardEventPhase {
+    /// Older sealed rows did not distinguish a proposal from delivery.
+    #[default]
+    Legacy,
+    Proposal,
+    Final,
+}
+
 /// Fields whose values are unknown to an offline guard are absent. Command
 /// text is passed exclusively to the sealed writer.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardEvent {
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub phase: GuardEventPhase,
     pub time_ms: u64,
     pub host: String,
     pub project: Option<String>,
@@ -63,6 +77,7 @@ pub trait GuardAudit: Send + Sync + 'static {
 pub const MAX_PENDING_BYTES: usize = 16 << 20;
 
 pub(super) enum Receipt {
+    Finished(super::wire::FinishedCall),
     Forget,
     Call {
         id: u64,

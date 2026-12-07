@@ -36,7 +36,8 @@ use std::fmt::Write as _;
 
 use super::held::{Entry, Found, HeldTable, Refused};
 use super::wire::{
-    CallFields, Choice, FromBroker, Key, Line, Outcome, RecordStatus, SpoolRecord, ToBroker, hello,
+    CallFields, Choice, FinishedCall, FromBroker, Key, Line, Outcome, RecordStatus, SpoolRecord,
+    ToBroker, hello,
 };
 use tauminus_domain::agent_journal::HELPER_PROTOCOL;
 use tauminus_domain::agent_launch::is_plain_path;
@@ -345,6 +346,10 @@ pub enum In {
         outcome: Outcome,
         status: RecordStatus,
     },
+    Finalized {
+        finished: FinishedCall,
+        status: RecordStatus,
+    },
     SpoolRecorded {
         epoch: Key,
         upto: u64,
@@ -369,6 +374,10 @@ pub enum Out {
         call: CallFields,
         outcome: Outcome,
         reason: Line<64>,
+        user: bool,
+    },
+    RecordFinished {
+        finished: FinishedCall,
         user: bool,
     },
     RecordSpool {
@@ -439,6 +448,7 @@ pub struct Core {
     answered: BTreeMap<u64, (Choice, u64, u64)>,
     // The revision and outcome of a durably recorded user answer, until its confirmation.
     committed: BTreeMap<u64, (u64, Outcome)>,
+    answer_keys: BTreeMap<u64, Key>,
     /// The typed name an Allow needs under the policy last written.
     confirm: Option<String>,
     registered: BTreeSet<Key>,
@@ -469,6 +479,7 @@ impl Core {
             held: HeldTable::new(),
             answered: BTreeMap::new(),
             committed: BTreeMap::new(),
+            answer_keys: BTreeMap::new(),
             confirm: first.confirm_name.clone(),
             registered: BTreeSet::new(),
             registering: Vec::new(),
@@ -612,6 +623,47 @@ impl Core {
                     status,
                 }));
             }
+            In::Finalized { finished, status } => {
+                if status != RecordStatus::Recorded {
+                    self.close(
+                        if status == RecordStatus::RecordingBacklog {
+                            Close::RecordingBacklog
+                        } else {
+                            Close::RecordingFailed
+                        },
+                        &mut out,
+                    );
+                    return out;
+                }
+                let same_request = self
+                    .answer_keys
+                    .remove(&finished.id.0)
+                    .is_some_and(|key| key == finished.request);
+                let committed = self.committed.remove(&finished.id.0)
+                    == Some((finished.revision.0, finished.outcome));
+                if let Some((choice, _, answered_revision)) = self.answered.remove(&finished.id.0) {
+                    let acted = same_request
+                        && committed
+                        && finished.revision.0 == answered_revision
+                        && match (choice, finished.outcome) {
+                            (Choice::Allow, Outcome::Allowed) => true,
+                            (Choice::Deny, Outcome::Denied) => {
+                                finished.reason.as_str() == DENIED_BY_USER
+                            }
+                            _ => false,
+                        };
+                    if acted {
+                        out.push(Out::Delivered(finished.id.0));
+                    } else {
+                        let why = Why::from_broker(finished.reason.as_str());
+                        out.push(Out::Undelivered {
+                            id: finished.id.0,
+                            refusal: ReplyRefusal::Ended(why),
+                            why,
+                        });
+                    }
+                }
+            }
             In::SpoolRecorded {
                 epoch,
                 upto,
@@ -643,6 +695,7 @@ impl Core {
         self.registered.clear();
         self.answered.clear();
         self.committed.clear();
+        self.answer_keys.clear();
         self.pending_since = None;
         out.push(Out::Close(why));
     }
@@ -672,6 +725,7 @@ impl Core {
         for id in late {
             self.answered.remove(&id);
             self.committed.remove(&id);
+            self.answer_keys.remove(&id);
             out.push(Out::Undelivered {
                 id,
                 refusal: ReplyRefusal::Unconfirmed,
@@ -755,11 +809,13 @@ impl Core {
             return;
         }
         self.held.remove(id);
+        self.answer_keys.insert(id, entry.request);
         self.answered.insert(id, (choice, due, revision));
         if self.answered.len() > MAX_ANSWERED
             && let Some((oldest, _)) = self.answered.pop_first()
         {
             self.committed.remove(&oldest);
+            self.answer_keys.remove(&oldest);
             out.push(Out::Undelivered {
                 id: oldest,
                 refusal: ReplyRefusal::Unconfirmed,
@@ -879,6 +935,7 @@ impl Core {
                     if !(choice == Choice::Deny && reason.as_str() == DENIED_BY_USER) {
                         self.answered.remove(&id.0);
                         self.committed.remove(&id.0);
+                        self.answer_keys.remove(&id.0);
                         out.push(Out::Undelivered {
                             id: id.0,
                             refusal: ReplyRefusal::Ended(why),
@@ -909,6 +966,7 @@ impl Core {
                 let user = self
                     .answered
                     .get(&call.id.0)
+                    .filter(|_| self.answer_keys.get(&call.id.0) == Some(&call.request))
                     .filter(|(_, _, rev)| *rev == call.revision.0)
                     .is_some_and(|(choice, _, _)| match (choice, outcome) {
                         (Choice::Allow, Outcome::Allowed) => true,
@@ -922,32 +980,22 @@ impl Core {
                     user,
                 });
             }
-            FromBroker::CallFinished {
-                id,
-                revision,
-                outcome,
-                reason,
-            } => {
-                let committed = self.committed.remove(&id.0) == Some((revision.0, outcome));
-                if let Some((choice, _, answered_revision)) = self.answered.remove(&id.0) {
-                    let acted = committed
-                        && revision.0 == answered_revision
-                        && match (choice, outcome) {
-                            (Choice::Allow, Outcome::Allowed) => true,
-                            (Choice::Deny, Outcome::Denied) => reason.as_str() == DENIED_BY_USER,
-                            _ => false,
-                        };
-                    if acted {
-                        out.push(Out::Delivered(id.0));
-                    } else {
-                        let why = Why::from_broker(reason.as_str());
-                        out.push(Out::Undelivered {
-                            id: id.0,
-                            refusal: ReplyRefusal::Ended(why),
-                            why,
+            FromBroker::CallFinished(finished) => {
+                let user =
+                    self.answered
+                        .get(&finished.id.0)
+                        .is_some_and(|(choice, _, revision)| {
+                            self.answer_keys.get(&finished.id.0) == Some(&finished.request)
+                                && *revision == finished.revision.0
+                                && match (choice, finished.outcome) {
+                                    (Choice::Allow, Outcome::Allowed) => true,
+                                    (Choice::Deny, Outcome::Denied) => {
+                                        finished.reason.as_str() == DENIED_BY_USER
+                                    }
+                                    _ => false,
+                                }
                         });
-                    }
-                }
+                out.push(Out::RecordFinished { finished, user });
             }
             FromBroker::Spooled {
                 epoch,
@@ -1044,6 +1092,7 @@ impl Core {
         }
         let entry = Entry {
             revision,
+            request: call.request.clone(),
             agent: call.agent.clone(),
             deadline: now + HOLD,
         };

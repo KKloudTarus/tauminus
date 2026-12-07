@@ -300,6 +300,8 @@ impl LostSpool {
 
 /// A denial whose `call` record did not fit the queue to the desktop.
 struct Lost {
+    request: Key,
+    session: Option<Key>,
     agent: Key,
     reason: Reason,
     command: String,
@@ -501,6 +503,8 @@ impl Runtime {
         let lost = self.lost.get_or_insert_with(|| spawn_lost_spool(spool));
         // A full queue loses the record; the verdict stands either way.
         let _ = lost.jobs.try_send(Lost {
+            request: call.request.clone(),
+            session: call.session.clone(),
             agent: call.agent.clone(),
             reason,
             command: call.command.clone(),
@@ -615,6 +619,8 @@ fn spawn_lost_spool(spool: Spool) -> LostSpool {
         // A failed write loses the record; the verdict stands either way.
         let _ = spool.append(
             Some(&lost.agent),
+            lost.session.as_ref(),
+            Some(&lost.request),
             lost.reason,
             Some(&lost.command),
             deadline,
@@ -748,13 +754,26 @@ fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>, spool: O
     // Keep the inputs needed for a denial when the hook is gone and cannot
     // spool it itself. The socket still owns its slot until the result.
     let fallback = match &request {
-        Request::Check { agent, command, .. } => Some((agent.clone(), command.clone())),
+        Request::Check {
+            request,
+            agent,
+            session,
+            command,
+            ..
+        } => Some((
+            request.clone(),
+            agent.clone(),
+            session.clone(),
+            command.clone(),
+        )),
         Request::Probe { .. } => None,
     };
     let spool_gone = || {
-        if let (Some(spool), Some((agent, command))) = (spool, &fallback) {
+        if let (Some(spool), Some((request, agent, session, command))) = (spool, &fallback) {
             let _ = spool.append(
                 Some(agent),
+                session.as_ref(),
+                Some(request),
                 Reason::ClientGone,
                 Some(command.as_str()),
                 Instant::now() + SPOOL_LOCK,
@@ -958,6 +977,8 @@ mod tests {
 
     fn lost(n: u8) -> Lost {
         Lost {
+            request: Key::new("00112233445566778899aabbccddeeff").unwrap(),
+            session: None,
             agent: Key::new(&format!("{n:02x}").repeat(16)).unwrap(),
             reason: Reason::CheckFailed,
             command: "echo".to_owned(),

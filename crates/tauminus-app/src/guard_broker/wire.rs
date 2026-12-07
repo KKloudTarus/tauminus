@@ -252,6 +252,7 @@ pub struct HelperId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallFields {
     pub id: Num,
+    pub request: Key,
     pub revision: Num,
     pub agent: Key,
     pub session: Option<Key>,
@@ -264,6 +265,9 @@ pub struct CallFields {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpoolRecord {
+    /// Old spool lines predate per-hook correlation and session tokens.
+    pub q: Option<Key>,
+    pub s: Option<Key>,
     pub e: Key,
     pub n: Num,
     #[serde(deserialize_with = "nullable")]
@@ -280,6 +284,18 @@ pub enum RecordStatus {
     Recorded,
     RecordingFailed,
     RecordingBacklog,
+}
+
+/// The actual verdict the helper delivered to the hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedCall {
+    pub id: Num,
+    pub request: Key,
+    pub revision: Num,
+    pub agent: Key,
+    pub session: Option<Key>,
+    pub outcome: Outcome,
+    pub reason: Line<64>,
 }
 
 /// A frame from the broker to the desktop.
@@ -320,12 +336,7 @@ pub enum FromBroker {
         outcome: Outcome,
         reason: Line<64>,
     },
-    CallFinished {
-        id: Num,
-        revision: Num,
-        outcome: Outcome,
-        reason: Line<64>,
-    },
+    CallFinished(FinishedCall),
     Probe {
         agent: Key,
     },
@@ -381,6 +392,7 @@ enum Raw {
     },
     Held {
         id: Num,
+        request: Key,
         revision: Num,
         agent: Key,
         #[serde(deserialize_with = "nullable")]
@@ -395,6 +407,7 @@ enum Raw {
     },
     Call {
         id: Num,
+        request: Key,
         revision: Num,
         agent: Key,
         #[serde(deserialize_with = "nullable")]
@@ -407,7 +420,11 @@ enum Raw {
     },
     CallFinished {
         id: Num,
+        request: Key,
         revision: Num,
+        agent: Key,
+        #[serde(deserialize_with = "nullable")]
+        session: Option<Key>,
         outcome: Outcome,
         reason: Line<64>,
     },
@@ -430,9 +447,10 @@ impl TryFrom<Raw> for FromBroker {
     type Error = WireError;
 
     fn try_from(raw: Raw) -> Result<Self, WireError> {
-        let call = |id, revision, agent, session, cwd, command, findings: Vec<Finding>| {
+        let call = |id, request, revision, agent, session, cwd, command, findings: Vec<Finding>| {
             (findings.len() <= MAX_FINDINGS).then_some(CallFields {
                 id,
+                request,
                 revision,
                 agent,
                 session,
@@ -464,6 +482,7 @@ impl TryFrom<Raw> for FromBroker {
             Raw::Heartbeat { seq } => Self::Heartbeat { seq },
             Raw::Held {
                 id,
+                request,
                 revision,
                 agent,
                 session,
@@ -471,12 +490,15 @@ impl TryFrom<Raw> for FromBroker {
                 command,
                 findings,
             } => Self::Held(
-                call(id, revision, agent, session, cwd, command, findings)
-                    .ok_or(WireError::Invalid)?,
+                call(
+                    id, request, revision, agent, session, cwd, command, findings,
+                )
+                .ok_or(WireError::Invalid)?,
             ),
             Raw::Cancelled { id, reason } => Self::Cancelled { id, reason },
             Raw::Call {
                 id,
+                request,
                 revision,
                 agent,
                 session,
@@ -486,22 +508,30 @@ impl TryFrom<Raw> for FromBroker {
                 outcome,
                 reason,
             } => Self::Call {
-                call: call(id, revision, agent, session, cwd, command, findings)
-                    .ok_or(WireError::Invalid)?,
+                call: call(
+                    id, request, revision, agent, session, cwd, command, findings,
+                )
+                .ok_or(WireError::Invalid)?,
                 outcome,
                 reason,
             },
             Raw::CallFinished {
                 id,
+                request,
                 revision,
+                agent,
+                session,
                 outcome,
                 reason,
-            } => Self::CallFinished {
+            } => Self::CallFinished(FinishedCall {
                 id,
+                request,
                 revision,
+                agent,
+                session,
                 outcome,
                 reason,
-            },
+            }),
             Raw::Probe { agent } => Self::Probe { agent },
             Raw::Spooled {
                 epoch,

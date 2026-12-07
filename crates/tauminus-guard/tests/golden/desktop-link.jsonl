@@ -14,10 +14,10 @@ from-broker {"type":"applied","revision":3}
 from-broker {"type":"registered","agent":"0123456789abcdef0123456789abcdef"}
 from-broker {"type":"register-refused","agent":"0123456789abcdef0123456789abcdef","reason":"too-many-agents"}
 from-broker {"type":"heartbeat","seq":4}
-from-broker {"type":"held","id":7,"revision":3,"agent":"0123456789abcdef0123456789abcdef","session":null,"cwd":"/srv/app","command":"rm -rf build","findings":[{"rule":"recursive-delete","command":"rm -rf build"}]}
+from-broker {"type":"held","id":7,"request":"00112233445566778899aabbccddeeff","revision":3,"agent":"0123456789abcdef0123456789abcdef","session":null,"cwd":"/srv/app","command":"rm -rf build","findings":[{"rule":"recursive-delete","command":"rm -rf build"}]}
 from-broker {"type":"cancelled","id":7,"reason":"policy-changed"}
-from-broker {"type":"call","id":7,"revision":3,"agent":"0123456789abcdef0123456789abcdef","session":null,"cwd":"/srv/app","command":"ls","findings":[],"outcome":"allowed","reason":""}
+from-broker {"type":"call","id":7,"request":"00112233445566778899aabbccddeeff","revision":3,"agent":"0123456789abcdef0123456789abcdef","session":null,"cwd":"/srv/app","command":"ls","findings":[],"outcome":"allowed","reason":""}
 from-broker {"type":"probe","agent":"0123456789abcdef0123456789abcdef"}
 from-broker {"type":"spooled","epoch":"fedcba9876543210fedcba9876543210","records":[],"dropped":null,"upto":0}
 from-broker {"type":"error","code":"folder-unsafe"}
-from-broker {"type":"call-finished","id":7,"revision":3,"outcome":"allowed","reason":""}
+from-broker {"type":"call-finished","id":7,"request":"00112233445566778899aabbccddeeff","revision":3,"agent":"0123456789abcdef0123456789abcdef","session":null,"outcome":"allowed","reason":""}

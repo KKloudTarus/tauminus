@@ -370,6 +370,7 @@ impl LaunchGuard {
         project: Option<&tauminus_domain::ProjectId>,
     ) -> Result<(), RegisterError> {
         let scope = super::run::Scope {
+            token: None,
             session: format!(
                 "{}/{}/{}",
                 admission.host.as_str(),

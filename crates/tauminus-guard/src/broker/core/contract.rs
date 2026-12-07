@@ -139,6 +139,10 @@ impl Pair {
                         status: self.record_status,
                     });
                 }
+                Out::RecordFinished { finished, .. } => self.desktop_in(In::Finalized {
+                    finished,
+                    status: self.record_status,
+                }),
                 other => self.events.push(other),
             }
         }
@@ -233,6 +237,7 @@ impl Pair {
         self.next_conn += 1;
         let now = self.helper_now();
         let request = Request::Check {
+            request: Key::new("00112233445566778899aabbccddeeff").unwrap(),
             protocol: Num(PROTOCOL),
             agent: Key::new(AGENT).unwrap(),
             session: None,

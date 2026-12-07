@@ -281,7 +281,18 @@ fn hook_input(command: &str) -> Vec<u8> {
 }
 
 fn check(socket: &Path, spool: &Path, agent: usize, command: &str) -> Child {
-    let mut child = Command::new(HELPER)
+    check_session(socket, spool, agent, None, command)
+}
+
+fn check_session(
+    socket: &Path,
+    spool: &Path,
+    agent: usize,
+    session: Option<&str>,
+    command: &str,
+) -> Child {
+    let mut process = Command::new(HELPER);
+    process
         .args(["check", "--socket"])
         .arg(socket)
         .arg("--spool")
@@ -290,9 +301,11 @@ fn check(socket: &Path, spool: &Path, agent: usize, command: &str) -> Child {
         .env("TAUMINUS_AGENT", key(agent))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    if let Some(session) = session {
+        process.env("TAUMINUS_SESSION", session);
+    }
+    let mut child = process.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(&hook_input(command)).unwrap();
     drop(stdin);
@@ -575,12 +588,30 @@ fn a_recording_failure_denies_the_real_hook_and_replays_its_digest() {
     let broker = Broker::start(1);
     broker.auto_record.store(false, Ordering::Release);
     let command = "echo recording-canary-170";
-    for status in ["recording-failed", "recording-backlog"] {
-        let mut child = broker.check(1, command);
+    let session = key(42);
+    broker
+        .send(&json!({"type":"register","agent":key(1),"session":&session,"name":"project-agent"}));
+    broker.expect("registered");
+    let mut requests = Vec::new();
+    for (status, withhold) in [
+        ("recording-failed", false),
+        ("recording-backlog", false),
+        ("recording-failed", true),
+    ] {
+        let mut child = check_session(&broker.socket, &broker.spool, 1, Some(&session), command);
         let call = broker.expect("call");
         assert!(child.try_wait().unwrap().is_none());
-        broker.send(&ack(&call, status));
-        let output = child.wait_with_output().unwrap();
+        assert_eq!(call["session"], session);
+        let request = call["request"].as_str().unwrap().to_owned();
+        assert!(!requests.contains(&request));
+        requests.push(request);
+        if !withhold {
+            broker.send(&ack(&call, status));
+        }
+        let output = output_within(child, Duration::from_secs(8));
+        if withhold {
+            broker.send(&ack(&call, "recorded"));
+        }
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert!(stderr(&output).starts_with(&format!("{status}: ")));
@@ -588,6 +619,8 @@ fn a_recording_failure_denies_the_real_hook_and_replays_its_digest() {
         let settled = broker.expect("call-finished");
         assert_eq!(settled["outcome"], "denied");
         assert_eq!(settled["reason"], status);
+        assert_eq!(settled["request"], call["request"]);
+        assert_eq!(settled["session"], session);
     }
     for seq in 1..=12 {
         broker.send(&json!({"type":"heartbeat","seq":seq,"revision":1}));
@@ -595,12 +628,17 @@ fn a_recording_failure_denies_the_real_hook_and_replays_its_digest() {
     let batch = broker.expect("spooled");
     let digest = digest(command);
     let records = batch["records"].as_array().unwrap();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), requests.len());
+    for (record, request) in records.iter().zip(&requests) {
+        assert_eq!(record["q"].as_str(), Some(request.as_str()));
+        assert_eq!(record["s"], session);
+    }
+    assert_eq!(records[2]["r"], "recording-failed");
     assert_eq!(records[0]["r"], "recording-failed");
     assert_eq!(records[1]["r"], "recording-backlog");
     assert!(records.iter().all(|r| r["d"] == digest));
     let data = fs::read_to_string(&broker.spool).unwrap();
-    assert_eq!(data.lines().count(), 2);
+    assert_eq!(data.lines().count(), requests.len());
     assert!(!data.contains(command));
     broker.send(&json!({"type":"spool-ack","epoch":batch["epoch"],"upto":batch["upto"]}));
     // Drain and acknowledge run asynchronously on the spool worker.
@@ -613,6 +651,27 @@ fn a_recording_failure_denies_the_real_hook_and_replays_its_digest() {
 }
 
 #[test]
+fn a_lost_broker_link_leaves_a_correlated_denial_without_a_finished_frame() {
+    let broker = Broker::start(1);
+    broker.auto_record.store(false, Ordering::Release);
+    let spool = broker.spool.clone();
+    let command = "echo disconnected-receipt";
+    let child = broker.check(1, command);
+    let proposal = broker.expect("call");
+    assert_eq!(proposal["outcome"], "allowed");
+    let (_exit, _keep_files) = broker.finish();
+    let output = output_within(child, Duration::from_secs(5));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).starts_with("no-verdict: "));
+    let data = fs::read_to_string(spool).unwrap();
+    assert!(!data.contains(command));
+    let denial: Value = serde_json::from_str(data.trim_end()).unwrap();
+    assert_eq!(denial["q"], proposal["request"]);
+    assert_eq!(denial["r"], "no-verdict");
+    assert_eq!(denial["d"], digest(command));
+}
+
+#[test]
 fn a_detached_hook_cannot_lose_its_denial_on_a_failed_recording() {
     let broker = Broker::start(1);
     broker.auto_record.store(false, Ordering::Release);
@@ -620,7 +679,7 @@ fn a_detached_hook_cannot_lose_its_denial_on_a_failed_recording() {
     let command = "echo detached-recording";
     stream
         .write_all(&frame(
-            &json!({"type":"check","protocol":tauminus_domain::agent_journal::HELPER_PROTOCOL,
+            &json!({"type":"check", "request":"00112233445566778899aabbccddeeff","protocol":tauminus_domain::agent_journal::HELPER_PROTOCOL,
         "agent":key(1),"session":null,"cwd":"/","command":command}),
         ))
         .unwrap();

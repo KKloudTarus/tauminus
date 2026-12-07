@@ -390,6 +390,7 @@ pub(crate) struct HelperId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct CallFields {
     pub(crate) id: u64,
+    pub(crate) request: Key,
     pub(crate) revision: u64,
     pub(crate) agent: Key,
     pub(crate) session: Option<Key>,
@@ -439,7 +440,10 @@ pub(crate) enum ToDesktop {
     },
     CallFinished {
         id: u64,
+        request: Key,
         revision: u64,
+        agent: Key,
+        session: Option<Key>,
         outcome: Outcome,
         reason: &'static str,
     },
@@ -463,6 +467,7 @@ pub(crate) enum ToDesktop {
 pub(crate) enum Request {
     Check {
         protocol: Num,
+        request: Key,
         agent: Key,
         #[serde(deserialize_with = "nullable")]
         session: Option<Key>,

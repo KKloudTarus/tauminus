@@ -235,7 +235,7 @@ fn the_broker_closes_a_peer_of_another_user_unread() {
     );
     std::thread::sleep(Duration::from_millis(200));
     let request = json!({
-        "type": "check", "protocol": tauminus_domain::agent_journal::HELPER_PROTOCOL, "agent": AGENT, "session": null,
+        "type": "check", "request":"00112233445566778899aabbccddeeff", "protocol": tauminus_domain::agent_journal::HELPER_PROTOCOL, "agent": AGENT, "session": null,
         "cwd": "/", "command": "ls"
     })
     .to_string();

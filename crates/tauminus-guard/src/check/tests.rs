@@ -267,6 +267,7 @@ fn an_allow_verdict_allows_and_the_request_carries_the_call() {
     let read = setup.broker(Some(Reply::allow()));
     assert_eq!(setup.run(&input("git status"), &env()), Outcome::Allow);
     let Ok(Request::Check {
+        request,
         protocol,
         agent,
         session,
@@ -276,6 +277,7 @@ fn an_allow_verdict_allows_and_the_request_carries_the_call() {
     else {
         panic!("not a check");
     };
+    assert_eq!(request.as_str().len(), 32);
     assert_eq!(protocol, Num(PROTOCOL));
     assert_eq!(agent, Key::new(AGENT).unwrap());
     assert_eq!(session, Key::new(SESSION));
