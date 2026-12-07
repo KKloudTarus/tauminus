@@ -1,7 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import type {
   GroupView,
@@ -129,7 +137,7 @@ export function HostForm({
   const [base, setBase] = useState(() => hostFields(host));
   const [identity, setIdentity] = useState(base.identity);
   const [triggers, setTriggers] = useState(base.triggers);
-  const { view } = store.getSnapshot();
+  const { view, groupWrites } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [label, setLabel] = useState(base.label);
   const [address, setAddress] = useState(base.address);
   const [protocol, setProtocol] = useState<ProtocolSpec>(base.protocol);
@@ -236,6 +244,9 @@ export function HostForm({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    // A group save or delete may save this host again: the draft saves only
+    // once its reply is shown and the draft has merged onto it.
+    if (store.getSnapshot().groupWrites > 0) return;
     // The host as saved now; the draft merges onto it if it changed.
     const latest = store.getSnapshot().view.hosts.find((item) => item.id === host.id) ?? host;
     const now = hostFields(latest);
@@ -346,6 +357,7 @@ export function HostForm({
       error={error}
       failures={check.failures}
       saving={saving}
+      {...(groupWrites > 0 ? { blocked: GROUP_CHANGING } : {})}
       onSubmit={(event) => {
         void submit(event);
       }}
@@ -1128,12 +1140,16 @@ function Field({
   );
 }
 
+/** Why a host draft cannot save while a group save or delete runs. */
+export const GROUP_CHANGING = "Group change in progress";
+
 function Form({
   title,
   titleId,
   error,
   failures = 0,
   saving,
+  blocked,
   onSubmit,
   onCancel,
   onDelete,
@@ -1149,6 +1165,8 @@ function Form({
    */
   failures?: number;
   saving: boolean;
+  /** Why Save is off for now, shown beside it; the fields stay editable. */
+  blocked?: string;
   onSubmit: (event: FormEvent) => void;
   onCancel: () => void;
   onDelete: (() => Promise<void>) | undefined;
@@ -1160,6 +1178,7 @@ function Form({
   const [deleteError, setDeleteError] = useState<string | undefined>();
   const shown = deleteError ?? error;
   const formRef = useRef<HTMLFormElement>(null);
+  const blockedId = useId();
   useEffect(() => {
     if (failures === 0) return;
     const field = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
@@ -1199,10 +1218,20 @@ function Form({
           </button>
         )}
         <span className="flex-1" />
+        {blocked && (
+          <span id={blockedId} aria-live="polite" className="text-muted">
+            {blocked}
+          </span>
+        )}
         <button type="button" onClick={onCancel} className="btn">
           Cancel
         </button>
-        <button type="submit" disabled={saving} className="btn btn-primary">
+        <button
+          type="submit"
+          disabled={saving || blocked !== undefined}
+          {...(blocked ? { "aria-describedby": blockedId } : {})}
+          className="btn btn-primary"
+        >
           Save
         </button>
       </div>

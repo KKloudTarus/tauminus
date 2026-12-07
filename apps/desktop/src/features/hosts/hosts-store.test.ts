@@ -90,6 +90,65 @@ describe("HostsStore", () => {
     },
   );
 
+  it.each(["save", "delete"] as const)(
+    "counts a group %s as pending until its list is shown",
+    async (write) => {
+      const backend = fakeHosts();
+      await backend.saveGroup({ name: "ops" });
+      const id = (await backend.list()).groups[0]!.id;
+      const reply = gate();
+      const store = new HostsStore({
+        ...backend,
+        async saveGroup(group) {
+          const view = await backend.saveGroup(group);
+          await reply.waiting;
+          return view;
+        },
+        async deleteGroup(group) {
+          const view = await backend.deleteGroup(group);
+          await reply.waiting;
+          return view;
+        },
+      });
+      await store.load();
+      const running =
+        write === "save" ? store.saveGroup({ id, name: "ops-1" }) : store.deleteGroup(id);
+      expect(store.getSnapshot().groupWrites).toBe(1);
+      reply.open();
+      await running;
+      expect(store.getSnapshot().groupWrites).toBe(0);
+      expect(store.getSnapshot().view).toEqual(await backend.list());
+    },
+  );
+
+  it("reads the list again before a failed group write stops counting", async () => {
+    const backend = fakeHosts();
+    await backend.saveGroup({ name: "ops", settings: { port: 2222 } });
+    const id = (await backend.list()).groups[0]!.id;
+    await backend.saveHost({ label: "db", address: "db.lan", group: id });
+    const store = new HostsStore({
+      ...backend,
+      // The delete saved, then its reply was lost.
+      async deleteGroup(group) {
+        await backend.deleteGroup(group);
+        throw new Error("reply lost");
+      },
+    });
+    await store.load();
+    // The groups each notification shows, beside the count of group writes.
+    const seen: [number, number][] = [];
+    const unsubscribe = store.subscribe(() => {
+      const { groupWrites, view } = store.getSnapshot();
+      seen.push([groupWrites, view.groups.length]);
+    });
+    await expect(store.deleteGroup(id)).rejects.toThrow("reply lost");
+    unsubscribe();
+    // The count drops only once the list read again shows the group gone.
+    expect(seen.filter(([writes]) => writes === 0)).toEqual([[0, 0]]);
+    expect(seen.at(-1)).toEqual([0, 0]);
+    expect(store.getSnapshot().view.hosts[0]!.settings.port).toBe(2222);
+  });
+
   it("keeps confirmed deletes out of the inventory whatever order their replies arrive in", async () => {
     const backend = fakeHosts();
     const a = (await backend.saveHost({ label: "A", address: "a" })).hosts[0]!.id;

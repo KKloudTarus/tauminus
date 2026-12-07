@@ -4,7 +4,7 @@
 import "@/app/styles.css";
 
 import { afterEach, describe, expect, it } from "vitest";
-import { type Locator, page } from "vitest/browser";
+import { type Locator, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
@@ -17,6 +17,7 @@ import { fakeTriggers } from "@/ipc/fake-triggers.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { ForwardSpec, HostsClient, SnippetView, TriggerSetView } from "@/ipc/index.ts";
 
+import { GROUP_CHANGING } from "./HostEditForm.tsx";
 import { HostToolsDialog } from "./HostToolsDialog.tsx";
 
 const shells: AppShell[] = [];
@@ -837,31 +838,55 @@ describe("Host tools edit form", () => {
     });
   });
 
-  it("keeps the port a group delete copied after its form closed and No group was chosen", async () => {
+  it("waits for a committed group delete's reply before it saves the host", async () => {
     const base = fakeHosts();
     await base.saveGroup({ name: "ops", settings: { port: 2222 } });
     const group = (await base.list()).groups[0]!.id;
     await base.saveHost({ label: "db", address: "db.lan", group });
+    const committed = held();
     const gate = held();
+    let hostSaves = 0;
+    // The delete commits at once, copying port 2222 onto db; its reply is held.
     const client: HostsClient = {
       ...base,
       deleteGroup: async (id) => {
+        const view = await base.deleteGroup(id);
+        committed.release();
         await gate.promise;
-        return base.deleteGroup(id);
+        return view;
+      },
+      saveHost: (host) => {
+        hostSaves += 1;
+        return base.saveHost(host);
       },
     };
     const { screen, hosts, groups, left } = await open(client, { host: "db" });
     await screen.getByRole("button", { name: "Edit group" }).click();
     await screen.getByRole("button", { name: "Delete" }).click();
     await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await committed.promise;
     await screen.getByRole("button", { name: "Cancel" }).click();
     await screen.getByRole("combobox", { name: "Group" }).selectOptions("");
+    expect((await base.list()).hosts[0]!.settings.port).toBe(2222);
+    // The draft stays editable; Save says why it is off, and no path saves.
+    const save = screen.getByRole("button", { name: "Save" });
+    await expect.element(save).toBeDisabled();
+    await expect.element(save).toHaveAccessibleDescription(GROUP_CHANGING);
+    const name = screen.getByRole("textbox", { name: "Name" });
+    await name.fill("db-1");
+    await userEvent.keyboard("{Enter}");
+    name.element().closest("form")!.requestSubmit();
+    await expect.element(screen.getByRole("textbox", { name: /^Port/u })).toHaveValue("");
+    expect(hostSaves).toBe(0);
     gate.release();
     await expect.poll(groups).toEqual([]);
-    await expect.element(screen.getByLabelText("Port", { exact: true })).toHaveValue("2222");
-    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.element(screen.getByRole("textbox", { name: /^Port/u })).toHaveValue("2222");
+    await expect.element(save).toBeEnabled();
+    await save.click();
     await expect.poll(left).toBe(true);
+    expect(hostSaves).toBe(1);
     expect(hosts()[0]!.settings.port).toBe(2222);
+    expect(hosts()[0]!.label).toBe("db-1");
     expect(hosts()[0]!.group).toBeNull();
   });
 
