@@ -213,7 +213,15 @@ function TreePane({
     };
   }, [visible, probeRepository]);
   const [query, setQuery] = useState("");
-  const [hidden, setHidden] = useState(false);
+  useSyncExternalStore(shell.settings.subscribeApp, shell.settings.getViews);
+  const preferences = shell.settings.fileSettings;
+  const [hiddenOverride, setHidden] = useState<boolean>();
+  const [previousHidden, setPreviousHidden] = useState(preferences.hidden);
+  if (preferences.hidden !== previousHidden) {
+    setPreviousHidden(preferences.hidden);
+    setHidden(undefined);
+  }
+  const hidden = hiddenOverride ?? preferences.hidden;
   const [selected, setSelected] = useState("");
   const [scroll, setScroll] = useState(0);
   const [menu, setMenu] = useState<
@@ -270,8 +278,8 @@ function TreePane({
   const fileActions = useFileActions(tree, host, (text) => shell.toast(text));
   // A file opens over the work area in the editor; a narrow window's sheet
   // goes away so it shows. Without an editor it opens in the preview.
-  const openFile = (file: string) => {
-    if (!editor) {
+  const openFile = (file: string, edit = false) => {
+    if (!editor || (preferences.preview && !edit)) {
       setPreview({ path: file, diff: false });
       return;
     }
@@ -836,7 +844,14 @@ function TreePane({
                     onDrop={
                       row.entry.kind === "dir" ? (e) => fileActions.drop(e, row.path) : undefined
                     }
-                    onClick={() => open(row)}
+                    onClick={() => {
+                      if (preferences.doubleClick && row.entry.kind !== "dir")
+                        setSelected(row.path);
+                      else open(row);
+                    }}
+                    onDoubleClick={() => {
+                      if (preferences.doubleClick && row.entry.kind !== "dir") open(row);
+                    }}
                     onFocus={() => setSelected(row.path)}
                     onKeyDown={(e) => key(e, start + offset)}
                     onContextMenu={(e) => {
@@ -960,6 +975,7 @@ function TreePane({
           diff={preview.diff}
           key={JSON.stringify([preview.path, preview.diff])}
           onClose={() => setPreview(undefined)}
+          {...(editor ? { onEdit: () => openFile(preview.path, true) } : {})}
           onReveal={() => {
             setPreview(undefined);
             void revealTree(preview.path);
@@ -977,12 +993,14 @@ function Preview({
   path,
   diff,
   onClose,
+  onEdit,
   onReveal,
 }: {
   tree: ProjectTree;
   path: string;
   diff: boolean;
   onClose: () => void;
+  onEdit?: () => void;
   onReveal: () => void;
 }) {
   const doc = useRef<HTMLTextAreaElement>(null);
@@ -1054,6 +1072,11 @@ function Preview({
     >
       <header>
         <strong>{display(path)}</strong>
+        {onEdit && (
+          <Button size="sm" onClick={onEdit}>
+            Open in editor
+          </Button>
+        )}
         <Button size="sm" onClick={onReveal}>
           Reveal in tree
         </Button>
