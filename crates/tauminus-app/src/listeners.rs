@@ -10,7 +10,7 @@ use tauminus_domain::OsFamily;
 const POSIX: &str = r#"uid=$(id -u) || exit 1
 if [ "$(uname -s)" = Linux ] && command -v python3 >/dev/null; then
   exec python3 - <<'PYSCAN'
-import ipaddress, os, socket, struct, sys
+import ipaddress, os, socket, string, struct, sys
 uid = os.geteuid()
 sockets = {}
 for filename in ('tcp', 'tcp6'):
@@ -74,8 +74,8 @@ def listener_scopes():
                             continue
                         # SSH resolves this text on the host. A decimal zone can
                         # mean a different interface on name-first resolvers.
-                        if (name.isascii() and not name.isdecimal() and
-                                all(c.isalnum() or c in '_.-' for c in name)):
+                        if (not name.isdecimal() and
+                                all(c in string.ascii_letters + string.digits + '_.-' for c in name)):
                             scopes[str(inode)] = name
 try:
     scopes = listener_scopes() if any(ip.version == 6 and ip.is_link_local for ip, _ in sockets.values()) else {}

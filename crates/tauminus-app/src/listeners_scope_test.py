@@ -24,13 +24,16 @@ for interface in (name, numeric):
     ip("link", "set", interface, "up")
     ip("-6", "addr", "add", address + "/64", "dev", interface, "nodad")
 
-with socket.socket(socket.AF_INET6) as intended, socket.socket(socket.AF_INET6) as other:
+with socket.socket(socket.AF_INET6) as intended, socket.socket(socket.AF_INET6) as other, socket.socket() as ipv4:
+    ipv4.bind(("127.0.0.1", 0))
+    ipv4.listen()
     intended.bind((address, 0, 0, index))
     port = intended.getsockname()[1]
     other.bind((address, port, 0, socket.if_nametoindex(numeric)))
     intended.listen()
     other.listen()
-    rows = subprocess.check_output(["sh", "-c", sys.argv[1]], text=True).splitlines()
+    rows = subprocess.check_output(["sh", "-c", sys.argv[1]], universal_newlines=True).splitlines()
+    assert "n127.0.0.1:" + str(ipv4.getsockname()[1]) in rows
     endpoints = [row[1:].rsplit(":", 1)[0] for row in rows
                  if row.startswith("n" + address) and row.endswith(":" + str(port))]
     assert sorted(endpoints) == sorted([address, address + "%" + name]), endpoints
