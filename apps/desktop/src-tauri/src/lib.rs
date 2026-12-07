@@ -211,6 +211,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         recordings::recording_bookmarks,
         recordings::recording_save_bookmarks,
         recordings::recording_delete,
+        recordings::recordings_delete_scope,
         serial::serial_ports,
         serial::serial_open,
         config_import::ssh_config_preview,

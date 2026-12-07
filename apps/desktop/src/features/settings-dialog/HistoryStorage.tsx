@@ -34,7 +34,7 @@ export function HistoryStorage({
   const [scope, setScope] = useState<Scope>("tab");
   const [location, setLocation] = useState("");
   const [sessionIds, setSessionIds] = useState<readonly string[]>([]);
-  const [confirmation, setConfirmation] = useState<{ scope: Scope; logs: readonly string[] }>();
+  const [confirmation, setConfirmation] = useState<Scope>();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   useEffect(() => {
@@ -66,55 +66,44 @@ export function HistoryStorage({
       : scope === "host"
         ? `This host (${origin.label})`
         : labels.all;
-  const prepare = async () => {
+  const prepare = () => {
     if (!history || (scope === "tab" && !sessionIds.length)) return;
-    setBusy(true);
     setMessage("");
-    try {
-      const logs = (await recordings?.list()) ?? [];
-      setConfirmation({
-        scope,
-        logs: logs
-          .filter(
-            (log) =>
-              scope === "all" ||
-              (scope === "host"
-                ? log.host === origin.host
-                : log.session !== null && sessionIds.includes(log.session)),
-          )
-          .map((log) => log.id),
-      });
-    } catch (error) {
-      setMessage(messageOf(error));
-    } finally {
-      setBusy(false);
-    }
+    setConfirmation(scope);
   };
   const remove = async () => {
     if (!confirmation || !history) return;
     setBusy(true);
     let commands = 0;
     let logs = 0;
+    let active = 0;
     try {
-      if (confirmation.scope === "tab") {
+      if (confirmation === "tab") {
         for (const session of sessionIds) {
           // oxlint-disable-next-line no-await-in-loop -- stop on the first failed deletion and report completed scopes.
           commands += await history.clearSession(session);
         }
       } else {
-        commands = await history.clear(confirmation.scope === "host" ? (origin.host ?? "") : null);
+        commands = await history.clear(confirmation === "host" ? (origin.host ?? "") : null);
       }
-      for (const id of confirmation.logs) {
-        // oxlint-disable-next-line no-await-in-loop -- later recordings stay intact if removing this one fails.
-        await recordings!.remove(id);
-        logs++;
+      if (recordings) {
+        const recordingScope =
+          confirmation === "tab"
+            ? { kind: "sessions" as const, sessions: [...sessionIds] }
+            : confirmation === "host"
+              ? ({ kind: "host", host: origin.host } as const)
+              : ({ kind: "all" } as const);
+        const result = await recordings.removeScope(recordingScope);
+        logs = result.deleted;
+        active = result.active;
       }
       setMessage(
-        `Deleted ${commands} command${commands === 1 ? "" : "s"} and ${logs} recording${logs === 1 ? "" : "s"}.`,
+        `Deleted ${commands} command${commands === 1 ? "" : "s"} and ${logs} recording${logs === 1 ? "" : "s"}.` +
+          (active ? ` Kept ${active} active recording${active === 1 ? "" : "s"}.` : ""),
       );
     } catch (error) {
       setMessage(
-        `Deleted ${commands} command${commands === 1 ? "" : "s"} and ${logs} recording${logs === 1 ? "" : "s"}. ${messageOf(error)}`,
+        `Deletion did not finish. Deleted ${commands} command${commands === 1 ? "" : "s"}. ${messageOf(error)}`,
       );
     } finally {
       setBusy(false);
@@ -159,7 +148,8 @@ export function HistoryStorage({
       {confirmation ? (
         <fieldset aria-label="Confirm deletion">
           <p>
-            Delete command history and {confirmation.logs.length} recordings for {target}?
+            Delete command history and saved recordings for {target}? Active recordings will be
+            kept.
           </p>
           <button className="btn btn-danger" disabled={busy} onClick={() => void remove()}>
             Delete for {target}
@@ -172,7 +162,7 @@ export function HistoryStorage({
         <button
           className="btn btn-danger"
           disabled={busy || !history || (scope === "tab" && !sessionIds.length)}
-          onClick={() => void prepare()}
+          onClick={prepare}
         >
           Delete history and recordings...
         </button>

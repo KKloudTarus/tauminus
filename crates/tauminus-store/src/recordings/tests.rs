@@ -127,7 +127,8 @@ fn checkpoints_and_bookmarks_seal_too_and_go_with_the_recording() {
     store.save_bookmarks(&m.id, &public, &[]).unwrap();
     assert_eq!(store.bookmarks(&m.id, &secret).unwrap(), []);
     assert!(store.delete(&m.id).unwrap());
-    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    assert!(dir.0.join(".recordings.lock").is_file());
     assert!(!store.delete(&m.id).unwrap());
 }
 
@@ -147,6 +148,129 @@ fn an_id_from_outside_never_names_a_file_outside_the_folder() {
         assert!(store.delete(bad).is_err(), "{bad}");
     }
     assert!(valid_id(&store.new_id()));
+}
+
+#[test]
+fn scoped_deletion_reaches_beyond_the_display_list_after_reopen() {
+    let dir = Dir::new("scope-cap");
+    let store = FileRecordingStore::new(dir.0.clone());
+    let (secret, public) = keys();
+    let marks = [Bookmark {
+        at_ms: 1,
+        label: "retained".into(),
+        comment: String::new(),
+    }];
+    let recorded = |host: Option<&str>, session: &str| {
+        let mut m = meta(&store, 0);
+        m.host = host.map(str::to_owned);
+        m.session = Some(session.to_owned());
+        store.create(&m, &public).unwrap().finish(&m).unwrap();
+        store.save_bookmarks(&m.id, &public, &marks).unwrap();
+        store
+            .save_checkpoints(&m.id, &public, b"checkpoint")
+            .unwrap();
+        m.id
+    };
+    let first = recorded(Some("db"), "one");
+    let second = recorded(None, "two");
+    let remote = recorded(Some("db"), "other");
+    let local = recorded(None, "other");
+    let survivor = recorded(Some("db-copy"), "other");
+    let mut active = meta(&store, 0);
+    active.host = Some("db".into());
+    let writer = store.create(&active, &public).unwrap();
+    let mut filler = meta(&store, 1);
+    filler.host = Some("filler".into());
+    let bytes = serde_json::to_vec(&MetaRecord::of(&filler)).unwrap();
+    for i in 0..MAX_LISTED {
+        std::fs::write(dir.0.join(format!("{i:032x}.json")), &bytes).unwrap();
+    }
+
+    let reopened = FileRecordingStore::new(dir.0.clone());
+    let displayed = reopened.list().unwrap();
+    assert_eq!(displayed.len(), MAX_LISTED);
+    assert!(displayed.iter().all(|m| m.started_ms > 0));
+    let remove = |scope, deleted, active| {
+        assert_eq!(
+            reopened.delete_scope(&scope).unwrap(),
+            RecordingDeletion { deleted, active }
+        );
+    };
+    let gone = |id| {
+        for suffix in RECORDING_FILES {
+            assert!(!reopened.path(id, suffix).unwrap().exists(), "{id}{suffix}");
+        }
+    };
+    remove(
+        RecordingScope::Sessions(["one".into(), "two".into()].into()),
+        2,
+        0,
+    );
+    gone(&first);
+    gone(&second);
+    remove(RecordingScope::Host(None), 1, 0);
+    gone(&local);
+    remove(RecordingScope::Host(Some("db".into())), 1, 1);
+    gone(&remote);
+    assert_eq!(reopened.bookmarks(&survivor, &secret).unwrap(), marks);
+    assert_eq!(
+        reopened.checkpoints(&survivor, &secret).unwrap().unwrap(),
+        b"checkpoint"
+    );
+    remove(RecordingScope::All, MAX_LISTED + 1, 1);
+    gone(&survivor);
+    writer.finish(&active).unwrap();
+    assert_eq!(reopened.list().unwrap(), [active.clone()]);
+    remove(RecordingScope::All, 1, 0);
+    gone(&active.id);
+}
+
+#[test]
+fn scoped_deletion_rejects_unreadable_or_missing_metadata_before_removal() {
+    let dir = Dir::new("scope-unreadable");
+    let store = FileRecordingStore::new(dir.0.clone());
+    let (_, public) = keys();
+    let m = meta(&store, 0);
+    store.create(&m, &public).unwrap().finish(&m).unwrap();
+    let other = meta(&store, 0);
+    let manifest = store.path(&other.id, ".json").unwrap();
+    std::fs::write(store.path(&other.id, ".cast.sealed").unwrap(), []).unwrap();
+    let scope = RecordingScope::Host(m.host.clone());
+    for bytes in [
+        None,
+        Some(b"bad json".to_vec()),
+        Some({
+            let mut record = MetaRecord::of(&other);
+            record.version += 1;
+            serde_json::to_vec(&record).unwrap()
+        }),
+    ] {
+        if let Some(bytes) = bytes {
+            std::fs::write(&manifest, bytes).unwrap();
+        }
+        let error = store.delete_scope(&scope).unwrap_err();
+        assert!(error.contains(&other.id), "{error}");
+        assert!(store.path(&m.id, ".cast.sealed").unwrap().exists());
+    }
+}
+
+#[test]
+fn a_failed_scoped_deletion_reports_completed_records_and_can_be_retried() {
+    let dir = Dir::new("scope-partial");
+    let store = FileRecordingStore::new(dir.0.clone());
+    let (_, public) = keys();
+    let mut m = meta(&store, 0);
+    for index in 1..=2 {
+        m.id = format!("{index:032x}");
+        store.create(&m, &public).unwrap().finish(&m).unwrap();
+    }
+    let blocked = store.path(&m.id, ".bookmarks.sealed").unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    let error = store.delete_scope(&RecordingScope::All).unwrap_err();
+    assert!(error.contains("deleted 1 recording(s)"), "{error}");
+    assert_eq!(store.list().unwrap(), [m]);
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(store.delete_scope(&RecordingScope::All).unwrap().deleted, 1);
 }
 
 #[cfg(unix)]

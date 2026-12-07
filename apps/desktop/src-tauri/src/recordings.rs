@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauminus_app::recording::{RecordingError, Recordings};
+use tauminus_app::recording::{RecordingError, RecordingScope, Recordings};
 use tauminus_domain::{Bookmark, MAX_BOOKMARK_TEXT, RecordingMeta};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -332,4 +332,49 @@ pub(crate) async fn recording_delete(
     id: String,
 ) -> Result<(), CommandError> {
     Ok(recordings.delete(id).await?)
+}
+
+#[derive(Debug, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum RecordingDeleteScope {
+    All,
+    Host {
+        #[serde(deserialize_with = "Option::deserialize")]
+        #[specta(type = Option<String>)]
+        host: Option<String>,
+    },
+    Sessions {
+        sessions: Vec<String>,
+    },
+}
+
+#[derive(Debug, Serialize, Type)]
+pub(crate) struct RecordingDeleteResult {
+    // JSON serializes these counts as non-null numbers. A directory cannot
+    // hold 2^53 recording manifests on a supported filesystem.
+    #[specta(type = u32)]
+    deleted: usize,
+    #[specta(type = u32)]
+    active: usize,
+}
+
+/// Deletes recordings in the confirmed scope, including those outside the display list.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn recordings_delete_scope(
+    recordings: State<'_, Arc<Recordings>>,
+    scope: RecordingDeleteScope,
+) -> Result<RecordingDeleteResult, CommandError> {
+    let scope = match scope {
+        RecordingDeleteScope::All => RecordingScope::All,
+        RecordingDeleteScope::Host { host } => RecordingScope::Host(host),
+        RecordingDeleteScope::Sessions { sessions } => {
+            RecordingScope::Sessions(sessions.into_iter().collect())
+        }
+    };
+    let result = recordings.delete_scope(scope).await?;
+    Ok(RecordingDeleteResult {
+        deleted: result.deleted,
+        active: result.active,
+    })
 }

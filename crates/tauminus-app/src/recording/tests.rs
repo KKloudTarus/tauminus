@@ -103,6 +103,23 @@ impl RecordingStore for MemoryStore {
         Ok(lock(&self.written).remove(id).is_some())
     }
 
+    fn delete_scope(&self, scope: &RecordingScope) -> Result<RecordingDeletion, String> {
+        let mut finished = lock(&self.finished);
+        let mut written = lock(&self.written);
+        let before = finished.len();
+        finished.retain(|id, meta| {
+            let keep = !scope.matches(meta.host.as_deref(), meta.session.as_deref());
+            if !keep {
+                written.remove(id);
+            }
+            keep
+        });
+        Ok(RecordingDeletion {
+            deleted: before - finished.len(),
+            active: 0,
+        })
+    }
+
     fn save_checkpoints(&self, _: &str, _: &[u8; 32], _: &[u8]) -> Result<(), String> {
         Ok(())
     }

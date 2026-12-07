@@ -133,6 +133,7 @@ const COMMANDS: &[&str] = &[
     "recording_bookmarks",
     "recording_save_bookmarks",
     "recording_delete",
+    "recordings_delete_scope",
     "serial_ports",
     "serial_open",
     "host_save",

@@ -125,6 +125,7 @@
     "allow-recording-bookmarks",
     "allow-recording-save-bookmarks",
     "allow-recording-delete",
+    "allow-recordings-delete-scope",
     "allow-serial-ports",
     "allow-serial-open",
     "allow-host-save",

@@ -14,16 +14,25 @@
 //! `sealed_stream`), so only the vault opens them. Files are this user's
 //! only; the folder is too.
 
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tauminus_app::recording::{RecordingSink, RecordingStore};
+use tauminus_app::recording::{RecordingDeletion, RecordingScope, RecordingSink, RecordingStore};
 use tauminus_domain::{Bookmark, RecordingMeta};
 
 use crate::sealed_stream::{Ending, Kind, SealedError, SealedWriter, read};
 
 /// Most recordings listed; the list is newest first.
 const MAX_LISTED: usize = 10_000;
+const RECORDING_FILES: [&str; 4] = [
+    ".cast.sealed",
+    ".checkpoints.sealed",
+    ".bookmarks.sealed",
+    ".json",
+];
 
 #[derive(Debug, Clone)]
 pub struct FileRecordingStore {
@@ -58,6 +67,92 @@ impl FileRecordingStore {
             return Err(format!("{id:?} is not a recording"));
         }
         Ok(self.dir.join(format!("{id}{suffix}")))
+    }
+
+    /// Serializes creation, sidecar replacement and deletion across open stores.
+    fn mutation_lock(&self) -> Result<File, String> {
+        self.ensure_dir()?;
+        lock_file(&self.dir.join(".recordings.lock"))
+    }
+
+    fn has_writer(&self, id: &str) -> Result<bool, String> {
+        let path = self.path(id, ".writer.lock")?;
+        let file = match File::options().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false), // A previous process exited without finishing.
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+        }
+    }
+
+    /// Called under the mutation lock. Keep the manifest until all sidecars are gone.
+    fn remove_files(&self, id: &str) -> Result<bool, String> {
+        let mut any = false;
+        for suffix in std::iter::once(".writer.lock").chain(RECORDING_FILES) {
+            match std::fs::remove_file(self.path(id, suffix)?) {
+                Ok(()) => any = true,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("could not remove {id}{suffix}: {e}")),
+            }
+        }
+        Ok(any)
+    }
+
+    fn matching_ids(&self, scope: &RecordingScope) -> Result<Vec<String>, String> {
+        let mut ids = BTreeSet::new();
+        for entry in std::fs::read_dir(&self.dir).map_err(|e| e.to_string())? {
+            let name = entry.map_err(|e| e.to_string())?.file_name();
+            if let Some((id, suffix)) = name.to_str().and_then(|s| s.split_at_checked(32))
+                && valid_id(id)
+                && RECORDING_FILES.contains(&suffix)
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+        let mut matching = Vec::new();
+        for id in ids {
+            let bytes = std::fs::read(self.path(&id, ".json")?)
+                .map_err(|e| format!("could not read metadata for recording {id}: {e}"))?;
+            let meta: MetaRecord = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("could not read metadata for recording {id}: {e}"))?;
+            if meta.version != 1 {
+                return Err(format!(
+                    "unsupported metadata version {} for recording {id}",
+                    meta.version
+                ));
+            }
+            if scope.matches(meta.host.as_deref(), meta.session.as_deref()) {
+                matching.push(id);
+            }
+        }
+        Ok(matching)
+    }
+}
+
+fn lock_file(path: &Path) -> Result<File, String> {
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Held until the writer has published its final metadata, even after Stop returns.
+/// A crash releases the OS lock, so an interrupted recording can still be deleted.
+struct WriterLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -162,6 +257,7 @@ const GATHER: usize = 64 * 1024;
 struct FileSink {
     writer: SealedWriter,
     meta_path: PathBuf,
+    _writer_lock: WriterLock,
     /// Lines not yet sealed; wiped as they go.
     pending: zeroize::Zeroizing<Vec<u8>>,
 }
@@ -196,7 +292,10 @@ impl RecordingSink for FileSink {
     fn finish(mut self: Box<Self>, meta: &RecordingMeta) -> Result<(), String> {
         self.seal_pending()?;
         let Self {
-            writer, meta_path, ..
+            writer,
+            meta_path,
+            _writer_lock,
+            ..
         } = *self;
         writer.finish(b"").map_err(sealed)?;
         save_meta(&meta_path, meta)
@@ -221,8 +320,13 @@ impl RecordingStore for FileRecordingStore {
         meta: &RecordingMeta,
         public: &[u8; 32],
     ) -> Result<Box<dyn RecordingSink>, String> {
-        self.ensure_dir()?;
+        let _mutation = self.mutation_lock()?;
         let meta_path = self.path(&meta.id, ".json")?;
+        let path = self.path(&meta.id, ".writer.lock")?;
+        let writer_lock = WriterLock {
+            _file: lock_file(&path)?,
+            path,
+        };
         let writer = SealedWriter::create(
             &self.path(&meta.id, ".cast.sealed")?,
             Kind::Recording,
@@ -235,6 +339,7 @@ impl RecordingStore for FileRecordingStore {
         Ok(Box::new(FileSink {
             writer,
             meta_path,
+            _writer_lock: writer_lock,
             pending: zeroize::Zeroizing::new(Vec::with_capacity(GATHER)),
         }))
     }
@@ -242,7 +347,7 @@ impl RecordingStore for FileRecordingStore {
     fn list(&self) -> Result<Vec<RecordingMeta>, String> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.to_string()),
         };
         let mut found = Vec::new();
@@ -279,20 +384,31 @@ impl RecordingStore for FileRecordingStore {
     }
 
     fn delete(&self, id: &str) -> Result<bool, String> {
-        let mut any = false;
-        for suffix in [
-            ".cast.sealed",
-            ".checkpoints.sealed",
-            ".bookmarks.sealed",
-            ".json",
-        ] {
-            match std::fs::remove_file(self.path(id, suffix)?) {
-                Ok(()) => any = true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
+        let _mutation = self.mutation_lock()?;
+        if self.has_writer(id)? {
+            return Err("the recording is still being written".into());
+        }
+        self.remove_files(id)
+    }
+
+    fn delete_scope(&self, scope: &RecordingScope) -> Result<RecordingDeletion, String> {
+        let _mutation = self.mutation_lock()?;
+        let matching = self.matching_ids(scope)?;
+        let mut result = RecordingDeletion::default();
+        for id in matching {
+            let partial = |e: String| {
+                format!(
+                    "deleted {} recording(s) before the error: {e}",
+                    result.deleted
+                )
+            };
+            if self.has_writer(&id).map_err(partial)? {
+                result.active += 1;
+            } else if self.remove_files(&id).map_err(partial)? {
+                result.deleted += 1;
             }
         }
-        Ok(any)
+        Ok(result)
     }
 
     fn save_checkpoints(
@@ -301,6 +417,7 @@ impl RecordingStore for FileRecordingStore {
         public: &[u8; 32],
         checkpoints: &[u8],
     ) -> Result<(), String> {
+        let _mutation = self.mutation_lock()?;
         if !self.path(id, ".json")?.exists() {
             return Err(format!("no recording {id}"));
         }
@@ -337,6 +454,7 @@ impl RecordingStore for FileRecordingStore {
         public: &[u8; 32],
         bookmarks: &[Bookmark],
     ) -> Result<(), String> {
+        let _mutation = self.mutation_lock()?;
         if !self.path(id, ".json")?.exists() {
             return Err(format!("no recording {id}"));
         }

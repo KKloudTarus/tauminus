@@ -544,6 +544,8 @@ export const commands = {
 	recordingSaveBookmarks: (id: string, bookmarks: BookmarkSpec[]) => typedError<null, CommandError>(__TAURI_INVOKE("recording_save_bookmarks", { id, bookmarks })),
 	/**  Deletes recording `id` and everything that goes with it. */
 	recordingDelete: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("recording_delete", { id })),
+	/**  Deletes recordings in the confirmed scope, including those outside the display list. */
+	recordingsDeleteScope: (scope: RecordingDeleteScope_Deserialize) => typedError<RecordingDeleteResult, CommandError>(__TAURI_INVOKE("recordings_delete_scope", { scope })),
 	/**  The ports attached now, and the speeds offered. */
 	serialPorts: () => typedError<SerialPortsView, CommandError>(__TAURI_INVOKE("serial_ports")),
 	/**
@@ -2802,6 +2804,17 @@ export type ReadyUpdateView = {
 };
 
 export type RecordedSpec = "stored" | "sealed" | "dropped";
+
+export type RecordingDeleteResult = {
+	deleted: number,
+	active: number,
+};
+
+export type RecordingDeleteScope = RecordingDeleteScope_Serialize | RecordingDeleteScope_Deserialize;
+
+export type RecordingDeleteScope_Deserialize = ({ kind: "all" }) & { host?: never; sessions?: never } | ({ kind: "host"; host: string | null }) & { sessions?: never } | ({ kind: "sessions"; sessions: string[] }) & { host?: never };
+
+export type RecordingDeleteScope_Serialize = ({ kind: "all" }) & { host?: never; sessions?: never } | ({ kind: "host"; host: string | null }) & { sessions?: never } | ({ kind: "sessions"; sessions: string[] }) & { host?: never };
 
 /**  A recording, as the list shows it. */
 export type RecordingView = {

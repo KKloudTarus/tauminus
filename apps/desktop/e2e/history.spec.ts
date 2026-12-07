@@ -5,7 +5,7 @@
 // follows the shared fake vault.
 
 import { type Page, expect, test } from "@playwright/test";
-import { dialogs, frame, settings } from "./pages/index.ts";
+import { dialogs, frame, palette, settings } from "./pages/index.ts";
 
 const vault = (page: Page) => dialogs(page).vault;
 const history = (page: Page) => dialogs(page).named("Host tools");
@@ -177,6 +177,48 @@ test("deletion names every scope and removes only the confirmed tab", async ({ p
   await page.keyboard.press("Escape");
   const dialog = await openHistoryWith(page, "keep-other-tab");
   await expect(dialog.getByRole("list", { name: "Commands" })).not.toContainText("remove-this-tab");
+});
+
+test("confirmed tab deletion removes its recording and preserves a recording in another tab", async ({
+  page,
+}) => {
+  await createVault(page);
+  const recordFromTab = async (marker: string) => {
+    const tab = frame(page).tabs.and(page.locator('[aria-selected="true"]'));
+    const toggle = async (action: string) => {
+      await tab.click({ button: "right" });
+      await page
+        .getByRole("menu", { name: /^Actions for / })
+        .getByRole("menuitem", { name: action })
+        .click();
+    };
+    await toggle("Start recording");
+    await expect(tab).toHaveAccessibleDescription(/Recording/);
+    await frame(page).focusedPane.click();
+    await run(page, marker);
+    await toggle("Stop recording");
+    await expect(tab).not.toHaveAccessibleDescription(/Recording/);
+  };
+  await recordFromTab("echo save-sibling-recording");
+  await page.keyboard.press("Control+Shift+T");
+  await expect(frame(page).tabs).toHaveCount(2);
+  await recordFromTab("echo delete-tab-recording");
+  const form = settings(page);
+  await form.openWithShortcut();
+  await form.group("History & recordings");
+  const panel = form.dialog.getByRole("region", { name: "History storage" });
+  await panel.getByRole("button", { name: "Delete history and recordings" }).click();
+  await panel.getByRole("button", { name: /Delete for This tab/ }).click();
+  await expect(panel.getByRole("status")).toContainText("1 recording.");
+  await page.keyboard.press("Escape");
+  await palette(page).run("Recordings: play back recorded sessions");
+  const logs = page.getByRole("tabpanel", { name: "Session logs" });
+  await expect(logs.getByRole("button", { name: /^Export / })).toHaveCount(1);
+  await logs.getByRole("button", { name: /^Play / }).click();
+  await logs.getByLabel("Search log").fill("save-sibling-recording");
+  await expect(logs.getByRole("list", { name: "Search results" })).toContainText(
+    "save-sibling-recording",
+  );
 });
 
 test("switching command history off preserves earlier entries", async ({ page }) => {
