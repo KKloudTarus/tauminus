@@ -144,7 +144,8 @@ export function HostForm({
   const [user, setUser] = useState(base.user);
   const [portText, setPortText] = useState(base.port);
   const [group, setGroup] = useState(base.group);
-  const [groupEditor, setGroupEditor] = useState<"new" | "edit">();
+  // The group form, bound to the group it opened on; null makes a new one.
+  const [groupEditor, setGroupEditor] = useState<{ readonly id: string | null }>();
   const groupRun = useEditorRun();
   const inherited = inheritedConnection(view.groups, group, identities);
   const [tags, setTags] = useState(base.tags);
@@ -211,13 +212,30 @@ export function HostForm({
 
   /**
    * The draft merged onto `now`, the host as saved now, field by field and
-   * entry by entry (`merged`). A chosen group that is gone falls back to
-   * "No group".
+   * entry by entry (`merged`), the group like any other field. A group the
+   * draft chose that is gone since falls back to the host's saved group.
    */
   const onto = (now: HostFields): HostFields => {
     const next = merged(base, current, now);
-    const kept = store.getSnapshot().view.groups.some((item) => item.id === next.group);
-    return kept ? next : { ...next, group: "" };
+    return { ...next, group: savedGroupFor(next.group, now.group) };
+  };
+
+  /**
+   * `chosen` if it is still a group, else `saved`, the group the backend
+   * holds the host in, if that is one, else "No group". Never derived from
+   * a group that went away: a deleted group's hosts move to its parent on
+   * the backend, and the reply says which. O(G).
+   */
+  const savedGroupFor = (chosen: string, saved: string): string => {
+    const { groups } = store.getSnapshot().view;
+    if (chosen === "" || groups.some((item) => item.id === chosen)) return chosen;
+    return groups.some((item) => item.id === saved) ? saved : "";
+  };
+
+  /** The group the backend holds this host in now, "" for none. */
+  const storedGroup = (): string => {
+    const latest = store.getSnapshot().view.hosts.find((item) => item.id === host.id) ?? host;
+    return hostFields(latest).group;
   };
 
   // The host saved again while the form is open, by a group delete inside
@@ -233,14 +251,24 @@ export function HostForm({
     }
   }
 
-  /** Back from the group form, with the group it saved if any. */
+  /**
+   * Back from the group form, with the group it saved if any. A draft
+   * group that is gone takes the group the backend moved the host to.
+   */
   const backFromGroup = (savedGroup?: string) => {
     groupRun.next();
     setGroupEditor(undefined);
     setGroupDirty(false);
     if (savedGroup !== undefined) setGroup(savedGroup);
-    else if (!store.getSnapshot().view.groups.some((item) => item.id === group)) setGroup("");
+    else setGroup(savedGroupFor(group, storedGroup()));
   };
+
+  // The group the form edits went away, deleted here or elsewhere, or gone
+  // in a list read after a failed write: the form closes, never moving on
+  // to another group with its state, a delete's confirmation included.
+  const editedGroup =
+    groupEditor?.id == null ? undefined : view.groups.find((item) => item.id === groupEditor.id);
+  if (groupEditor && groupEditor.id !== null && !editedGroup) backFromGroup();
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -336,7 +364,8 @@ export function HostForm({
     return (
       <GroupForm
         store={store}
-        group={groupEditor === "edit" ? view.groups.find((item) => item.id === group) : undefined}
+        key={groupEditor.id ?? ""}
+        group={editedGroup}
         identities={identities}
         highlightSets={highlightSets}
         titleId={titleId}
@@ -345,6 +374,11 @@ export function HostForm({
         onDone={(savedGroup) => {
           // A save or delete that resolves after its group form closed leaves this draft be.
           if (groupRun.current(started)) backFromGroup(savedGroup);
+        }}
+        // A delete that failed after the form closed, as one whose group a
+        // list read after the failure no longer holds, says so here.
+        onDeleteFailed={(message) => {
+          if (!groupRun.current(started)) setError(message);
         }}
       />
     );
@@ -362,6 +396,7 @@ export function HostForm({
         void submit(event);
       }}
       onCancel={onCancel ?? onDone}
+      target={host.id}
       onDelete={() => store.deleteHost(host.id).then(onDone)}
     >
       <Field label="Name" {...check.error("label")}>
@@ -465,11 +500,11 @@ export function HostForm({
         </select>
       </Field>
       <div className="flex gap-2">
-        <button type="button" className="btn" onClick={() => setGroupEditor("new")}>
+        <button type="button" className="btn" onClick={() => setGroupEditor({ id: null })}>
           New group
         </button>
         {group && (
-          <button type="button" className="btn" onClick={() => setGroupEditor("edit")}>
+          <button type="button" className="btn" onClick={() => setGroupEditor({ id: group })}>
             Edit group
           </button>
         )}
@@ -633,6 +668,7 @@ export function GroupForm({
   onDone,
   onCancel,
   onDirtyChange,
+  onDeleteFailed,
 }: {
   store: HostsStore;
   group: GroupView | undefined;
@@ -644,6 +680,8 @@ export function GroupForm({
   /** Leaves without saving; `onDone` when absent. */
   onCancel?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  /** A delete failed, with its message; the form shows it too while open. */
+  onDeleteFailed?: (message: string) => void;
 }) {
   const [identity, setIdentity] = useState(group?.settings.identity ?? "");
   const [triggers, setTriggers] = useState<readonly string[]>(() => group?.settings.triggers ?? []);
@@ -719,7 +757,19 @@ export function GroupForm({
         void submit(event);
       }}
       onCancel={onCancel ?? (() => onDone())}
-      onDelete={group ? () => store.deleteGroup(group.id).then(() => onDone()) : undefined}
+      target={group?.id}
+      onDelete={
+        group
+          ? () =>
+              store.deleteGroup(group.id).then(
+                () => onDone(),
+                (failure: unknown) => {
+                  onDeleteFailed?.(messageOf(failure));
+                  throw failure;
+                },
+              )
+          : undefined
+      }
       deleteNote="Its hosts and groups move up a level and keep their settings."
     >
       <Field label="Name" {...check.error("label")}>
@@ -1153,6 +1203,7 @@ function Form({
   onSubmit,
   onCancel,
   onDelete,
+  target,
   deleteNote,
   children,
 }: {
@@ -1170,13 +1221,22 @@ function Form({
   onSubmit: (event: FormEvent) => void;
   onCancel: () => void;
   onDelete: (() => Promise<void>) | undefined;
+  /** What Delete removes; a confirmation holds only for the target it was given on. */
+  target?: string | undefined;
   deleteNote?: string;
   children: ReactNode;
 }) {
   // Deleting takes a second click, so a slip of the mouse loses nothing.
-  const [confirming, setConfirming] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | undefined>();
-  const shown = deleteError ?? error;
+  // Both the confirmation and a delete's error name their target: another
+  // target starts again from Delete.
+  const [confirming, setConfirming] = useState<{ readonly target: string | undefined }>();
+  const [deleteError, setDeleteError] = useState<{
+    readonly target: string | undefined;
+    readonly message: string;
+  }>();
+  const armed = confirming !== undefined && confirming.target === target;
+  const shown =
+    (deleteError && deleteError.target === target ? deleteError.message : undefined) ?? error;
   const formRef = useRef<HTMLFormElement>(null);
   const blockedId = useId();
   useEffect(() => {
@@ -1205,16 +1265,19 @@ function Form({
           <button
             type="button"
             onClick={() => {
-              if (!confirming) {
-                setConfirming(true);
+              if (!armed) {
+                setConfirming({ target });
                 return;
               }
-              onDelete().catch((failure: unknown) => setDeleteError(messageOf(failure)));
+              const deleting = target;
+              onDelete().catch((failure: unknown) =>
+                setDeleteError({ target: deleting, message: messageOf(failure) }),
+              );
             }}
             title={deleteNote}
             className="btn btn-danger"
           >
-            {confirming ? "Confirm delete" : "Delete"}
+            {armed ? "Confirm delete" : "Delete"}
           </button>
         )}
         <span className="flex-1" />

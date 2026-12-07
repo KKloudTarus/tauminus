@@ -24,6 +24,7 @@ import type {
 } from "@/ipc/index.ts";
 
 import { GROUP_CHANGING } from "./HostEditForm.tsx";
+import { inheritedConnection } from "./host-edit.ts";
 import { HostToolsDialog } from "./HostToolsDialog.tsx";
 
 const shells: AppShell[] = [];
@@ -178,6 +179,17 @@ const groupEnv = Array.from({ length: 30 }, (_, i) => ({ name: `V${i}`, value: "
 /** The summary of the `<details>` section an element sits in. */
 function sectionOf(element: Element): string | null | undefined {
   return element.closest("details")?.querySelector("summary")?.textContent;
+}
+
+/** A host `db` in group `db` whose parent `ops` supplies its user. */
+async function nested() {
+  const base = fakeHosts();
+  await base.saveGroup({ name: "ops", settings: { user: "deploy" } });
+  const parent = (await base.list()).groups[0]!.id;
+  await base.saveGroup({ name: "db", parent, settings: {} });
+  const child = (await base.list()).groups.find((g) => g.name === "db")!.id;
+  await base.saveHost({ label: "db", address: "db.lan", group: child });
+  return { base, parent, child };
 }
 
 describe("Host tools edit form", () => {
@@ -940,6 +952,80 @@ describe("Host tools edit form", () => {
       }
     },
   );
+
+  it("keeps the parent a deleted child group moved the host to, and its user", async () => {
+    const { base, parent } = await nested();
+    const { screen, hosts, left } = await open(base, { host: "db" });
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    const group = screen.getByRole("combobox", { name: "Group" });
+    await expect.element(group).toHaveValue(parent);
+    await screen.getByRole("textbox", { name: "Notes" }).fill("rack 4");
+    await screen.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(left).toBe(true);
+    const saved = hosts()[0]!;
+    expect(saved.group).toBe(parent);
+    expect(saved.notes).toBe("rack 4");
+    // The host sets no user of its own: it still signs in as deploy.
+    expect(saved.settings.user ?? null).toBeNull();
+    expect(inheritedConnection((await base.list()).groups, saved.group!, []).user).toBe(
+      "Inherited from ops: deploy",
+    );
+  });
+
+  it("closes the group form when a failed nested delete's list drops the group, and never deletes the parent", async () => {
+    const { base, parent, child } = await nested();
+    const deletes: string[] = [];
+    const client: HostsClient = {
+      ...base,
+      // The rename lands, the directory flush fails; the list read after it
+      // holds the host in the parent.
+      async deleteGroup(id) {
+        deletes.push(id);
+        await base.deleteGroup(id);
+        throw new Error("the host list was saved, but the folder could not be flushed");
+      },
+    };
+    const { screen, groups } = await open(client, { host: "db" });
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await expect.element(screen.getByRole("heading", { name: "Edit group db" })).toBeVisible();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    // Back on the host, the failure said there, the group on the parent.
+    await expect.element(screen.getByRole("heading", { name: "Edit db" })).toBeVisible();
+    await expect.element(screen.getByText(/the folder could not be flushed/u)).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Edit group ops" }).elements()).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Confirm delete" }).elements()).toHaveLength(0);
+    await expect.element(screen.getByRole("combobox", { name: "Group" })).toHaveValue(parent);
+    expect(groups().map((g) => g.id)).toEqual([parent]);
+    // The parent's form starts again from Delete: one click deletes nothing.
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await expect.element(screen.getByRole("heading", { name: "Edit group ops" })).toBeVisible();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    expect(deletes).toEqual([child]);
+    await expect.element(screen.getByRole("button", { name: "Confirm delete" })).toBeVisible();
+  });
+
+  it("says a group delete failed after the list read after it closed the group form", async () => {
+    const { base, child } = await nested();
+    const deletes: string[] = [];
+    const client: HostsClient = {
+      ...base,
+      async deleteGroup(id) {
+        deletes.push(id);
+        await base.deleteGroup(id);
+        throw new Error("the host list was saved, but the folder could not be flushed");
+      },
+    };
+    const { screen, left } = await open(client, { group: "db" });
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.poll(left).toBe(true);
+    await expect.element(screen.getByText(/the folder could not be flushed/u)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Confirm delete" }).elements()).toHaveLength(0);
+    expect(deletes).toEqual([child]);
+  });
 
   it("waits for a committed group delete's reply before it saves the host", async () => {
     const base = fakeHosts();

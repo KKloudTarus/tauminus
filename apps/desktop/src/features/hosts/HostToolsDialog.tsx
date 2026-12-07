@@ -451,6 +451,9 @@ export function HostToolsDialog({
           onDone={finishRun(editor.run)}
           onDirtyChange={setDirty}
           onCancel={() => leave.current?.(finishEditing)}
+          // A list read after a failed delete can drop the group and close
+          // the form; the failure then shows on the page it returns to.
+          onDeleteFailed={setMessage}
         />
       ) : editing === "edit" && host ? (
         <HostForm
