@@ -194,21 +194,31 @@ mod tests {
     async fn linux_scan_keeps_the_interface_of_a_link_local_socket() {
         use std::net::{Ipv6Addr, SocketAddrV6, TcpListener};
         let interfaces = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
-        let Some((ip, index)) = interfaces.lines().find_map(|line| {
+        let Some((ip, index, name)) = interfaces.lines().find_map(|line| {
             let mut fields = line.split_ascii_whitespace();
             let ip = Ipv6Addr::from(u128::from_str_radix(fields.next()?, 16).ok()?);
             let index = u32::from_str_radix(fields.next()?, 16).ok()?;
-            ip.is_unicast_link_local().then_some((ip, index))
+            let name = fields.last()?;
+            ip.is_unicast_link_local().then_some((ip, index, name))
         }) else {
             return;
         };
         let socket = TcpListener::bind(SocketAddrV6::new(ip, 0, 0, index)).unwrap();
         let port = socket.local_addr().unwrap().port();
+        let expected = if name.bytes().all(|byte| byte.is_ascii_digit())
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        {
+            ip.to_string()
+        } else {
+            format!("{ip}%{name}")
+        };
         assert!(
             scan_local()
                 .await
                 .iter()
-                .any(|row| row.port == port && row.address == format!("{ip}%{index}"))
+                .any(|row| row.port == port && row.address == expected)
         );
     }
 

@@ -175,7 +175,13 @@ async fn local_forward_reaches_a_scoped_ipv6_listener() {
         let mut fields = line.split_ascii_whitespace();
         let ip = Ipv6Addr::from(u128::from_str_radix(fields.next()?, 16).ok()?);
         let index = u32::from_str_radix(fields.next()?, 16).ok()?;
-        ip.is_unicast_link_local().then_some((ip, index))
+        let name = fields.last()?;
+        (ip.is_unicast_link_local()
+            && !name.bytes().all(|b| b.is_ascii_digit())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
+        .then_some((ip, index))
     }) else {
         return;
     };
@@ -185,7 +191,21 @@ async fn local_forward_reaches_a_scoped_ipv6_listener() {
             .await
             .unwrap(),
     );
-    let host = tauminus_domain::ForwardHost::parse(&format!("{ip}%{index}")).unwrap();
+    let scan = tauminus_app::listeners::request(tauminus_domain::OsFamily::Posix);
+    let output = std::process::Command::new(&scan.argv[0])
+        .args(&scan.argv[1..])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let fields = String::from_utf8(output.stdout).unwrap();
+    let prefix = format!("n{ip}%");
+    let suffix = format!(":{echo}");
+    let address = fields
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .find_map(|line| line.strip_prefix('n')?.strip_suffix(&suffix))
+        .expect("scanner identifies the bound interface");
+    let host = tauminus_domain::ForwardHost::parse(address).unwrap();
     let forward = Forward::Local {
         bind: loopback(0),
         to: Destination::from_host(host, echo).unwrap(),

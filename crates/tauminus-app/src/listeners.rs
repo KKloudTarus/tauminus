@@ -68,7 +68,15 @@ def listener_scopes():
                 if owner == uid and index and str(inode) in sockets:
                     ip, port = sockets[str(inode)]
                     if msg[8:24] == ip.packed and int.from_bytes(msg[4:6], 'big') == port:
-                        scopes[str(inode)] = str(index)
+                        try:
+                            name = socket.if_indextoname(index)
+                        except OSError:
+                            continue
+                        # SSH resolves this text on the host. A decimal zone can
+                        # mean a different interface on name-first resolvers.
+                        if (name.isascii() and not name.isdecimal() and
+                                all(c.isalnum() or c in '_.-' for c in name)):
+                            scopes[str(inode)] = name
 try:
     scopes = listener_scopes() if any(ip.version == 6 and ip.is_link_local for ip, _ in sockets.values()) else {}
 except OSError:
@@ -135,4 +143,21 @@ pub fn request(family: OsFamily) -> ExecRequest {
     request.max_output = 1024 * 1024;
     request.live_only = true;
     request
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires unshare, network namespace permissions, iproute2 and Python 3"]
+fn scanned_zone_routes_to_the_bound_interface_when_another_has_a_numeric_name() {
+    let status = std::process::Command::new("unshare")
+        .args([
+            "--net",
+            "python3",
+            "-c",
+            include_str!("listeners_scope_test.py"),
+            POSIX,
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
