@@ -110,9 +110,9 @@ async function setup(options: SetupOptions = {}) {
   return { app, agents, inventory, host, projects };
 }
 
-async function show(app: AppShell) {
+async function show(app: AppShell, width = 1400) {
   return render(
-    <div style={{ width: 1400, height: 700 }}>
+    <div style={{ width, height: 700 }}>
       <Root shell={app} />
     </div>,
   );
@@ -353,6 +353,8 @@ describe("Needs input", () => {
     const terminal = app.workspace.terminal(terminalTab.focused)!;
     await allRunning(app, 1);
     app.showTab(running.id);
+    app.setSidebarForm("rail");
+    await expect.element(page.getByRole("tree")).not.toBeInTheDocument();
     await trigger.click();
     terminal.type("echo done\r");
     const marked = dialog.getByRole("region", { name: "Tab activity" });
@@ -363,6 +365,9 @@ describe("Needs input", () => {
     await marked.getByRole("button", { name: /Build log.*Error/ }).click();
     expect(app.workspace.activeTab?.id).toBe(terminalTab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
+    await expect
+      .poll(() => document.querySelector(`[role="treeitem"][data-key="t:${terminalTab.id}"]`))
+      .toBeVisible();
     const reconnect = vi.spyOn(links, "reconnect");
     links.emit(reconnectingLink(1, null));
     app.setSidebarForm("rail");
@@ -527,53 +532,61 @@ describe("Needs input", () => {
     expect(paneOfWindow(app, 0)).toBeDefined();
   });
 
-  it("Enter attaches the selected agent, focuses its pane and reveals the host, project and tab", async () => {
-    const links = new DrivenLinks();
-    const { app, agents, host, projects } = await setup({ links });
-    projects.setFolder({ host: host.id, path: "/srv/ops" });
-    const { added } = await app.projects.add({ host: host.id, path: "/srv/ops", name: "Ops" });
-    links.emit(connectedLink());
-    const key = {
-      hostId: host.id,
-      instance: fakeRuntimeControls.instance(host.id),
-      runtimeId: "$7",
-    };
-    fakeRuntimeControls.setSessions(host.id, [
-      {
-        id: key.runtimeId,
-        name: "work",
-        witness: 30,
-        windows: [
-          { index: 0, name: "shell", panes: 1 },
-          { index: 1, name: "agent", panes: 1, pane: AGENT_PANE },
-        ],
-      },
-    ]);
-    await app.inventory!.scan(host.id);
-    await app.inventory!.setMapping(host.id, key, added.id);
-    agents.restore(key, "codex", AGENT_PANE);
-    agents.report(key, { activity: "needsInput", inputKind: "permission" });
-    await show(app);
-    app.tree.collapseAll();
-    const revealed: string[] = [];
-    const off = app.tree.onReveal((id) => revealed.push(id));
-    await page.getByRole("button", { name: "1 need input", exact: true }).click();
-    const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
-    const row = dialog.getByRole("button", { name: /Codex.*Ops on dev/ });
-    await expect.element(row).toBeVisible();
-    expect(document.activeElement).toBe(row.element());
-    await userEvent.keyboard("{Enter}");
-    await expect.element(dialog).not.toBeInTheDocument();
-    await allRunning(app, 2);
-    await waitFor(() => expect(app.workspace.activeTab?.focused).toBe(paneOfWindow(app, 1)));
-    const tab = app.workspace.activeTab!;
-    expect(tab.project).toBe(added.id);
-    expect(app.tabPlace(tab).host).toBe(host.id);
-    expect(app.tree.isOpen(hostKey(host.id))).toBe(true);
-    expect(app.tree.isOpen(projectKey(added.id))).toBe(true);
-    expect(revealed).toEqual([tab.id]);
-    off();
-  });
+  it.each(["tree", "rail", "closed sheet"] as const)(
+    "Enter attaches the selected agent and reveals its tab from the %s",
+    async (from) => {
+      const links = new DrivenLinks();
+      const { app, agents, host, projects } = await setup({ links });
+      projects.setFolder({ host: host.id, path: "/srv/ops" });
+      const { added } = await app.projects.add({ host: host.id, path: "/srv/ops", name: "Ops" });
+      links.emit(connectedLink());
+      const key = {
+        hostId: host.id,
+        instance: fakeRuntimeControls.instance(host.id),
+        runtimeId: "$7",
+      };
+      fakeRuntimeControls.setSessions(host.id, [
+        {
+          id: key.runtimeId,
+          name: "work",
+          witness: 30,
+          windows: [
+            { index: 0, name: "shell", panes: 1 },
+            { index: 1, name: "agent", panes: 1, pane: AGENT_PANE },
+          ],
+        },
+      ]);
+      await app.inventory!.scan(host.id);
+      await app.inventory!.setMapping(host.id, key, added.id);
+      agents.restore(key, "codex", AGENT_PANE);
+      agents.report(key, { activity: "needsInput", inputKind: "permission" });
+      app.setSidebarForm(from === "rail" ? "rail" : "tree");
+      await show(app, from === "closed sheet" ? 540 : 1400);
+      await expect.poll(() => page.getByRole("tree").elements().length > 0).toBe(from === "tree");
+      app.tree.collapseAll();
+      const revealed: string[] = [];
+      const off = app.tree.onReveal((id) => revealed.push(id));
+      await page.getByRole("button", { name: "1 need input", exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
+      const row = dialog.getByRole("button", { name: /Codex.*Ops on dev/ });
+      await expect.element(row).toBeVisible();
+      expect(document.activeElement).toBe(row.element());
+      await userEvent.keyboard("{Enter}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      await allRunning(app, 2);
+      await waitFor(() => expect(app.workspace.activeTab?.focused).toBe(paneOfWindow(app, 1)));
+      const tab = app.workspace.activeTab!;
+      expect(tab.project).toBe(added.id);
+      expect(app.tabPlace(tab).host).toBe(host.id);
+      expect(app.tree.isOpen(hostKey(host.id))).toBe(true);
+      expect(app.tree.isOpen(projectKey(added.id))).toBe(true);
+      expect(revealed).toEqual([tab.id]);
+      await expect
+        .poll(() => document.querySelector(`[role="treeitem"][data-key="t:${tab.id}"]`))
+        .toBeVisible();
+      off();
+    },
+  );
 });
 
 describe("opening an Agents row", () => {
