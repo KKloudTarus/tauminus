@@ -378,7 +378,7 @@ enum Pending {
     },
     /// A reply to guarded keys: empty when they were sent, the refusal when
     /// the pane was not in the window.
-    Keys(PaneId, u64, WindowId),
+    Keys(PaneId, u64, WindowId, Option<crate::ports::InputDelivery>),
     /// The panes of a window listed to tell a split from a replaced pane. The
     /// listing of windows that raised the question comes with it; a layout
     /// change raises it with none.
@@ -1971,9 +1971,8 @@ impl Reader {
         delivery: Option<&crate::ports::InputDelivery>,
     ) {
         let encoded = command.encode();
-        if let Some(delivery) = delivery {
-            delivery.expect_writes(encoded.len());
-        }
+        // Writing a control line and tmux accepting its keys are separate.
+        let receipt = delivery.filter(|d| d.expect_writes(2 * encoded.len()));
         // Guarded keys: each line has the reply of the check, then the
         // reply of the keys or of the refusal.
         let guarded = match &command {
@@ -2000,7 +1999,10 @@ impl Reader {
                     delivery,
                 );
                 if self.broken.is_none() {
-                    self.pending_for(Pending::Keys(pane, generation, window), delivery);
+                    self.pending_for(
+                        Pending::Keys(pane, generation, window, receipt.cloned()),
+                        delivery,
+                    );
                 }
                 continue;
             }
@@ -2127,7 +2129,7 @@ impl Reader {
                         | Pending::Keys(..)
                         | Pending::Cursor(..)
                         | Pending::Screen(..)),
-                    ) => self.reply_to_pane(&control, &pending, ok, &lines),
+                    ) => self.reply_to_pane(&control, pending, ok, &lines),
                     Some(Pending::Ack(pane, generation)) => {
                         if !control.is_current(pane, generation) {
                             control.log_stale(format!(
@@ -2267,24 +2269,7 @@ impl Reader {
 
     /// What a reply to a command on a pane does: its cursor and screen, and
     /// the checks that guard them.
-    fn reply_to_pane(&mut self, control: &Control, pending: &Pending, ok: bool, lines: &[String]) {
-        let pending = match pending {
-            Pending::Guard {
-                pane,
-                generation,
-                window,
-                branches,
-            } => Pending::Guard {
-                pane: *pane,
-                generation: *generation,
-                window: *window,
-                branches: *branches,
-            },
-            Pending::Keys(a, b, c) => Pending::Keys(*a, *b, *c),
-            Pending::Cursor(a, b) => Pending::Cursor(*a, *b),
-            Pending::Screen(a, b) => Pending::Screen(*a, *b),
-            _ => return,
-        };
+    fn reply_to_pane(&mut self, control: &Control, pending: Pending, ok: bool, lines: &[String]) {
         match pending {
             Pending::Guard {
                 pane,
@@ -2300,13 +2285,18 @@ impl Reader {
                     self.refuse(control, pane, generation, window);
                 }
             }
-            Pending::Keys(pane, generation, window) => {
+            Pending::Keys(pane, generation, window, delivery) => {
                 if !ok
                     || lines
                         .first()
                         .is_some_and(|l| GuardRefusal::parse(l).is_some())
                 {
+                    if let Some(delivery) = delivery {
+                        delivery.failed_tail();
+                    }
                     self.refuse(control, pane, generation, window);
+                } else if let Some(delivery) = delivery {
+                    delivery.finished();
                 }
             }
             Pending::Cursor(pane, generation) => {
@@ -2465,7 +2455,9 @@ fn redraw(rows: &[String], cursor: Option<PaneCursor>) -> Vec<u8> {
     // The modes as tmux has them, whatever output was dropped: first all
     // off (normal screen, whole-screen scrolling, no mouse, normal keys),
     // then those the pane's program asked for.
-    let mut out = b"\x1b[?1049l\x1b[r\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l".to_vec();
+    let mut out =
+        b"\x1b[?1049l\x1b[r\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l"
+            .to_vec();
     if let Some(c) = cursor {
         for (on, set) in [
             (c.alternate, &b"\x1b[?1049h"[..]),
@@ -2474,6 +2466,7 @@ fn redraw(rows: &[String], cursor: Option<PaneCursor>) -> Vec<u8> {
             (c.mouse_button, b"\x1b[?1002h"),
             (c.mouse_any, b"\x1b[?1003h"),
             (c.mouse_sgr, b"\x1b[?1006h"),
+            (c.bracket_paste, b"\x1b[?2004h"),
         ] {
             if on {
                 out.extend_from_slice(set);

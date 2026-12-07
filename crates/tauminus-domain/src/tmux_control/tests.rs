@@ -247,9 +247,16 @@ fn window_and_cursor_lines_are_read() {
             mouse_button: false,
             mouse_standard: false,
             mouse_sgr: false,
+            bracket_paste: false,
         })
     );
     let vim = PaneCursor::parse("0 5 1 1 0 1 0 1").unwrap();
+    assert!(!vim.bracket_paste);
+    assert!(
+        PaneCursor::parse("0 5 1 1 0 1 0 1 1")
+            .unwrap()
+            .bracket_paste
+    );
     assert!(vim.keypad && vim.mouse_button && vim.mouse_sgr && !vim.mouse_any);
 }
 

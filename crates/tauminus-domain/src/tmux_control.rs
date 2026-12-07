@@ -501,11 +501,13 @@ pub struct PaneCursor {
     pub mouse_button: bool,
     pub mouse_standard: bool,
     pub mouse_sgr: bool,
+    /// DECSET 2004. Older tmux versions omit the format.
+    pub bracket_paste: bool,
 }
 
 /// The formats [`PaneCursor::parse`] reads, in its order.
 const CURSOR_FORMAT: &str = "#{cursor_x} #{cursor_y} #{alternate_on} #{keypad_cursor_flag} \
-    #{mouse_any_flag} #{mouse_button_flag} #{mouse_standard_flag} #{mouse_sgr_flag}";
+    #{mouse_any_flag} #{mouse_button_flag} #{mouse_standard_flag} #{mouse_sgr_flag} #{bracket_paste_flag}";
 
 impl PaneCursor {
     /// [`Command::Cursor`]'s reply line. Modes after the first three may be
@@ -525,6 +527,7 @@ impl PaneCursor {
             mouse_button: flag(),
             mouse_standard: flag(),
             mouse_sgr: flag(),
+            bracket_paste: flag(),
         })
     }
 }

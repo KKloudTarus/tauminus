@@ -114,6 +114,7 @@ pub(super) struct State {
     pub(super) windows: Vec<String>,
     pub(super) screens: HashMap<u32, Vec<String>>,
     pub(super) keys: HashMap<u32, Vec<u8>>,
+    bracket_paste: bool,
     /// Hold a managed write at the transport, after all control queues.
     hold_write: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     pub(super) commands: Vec<String>,
@@ -213,7 +214,7 @@ impl FakeTmux {
                     let _ = release.await;
                 }
             }
-            let Some((input, _delivery)) = input.at_writer() else {
+            let Some((input, delivery)) = input.at_writer() else {
                 continue;
             };
             let text = match input {
@@ -224,6 +225,9 @@ impl FakeTmux {
                 }
                 _ => continue,
             };
+            if let Some(delivery) = delivery {
+                delivery.finished();
+            }
             // `a ; b` is two commands, each with its reply.
             for line in text.lines().flat_map(|l| self.expand(l)) {
                 let line = line.as_str();
@@ -365,7 +369,12 @@ impl FakeTmux {
             return (vec![reply], true, String::new());
         }
         if line.starts_with("display-message -p -t %") {
-            return (vec!["3 1 0".into()], true, String::new());
+            let cursor = if state.bracket_paste && line.contains("#{bracket_paste_flag}") {
+                "3 1 0 0 0 0 0 0 1"
+            } else {
+                "3 1 0"
+            };
+            return (vec![cursor.into()], true, String::new());
         }
         if line.starts_with("send-keys -H -t %") {
             let target = pane(line);
@@ -4118,7 +4127,31 @@ async fn a_swap_before_the_layout_update_refuses_the_capture_and_the_keys_and_th
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keys_typed_after_a_swap_and_before_the_layout_update_are_refused() {
+    async fn send(world: &World, id: SessionId, text: String) -> bool {
+        let permit = world.sessions.try_reserve_input(id).unwrap().unwrap();
+        let (reply, result) = oneshot::channel();
+        assert!(
+            world
+                .sessions
+                .admit_text(
+                    id,
+                    permit,
+                    text,
+                    false,
+                    (
+                        Box::new(|start| matches!(start(), std::task::Poll::Ready(true))),
+                        Box::new(|_| {})
+                    ),
+                    Some(Box::new(move |ok| {
+                        let _ = reply.send(ok);
+                    }))
+                )
+                .unwrap()
+        );
+        result.await.unwrap()
+    }
     let world = two_windows();
+    world.tmux.state().bracket_paste = true;
     let opened = world.open().await.unwrap();
     let sink = Sink::default();
     let id = world
@@ -4133,9 +4166,14 @@ async fn keys_typed_after_a_swap_and_before_the_layout_update_are_refused() {
         .await
         .unwrap();
     until("the screen", || sink.text().contains("screen of 1")).await;
+    assert!(sink.text().contains("\x1b[?2004h"));
+    // Every guarded send-keys reply must succeed, including a multi-line encoding.
+    assert!(send(&world, id, "x".repeat(2048)).await);
+    world.tmux.state().keys.clear();
+    world.tmux.state().executed.clear();
     // Confirmed and live. Then the swap, with its layout notification held.
     swap_host_panes(&world, 1, 2);
-    world.sessions.write(id, "secret\r".into()).await.unwrap();
+    assert!(!send(&world, id, "undelivered".into()).await);
     until("the refusal ends the session", || {
         !lock(&sink.exits).is_empty()
     })

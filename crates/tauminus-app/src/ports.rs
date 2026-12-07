@@ -382,8 +382,9 @@ impl InputDelivery {
         }
     }
 
-    /// Set the number of native writes before tmux queues any of them.
-    pub(crate) fn expect_writes(&self, count: usize) {
+    /// Count the native writes and tmux replies of an explicit send.
+    /// Automatic input only waits for the first transport handoff.
+    pub(crate) fn expect_writes(&self, count: usize) -> bool {
         if let Some((remaining, _)) = self
             .0
             .completion
@@ -392,7 +393,9 @@ impl InputDelivery {
             .as_mut()
         {
             *remaining = count;
+            return true;
         }
+        false
     }
 
     /// Refuse a write that would have to wait for a queue or a transport.
