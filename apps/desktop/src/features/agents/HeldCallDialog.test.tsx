@@ -5,6 +5,7 @@ import "@/app/styles.css";
 import { afterEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
+import { Root } from "@/app/Root.tsx";
 import { AppShell } from "@/app/shell.ts";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
@@ -20,7 +21,7 @@ import { AgentsRegion } from "./AgentsRegion.tsx";
 let app: AppShell;
 afterEach(() => app?.dispose());
 
-async function setup(prod: boolean) {
+async function setup(prod: boolean, rail = false) {
   const hosts = fakeHosts();
   const saved = await hosts.saveHost({ label: "demo-box", address: "demo.test", tags: [] });
   const host = saved.hosts.find((h) => h.label === "demo-box")!;
@@ -64,12 +65,19 @@ async function setup(prod: boolean) {
   agents.report(key, { agent: "demo-agent" });
   const hold = (command: string) =>
     guard.hold(host.id, { agent: "demo-agent", cwd: "/srv/demo", command });
-  const alerts = vi.spyOn(app.hosts, "notify");
+  const alerts = vi.spyOn(app, "toast");
+  if (rail) app.setSidebar({ form: "rail", width: 280 });
   await render(
-    <>
-      <AgentsRegion store={app.agentSessions!} shell={app} />
-      <HeldCallNotice shell={app} />
-    </>,
+    rail ? (
+      <div style={{ width: 1000, height: 700 }}>
+        <Root shell={app} />
+      </div>
+    ) : (
+      <>
+        <AgentsRegion store={app.agentSessions!} shell={app} />
+        <HeldCallNotice shell={app} />
+      </>
+    ),
   );
   return { guard, host, hold, alerts };
 }
@@ -128,8 +136,11 @@ it.each([
   ["policy changed, ask again", "changePolicy"],
   ["guard link lost", "loseLink"],
 ] as const)("closes with %s when the broker withdraws the call", async (reason, method) => {
-  const { guard, host, hold, alerts } = await setup(false);
+  const { guard, host, hold } = await setup(false, true);
   hold("pwd");
+  await expect
+    .element(page.getByText("An agent needs permission to run a tool call.", { exact: true }))
+    .toBeVisible();
   await page.getByRole("button", { name: "1 held tool call" }).click();
   await page
     .getByRole("dialog", { name: "Needs input" })
@@ -139,7 +150,7 @@ it.each([
   await expect.element(dialog()).toBeVisible();
   guard[method](host.id);
   await expect.element(dialog()).not.toBeInTheDocument();
-  expect(alerts).toHaveBeenCalledWith(reason);
+  await expect.element(page.getByText(reason, { exact: true })).toBeVisible();
   expect(guard.answers).toHaveLength(0);
   expect(app.agentSessions?.getSnapshot().needsInput).toBe(0);
 });

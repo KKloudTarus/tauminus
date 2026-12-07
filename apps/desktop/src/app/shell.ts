@@ -575,7 +575,7 @@ export class AppShell {
     this.agentSessions = options.agentSessions ? new AgentsStore(options.agentSessions) : undefined;
     this.heldCalls = new HeldCalls(
       this.guard,
-      (reason) => this.hosts.notify(reason),
+      (reason) => this.toast(reason),
       (call) => {
         const row = this.agentSessions
           ?.backendRows()
@@ -588,7 +588,7 @@ export class AppShell {
           row?.projectId ?? key ?? call.agent,
         ]);
         if (this.#notices.allow(scope, Date.now()) === true)
-          this.hosts.notify("An agent needs permission to run a tool call.");
+          this.toast("An agent needs permission to run a tool call.");
       },
     );
     if (this.agentSessions) {
