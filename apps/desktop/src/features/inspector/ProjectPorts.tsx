@@ -5,6 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
 import { ruleKey } from "@/features/forwards/forwards-store.ts";
+import { missingRemoteScope } from "@/features/forwards/rules.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import type { ProjectTree } from "./inspector-store.ts";
@@ -200,6 +201,7 @@ export function ProjectPorts({
         ) : (
           <ul aria-label="Listening ports">
             {listeners.map((item) => {
+              const needsScope = missingRemoteScope(item.address);
               const linked = rules.some(
                 (r) =>
                   r.kind === "local" &&
@@ -210,10 +212,13 @@ export function ProjectPorts({
                 <li key={endpoint(item.address, item.port)}>
                   {item.process && <strong>{item.process} </strong>}
                   {endpoint(item.address, item.port)}
+                  {needsScope && (
+                    <small>The remote interface for this link-local address is unknown.</small>
+                  )}
                   {canForward && (
                     <Button
                       size="sm"
-                      disabled={pending || linked}
+                      disabled={pending || linked || needsScope}
                       onClick={() => void changes(() => forward(item))}
                     >
                       {linked ? "Added" : "Forward"}

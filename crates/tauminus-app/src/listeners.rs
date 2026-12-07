@@ -10,7 +10,7 @@ use tauminus_domain::OsFamily;
 const POSIX: &str = r#"uid=$(id -u) || exit 1
 if [ "$(uname -s)" = Linux ] && command -v python3 >/dev/null; then
   exec python3 - <<'PYSCAN'
-import ipaddress, os, sys
+import ipaddress, os, socket, struct, sys
 uid = os.geteuid()
 sockets = {}
 for filename in ('tcp', 'tcp6'):
@@ -42,7 +42,40 @@ for pid in os.listdir('/proc') if sockets else ():
                 names[link[8:-1]] = ''.join(c for c in name if c.isprintable())
     except OSError:
         continue
+def listener_scopes():
+    # /proc/net/tcp6 omits the bound interface. inet_diag reports it on the
+    # socket itself, even when two interfaces use the same link-local address.
+    scopes = {}
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 4) as diag:
+        diag.settimeout(2)
+        query = struct.pack('=BBBBI', socket.AF_INET6, socket.IPPROTO_TCP, 0, 0, 1 << 10) + bytes(48)
+        diag.sendto(struct.pack('=IHHII', 16 + len(query), 20, 0x301, 1, 0) + query, (0, 0))
+        while True:
+            data, peer = diag.recvfrom(65536)
+            if peer[0] != 0: continue
+            at = 0
+            while at + 16 <= len(data):
+                length, kind, flags, seq, _ = struct.unpack_from('=IHHII', data, at)
+                if length < 16 or at + length > len(data): return {}
+                msg = data[at + 16:at + length]
+                at += (length + 3) & ~3
+                if seq != 1: continue
+                if flags & 0x10 or kind == 2: return {}
+                if kind == 3: return scopes
+                if kind != 20 or len(msg) < 72: continue
+                index, = struct.unpack_from('=I', msg, 40)
+                owner, inode = struct.unpack_from('=II', msg, 64)
+                if owner == uid and index and str(inode) in sockets:
+                    ip, port = sockets[str(inode)]
+                    if msg[8:24] == ip.packed and int.from_bytes(msg[4:6], 'big') == port:
+                        scopes[str(inode)] = str(index)
+try:
+    scopes = listener_scopes() if any(ip.version == 6 and ip.is_link_local for ip, _ in sockets.values()) else {}
+except OSError:
+    scopes = {}
 for inode, (address, port) in sockets.items():
+    if inode in scopes and address.version == 6 and address.is_link_local:
+        address = str(address) + '%' + scopes[inode]
     print('p0', 'c' + names.get(inode, ''), 'n' + str(address) + ':' + str(port), sep='\n')
 PYSCAN
 fi

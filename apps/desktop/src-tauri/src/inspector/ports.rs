@@ -54,6 +54,15 @@ fn listeners(output: &[u8]) -> Vec<ListeningService> {
                     }
                     _ => socket.ip().to_string(),
                 }
+            } else if address.contains('%') {
+                let raw = address
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(address);
+                let Ok(host) = tauminus_domain::ForwardHost::parse(raw) else {
+                    continue;
+                };
+                host.to_string()
             } else if let Ok(ip) = address.parse::<IpAddr>() {
                 ip.to_string()
             } else {
@@ -178,6 +187,29 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         assert_eq!(own.port, port);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_scan_keeps_the_interface_of_a_link_local_socket() {
+        use std::net::{Ipv6Addr, SocketAddrV6, TcpListener};
+        let interfaces = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+        let Some((ip, index)) = interfaces.lines().find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let ip = Ipv6Addr::from(u128::from_str_radix(fields.next()?, 16).ok()?);
+            let index = u32::from_str_radix(fields.next()?, 16).ok()?;
+            ip.is_unicast_link_local().then_some((ip, index))
+        }) else {
+            return;
+        };
+        let socket = TcpListener::bind(SocketAddrV6::new(ip, 0, 0, index)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        assert!(
+            scan_local()
+                .await
+                .iter()
+                .any(|row| row.port == port && row.address == format!("{ip}%{index}"))
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -695,6 +695,7 @@ it("scans only on request and forwards one suggestion into the selected project'
     .mockResolvedValue([
       { address: "0.0.0.0", port: 3000, process: "web" },
       { address: "127.0.0.1", port: 4100, process: "worker" },
+      { address: "fe80::1", port: 4101, process: "unscoped" },
     ]);
   f.client.scanPorts = scan;
   await f.shell.hosts.saveHost({
@@ -725,6 +726,9 @@ it("scans only on request and forwards one suggestion into the selected project'
   await view.getByRole("button", { name: "Retry" }).click();
   const suggestions = view.getByRole("list", { name: "Listening ports" });
   const first = suggestions.getByRole("listitem").filter({ hasText: "web" });
+  const unscoped = suggestions.getByRole("listitem").filter({ hasText: "unscoped" });
+  await expect.element(unscoped.getByRole("button", { name: "Forward" })).toBeDisabled();
+  await expect.element(unscoped.getByText(/remote interface .* unknown/)).toBeVisible();
   await expect.element(first.getByRole("button", { name: "Forward", exact: true })).toBeVisible();
   expect(f.shell.hosts.getSnapshot().view.hosts[0]?.forwards).toHaveLength(1);
   await first.getByRole("button", { name: "Forward", exact: true }).click();
