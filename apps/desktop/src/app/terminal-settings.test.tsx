@@ -65,8 +65,11 @@ async function start(
   await seed(settings, ids);
   const projects = fakeProjects({
     home: "/home/me",
-    folders: [{ host: null, path: "/home/me" }],
-    hosts: () => [],
+    folders: [
+      { host: null, path: "/home/me" },
+      { host: ids["web"]!, path: "/api" },
+    ],
+    hosts: () => Object.values(ids),
     windowsHosts: [],
   });
   const app = new AppShell({
@@ -455,7 +458,11 @@ describe("Terminal settings in the dialog", () => {
       port: 1080,
       bind: "loopback",
     };
-    await app.hosts.saveHost({ ...hostOf(app, "web"), forwards: [rule] });
+    const { added } = await app.projects.add({ host: web, path: "/api", name: "API service" });
+    await app.hosts.saveHost({
+      ...hostOf(app, "web"),
+      forwards: [{ ...rule, project: added.id }],
+    });
     await app.hosts.saveHost({
       ...hostOf(app, "db"),
       forwards: [{ ...rule, label: "database relay" }],
@@ -464,6 +471,8 @@ describe("Terminal settings in the dialog", () => {
     const tools = page.getByRole("dialog", { name: "Host tools" });
     const webCard = tools.getByRole("listitem", { name: "relay", exact: true });
     const dbCard = tools.getByRole("listitem", { name: "database relay", exact: true });
+    await expect.element(webCard.getByText("Project · API service", { exact: true })).toBeVisible();
+    await expect.element(dbCard.getByText("No project", { exact: true })).toBeVisible();
     links.emit(web, { kind: "connected", runtimes: [], observedMs: null });
     await expect
       .element(webCard.getByText("SSH host web · Connected", { exact: true }))
@@ -483,6 +492,10 @@ describe("Terminal settings in the dialog", () => {
     await form.getByRole("button", { name: "Save", exact: true }).click();
     await expect.poll(() => hostOf(app, "web").forwards[0]?.label).toBe("web edit");
     expect(hostOf(app, "db").forwards[0]?.label).toBe("database relay");
+    await app.projects.remove(added.id);
+    await expect
+      .element(tools.getByRole("listitem", { name: "web edit" }).getByText("Project unavailable"))
+      .toBeVisible();
   });
 
   it.each(["mosh", "ssh"] as const)(
@@ -507,6 +520,9 @@ describe("Terminal settings in the dialog", () => {
         .element(card.getByText("SSH host web · " + fallback, { exact: true }))
         .toBeVisible();
       await card.getByRole("button", { name: "Start", exact: true }).first().click();
+      await tools.getByRole("combobox", { name: "Target host" }).selectOptions(web);
+      const headerScope = protocol === "ssh" ? "Supervised SSH link" : "Terminal connection";
+      await expect.element(tools.getByText(new RegExp(headerScope + " · "))).toBeVisible();
       await expect
         .element(card.getByText("SSH host web · Connected", { exact: true }))
         .toBeVisible();

@@ -459,7 +459,12 @@ export function HostToolsDialog({
         {host && isProd(host) && (
           <span className="rounded border border-warn px-2 text-warn">Production</span>
         )}
-        <output>{connection}</output>
+        <output>
+          {section === "Tunnels" &&
+            host &&
+            (host.protocol === "ssh" ? "Supervised SSH link · " : "Terminal connection · ")}
+          {connection}
+        </output>
       </div>
       {editing === "group" && (groupId === null || group) ? (
         <GroupForm

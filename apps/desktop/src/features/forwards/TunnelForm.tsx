@@ -154,6 +154,11 @@ export function TunnelForm({
           onChange={(e) => setProject(e.target.value)}
         >
           <option value="">No project</option>
+          {project && !projects.some((item) => item.id === project) && (
+            <option value={project} disabled>
+              Project unavailable
+            </option>
+          )}
           {projects.map((p) => (
             <option key={p.id} value={p.id}>
               {p.name}

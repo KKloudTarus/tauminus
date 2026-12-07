@@ -41,6 +41,7 @@ function TunnelCard({
   state,
   edit,
   owner,
+  project,
   previews,
 }: {
   shell: AppShell;
@@ -49,7 +50,8 @@ function TunnelCard({
   rule: Saved;
   state: ForwardState | undefined;
   edit: () => void;
-  owner: string | undefined;
+  owner: string;
+  project: ProjectView | undefined;
   previews: readonly string[];
 }) {
   const [chosen, setChosen] = useState("");
@@ -118,7 +120,14 @@ function TunnelCard({
           )}
         </div>
         <code>{tunnelRoute(rule, host.label, state)}</code>
-        {owner && <small>{owner}</small>}
+        <small>{owner}</small>
+        <small>
+          {project?.host === host.id
+            ? "Project · " + project.name
+            : rule.project
+              ? "Project unavailable"
+              : "No project"}
+        </small>
         {previews.length > 0 && (
           <small>
             {previews.length} {previews.length === 1 ? "preview tab uses" : "preview tabs use"} this
@@ -341,6 +350,7 @@ export function TunnelsPage({
   const cards = selected.flatMap((item) =>
     item.forwards.filter(identified).map((rule) => ({ host: item, rule })),
   );
+  const projectsById = new Map(projects.map((item) => [item.id, item]));
   const reason = !host || host.protocol === "telnet" ? "Pick an SSH host as target" : undefined;
   const prompt = state.prompt && (
     <PromptDialog prompt={state.prompt.prompt} onAnswer={state.prompt.answer} />
@@ -396,6 +406,7 @@ export function TunnelsPage({
             shell={shell}
             host={item}
             owner={ownerText(item)}
+            project={rule.project ? projectsById.get(rule.project) : undefined}
             previews={tabs
               .filter(
                 (tab) =>
