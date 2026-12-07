@@ -397,6 +397,8 @@ async fn a_disk_that_fails_stops_the_recording_and_says_it_was_cut_short() {
             id: "r1".into(),
             title: "a".into(),
             host: None,
+            project: None,
+            session: None,
             started_ms: 0,
             duration_ms: 0,
             bytes: 0,

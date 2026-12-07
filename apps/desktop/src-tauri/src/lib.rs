@@ -280,6 +280,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         history::history_search,
         history::history_output,
         history::history_clear,
+        history::history_clear_session,
+        history::history_storage,
         sync::sync_status,
         sync::sync_listen,
         sync::sync_create,
@@ -1045,7 +1047,10 @@ fn manage_history<R: tauri::Runtime>(
     let history = tauri::async_runtime::block_on(tauminus_app::history::History::new(
         Arc::new(FileHistoryBackend::new(config_dir)),
         Arc::clone(vault),
-        tauminus_domain::Retention::default(),
+        app.state::<settings::Settings>()
+            .book()
+            .map(history::retention)
+            .unwrap_or_default(),
     ));
     app.manage(history);
 }

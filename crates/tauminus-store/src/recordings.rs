@@ -76,6 +76,10 @@ struct MetaRecord {
     title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
     started_ms: i64,
     duration_ms: u64,
     bytes: u64,
@@ -89,6 +93,8 @@ impl MetaRecord {
             version: 1,
             title: meta.title.clone(),
             host: meta.host.clone(),
+            project: meta.project.clone(),
+            session: meta.session.clone(),
             started_ms: meta.started_ms,
             duration_ms: meta.duration_ms,
             bytes: meta.bytes,
@@ -102,6 +108,8 @@ impl MetaRecord {
             id,
             title: self.title,
             host: self.host,
+            project: self.project,
+            session: self.session,
             started_ms: self.started_ms,
             duration_ms: self.duration_ms,
             bytes: self.bytes,

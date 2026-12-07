@@ -370,7 +370,23 @@ impl HistoryDb {
     /// and then the index is merged, which drops their words; everything
     /// goes at once, with one reset of the index.
     pub fn clear(&self, host: Option<&str>) -> Result<u64, HistoryError> {
-        let removed = if let Some(host) = host {
+        self.clear_where(host.map(|id| {
+            (
+                "SELECT id FROM entries INDEXED BY entries_host WHERE host = ?1 LIMIT ?2",
+                id,
+            )
+        }))
+    }
+
+    pub fn clear_session(&self, session: &str) -> Result<u64, HistoryError> {
+        self.clear_where(Some((
+            "SELECT id FROM entries WHERE session = ?1 LIMIT ?2",
+            session,
+        )))
+    }
+
+    fn clear_where(&self, selection: Option<(&str, &str)>) -> Result<u64, HistoryError> {
+        let removed = if let Some((select, value)) = selection {
             // Row by row, secure-delete rewrites index pages for each row;
             // in bulk it is cheaper to leave tombstones and then merge the
             // whole index below, which drops the deleted words with them.
@@ -378,9 +394,8 @@ impl HistoryDb {
                 "INSERT INTO entries_fts (entries_fts, rank) VALUES ('secure-delete', 0);",
             )?;
             let removed = self.delete_chunks(
-                "DELETE FROM entries WHERE id IN (
-                     SELECT id FROM entries INDEXED BY entries_host WHERE host = ?1 LIMIT ?2)",
-                host,
+                &format!("DELETE FROM entries WHERE id IN ({select})"),
+                value,
                 &|| true,
             );
             // Whatever happened, word-by-word deletion comes back on and the
@@ -602,7 +617,8 @@ fn initialize(conn: &mut Connection) -> Result<(), HistoryError> {
         // Older commands have no reliable association with a project or session.
         tx.execute_batch(
             "ALTER TABLE entries ADD COLUMN project TEXT;
-             ALTER TABLE entries ADD COLUMN session TEXT;",
+             ALTER TABLE entries ADD COLUMN session TEXT;
+             CREATE INDEX entries_session ON entries(session) WHERE session IS NOT NULL;",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }

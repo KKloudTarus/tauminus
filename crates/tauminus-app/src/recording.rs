@@ -168,6 +168,20 @@ impl Recordings {
         host: Option<String>,
         initial: Option<String>,
     ) -> Result<RecordingMeta, RecordingError> {
+        self.start_scoped(session, size, title, host, initial, (None, None))
+            .await
+    }
+
+    /// Captures the originating project and stable session key in the recording metadata.
+    pub async fn start_scoped(
+        &self,
+        session: SessionId,
+        size: TerminalSize,
+        title: String,
+        host: Option<String>,
+        initial: Option<String>,
+        scope: (Option<String>, Option<String>),
+    ) -> Result<RecordingMeta, RecordingError> {
         if initial.as_ref().is_some_and(|i| i.len() > MAX_INITIAL) {
             return Err(RecordingError::TooLarge);
         }
@@ -181,6 +195,8 @@ impl Recordings {
             id: store.new_id(),
             title,
             host,
+            project: scope.0,
+            session: scope.1,
             started_ms,
             duration_ms: 0,
             bytes: 0,

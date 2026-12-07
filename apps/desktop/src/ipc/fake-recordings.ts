@@ -72,6 +72,8 @@ export function fakeRecordings(locked: () => boolean): FakeRecordings {
           id,
           title,
           host: null,
+          project: null,
+          session: null,
           startedMs: Date.now(),
           durationMs: seconds * 1000,
           bytes: cast.length,
@@ -91,6 +93,8 @@ export function fakeRecordings(locked: () => boolean): FakeRecordings {
       title: string,
       host: string | null,
       initial: string | null,
+      project = null,
+      sessionKey = null,
     ) {
       if (active.has(session)) {
         throw new SessionCommandError({
@@ -115,6 +119,8 @@ export function fakeRecordings(locked: () => boolean): FakeRecordings {
         id,
         title,
         host,
+        project,
+        session: sessionKey,
         startedMs: started,
         durationMs: 0,
         bytes: 0,

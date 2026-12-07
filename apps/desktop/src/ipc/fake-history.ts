@@ -31,7 +31,7 @@ function mark(output: string, words: readonly string[]): string {
   return `${output.slice(0, at)}\u0001${output.slice(at, end)}\u0002${output.slice(end)}`;
 }
 
-export function fakeHistory(): HistoryClient {
+export function fakeHistory(enabled: () => boolean = () => true): HistoryClient {
   const rows: Row[] = [];
   let next = 1;
   return {
@@ -44,7 +44,7 @@ export function fakeHistory(): HistoryClient {
         .map((r) => r.command);
     },
     async record(entry) {
-      if (!entry.command.trim()) return "dropped";
+      if (!enabled() || !entry.command.trim()) return "dropped";
       rows.push({
         id: next++,
         host: entry.host ?? null,
@@ -92,6 +92,17 @@ export function fakeHistory(): HistoryClient {
     async output(id) {
       open();
       return rows.find((r) => r.id === id)?.output ?? null;
+    },
+    async storage() {
+      return "In-memory test storage";
+    },
+    async clearSession(session) {
+      open();
+      const before = rows.length;
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        if (rows[i]?.session === session) rows.splice(i, 1);
+      }
+      return before - rows.length;
     },
     async clear(host) {
       open();

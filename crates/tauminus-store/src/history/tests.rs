@@ -204,6 +204,11 @@ fn project_and_session_filters_intersect_with_text_host_and_exit() {
     assert_eq!(commands(&hits), ["wanted"]);
     assert_eq!(hits[0].project, search.project);
     assert_eq!(hits[0].session, search.session);
+    assert_eq!(db.clear_session("one").unwrap(), 4);
+    assert_eq!(
+        commands(&db.search(&query("deploy")).unwrap()),
+        ["other-session"]
+    );
 }
 
 #[test]

@@ -150,15 +150,33 @@ fn now_ms() -> i64 {
 
 type HistoryState<'a> = State<'a, Arc<History>>;
 
+pub(crate) fn retention(book: &tauminus_app::settings::SettingsBook) -> tauminus_domain::Retention {
+    let mut policy = tauminus_domain::Retention::default();
+    if let Ok((tauminus_domain::settings::Value::Int(days), _)) =
+        book.get("history.retentionDays", None)
+        && let Ok(days) = u32::try_from(days)
+    {
+        policy.max_days = days;
+    }
+    policy
+}
+
 /// Keeps a command, unless its host has history turned off.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn history_record(
     history: HistoryState<'_>,
     hosts: State<'_, crate::hosts::Hosts>,
+    settings: State<'_, crate::settings::Settings>,
     gate: State<'_, crate::sync::Gate>,
     entry: HistoryRecordSpec,
 ) -> Result<RecordedSpec, CommandError> {
+    if !matches!(
+        settings.book()?.get("history.enabled", None),
+        Ok((tauminus_domain::settings::Value::Bool(true), _))
+    ) {
+        return Ok(RecordedSpec::Dropped);
+    }
     if let Some(host) = &entry.host {
         let id = tauminus_domain::HostId::parse(host)
             .map_err(|e| CommandError::new(ErrorCode::InvalidArgument, e.to_string()))?;
@@ -250,6 +268,23 @@ pub(crate) async fn history_clear(
 ) -> Result<u32, CommandError> {
     let removed = history.clear(host).await?;
     Ok(u32::try_from(removed).unwrap_or(u32::MAX))
+}
+
+/// Deletes only this session's commands, including its indexed output.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn history_clear_session(
+    history: HistoryState<'_>,
+    session: String,
+) -> Result<u32, CommandError> {
+    Ok(u32::try_from(history.clear_session(session).await?).unwrap_or(u32::MAX))
+}
+
+/// Directory on this device containing history.db and the recordings directory.
+#[tauri::command]
+#[specta::specta]
+pub(crate) fn history_storage(paths: State<'_, crate::Paths>) -> String {
+    paths.config_dir.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]

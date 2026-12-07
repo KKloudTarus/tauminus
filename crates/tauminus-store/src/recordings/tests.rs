@@ -32,6 +32,8 @@ fn meta(store: &FileRecordingStore, started_ms: i64) -> RecordingMeta {
         id: store.new_id(),
         title: "db".into(),
         host: Some("db".into()),
+        project: None,
+        session: None,
         started_ms,
         duration_ms: 0,
         bytes: 0,
@@ -62,7 +64,9 @@ fn a_recording_is_listed_while_written_and_reads_back_sealed() {
         .unwrap()
         .finish(&older)
         .unwrap();
-    let begun = meta(&store, 2_000);
+    let mut begun = meta(&store, 2_000);
+    begun.project = Some("project-1".into());
+    begun.session = Some("runtime-session-1".into());
     let mut sink = store.create(&begun, &public).unwrap();
     sink.write(b"{\"version\":2}\n[0.1, \"o\", \"secret output\"]\n")
         .unwrap();
@@ -74,6 +78,9 @@ fn a_recording_is_listed_while_written_and_reads_back_sealed() {
         [begun.id.clone(), older.id.clone()]
     );
     assert!(!listed[0].complete);
+    assert_eq!(listed[0].project, begun.project);
+    assert_eq!(listed[0].session, begun.session);
+    assert!(listed[1].project.is_none() && listed[1].session.is_none());
     let (so_far, complete) = text(&store, &begun.id, &secret);
     assert!(so_far.contains("secret output") && !complete);
     let mut done = begun.clone();

@@ -5,10 +5,10 @@
 // follows the shared fake vault.
 
 import { type Page, expect, test } from "@playwright/test";
-import { dialogs, frame } from "./pages/index.ts";
+import { dialogs, frame, settings } from "./pages/index.ts";
 
 const vault = (page: Page) => dialogs(page).vault;
-const history = (page: Page) => dialogs(page).named("Command history");
+const history = (page: Page) => dialogs(page).named("Host tools");
 const screen = (page: Page) => frame(page).focusedScreen;
 
 async function run(page: Page, command: string) {
@@ -57,6 +57,18 @@ test("finds commands by their output, filters by exit, and inserts one", async (
   await run(page, "fail disk full");
   await run(page, "echo done");
   const dialog = await openHistoryWith(page, "fail disk full");
+  await dialog.getByLabel("Project filter").fill("other-project");
+  await expect(dialog.getByText("No commands match.")).toBeVisible();
+  await dialog.getByLabel("Project filter").fill("home");
+  await expect(dialog.getByRole("list", { name: "Commands" })).toContainText("fail disk full");
+  const session = await dialog
+    .locator("datalist option")
+    .filter({ hasText: "Current session" })
+    .getAttribute("value");
+  expect(session).toBeTruthy();
+  await dialog.getByLabel("Session filter").fill("unknown-session");
+  await expect(dialog.getByText("No commands match.")).toBeVisible();
+  await dialog.getByLabel("Session filter").fill(session!);
   await dialog.getByLabel("Search commands and output").fill("haystack");
   const results = dialog.getByRole("list", { name: "Commands" });
   await expect(results.getByRole("listitem")).toHaveCount(1);
@@ -70,7 +82,7 @@ test("finds commands by their output, filters by exit, and inserts one", async (
   await expect(results).toContainText("fail disk full");
   await expect(results).toContainText("exit 2");
 
-  await results.getByRole("button", { name: "Insert" }).click();
+  await results.getByRole("button", { name: "Put on input line" }).click();
   await expect(dialog).toHaveCount(0);
   // Inserted, not run: it sits on the prompt line.
   await expect(screen(page)).toContainText("$ fail disk full");
@@ -106,4 +118,80 @@ test("a password typed with echo off is not recorded", async ({ page }) => {
     name: "Commands",
   });
   await expect(results).not.toContainText("Password");
+});
+
+for (const ending of ["close", "exit"] as const) {
+  test(`keeps project and session when a pending command flushes on ${ending}`, async ({
+    page,
+  }) => {
+    await createVault(page);
+    await page.keyboard.press("Control+Shift+T");
+    await expect(frame(page).tabs).toHaveCount(2);
+    await page.keyboard.press("Control+Shift+R");
+    const panel = history(page);
+    const sessionOption = panel.locator("datalist option").filter({ hasText: "Current session" });
+    const session = await sessionOption.getAttribute("value");
+    expect(session).toBeTruthy();
+    await panel.getByRole("button", { name: "Close", exact: true }).click();
+    const command = ending === "exit" ? "exit 17" : "ask waiting";
+    await run(page, command);
+    if (ending === "close") {
+      await page.keyboard.press("Control+Shift+W");
+      await frame(page).closeTabDialog.getByRole("button", { name: "End process" }).click();
+      await expect(frame(page).tabs).toHaveCount(1);
+    } else {
+      await page.keyboard.press("Control+Tab");
+    }
+    await openHistoryWith(page, command);
+    await panel.getByLabel("Project filter").fill("home");
+    await panel.getByLabel("Session filter").fill(session!);
+    await expect(panel.getByRole("list", { name: "Commands" })).toContainText(command);
+  });
+}
+
+test("deletion names every scope and removes only the confirmed tab", async ({ page }) => {
+  await createVault(page);
+  await run(page, "echo keep-other-tab");
+  await run(page, "echo next");
+  await page.keyboard.press("Control+Shift+T");
+  await expect(frame(page).tabs).toHaveCount(2);
+  await run(page, "echo remove-this-tab");
+  await run(page, "echo next");
+  const form = settings(page);
+  await form.openWithShortcut();
+  await form.group("History & recordings");
+  const section = form.dialog.getByRole("region", { name: "History storage" });
+  const confirmScope = async (value: string, label: string) => {
+    await section.getByLabel("Delete scope").selectOption(value);
+    await section.getByRole("button", { name: "Delete history and recordings" }).click();
+    const button = section.getByRole("button", { name: `Delete for ${label}`, exact: false });
+    await expect(button).toBeVisible();
+    return button;
+  };
+  await confirmScope("all", "Everything on this computer");
+  await section.getByRole("button", { name: "Cancel" }).click();
+  await confirmScope("host", "This host");
+  await section.getByRole("button", { name: "Cancel" }).click();
+  await (await confirmScope("tab", "This tab")).click();
+  await expect(section.getByRole("status")).toContainText("Deleted 1 command");
+  await page.keyboard.press("Escape");
+  const dialog = await openHistoryWith(page, "keep-other-tab");
+  await expect(dialog.getByRole("list", { name: "Commands" })).not.toContainText("remove-this-tab");
+});
+
+test("switching command history off preserves earlier entries", async ({ page }) => {
+  await createVault(page);
+  await run(page, "echo before-disabled");
+  await run(page, "echo next");
+  const form = settings(page);
+  await form.openWithShortcut();
+  await form.group("History & recordings");
+  const toggle = form.dialog.getByRole("switch", { name: "Record command history" });
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await page.keyboard.press("Escape");
+  await run(page, "echo while-disabled");
+  await run(page, "echo after-disabled");
+  const dialog = await openHistoryWith(page, "before-disabled");
+  await expect(dialog.getByRole("list", { name: "Commands" })).not.toContainText("while-disabled");
 });

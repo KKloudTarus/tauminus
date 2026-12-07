@@ -500,12 +500,14 @@ export const commands = {
 	 *  locked once the recordings key exists; the very first recording needs
 	 *  the vault open (`vault_locked` otherwise).
 	 */
-	recordingStart: (session: SessionHandle, size: GridSize, title: string, host: string | null, initial: string | null) => typedError<RecordingView, CommandError>(__TAURI_INVOKE("recording_start", { session, size, title, host, initial })),
+	recordingStart: (session: SessionHandle, size: GridSize, title: string, host: string | null, initial: string | null, project: string | null, sessionKey: string | null) => typedError<RecordingView, CommandError>(__TAURI_INVOKE("recording_start", { session, size, title, host, initial, project, sessionKey })),
 	/**  Stops recording a pane; `null` when it was not recording. */
 	recordingStop: (session: SessionHandle) => __TAURI_INVOKE<{
 	id: string,
 	title: string,
 	host: string | null,
+		project: string | null,
+		session: string | null,
 	/**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
 	startedMs: number | null,
 	durationMs: number | null,
@@ -813,6 +815,10 @@ export const commands = {
 	 *  Returns how many went.
 	 */
 	historyClear: (host: string | null) => typedError<number, CommandError>(__TAURI_INVOKE("history_clear", { host })),
+	/**  Deletes only this session's commands, including its indexed output. */
+	historyClearSession: (session: string) => typedError<number, CommandError>(__TAURI_INVOKE("history_clear_session", { session })),
+	/**  Directory on this device containing history.db and the recordings directory. */
+	historyStorage: () => __TAURI_INVOKE<string>("history_storage"),
 	syncStatus: () => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_status")),
 	/**  Where each scheduled run's status goes; called once. */
 	syncListen: (onStatus: Channel<SyncStatusView>) => __TAURI_INVOKE<void>("sync_listen", { onStatus }),
@@ -2792,6 +2798,8 @@ export type RecordingView = {
 	id: string,
 	title: string,
 	host: string | null,
+	project: string | null,
+	session: string | null,
 	/**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
 	startedMs: number | null,
 	durationMs: number | null,

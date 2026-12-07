@@ -217,6 +217,7 @@ interface ShellState {
         group?: string | null;
         section?: "Keys & vaults" | "Tunnels" | "Terminal tools";
         snippet?: { id: string; target: SnippetTarget };
+        terminalTab?: "History" | "Session logs";
         tunnelProject?: string;
       }
     | undefined;
@@ -769,7 +770,7 @@ export class AppShell {
             : {}),
           ...(spec ? { spec } : {}),
           ...(savedHostId(spec) ? { guard: this.hosts.guardFor(savedHostId(spec) ?? "") } : {}),
-          ...(this.#history ? { record: this.#recorderFor(paneId, spec) } : {}),
+          ...(this.#history ? { beginRecord: () => this.#recorderFor(paneId, spec) } : {}),
           ...(this.triggers
             ? {
                 highlights: this.#highlightsFor(spec),
@@ -2072,29 +2073,39 @@ export class AppShell {
    * The very first recording makes the vault's recordings key, so a locked
    * vault is opened first; without a vault there is nothing to seal to.
    */
-  async toggleRecording(): Promise<void> {
+  async toggleRecording(pane = this.workspace.activeTab?.focused): Promise<void> {
     const client = this.recordings;
-    const pane = this.workspace.activeTab?.focused;
     const controller = pane ? this.workspace.terminal(pane) : undefined;
-    if (!client || !controller) return;
+    if (!client || !controller || !pane) return;
     const session = controller.sessionId;
     if (session === undefined || controller.getStatus().kind !== "running") {
       this.hosts.notify("Only a running session can be recorded");
       return;
     }
     if (controller.getRecording()) {
-      await client.stop(session).catch(() => null);
-      controller.setRecording(undefined);
+      try {
+        await client.stop(session);
+        if (controller.sessionId === session) controller.setRecording(undefined);
+      } catch (error) {
+        this.hosts.notify(`Could not stop recording: ${messageOf(error)}`);
+      }
       return;
     }
-    const spec = this.workspace.focusedSpec();
+    const spec = controller.spec;
+    const project =
+      this.workspace.getSharedSnapshot().tabs.find((tab) => paneIds(tab.root).includes(pane))
+        ?.project ?? null;
     try {
+      const sessionKey = await this.historySession(pane);
+      if (this.workspace.terminal(pane) !== controller || controller.sessionId !== session) return;
       const recording = await client.start(
         session,
         { cols: controller.terminal.cols, rows: controller.terminal.rows },
         controller.defaultTitle,
         savedHostId(spec) ?? null,
         controller.screenSnapshot(),
+        project,
+        sessionKey,
       );
       // The session may have ended meanwhile; its recording did with it.
       if (controller.sessionId === session && controller.getStatus().kind === "running") {
@@ -2103,7 +2114,15 @@ export class AppShell {
       }
     } catch (error) {
       if (error instanceof SessionCommandError && error.code === "vault_locked") {
-        this.unlockVaultThen(() => void this.toggleRecording());
+        this.unlockVaultThen(() => {
+          if (
+            this.workspace.terminal(pane) === controller &&
+            controller.sessionId === session &&
+            !controller.getRecording()
+          ) {
+            void this.toggleRecording(pane);
+          }
+        });
       } else if (error instanceof SessionCommandError && error.code === "not_found") {
         this.hosts.notify("Recordings are sealed to the vault: create one first (Open the vault)");
       } else {
@@ -2899,11 +2918,36 @@ export class AppShell {
     return this.#history;
   }
 
-  /** Types `text` into the focused terminal without running it. */
-  insertText(text: string): void {
-    // Bracketed paste: a shell takes it as text, not as keys to run.
-    this.activeController()?.terminal.paste(text);
-    this.focusActivePane();
+  putHistoryOnInput(pane: PaneId | undefined, session: number | undefined, text: string): void {
+    const controller = pane === undefined ? undefined : this.workspace.terminal(pane);
+    if (
+      !controller ||
+      session === undefined ||
+      controller.sessionId !== session ||
+      !editableInput(text)
+    ) {
+      this.hosts.notify("Command cannot be put on this input line");
+      return;
+    }
+    void this.automaticInput.send(
+      controller,
+      "Put on input line",
+      () => controller.type(text),
+      () =>
+        controller.sessionId === session &&
+        this.activeController() === controller &&
+        this.#takesKeys(controller),
+      false,
+      true,
+    );
+  }
+
+  openTerminalTools(tab: "History" | "Session logs", host = this.focusedHost()?.id ?? null): void {
+    this.openHostTools(host, false, "Terminal tools");
+    const tools = this.#state.hostTools;
+    if (tools?.section === "Terminal tools" && tools.host === host) {
+      this.#set({ ...this.#state, hostTools: { ...tools, terminalTab: tab } });
+    }
   }
 
   /** Opens the vault, then runs `retry` once it is unlocked. Retries at
@@ -4366,11 +4410,12 @@ export class AppShell {
       spec?.kind === "runtime-new"
         ? spec.label
         : "Local";
+    const project =
+      this.workspace.getSharedSnapshot().tabs.find((tab) => paneIds(tab.root).includes(paneId))
+        ?.project ?? null;
+    const sessionKey = this.historySession(paneId);
     return (entry) => {
-      const project =
-        this.workspace.getSharedSnapshot().tabs.find((tab) => paneIds(tab.root).includes(paneId))
-          ?.project ?? null;
-      this.historySession(paneId)
+      sessionKey
         .then((session) =>
           this.#history?.record({
             host,

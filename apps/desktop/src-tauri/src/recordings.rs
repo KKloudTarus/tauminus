@@ -22,6 +22,8 @@ pub(crate) struct RecordingView {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) host: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) session: Option<String>,
     /// Milliseconds since the Unix epoch, as a JavaScript `Date` takes.
     pub(crate) started_ms: f64,
     pub(crate) duration_ms: f64,
@@ -43,6 +45,8 @@ impl From<RecordingMeta> for RecordingView {
             id: meta.id,
             title: meta.title,
             host: meta.host,
+            project: meta.project,
+            session: meta.session,
             started_ms: meta.started_ms as f64,
             duration_ms: meta.duration_ms as f64,
             bytes: meta.bytes as f64,
@@ -119,6 +123,8 @@ pub(crate) async fn recording_start(
     title: String,
     host: Option<String>,
     initial: Option<String>,
+    project: Option<String>,
+    session_key: Option<String>,
 ) -> Result<RecordingView, CommandError> {
     let title: String = title
         .chars()
@@ -128,8 +134,22 @@ pub(crate) async fn recording_start(
     if host.as_ref().is_some_and(|h| h.len() > MAX_TITLE) {
         return Err(invalid("the host id is too long"));
     }
+    if [project.as_ref(), session_key.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|s| s.len() > 4096 || s.chars().any(char::is_control))
+    {
+        return Err(invalid("invalid recording scope"));
+    }
     let meta = recordings
-        .start(session.into(), size.try_into()?, title, host, initial)
+        .start_scoped(
+            session.into(),
+            size.try_into()?,
+            title,
+            host,
+            initial,
+            (project, session_key),
+        )
         .await?;
     Ok(meta.into())
 }

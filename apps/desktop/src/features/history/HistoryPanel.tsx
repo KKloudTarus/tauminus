@@ -8,7 +8,6 @@ import {
   type ExitFilterSpec,
   type HistoryClient,
   type HistoryHitSpec,
-  type HostView,
   SessionCommandError,
 } from "@/ipc/index.ts";
 
@@ -27,13 +26,11 @@ const SINCE: readonly { label: string; ms: number | null }[] = [
   { label: "Last 30 days", ms: 30 * 24 * HOUR },
 ];
 
-/** `""` means local and ad hoc sessions; `null` all hosts. */
-type HostFilter = string | null;
-
-interface HistoryDialogProps {
+interface HistoryPanelProps {
   client: HistoryClient;
-  hosts: readonly HostView[];
-  onClose: () => void;
+  host: string;
+  projects: readonly { id: string; name: string }[];
+  currentSession: string | null;
   /** Types the command into the focused terminal, without running it. */
   onInsert: (command: string) => void;
   onCopy: (text: string) => void;
@@ -48,24 +45,26 @@ type Results =
   | { kind: "locked" }
   | { kind: "failed"; text: string };
 
-/** Searches the command history across hosts. A modal dialog. */
-export function HistoryDialog({
+/** Searches the command history for the selected Host tools target. */
+export function HistoryPanel({
   client,
-  hosts,
-  onClose,
+  host,
+  projects,
+  currentSession,
   onInsert,
   onCopy,
   onUnlock,
   now = Date.now,
-}: HistoryDialogProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
+}: HistoryPanelProps) {
   const searchRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
   const [text, setText] = useState("");
-  const [host, setHost] = useState<HostFilter>(null);
+  const [project, setProject] = useState("");
+  const [session, setSession] = useState("");
+  const projectList = useId();
+  const sessionList = useId();
   const [since, setSince] = useState(0);
   const [exit, setExit] = useState<ExitFilterSpec>("any");
-  const [results, setResults] = useState<Results>({ kind: "loading" });
   const [generation, setGeneration] = useState(0);
   // A search per pause in typing, not per keystroke.
   const [deferredText, setDeferredText] = useState("");
@@ -75,8 +74,6 @@ export function HistoryDialog({
   }, [text]);
 
   useEffect(() => {
-    const dialog = dialogRef.current;
-    if (dialog && !dialog.open) dialog.showModal();
     searchRef.current?.focus();
   }, []);
 
@@ -87,15 +84,21 @@ export function HistoryDialog({
     return {
       text: deferredText,
       host,
+      project: project || null,
+      session: session || null,
       fromMs: window === null ? null : now() - window,
       toMs: null,
       exit,
       limit: PAGE,
       generation,
     };
-  }, [deferredText, host, since, exit, generation, now]);
+  }, [deferredText, host, project, session, since, exit, generation, now]);
+
+  const [response, setResponse] = useState<{ query: typeof query; results: Results }>();
+  const results: Results = response?.query === query ? response.results : { kind: "loading" };
 
   useEffect(() => {
+    const setResults = (value: Results) => setResponse({ query, results: value });
     // Only the newest search's answer is shown.
     let current = true;
     const { generation: _again, ...search } = query;
@@ -120,12 +123,7 @@ export function HistoryDialog({
   const retry = () => setGeneration((g) => g + 1);
 
   return (
-    <dialog
-      ref={dialogRef}
-      aria-labelledby={titleId}
-      onClose={onClose}
-      className="panel modal flex h-[min(720px,88vh)] w-[min(820px,94vw)] flex-col p-4"
-    >
+    <section role="tabpanel" aria-labelledby={titleId} className="flex min-h-0 flex-col">
       <h2 id={titleId} className="mb-3 font-semibold">
         Command history
       </h2>
@@ -140,20 +138,40 @@ export function HistoryDialog({
           spellCheck={false}
           className={`${FIELD} min-w-48 flex-1`}
         />
-        <select
-          aria-label="Host"
-          value={host ?? "\u0000all"}
-          onChange={(e) => setHost(e.target.value === "\u0000all" ? null : e.target.value)}
+        <input
+          aria-label="Project filter"
+          placeholder="All projects"
           className={FIELD}
-        >
-          <option value={"\u0000all"}>All hosts</option>
-          <option value="">Local and ad hoc</option>
-          {hosts.map((h) => (
-            <option key={h.id} value={h.id}>
-              {h.label}
+          list={projectList}
+          value={project}
+          onChange={(event) => setProject(event.target.value)}
+        />
+        <datalist id={projectList}>
+          {projects.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.name}
             </option>
           ))}
-        </select>
+        </datalist>
+        <input
+          aria-label="Session filter"
+          placeholder="All sessions"
+          className={FIELD}
+          list={sessionList}
+          value={session}
+          onChange={(event) => setSession(event.target.value)}
+        />
+        <datalist id={sessionList}>
+          {currentSession && <option value={currentSession}>Current session</option>}
+          {results.kind === "ready" &&
+            Array.from(new Set(results.hits.map((hit) => hit.session)))
+              .filter((id): id is string => id !== null && id !== currentSession)
+              .map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+        </datalist>
         <select
           aria-label="Time"
           value={since}
@@ -187,22 +205,12 @@ export function HistoryDialog({
           results={results}
           client={client}
           now={now}
-          onInsert={(command) => {
-            onInsert(command);
-            dialogRef.current?.close();
-          }}
+          onInsert={onInsert}
           onCopy={onCopy}
           onUnlock={() => onUnlock(retry)}
         />
       </div>
-      <div className="mt-3 flex items-center gap-2">
-        <ClearButton client={client} host={host} hosts={hosts} onCleared={retry} />
-        <span className="flex-1" />
-        <button type="button" onClick={() => dialogRef.current?.close()} className="btn">
-          Close
-        </button>
-      </div>
-    </dialog>
+    </section>
   );
 }
 
@@ -299,7 +307,7 @@ function Hit({
       )}
       <div className="mt-1 flex gap-2 text-xs">
         <button type="button" onClick={() => onInsert(hit.command)} className="btn btn-xs">
-          Insert
+          Put on input line
         </button>
         <button type="button" onClick={() => onCopy(hit.command)} className="btn btn-xs">
           Copy
@@ -385,52 +393,4 @@ export function ago(ms: number): string {
   const hours = Math.round(minutes / 60);
   if (hours < 48) return `${hours} h ago`;
   return `${Math.round(hours / 24)} d ago`;
-}
-
-function ClearButton({
-  client,
-  host,
-  hosts,
-  onCleared,
-}: {
-  client: HistoryClient;
-  host: HostFilter;
-  hosts: readonly HostView[];
-  onCleared: () => void;
-}) {
-  const [confirming, setConfirming] = useState(false);
-  const [error, setError] = useState<string | undefined>();
-  const target =
-    host === null
-      ? "all hosts"
-      : host === ""
-        ? "local and ad hoc sessions"
-        : (hosts.find((h) => h.id === host)?.label ?? host);
-  return (
-    <>
-      <button
-        type="button"
-        onClick={() => {
-          if (!confirming) {
-            setConfirming(true);
-            return;
-          }
-          setConfirming(false);
-          client
-            .clear(host)
-            .then(onCleared)
-            .catch((failure: unknown) => setError(messageOf(failure)));
-        }}
-        onBlur={() => setConfirming(false)}
-        className="btn btn-danger"
-      >
-        {confirming ? `Forget the history of ${target}?` : "Forget history…"}
-      </button>
-      {error && (
-        <span role="alert" className="text-xs text-error">
-          {error}
-        </span>
-      )}
-    </>
-  );
 }

@@ -101,6 +101,13 @@ impl HistoryStore for Rows {
         rows.retain(|e| host.is_some_and(|h| e.host.as_deref() != Some(h)));
         Ok((before - rows.len()) as u64)
     }
+
+    fn clear_session(&self, session: &str) -> Result<u64, HistoryError> {
+        let mut rows = self.0.lock().unwrap();
+        let before = rows.len();
+        rows.retain(|entry| entry.session.as_deref() != Some(session));
+        Ok((before - rows.len()) as u64)
+    }
 }
 
 impl HistoryBackend for Arc<Memory> {

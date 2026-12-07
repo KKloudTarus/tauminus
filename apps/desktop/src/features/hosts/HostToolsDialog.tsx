@@ -4,6 +4,8 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
 import type { AppShell, SnippetTarget } from "@/app/shell.ts";
+import { HistoryPanel } from "@/features/history/HistoryPanel.tsx";
+import { SessionLogsPanel } from "@/features/recording/SessionLogsPanel.tsx";
 import { SnippetsPage } from "@/features/snippets/SnippetsPage.tsx";
 import { TunnelsPage } from "@/features/forwards/TunnelsPage.tsx";
 import { KeysPage } from "@/features/vault/KeysPage.tsx";
@@ -182,7 +184,7 @@ function ReconnectHost({
 const sections = ["Hosts", "SFTP", "Keys & vaults", "Tunnels", "Terminal tools"] as const;
 type Section = (typeof sections)[number];
 const commands = {
-  "Terminal tools": ["history.open", "recordings.open", "triggers.open", "captures.open"],
+  "Terminal tools": ["triggers.open", "captures.open"],
 } as const;
 
 export function HostToolsDialog({
@@ -191,6 +193,7 @@ export function HostToolsDialog({
   initialEdit = false,
   initialGroup,
   initialSection = "Hosts",
+  initialTerminalTab,
   initialSnippet,
   tunnelProject,
   onClose,
@@ -199,6 +202,7 @@ export function HostToolsDialog({
   initialHost: string | null;
   initialEdit?: boolean;
   initialSection?: Section | undefined;
+  initialTerminalTab?: "History" | "Session logs" | undefined;
   initialSnippet?: { id: string; target: SnippetTarget } | undefined;
   tunnelProject?: string | undefined;
   /** Opens the group form: a group's id, or `null` for a new group. */
@@ -251,7 +255,30 @@ export function HostToolsDialog({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const deleting = pendingDeletes.has(target);
   const [tag, setTag] = useState("");
-  const [terminalTab, setTerminalTab] = useState<"Snippets" | "Session logs">("Snippets");
+  const [terminalTab, setTerminalTab] = useState<"Snippets" | "History" | "Session logs">(
+    initialTerminalTab ?? "Snippets",
+  );
+  const [inputTarget] = useState(() => {
+    const pane = shell.workspace.activeTab?.focused;
+    return { pane, session: pane ? shell.workspace.terminal(pane)?.sessionId : undefined };
+  });
+  const [historySession, setHistorySession] = useState<string | null>(null);
+  useEffect(() => {
+    const pane = inputTarget.pane;
+    if (
+      !pane ||
+      terminalTab !== "History" ||
+      shell.workspace.terminal(pane)?.sessionId !== inputTarget.session
+    )
+      return undefined;
+    let current = true;
+    void shell.historySession(pane).then((id) => {
+      if (current) setHistorySession(id);
+    });
+    return () => {
+      current = false;
+    };
+  }, [shell, inputTarget, terminalTab]);
   const [section, setSection] = useState<Section>(initialSection);
   const [newTunnelProject, setNewTunnelProject] = useState(tunnelProject);
   const [message, setMessage] = useState("");
@@ -772,7 +799,7 @@ export function HostToolsDialog({
               {section === "Terminal tools" && (
                 <>
                   <div role="tablist" aria-label="Terminal tools" className="flex gap-2">
-                    {(["Snippets", "Session logs"] as const).map((tab) => (
+                    {(["Snippets", "Session logs", "History"] as const).map((tab) => (
                       <button
                         key={tab}
                         role="tab"
@@ -785,6 +812,47 @@ export function HostToolsDialog({
                       </button>
                     ))}
                   </div>
+                  {terminalTab === "Session logs" &&
+                    (shell.recordings && !missing ? (
+                      <SessionLogsPanel
+                        key={JSON.stringify([target, vault.status?.unlocked])}
+                        client={shell.recordings}
+                        host={target || null}
+                        locked={vault.status?.unlocked === false}
+                        projects={projects.filter((project) => project.host === (target || null))}
+                        onUnlock={() =>
+                          shell.unlockVaultThen(() =>
+                            shell.openTerminalTools("Session logs", target || null),
+                          )
+                        }
+                      />
+                    ) : (
+                      <p>Session logs unavailable for this target.</p>
+                    ))}
+                  {terminalTab === "History" &&
+                    (shell.history && !missing ? (
+                      <HistoryPanel
+                        key={JSON.stringify([target, vault.status?.unlocked])}
+                        client={shell.history}
+                        host={target}
+                        projects={projects
+                          .filter((project) => project.host === (target || null))
+                          .map((project) => ({ id: project.id, name: project.name }))}
+                        currentSession={historySession}
+                        onUnlock={() =>
+                          shell.unlockVaultThen(() =>
+                            shell.openTerminalTools("History", target || null),
+                          )
+                        }
+                        onCopy={(text) => shell.copyText(text)}
+                        onInsert={(text) => {
+                          onClose();
+                          shell.putHistoryOnInput(inputTarget.pane, inputTarget.session, text);
+                        }}
+                      />
+                    ) : (
+                      <p>History unavailable for this target.</p>
+                    ))}
                   {terminalTab === "Snippets" &&
                     (shell.snippets && !missing ? (
                       <SnippetsPage
