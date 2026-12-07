@@ -195,6 +195,7 @@ export interface ClosePrompt {
 export type WorkspaceAction = "save" | "open" | "delete" | "retained";
 
 export interface SnippetTarget {
+  project?: string | undefined;
   pane: PaneId;
   host: string | null;
   label: string;
@@ -1617,6 +1618,7 @@ export class AppShell {
           pane,
           host: host ?? null,
           label: tab.name || controller.title || controller.defaultTitle,
+          project: paneProjectPath(spec, tab, this.projects.getSnapshot().projects),
           session: controller.sessionId,
         });
       }
@@ -1671,6 +1673,12 @@ export class AppShell {
     let declined = false;
     let confirmedHost: string | undefined;
     const guard = target.host ? this.hosts.guardFor(target.host) : undefined;
+    const unknownLine = () => !paste && guard?.prod() && controller.snippetLineUnknown;
+    const clearLine = "Clear the current input with Ctrl+C before running a production snippet";
+    if (unknownLine()) {
+      report({ outcome: "skipped", reason: clearLine });
+      return;
+    }
     const confirm = async (request: GuardRequest) => {
       if (!live()) return false;
       const accepted = await ask(request);
@@ -1695,10 +1703,12 @@ export class AppShell {
       undefined,
       [],
       observe,
-      () =>
-        !paste && guard?.prod() && confirmedHost !== guard.name()
+      () => {
+        if (unknownLine()) return clearLine;
+        return !paste && guard?.prod() && confirmedHost !== guard.name()
           ? "Production confirmation required"
-          : undefined,
+          : undefined;
+      },
     );
   }
 

@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { afterEach, expect, it, vi } from "vitest";
+import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
+import { SnippetsPage } from "@/features/snippets/SnippetsPage.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
+import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import { fakeTriggers } from "@/ipc/fake-triggers.ts";
@@ -25,10 +28,12 @@ function make(
   snippets = fakeSnippets(() => []),
   sessions: SessionClient = fakeSessions,
   hostLinks?: HostLinkClient,
+  projects?: ReturnType<typeof fakeProjects>,
 ) {
   const shell = new AppShell({
     sessions,
     ...(hostLinks ? { hostLinks } : {}),
+    ...(projects ? { projects } : {}),
     hosts,
     snippets,
     triggers: fakeTriggers(() => []),
@@ -55,7 +60,49 @@ async function mount(shell: AppShell) {
   );
   return controllers;
 }
+async function openSnippets(shell: AppShell, host?: ReturnType<AppShell["focusedHost"]>) {
+  await render(
+    <SnippetsPage
+      shell={shell}
+      store={shell.snippets!}
+      host={host}
+      onOpen={async () => {}}
+      onDirty={() => {}}
+      onEditing={() => {}}
+      onSaving={() => {}}
+      leave={(proceed) => proceed()}
+    />,
+  );
+  return page.getByRole("tabpanel", { name: "Snippets" });
+}
 const allowed = { kind: "allowed" } as const;
+
+it("cancels a pending lookup before the send gate receives any command", async () => {
+  const client = fakeSnippets(() => []);
+  const shell = make(() => allowed, fakeHosts(), client);
+  await shell.snippets!.save({ id: null, name: "Current folder", folder: null, body: "pwd" });
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [controller] = await mount(shell);
+  const write = vi.spyOn(controller!, "type");
+  const send = vi.spyOn(shell, "sendSnippet");
+  let finish!: (command: string) => void;
+  const pending = new Promise<string>((resolve) => {
+    finish = resolve;
+  });
+  const lookup = vi.spyOn(client, "command").mockReturnValueOnce(pending);
+  const panel = await openSnippets(shell);
+  await panel.getByRole("button", { name: "Run on sessions" }).click();
+  const form = panel.getByRole("form");
+  await form.getByRole("button", { name: "Run on sessions" }).click();
+  expect(lookup).toHaveBeenCalledOnce();
+  await form.getByRole("button", { name: "Cancel" }).click();
+  finish("pwd\r");
+  await pending;
+  expect(send).not.toHaveBeenCalled();
+  await panel.getByRole("button", { name: "Run on sessions" }).click();
+  expect(write).not.toHaveBeenCalled();
+  expect(shell.automaticInput.getSnapshot()).toEqual([]);
+});
 it("broadcasts to two peers and names the third peer that now needs input", async () => {
   let denied: number | undefined;
   const shell = make((id) =>
@@ -130,20 +177,23 @@ it("reports each of three snippet targets and rechecks a single confirmation onc
   await mount(shell);
   const targets = shell.snippetTargets();
   expect(targets).toHaveLength(3);
-  const text = await shell.snippets!.client.command("snippet-1", {});
   const before = shell.workspace.getSnapshot();
-  await Promise.all(
-    targets.map((target) =>
-      shell.sendSnippet(
-        target,
-        text,
-        false,
-        async () => true,
-        () => {},
-        () => true,
-      ),
-    ),
-  );
+  const panel = await openSnippets(shell);
+  await panel.getByRole("button", { name: "Run on sessions" }).click();
+  for (const box of panel.getByRole("checkbox", { name: /pane / }).all()) {
+    const checkbox = box.element();
+    // oxlint-disable-next-line no-await-in-loop -- each selection depends on the preceding render
+    if (checkbox instanceof HTMLInputElement && !checkbox.checked) await box.click();
+  }
+  await panel.getByRole("form").getByRole("button", { name: "Run on sessions" }).click();
+  const results = panel.getByRole("region", { name: "Snippet results" });
+  await vi.waitFor(() => expect(shell.automaticInput.getSnapshot()).toHaveLength(3));
+  for (const target of targets) {
+    const status = target.session === denied ? "skipped Waiting for an answer" : "sent";
+    expect(results.element().textContent).toContain(
+      `${target.label} (pane ${target.pane}): ${status}`,
+    );
+  }
   expect(shell.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual(before.tabs.map((t) => t.id));
   await vi.waitFor(() => expect(shell.automaticInput.getSnapshot()).toHaveLength(3));
   const reports = shell.automaticInput.getSnapshot();
@@ -208,6 +258,57 @@ it("reports the current prompt when native admission refuses a snippet or its co
   expect(await shell.automaticInput.confirm(changed!.id)).toBe(false);
   expect(admissions).toEqual([undefined, "first", "second"]);
   expect(chunks).toEqual(["pwd\r"]);
+});
+
+it("confirms each selected production session in its own project", async () => {
+  const hosts = fakeHosts();
+  const {
+    hosts: [host],
+  } = await hosts.saveHost({ label: "prod", address: "reconnect.test", tags: ["prod"] });
+  const targetHost = host!;
+  const paths = ["/work/api", "/work/web"];
+  const projects = fakeProjects({
+    hosts: () => [targetHost.id],
+    folders: paths.map((path) => ({ host: targetHost.id, path })),
+  });
+  const shell = make(
+    () => allowed,
+    hosts,
+    fakeSnippets(() => []),
+    fakeSessions,
+    undefined,
+    projects,
+  );
+  await shell.hosts.load();
+  await shell.projects.load();
+  await shell.snippets!.save({ id: null, name: "Working directory", folder: null, body: "pwd" });
+  const spec = specFor(targetHost);
+  if (typeof spec === "string") throw Error(spec);
+  for (const path of paths) {
+    // oxlint-disable-next-line no-await-in-loop -- mount the tab for each new project
+    const { added } = await shell.projects.add({ host: targetHost.id, path, name: path.slice(6) });
+    shell.workspace.newTab({ host: targetHost.id, project: added.id, kind: "terminal" }, spec);
+    // oxlint-disable-next-line no-await-in-loop
+    await mount(shell);
+  }
+  const panel = await openSnippets(shell, targetHost);
+  await panel.getByRole("button", { name: "Run on sessions" }).click();
+  for (const box of panel.getByRole("checkbox", { name: /pane / }).all()) {
+    const input = box.element();
+    // oxlint-disable-next-line no-await-in-loop -- wait for the current selection before the next
+    if (input instanceof HTMLInputElement && !input.checked) await box.click();
+  }
+  await panel.getByRole("form").getByRole("button", { name: "Run on sessions" }).click();
+  const shown = [];
+  const guard = page.getByRole("dialog", { name: "Confirm production command" });
+  while (shown.length < paths.length) {
+    // oxlint-disable-next-line no-await-in-loop -- dialogs are answered one at a time
+    await expect.element(guard).toBeVisible();
+    shown.push(guard.getByTestId("paste-target").element().textContent);
+    // oxlint-disable-next-line no-await-in-loop
+    await guard.getByRole("button", { name: "Cancel" }).click();
+  }
+  for (const path of paths) expect(shown.filter((text) => text?.includes(path))).toHaveLength(1);
 });
 
 it("a clean production run asks for its host name, and declining writes no bytes", async () => {

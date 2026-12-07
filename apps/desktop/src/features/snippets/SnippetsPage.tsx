@@ -19,7 +19,7 @@ type Outcome = { outcome: "sent" | "skipped" | "declined"; reason: string; confi
 type Question = {
   id: number;
   request: GuardRequest;
-  label: string;
+  target: SnippetTarget;
   resolve: (answer: boolean) => void;
 };
 const keyOf = (target: SnippetTarget) => JSON.stringify([target.pane, target.session]);
@@ -91,10 +91,10 @@ export function SnippetsPage({
     setInitialChoice(undefined);
     if (snippet && defaultTarget) setChoice({ snippet, mode: "Run", targets: [defaultTarget] });
   }
-  const ask = (request: GuardRequest, label: string, epoch: number): Promise<boolean> => {
+  const ask = (request: GuardRequest, target: SnippetTarget, epoch: number): Promise<boolean> => {
     if (epoch !== generation.current) return Promise.resolve(false);
     return new Promise((resolve) => {
-      const question = { id: ++lastQuestion.current, request, label, resolve };
+      const question = { id: ++lastQuestion.current, request, target, resolve };
       pendingQuestions.current.add(question);
       setQuestions((q) => [...q, question]);
     });
@@ -114,7 +114,7 @@ export function SnippetsPage({
           target,
           text,
           paste,
-          (request) => ask(request, target.label, epoch),
+          (request) => ask(request, target, epoch),
           (result) => {
             if (valid())
               setResults((rows) =>
@@ -295,7 +295,11 @@ export function SnippetsPage({
             action={choice.mode}
             disabled={running || !choice.targets.length}
             onApply={(values) => void perform(choice, values)}
-            onCancel={() => setChoice(undefined)}
+            onCancel={() => {
+              invalidate();
+              setRunning(false);
+              setChoice(undefined);
+            }}
           />
         </section>
       )}
@@ -449,7 +453,8 @@ export function SnippetsPage({
         <GuardQuestion
           key={questions[0].id}
           request={questions[0].request}
-          tab={questions[0].label}
+          tab={questions[0].target.label}
+          project={questions[0].target.project}
           onAnswer={(ok) => answer(questions[0]!, ok)}
         />
       )}

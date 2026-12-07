@@ -70,6 +70,10 @@ export interface GuardHost {
   ask(request: GuardRequest): Promise<boolean>;
   /** Counts the times the terminal finished parsing output. */
   parsed(): number;
+  /** Identity of the latest primary shell prompt, when the shell supplies one. */
+  promptMarker?(): object | undefined;
+  /** Whether the shell's current primary prompt has an empty input line. */
+  emptyPrompt?(): boolean;
   /** Resolves true at the next parse, or false after `ms`. */
   nextParse(ms: number): Promise<boolean>;
 }
@@ -232,6 +236,7 @@ export class CommandGuard {
   #sentParse: number | undefined;
   #lastKey = "";
   #disposed = false;
+  #uncheckedLine: { prompt: object | undefined; submitted: boolean } | undefined;
   /** Counts interrupts: input queued before one is dropped, as the shell would drop it. */
   #epoch = 0;
   readonly #deliveries = new Set<GuardDelivery>();
@@ -246,6 +251,30 @@ export class CommandGuard {
     return this.#queued > 0;
   }
 
+  /** An unguarded write may have edited or continued a command without echo. */
+  get uncheckedLine(): boolean {
+    if (!this.#uncheckedLine) return false;
+    const current = this.#host.promptMarker?.();
+    if (
+      this.#uncheckedLine.submitted &&
+      current &&
+      current !== this.#uncheckedLine.prompt &&
+      this.#host.emptyPrompt?.()
+    ) {
+      this.#uncheckedLine = undefined;
+      return false;
+    }
+    return true;
+  }
+
+  #noteUnchecked(data: string): void {
+    this.#forget();
+    this.#uncheckedLine =
+      data === INTERRUPT
+        ? undefined
+        : { prompt: this.#host.promptMarker?.(), submitted: SUBMIT.has(data) };
+  }
+
   /** Input from the terminal: keystrokes, pastes, and terminal replies. */
   input(
     data: string,
@@ -258,12 +287,15 @@ export class CommandGuard {
       return;
     }
     if (this.#queued === 0 && !this.#source.active() && !(snippetAsk && this.#source.prod())) {
-      this.#forget();
       if (delivery) {
         void delivery.send(data).then((sent) => {
-          if (sent) onSent?.();
+          if (sent) {
+            this.#noteUnchecked(data);
+            onSent?.();
+          }
         });
       } else {
+        this.#noteUnchecked(data);
         this.#host.send(data);
         onSent?.();
       }
@@ -316,11 +348,11 @@ export class CommandGuard {
     if (delivery) {
       const epoch = this.#epoch;
       const sent = delivery.send(INTERRUPT).then((accepted) => {
-        if (accepted && this.#epoch === epoch) this.#forget();
+        if (accepted && this.#epoch === epoch) this.#noteUnchecked(INTERRUPT);
       });
       this.#tail = Promise.all([this.#tail, sent]).then(() => {});
     } else {
-      this.#forget();
+      this.#noteUnchecked(INTERRUPT);
       this.#host.send(INTERRUPT);
     }
   }
@@ -332,7 +364,7 @@ export class CommandGuard {
   reset(): void {
     if (this.#disposed) return;
     this.#cancelPending();
-    this.#forget();
+    this.#noteUnchecked(INTERRUPT);
   }
 
   /** Settles when every input so far has been sent or dropped. For tests. */
@@ -349,11 +381,11 @@ export class CommandGuard {
   async #handle(data: string, send: GuardSend, snippetAsk?: GuardHost["ask"]): Promise<void> {
     if (this.#disposed) return;
     if (snippetAsk && (this.#source.active() || this.#source.prod())) {
-      await this.#paste(data, send, snippetAsk);
+      if (!this.uncheckedLine) await this.#paste(data, send, snippetAsk);
       return;
     }
     if (!this.#source.active()) {
-      await send(data, () => this.#forget());
+      await send(data, () => this.#noteUnchecked(data));
       return;
     }
     const edits =

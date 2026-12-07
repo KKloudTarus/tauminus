@@ -99,6 +99,8 @@ test("even a routine production snippet needs the typed target host name", async
   await app.addHost({ name: "prod-web", address: "prompt.test", user: "ops" });
   const edit = await app.editHost("prod-web");
   await edit.getByLabel("Tags (comma-separated)").fill("prod");
+  await edit.getByText("Prod guard", { exact: true }).click();
+  await edit.getByRole("combobox", { name: "Check commands before they run" }).selectOption("off");
   await edit.getByRole("button", { name: "Save" }).click();
   await app.closeHostTools();
   await app.connectHost("prod-web");
@@ -107,7 +109,19 @@ test("even a routine production snippet needs the typed target host name", async
   await password.getByLabel("Password", { exact: true }).fill("secret");
   await password.getByLabel("Password", { exact: true }).press("Enter");
   await expect(app.focusedScreen).toContainText("Welcome to prompt.test");
+  await app.terminalInput.pressSequentially("echo prefix; ");
   const panel = await create(page, "Working directory", "pwd");
+  await panel.getByRole("button", { name: "Run on prod-web" }).click();
+  const results = panel.getByRole("region", { name: "Snippet results" });
+  await expect(results).toContainText("skipped");
+  await expect(results).toContainText("Clear the current input with Ctrl+C");
+  await expect(dialogs(page).named("Confirm production command")).toHaveCount(0);
+  await dialogs(page)
+    .named("Host tools")
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await app.terminalInput.press("Control+c");
+  await open(page);
   await panel.getByRole("button", { name: "Run on prod-web" }).click();
   const guard = dialogs(page).named("Confirm production command");
   const approve = guard.getByRole("button", { name: "Run on prod-web" });

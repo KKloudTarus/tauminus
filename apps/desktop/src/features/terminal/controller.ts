@@ -661,6 +661,8 @@ export class TerminalController {
           },
           screen: () => this.terminal.buffer.active,
           mark: () => this.terminal.registerMarker(0),
+          promptMarker: () => this.#marks.promptMarker,
+          emptyPrompt: () => this.#typedLine() === "",
           ask: (request) => this.#askGuard(request),
           parsed: () => this.#parses,
           nextParse: (ms) =>
@@ -1430,6 +1432,10 @@ export class TerminalController {
    */
   #typing = false;
   #typingRevision = 0;
+
+  get snippetLineUnknown(): boolean {
+    return this.#guard?.uncheckedLine ?? false;
+  }
 
   #noteTyping(data: string): void {
     const end = Math.max(
