@@ -24,7 +24,10 @@ function copyFile(client: FilesClient, source: Location, dest: Location, replace
   return client.copy(handle(source), source.path, handle(dest), dest.path, replace);
 }
 function canonical(path: string) {
-  const normalized = path.replaceAll("\\", "/").replace(/\/+$/, "");
+  const normalized = (/^[a-z]:|^\\\\/i.test(path) ? path.replaceAll("\\", "/") : path).replace(
+    /\/+$/,
+    "",
+  );
   return /^[A-Za-z]:|^\/\//.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 /** Each selected folder is enumerated without following links; directories exist before children are queued. */
@@ -35,6 +38,7 @@ export async function copySelection(
   entries: readonly Picked[],
   replace: boolean,
   ids: number[],
+  onDirectory?: () => void,
 ): Promise<void> {
   const pending = entries
     .map((entry) => ({ entry, from: source.path, into: dest.path }))
@@ -44,7 +48,8 @@ export async function copySelection(
     if (
       !entry.name ||
       /[/\0]/.test(entry.name) ||
-      ((!dest.host || !source.host) && entry.name.includes("\\")) ||
+      (((!dest.host && source.host) || /^[A-Za-z]:|^\\\\/.test(from)) &&
+        entry.name.includes("\\")) ||
       entry.name === "." ||
       entry.name === ".."
     )
@@ -68,8 +73,14 @@ export async function copySelection(
     // oxlint-disable-next-line no-await-in-loop -- never traverse a pre-existing link at the destination.
     await (dest.host
       ? client.change(handle(dest), { kind: "mkdir", path: target })
-      : client.localChange({ kind: "mkdir", path: target }));
+      : client.localChange(
+          source.host
+            ? { kind: "transferMkdir", parent: into, name: entry.name }
+            : { kind: "mkdir", path: target },
+        ));
+    onDirectory?.();
     for (const child of children.entries.toReversed())
-      pending.push({ entry: child, from: path, into: target });
+      if (child.kind === "dir" || child.kind === "file")
+        pending.push({ entry: child, from: path, into: target });
   }
 }

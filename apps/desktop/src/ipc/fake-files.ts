@@ -306,6 +306,8 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
 
   const change = (c: ChangeSpec, nodes = remote) => {
     switch (c.kind) {
+      case "transferMkdir":
+        return change({ kind: "mkdir", path: join(c.parent, c.name) }, nodes);
       case "mkdir":
         if (nodes.has(c.path)) throw new Error(`${c.path} exists`);
         nodes.set(c.path, DIR);

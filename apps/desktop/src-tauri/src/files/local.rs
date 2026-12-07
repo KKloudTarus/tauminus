@@ -33,6 +33,11 @@ pub(crate) async fn local_change(change: ChangeSpec) -> Result<(), CommandError>
     }
     tauri::async_runtime::spawn_blocking(move || {
         let result = match change {
+            ChangeSpec::TransferMkdir { parent, name } => {
+                let name = tauminus_domain::local_name(&name, tauminus_domain::LocalOs::current())
+                    .map_err(invalid)?;
+                std::fs::create_dir(Path::new(checked(&parent)?).join(name))
+            }
             ChangeSpec::Mkdir { path } => std::fs::create_dir(checked(&path)?),
             ChangeSpec::RemoveFile { path } => std::fs::remove_file(checked(&path)?),
             ChangeSpec::RemoveDir { path } => std::fs::remove_dir(checked(&path)?),
@@ -84,8 +89,10 @@ pub(crate) async fn transfer_pick<R: tauri::Runtime>(
             .into_iter()
             .map(|p| {
                 p.into_path()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .map_err(invalid)
+                    .map_err(invalid)?
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| invalid("The selected path cannot be represented as text"))
             })
             .collect()
     })

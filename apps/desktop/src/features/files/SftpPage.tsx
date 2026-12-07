@@ -48,7 +48,9 @@ function useLocation(
       ? "This computer"
       : snapshot.status === "open"
         ? "Connected"
-        : (link?.kind ?? "Not connected"),
+        : !link || link.kind === "idle"
+          ? "Not connected"
+          : link.kind,
   } as const;
 }
 export type PaneModel = ReturnType<typeof useLocation>;
@@ -64,7 +66,7 @@ export function SftpPage({
   client: FilesClient;
   shell: Pick<AppShell, "unlockVaultThen">;
   target: string;
-  hosts: readonly HostView[];
+  hosts: readonly Pick<HostView, "id" | "label" | "protocol">[];
   links: ReadonlyMap<string, LinkView>;
   compact: boolean;
 }) {
@@ -77,27 +79,51 @@ export function SftpPage({
   const [groups, setGroups] = useState<
     { ids: number[]; name: PaneName; store: FilesStore; path: string }[]
   >([]);
+  const queue = useMemo(
+    () => new FilesStore(client, "", (retry) => shell.unlockVaultThen(retry)),
+    [client, shell],
+  );
+  const transferRows = useSyncExternalStore(queue.subscribe, queue.getSnapshot).transfers;
+  useEffect(() => {
+    void queue.openQueue();
+    return () => queue.close();
+  }, [queue]);
+  const [errors, setErrors] = useState<
+    Partial<Record<PaneName, { host: string; path: string; message: string }>>
+  >({});
   const [working, setWorking] = useState(false);
 
-  const perform = async (name: PaneName, run: (to: Location, ids: number[]) => Promise<void>) => {
+  const perform = async (
+    name: PaneName,
+    run: (to: Location, ids: number[], created: () => void) => Promise<void>,
+  ) => {
     const to = name === "Source" ? source : destination;
     if (working || !to.ready) return;
     const current = to.store.currentFolder(to.which);
     setWorking(true);
     const ids: number[] = [];
+    let created = false;
+    setErrors((before) => ({ ...before, [name]: undefined }));
     to.store.setPaneError(to.which, undefined);
     try {
-      await run(to.location, ids);
+      await run(to.location, ids, () => {
+        created = true;
+      });
     } catch (error) {
-      if (current()) to.store.setPaneError(to.which, messageOf(error));
+      if (current())
+        setErrors((before) => ({
+          ...before,
+          [name]: { host: to.host, path: to.side.path, message: messageOf(error) },
+        }));
     } finally {
       if (ids.length)
         setGroups((prev) => [...prev, { ids, name, store: to.store, path: to.side.path }]);
       setWorking(false);
-      if (ids.length && current()) {
+      if ((ids.length || created) && current()) {
         if (to.host) void to.store.goRemote(to.side.path);
         else void to.store.goLocal(to.side.path);
       }
+      void queue.refreshQueue();
       void source.store.refreshQueue();
       void destination.store.refreshQueue();
     }
@@ -107,16 +133,18 @@ export function SftpPage({
     if (!from.ready) return;
     const selected = names ? new Set(names) : from.side.selected;
     const entries = from.side.entries.filter((entry) => selected.has(entry.name));
-    void perform(name, (to, ids) =>
-      copySelection(client, from.location, to, entries, replace, ids),
+    void perform(name, (to, ids, created) =>
+      copySelection(client, from.location, to, entries, replace, ids, created),
     );
   };
   const upload = (name: PaneName, paths: readonly string[]) =>
     !paths.length
       ? Promise.resolve()
-      : perform(name, async (to, ids) => {
+      : perform(name, async (to, ids, created) => {
           for (const path of paths) {
-            const at = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+            const at = /^[A-Za-z]:|^\\\\/.test(path)
+              ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+              : path.lastIndexOf("/");
             if (at < 0) throw new Error("The file picker returned an invalid path.");
             const parent =
               at === 0 || (at === 2 && path[1] === ":") ? path.slice(0, at + 1) : path.slice(0, at);
@@ -132,6 +160,7 @@ export function SftpPage({
               [entry],
               replace,
               ids,
+              created,
             );
           }
         });
@@ -148,8 +177,8 @@ export function SftpPage({
       void client.onDrop(() => {});
     };
   }, [client]);
-  const transferRows = source.snapshot.transfers;
   const pane = (name: PaneName, model: PaneModel, setHost: (id: string) => void) => {
+    const operation = errors[name];
     const failure = groups
       .filter((group) => group.store === model.store && group.path === model.side.path)
       .flatMap((group) => group.ids)
@@ -157,13 +186,20 @@ export function SftpPage({
       .find((status) => status?.kind === "failed");
     return (
       <FilePane
+        key={name + model.host}
         name={name}
         model={model}
         hosts={hosts}
         links={links}
         setHost={setHost}
         client={client}
-        failure={failure?.kind === "failed" ? failure.reason : undefined}
+        failure={
+          operation?.host === model.host && operation?.path === model.side.path
+            ? operation.message
+            : failure?.kind === "failed"
+              ? failure.reason
+              : undefined
+        }
         onCopy={(names) => copy(name, names)}
         onPick={async (folder) => {
           try {
@@ -238,16 +274,12 @@ export function SftpPage({
             <span>
               {group.ids.length} files → {group.path}
             </span>
-            <button
-              className="btn"
-              type="button"
-              onClick={() => void source.store.cancelGroup(group.ids)}
-            >
+            <button className="btn" type="button" onClick={() => void queue.cancelGroup(group.ids)}>
               Cancel group
             </button>
           </div>
         ))}
-      <Transfers transfers={transferRows} store={source.store} />
+      <Transfers transfers={transferRows} store={queue} />
       {[source, destination].map(
         (model) =>
           model.snapshot.prompt && (

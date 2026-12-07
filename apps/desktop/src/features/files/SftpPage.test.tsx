@@ -102,3 +102,121 @@ it("keeps the destination on navigation during enqueue and ignores an empty pick
   pending.resolve(42);
   await expect.element(dest.getByLabelText("Destination path")).toHaveValue("/home/ops/deploy");
 });
+
+const hosts = [
+  { id: "db", label: "db", protocol: "ssh" as const },
+  { id: "idle", label: "Idle test host", protocol: "ssh" as const },
+];
+const shell = { unlockVaultThen: () => {} };
+it("keeps a partial-copy error through refreshes and shows newly created empty folders", async () => {
+  const client = fakeFiles();
+  const local = client.localList.bind(client);
+  vi.spyOn(client, "localList").mockImplementation(async (path) => {
+    if (path === "/home/me/empty") return { path, parent: "/home/me", entries: [] };
+    const list = await local(path);
+    return path === "/home/me"
+      ? {
+          ...list,
+          entries: [
+            ...list.entries,
+            { name: "empty", kind: "dir", size: null, modified: null, mode: null },
+          ],
+        }
+      : list;
+  });
+  const original = client.change.bind(client);
+  vi.spyOn(client, "change").mockImplementation((id, c) =>
+    c.kind === "mkdir" && c.path.endsWith("/photos")
+      ? Promise.reject(new Error("Directory creation refused"))
+      : original(id, c),
+  );
+  const page = await render(
+    <SftpPage
+      shell={shell}
+      client={client}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const source = page.getByRole("region", { name: "Source", exact: true }),
+    dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
+  await source
+    .getByRole("row")
+    .filter({ hasText: "photos" })
+    .click({ modifiers: ["Control"] });
+  // Files sort after folders; include both regular and folder selections with the file first in the picker.
+  vi.spyOn(client, "pick").mockResolvedValue(["/home/me/notes.txt", "/home/me/photos"]);
+  await dest.getByRole("button", { name: "Pick files" }).click();
+  await expect.element(dest.getByRole("alert")).toHaveTextContent("Directory creation refused");
+  await dest.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(dest.getByRole("alert")).toHaveTextContent("Directory creation refused");
+  await expect
+    .element(page.getByRole("list", { name: "Transfers" }).getByText("notes.txt"))
+    .toBeVisible();
+  await source.getByRole("row").filter({ hasText: "empty" }).click();
+  await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await expect.element(dest.getByRole("row").filter({ hasText: "empty" })).toBeVisible();
+});
+it("keeps the queue and a destination failure visible after selecting a disconnected source", async () => {
+  const client = fakeFiles({ failAlways: ["notes.txt"], tickMs: 30 });
+  const page = await render(
+    <SftpPage
+      shell={shell}
+      client={client}
+      target="db"
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const source = page.getByRole("region", { name: "Source", exact: true }),
+    dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
+  await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await source.getByRole("combobox").selectOptions("idle");
+  await expect.element(source.getByText("No listing is cached for this host.")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Retry notes.txt" })).toBeVisible();
+  await expect.element(dest.getByRole("alert")).toBeVisible();
+});
+
+it("keeps a tab stop after scrolling and resets the virtual list on host change", async () => {
+  const client = fakeFiles();
+  const items = Array.from({ length: 300 }, (_, i) => ({
+    kind: "file" as const,
+    name: "item-" + String(i).padStart(3, "0"),
+    size: i,
+    mode: 0o600,
+    modified: 0,
+  }));
+  vi.spyOn(client, "localList").mockResolvedValue({
+    path: "/home/me",
+    parent: "/home",
+    entries: items,
+  });
+  const page = await render(
+    <SftpPage
+      shell={shell}
+      client={client}
+      target=""
+      hosts={hosts}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const source = page.getByRole("region", { name: "Source", exact: true });
+  await source.getByRole("row").filter({ hasText: "item-000" }).click();
+  const container = source.getByRole("grid").element().parentElement!;
+  container.scrollTop = 28 * 200;
+  container.dispatchEvent(new Event("scroll"));
+  await expect.element(source.getByRole("row").filter({ hasText: "item-200" })).toBeVisible();
+  const tab = source.element().querySelector<HTMLElement>("tr[data-row][tabindex='0']");
+  expect(tab).not.toBeNull();
+  await source.getByRole("combobox").selectOptions("db");
+  await source.getByRole("button", { name: "Connect to browse" }).click();
+  await expect.element(source.getByRole("row").filter({ hasText: "app.log" })).toBeVisible();
+});

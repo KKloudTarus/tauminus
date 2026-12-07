@@ -331,6 +331,7 @@ pub(crate) async fn sftp_list(
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum ChangeSpec {
     Mkdir { path: String },
+    TransferMkdir { parent: String, name: String },
     RemoveFile { path: String },
     RemoveDir { path: String },
     Rename { from: String, to: String },
@@ -348,6 +349,9 @@ pub(crate) async fn sftp_change(
     let sftp = files.sftp(session(id))?;
     let result = match &change {
         ChangeSpec::Mkdir { path } => sftp.mkdir(checked(path)?).await,
+        ChangeSpec::TransferMkdir { .. } => {
+            return Err(invalid("This operation requires a local destination"));
+        }
         ChangeSpec::RemoveFile { path } => sftp.remove_file(checked(path)?).await,
         ChangeSpec::RemoveDir { path } => sftp.remove_dir(checked(path)?).await,
         ChangeSpec::Rename { from, to } => sftp.rename(checked(from)?, checked(to)?).await,
@@ -399,7 +403,9 @@ fn read_local(path: &Path, limit: usize) -> Result<Listing, CommandError> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| as_number(d.as_secs()));
         entries.push(EntryView {
-            name: entry.file_name().to_string_lossy().into_owned(),
+            name: entry.file_name().into_string().map_err(|_| {
+                invalid("This folder contains a name that cannot be represented as text")
+            })?,
             kind,
             size: as_number(metadata.len()),
             modified,
@@ -408,7 +414,10 @@ fn read_local(path: &Path, limit: usize) -> Result<Listing, CommandError> {
     }
     Ok(Listing {
         parent: path.parent().map(|p| p.to_string_lossy().into_owned()),
-        path: path.to_string_lossy().into_owned(),
+        path: path
+            .to_str()
+            .ok_or_else(|| invalid("This folder path cannot be represented as text"))?
+            .to_owned(),
         entries,
     })
 }

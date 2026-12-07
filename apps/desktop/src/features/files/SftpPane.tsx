@@ -51,7 +51,7 @@ export function FilePane({
   name: PaneName;
   model: PaneModel;
   client: FilesClient;
-  hosts: readonly HostView[];
+  hosts: readonly Pick<HostView, "id" | "label" | "protocol">[];
   links: ReadonlyMap<string, LinkView>;
   setHost: (host: string) => void;
   onCopy: (names: readonly string[]) => void;
@@ -180,6 +180,9 @@ export function FilePane({
   const one = side.selected.size === 1 ? rows.find((r) => side.selected.has(r.name)) : undefined;
   const start = Math.min(rows.length, Math.max(0, Math.floor(top / 28) - 8));
   const end = Math.min(rows.length, start + 48);
+  const tabName = rows.slice(start, end).some((r) => r.name === active)
+    ? active
+    : rows[start]?.name;
   return (
     // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- pane accepts drops and provides equivalent picker buttons.
     <section
@@ -322,7 +325,7 @@ export function FilePane({
                     data-row={start + i}
                     aria-rowindex={start + i + 2}
                     aria-selected={side.selected.has(r.name)}
-                    tabIndex={active === r.name || (!active && start + i === 0) ? 0 : -1}
+                    tabIndex={tabName === r.name ? 0 : -1}
                     draggable={r.kind === "file" || r.kind === "dir"}
                     onDragStart={(e) => {
                       drag.current = side.selected.has(r.name) ? [...side.selected] : [r.name];

@@ -33,11 +33,14 @@ impl Drops {
     pub(crate) fn dropped(&self, paths: &[std::path::PathBuf], x: f64, y: f64) {
         let channel = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(channel) = channel.as_ref() {
-            let paths = paths
+            let Some(paths) = paths
                 .iter()
                 .take(MAX_PATHS)
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
+                .map(|p| p.to_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return;
+            };
             let _ = channel.send(DroppedFiles { paths, x, y });
         }
     }

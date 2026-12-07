@@ -75,3 +75,30 @@ it("does not create an incomplete folder when its listing exceeded the host cap"
   expect(queue).not.toHaveBeenCalled();
   expect(ids).toEqual([]);
 });
+
+it("copies regular descendants on either side of a link and retains Unix backslashes", async () => {
+  const client = fakeFiles();
+  vi.spyOn(client, "localList").mockResolvedValue({
+    path: "/local/folder",
+    parent: "/local",
+    entries: [
+      { kind: "file", name: "before", modified: null, size: 1, mode: null },
+      { kind: "link", name: "alias", modified: null, size: null, mode: null },
+      { kind: "file", name: "after\\name", modified: null, size: 1, mode: null },
+    ],
+  });
+  vi.spyOn(client, "change").mockResolvedValue();
+  const upload = vi.spyOn(client, "upload").mockResolvedValue(1);
+  await copySelection(
+    client,
+    { host: "", path: "/local" },
+    { host: "remote", session: 1, path: "/target" },
+    [{ kind: "dir", name: "folder" }],
+    false,
+    [],
+  );
+  expect(upload.mock.calls.map((call) => call[1])).toEqual([
+    "/local/folder/before",
+    "/local/folder/after\\name",
+  ]);
+});

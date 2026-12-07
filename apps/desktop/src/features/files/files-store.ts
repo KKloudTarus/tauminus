@@ -145,6 +145,11 @@ export class FilesStore {
     }
   }
 
+  async openQueue(): Promise<void> {
+    this.#set({ ...this.#state, status: "open" });
+    await this.refreshQueue();
+  }
+
   refreshQueue(): Promise<void> {
     return this.#afterAction();
   }
@@ -444,7 +449,12 @@ export class FilesStore {
       // A row first seen as completed counts only for this session: older
       // rows of the queue landed before this view existed.
       const mine = was !== undefined || t.session === this.#session;
-      if (t.status.kind === "completed" && was !== "completed" && mine) {
+      if (
+        t.status.kind === "completed" &&
+        was !== "completed" &&
+        mine &&
+        (this.#state.local.path || this.#state.remote.path)
+      ) {
         landed.add(t.direction === "download" ? "local" : "remote");
       }
     }

@@ -242,3 +242,39 @@ async fn local_pane_owner_can_change_a_mode_zero_file_without_reading_it() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn listing_refuses_unrepresentable_names_before_exposing_an_action() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = std::env::temp_dir().join(format!("tauminus-pane-names-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let invalid = dir.join(std::ffi::OsStr::from_bytes(b"notes-\xff"));
+    let literal = dir.join("notes-\u{fffd}");
+    std::fs::write(&invalid, b"first").unwrap();
+    std::fs::write(&literal, b"second").unwrap();
+    assert!(read_local(&dir, 100).is_err());
+    assert_eq!(std::fs::read(&literal).unwrap(), b"second");
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"first");
+    std::fs::remove_file(invalid).unwrap();
+    assert_eq!(
+        read_local(&dir, 100).unwrap().entries[0].name,
+        "notes-\u{fffd}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn remote_folder_component_uses_the_download_name_policy() {
+    let dir = std::env::temp_dir().join(format!("tauminus-pane-component-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let make = |name: &str| ChangeSpec::TransferMkdir {
+        parent: dir.to_str().unwrap().into(),
+        name: name.into(),
+    };
+    assert!(local::local_change(make("notes\u{202e}")).await.is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    local::local_change(make("notes")).await.unwrap();
+    assert!(dir.join("notes").is_dir());
+    std::fs::remove_dir_all(dir).unwrap();
+}
