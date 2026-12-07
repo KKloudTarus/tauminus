@@ -198,6 +198,7 @@ export type WorkspaceAction = "save" | "open" | "delete" | "retained";
 
 export interface SnippetTarget {
   project?: string | undefined;
+  serialPort?: string | undefined;
   pane: PaneId;
   host: string | null;
   label: string;
@@ -1617,10 +1618,13 @@ export class AppShell {
         const spec = controller.spec;
         const host = sessionHost(spec)?.id ?? savedHostId(spec);
         if (host === undefined && spec?.kind === "unavailable") continue;
+        const title = tab.name || controller.title || controller.defaultTitle;
+        const serialPort = spec?.kind === "serial" ? spec.port.path : undefined;
         targets.push({
           pane,
           host: host ?? null,
-          label: tab.name || controller.title || controller.defaultTitle,
+          label: serialPort ? `${title} (serial port ${serialPort})` : title,
+          serialPort,
           project: paneProjectPath(spec, tab, this.projects.getSnapshot().projects),
           session: controller.sessionId,
         });

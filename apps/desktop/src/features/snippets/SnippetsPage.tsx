@@ -54,7 +54,9 @@ export function SnippetsPage({
   const { hostLinks } = useSyncExternalStore(shell.subscribe, shell.getState);
   const targets = shell.snippetTargets();
   const own = targets.filter((t) => t.host === (host?.id ?? null));
-  const defaultTarget = own.find((t) => t.pane === shell.workspace.activeTab?.focused) ?? own[0];
+  const implicit = own.filter((target) => target.serialPort === undefined);
+  const defaultTarget =
+    implicit.find((t) => t.pane === shell.workspace.activeTab?.focused) ?? implicit[0];
   const name = host?.label ?? "This computer";
   const [query, setQuery] = useState("");
   const [deleting, setDeleting] = useState<SnippetView>();
@@ -201,7 +203,7 @@ export function SnippetsPage({
           (pane {singleTarget.pane}).
         </p>
       )}
-      {!own.length && (
+      {!defaultTarget && !singleTarget && (
         <div>
           No terminal open on {name}. Snippets run in an open terminal.{" "}
           <button type="button" className={button} onClick={() => void onOpen()}>

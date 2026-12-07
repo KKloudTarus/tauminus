@@ -212,6 +212,7 @@ export function HostToolsDialog({
   const { projects } = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const { hostLinks, lastLive } = useSyncExternalStore(shell.subscribe, shell.getState);
   const [target, setTarget] = useState(initialHost ?? "");
+  const [paletteSnippet, setPaletteSnippet] = useState(initialSnippet);
   const selected = useRef(target);
   const [dirty, setDirty] = useState(false);
   const [tunnelEditing, setTunnelEditing] = useState(false);
@@ -313,6 +314,7 @@ export function HostToolsDialog({
     if (editor.current(started)) finishEditing();
   };
   const changeTarget = (id: string) => {
+    if (id !== selected.current) setPaletteSnippet(undefined);
     selected.current = id;
     setTarget(id);
     setConfirmDelete(false);
@@ -783,7 +785,7 @@ export function HostToolsDialog({
                         shell={shell}
                         store={shell.snippets}
                         host={host}
-                        initial={initialSnippet}
+                        initial={paletteSnippet}
                         onOpen={openTerminal}
                         onEditing={setSnippetEditing}
                         onSaving={setSnippetSaving}

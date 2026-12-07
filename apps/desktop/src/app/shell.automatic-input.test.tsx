@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { connectedLink, reconnectingLink, unreachableLink } from "@/features/hosts/test-support.ts";
+import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { afterEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -95,6 +96,7 @@ it.each([false, true])(
       port: { path: "COM7", baud: 9600, dataBits: 8, parity: "none", stopBits: 1, flow: "none" },
     });
     const [serial] = await mount(shell);
+    shell.workspace.renameTab(shell.workspace.activeTab!.id, "Terminal");
     const write = vi.spyOn(serial!, "type");
     const library = shell.snippets!.getSnapshot().snippets;
     const choices = paletteCommands(
@@ -113,14 +115,77 @@ it.each([false, true])(
     if (withLocal) shell.workspace.newTab(HOME_TERMINAL);
     const panel = await openSnippets(shell);
     const form = panel.getByRole("form");
+    await expect
+      .element(panel.getByText(/Run and Paste use Terminal \(serial port COM7\)/u))
+      .toBeVisible();
     await form.getByRole("button", { name: "Run", exact: true }).click();
     await expect.poll(() => write.mock.calls.map(([text]) => text)).toEqual(["status\r"]);
     expect(gate.mock.calls.length).toBeGreaterThan(0);
     await panel.getByRole("button", { name: "Close results" }).click();
     await panel.getByRole("button", { name: "Run on sessions" }).click();
-    expect(panel.getByRole("checkbox", { name: /COM7/u }).all()).toHaveLength(1);
+    const port = panel.getByRole("checkbox", { name: /Terminal \(serial port COM7\)/u });
+    await expect.element(port).not.toBeChecked();
+    await port.click();
+    await panel.getByRole("form").getByRole("button", { name: "Run on sessions" }).click();
+    await expect
+      .poll(() => write.mock.calls.map(([text]) => text))
+      .toEqual(["status\r", "status\r"]);
+    await panel.getByRole("button", { name: "Close results" }).click();
+    const run = panel.getByRole("button", { name: "Run on This computer" });
+    const paste = panel.getByRole("button", { name: "Paste", exact: true });
+    expect(run.element().matches(":disabled")).toBe(!withLocal);
+    expect(paste.element().matches(":disabled")).toBe(!withLocal);
+    expect(
+      panel.getByRole("button", { name: "Open terminal on This computer" }).all(),
+    ).toHaveLength(withLocal ? 0 : 1);
   },
 );
+
+it("switches a palette snippet from the captured host to the explicitly selected host", async () => {
+  const hosts = fakeHosts();
+  await hosts.saveHost({ label: "First", address: "first.test", protocol: "ssh" });
+  const saved = await hosts.saveHost({ label: "Second", address: "second.test", protocol: "ssh" });
+  const first = saved.hosts.find((host) => host.label === "First")!;
+  const second = saved.hosts.find((host) => host.label === "Second")!;
+  const shell = make(
+    () => allowed,
+    hosts,
+    fakeSnippets(() => []),
+    {
+      open: (_spec, size, events) =>
+        fakeSessions.open({ kind: "local", project: "home" }, size, events),
+    },
+  );
+  await shell.hosts.load();
+  await shell.snippets!.save({ id: null, name: "Where", folder: null, body: "pwd" });
+  const open = async (host: typeof first) => {
+    const spec = specFor(host);
+    if (typeof spec === "string") throw Error(spec);
+    shell.workspace.newTab({ host: host.id, project: "home", kind: "terminal" }, spec);
+    const [controller] = await mount(shell);
+    return vi.spyOn(controller!, "type");
+  };
+  const writeSecond = await open(second);
+  const writeFirst = await open(first);
+  shell.chooseSnippet(shell.snippets!.getSnapshot().snippets[0]!.id);
+  await render(
+    <HostToolsDialog
+      shell={shell}
+      initialHost={first.id}
+      initialSection="Terminal tools"
+      initialSnippet={shell.getState().hostTools!.snippet}
+      onClose={() => {}}
+    />,
+  );
+  const dialog = page.getByRole("dialog", { name: "Host tools" });
+  await expect
+    .element(dialog.getByRole("form").getByRole("button", { name: "Run", exact: true }))
+    .toBeVisible();
+  await dialog.getByRole("combobox", { name: "Target host" }).selectOptions(second.id);
+  await dialog.getByRole("button", { name: "Run on Second" }).click();
+  await expect.poll(() => writeSecond.mock.calls.map(([text]) => text)).toEqual(["pwd\r"]);
+  expect(writeFirst).not.toHaveBeenCalled();
+});
 
 it("cancels a pending lookup before the send gate receives any command", async () => {
   const client = fakeSnippets(() => []);
