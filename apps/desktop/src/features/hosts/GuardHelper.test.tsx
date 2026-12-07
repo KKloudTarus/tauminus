@@ -12,11 +12,13 @@ import {
   ENDPOINT,
   FakeGuard,
   loginAt,
+  NO_BUNDLED_HELPER_REASON,
   NOEXEC_REASON,
   OS_LOOKUP,
   PUBLISH_UNSUPPORTED_REASON,
   SHA256,
   UNCHECKED_REASON,
+  UNSUPPORTED_TARGET_REASON,
   VERSION,
   WINDOWS_REASON,
 } from "@/ipc/fake-guard.ts";
@@ -30,6 +32,7 @@ import {
   ManualStep,
   NO_LINK_REASON,
   RETARGETED_REASON,
+  UNBOUND_REASON,
   helperAction,
   helperSize,
 } from "./GuardHelper.tsx";
@@ -454,7 +457,7 @@ describe("GuardHelperSection", () => {
     await expect.element(part.getByRole("button", { name: "Install helper" })).toBeVisible();
   });
 
-  it("never shows a no-link status once the host's login is known", async () => {
+  it("shows a fresh no-link status as it is, and never one read before a reconnect", async () => {
     const guard = new FakeGuard();
     const client = () => Promise.resolve(guard);
     const at = (watch: LoginWatch) => (
@@ -465,10 +468,11 @@ describe("GuardHelperSection", () => {
     guard.setHost(HOST, { noLink: true });
     const view = await render(at(up()));
     const part = view.getByRole("region", { name: "Guard helper" });
-    await expect.element(part.getByRole("button", { name: "Check again" })).toBeVisible();
-    expect(part.getByText(NO_LINK_REASON).elements()).toEqual([]);
-    // The link cycles; the next status is slow. The cached no-link status
-    // stays hidden until the status of the new login lands.
+    await expect.element(part).toMatchTextContent(NO_LINK_REASON);
+    expect(part.getByText(RETARGETED_REASON).elements()).toEqual([]);
+    expect(part.getByRole("button").elements()).toEqual([]);
+    // The link cycles; the next status is slow. The no-link status read
+    // before stays hidden until the status of the new login lands.
     guard.setHost(HOST, { noLink: false });
     await view.rerender(at(DOWN));
     const release = guard.holdStatus();
@@ -479,6 +483,38 @@ describe("GuardHelperSection", () => {
     await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
     release();
     await expect.element(part.getByRole("button", { name: "Install helper" })).toBeVisible();
+  });
+
+  it.each([
+    ["an unsupported target", { unsupportedTarget: true }, UNSUPPORTED_TARGET_REASON],
+    ["no matching build", { noBundledHelper: true }, NO_BUNDLED_HELPER_REASON],
+  ] as const)(
+    "shows why a system with %s has no helper, with nothing to retry",
+    async (_, patch, reason) => {
+      const guard = new FakeGuard();
+      // The backend stops before it has a lease: the status names no login.
+      guard.setHost(HOST, patch);
+      expect((await guard.helperStatus(HOST)).login).toBeNull();
+      const { part } = await section(guard);
+      await expect.element(part).toMatchTextContent(reason);
+      expect(part.getByText(RETARGETED_REASON).elements()).toEqual([]);
+      expect(part.getByText(UNBOUND_REASON).elements()).toEqual([]);
+      expect(part.getByRole("button").elements()).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["an install", {}],
+    ["a removal", { checkFailed: true }],
+  ] as const)("never offers %s read without a login", async (_, patch) => {
+    const guard = new FakeGuard();
+    // The host resolves to no login, and its status names none.
+    guard.setHost(HOST, { ...patch, login: null });
+    const { part } = await section(guard);
+    await expect.element(part).toMatchTextContent(UNBOUND_REASON);
+    expect(part.getByRole("button", { name: "Install helper" }).elements()).toEqual([]);
+    expect(part.getByRole("group", { name: "Remove the file by hand" }).elements()).toEqual([]);
+    expect(part.getByText("rm ").elements()).toEqual([]);
   });
 
   it("offers the install in the launcher's dialog when the link comes up", async () => {

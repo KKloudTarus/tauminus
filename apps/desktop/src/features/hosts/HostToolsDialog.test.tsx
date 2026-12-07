@@ -9,7 +9,7 @@ import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
 import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
-import { FakeGuard, VERSION, loginAt } from "@/ipc/fake-guard.ts";
+import { FakeGuard, VERSION, WINDOWS_REASON, loginAt } from "@/ipc/fake-guard.ts";
 import { fakeHostLinks, setFakeLink } from "@/ipc/fake-host-links.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
@@ -27,7 +27,7 @@ import type {
 
 import { GROUP_CHANGING } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
-import { CHECKING_LOGIN, NO_LINK_REASON } from "./GuardHelper.tsx";
+import { CHECKING_LOGIN, NO_LINK_REASON, RETARGETED_REASON } from "./GuardHelper.tsx";
 import { HostToolsDialog } from "./HostToolsDialog.tsx";
 
 const shells: AppShell[] = [];
@@ -1696,6 +1696,19 @@ describe("Host tools guard helper", () => {
     await page.getByRole("button", { name: "Reconnect" }).click();
     await expect.element(part.getByRole("button", { name: "Install helper" })).toBeVisible();
     expect(part.getByText(NO_LINK_REASON).elements()).toHaveLength(0);
+  });
+
+  it("shows why a connected Windows host has no helper, with nothing to retry", async () => {
+    const { app, guard, shown } = await guardedTools();
+    // The backend stops at the host's system: its status names no login.
+    guard.setHost(shown.id, { windows: true });
+    expect((await guard.helperStatus(shown.id)).login).toBeNull();
+    await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
+    const part = page.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent(WINDOWS_REASON);
+    expect(part.getByText(RETARGETED_REASON).elements()).toHaveLength(0);
+    expect(part.getByText("login changed").elements()).toHaveLength(0);
+    expect(part.getByRole("button").elements()).toHaveLength(0);
   });
 
   it("keeps the offer for the user a vault identity logs in as", async () => {

@@ -99,18 +99,38 @@ const NO_LINK: HelperState = {
   remove: null,
 };
 
+/** What shows for an offer or a removal step read without a login. */
+export const UNBOUND_REASON =
+  "The guard helper was read without the host's login, so nothing is offered. Check again.";
+
+const UNBOUND: HelperState = { ...RETARGETED, reason: UNBOUND_REASON };
+
+/**
+ * Whether `helper` asks the user to act on the server it was read on: an
+ * install or update offer, or a removal step. Every other verdict only says
+ * what the server is (a Windows host, a system without a build, noexec, an
+ * installed helper, the no-link status) and carries no command.
+ */
+export function actionable(helper: HelperState): boolean {
+  return helperAction(helper)?.kind === "offer" || removeStep(helper) !== null;
+}
+
 /**
  * The helper of `status` under the host's `current` login, as the backend
- * gives both. A status read under another binding is about another server,
- * and one that names no login (a no-link status) was read without one: both
- * drop their advice, and the user checks again.
+ * gives both, for a status read under the current login revision. A verdict
+ * that carries no command shows as the backend gives it, with or without a
+ * login: the revision it was read under is its proof of freshness. An offer
+ * or a removal step shows only under its own binding: one read under another
+ * binding is about another server (the host's login changed), and one read
+ * without a login is not bound to any. Both show Check again in its place.
  */
 export function helperFor(
   status: GuardHelperStatusView,
   current: CheckedLoginView | null,
 ): HelperState {
-  if (status.login !== null && status.login.binding === current?.binding) return status.helper;
-  return RETARGETED;
+  if (!actionable(status.helper)) return status.helper;
+  if (status.login === null) return UNBOUND;
+  return status.login.binding === current?.binding ? status.helper : RETARGETED;
 }
 
 /**

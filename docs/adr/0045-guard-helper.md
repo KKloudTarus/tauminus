@@ -1018,8 +1018,12 @@ another way, the code's way is recorded here.
   revision has answered, the link is connected, the status was read under
   that revision, and the status's binding equals that login's. Each known
   login reads the status again, and so do Check again and the read after an
-  install; a read that a newer one overtook is dropped. A status that names
-  no login, such as the no-link status, never shows under a known login.
+  install; a read that a newer one overtook is dropped. Only an offer or a
+  removal step needs the binding: a verdict with no command (a Windows host,
+  a system without a build, noexec, the no-link status, an installed helper)
+  shows the backend's reason once read under the current revision, with or
+  without a login. An offer or a removal step read without a login never
+  shows.
   While the lookup or the read for it is pending, the view says it is
   checking the current login and shows no command: it never falls back to
   the login or the status read before. While the link is down it shows the

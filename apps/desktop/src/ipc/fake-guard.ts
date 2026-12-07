@@ -67,6 +67,12 @@ export const ENDPOINT = "dev@web.lan:22";
 
 /** The backend's reason when it has no link to the host. */
 export const NO_LINK_STATUS = "The host is not connected.";
+/** What a host whose system has no helper build says. */
+export const UNSUPPORTED_TARGET_REASON =
+  "Agents are unavailable on this guarded host: the guard helper is not built for its system.";
+/** What a host says when this app holds no helper for its system. */
+export const NO_BUNDLED_HELPER_REASON =
+  "This build of Tauminus does not include the guard helper for this host's system.";
 
 /**
  * A login as the backend names it: reaching `endpoint` through the jump
@@ -118,6 +124,10 @@ interface HostState {
    * login, as `Unavailable::NoLink` does.
    */
   noLink: boolean;
+  /** The host's system has no helper build (`unsupported-target`). */
+  unsupportedTarget: boolean;
+  /** This app holds no helper for the host's system (`no-bundled-helper`). */
+  noBundledHelper: boolean;
   /**
    * The login the host resolves to now: the one a status names, taken when
    * the status starts reading (`loginAt(ENDPOINT)` at first). `null` for a
@@ -182,6 +192,8 @@ export class FakeGuard implements GuardClient {
         hardlink: true,
         unchecked: false,
         noLink: false,
+        unsupportedTarget: false,
+        noBundledHelper: false,
         login: loginAt(ENDPOINT),
         older: null,
         installed: false,
@@ -218,6 +230,8 @@ export class FakeGuard implements GuardClient {
         | "hardlink"
         | "unchecked"
         | "noLink"
+        | "unsupportedTarget"
+        | "noBundledHelper"
         | "installed"
         | "login"
       >
@@ -395,18 +409,23 @@ export class FakeGuard implements GuardClient {
     const state = this.#host(hostId);
     const login = state.login;
     await this.#held;
-    if (state.noLink) {
+    // What stops the backend before it has a lease: its status names no
+    // login, as `checked_status` gives it when `see` fails.
+    const unseen: [string, string] | undefined = state.noLink
+      ? ["no-link", NO_LINK_STATUS]
+      : state.windows
+        ? ["windows-host", WINDOWS_REASON]
+        : state.unsupportedTarget
+          ? ["unsupported-target", UNSUPPORTED_TARGET_REASON]
+          : state.noBundledHelper
+            ? ["no-bundled-helper", NO_BUNDLED_HELPER_REASON]
+            : undefined;
+    if (unseen) {
+      const [code, reason] = unseen;
       return {
         hostId,
-        broker: { state: "none" },
-        helper: {
-          state: "unavailable",
-          code: "no-link",
-          reason: NO_LINK_STATUS,
-          action: null,
-          offer: null,
-          remove: null,
-        },
+        broker: state.live ? { state: "live" } : { state: "none" },
+        helper: { state: "unavailable", code, reason, action: null, offer: null, remove: null },
         login: null,
       };
     }
