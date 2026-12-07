@@ -509,3 +509,54 @@ fn the_release_workflow_puts_the_helpers_in_the_bundled_folder() {
     assert!(FLOW.contains("needs: guard-helper"));
     assert!(FLOW.contains("pattern: guard-helper-*"));
 }
+
+/// The macOS helpers are signed once, in the job that builds them and before
+/// it uploads them, so every bundle job ships the same bytes: a bundle job
+/// signs nothing and checks the helpers it bundles against the checksums the
+/// guard-helper job wrote.
+#[test]
+fn the_helpers_are_signed_before_upload_and_every_bundle_checks_their_bytes() {
+    const FLOW: &str = include_str!("../../../../../.github/workflows/release.yml");
+    // A job runs from its key, two spaces in, to the next key at that depth.
+    let job = |name: &str| {
+        let start = FLOW
+            .find(&format!("\n  {name}:\n"))
+            .unwrap_or_else(|| panic!("no job {name}"))
+            + 1;
+        let rest = &FLOW[start..];
+        let end = rest
+            .match_indices("\n  ")
+            .map(|(at, _)| at)
+            .find(|&at| rest[at + 3..].starts_with(|c: char| c.is_ascii_lowercase()))
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+    let helper = job("guard-helper");
+    let build = job("build");
+    let at = |text: &str, what: &str| {
+        text.find(what)
+            .unwrap_or_else(|| panic!("{what:?} is missing"))
+    };
+    // Signed, checked and size-capped, then hashed, then uploaded.
+    let sign = at(helper, "codesign --force --options runtime");
+    assert!(helper.contains("trap cleanup EXIT"), "the keychain cleanup");
+    assert!(helper.contains("3145728"), "the 3 MiB cap");
+    assert!(helper.contains("target/guard-helper-dist/tauminus-guard-$target"));
+    let sums = at(helper, "name: Write the helper checksums");
+    let upload = at(helper, "name: guard-helper-${{ matrix.name }}");
+    assert!(
+        sign < sums && sums < upload,
+        "signed after it was hashed or uploaded"
+    );
+    // The checksums travel apart from the bundled folder.
+    assert!(helper.contains("name: guard-sums-${{ matrix.name }}"));
+    // A bundle job never changes a helper, and checks each before tauri runs.
+    assert!(!build.contains("codesign"), "a bundle job signs a helper");
+    assert!(!build.contains("keychain"), "a bundle job opens a keychain");
+    let check = at(
+        build,
+        "name: Check the guard helpers against their checksums",
+    );
+    let tauri = at(build, "tauri-apps/tauri-action");
+    assert!(at(build, "pattern: guard-sums-*") < check && check < tauri);
+}
