@@ -616,6 +616,85 @@ it("a clean production run asks for its host name, and declining writes no bytes
 
 const osc633 = (mark: string) => "\x1b]633;" + mark + "\x07";
 
+it.each([false, true])(
+  "uses only the replacement connection's prompt after retry (marked replacement: %s)",
+  async (marked) => {
+    const hosts = fakeHosts();
+    const {
+      hosts: [host],
+    } = await hosts.saveHost({
+      label: "db-prod",
+      address: "retry.test",
+      protocol: "telnet",
+      tags: ["prod"],
+    });
+    const writes: string[] = [];
+    let connection: Parameters<SessionClient["open"]>[2];
+    const bytes = (text: string) => new TextEncoder().encode(text);
+    const prompt = osc633("A") + "$ " + osc633("B");
+    let finishOpen!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      finishOpen = resolve;
+    });
+    const shell = make(
+      () => allowed,
+      hosts,
+      fakeSnippets(() => []),
+      {
+        async open(spec, size, events) {
+          const retry = Boolean(connection);
+          connection = events;
+          const stream = await fakeSessions.open(spec, size, { ...events, onOutput: () => {} });
+          stream.writeAutomatic = async (text) => {
+            writes.push(text);
+            return allowed;
+          };
+          if (retry) {
+            events.onOutput(bytes("\r\nready" + (marked ? prompt : "$ ")));
+            await ready;
+          }
+          return stream;
+        },
+      },
+    );
+    await shell.hosts.load();
+    const spec = specFor(host!);
+    if (typeof spec === "string") throw Error(spec);
+    shell.workspace.newTab(HOME_TERMINAL, spec);
+    const [pane] = await mount(shell);
+    // Queue both protocols on the old connection. xterm will parse them
+    // after retry, while the replacement's open reply is still pending.
+    connection!.onOutput(bytes(prompt + "\x1b]133;A\x07$ \x1b]133;B\x07"));
+    connection!.onExit(null, true);
+    pane!.retry();
+    const buffer = pane!.terminal.buffer.active;
+    const line = () => buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true);
+    await vi.waitFor(() => expect(line()).toContain("ready$"));
+    expect(pane!.snippetPrompt).toBeUndefined();
+    finishOpen();
+    await vi.waitFor(() => expect(pane!.status.kind).toBe("running"));
+    const confirm = vi.fn<Parameters<AppShell["sendSnippet"]>[3]>(async () => true);
+    const report = vi.fn<Parameters<AppShell["sendSnippet"]>[4]>();
+    const run = (text: string) =>
+      shell.sendSnippet(shell.snippetTargets()[0]!, text, false, confirm, report, () => true);
+    await run("pwd\r");
+    connection!.onOutput(bytes(osc633("C") + osc633("D;0") + "\r\nnext" + prompt));
+    await vi.waitFor(() => expect(line()).toContain("next$"));
+    await run("date\r");
+    if (marked) {
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(confirm).toHaveBeenLastCalledWith(
+        expect.objectContaining({ host: "db-prod", typed: true, text: "date\n" }),
+      );
+      expect(writes).toEqual(["pwd\r", "date\r"]);
+    } else {
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "skipped" }));
+      expect(writes).toEqual(["pwd\r"]);
+    }
+  },
+);
+
 it.each([
   ["Bash", "", true],
   ["zsh", osc633("D"), true],

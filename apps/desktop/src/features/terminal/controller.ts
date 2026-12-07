@@ -862,14 +862,15 @@ export class TerminalController {
       return false;
     });
     this.terminal.parser.registerOscHandler(633, (data) => {
-      if (this.#config.shellIntegration && this.#guard) this.#snippetMarks.handle633(data);
+      if (this.#config.shellIntegration && this.#guard && this.#parsingCurrentOutput())
+        this.#snippetMarks.handle633(data);
       return false;
     });
     this.terminal.parser.registerOscHandler(133, (data) => {
       // Shell integration off for this session: its marks mean nothing here.
       if (!this.#config.shellIntegration) return false;
       this.#marks.handle(data);
-      if (this.#guard) this.#snippetMarks.handle(data);
+      if (this.#guard && this.#parsingCurrentOutput()) this.#snippetMarks.handle(data);
       this.#recorder?.shellMark(data);
       // A new prompt waits for input; a command that ended with a
       // non-zero status failed.
@@ -2163,9 +2164,14 @@ export class TerminalController {
     }
   }
 
-  #handleOsc52(raw: string): void {
+  /** Queued terminal output can still parse after a replacement session opens. */
+  #parsingCurrentOutput(): boolean {
     const parsing = this.#outputEpochs[0];
-    if (this.#disposed || (parsing && parsing.epoch !== this.#openEpoch)) return;
+    return !this.#disposed && (!parsing || parsing.epoch === this.#openEpoch);
+  }
+
+  #handleOsc52(raw: string): void {
+    if (!this.#parsingCurrentOutput()) return;
     const parsed = parseOsc52(raw);
     if (!parsed || parsed.payload.length > MAX_OSC52_PAYLOAD) return;
     const sessionId = this.#session?.id;
