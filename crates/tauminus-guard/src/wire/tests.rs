@@ -420,7 +420,7 @@ fn the_golden_frames_of_the_desktop_link_hold() {
     let written: Vec<String> = [
         ToDesktop::Hello {
             protocol: PROTOCOL,
-            version: "0.0.0",
+            version: env!("CARGO_PKG_VERSION"),
             os: "linux",
             arch: "x86_64",
             spool: "/home/a/.local/state/tauminus/agents/spool".into(),

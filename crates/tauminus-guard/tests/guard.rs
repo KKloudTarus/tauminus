@@ -537,10 +537,72 @@ fn an_authorized_hook_denies_if_its_durable_delivery_receipt_cannot_be_written()
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).starts_with("recording-failed: "));
-    let raw = fs::read_to_string(&broker.spool).unwrap();
-    let denial: Value = serde_json::from_str(raw.trim_end()).unwrap();
-    assert_eq!(denial["q"], proposal["request"]);
-    assert_eq!(denial["r"], "recording-failed");
+    // The broker reports the failure before its off-loop fallback writer
+    // can acquire the lock that this test just released.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let data = fs::read_to_string(&broker.spool).unwrap_or_default();
+        if data
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| row["q"] == proposal["request"] && row["r"] == "recording-failed")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no denial for the refused receipt"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    broker.finish();
+}
+
+#[test]
+fn concurrent_authorizations_only_confirm_checks_with_durable_receipts() {
+    let broker = Broker::start(4);
+    broker.auto_record.store(false, Ordering::Release);
+    let children: Vec<_> = (1..=4).map(|n| (key(n), broker.check(n, CLEAN))).collect();
+    let proposals: Vec<_> = (0..4).map(|_| broker.expect("call")).collect();
+    for proposal in &proposals {
+        broker.send(&ack(proposal, "recorded"));
+    }
+    let outcomes: Vec<_> = children
+        .into_iter()
+        .map(|(agent, child)| (agent, output_within(child, Duration::from_secs(5))))
+        .collect();
+    let finals: Vec<_> = broker
+        .drain(Duration::from_secs(2))
+        .into_iter()
+        .filter(|frame| frame["type"] == "call-finished")
+        .collect();
+    let data = fs::read_to_string(&broker.spool).unwrap();
+    let positives: Vec<_> = data
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["r"] == "allow-received")
+        .collect();
+    assert!(!positives.is_empty());
+    for (agent, output) in outcomes {
+        let proposal = proposals.iter().find(|f| f["agent"] == agent).unwrap();
+        let final_call = finals.iter().find(|f| f["request"] == proposal["request"]);
+        let received = positives.iter().any(|r| r["q"] == proposal["request"]);
+        match output.status.code() {
+            Some(0) => {
+                assert!(received);
+                assert_eq!(
+                    final_call.expect("accepted check confirmed")["outcome"],
+                    "allowed"
+                );
+            }
+            Some(2) => {
+                assert!(!received);
+                assert!(stderr(&output).starts_with("recording-failed: "));
+                assert!(final_call.is_none_or(|f| f["outcome"] == "denied"));
+            }
+            code => panic!("unexpected hook exit {code:?}"),
+        }
+    }
     broker.finish();
 }
 
@@ -829,10 +891,10 @@ fn output_within(mut child: Child, within: Duration) -> Output {
 fn the_17th_concurrent_held_call_is_denied() {
     let broker = Broker::start(17);
     broker.beat();
-    let mut children: Vec<Child> = (1..=16).map(|n| broker.check(n, FLAGGED)).collect();
-    let ids: Vec<Value> = (0..16)
-        .map(|_| broker.expect("held")["id"].clone())
+    let mut children: std::collections::HashMap<_, _> = (1..=16)
+        .map(|n| (key(n), broker.check(n, FLAGGED)))
         .collect();
+    let held: Vec<Value> = (0..16).map(|_| broker.expect("held")).collect();
     // Bounded, so a broker that holds the 17th fails here instead of after
     // the 300 s hold.
     let output = output_within(broker.check(17, FLAGGED), Duration::from_secs(20));
@@ -842,10 +904,12 @@ fn the_17th_concurrent_held_call_is_denied() {
         "{}",
         stderr(&output)
     );
-    for id in ids {
-        broker.send(&json!({"type": "answer", "id": id, "revision": 1, "decision": "allow"}));
-    }
-    for child in children.drain(..) {
+    // Every held slot was occupied when the 17th check was refused.
+    // Settle each user's answer independently of disk throughput.
+    for call in held {
+        broker
+            .send(&json!({"type": "answer", "id":call["id"], "revision": 1, "decision": "allow"}));
+        let child = children.remove(call["agent"].as_str().unwrap()).unwrap();
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     }

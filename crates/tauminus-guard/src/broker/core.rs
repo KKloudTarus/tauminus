@@ -634,7 +634,7 @@ impl Core {
             .collect();
         for (id, reason) in expired {
             if reason == Reason::RecordingFailed {
-                self.finish(id, Some(reason));
+                self.finish(id, Some(reason), false);
             } else {
                 self.deny(now, id, reason);
             }
@@ -762,15 +762,15 @@ impl Core {
             RecordStatus::RecordingFailed => Some(Reason::RecordingFailed),
             RecordStatus::RecordingBacklog => Some(Reason::RecordingBacklog),
         };
-        self.finish(id, reason);
+        self.finish(id, reason, false);
     }
 
     /// The runtime spools a denial when it cannot send the proposed record.
     pub(crate) fn unqueued(&mut self, id: u64, reason: Reason) {
-        self.finish(id, Some(reason));
+        self.finish(id, Some(reason), true);
     }
 
-    fn finish(&mut self, id: u64, reason: Option<Reason>) {
+    fn finish(&mut self, id: u64, reason: Option<Reason>, broker_spooling: bool) {
         let Some(call) = self.calls.remove(&id) else {
             return;
         };
@@ -789,7 +789,13 @@ impl Core {
         );
         self.out.push(Output::Reply(
             conn,
-            reason.map_or_else(Reply::allow, Reply::deny),
+            reason.map_or_else(Reply::allow, |reason| {
+                if broker_spooling {
+                    Reply::spooled_deny(reason)
+                } else {
+                    Reply::deny(reason)
+                }
+            }),
         ));
     }
 

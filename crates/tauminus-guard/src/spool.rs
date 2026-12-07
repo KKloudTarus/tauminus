@@ -193,18 +193,28 @@ impl Spool {
         command: Option<&str>,
         deadline: Instant,
     ) -> io::Result<()> {
-        self.append_record(agent, session, request, reason.id(), command, deadline)
+        self.append_record(
+            agent,
+            session,
+            request,
+            reason.id(),
+            command,
+            deadline,
+            None,
+        )
+        .map(drop)
     }
 
-    /// The check has received an authorized allow. Commit its receipt before
-    /// returning success even if the broker or desktop disconnects.
-    pub(crate) fn allow_received(
+    /// Write an ineligible candidate. The socket worker syncs it and waits
+    /// for the hook's explicit commitment while this record is locked.
+    pub(crate) fn deliver_allow(
         &self,
         agent: &Key,
         session: Option<&Key>,
         request: &Key,
         deadline: Instant,
-    ) -> io::Result<()> {
+        ready: &mut dyn FnMut(&fs::File) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         self.append_record(
             Some(agent),
             session,
@@ -212,9 +222,29 @@ impl Spool {
             ALLOW_RECEIVED,
             None,
             deadline,
+            Some(ready),
         )
     }
 
+    #[cfg(test)]
+    fn allow_received(
+        &self,
+        agent: &Key,
+        session: Option<&Key>,
+        request: &Key,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        self.deliver_allow(agent, session, request, deadline, &mut |file| {
+            file.sync_data()?;
+            Ok(true)
+        })
+        .map(drop)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the optional receipt handoff shares the denial spool's locked append"
+    )]
     fn append_record(
         &self,
         agent: Option<&Key>,
@@ -223,7 +253,8 @@ impl Spool {
         reason: &str,
         command: Option<&str>,
         deadline: Instant,
-    ) -> io::Result<()> {
+        ready: Option<&mut dyn FnMut(&fs::File) -> io::Result<bool>>,
+    ) -> io::Result<bool> {
         let _lock = self
             .lock(deadline)
             .ok_or_else(|| io::Error::other("lock"))?;
@@ -256,7 +287,7 @@ impl Spool {
         };
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
-        let mut data = sys::open_private(&self.data, true)?;
+        let mut data = sys::open_private(&self.data, false)?;
         let end = data.seek(SeekFrom::End(0))?;
         if end > 0 {
             let mut last = [0_u8];
@@ -266,24 +297,34 @@ impl Spool {
                 line.insert(0, b'\n');
             }
         }
+        // A leading '!' makes the candidate invalid JSON even if an
+        // interrupted write survives. A single leading space is valid JSON.
+        let marker = line.iter().position(|b| *b == b'{').unwrap_or(0);
+        if ready.is_some() {
+            line.insert(marker, b'!');
+        }
         counter.contents = Some(FileSize {
             records: records + 1,
             bytes: end + u64::try_from(line.len()).map_err(io::Error::other)?,
         });
         self.write_counter(&counter)?;
-        if reason == ALLOW_RECEIVED {
-            // Persist both directory entries before publishing the record.
-            // The final successful data sync is the hook's commit point.
+        // Reading the optional newline left the cursor at the append point.
+        if let Some(handoff) = ready {
             fs::File::open(&self.folder)?.sync_all()?;
-            if let Err(error) = data.write_all(&line).and_then(|()| data.sync_data()) {
-                data.set_len(end)?;
-                data.sync_data()?;
-                return Err(error);
+            data.write_all(&line)?;
+            if !handoff(&data)? {
+                return Ok(false);
             }
+            data.seek(SeekFrom::Start(
+                end + u64::try_from(marker).map_err(io::Error::other)?,
+            ))?;
+            data.write_all(b" ")?;
+            data.sync_data()?;
         } else {
             data.write_all(&line)?;
+            data.sync_data()?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn room_for_append(&self, counter: &mut Counter) -> io::Result<usize> {

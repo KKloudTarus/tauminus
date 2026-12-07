@@ -47,11 +47,8 @@ fn event(time_ms: u64, session: &str, reason: &str) -> GuardEvent {
     }
 }
 
-#[tokio::test]
-async fn locked_writes_reopen_with_the_vault_in_session_order() {
-    let dir = Dir::new();
-    let store_dir = dir.0.join("events");
-    let vault = Vault::new(
+fn fixture_vault(dir: &Dir) -> Arc<Vault> {
+    Vault::new(
         Arc::new(
             FileVaultBackend::new(
                 VaultFile::new(dir.0.join("vault.json")),
@@ -64,7 +61,14 @@ async fn locked_writes_reopen_with_the_vault_in_session_order() {
             }),
         ),
         DEFAULT_IDLE,
-    );
+    )
+}
+
+#[tokio::test]
+async fn locked_writes_reopen_with_the_vault_in_session_order() {
+    let dir = Dir::new();
+    let store_dir = dir.0.join("events");
+    let vault = fixture_vault(&dir);
     let password = || Secret::new("fixture master password".into());
     let store = Arc::new(FileGuardEventStore::new(store_dir.clone()));
     let audit = SealedGuardAudit::new(Arc::clone(&vault), Arc::clone(&store));
@@ -399,7 +403,7 @@ fn earlier_unconfirmed_allows_reopen_as_legacy_proposals() {
     assert_eq!(migrated[0], rows[0]);
     assert_eq!(
         version(&Connection::open(dir.0.join(FILE)).unwrap()).unwrap(),
-        2
+        3
     );
 }
 
@@ -616,4 +620,243 @@ fn a_positive_hook_receipt_requires_its_local_authorization_after_restart() {
         1
     );
     assert_eq!(session[0], authorization);
+}
+
+#[test]
+fn live_and_replayed_positives_report_the_authorizing_actor_to_both_views() {
+    let dir = Dir::new();
+    let secret = [17; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let store = FileGuardEventStore::new(dir.0.clone());
+    for (n, actor) in [(1u64, "user"), (2, "guard-helper")] {
+        let mut authorization = event(n, "one", "decision");
+        authorization.phase = GuardEventPhase::Authorization;
+        authorization.decision = "authorized-allow".into();
+        authorization.decided_by = actor.into();
+        authorization.call_id = Some(format!("{n:032x}"));
+        store
+            .append(&public, &GuardBatch::Call(authorization))
+            .unwrap();
+    }
+    drop(store);
+    let store = FileGuardEventStore::new(dir.0.clone());
+    for n in 1..=3 {
+        let mut observed = event(n, "one", "");
+        observed.call_id = Some(format!("{n:032x}"));
+        observed.decision = "allowed".into();
+        observed.decided_by = "transport".into();
+        observed.command = None;
+        if n == 2 {
+            store.append(&public, &GuardBatch::Call(observed)).unwrap();
+        } else {
+            observed.reason = "allow-received".into();
+            store
+                .append(
+                    &public,
+                    &GuardBatch::Spool {
+                        host: "build".into(),
+                        epoch: "actor-epoch".into(),
+                        records: vec![(n, observed)],
+                        dropped: None,
+                        time_ms: 4,
+                    },
+                )
+                .unwrap();
+        }
+    }
+    let mut unmatched = event(4, "one", "");
+    unmatched.call_id = Some(format!("{:032x}", 4));
+    unmatched.decision = "allowed".into();
+    store.append(&public, &GuardBatch::Call(unmatched)).unwrap();
+    drop(store);
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let mut raw = Vec::new();
+    store.for_each(&secret, |e| raw.push(e)).unwrap();
+    for view in [raw, store.read_session(&secret, "one").unwrap()] {
+        assert_eq!(
+            view.iter()
+                .filter(|e| e.decision == "allowed")
+                .map(|e| e.decided_by.as_str())
+                .collect::<Vec<_>>(),
+            ["user", "guard-helper"]
+        );
+        assert_eq!(
+            view.iter().filter(|e| e.decision == "unverified").count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn recovered_denials_only_credit_a_user_for_the_request_and_reason_they_decided() {
+    let dir = Dir::new();
+    let secret = [20; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let mut user = event(1, "one", "denied-by-user");
+    user.call_id = Some("cd".repeat(16));
+    user.phase = GuardEventPhase::Authorization;
+    user.decision = "authorized-deny".into();
+    user.decided_by = "user".into();
+    store
+        .append(&public, &GuardBatch::Call(user.clone()))
+        .unwrap();
+    drop(store);
+    let store = FileGuardEventStore::new(dir.0.clone());
+    let mut received = user;
+    received.phase = GuardEventPhase::Final;
+    received.decision = "denied".into();
+    received.decided_by = "guard-helper".into();
+    received.command = None;
+    let mut other_reason = received.clone();
+    other_reason.reason = "recording-failed".into();
+    let mut other_request = received.clone();
+    other_request.call_id = Some("ef".repeat(16));
+    store
+        .append(
+            &public,
+            &GuardBatch::Spool {
+                host: "build".into(),
+                epoch: "denials".into(),
+                records: vec![(1, received), (2, other_reason), (3, other_request)],
+                dropped: None,
+                time_ms: 3,
+            },
+        )
+        .unwrap();
+    let mut raw = Vec::new();
+    store.for_each(&secret, |e| raw.push(e)).unwrap();
+    for rows in [raw, store.read_session(&secret, "one").unwrap()] {
+        let final_actors: Vec<_> = rows
+            .iter()
+            .filter(|e| e.phase == GuardEventPhase::Final)
+            .map(|e| e.decided_by.as_str())
+            .collect();
+        assert_eq!(final_actors, ["user", "guard-helper", "guard-helper"]);
+    }
+}
+
+#[tokio::test]
+async fn a_restarted_writer_requires_an_open_vault_to_compare_a_launch_binding() {
+    let dir = Dir::new();
+    let vault = fixture_vault(&dir);
+    let password = || Secret::new("fixture master password".into());
+    vault.create(password()).await.unwrap();
+    let registration = |project: &str| GuardBatch::RegisterScope {
+        host: "build".into(),
+        agent: "agent-a".into(),
+        token: None,
+        session: "build/project/runtime".into(),
+        project: Some(project.into()),
+    };
+    let adapter = || {
+        SealedGuardAudit::new(
+            Arc::clone(&vault),
+            Arc::new(FileGuardEventStore::new(dir.0.clone())),
+        )
+    };
+    let writer = adapter();
+    writer
+        .append(registration("private-project"))
+        .await
+        .unwrap();
+    vault.lock().await;
+    writer
+        .append(registration("private-project"))
+        .await
+        .unwrap();
+    drop(writer);
+    let writer = adapter();
+    assert!(
+        writer
+            .append(registration("private-project"))
+            .await
+            .is_err()
+    );
+    vault.unlock(password()).await.unwrap();
+    assert!(writer.append(registration("other-project")).await.is_err());
+    writer
+        .append(registration("private-project"))
+        .await
+        .unwrap();
+    vault.lock().await;
+    writer
+        .append(registration("private-project"))
+        .await
+        .unwrap();
+    assert!(writer.append(registration("other-project")).await.is_err());
+    let db = Connection::open(dir.0.join(FILE)).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('launch_scopes') WHERE name='fingerprint'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn version_two_migration_keeps_the_sealed_actor_and_removes_the_clear_comparison_value() {
+    let dir = Dir::new();
+    let secret = [19; 32];
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    let path = dir.0.join(FILE);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(INIT).unwrap();
+    db.execute_batch("CREATE TABLE launch_scopes(host TEXT, agent TEXT, token TEXT,
+        fingerprint BLOB NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY(host,agent,token)) WITHOUT ROWID;
+        CREATE TABLE authorized_calls(binding BLOB PRIMARY KEY) WITHOUT ROWID; PRAGMA user_version=2;").unwrap();
+    let id = identity(&db).unwrap();
+    let mut auth = event(1, "one", "decision");
+    auth.call_id = Some("01".repeat(16));
+    auth.phase = GuardEventPhase::Authorization;
+    auth.decision = "authorized-allow".into();
+    auth.decided_by = "user".into();
+    let mut receipt = auth.clone();
+    receipt.phase = GuardEventPhase::Final;
+    receipt.decision = "allowed".into();
+    receipt.decided_by = "guard-helper".into();
+    receipt.command = None;
+    for (seq, event) in [(1, &auth), (2, &receipt)] {
+        let sealed = seal_event(
+            &format!("{id}/{seq}"),
+            &public,
+            &serde_json::to_vec(event).unwrap(),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(id,sealed) VALUES (?1,?2)",
+            params![seq, sealed],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO authorized_calls VALUES (?1)",
+        [binding(&id, &auth).unwrap()],
+    )
+    .unwrap();
+    let obsolete = b"old-public-scope-equality-marker";
+    db.execute(
+        "INSERT INTO launch_scopes VALUES ('build','old','',?1,x'1122')",
+        [obsolete.as_slice()],
+    )
+    .unwrap();
+    drop(db);
+    let store = FileGuardEventStore::new(dir.0.clone());
+    assert_eq!(
+        store.read_session(&secret, "one").unwrap()[1].decided_by,
+        "user"
+    );
+    store.append(&public, &GuardBatch::Call(receipt)).unwrap();
+    drop(store);
+    let bytes = fs::read(path).unwrap();
+    assert!(!bytes.windows(obsolete.len()).any(|part| part == obsolete));
+    let mut raw = Vec::new();
+    FileGuardEventStore::new(dir.0.clone())
+        .for_each(&secret, |e| raw.push(e))
+        .unwrap();
+    assert_eq!(raw.len(), 3);
+    assert!(raw.iter().all(|e| e.decided_by == "user"));
 }

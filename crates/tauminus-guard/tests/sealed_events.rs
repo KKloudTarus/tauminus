@@ -37,6 +37,7 @@ const AGENT: &str = "20000000000000000000000000000002";
 const DELAYED: &str = "printf sealedfixturelate";
 const FAIL_AUTHORIZATION: &str = "printf sealedfixtureauthorization";
 const FAIL_CONFIRMATION: &str = "printf sealedfixtureconfirmation";
+const DENY_CONFIRMATION: &str = "printf sealedfixturedenial";
 
 struct PausedWriter {
     writer: SealedGuardAudit,
@@ -56,7 +57,10 @@ impl GuardAudit for PausedWriter {
                     return Err(AuditError::Failed);
                 }
                 if event.phase == GuardEventPhase::Proposal
-                    && event.command.as_deref() == Some(FAIL_CONFIRMATION)
+                    && matches!(
+                        event.command.as_deref(),
+                        Some(FAIL_CONFIRMATION | DENY_CONFIRMATION)
+                    )
                 {
                     self.confirmation_id
                         .lock()
@@ -113,7 +117,8 @@ impl PolicySource for LocalHelper {
                 revision: 1,
                 active: true,
                 allow: vec![],
-                deny: vec![],
+                // Mark these harmless commands for the user's explicit decision.
+                deny: vec![FAIL_CONFIRMATION.into(), DENY_CONFIRMATION.into()],
                 confirm_name: None,
             })
         })
@@ -327,18 +332,51 @@ async fn a_real_hook_waits_for_the_locked_vault_writer_and_denies_when_the_write
         let accepted = hook(&live, command).await;
         assert!(accepted.status.success(), "{:?}", accepted.stderr);
     }
-    let delivered = hook(&live, FAIL_CONFIRMATION).await;
-    assert!(delivered.status.success(), "{:?}", delivered.stderr);
-    timeout(
-        Duration::from_secs(10),
-        audit.confirmation_failed.notified(),
-    )
-    .await
-    .unwrap();
-    // The failed post-delivery write closes this run. A fresh driver must
-    // recover the hook's own durable receipt without resending the command.
-    broker.stop(&host, None);
-    broker.start(&host, 3);
+    use tauminus_app::guard_broker::{ApprovalEvent, wire::Choice};
+    let mut live = live;
+    for (incarnation, command, choice) in [
+        (3, DENY_CONFIRMATION, Choice::Deny),
+        (4, FAIL_CONFIRMATION, Choice::Allow),
+    ] {
+        let mut approvals = broker.subscribe();
+        let answer = async {
+            let Some(ApprovalEvent::Request { approval, .. }) = approvals.next().await else {
+                panic!("missing approval");
+            };
+            assert_eq!(approval.command, command);
+            broker
+                .reply(&host, approval.id, approval.revision, choice, None)
+                .await
+        };
+        let (delivered, answer) = timeout(Duration::from_secs(20), async {
+            tokio::join!(hook(&live, command), answer)
+        })
+        .await
+        .unwrap();
+        assert!(
+            answer.is_err(),
+            "failed live final must leave the reply unconfirmed"
+        );
+        match choice {
+            Choice::Allow => assert!(delivered.status.success(), "{:?}", delivered.stderr),
+            Choice::Deny => {
+                assert_eq!(delivered.status.code(), Some(2));
+                assert!(
+                    String::from_utf8(delivered.stderr)
+                        .unwrap()
+                        .contains("denied-by-user")
+                );
+            }
+        }
+        timeout(
+            Duration::from_secs(10),
+            audit.confirmation_failed.notified(),
+        )
+        .await
+        .unwrap();
+        broker.stop(&host, None);
+        live = registered(&broker, &host, incarnation).await;
+    }
     let locked = fs::read_dir(&dir).unwrap();
     for file in locked {
         let bytes = fs::read(file.unwrap().path()).unwrap();
@@ -409,6 +447,16 @@ async fn a_real_hook_waits_for_the_locked_vault_writer_and_denies_when_the_write
         .unwrap();
     assert!(authorize < recovered);
     assert_eq!(rows[authorize].call_id, rows[recovered].call_id);
+    assert_eq!(rows[authorize].decided_by, "user");
+    assert_eq!(rows[recovered].decided_by, "user");
+    assert!(
+        rows.iter()
+            .any(|event| event.phase == GuardEventPhase::Final
+                && event.command.as_deref() == Some(DENY_CONFIRMATION)
+                && event.decision == "denied"
+                && event.reason == "denied-by-user"
+                && event.decided_by == "user")
+    );
     assert_eq!(
         rows.iter()
             .filter(|r| r.phase == GuardEventPhase::Final && r.decision == "allowed")

@@ -801,27 +801,43 @@ fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>, spool: O
                         SOCKET_FRAME,
                     )
                     .is_ok();
-                let Reply::Verdict { decision, reason } = reply;
+                let Reply::Verdict {
+                    decision, reason, ..
+                } = reply;
                 let report = if !written {
                     DeliveryReport::ClientGone
                 } else if decision == Choice::Allow
-                    && let Some((request, ..)) = &fallback
+                    && let Some((request, agent, session, _)) = &fallback
                 {
-                    let deadline = Instant::now() + REQUEST_READ;
-                    let receipt =
-                        wire::read_frame(&mut Deadline::new(stream, deadline), SOCKET_FRAME)
-                            .and_then(|body| wire::parse::<wire::HookReceipt>(&body));
-                    match receipt {
-                        Ok(receipt) if receipt.request == *request => match receipt.decision {
-                            Choice::Allow => DeliveryReport::Received,
-                            Choice::Deny => DeliveryReport::RecordingFailed,
-                        },
-                        _ => DeliveryReport::Unknown,
+                    match spool {
+                        Some(spool) => confirm_allow(
+                            stream,
+                            spool,
+                            agent,
+                            session.as_ref(),
+                            request,
+                            fs::File::sync_data,
+                        ),
+                        None => DeliveryReport::RecordingFailed,
                     }
                 } else {
                     DeliveryReport::Received
                 };
                 let _ = events.send(Event::Replied(conn, report));
+                if matches!(report, DeliveryReport::RecordingFailed)
+                    && decision == Choice::Allow
+                    && let (Some(spool), Some((request, agent, session, command))) =
+                        (spool, &fallback)
+                {
+                    let _ = spool.append(
+                        Some(agent),
+                        session.as_ref(),
+                        Some(request),
+                        Reason::RecordingFailed,
+                        Some(command.as_str()),
+                        Instant::now() + SPOOL_LOCK,
+                    );
+                }
                 // Persist the actual detached denial when the recorded proposal
                 // allowed, or the writer never persisted a decision.
                 if !written
@@ -849,6 +865,50 @@ fn serve(stream: &UnixStream, conn: ConnId, events: &SyncSender<Event>, spool: O
                     }
                 }
             }
+        }
+    }
+}
+
+/// All post-verdict disk I/O stays on this connection worker. A check that
+/// times out before the candidate sync finishes never sends a commitment.
+pub(crate) fn confirm_allow(
+    stream: &UnixStream,
+    spool: &Spool,
+    agent: &Key,
+    session: Option<&Key>,
+    request: &Key,
+    sync_candidate: impl Fn(&fs::File) -> io::Result<()>,
+) -> DeliveryReport {
+    let deadline = Instant::now() + crate::check::SPOOL_WRITE;
+    let mut offered = false;
+    let result = spool.deliver_allow(agent, session, request, deadline, &mut |file| {
+        sync_candidate(file)?;
+        let mut socket = Deadline::new(stream, deadline);
+        if Instant::now() >= deadline { return Ok(false); }
+        let ready = wire::ReceiptReady { request: request.clone(), ready: true };
+        if wire::write_frame(&mut socket, &ready, SOCKET_FRAME).is_err() { return Ok(false); }
+        offered = true;
+        // Once offered, accept an already-queued on-time commitment even
+        // if the worker did not get scheduled immediately.
+        let receive = Instant::now() + REQUEST_READ;
+        let receipt = wire::read_frame(&mut Deadline::new(stream, receive), SOCKET_FRAME)
+            .and_then(|body| wire::parse::<wire::HookReceipt>(&body));
+        Ok(matches!(receipt, Ok(receipt) if receipt.request == *request && receipt.decision == Choice::Allow))
+    });
+    match result {
+        Ok(true) => DeliveryReport::Received,
+        _ if offered => DeliveryReport::Unknown,
+        _ => {
+            let ready = wire::ReceiptReady {
+                request: request.clone(),
+                ready: false,
+            };
+            let _ = wire::write_frame(
+                &mut Deadline::new(stream, Instant::now() + POLL),
+                &ready,
+                SOCKET_FRAME,
+            );
+            DeliveryReport::RecordingFailed
         }
     }
 }

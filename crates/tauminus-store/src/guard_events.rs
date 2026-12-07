@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64ct::{Base64UrlUnpadded, Encoding as _};
 use parking_lot::Mutex;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -32,7 +33,7 @@ mod scope;
 // An opaque lookup only. The command, identities, and decision details remain
 // inside the sealed authorization record. Both writes share one transaction.
 const AUTHORIZATIONS: &str = "CREATE TABLE authorized_calls (
-    binding BLOB PRIMARY KEY
+    binding BLOB PRIMARY KEY, actor BLOB
 ) WITHOUT ROWID;";
 
 #[derive(Serialize, Deserialize)]
@@ -42,6 +43,8 @@ struct StoredEvent<E> {
     /// A snapshot of the verified binding, copied without a private key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_scope: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization_actor: Option<Vec<u8>>,
 }
 
 const FILE: &str = "guard-events.db";
@@ -88,7 +91,26 @@ impl GuardAudit for SealedGuardAudit {
                     .recording_public_key()
                     .await
                     .map_err(|_| AuditError::Failed)?;
-                tokio::task::spawn_blocking(move || store.append(&public, &batch))
+                let (result, store, batch) = tokio::task::spawn_blocking(move || {
+                    (store.append(&public, &batch), store, batch)
+                })
+                .await
+                .map_err(|_| AuditError::Failed)?;
+                if result
+                    .as_ref()
+                    .err()
+                    .is_none_or(|reason| reason != scope::NEEDS_OPEN_VAULT)
+                {
+                    return result.map_err(|_| AuditError::Failed);
+                }
+                let keys = self
+                    .vault
+                    .recording_keys_if_open()
+                    .await
+                    .map_err(|_| AuditError::Failed)?;
+                tokio::task::spawn_blocking(move || {
+                    store.write(|tx| append_batch(tx, &keys.public, &batch, Some(&keys.secret)))
+                })
             };
             write
                 .await
@@ -120,7 +142,7 @@ impl FileGuardEventStore {
     /// # Errors
     /// Returns an error for a failed write, an invalid batch or a bad key.
     pub fn append(&self, public: &[u8; 32], batch: &GuardBatch) -> Result<(), String> {
-        self.write(|tx| append_batch(tx, public, batch))
+        self.write(|tx| append_batch(tx, public, batch, None))
     }
 
     /// Forgets a removed host's replay cursors, preserving its sealed history.
@@ -177,7 +199,7 @@ impl FileGuardEventStore {
         conn.execute_batch("PRAGMA trusted_schema=OFF;")
             .map_err(db_error)?;
         let tx = conn.unchecked_transaction().map_err(db_error)?;
-        if !matches!(version(&tx)?, 1 | 2) {
+        if !(1..=3).contains(&version(&tx)?) {
             return Err("unsupported guard event database version".to_owned());
         }
         let id = identity(&tx)?;
@@ -185,6 +207,8 @@ impl FileGuardEventStore {
             .prepare("SELECT id, sealed FROM events ORDER BY id")
             .map_err(db_error)?;
         let mut rows = statement.query([]).map_err(db_error)?;
+        // Only pre-v3 authorizations lack a sealed actor snapshot.
+        let mut legacy_actors = HashMap::new();
         while let Some(row) = rows.next().map_err(db_error)? {
             let seq: i64 = row.get(0).map_err(db_error)?;
             let raw = row
@@ -196,10 +220,40 @@ impl FileGuardEventStore {
             let StoredEvent {
                 mut event,
                 launch_scope,
+                authorization_actor,
             }: StoredEvent<GuardEvent> =
                 serde_json::from_slice(&plain).map_err(|_| "invalid guard event")?;
             if let Some(sealed) = launch_scope {
                 scope::apply(&id, &mut event, &sealed, secret)?;
+            }
+            if event.phase == GuardEventPhase::Authorization && authorization_actor.is_none() {
+                legacy_actors
+                    .entry(binding(&id, &event)?)
+                    .or_insert_with(|| event.decided_by.clone());
+            }
+            if event.phase == GuardEventPhase::Final
+                && matches!(event.decision.as_str(), "allowed" | "denied")
+            {
+                let actor = if let Some(sealed) = authorization_actor {
+                    let actor = open_sealed(&sealed, &actor_id(&id, &event)?, secret, 256)?;
+                    Some(
+                        std::str::from_utf8(&actor)
+                            .map_err(|_| "invalid sealed guard decider")?
+                            .to_owned(),
+                    )
+                } else {
+                    binding(&id, &event)
+                        .ok()
+                        .and_then(|key| legacy_actors.get(&key).cloned())
+                };
+                if let Some(actor) = actor {
+                    event.decided_by = actor;
+                } else if event.decision == "allowed" {
+                    event.decision = "unverified".into();
+                    event.decided_by = "unverified".into();
+                } else {
+                    event.decided_by = "guard-helper".into();
+                }
             }
             // Earlier writers recorded an allow before the helper sent the
             // verdict. Its delivery cannot be established from that row.
@@ -331,7 +385,12 @@ fn inherit_call_fields(event: &mut GuardEvent, proposal: &GuardEvent) {
     }
 }
 
-fn append_batch(tx: &Transaction<'_>, public: &[u8; 32], batch: &GuardBatch) -> Result<(), String> {
+fn append_batch(
+    tx: &Transaction<'_>,
+    public: &[u8; 32],
+    batch: &GuardBatch,
+    scope_secret: Option<&[u8; 32]>,
+) -> Result<(), String> {
     let id = identity(tx)?;
     match batch {
         GuardBatch::Call(event) => insert(tx, &id, public, event, None)?,
@@ -347,7 +406,7 @@ fn append_batch(tx: &Transaction<'_>, public: &[u8; 32], batch: &GuardBatch) -> 
                 session: session.clone(),
                 project: project.clone(),
             };
-            scope::register(tx, &id, public, host, agent, &scope)?;
+            scope::register(tx, &id, public, host, agent, &scope, scope_secret)?;
         }
         GuardBatch::ForgetHost(host) => delete_cursors(tx, host)?,
         GuardBatch::Spool {
@@ -369,9 +428,10 @@ fn append_batch(tx: &Transaction<'_>, public: &[u8; 32], batch: &GuardBatch) -> 
                     let launch_scope = scope::find(tx, event)?;
                     let mut unverified;
                     let observed =
-                        if event.decision == "allowed" && !authorized_receipt(tx, &id, event)? {
+                        if event.decision == "allowed" && !well_formed_positive_receipt(event) {
                             unverified = event.clone();
                             unverified.decision = "unverified".into();
+                            unverified.decided_by = "unverified".into();
                             &unverified
                         } else {
                             event
@@ -461,7 +521,7 @@ fn open_writer(dir: &Path) -> Result<Connection, String> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
     let schema = version(&tx)?;
-    if !(0..=2).contains(&schema) {
+    if !(0..=3).contains(&schema) {
         return Err("unsupported guard event database version".to_owned());
     }
     if schema == 0 {
@@ -470,10 +530,20 @@ fn open_writer(dir: &Path) -> Result<Connection, String> {
     if schema < 2 {
         tx.execute_batch(scope::SCHEMA).map_err(db_error)?;
         tx.execute_batch(AUTHORIZATIONS).map_err(db_error)?;
-        tx.pragma_update(None, "user_version", 2)
+    } else if schema == 2 {
+        tx.execute_batch(
+            "PRAGMA secure_delete=ON;
+            ALTER TABLE launch_scopes DROP COLUMN fingerprint;
+            ALTER TABLE authorized_calls ADD COLUMN actor BLOB;",
+        )
+        .map_err(db_error)?;
+    }
+    if schema < 3 {
+        tx.pragma_update(None, "user_version", 3)
             .map_err(db_error)?;
     }
     tx.commit().map_err(db_error)?;
+    conn.execute_batch(scope::TEMP_SCHEMA).map_err(db_error)?;
     Ok(conn)
 }
 
@@ -530,31 +600,29 @@ fn binding(database: &str, event: &GuardEvent) -> Result<[u8; 32], String> {
         .call_id
         .as_deref()
         .ok_or("guard authorization is missing its request")?;
-    let identity = serde_json::to_vec(&(database, &event.host, agent, call))
-        .map_err(|_| "invalid guard authorization identity")?;
+    // v2 keyed positive authorizations by these four values. A rejection
+    // can have an independent cause after the user answered; bind its reason.
+    let identity = if matches!(event.decision.as_str(), "authorized-deny" | "denied") {
+        serde_json::to_vec(&(database, &event.host, agent, call, "denied", &event.reason))
+    } else {
+        serde_json::to_vec(&(database, &event.host, agent, call))
+    }
+    .map_err(|_| "invalid guard authorization identity")?;
     Ok(Sha256::digest(identity).into())
 }
 
-fn authorized_receipt(
-    tx: &Transaction<'_>,
-    database: &str,
-    event: &GuardEvent,
-) -> Result<bool, String> {
-    if event.phase != GuardEventPhase::Final
-        || event.reason != "allow-received"
-        || event.command.is_some()
-        || event.command_sha256.is_some()
-        || event.agent.is_none()
-        || event.call_id.is_none()
-    {
-        return Ok(false);
-    }
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM authorized_calls WHERE binding=?1)",
-        [binding(database, event)?],
-        |row| row.get(0),
-    )
-    .map_err(db_error)
+fn well_formed_positive_receipt(event: &GuardEvent) -> bool {
+    event.phase == GuardEventPhase::Final
+        && event.reason == "allow-received"
+        && event.command.is_none()
+        && event.command_sha256.is_none()
+        && event.agent.is_some()
+        && event.call_id.is_some()
+}
+
+fn actor_id(database: &str, event: &GuardEvent) -> Result<String, String> {
+    let key = Base64UrlUnpadded::encode_string(&binding(database, event)?);
+    Ok(format!("{database}/actor/{key}"))
 }
 
 fn insert(
@@ -564,18 +632,49 @@ fn insert(
     event: &GuardEvent,
     launch_scope: Option<Vec<u8>>,
 ) -> Result<(), String> {
+    let mut unverified;
+    let mut authorization_actor = None;
+    let mut event = event;
+    if event.phase == GuardEventPhase::Final
+        && matches!(event.decision.as_str(), "allowed" | "denied")
+    {
+        let found: Option<Option<Vec<u8>>> = if event.agent.is_some() && event.call_id.is_some() {
+            tx.query_row(
+                "SELECT actor FROM authorized_calls WHERE binding=?1",
+                [binding(id, event)?],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+        } else {
+            None
+        };
+        if let Some(actor) = found {
+            authorization_actor = actor;
+        } else if event.decision == "allowed" {
+            unverified = event.clone();
+            unverified.decision = "unverified".into();
+            unverified.decided_by = "unverified".into();
+            event = &unverified;
+        }
+    }
     check_outcome(event)?;
-    if event.phase == GuardEventPhase::Authorization && event.decision == "authorized-allow" {
+    if event.phase == GuardEventPhase::Authorization {
+        let actor = seal_event(&actor_id(id, event)?, public, event.decided_by.as_bytes())
+            .map_err(|_| "could not seal guard decider")?;
         tx.execute(
-            "INSERT OR IGNORE INTO authorized_calls(binding) VALUES (?1)",
-            [binding(id, event)?],
+            "INSERT INTO authorized_calls(binding,actor) VALUES (?1,?2)
+             ON CONFLICT(binding) DO NOTHING",
+            params![binding(id, event)?, &actor],
         )
         .map_err(db_error)?;
+        authorization_actor = Some(actor);
     }
     let plain = Zeroizing::new(
         serde_json::to_vec(&StoredEvent {
             event,
             launch_scope,
+            authorization_actor,
         })
         .map_err(|_| "could not encode guard event")?,
     );

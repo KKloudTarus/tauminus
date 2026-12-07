@@ -484,7 +484,16 @@ pub(crate) enum Request {
     },
 }
 
-/// Sent by a real check after it attempts to commit its allow receipt.
+/// The broker has synced a candidate record. Only a subsequent acceptance
+/// from the hook makes it eligible for positive replay.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReceiptReady {
+    pub(crate) request: Key,
+    pub(crate) ready: bool,
+}
+
+/// The hook's explicit response to its synced receipt candidate.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HookReceipt {
@@ -497,6 +506,8 @@ pub(crate) struct HookReceipt {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Reply {
     Verdict {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        broker_spooling: bool,
         decision: Choice,
         reason: Text<MAX_REASON>,
     },
@@ -505,13 +516,23 @@ pub(crate) enum Reply {
 impl Reply {
     pub(crate) fn allow() -> Self {
         Self::Verdict {
+            broker_spooling: false,
             decision: Choice::Allow,
             reason: Text(String::new()),
         }
     }
 
+    pub(crate) fn spooled_deny(reason: crate::reason::Reason) -> Self {
+        Self::Verdict {
+            broker_spooling: true,
+            decision: Choice::Deny,
+            reason: Text(reason.id().to_owned()),
+        }
+    }
+
     pub(crate) fn deny(reason: crate::reason::Reason) -> Self {
         Self::Verdict {
+            broker_spooling: false,
             decision: Choice::Deny,
             reason: Text(reason.id().to_owned()),
         }

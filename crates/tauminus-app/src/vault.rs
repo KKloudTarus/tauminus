@@ -417,6 +417,8 @@ pub trait OpenVault: Send {
     /// just made and the vault must be saved. It outlives password changes:
     /// a recording is sealed to it for good.
     fn recording_keys(&mut self) -> Result<(RecordingKeys, bool), VaultError>;
+    /// Reads the existing key pair without generating one.
+    fn existing_recording_keys(&self) -> Result<Option<RecordingKeys>, VaultError>;
     /// Where this device syncs, and the sync key, if sync is set up.
     fn sync_setup(&self) -> Result<Option<SyncSetup>, VaultError>;
     /// Saves where this device syncs and its key, or removes them.
@@ -1014,6 +1016,16 @@ impl Vault {
                 saved(vault)?;
             }
             Ok(keys)
+        })
+        .await
+    }
+
+    /// Reads an existing pair for a passive verifier without extending the idle timeout.
+    pub async fn recording_keys_if_open(&self) -> Result<RecordingKeys, VaultError> {
+        self.with_open_as(false, |vault| {
+            Ok(vault
+                .existing_recording_keys()?
+                .ok_or(VaultError::Missing)?)
         })
         .await
     }

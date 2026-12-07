@@ -302,12 +302,17 @@ issue #165).
 
 ### Messages from the check to the broker
 
-The check sends one request per connection. On receiving an allowed tool
-verdict, it commits an `allow-received` spool record before returning success.
-It sends a final socket frame containing the request ID and its decision.
-A failed receipt write makes the check deny with `recording-failed`. If the
-link closes, the spool preserves the positive receipt until the desktop
-commits it. A probe still needs only its request and reply.
+The check sends one request per connection. After a tool allow, the broker
+stages a command-free receipt under the spool lock. It syncs the staged bytes
+before telling the check the receipt is ready. The check has one second to
+receive readiness and send its allow commitment for the same request. If that
+exchange times out it denies with `recording-failed`. A staged receipt is
+ineligible for replay until the broker receives the commitment and activates
+the record. The broker syncs the activation before sending a live confirmation.
+Replay preserves the decision-maker from the matching sealed authorization.
+If the broker dies before receiving or activating the commitment, the sealed
+authorization remains and delivery is unconfirmed. A probe needs only its
+request and reply.
 
 | `type` | Fields | Sent by |
 |---|---|---|
@@ -751,7 +756,9 @@ failure row above applies. Each is listed with how Tauminus detects it.
   Apple does not offer as a static library. Each binary has a size budget of
   3 MiB that `M6-04` tests.
 - The four binaries ship inside the app bundle with their SHA-256 digests.
-  The helper version is the app version.
+  The helper has its own release version. Protocol 1 shipped helper 0.0.0;
+  protocol 2 requires helper 0.0.1. Each uses its own versioned directory on
+  the host, so installing the update preserves the executable of older hooks.
 - No Windows helper exists. A guarded Windows host gets no broker, and the
   launcher shows agents as unavailable there with the reason (H6). FreeBSD
   and any other architecture are treated the same way.

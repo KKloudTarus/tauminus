@@ -40,14 +40,40 @@ impl Setup {
     /// A broker stand-in that answers one connection with `reply`, or closes
     /// it unanswered when `reply` is `None`, and hands back what it read.
     fn broker(&self, reply: Option<Reply>) -> Receiver<Result<Request, FrameError>> {
+        self.broker_with_sync(reply, fs::File::sync_data)
+    }
+
+    fn broker_with_sync(
+        &self,
+        reply: Option<Reply>,
+        sync_candidate: impl Fn(&fs::File) -> io::Result<()> + Send + 'static,
+    ) -> Receiver<Result<Request, FrameError>> {
         let listener = sys::with_umask(0o177, || UnixListener::bind(&self.args.socket)).unwrap();
         let (send, receive) = mpsc::channel();
+        let spool = Spool::new(&self.args.spool).unwrap();
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let request = wire::read_frame(&mut &stream, SOCKET_FRAME)
                 .and_then(|body| wire::parse::<Request>(&body));
             if let Some(reply) = reply {
                 wire::write_frame(&mut &stream, &reply, SOCKET_FRAME).unwrap();
+                if reply == Reply::allow()
+                    && let Ok(Request::Check {
+                        agent,
+                        session,
+                        request,
+                        ..
+                    }) = &request
+                {
+                    crate::broker::confirm_allow(
+                        &stream,
+                        &spool,
+                        agent,
+                        session.as_ref(),
+                        request,
+                        sync_candidate,
+                    );
+                }
             }
             send.send(request).unwrap();
         });
@@ -262,6 +288,58 @@ fn a_spool_write_that_finishes_ends_the_wait_at_once() {
 }
 
 #[test]
+fn a_stalled_candidate_sync_times_out_without_a_replayable_allow() {
+    let setup = Setup::new();
+    let (wrote, staged) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let read = setup.broker_with_sync(Some(Reply::allow()), move |file| {
+        wrote.send(()).unwrap();
+        paused.recv().unwrap();
+        file.sync_data()
+    });
+    let args = setup.args.clone();
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let out = run(
+            &args,
+            Cursor::new(input("echo staged-canary").into_bytes()),
+            &env(),
+        );
+        done.send(out).unwrap();
+    });
+    staged.recv_timeout(Duration::from_secs(5)).unwrap();
+    let candidate = fs::read_to_string(&setup.args.spool).unwrap();
+    assert!(candidate.contains(crate::spool::ALLOW_RECEIVED));
+    assert!(!candidate.contains("staged-canary"));
+    assert!(
+        candidate
+            .lines()
+            .all(|line| serde_json::from_str::<crate::spool::Record>(line).is_err())
+    );
+    let denied = result.recv_timeout(SPOOL_WRITE + Duration::from_millis(350));
+    resume.send(()).unwrap();
+    assert_eq!(denied.unwrap(), Outcome::Deny(Reason::RecordingFailed));
+    read.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    let spool = Spool::new(&setup.args.spool).unwrap();
+    assert!(spool.drain(Instant::now() + SPOOL_WRITE).is_none_or(|b| {
+        b.records
+            .iter()
+            .all(|r| r.r != crate::spool::ALLOW_RECEIVED)
+    }));
+    // A later healthy call can still publish and replay its own receipt.
+    fs::remove_file(&setup.args.socket).unwrap();
+    let _read = setup.broker(Some(Reply::allow()));
+    assert_eq!(setup.run(&input("echo healthy"), &env()), Outcome::Allow);
+    let rows = spool.drain(Instant::now() + SPOOL_WRITE).unwrap().records;
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.r == crate::spool::ALLOW_RECEIVED)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn an_allow_verdict_allows_and_the_request_carries_the_call() {
     let setup = Setup::new();
     let read = setup.broker(Some(Reply::allow()));
@@ -301,12 +379,36 @@ fn an_unset_session_is_sent_as_null() {
 }
 
 #[test]
-fn a_broker_deny_is_passed_on_and_not_spooled() {
+fn a_received_denial_retains_its_actual_reason_without_storing_the_command() {
+    let command = "echo deny-replay-canary";
+    for reason in [
+        Reason::DeniedByUser,
+        Reason::PolicyUnavailable,
+        Reason::CheckFailed,
+    ] {
+        let setup = Setup::new();
+        let read = setup.broker(Some(Reply::deny(reason)));
+        assert_eq!(setup.run(&input(command), &env()), Outcome::Deny(reason));
+        let Ok(Request::Check { request, .. }) = read.recv().unwrap() else {
+            panic!("missing check")
+        };
+        let records = setup.spooled();
+        assert_eq!(records.len(), 1);
+        let record: crate::spool::Record = serde_json::from_str(&records[0]).unwrap();
+        assert_eq!(record.r, reason.id());
+        assert_eq!(record.q, Some(request));
+        assert_eq!(record.d, Some(crate::spool::digest(command)));
+        assert!(!records[0].contains(command));
+    }
+}
+
+#[test]
+fn the_broker_overflow_writer_owns_its_fallback_without_a_second_hook_write() {
     let setup = Setup::new();
-    let _read = setup.broker(Some(Reply::deny(Reason::DeniedByUser)));
+    let _read = setup.broker(Some(Reply::spooled_deny(Reason::CheckFailed)));
     assert_eq!(
-        setup.run(&input("rm -rf /srv"), &env()),
-        Outcome::Deny(Reason::DeniedByUser)
+        setup.run(&input("echo overflow-receipt"), &env()),
+        Outcome::Deny(Reason::CheckFailed)
     );
     assert!(setup.spooled().is_empty());
 }
@@ -326,10 +428,12 @@ fn broker_full_is_spooled() {
 fn replies_that_do_not_say_allow_deny() {
     let odd = [
         Reply::Verdict {
+            broker_spooling: false,
             decision: Choice::Allow,
             reason: Text::new("check-failed".to_owned()).unwrap(),
         },
         Reply::Verdict {
+            broker_spooling: false,
             decision: Choice::Deny,
             reason: Text::new("made-up".to_owned()).unwrap(),
         },
@@ -366,11 +470,11 @@ fn a_silent_broker_denies_at_the_total_deadline() {
     let start = Instant::now();
     let outcome = ask(
         &setup.args.socket,
-        &setup.args.spool,
         &request,
         start + CONNECT,
         start + Duration::from_millis(300),
         lookup,
+        &mut SpoolBudget::default(),
     );
     assert_eq!(outcome, Err(Reason::NoVerdict));
     assert!(start.elapsed() >= Duration::from_millis(300));

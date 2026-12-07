@@ -17,10 +17,14 @@ use super::{db_error, open_sealed, seal_event};
 pub(super) const SCHEMA: &str = "
     CREATE TABLE launch_scopes (
         host TEXT NOT NULL, agent TEXT NOT NULL, token TEXT NOT NULL,
-        fingerprint BLOB NOT NULL, sealed BLOB NOT NULL,
+        sealed BLOB NOT NULL,
         PRIMARY KEY(host, agent, token)
     ) WITHOUT ROWID;";
 const MAX_SCOPE: usize = 16 * 1024;
+pub(super) const NEEDS_OPEN_VAULT: &str =
+    "open vault needed to verify an existing guard registration";
+pub(super) const TEMP_SCHEMA: &str = "PRAGMA temp_store=MEMORY;
+    CREATE TEMP TABLE verified_scopes(ciphertext BLOB PRIMARY KEY, contents BLOB NOT NULL);";
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct LaunchScope {
@@ -41,6 +45,7 @@ pub(super) fn register(
     host: &str,
     agent: &str,
     scope: &LaunchScope,
+    secret: Option<&[u8; 32]>,
 ) -> Result<(), String> {
     let plain =
         Zeroizing::new(serde_json::to_vec(scope).map_err(|_| "invalid guard launch scope")?);
@@ -48,32 +53,57 @@ pub(super) fn register(
         return Err("guard launch scope exceeds the size limit".into());
     }
     let id = scope_id(database, host, agent);
-    let fingerprint: [u8; 32] = Sha256::new()
-        .chain_update(id.as_bytes())
-        .chain_update(&*plain)
-        .finalize()
-        .into();
+    let contents: [u8; 32] = Sha256::digest(&*plain).into();
     let token = scope.token.as_deref().unwrap_or_default();
-    let existing: Option<[u8; 32]> = tx
+    let existing: Option<Vec<u8>> = tx
         .query_row(
-            "SELECT fingerprint FROM launch_scopes WHERE host=?1 AND agent=?2 AND token=?3",
+            "SELECT sealed FROM launch_scopes WHERE host=?1 AND agent=?2 AND token=?3",
             params![host, agent, token],
             |row| row.get(0),
         )
         .optional()
         .map_err(db_error)?;
-    if let Some(existing) = existing {
-        return if fingerprint == existing {
-            Ok(())
-        } else {
-            Err("guard registration conflicts with its original launch".into())
+    let ciphertext: [u8; 32] = if let Some(existing) = existing {
+        let ciphertext: [u8; 32] = Sha256::digest(&existing).into();
+        let known: Option<[u8; 32]> = tx
+            .query_row(
+                "SELECT contents FROM temp.verified_scopes WHERE ciphertext=?1",
+                [ciphertext],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let matches = match known {
+            Some(expected) => expected == contents,
+            None => {
+                let secret = secret.ok_or(NEEDS_OPEN_VAULT)?;
+                open_sealed(&existing, &id, secret, MAX_SCOPE)?.as_slice() == plain.as_slice()
+            }
         };
-    }
-    let sealed =
-        seal_event(&id, public, &plain).map_err(|_| "could not seal guard launch scope")?;
+        if !matches {
+            return Err("guard registration conflicts with its original launch".into());
+        }
+        ciphertext
+    } else {
+        let sealed =
+            seal_event(&id, public, &plain).map_err(|_| "could not seal guard launch scope")?;
+        let ciphertext = Sha256::digest(&sealed).into();
+        tx.execute(
+            "INSERT INTO launch_scopes(host,agent,token,sealed) VALUES (?1,?2,?3,?4)",
+            params![host, agent, token, sealed],
+        )
+        .map_err(db_error)?;
+        ciphertext
+    };
+    // Comparisons while locked use only this connection's bounded RAM cache.
     tx.execute(
-        "INSERT INTO launch_scopes(host,agent,token,fingerprint,sealed) VALUES (?1,?2,?3,?4,?5)",
-        params![host, agent, token, fingerprint, sealed],
+        "INSERT OR REPLACE INTO temp.verified_scopes VALUES (?1,?2)",
+        params![ciphertext, contents],
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "DELETE FROM temp.verified_scopes WHERE rowid <= last_insert_rowid()-4096",
+        [],
     )
     .map_err(db_error)?;
     Ok(())
