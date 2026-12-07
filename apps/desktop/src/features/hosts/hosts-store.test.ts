@@ -16,6 +16,9 @@ function gate() {
   return { open, waiting };
 }
 
+/** A host write that the backend refuses. */
+const refuse = () => Promise.reject(new Error("write failed"));
+
 describe("HostsStore", () => {
   it("loads the list and the import offer", async () => {
     const store = new HostsStore(fakeHosts());
@@ -117,6 +120,38 @@ describe("HostsStore", () => {
       reply.open();
       await running;
       expect(store.getSnapshot().groupWrites).toBe(0);
+      expect(store.getSnapshot().view).toEqual(await backend.list());
+    },
+  );
+
+  it.each(["save", "favourite", "duplicate", "delete", "move", "step"] as const)(
+    "reads the list again after a failed host %s",
+    async (write) => {
+      const backend = fakeHosts();
+      await backend.saveHost({ label: "db", address: "db.lan" });
+      await backend.saveHost({ label: "web", address: "web.lan" });
+      const id = (await backend.list()).hosts.find((h) => h.label === "db")!.id;
+      const store = new HostsStore({
+        ...backend,
+        saveHost: refuse,
+        setFavourite: refuse,
+        duplicateHost: refuse,
+        deleteHost: refuse,
+        moveHost: refuse,
+      });
+      await store.load();
+      // The backend's list moved on, as a write that landed before its
+      // error or a conflict's reload moves it.
+      await backend.saveHost({ id, label: "db-1", address: "db.lan" });
+      const run = {
+        save: () => store.saveHost({ id, label: "db-2", address: "db.lan" }),
+        favourite: () => store.setFavourite(id, true),
+        duplicate: () => store.duplicateHost(id),
+        delete: () => store.deleteHost(id),
+        move: () => store.moveHost(id, { kind: "afterLocal" }),
+        step: () => store.stepHost(id, 1),
+      }[write];
+      await expect(run()).rejects.toThrow("write failed");
       expect(store.getSnapshot().view).toEqual(await backend.list());
     },
   );

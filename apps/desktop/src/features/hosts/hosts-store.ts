@@ -197,8 +197,7 @@ export class HostsStore {
    */
   async saveHost(host: HostInput): Promise<string | undefined> {
     const before = new Set(this.#hosts.keys());
-    const view = await this.#client.saveHost(host);
-    this.#setView(view);
+    const view = await this.#write(() => this.#client.saveHost(host));
     if (host.id) return host.id;
     return view.hosts.find(
       (h) => !before.has(h.id) && h.label === host.label && h.address === host.address,
@@ -221,11 +220,41 @@ export class HostsStore {
   }
 
   async duplicateHost(id: string): Promise<void> {
-    this.#setView(await this.#client.duplicateHost(id));
+    await this.#write(() => this.#client.duplicateHost(id));
   }
 
   async setFavourite(id: string, favourite: boolean): Promise<void> {
-    this.#setView(await this.#client.setFavourite(id, favourite));
+    await this.#write(() => this.#client.setFavourite(id, favourite));
+  }
+
+  /**
+   * Runs one write and shows the list it returns. A write that failed may
+   * still have saved, and a conflict reloads the backend's list, so the
+   * list is read again before the error goes out: an open host draft then
+   * rebases on what is stored before its Save is enabled again.
+   */
+  async #write(write: () => Promise<HostsView>): Promise<HostsView> {
+    try {
+      const view = await write();
+      this.#setView(view);
+      return view;
+    } catch (error) {
+      await this.#reread();
+      throw error;
+    }
+  }
+
+  /**
+   * Shows the list as the backend holds it now. The same revision is the
+   * list shown already, so it changes nothing, as a failed read does not.
+   */
+  async #reread(): Promise<void> {
+    try {
+      const view = await this.#client.list();
+      if (view.revision > this.#state.view.revision) this.#setView(view);
+    } catch {
+      // The write's own error is the one to report.
+    }
   }
 
   /**
@@ -236,8 +265,8 @@ export class HostsStore {
     const existing = this.#state.pendingDeletes.get(id);
     if (existing) return existing;
     const request = Promise.resolve()
-      .then(() => this.#client.deleteHost(id))
-      .then((reply) => this.#setView(reply))
+      .then(() => this.#write(() => this.#client.deleteHost(id)))
+      .then(() => undefined)
       .finally(() => {
         const pendingDeletes = new Map(this.#state.pendingDeletes);
         pendingDeletes.delete(id);
@@ -258,8 +287,7 @@ export class HostsStore {
   moveHost(id: string, target: HostMoveTarget): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
       const fallback = this.orderedHosts().map((h) => h.id);
-      const result = await this.#client.moveHost(id, target, fallback);
-      this.#setView(result.view);
+      const result = await this.#moved(() => this.#client.moveHost(id, target, fallback));
       if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
@@ -279,13 +307,24 @@ export class HostsStore {
       if (!ordered.some((h) => h.id === id)) return undefined;
       const fallback = ordered.map((h) => h.id);
       const target: HostMoveTarget = delta < 0 ? { kind: "stepUp" } : { kind: "stepDown" };
-      const result = await this.#client.moveHost(id, target, fallback);
-      this.#setView(result.view);
+      const result = await this.#moved(() => this.#client.moveHost(id, target, fallback));
       if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
       return index < 0 ? undefined : { index, total: updated.length };
     });
+  }
+
+  /** A move, shown as `#write` shows a write. */
+  async #moved<T extends { view: HostsView }>(move: () => Promise<T>): Promise<T> {
+    try {
+      const result = await move();
+      this.#setView(result.view);
+      return result;
+    } catch (error) {
+      await this.#reread();
+      throw error;
+    }
   }
 
   #enqueueMove<T>(task: () => Promise<T>): Promise<T> {
@@ -314,14 +353,7 @@ export class HostsStore {
   async #groupWrite(write: () => Promise<HostsView>): Promise<void> {
     this.#set({ ...this.#state, groupWrites: this.#state.groupWrites + 1 });
     try {
-      this.#setView(await write());
-    } catch (error) {
-      try {
-        this.#setView(await this.#client.list());
-      } catch {
-        // The write's own error is the one to report.
-      }
-      throw error;
+      await this.#write(write);
     } finally {
       this.#set({ ...this.#state, groupWrites: this.#state.groupWrites - 1 });
     }

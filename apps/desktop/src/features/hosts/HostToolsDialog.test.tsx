@@ -890,6 +890,59 @@ describe("Host tools edit form", () => {
     expect(hosts()[0]!.group).toBeNull();
   });
 
+  it("rebases the draft on the stored host after a conflict that follows a failed group delete", async () => {
+    const base = fakeHosts();
+    await base.saveGroup({ name: "ops", settings: { port: 2222 } });
+    const group = (await base.list()).groups[0]!.id;
+    await base.saveHost({ label: "db", address: "db.lan", group });
+    const stale = await base.list();
+    // The backend window's list: the old one after the failed delete, until a
+    // save conflicts on it and it reloads the file.
+    let current = true;
+    const ports: (number | null | undefined)[] = [];
+    const client: HostsClient = {
+      ...base,
+      list: async () => (current ? base.list() : stale),
+      // The rename lands, copying port 2222 onto db, and the flush after it fails.
+      deleteGroup: async (id) => {
+        await base.deleteGroup(id);
+        current = false;
+        throw new Error("the host list was saved, but the folder could not be flushed");
+      },
+      saveHost: async (host) => {
+        ports.push(host.settings?.port);
+        if (!current) {
+          current = true;
+          throw new Error("The host list changed; try again");
+        }
+        return base.saveHost(host);
+      },
+    };
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.element(screen.getByText(/could not be flushed/u)).toBeVisible();
+    await screen.getByRole("button", { name: "Cancel" }).click();
+    await screen.getByRole("combobox", { name: "Group" }).selectOptions("");
+    const port = screen.getByRole("textbox", { name: /^Port/u });
+    // The recovery list was the old one: the draft still shows no port.
+    await expect.element(port).toHaveValue("");
+    expect((await base.list()).hosts[0]!.settings.port).toBe(2222);
+    const save = screen.getByRole("button", { name: "Save" });
+    await save.click();
+    await expect.element(screen.getByText("The host list changed; try again")).toBeVisible();
+    // The list read after the conflict is the stored one, and the draft moved onto it.
+    await expect.element(port).toHaveValue("2222");
+    await expect.element(save).toBeEnabled();
+    await save.click();
+    await expect.poll(left).toBe(true);
+    expect(ports).toEqual([null, 2222]);
+    expect(hosts()[0]!.settings.port).toBe(2222);
+    expect(hosts()[0]!.group).toBeNull();
+    expect((await base.list()).hosts[0]!.settings.port).toBe(2222);
+  });
+
   it("saves a field typed here over the value a group delete copied", async () => {
     const client = fakeHosts();
     await client.saveGroup({
