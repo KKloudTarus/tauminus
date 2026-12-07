@@ -4,6 +4,7 @@
 import errno
 import fcntl
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -35,8 +36,10 @@ if len(sys.argv) == 2:
                     pass
             with open(probe, "rb") as original:
                 exclude_writers(original)
-                os.link(probe, os.path.join(work, "linked"))
-    except OSError:
+                # Remove uses the host utility to link a path without
+                # following a symlink that replaced it during preparation.
+                subprocess.run(["ln", "-P", probe, os.path.join(work, "linked")], check=True)
+    except (OSError, subprocess.CalledProcessError):
         sys.exit(9)
     sys.exit(0)
 

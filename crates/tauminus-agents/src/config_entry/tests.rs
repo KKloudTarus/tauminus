@@ -255,6 +255,25 @@ fn a_host_without_python_neither_installs_a_hook_nor_needs_python_to_confirm_abs
     assert_eq!(run(ADD), Some(9));
     assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
     assert_eq!(run(REMOVE), Some(0));
+    let python = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(python, bin.join("python3")).unwrap();
+    std::fs::remove_file(bin.join("ln")).unwrap();
+    std::fs::write(
+        bin.join("ln"),
+        b"#!/bin/sh\n[ \"$1\" != -P ] || exit 1\nexec /bin/ln \"$@\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(bin.join("ln"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        run(ADD),
+        Some(9),
+        "the removal utility must support a physical link"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
@@ -377,6 +396,19 @@ fn removal_preserves_a_concurrent_save_and_can_be_retried() {
     drop(restored);
     assert_eq!(run(), Some(0));
     assert_eq!(std::fs::read(&file).unwrap(), b"original\nnew setting\n");
+    std::fs::write(&file, b"original\nowned\n").unwrap();
+    std::fs::write(&publish, b"#!/bin/sh\nkill -KILL \"$PPID\"\n").unwrap();
+    std::fs::set_permissions(&publish, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(run(), None);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\nowned\n");
+    std::fs::remove_file(&publish).unwrap();
+    assert_eq!(
+        run(),
+        Some(0),
+        "a dead owner's unclaimed sentinel permits retry"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::write(&file, b"original\nowned\n").unwrap();
     std::fs::write(
         &publish,

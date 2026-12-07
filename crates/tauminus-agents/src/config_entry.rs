@@ -74,9 +74,13 @@ for previous in "./.tauminus-hook-$receipt-"????????; do
     IFS= read -r pid < "$previous/pid" || exit 7
     case $pid in ''|*[!0-9]*) exit 7;; esac
     kill -0 "$pid" 2>/dev/null && exit 7
-    [ ! -L "$previous/held" ] && [ ! -L "$previous/new" ] && [ ! -L "$previous/original" ] &&
-        [ "$old" -ef "$previous/original" ] || exit 7
-    if [ -e "$f" ]; then
+    [ ! -L "$previous/held" ] && [ ! -L "$previous/new" ] && [ ! -L "$previous/original" ] || exit 7
+    if [ "$old" -ef "$previous/sentinel" ]; then
+        # The owner stopped before claiming the public config.
+        [ ! -L "$previous/sentinel" ] && [ "$f" -ef "$previous/original" ] || exit 7
+    elif [ ! "$old" -ef "$previous/original" ]; then
+        exit 7
+    elif [ -e "$f" ]; then
         # A replacement may contain only the racing writer's settings.
         # Preserve both versions until the user reconciles them.
         [ "$f" -ef "$old" ] || [ "$f" -ef "$previous/new/$name" ] || exit 7
