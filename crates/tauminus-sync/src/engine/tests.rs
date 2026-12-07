@@ -3829,6 +3829,22 @@ async fn setting_conflict_choices_persist_through_real_stores_and_publication() 
 async fn absent_host_overrides_and_opaque_raw_json_survive_restart_and_republication() {
     use tauminus_app::state::{DeviceClass, StateStore};
     use tauminus_domain::settings::{Scope, Value as Setting};
+    fn assert_device_values_absent(bytes: &[u8]) {
+        let plain = String::from_utf8_lossy(bytes);
+        for local in [
+            "agents.mode",
+            "full-access",
+            "seen-canary-8001",
+            "layout-canary-92",
+            "agents.defaultRuntime",
+            "tmux",
+        ] {
+            assert!(
+                !plain.contains(local),
+                "local-only {local} appeared in the published object"
+            );
+        }
+    }
     let (a, b, root) = pair("opaque-absent-host").await;
     let path = root.join("a");
     let raw = r#"{"value":1, "value":2, "amount":1.00}"#;
@@ -3844,6 +3860,19 @@ async fn absent_host_overrides_and_opaque_raw_json_survive_restart_and_republica
         .await
         .unwrap();
     let (left, settings, state) = open_settings(&path).await;
+    // The supervised/full-access choice is a device preference, independent
+    // of the plain/tmux runtime. Seed its representative row in state.db.
+    state
+        .put_setting("agents.mode".into(), "full-access".into())
+        .await
+        .unwrap();
+    assert!(
+        state
+            .settings()
+            .await
+            .unwrap()
+            .contains(&("agents.mode".into(), "full-access".into()))
+    );
     state
         .note_seen("seen-canary-8001".into(), 97)
         .await
@@ -3863,6 +3892,21 @@ async fn absent_host_overrides_and_opaque_raw_json_survive_restart_and_republica
     .await
     .unwrap();
     sync_device_settings(&a, &settings).await;
+    // Inspect A's own settings-enabled object now: its next publish replaces
+    // it, and a peer can omit a field that A should never have disclosed.
+    let (publisher, _) = a.remote.inner.load().unwrap();
+    let object = object_name(&publisher.device, publisher.seq);
+    let wire = a.remote.inner.target.get(&object, MAX_OBJECT).unwrap();
+    let plain = unpack(&a.remote.inner.key.open(&object, &wire).unwrap(), MAX_PLAIN).unwrap();
+    let value: Value = serde_json::from_slice(&plain).unwrap();
+    let doc: Doc = serde_json::from_value(value["documents"]["settings"]["doc"].clone()).unwrap();
+    assert_eq!(
+        doc.records["setting:app"].fields["future.payload"]
+            .value
+            .as_str(),
+        Some(raw)
+    );
+    assert_device_values_absent(&plain);
     let (right, rs, _) = open_settings(&root.join("b")).await;
     sync_device_settings(&b, &rs).await;
     assert!(b.host("absent").await.is_some());
@@ -3912,15 +3956,7 @@ async fn absent_host_overrides_and_opaque_raw_json_survive_restart_and_republica
     {
         let wire = a.remote.inner.target.get(name, MAX_OBJECT).unwrap();
         let bytes = unpack(&a.remote.inner.key.open(name, &wire).unwrap(), MAX_PLAIN).unwrap();
-        let plain = String::from_utf8_lossy(&bytes);
-        for local in [
-            "seen-canary-8001",
-            "layout-canary-92",
-            "agents.defaultRuntime",
-            "tmux",
-        ] {
-            assert!(!plain.contains(local), "{local}");
-        }
+        assert_device_values_absent(&bytes);
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         let (peer, _) = b.remote.inner.load().unwrap();
         if value["device"].as_str() != Some(peer.device.as_str()) {
