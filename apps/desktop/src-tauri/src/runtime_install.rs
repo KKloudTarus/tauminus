@@ -15,7 +15,7 @@ use tauminus_app::host_install::{
     GuardRead, HostInstalls, InstallEvents, InstallGuard, InstallLease, InstallLeases, PhaseName,
     PlanView, Refused, StatusView,
 };
-use tauminus_app::ports::{BoxFuture, HostExec};
+use tauminus_app::ports::{BoxFuture, HostExec, QueueFence};
 use tauminus_app::{HostBook, SshHosts};
 use tauminus_domain::host_install::{InstallRuntime, Outcome, Refusal};
 use tauminus_domain::{HostId, HostRef, OsFamily};
@@ -99,6 +99,10 @@ impl InstallGuard for Guard {
                 revision: policy.revision.get(),
             })
         })
+    }
+
+    fn fence(&self, host: &HostId, revision: u64) -> Arc<dyn QueueFence> {
+        self.book.policy_fence(host, revision)
     }
 }
 

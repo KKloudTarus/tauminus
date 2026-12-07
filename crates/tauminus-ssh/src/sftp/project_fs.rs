@@ -7,7 +7,7 @@ use rand::{TryRng as _, rngs::SysRng};
 use russh_sftp::protocol::{OpenFlags, Packet};
 use tauminus_app::ports::{
     Admission, BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
-    PublishTarget, RemoteEntry, SftpError,
+    PublishTarget, QueueFence, RemoteEntry, SftpError, submit,
 };
 use tauminus_domain::{HostPath, OsFamily, family_of_login_dir, from_sftp_path, remote_join};
 
@@ -34,6 +34,18 @@ pub struct SftpProjectFs {
     root: Option<Arc<RemoteRoot>>,
     detected_family: Option<OsFamily>,
     stage_privacy: Arc<StagePrivacy>,
+    fence: Fence,
+}
+
+/// The fence every request of a session that changes the host is sent under
+/// ([`submit`]), if the session has one.
+#[derive(Clone, Default)]
+struct Fence(Option<Arc<dyn QueueFence>>);
+
+impl std::fmt::Debug for Fence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Fence" } else { "NoFence" })
+    }
 }
 
 #[derive(Debug)]
@@ -49,7 +61,37 @@ impl SftpProjectFs {
             root: None,
             detected_family: None,
             stage_privacy: Arc::default(),
+            fence: Fence::default(),
         }
+    }
+
+    /// This session with every request that changes the host sent under
+    /// `fence`, except the removal of a staged file after a failure.
+    #[must_use]
+    pub(crate) fn fenced(mut self, fence: Arc<dyn QueueFence>) -> Self {
+        self.fence = Fence(Some(fence));
+        self
+    }
+
+    /// This session without its fence, for taking back a staged file it wrote:
+    /// a removal the fence withheld would leave the file on the host.
+    fn unfenced(&self) -> Self {
+        Self {
+            fence: Fence::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Sends `request`, one that changes the host, under the session's fence:
+    /// the request is queued under the fence's lock, and its reply is awaited
+    /// after it is let go. [`FsError::NotAdmitted`] with nothing sent when the
+    /// fence withholds it.
+    async fn sent<F: Future>(&self, request: F) -> Result<F::Output, FsError> {
+        submit(self.fence.0.as_deref(), request).await.map_err(|_| {
+            FsError::NotAdmitted(
+                "the change was withheld: the decision it was made under changed".into(),
+            )
+        })
     }
 
     pub(crate) async fn open(
@@ -334,14 +376,12 @@ impl SftpProjectFs {
 
     async fn create_file(&self, path: &str, attrs: FileAttributes) -> Result<String, FsError> {
         match self
-            .sftp
-            .raw
-            .open(
+            .sent(self.sftp.raw.open(
                 path,
                 OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                 attrs,
-            )
-            .await
+            ))
+            .await?
         {
             Ok(handle) => Ok(handle.handle),
             Err(error) => Err(self.create_error(path, error).await),
@@ -403,7 +443,10 @@ impl SftpProjectFs {
             // Cleanup still requires the private stage identity or a random
             // marker written through its handle before removing the pathname.
             stage.pending.written_range = Some((0, u64::MAX));
-            match self.sftp.raw.extended("copy-data", payload).await {
+            match self
+                .sent(self.sftp.raw.extended("copy-data", payload))
+                .await?
+            {
                 Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => {
                     return Ok(());
                 }
@@ -498,10 +541,8 @@ impl SftpProjectFs {
             Ok(target) => target.attrs,
             Err(error) if has_status(&error, StatusCode::NoSuchFile) => {
                 return self
-                    .sftp
-                    .raw
-                    .rename(from, to)
-                    .await
+                    .sent(self.sftp.raw.rename(from, to))
+                    .await?
                     .map(drop)
                     .map_err(|error| self.raw_error(to, error));
             }
@@ -512,9 +553,8 @@ impl SftpProjectFs {
         }
         let source = self.lstat_wire(from).await?;
         check_replacement_owner(&source, &target, to)?;
-        self.sftp
-            .posix_rename(from, to)
-            .await
+        self.sent(self.sftp.posix_rename(from, to))
+            .await?
             .map_err(|error| self.raw_error(to, error))
     }
     async fn verify_stage(&self, path: &str, staged: &FsStat) -> Result<FileAttributes, FsError> {
@@ -530,18 +570,16 @@ impl SftpProjectFs {
     }
 
     async fn set_handle_mode(&self, path: &str, handle: &str, mode: u32) -> Result<(), FsError> {
-        self.sftp
-            .raw
-            .fsetstat(
-                handle,
-                FileAttributes {
-                    permissions: Some(mode),
-                    ..FileAttributes::default()
-                },
-            )
-            .await
-            .map(drop)
-            .map_err(|error| self.raw_error(path, error))
+        self.sent(self.sftp.raw.fsetstat(
+            handle,
+            FileAttributes {
+                permissions: Some(mode),
+                ..FileAttributes::default()
+            },
+        ))
+        .await?
+        .map(drop)
+        .map_err(|error| self.raw_error(path, error))
     }
 
     async fn rollback_closed_stage(
@@ -623,7 +661,10 @@ impl SftpProjectFs {
     ) -> Option<CleanupToken> {
         let mut bytes = [0_u8; CLEANUP_TOKEN_LEN];
         SysRng.try_fill_bytes(&mut bytes).ok()?;
-        self.sftp.raw.write(handle, 0, bytes.to_vec()).await.ok()?;
+        self.sent(self.sftp.raw.write(handle, 0, bytes.to_vec()))
+            .await
+            .ok()?
+            .ok()?;
         Some(CleanupToken {
             min_size: acknowledged.max(CLEANUP_TOKEN_LEN as u64),
             max_size: attempted.max(CLEANUP_TOKEN_LEN as u64),
@@ -821,7 +862,7 @@ impl SftpProjectFs {
                 Err(error) => return Err(with_rollback_failure(error, rollback.as_ref())),
             }
         }
-        match self.sftp.raw.remove(&checked).await {
+        match self.sent(self.sftp.raw.remove(&checked)).await? {
             Ok(_) => Ok(rollback),
             Err(error) if has_status(&error, StatusCode::NoSuchFile) => Ok(rollback),
             Err(error) => {
@@ -987,10 +1028,8 @@ impl SftpStage {
         self.pending.verify_nonce = None;
         self.pending.written_range = Some((0, size));
         self.fs
-            .sftp
-            .raw
-            .write(self.handle(), 0, nonce.to_vec())
-            .await
+            .sent(self.fs.sftp.raw.write(self.handle(), 0, nonce.to_vec()))
+            .await?
             .map_err(|error| {
                 cannot_replace(
                     &self.path,
@@ -1009,16 +1048,14 @@ impl SftpStage {
         self.pending.verify_nonce = None;
         self.pending.written_range = Some((0, size));
         self.fs
-            .sftp
-            .raw
-            .fsetstat(
+            .sent(self.fs.sftp.raw.fsetstat(
                 self.handle(),
                 FileAttributes {
                     size: Some(0),
                     ..FileAttributes::default()
                 },
-            )
-            .await
+            ))
+            .await?
             .map_err(|error| {
                 cannot_replace(
                     &self.path,
@@ -1036,10 +1073,8 @@ impl SftpStage {
             .ok_or_else(|| FsError::Io("SFTP write offset overflow".into()))?;
         self.pending.written_range = Some((offset, next));
         self.fs
-            .sftp
-            .raw
-            .write(self.handle(), offset, chunk)
-            .await
+            .sent(self.fs.sftp.raw.write(self.handle(), offset, chunk))
+            .await?
             .map_err(|error| self.fs.raw_error(&self.path, error))?;
         self.pending.written_range = Some((next, next));
         Ok(next)
@@ -1059,8 +1094,11 @@ impl SftpStage {
     }
 
     async fn cleanup(&mut self) -> Result<Option<FsError>, FsError> {
+        // Taking back the stage is not fenced: it removes what this session
+        // wrote, and a withheld removal would leave it on the host.
         let result = self
             .fs
+            .unfenced()
             .cleanup_stage(&self.path, self.pending.clone())
             .await;
         self.pending.handle.take();
@@ -1170,9 +1208,12 @@ impl SftpStage {
                     admit().map_err(FsError::NotAdmitted)?;
                 }
                 let renamed = if replace {
-                    self.fs.sftp.posix_rename(&from, &to).await
+                    self.fs.sent(self.fs.sftp.posix_rename(&from, &to)).await?
                 } else {
-                    self.fs.sftp.raw.rename(&from, &to).await.map(drop)
+                    self.fs
+                        .sent(self.fs.sftp.raw.rename(&from, &to))
+                        .await?
+                        .map(drop)
                 };
                 if let Err(error) = renamed {
                     return Err(if replace {
@@ -1200,7 +1241,7 @@ impl Drop for SftpStage {
         if (self.pending.handle.is_some() || self.pending.stat.is_some())
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            let (fs, path, pending) = (self.fs.clone(), self.path.clone(), self.pending.clone());
+            let (fs, path, pending) = (self.fs.unfenced(), self.path.clone(), self.pending.clone());
             runtime.spawn(async move {
                 let _ = fs.cleanup_stage(&path, pending).await;
             });
@@ -1366,6 +1407,7 @@ impl ProjectFs for SftpProjectFs {
                 })),
                 detected_family: self.detected_family,
                 stage_privacy: Arc::clone(&self.stage_privacy),
+                fence: self.fence.clone(),
             }) as Arc<dyn ProjectFs>)
         })
     }
@@ -1493,7 +1535,7 @@ impl ProjectFs for SftpProjectFs {
             let from = &self.checked_entry(from).await?;
             let to = &self.checked_entry(to).await?;
             self.ensure_absent(to).await?;
-            match self.sftp.raw.rename(from, to).await {
+            match self.sent(self.sftp.raw.rename(from, to)).await? {
                 Ok(_) => Ok(()),
                 Err(error) => Err(self.create_error(to, error).await),
             }
@@ -1518,7 +1560,10 @@ impl ProjectFs for SftpProjectFs {
             self.ensure_supported()?;
             let path = &self.checked_entry(path).await?;
             self.ensure_absent(path).await?;
-            match self.sftp.raw.mkdir(path, FileAttributes::default()).await {
+            match self
+                .sent(self.sftp.raw.mkdir(path, FileAttributes::default()))
+                .await?
+            {
                 Ok(_) => Ok(()),
                 Err(error) => Err(self.create_error(path, error).await),
             }
@@ -1538,7 +1583,7 @@ impl ProjectFs for SftpProjectFs {
                 permissions: Some(mode & 0o777),
                 ..FileAttributes::default()
             };
-            match self.sftp.raw.mkdir(path, attrs).await {
+            match self.sent(self.sftp.raw.mkdir(path, attrs)).await? {
                 Ok(_) => Ok(()),
                 Err(error) => Err(self.create_error(path, error).await),
             }

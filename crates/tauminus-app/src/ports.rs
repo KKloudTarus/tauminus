@@ -760,6 +760,22 @@ pub trait SshConnection: Send + Sync + 'static {
         })
     }
 
+    /// As [`Self::open_project_fs`], with every request of the session that
+    /// changes the host (a folder or file made, a write, a mode set, a rename, a
+    /// removal) sent under `fence` ([`submit`]). Removing the session's own
+    /// staged file after a failure is not fenced: it takes back what the session
+    /// wrote.
+    fn open_fenced_project_fs(
+        &self,
+        _fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
+        Box::pin(async {
+            Err(ConnectError::Protocol(
+                "fenced project files are not supported on this connection".into(),
+            ))
+        })
+    }
+
     /// False once the session has ended.
     fn is_open(&self) -> bool;
 
@@ -3153,6 +3169,12 @@ impl AdmissionFence {
     /// # Errors
     /// [`Withheld`], with nothing queued.
     pub fn enqueue<T>(&self, queue: impl std::future::Future<Output = T>) -> Result<T, Withheld> {
+        enqueue(self, queue)
+    }
+}
+
+impl QueueFence for AdmissionFence {
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), Withheld> {
         let _order = self
             .order
             .lock()
@@ -3160,13 +3182,72 @@ impl AdmissionFence {
         if self.revision.has_changed().unwrap_or(true) {
             return Err(Withheld::Stale);
         }
-        let mut queue = std::pin::pin!(queue);
+        queue();
+        Ok(())
+    }
+}
+
+/// A decision remote requests go out under, and the lock its source publishes
+/// a change under. A request is queued only while the decision holds, and the
+/// check and the queueing are one step relative to every change: a change is
+/// published either before the check, and nothing is queued, or after the
+/// request was queued.
+pub trait QueueFence: Send + Sync {
+    /// Runs `queue` under the lock, if the decision still holds. `queue` must
+    /// not wait: it only puts a request on the transport's send queue.
+    ///
+    /// # Errors
+    /// [`Withheld::Stale`] when the decision no longer holds: `queue` did not run.
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), Withheld>;
+}
+
+/// Polls `queue` once under `fence`, a poll that never waits, and returns what
+/// it gave. A future still pending after it is [`Withheld::Busy`] and dropped,
+/// which sends nothing: for a future that queues its request whole on the
+/// first poll and is ready then (the exec future's contract).
+///
+/// # Errors
+/// [`Withheld`], with nothing queued.
+pub fn enqueue<T>(
+    fence: &(impl QueueFence + ?Sized),
+    queue: impl std::future::Future<Output = T>,
+) -> Result<T, Withheld> {
+    let mut queue = std::pin::pin!(queue);
+    let mut first = None;
+    fence.hold(&mut || {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match queue.as_mut().poll(&mut context) {
-            std::task::Poll::Ready(done) => Ok(done),
-            std::task::Poll::Pending => Err(Withheld::Busy),
+        first = Some(queue.as_mut().poll(&mut context));
+    })?;
+    match first {
+        Some(std::task::Poll::Ready(done)) => Ok(done),
+        Some(std::task::Poll::Pending) | None => Err(Withheld::Busy),
+    }
+}
+
+/// Sends a request under `fence` and waits for its reply outside it: the
+/// first poll of `request` queues the request and runs under the fence's lock,
+/// and every later poll, the wait for the reply, runs after the lock is let
+/// go. `request` must put its request on the send queue in its first poll
+/// without waiting (an SFTP request does). No fence sends as it is.
+///
+/// # Errors
+/// [`Withheld::Stale`] when the decision no longer holds: nothing was sent.
+pub async fn submit<F: std::future::Future>(
+    fence: Option<&dyn QueueFence>,
+    request: F,
+) -> Result<F::Output, Withheld> {
+    let mut request = std::pin::pin!(request);
+    if let Some(fence) = fence {
+        let mut first = None;
+        fence.hold(&mut || {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            first = Some(request.as_mut().poll(&mut context));
+        })?;
+        if let Some(std::task::Poll::Ready(done)) = first {
+            return Ok(done);
         }
     }
+    Ok(request.await)
 }
 
 /// The tmux of a host, as far as agent sessions need it: start one running

@@ -3197,6 +3197,64 @@ async fn a_folder_made_with_a_mode_is_created_with_it_and_a_plain_one_keeps_the_
     ));
 }
 
+/// A session's fence: open, its changes go out; shut, each is withheld.
+struct Gate(AtomicBool);
+
+impl QueueFence for Gate {
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), tauminus_app::ports::Withheld> {
+        if !self.0.load(Ordering::SeqCst) {
+            return Err(tauminus_app::ports::Withheld::Stale);
+        }
+        queue();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_fenced_session_sends_no_change_its_fence_withholds_and_still_removes_its_stage() {
+    let gate = Arc::new(Gate(AtomicBool::new(true)));
+    let fs = connect(Peer::new(true, false))
+        .await
+        .fenced(Arc::clone(&gate) as Arc<dyn QueueFence>);
+    let stage = fs
+        .write_staged("/project/staged", b"program", Some(0o700))
+        .await
+        .unwrap();
+    gate.0.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        fs.mkdir("/project/made").await,
+        Err(FsError::NotAdmitted(_))
+    ));
+    assert!(matches!(
+        fs.mkdir_with_mode("/project/private", 0o700).await,
+        Err(FsError::NotAdmitted(_))
+    ));
+    assert!(matches!(
+        fs.write_staged("/project/other", b"x", None).await,
+        Err(FsError::NotAdmitted(_))
+    ));
+    assert!(matches!(
+        stage.publish_no_replace("/project/new").await,
+        Err(FsError::NotAdmitted(_))
+    ));
+    for path in [
+        "/project/made",
+        "/project/private",
+        "/project/other",
+        "/project/new",
+    ] {
+        assert!(
+            matches!(fs.lstat(path).await, Err(FsError::NotFound(_))),
+            "{path} reached the host"
+        );
+    }
+    // The staged file this session wrote is taken back past the fence.
+    assert!(matches!(
+        fs.lstat("/project/staged").await,
+        Err(FsError::NotFound(_))
+    ));
+}
+
 #[tokio::test]
 async fn a_stage_whose_writer_was_finished_early_is_still_published_and_discarded_by_its_path() {
     let peer = Peer::new(true, false);

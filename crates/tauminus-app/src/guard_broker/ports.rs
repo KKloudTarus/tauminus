@@ -11,7 +11,7 @@ use tauminus_domain::{HostId, OsFamily};
 
 use super::core::{Expected, Snapshot};
 use crate::ports::{
-    BoxFuture, ExecError, ExecOutput, ExecRequest, FsError, ProjectFs, TerminalStream,
+    BoxFuture, ExecError, ExecOutput, ExecRequest, FsError, ProjectFs, QueueFence, TerminalStream,
 };
 
 /// The largest helper a host gets (ADR 0045, "Where the helper comes from").
@@ -262,10 +262,24 @@ pub trait InstallLink: Send + Sync {
     fn binding(&self) -> &str;
     /// The family of the system at the other end.
     fn family(&self) -> OsFamily;
-    /// Runs a command over this connection.
+    /// Runs a command that reads the host over this connection.
     fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>>;
-    /// A file session over this connection.
-    fn files(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>>;
+    /// Runs a command that changes the host, or runs a file the install put
+    /// there, over this connection: the exec is queued under `fence`
+    /// ([`crate::ports::enqueue`]), and [`ExecError::ScopeChanged`] with nothing
+    /// started when the fence withholds it.
+    fn run_fenced(
+        &self,
+        request: ExecRequest,
+        fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>>;
+    /// A file session over this connection. Every request of it that changes
+    /// the host is sent under `fence` ([`crate::ports::submit`]), except the
+    /// removal of its own staged file after a failure.
+    fn files(
+        &self,
+        fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>>;
     /// The account's home folder, absolute, as this connection's SFTP server
     /// resolves it.
     fn home(&self) -> BoxFuture<'_, Result<String, FsError>>;

@@ -60,8 +60,8 @@ use crate::ports::{
     BoundHostExec, BoxFuture, ConnectError, ControlChannel, DirIdentity, EntryKind,
     ExecChannelStream, ExecCloseState, ExecError, ExecEvent, ExecOutput, ExecRequest,
     FolderProblem, FolderScan, FsError, HostExec, HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES,
-    MAX_PINNED_FILE_BYTES, OutputLimit, PathPin, PinnedFile, ProjectFs, Prompter, RemoteEntry,
-    SftpError, SftpPort, SshConnection, SubFolder, exec_cancelled,
+    MAX_PINNED_FILE_BYTES, OutputLimit, PathPin, PinnedFile, ProjectFs, Prompter, QueueFence,
+    RemoteEntry, SftpError, SftpPort, SshConnection, SubFolder, exec_cancelled,
 };
 use crate::vault::Vault;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -287,7 +287,7 @@ impl PreflightLease {
         request.argv = crate::preflight::wire_argv(&request.argv);
         let Some(sink) = sink else {
             return self
-                .bound()
+                .bound(None)
                 .run(request)
                 .await
                 .map(|out| Sent::Ran(out, None));
@@ -374,7 +374,7 @@ impl HostExec for PreflightLease {
                     "Windows SSH login shell is unsupported".into(),
                 ));
             }
-            let bound: Arc<dyn BoundHostExec> = Arc::new(self.bound());
+            let bound: Arc<dyn BoundHostExec> = Arc::new(self.bound(None));
             Ok(bound)
         })
     }
@@ -418,12 +418,32 @@ impl crate::inventory::HerdrSource for PreflightLease {
 }
 
 impl PreflightLease {
-    fn bound(&self) -> SshBoundExec {
+    fn bound(&self, admission: Option<Arc<dyn QueueFence>>) -> SshBoundExec {
         SshBoundExec {
             pending: Mutex::default(),
             connection: Arc::clone(&self.connection),
             channels: self.channels.clone(),
+            admission,
         }
+    }
+
+    /// Runs `request` over the lease's connection, queued under `admission`
+    /// when there is one.
+    async fn run_on_lease(
+        &self,
+        request: ExecRequest,
+        admission: Option<Arc<dyn QueueFence>>,
+    ) -> Result<ExecOutput, ExecError> {
+        // The quoting is POSIX.
+        if self.family == OsFamily::Windows {
+            return Err(ExecError::Spawn(
+                "commands on a Windows host are not supported yet".into(),
+            ));
+        }
+        if !self.connection.is_open() {
+            return Err(ExecError::Unreachable("the connection ended".into()));
+        }
+        self.bound(admission).run(request).await
     }
 }
 
@@ -439,27 +459,27 @@ impl crate::guard_broker::InstallLink for PreflightLease {
     }
 
     fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
-        Box::pin(async move {
-            // The quoting is POSIX.
-            if self.family == OsFamily::Windows {
-                return Err(ExecError::Spawn(
-                    "commands on a Windows host are not supported yet".into(),
-                ));
-            }
-            if !self.connection.is_open() {
-                return Err(ExecError::Unreachable("the connection ended".into()));
-            }
-            self.bound().run(request).await
-        })
+        Box::pin(self.run_on_lease(request, None))
     }
 
-    fn files(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
+    fn run_fenced(
+        &self,
+        request: ExecRequest,
+        fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(self.run_on_lease(request, Some(fence)))
+    }
+
+    fn files(
+        &self,
+        fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
         Box::pin(async move {
             if !self.connection.is_open() {
                 return Err(FsError::Disconnected("the connection ended".into()));
             }
             self.connection
-                .open_project_fs()
+                .open_fenced_project_fs(fence)
                 .await
                 .map_err(|error| FsError::Disconnected(error.to_string()))
         })
@@ -1722,7 +1742,7 @@ struct ExecReceipt<'a> {
     sent: Option<&'a AtomicBool>,
     /// The decision the command was admitted under: the command is queued
     /// only if it still holds, in the one step the fence makes of the two.
-    admission: Option<&'a crate::ports::AdmissionFence>,
+    admission: Option<&'a dyn QueueFence>,
 }
 
 #[expect(clippy::too_many_arguments, reason = "one exec and what it reports")]
@@ -1734,7 +1754,7 @@ async fn run_command_noting(
     cap: usize,
     timeout: Duration,
     sent: &AtomicBool,
-    admission: Option<&crate::ports::AdmissionFence>,
+    admission: Option<&dyn QueueFence>,
 ) -> Result<ExecOutput, ExecError> {
     let permits = channels.admit(class)?;
     run_admitted_exec(
@@ -1824,7 +1844,7 @@ async fn run_admitted_exec(
         if ready_now(cancelled.as_mut()) {
             Err(ExecError::Cancelled)
         } else {
-            match fence.enqueue(channel.exec(command.to_owned())) {
+            match crate::ports::enqueue(fence, channel.exec(command.to_owned())) {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) if connection.is_open() => Err(ExecError::Spawn(error.to_string())),
                 Ok(Err(_)) => Err(ExecError::Unreachable("the connection was lost".into())),
@@ -1982,6 +2002,8 @@ struct SshBoundExec {
     connection: Arc<dyn SshConnection>,
     channels: ExecChannels,
     pending: Mutex<Option<watch::Receiver<bool>>>,
+    /// The decision every command of this binding is queued under, if any.
+    admission: Option<Arc<dyn QueueFence>>,
 }
 
 impl BoundHostExec for SshBoundExec {
@@ -2095,7 +2117,7 @@ impl BoundHostExec for SshBoundExec {
                 ExecReceipt {
                     pending: Some(&self.pending),
                     sent: None,
-                    admission: None,
+                    admission: self.admission.as_deref(),
                 },
             )
             .await?;
@@ -2231,6 +2253,7 @@ impl HostExec for SshHosts {
                 connection,
                 channels,
                 pending: Mutex::default(),
+                admission: None,
             });
             Ok(bound)
         })

@@ -22,7 +22,7 @@ use crate::host_install::{GuardRead, InstallGuard};
 use crate::ports::{
     BoxFuture, Clock, EntryKind, ExecError, ExecOutput, ExecRequest, FsError, FsStat,
     HelperLocator, HostExec, Located, ProjectFs, ProjectReadHandle, ProjectStage, PublishTarget,
-    RemoteEntry,
+    QueueFence, RemoteEntry, Withheld,
 };
 
 pub(super) const HOME: &str = "/home/a";
@@ -82,12 +82,15 @@ pub(super) struct FsState {
     pub(super) drop_looks: BTreeMap<String, usize>,
 }
 
+/// The files of a host, and the fence the changes of this view go out under,
+/// as an install's file session has one: a change the fence withholds does
+/// not happen.
 #[derive(Clone)]
-pub(super) struct FakeFs(pub(super) Arc<Mutex<FsState>>);
+pub(super) struct FakeFs(pub(super) Arc<Mutex<FsState>>, Option<Arc<dyn QueueFence>>);
 
 impl FakeFs {
     pub(super) fn with_home() -> Self {
-        let fs = Self(Arc::default());
+        let fs = Self(Arc::default(), None);
         fs.set(
             HOME,
             Node::Dir {
@@ -147,6 +150,25 @@ impl FakeFs {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The same files, with every change of this view made under `fence`.
+    fn fenced(&self, fence: Arc<dyn QueueFence>) -> Self {
+        Self(Arc::clone(&self.0), Some(fence))
+    }
+
+    /// Makes `change` under the view's fence, as the adapter queues a request
+    /// under it: withheld, nothing changes.
+    fn sent<T>(&self, change: impl FnOnce() -> T) -> Result<T, FsError> {
+        let Some(fence) = &self.1 else {
+            return Ok(change());
+        };
+        let mut change = Some(change);
+        let mut done = None;
+        fence
+            .hold(&mut || done = change.take().map(|change| change()))
+            .map_err(|_| FsError::NotAdmitted("withheld".into()))?;
+        done.ok_or_else(|| FsError::NotAdmitted("withheld".into()))
+    }
+
     /// The paths of the partial files left.
     pub(super) fn partials(&self) -> Vec<String> {
         self.state()
@@ -155,6 +177,24 @@ impl FakeFs {
             .filter(|path| path.contains(".partial-"))
             .cloned()
             .collect()
+    }
+
+    /// Runs the `on_lstat` hook if it is for `path`: a look at it is held while
+    /// the hook runs.
+    fn look_hook(&self, path: &str) {
+        let hook = {
+            let mut state = self.state();
+            match state.on_lstat.take() {
+                Some((at, hook)) if at == path => Some(hook),
+                other => {
+                    state.on_lstat = other;
+                    None
+                }
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Records an event in the shared log and not among the writes.
@@ -235,6 +275,36 @@ struct Stage {
 }
 
 impl Stage {
+    /// Looks at the target, as the adapter does before the rename, then
+    /// renames under the fence. A rename the fence withholds leaves the target
+    /// as it was, and the staged file is taken back, unfenced.
+    fn published(self, to: &str, replace: bool) -> Result<(), FsError> {
+        self.fs.look_hook(to);
+        let fs = self.fs.clone();
+        let path = self.path.clone();
+        match fs.sent(|| self.finish(to, replace)) {
+            Ok(Ok(())) => {
+                // After the rename's reply, past the fence: a save here is one
+                // that came after the publish.
+                let hook = fs.state().on_publish.take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                Ok(())
+            }
+            Ok(failed) => failed,
+            Err(withheld) => {
+                {
+                    let mut state = fs.state();
+                    state.nodes.remove(&path);
+                    state.open_writers.remove(&path);
+                }
+                fs.note(format!("discard {path}"));
+                Err(withheld)
+            }
+        }
+    }
+
     fn finish(self, to: &str, replace: bool) -> Result<(), FsError> {
         let mut state = self.fs.state();
         let exists = state.nodes.contains_key(to);
@@ -267,15 +337,11 @@ impl Stage {
             });
         }
         state.nodes.insert(to.to_owned(), node.expect("staged"));
-        let hook = state.on_publish.take();
         drop(state);
         self.fs.note(format!(
             "{} {to}",
             if replace { "replace" } else { "publish" }
         ));
-        if let Some(hook) = hook {
-            hook();
-        }
         Ok(())
     }
 }
@@ -292,12 +358,12 @@ impl ProjectStage for Stage {
         _admit: Option<crate::ports::Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>> {
         let to = to.to_owned();
-        Box::pin(async move { (*self).finish(&to, true) })
+        Box::pin(async move { (*self).published(&to, true) })
     }
 
     fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
         let to = to.to_owned();
-        Box::pin(async move { (*self).finish(&to, false) })
+        Box::pin(async move { (*self).published(&to, false) })
     }
 
     fn finish_writing(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
@@ -310,14 +376,15 @@ impl ProjectStage for Stage {
 
     fn apply_permissions(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
         Box::pin(async move {
-            if let Some(mode) = self.desired
-                && let Some(Node::File { mode: current, .. }) =
-                    self.fs.state().nodes.get_mut(&self.path)
-            {
-                *current = mode;
-            }
-            self.fs.log_only(&format!("chmod {}", self.path));
-            Ok(())
+            self.fs.sent(|| {
+                if let Some(mode) = self.desired
+                    && let Some(Node::File { mode: current, .. }) =
+                        self.fs.state().nodes.get_mut(&self.path)
+                {
+                    *current = mode;
+                }
+                self.fs.log_only(&format!("chmod {}", self.path));
+            })
         })
     }
 
@@ -356,19 +423,7 @@ impl ProjectFs for FakeFs {
 
     fn lstat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
-            let hook = {
-                let mut state = self.state();
-                match state.on_lstat.take() {
-                    Some((at, hook)) if at == path => Some(hook),
-                    other => {
-                        state.on_lstat = other;
-                        None
-                    }
-                }
-            };
-            if let Some(hook) = hook {
-                hook();
-            }
+            self.look_hook(path);
             self.dropped(path)?;
             self.node(path)
                 .map(|node| self.stat_of(path, &node))
@@ -434,16 +489,18 @@ impl ProjectFs for FakeFs {
             if self.node(staged_path).is_some() {
                 return Err(FsError::AlreadyExists(staged_path.to_owned()));
             }
-            self.set(
-                staged_path,
-                Node::File {
-                    bytes: data.to_vec(),
-                    mode: 0o600,
-                    uid: UID,
-                },
-            );
-            self.state().open_writers.insert(staged_path.to_owned());
-            self.note(format!("write {staged_path} {}", data.len()));
+            self.sent(|| {
+                self.set(
+                    staged_path,
+                    Node::File {
+                        bytes: data.to_vec(),
+                        mode: 0o600,
+                        uid: UID,
+                    },
+                );
+                self.state().open_writers.insert(staged_path.to_owned());
+                self.note(format!("write {staged_path} {}", data.len()));
+            })?;
             let node = self.node(staged_path).unwrap();
             Ok(Box::new(Stage {
                 fs: self.clone(),
@@ -485,15 +542,16 @@ impl ProjectFs for FakeFs {
                 return Err(FsError::AlreadyExists(path.to_owned()));
             }
             // The host's default: group-writable, as under a umask of 002.
-            self.set(
-                path,
-                Node::Dir {
-                    mode: 0o775,
-                    uid: UID,
-                },
-            );
-            self.note(format!("mkdir {path}"));
-            Ok(())
+            self.sent(|| {
+                self.set(
+                    path,
+                    Node::Dir {
+                        mode: 0o775,
+                        uid: UID,
+                    },
+                );
+                self.note(format!("mkdir {path}"));
+            })
         })
     }
 
@@ -506,9 +564,10 @@ impl ProjectFs for FakeFs {
             if self.node(path).is_some() {
                 return Err(FsError::AlreadyExists(path.to_owned()));
             }
-            self.set(path, Node::Dir { mode, uid: UID });
-            self.note(format!("mkdir {path}"));
-            Ok(())
+            self.sent(|| {
+                self.set(path, Node::Dir { mode, uid: UID });
+                self.note(format!("mkdir {path}"));
+            })
         })
     }
 
@@ -575,8 +634,23 @@ impl InstallLink for Link {
         Box::pin(async move { self.0.commands.run(&HostRef::Saved(host()), request).await })
     }
 
-    fn files(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
-        let fs = Arc::new(self.0.hosts.fs.clone()) as Arc<dyn ProjectFs>;
+    fn run_fenced(
+        &self,
+        request: ExecRequest,
+        fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            let at = HostRef::Saved(host());
+            crate::ports::enqueue(fence.as_ref(), self.0.commands.run(&at, request))
+                .map_err(|_| ExecError::ScopeChanged("withheld".into()))?
+        })
+    }
+
+    fn files(
+        &self,
+        fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
+        let fs = Arc::new(self.0.hosts.fs.fenced(fence)) as Arc<dyn ProjectFs>;
         Box::pin(async move { Ok(fs) })
     }
 
@@ -817,7 +891,24 @@ impl GuardRecords for Records {
     }
 }
 
-pub(super) struct Guard(pub(super) Mutex<GuardRead>);
+pub(super) struct Guard(pub(super) Arc<Mutex<GuardRead>>);
+
+/// The guard's fence: a policy save changes the read under the same lock.
+struct GuardFence {
+    read: Arc<Mutex<GuardRead>>,
+    revision: u64,
+}
+
+impl QueueFence for GuardFence {
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), Withheld> {
+        let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        if read.revision != self.revision {
+            return Err(Withheld::Stale);
+        }
+        queue();
+        Ok(())
+    }
+}
 
 impl InstallGuard for Guard {
     fn read<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<GuardRead, ()>> {
@@ -827,6 +918,13 @@ impl InstallGuard for Guard {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone())
+        })
+    }
+
+    fn fence(&self, _host: &HostId, revision: u64) -> Arc<dyn QueueFence> {
+        Arc::new(GuardFence {
+            read: Arc::clone(&self.0),
+            revision,
         })
     }
 }
@@ -943,11 +1041,11 @@ pub(super) fn rig() -> Rig {
     });
     let records = Arc::new(Records::default());
     *records.log.lock().unwrap() = Some(Arc::clone(&log));
-    let guard = Arc::new(Guard(Mutex::new(GuardRead {
+    let guard = Arc::new(Guard(Arc::new(Mutex::new(GuardRead {
         label: "web".to_owned(),
         confirm_name: None,
         revision: 4,
-    })));
+    }))));
     let locator = Arc::new(Locator::default());
     let bindings = Arc::new(Bindings(Mutex::new("login-a".to_owned())));
     let installer = Arc::new(HelperInstaller::new(InstallerDeps {

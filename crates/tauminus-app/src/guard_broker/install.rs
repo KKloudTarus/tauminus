@@ -50,7 +50,8 @@
 //! applies to every folder it trusts. The file itself is 0700.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -66,7 +67,7 @@ use super::ports::{
 use crate::host_install::InstallGuard;
 use crate::ports::{
     BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator, Located,
-    ProjectFs, ProjectStage, PublishTarget,
+    ProjectFs, ProjectStage, PublishTarget, QueueFence, Withheld,
 };
 
 /// The mode of the helper file.
@@ -696,7 +697,45 @@ struct Seen {
     bundled: Bundled,
     link: Arc<dyn InstallLink>,
     fs: Arc<dyn ProjectFs>,
+    /// What every change `fs` and `link` make to the host goes out under.
+    fence: Arc<ConsentFence>,
     plan: Plan,
+}
+
+/// The fence every change of one install goes out under: the guard's fence
+/// over the revision the user confirmed under, once the install is confirmed.
+/// Until then, and for a look that never installs, it withholds every change.
+/// It remembers that it withheld one, so the install ends as a policy change
+/// and not as the failure of the step.
+#[derive(Default)]
+struct ConsentFence {
+    confirmed: OnceLock<Arc<dyn QueueFence>>,
+    withheld: AtomicBool,
+}
+
+impl ConsentFence {
+    /// Lets changes go out under `fence` from now on.
+    fn confirm(&self, fence: Arc<dyn QueueFence>) {
+        let _ = self.confirmed.set(fence);
+    }
+
+    /// Whether a change was withheld: the policy moved after the confirmation.
+    fn withheld(&self) -> bool {
+        self.withheld.load(Ordering::SeqCst)
+    }
+}
+
+impl QueueFence for ConsentFence {
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), Withheld> {
+        let held = match self.confirmed.get() {
+            Some(fence) => fence.hold(queue),
+            None => Err(Withheld::Stale),
+        };
+        if held.is_err() {
+            self.withheld.store(true, Ordering::SeqCst);
+        }
+        held
+    }
 }
 
 impl HelperInstaller {
@@ -725,6 +764,18 @@ impl HelperInstaller {
             .with_stderr(COMMAND_OUTPUT);
         request.live_only = true;
         link.run(request).await
+    }
+
+    /// Runs `argv`, a command that changes the host or runs a file the install
+    /// put there, over the install's link, queued under its fence.
+    async fn run_fenced(seen: &Seen, argv: &[&str]) -> Result<crate::ports::ExecOutput, ExecError> {
+        let mut request = ExecRequest::new(argv.iter().map(|word| (*word).to_owned()).collect())
+            .limited(COMMAND_OUTPUT, COMMAND)
+            .with_stderr(COMMAND_OUTPUT);
+        request.live_only = true;
+        seen.link
+            .run_fenced(request, Arc::clone(&seen.fence) as Arc<dyn QueueFence>)
+            .await
     }
 
     /// Whether `host` still resolves to the login the offer was for. A host
@@ -795,7 +846,13 @@ impl HelperInstaller {
         // host still resolves to it.
         let binding = link.binding().to_owned();
         let home = link.home().await.map_err(|_| Unavailable::NoLink)?;
-        let fs = link.files().await.map_err(|error| map_open(&error))?;
+        // Every change made through this session goes out under the fence,
+        // which withholds them all until an install is confirmed.
+        let fence = Arc::new(ConsentFence::default());
+        let fs = link
+            .files(Arc::clone(&fence) as Arc<dyn QueueFence>)
+            .await
+            .map_err(|error| map_open(&error))?;
         let fs = Arc::clone(&fs)
             .bind_root(home.as_str())
             .await
@@ -836,6 +893,7 @@ impl HelperInstaller {
             bundled,
             link,
             fs,
+            fence,
         })
     }
 
@@ -1019,6 +1077,12 @@ impl HelperInstaller {
         if let Err(why) = self.still_confirmed(&confirmed).await {
             return InstallOutcome::Rejected(why);
         }
+        // From here every change the install makes is queued only while the
+        // policy is at the confirmed revision, checked under the lock a policy
+        // save moves the revision under: a save during a step's read withholds
+        // the step's change instead of letting it out under the old consent.
+        seen.fence
+            .confirm(self.guard.fence(&request.host, confirmed.revision));
         let mut machine = Install::new(plan.clone(), origin);
         // One install per host.
         let _busy = {
@@ -1060,7 +1124,7 @@ impl HelperInstaller {
                 }
                 Step::Upload => self.upload(&seen, &mut stage).await,
                 Step::Inspect => Event::Target(self.inspect(&seen).await),
-                Step::Exec => Event::Exec(self.verdict(&seen, &plan.partial).await),
+                Step::Exec => Event::Exec(self.verdict(&seen, &plan.partial, true).await),
                 Step::Publish { replace } => {
                     Event::Published(self.publish(&seen, &mut stage, replace).await)
                 }
@@ -1071,8 +1135,13 @@ impl HelperInstaller {
                     };
                     Event::Discarded(removed)
                 }
-                Step::Final => Event::Final(self.verdict(&seen, &plan.path).await),
+                Step::Final => Event::Final(self.verdict(&seen, &plan.path, false).await),
             };
+            // A change the fence withheld: the policy was saved during the
+            // step, and the step did not change the host.
+            if seen.fence.withheld() {
+                break InstallOutcome::Rejected(Rejected::PolicyChanged);
+            }
             step = machine.next(event);
         };
         self.settle(&plan, stage, record, outcome).await
@@ -1281,7 +1350,7 @@ impl HelperInstaller {
                 if self.still_confirmed(confirmed).await.is_err() {
                     return;
                 }
-                let _ = Self::run(seen.link.as_ref(), &["rm", "-f", "--", &path]).await;
+                let _ = Self::run_fenced(seen, &["rm", "-f", "--", &path]).await;
             }
         }
     }
@@ -1300,8 +1369,15 @@ impl HelperInstaller {
         }
     }
 
-    async fn verdict(&self, seen: &Seen, path: &str) -> ExecVerdict {
-        match Self::run(seen.link.as_ref(), &[path, "version"]).await {
+    /// Runs `path version`. The staged file's run goes under the fence; the
+    /// final run of the published helper writes nothing and does not.
+    async fn verdict(&self, seen: &Seen, path: &str, fenced: bool) -> ExecVerdict {
+        let ran = if fenced {
+            Self::run_fenced(seen, &[path, "version"]).await
+        } else {
+            Self::run(seen.link.as_ref(), &[path, "version"]).await
+        };
+        match ran {
             Ok(output) if !output.truncated => {
                 exec_verdict(&self.version, output.code, &output.stdout, &output.stderr)
             }

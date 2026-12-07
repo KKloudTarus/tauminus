@@ -1217,6 +1217,89 @@ async fn a_policy_saved_during_the_install_stops_it_before_the_next_write() {
     );
 }
 
+/// The commands that changed the host or ran a file the install put there.
+fn changing_commands(rig: &Rig) -> Vec<Vec<String>> {
+    rig.commands
+        .ran
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|argv| {
+            argv.first().is_some_and(|word| word == "rm") || argv.len() == 2 && argv[1] == "version"
+        })
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_policy_saved_while_the_folder_is_looked_up_sends_no_mkdir() {
+    // The guard is turned on (a new revision that asks for the typed host
+    // name) while the first folder is looked up, after the check before the
+    // step: the folder's mkdir is withheld, and nothing else reaches the host.
+    let rig = rig();
+    let asked = request(&offer(&rig).await);
+    let guard = Arc::clone(&rig.guard);
+    rig.fs.state().on_lstat = Some((
+        dir(".local"),
+        Box::new(move || {
+            let mut guard = guard.0.lock().unwrap();
+            guard.revision += 1;
+            guard.confirm_name = Some("web".to_owned());
+        }),
+    ));
+    let outcome = rig.installer.install(asked, Origin::User).await;
+    assert_eq!(outcome, InstallOutcome::Rejected(Rejected::PolicyChanged));
+    assert!(rig.fs.node(&dir(".local")).is_none(), "the folder was made");
+    assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
+    assert!(
+        changing_commands(&rig).is_empty(),
+        "{:?}",
+        changing_commands(&rig)
+    );
+    let finished = rig.records.finished.lock().unwrap().clone();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].1, RunOutcome::Failed, "recorded as installed");
+}
+
+#[tokio::test]
+async fn a_policy_saved_while_the_publish_looks_at_the_target_renames_nothing() {
+    // The step before the publish passed its check; the policy is saved while
+    // the publish looks at the target, the read the adapter makes right before
+    // its rename. The rename is withheld, the partial is taken back, and the
+    // helper is not published.
+    let rig = rig();
+    let asked = request(&offer(&rig).await);
+    let fs = rig.fs.clone();
+    let guard = Arc::clone(&rig.guard);
+    // The first look at the target is the inspect step's; the second is the
+    // publish's.
+    rig.fs.state().on_lstat = Some((
+        helper_path(),
+        Box::new(move || {
+            fs.state().on_lstat = Some((
+                helper_path(),
+                Box::new(move || guard.0.lock().unwrap().revision += 1),
+            ));
+        }),
+    ));
+    let outcome = rig.installer.install(asked, Origin::User).await;
+    assert_eq!(outcome, InstallOutcome::Rejected(Rejected::PolicyChanged));
+    assert!(rig.fs.node(&helper_path()).is_none(), "published");
+    assert!(rig.fs.partials().is_empty(), "{:?}", rig.fs.partials());
+    assert!(
+        !rig.fs
+            .writes()
+            .iter()
+            .any(|write| write.starts_with("publish") || write.starts_with("replace")),
+        "{:?}",
+        rig.fs.writes()
+    );
+    // The staged file ran once, under the consent; the published path never did.
+    let ran = changing_commands(&rig);
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0][0].contains(".partial-"), "{ran:?}");
+}
+
 #[tokio::test]
 async fn a_host_retargeted_while_the_sweep_looks_at_a_partial_removes_nothing_on_the_new_one() {
     use super::fake_host::NOW;

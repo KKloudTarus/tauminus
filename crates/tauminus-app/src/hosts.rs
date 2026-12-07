@@ -394,6 +394,26 @@ impl PolicyMarks {
     }
 }
 
+/// See [`HostBook::policy_fence`].
+struct PolicyFence {
+    order: Arc<StdMutex<()>>,
+    marks: PolicyMarks,
+    id: HostId,
+    revision: u64,
+}
+
+impl crate::ports::QueueFence for PolicyFence {
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), crate::ports::Withheld> {
+        // The order lock, then the marks' lock: the order a change publishes in.
+        let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.marks.revision(&self.id).map(PolicyRevision::get) != Some(self.revision) {
+            return Err(crate::ports::Withheld::Stale);
+        }
+        queue();
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct LoginRevision {
     transport: watch::Sender<u64>,
@@ -631,6 +651,19 @@ impl HostBook {
     /// whatever holds the handle. O(1).
     pub fn policy_marks(&self) -> PolicyMarks {
         self.marks.clone()
+    }
+
+    /// A fence over the policy of `id` at `revision`: a request sent under it
+    /// is queued only while the host's policy is still at `revision`, checked
+    /// under the lock a saved change takes to move the revision. A host no
+    /// longer saved withholds everything.
+    pub fn policy_fence(&self, id: &HostId, revision: u64) -> Arc<dyn crate::ports::QueueFence> {
+        Arc::new(PolicyFence {
+            order: Arc::clone(&self.order),
+            marks: self.marks.clone(),
+            id: id.clone(),
+            revision,
+        })
     }
 
     /// Follows transport and channel settings for a saved shell or tmux open.
