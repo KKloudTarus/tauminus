@@ -998,7 +998,7 @@ impl HelperInstaller {
         }
         let uname = Self::run(link.as_ref(), &UNAME)
             .await
-            .map_err(|_| Unavailable::NoLink)?;
+            .map_err(|error| probe_failed(&error))?;
         let text = String::from_utf8_lossy(&uname.stdout).into_owned();
         let mut words = text.split_whitespace();
         // Unsupported only for a system and machine the host named; a run
@@ -1017,17 +1017,17 @@ impl HelperInstaller {
             .ok_or(Unavailable::NoBundledHelper)?;
         let id = Self::run(link.as_ref(), &ID)
             .await
-            .map_err(|_| Unavailable::NoLink)?;
+            .map_err(|error| probe_failed(&error))?;
         let account = String::from_utf8_lossy(&id.stdout).trim().to_owned();
         if id.code != Some(0) || account.is_empty() || !account.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(Unavailable::NoLink);
+            return Err(Unavailable::Unchecked);
         }
         // The login the connection was authorized for: the offer and the
         // install are for it, and the install checks before each step that the
         // host still resolves to it.
         let binding = link.binding().to_owned();
-        let home = link.home().await.map_err(|_| Unavailable::NoLink)?;
+        let home = link.home().await.map_err(|error| map_open(&error))?;
         // Every change made through this session goes out under the fence,
         // which withholds them all until an install is confirmed.
         let fence = Arc::new(ConsentFence::default());
@@ -1869,10 +1869,24 @@ fn lookups(plan: &Plan) -> Vec<HostAction> {
     ]
 }
 
+/// What a failed file read of `see` says: the host is not connected only when
+/// the transport says so. Any other failure on a live link (a timeout, a
+/// refused or odd answer) leaves the helper unchecked, for Check again.
 fn map_open(error: &FsError) -> Unavailable {
     match error {
         FsError::Unsupported(_) => Unavailable::WindowsHost,
-        _ => Unavailable::NoLink,
+        FsError::Disconnected(_) => Unavailable::NoLink,
+        _ => Unavailable::Unchecked,
+    }
+}
+
+/// What a failed probe command of `see` says: the host is not connected only
+/// when the command could not reach it. A probe that timed out, was
+/// cancelled or did not start leaves the helper unchecked, for Check again.
+fn probe_failed(error: &ExecError) -> Unavailable {
+    match error {
+        ExecError::Unreachable(_) => Unavailable::NoLink,
+        _ => Unavailable::Unchecked,
     }
 }
 

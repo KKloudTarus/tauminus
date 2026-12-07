@@ -857,6 +857,8 @@ pub(super) fn server(fs: &FakeFs, binding: &str) -> Server {
             says: Mutex::default(),
             working: Mutex::default(),
             unreachable: Mutex::default(),
+            probe_fails: Mutex::default(),
+            id_says: Mutex::default(),
             on_partial_run: Mutex::default(),
             ran: Mutex::default(),
         }),
@@ -882,10 +884,36 @@ pub(super) struct Commands {
     pub(super) working: Mutex<Option<Vec<u8>>>,
     /// `<path> version` of this path does not reach the host: it times out.
     pub(super) unreachable: Mutex<Option<String>>,
+    /// `uname -sm` or `id -u` (the program named) ends with this error once.
+    pub(super) probe_fails: Mutex<Option<(&'static str, ExecError)>>,
+    /// What `id -u` prints in place of the account number.
+    pub(super) id_says: Mutex<Option<String>>,
     /// Runs once, when a partial file is run: after the upload, before the
     /// publish.
     pub(super) on_partial_run: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) ran: Mutex<Vec<Vec<String>>>,
+}
+
+impl Commands {
+    /// The error `probe_fails` sets for the program `argv` runs, taken once.
+    fn probe_failure(&self, argv: &[String]) -> Option<ExecError> {
+        let mut fails = self
+            .probe_fails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let program = argv.first().map(String::as_str);
+        if fails.as_ref().map(|(name, _)| *name) == program {
+            return fails.take().map(|(_, error)| error);
+        }
+        None
+    }
+
+    /// What `id -u` prints: `id_says`, or the account number.
+    fn id_line(&self) -> String {
+        let says = self.id_says.lock().unwrap_or_else(PoisonError::into_inner);
+        let uid = *self.uid.lock().unwrap_or_else(PoisonError::into_inner);
+        says.clone().unwrap_or_else(|| format!("{uid}\n"))
+    }
 }
 
 impl HostExec for Commands {
@@ -907,6 +935,9 @@ impl HostExec for Commands {
                 truncated: false,
                 stopped_at_cap: false,
             };
+            if let Some(error) = self.probe_failure(&request.argv) {
+                return Err(error);
+            }
             match request.argv.iter().map(String::as_str).collect::<Vec<_>>()[..] {
                 ["uname", "-sm"] => {
                     let uname = self
@@ -916,10 +947,7 @@ impl HostExec for Commands {
                         .clone();
                     Ok(out(0, &uname, ""))
                 }
-                ["id", "-u"] => {
-                    let uid = *self.uid.lock().unwrap_or_else(PoisonError::into_inner);
-                    Ok(out(0, &format!("{uid}\n"), ""))
-                }
+                ["id", "-u"] => Ok(out(0, &self.id_line(), "")),
                 ["rm", "-f", "--", path] => {
                     self.fs.log_only(&format!("exec rm -f -- {path}"));
                     if self.fs.state().remove(path).is_some() {

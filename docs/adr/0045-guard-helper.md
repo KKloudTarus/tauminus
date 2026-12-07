@@ -1040,6 +1040,12 @@ another way, the code's way is recorded here.
   failed, a run that did not finish or had no exit status, and a `uname` that
   named no system and machine give `unchecked`, with Check again. An install
   stops on such a folder as a failed step, never as unsafe.
+- `no-link` needs the transport to say the host is unreachable or
+  disconnected (`ExecError::Unreachable`, `FsError::Disconnected`) or to have
+  no link for the host. A `uname -sm` or `id -u` that times out, is cancelled
+  or does not start, an `id -u` that prints no account number, and any other
+  failed read of the home folder on a live link give `unchecked`, with Check
+  again.
 - `check-failed` and its `rm` step need one of two facts about the file now
   at the path: reported attributes that rule it out (not a regular file,
   another owner, a group or other write bit, no execute bit, empty), or a

@@ -21,6 +21,7 @@ use crate::guard_broker::launch::{LaunchGuard, LinkIncarnations};
 use crate::guard_broker::ports::{BundleError, Bundled, MAX_HELPER_BYTES, RunOutcome, Target, hex};
 use crate::guard_broker::{ExpectedHelper, Unavailable};
 use crate::guard_broker::{GuardBroker, GuardDeps, OpenError};
+use crate::ports::ExecError;
 
 async fn offer(rig: &Rig) -> InstallOffer {
     match rig.installer.status(&host()).await {
@@ -1816,6 +1817,71 @@ async fn a_failed_run_of_a_trusted_file_is_unchecked_and_never_check_failed() {
     };
     assert_eq!(why, Unavailable::CheckFailed);
     assert!(offer.is_none(), "an install is offered over a file");
+}
+
+/// A probe of the host (`uname -sm`, `id -u`) that times out or is refused
+/// on a live connection says nothing about the link: the status is Unchecked
+/// with Check again, never "not connected", and the next check over the same
+/// connection offers the install.
+#[tokio::test]
+async fn a_probe_that_fails_on_a_live_link_is_unchecked_and_the_next_check_offers_the_install() {
+    for (program, error) in [
+        ("uname", ExecError::TimedOut),
+        ("id", ExecError::TimedOut),
+        ("uname", ExecError::Cancelled),
+        ("id", ExecError::Spawn("channel refused".to_owned())),
+    ] {
+        let rig = rig();
+        *rig.commands.probe_fails.lock().unwrap() = Some((program, error.clone()));
+        let HelperStatus::Unavailable {
+            why,
+            offer: offered,
+            remove,
+        } = rig.installer.status(&host()).await
+        else {
+            panic!("installed");
+        };
+        assert_eq!(why, Unavailable::Unchecked, "{program}: {error:?}");
+        assert!(
+            offered.is_none(),
+            "{program}: an install is offered over a failed probe"
+        );
+        assert_eq!(remove, None);
+        let again = offer(&rig).await;
+        assert_eq!(again.host, host(), "{program}: {error:?}");
+    }
+}
+
+/// A probe that could not reach the host is the one failure that says the
+/// link is down.
+#[tokio::test]
+async fn a_probe_that_cannot_reach_the_host_says_no_link() {
+    for program in ["uname", "id"] {
+        let rig = rig();
+        *rig.commands.probe_fails.lock().unwrap() = Some((
+            program,
+            ExecError::Unreachable("connection closed".to_owned()),
+        ));
+        let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await
+        else {
+            panic!("installed");
+        };
+        assert_eq!(why, Unavailable::NoLink, "{program}");
+        assert!(offer.is_none());
+    }
+}
+
+/// `id -u` that answers with something other than a number is an odd answer
+/// on a live link: Unchecked, never "not connected".
+#[tokio::test]
+async fn an_odd_account_answer_is_unchecked() {
+    let rig = rig();
+    *rig.commands.id_says.lock().unwrap() = Some("nobody\n".to_owned());
+    let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::Unchecked);
+    assert!(offer.is_none());
 }
 
 /// A policy saved after the helper is published does not undo the install:
