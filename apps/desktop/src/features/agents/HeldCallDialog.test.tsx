@@ -79,7 +79,7 @@ async function setup(prod: boolean, rail = false) {
       </>
     ),
   );
-  return { guard, host, hold, alerts };
+  return { guard, host, hold, alerts, agents, key };
 }
 const dialog = () => page.getByRole("dialog", { name: "Review held tool call" });
 
@@ -179,3 +179,23 @@ it("occupies the full phone viewport and keeps Deny reachable", async () => {
     await page.viewport(1280, 720);
   }
 });
+
+it.each(["row first", "call first"])(
+  "preserves an unconfirmed cancellation when the permission arrives %s",
+  async (order) => {
+    const { hold, agents, key, alerts } = await setup(false);
+    const store = app.agentSessions!;
+    await store.cancel(key, vi.fn<(reason: string) => void>());
+    if (order === "row first") agents.publishHeldPermission(key);
+    hold("pwd");
+    if (order === "call first") agents.publishHeldPermission(key);
+    await expect.element(page.getByRole("img", { name: "Cancelling…" })).toBeVisible();
+    expect(store.getSnapshot().rows[0]).toMatchObject({ cancelling: true });
+    expect(store.getSnapshot().needsInput).toBe(0);
+    expect(
+      alerts.mock.calls.filter(([message]) => message.includes("needs permission")),
+    ).toHaveLength(0);
+    agents.report(key, {});
+    expect(store.getSnapshot().rows[0]?.cancelling).toBeFalsy();
+  },
+);

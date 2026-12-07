@@ -300,23 +300,28 @@ async fn registered_guard_permissions_overlay_reports_until_the_last_call_is_gon
         row(&world.agents, &first).state.activity(),
         Activity::Starting
     );
+    world.agents.cancel(&first).await.unwrap();
     world
         .agents
         .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
-    let waiting = row(&world.agents, &first).state;
-    assert_eq!(waiting.activity(), Activity::NeedsInput);
-    assert_eq!(waiting.input_kind(), Some(InputKind::Permission));
+    let waiting = row(&world.agents, &first);
+    assert!(waiting.guard_held);
+    assert_eq!(waiting.cancel_report, 0);
+    assert_eq!(waiting.state.activity(), Activity::NeedsInput);
+    assert_eq!(waiting.state.input_kind(), Some(InputKind::Permission));
     assert_eq!(
         row(&world.agents, &second).state.activity(),
         Activity::Starting
     );
     world.agents.set_tracking(&web, HOOKS);
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(row(&world.agents, &first).cancel_report, 1);
     assert_eq!(
         row(&world.agents, &first).state.activity(),
         Activity::NeedsInput
     );
     world.agents.set_guard_permissions(HashSet::new());
+    assert!(!row(&world.agents, &first).guard_held);
     assert_eq!(
         row(&world.agents, &first).state.activity(),
         Activity::Working

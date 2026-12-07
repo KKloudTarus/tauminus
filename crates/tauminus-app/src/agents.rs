@@ -263,6 +263,8 @@ pub struct AgentRow {
     pub key: SessionKey,
     /// The launch token the guard broker registered, if this session has one.
     pub agent: Option<LaunchToken>,
+    /// An active broker request supplies the displayed permission status.
+    pub guard_held: bool,
     /// `None` for a session found without a launch of Tauminus.
     pub cli: Option<AgentCli>,
     pub project: Option<ProjectId>,
@@ -839,19 +841,17 @@ impl Book {
     }
 
     fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
+        let permission = record.agent.as_ref().and_then(|token| {
+            self.guard_permissions
+                .get(&(key.host.clone(), token.clone()))
+        });
         AgentRow {
             key: key.clone(),
             agent: record.agent.clone(),
             cli: record.cli,
             project: record.project.clone(),
-            state: record
-                .agent
-                .as_ref()
-                .and_then(|token| {
-                    self.guard_permissions
-                        .get(&(key.host.clone(), token.clone()))
-                })
-                .map_or(record.state, |since| record.state.awaiting_guard(*since)),
+            guard_held: permission.is_some(),
+            state: permission.map_or(record.state, |since| record.state.awaiting_guard(*since)),
             attached: record.attached,
             unseen: record.state.is_unseen(record.seen_serial),
             cancel_report: record.cancel_report,
