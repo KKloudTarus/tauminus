@@ -58,7 +58,7 @@ export function IdentityDetails({
   onEdit,
 }: {
   identity: IdentityView;
-  assignments: ReturnType<typeof indexAssignments>;
+  assignments: ReturnType<typeof indexAssignments> | undefined;
   tools: KeyTools;
   store: VaultStore;
   onBack: () => void;
@@ -67,7 +67,7 @@ export function IdentityDetails({
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const names = assignments.labelsByIdentity.get(identity.id) ?? [];
+  const names = assignments?.labelsByIdentity.get(identity.id) ?? [];
   const host = tools.host;
   const [reviewed, setReviewed] = useState<string>();
   const login: SettingsSpec =
@@ -162,7 +162,7 @@ export function IdentityDetails({
           </div>
         )}
         <dt>Used by</dt>
-        <dd>{names.join(", ") || "No host yet"}</dd>
+        <dd>{assignments ? names.join(", ") || "No host yet" : "Host assignments unavailable"}</dd>
       </dl>
       {identity.publicKey && (
         <PublicKey store={store} identity={identity} publicKey={identity.publicKey} tools={tools} />
@@ -177,6 +177,7 @@ export function IdentityDetails({
             className="btn"
             disabled={
               busy ||
+              !assignments ||
               (assignments.identityByHost.get(host.id) === identity.id && !policyChanges) ||
               reviewed === reviewKey
             }
@@ -212,7 +213,7 @@ export function IdentityDetails({
             <button
               className="btn"
               type="button"
-              disabled={busy}
+              disabled={busy || !assignments}
               onClick={() => void saveAssignment()}
             >
               Apply authentication change
@@ -229,9 +230,11 @@ export function IdentityDetails({
         <fieldset aria-label="Delete identity">
           <p>
             Delete {identity.name}?{" "}
-            {names.length
-              ? "Hosts using this identity: " + names.join(", ")
-              : "No host uses this identity."}
+            {!assignments
+              ? "Host assignments are unavailable until saved hosts load."
+              : names.length
+                ? "Hosts using this identity: " + names.join(", ")
+                : "No host uses this identity."}
           </p>
           <button type="button" className="btn" disabled={busy} onClick={() => setConfirm(false)}>
             Cancel
@@ -239,7 +242,7 @@ export function IdentityDetails({
           <button
             type="button"
             className="btn btn-danger"
-            disabled={busy}
+            disabled={busy || !assignments}
             onClick={() =>
               void run(async () => {
                 await store.deleteIdentity(identity.id);

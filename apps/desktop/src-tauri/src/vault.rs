@@ -564,6 +564,7 @@ pub(crate) async fn identity_delete(
     hosts: State<'_, crate::hosts::Hosts>,
     id: String,
 ) -> Result<(), CommandError> {
+    hosts.book()?;
     let (before, after) = vault.delete_identity_printed(id).await?;
     gate.identities_edited(&hosts, &before, &after).await;
     Ok(())

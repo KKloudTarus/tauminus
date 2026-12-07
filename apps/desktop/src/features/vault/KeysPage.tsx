@@ -54,7 +54,10 @@ const IDLE_CHOICES = [1, 5, 15, 30, 60, 240, 1440];
 export function KeysPage({ shell, host }: { shell: AppShell; host: HostView | undefined }) {
   const store = shell.vault;
   const { status, identities } = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const { view } = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
+  const { view, status: hostStatus } = useSyncExternalStore(
+    shell.hosts.subscribe,
+    shell.hosts.getSnapshot,
+  );
   const [tab, setTab] = useState("Identities");
   const [error, setError] = useState<string>();
   useEffect(() => {
@@ -127,7 +130,12 @@ export function KeysPage({ shell, host }: { shell: AppShell; host: HostView | un
               onDone={() => shell.vaultUnlocked()}
             />
           ) : (
-            <Unlocked store={store} identities={identities} tools={tools} />
+            <Unlocked
+              store={store}
+              identities={identities}
+              tools={tools}
+              hostsReady={hostStatus === "ready"}
+            />
           )}
         </section>
       )}
@@ -263,10 +271,12 @@ function Unlocked({
   store,
   identities,
   tools,
+  hostsReady,
 }: {
   store: VaultStore;
   identities: readonly IdentityView[];
   tools: KeyTools;
+  hostsReady: boolean;
 }) {
   const [edit, setEdit] = useState<"generate" | "import" | "edit">();
   const [selected, setSelected] = useState<string>();
@@ -276,8 +286,8 @@ function Unlocked({
     shell.settings.getIdentityLookup,
   );
   const assignments = useMemo(
-    () => indexAssignments(hosts, groups, connectionIdentity),
-    [hosts, groups, connectionIdentity],
+    () => (hostsReady ? indexAssignments(hosts, groups, connectionIdentity) : undefined),
+    [hostsReady, hosts, groups, connectionIdentity],
   );
   const identity = identities.find((item) => item.id === selected);
   const { status } = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -335,7 +345,10 @@ function Unlocked({
                     ]
                       .filter(Boolean)
                       .join(" \u00b7 ")}{" "}
-                    {"\u00b7"} {assignments.labelsByIdentity.get(item.id)?.join(", ") || "Not used"}
+                    {"\u00b7"}{" "}
+                    {assignments
+                      ? assignments.labelsByIdentity.get(item.id)?.join(", ") || "Not used"
+                      : "Host assignments unavailable"}
                   </small>
                 </span>
                 <code>

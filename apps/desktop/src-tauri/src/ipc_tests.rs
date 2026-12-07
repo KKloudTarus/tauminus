@@ -82,6 +82,41 @@ impl crate::secrets::ReferenceConsent for TestConsent {
     }
 }
 
+#[test]
+fn identity_delete_preserves_the_identity_when_the_host_book_cannot_open() {
+    let (app, _dir) = app_with_config("identity-delete-unavailable-hosts", |config| {
+        std::fs::create_dir_all(config).unwrap();
+        std::fs::write(config.join("hosts.json"), b"broken host inventory").unwrap();
+    });
+    assert!(call(&app, "hosts_list", json!({})).is_err());
+    call(
+        &app,
+        "vault_create",
+        json!({"password":"test vault password"}),
+    )
+    .unwrap();
+    let id = call(
+        &app,
+        "identity_save",
+        json!({"identity":{"name":"Release","user":"ops"}}),
+    )
+    .unwrap();
+    let before = call(&app, "identities_list", json!({})).unwrap();
+    assert_eq!(before[0]["id"], id);
+    assert_eq!(
+        call(&app, "identity_delete", json!({"id":id})).unwrap_err()["code"],
+        "store_failed"
+    );
+    call(&app, "vault_lock", json!({})).unwrap();
+    call(
+        &app,
+        "vault_unlock",
+        json!({"password":"test vault password"}),
+    )
+    .unwrap();
+    assert_eq!(call(&app, "identities_list", json!({})).unwrap(), before);
+}
+
 fn consent(app: &App<tauri::test::MockRuntime>) -> Arc<TestConsent> {
     Arc::clone(&*tauri::Manager::state::<Arc<TestConsent>>(app))
 }
