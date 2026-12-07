@@ -16,6 +16,10 @@ use tauminus_domain::{
 // --test guarded_claude_cli -- --ignored --nocapture
 #[test]
 #[ignore = "requires the official Linux Claude Code 2.1.332 executable and python3"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this synchronous fixture checks the external CLI's version before running it"
+)]
 fn guarded_plan_keeps_file_approval_and_displays_shell_denial() {
     let cli = env::var("TAUMINUS_CLAUDE_CLI").expect("set the path to Claude Code v2.1.332");
     let version = Command::new(&cli)
