@@ -296,6 +296,8 @@ pub(crate) struct ForwardState {
     pub(crate) rule: String,
     /// The port listening, while it runs.
     pub(crate) port: Option<u16>,
+    /// The running listener has an authorized, open SSH transport.
+    pub(crate) transport_connected: bool,
     /// Logging in or binding now.
     pub(crate) starting: bool,
     pub(crate) open: u32,
@@ -324,6 +326,7 @@ impl From<RuleState> for ForwardState {
             host: state.host.to_string(),
             rule: state.rule.to_string(),
             port: state.port,
+            transport_connected: state.transport_connected,
             starting: state.starting,
             open: u32::try_from(state.status.open).unwrap_or(u32::MAX),
             total: u32::try_from(state.status.total).unwrap_or(u32::MAX),

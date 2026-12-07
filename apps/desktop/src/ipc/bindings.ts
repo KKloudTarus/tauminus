@@ -1528,6 +1528,8 @@ export type ForwardState = {
 	rule: string,
 	/**  The port listening, while it runs. */
 	port: number | null,
+	/**  The running listener has an authorized, open SSH transport. */
+	transportConnected: boolean,
 	/**  Logging in or binding now. */
 	starting: boolean,
 	open: number,

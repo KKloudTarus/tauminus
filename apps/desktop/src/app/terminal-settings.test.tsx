@@ -485,6 +485,53 @@ describe("Terminal settings in the dialog", () => {
     expect(hostOf(app, "db").forwards[0]?.label).toBe("database relay");
   });
 
+  it.each(["mosh", "ssh"] as const)(
+    "uses the live forwarding transport without an open %s terminal",
+    async (protocol) => {
+      const client = fakeForwards((_host, rule) => rule);
+      const links = linkHub();
+      const { app, web } = await start(async () => {}, {
+        forwards: client,
+        hostLinks: links.client,
+      });
+      await app.hosts.saveHost({
+        ...hostOf(app, "web"),
+        protocol,
+        forwards: [{ id: "relay", label: "relay", kind: "dynamic", port: 1080, bind: "loopback" }],
+      });
+      app.openHostTools(null, false, "Tunnels");
+      const tools = page.getByRole("dialog", { name: "Host tools" });
+      const card = tools.getByRole("listitem", { name: "relay", exact: true });
+      const fallback = protocol === "mosh" ? "Status unknown" : "Not connected";
+      await expect
+        .element(card.getByText("SSH host web · " + fallback, { exact: true }))
+        .toBeVisible();
+      await card.getByRole("button", { name: "Start", exact: true }).first().click();
+      await expect
+        .element(card.getByText("SSH host web · Connected", { exact: true }))
+        .toBeVisible();
+      await card.getByText("More", { exact: true }).click();
+      await card.getByRole("button", { name: "Edit", exact: true }).click();
+      const form = tools.getByRole("form", { name: "Edit tunnel" });
+      await expect
+        .element(form.getByText("SSH host web · Connected", { exact: true }))
+        .toBeVisible();
+      const status = client.status.bind(client);
+      vi.spyOn(client, "status").mockImplementation(async () =>
+        (await status()).map((row) => Object.assign({}, row, { transportConnected: false })),
+      );
+      await app.forwards!.refresh();
+      await expect
+        .element(form.getByText("SSH host web · " + fallback, { exact: true }))
+        .toBeVisible();
+      await form.getByRole("button", { name: "Cancel", exact: true }).click();
+      await app.forwards!.stop(web, "relay");
+      await expect
+        .element(card.getByText("SSH host web · " + fallback, { exact: true }))
+        .toBeVisible();
+    },
+  );
+
   it("keeps two overlapping tunnel card deletions after reloading the host", async () => {
     const { app, hosts, web } = await start(async () => {}, {
       forwards: fakeForwards((_host, rule) => rule),

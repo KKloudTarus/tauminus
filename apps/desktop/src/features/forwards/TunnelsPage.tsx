@@ -320,10 +320,16 @@ export function TunnelsPage({
   const [editor, setEditor] = useState<{ host: string; rule?: Saved }>();
   const selected = allHosts ? hosts : host ? [host] : [];
   const owner = editor && hosts.find((item) => item.id === editor.host);
+  const forwardingHosts = new Set(
+    [...state.running.values()].filter((rule) => rule.transportConnected).map((rule) => rule.host),
+  );
   const ownerText = (item: HostView) =>
     item.protocol === "telnet"
       ? item.label + " · SSH tunnels unavailable for Telnet hosts"
-      : "SSH host " + item.label + " · " + sshConnectionText(links.get(item.id), nowMs);
+      : "SSH host " +
+        item.label +
+        " · " +
+        (forwardingHosts.has(item.id) ? "Connected" : sshConnectionText(links.get(item.id), nowMs));
   const editing = !!owner;
   useEffect(() => {
     onEditing(editing);
@@ -389,7 +395,7 @@ export function TunnelsPage({
             key={ruleKey(item.id, rule.id)}
             shell={shell}
             host={item}
-            owner={allHosts || item.protocol !== "ssh" ? ownerText(item) : undefined}
+            owner={ownerText(item)}
             previews={tabs
               .filter(
                 (tab) =>
