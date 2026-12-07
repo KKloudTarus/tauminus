@@ -47,13 +47,14 @@ export async function copySelection(
     .toReversed();
   async function seal(depth: number) {
     while (directories.length && directories[directories.length - 1]!.depth >= depth) {
-      const dir = directories.pop()!;
+      const dir = directories[directories.length - 1]!;
       // oxlint-disable-next-line no-await-in-loop -- register descendants before their parent.
       await client.localChange({
         kind: "sealDirectory",
         id: dir.id,
         children: ids.slice(dir.start),
       });
+      directories.pop();
     }
   }
   try {
@@ -109,7 +110,11 @@ export async function copySelection(
         if (child.kind === "dir" || child.kind === "file")
           pending.push({ entry: child, from: path, into: workPath, depth: depth + 1 });
     }
-  } finally {
     await seal(0);
+  } catch (error) {
+    // An open ancestor is incomplete. Its staged descendants cannot be published.
+    const root = directories[0];
+    if (root) await client.cancelGroup(ids.slice(root.start - 1));
+    throw error;
   }
 }

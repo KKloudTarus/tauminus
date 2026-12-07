@@ -111,6 +111,34 @@ it("does not create an incomplete folder when its listing exceeded the host cap"
   expect(ids).toEqual([]);
 });
 
+it("cancels only the incomplete subtree when a nested listing fails", async () => {
+  const client = fakeFiles();
+  const child = { name: "ok.txt", kind: "file" as const, size: 1, modified: null, mode: null };
+  vi.spyOn(client, "localList")
+    .mockResolvedValueOnce({
+      path: "/src/package",
+      parent: "/src",
+      entries: [child, { ...child, name: "nested", kind: "dir" }],
+    })
+    .mockRejectedValueOnce(new Error("Could not list nested folder"));
+  vi.spyOn(client, "change").mockResolvedValue({ id: 20, workPath: "/stage/package" });
+  vi.spyOn(client, "upload").mockResolvedValueOnce(19).mockResolvedValueOnce(21);
+  const cancel = vi.spyOn(client, "cancelGroup").mockResolvedValue(2);
+  const seal = vi.spyOn(client, "localChange");
+  await expect(
+    copySelection(
+      client,
+      { host: "", path: "/src" },
+      { host: "db", path: "/target", session: 1 },
+      [child, { kind: "dir", name: "package" }],
+      false,
+      [],
+    ),
+  ).rejects.toThrow("Could not list nested folder");
+  expect(cancel).toHaveBeenCalledWith([20, 21]);
+  expect(seal).not.toHaveBeenCalled();
+});
+
 it("copies regular descendants on either side of a link and retains Unix backslashes", async () => {
   const client = fakeFiles();
   vi.spyOn(client, "localList").mockResolvedValue({
