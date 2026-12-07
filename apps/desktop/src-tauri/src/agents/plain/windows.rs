@@ -126,6 +126,11 @@ const OUTER: &str = r#"/d /e:ON /v:ON /s /c "pushd "!TAUMINUS_LAUNCH_DIR!" && (>
 /// Room on the outer cmd.exe's line for the quoted path of cmd.exe, at most
 /// `MAX_PATH`, and the space before the drive-letter command line.
 const CMD_PATH_ROOM: usize = 263;
+/// The rights the stop pipe grants this account, and all its client asks
+/// for: `FILE_WRITE_DATA`, then `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE`,
+/// which `CreateFileW` adds to every open. `GENERIC_WRITE` would also ask
+/// for `FILE_APPEND_DATA`, which on a pipe is `FILE_CREATE_PIPE_INSTANCE`.
+pub(super) const STOP_ACCESS: u32 = 0x0000_0002 | 0x0000_0080 | 0x0010_0000;
 /// The refusal of a batch launcher in a network folder that `pushd` could
 /// not map and that has no `.ps1` launcher the execution policy runs. A
 /// `PowerShell` string: it holds no `'`.
@@ -210,7 +215,7 @@ const SCRIPT: &str = r#"try {
                 if ($p.stop) {
                     try {
                         $security = New-Object IO.Pipes.PipeSecurity
-                        $security.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'ReadWrite', 'Allow')))
+                        $security.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, [IO.Pipes.PipeAccessRights] STOP_ACCESS, 'Allow')))
                         $stop = New-Object IO.Pipes.NamedPipeServerStream($p.stop, 'In', 1, 'Byte', 'Asynchronous', 0, 0, $security)
                     } catch { $stop = $null }
                 }
@@ -530,12 +535,13 @@ pub(super) fn local_command() -> String {
     encode(LOCAL_FIELDS)
 }
 
-/// [`SCRIPT`] with its limits, the outer cmd.exe line and the refusal
-/// filled in.
+/// [`SCRIPT`] with its limits, the outer cmd.exe line, the stop pipe's
+/// rights and the refusal filled in.
 fn script() -> String {
     SCRIPT
         .replace("SHIM_BYTES", &SHIM_BYTES.to_string())
         .replace("OUTER_LINE", OUTER)
+        .replace("STOP_ACCESS", &STOP_ACCESS.to_string())
         .replace("NO_DRIVE", NO_DRIVE)
 }
 
@@ -709,12 +715,7 @@ impl StopFirst {
 
 impl Terminator for StopFirst {
     fn terminate(&self) {
-        if !self.asked.swap(true, Ordering::SeqCst)
-            && std::fs::OpenOptions::new()
-                .write(true)
-                .open(&self.pipe)
-                .is_ok()
-        {
+        if !self.asked.swap(true, Ordering::SeqCst) && ask(&self.pipe) {
             return;
         }
         self.inner.terminate();
@@ -723,6 +724,18 @@ impl Terminator for StopFirst {
     fn kill(&self) {
         self.inner.kill();
     }
+}
+
+/// Connects to the stop pipe at `pipe` with only the rights its access
+/// list grants, [`STOP_ACCESS`]; elsewhere, as in the tests on Linux, a
+/// file opened for writing stands in for it. Whether it connected.
+fn ask(pipe: &str) -> bool {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, STOP_ACCESS);
+    #[cfg(not(windows))]
+    options.write(true);
+    options.open(pipe).is_ok()
 }
 
 fn temp_path(name: &str) -> String {
@@ -1368,9 +1381,9 @@ mod tests {
         // starts, so a stop that comes once the process is there finds it.
         let mapped = block(&script, "} else {\n                $marker = ");
         let pipe = block(mapped, "if ($p.stop) {");
-        assert!(pipe.contains(
-            "$security.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'ReadWrite', 'Allow')))"
-        ));
+        assert!(pipe.contains(&format!(
+            "$security.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, [IO.Pipes.PipeAccessRights] {STOP_ACCESS}, 'Allow')))"
+        )));
         assert!(pipe.contains(
             "$stop = New-Object IO.Pipes.NamedPipeServerStream($p.stop, 'In', 1, 'Byte', 'Asynchronous', 0, 0, $security)"
         ));
@@ -1409,6 +1422,22 @@ mod tests {
         assert_eq!(hex.len(), 32);
         assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(local_stop().0, path);
+    }
+
+    #[test]
+    fn the_stop_client_asks_for_exactly_the_rights_the_pipe_grants() {
+        // FILE_WRITE_DATA, FILE_READ_ATTRIBUTES and SYNCHRONIZE.
+        assert_eq!(STOP_ACCESS, 0x0010_0082);
+        // Never FILE_APPEND_DATA, which on a pipe is
+        // FILE_CREATE_PIPE_INSTANCE, and no generic right such as
+        // GENERIC_WRITE, which holds it.
+        assert_eq!(STOP_ACCESS & 0x0000_0004, 0);
+        assert_eq!(STOP_ACCESS & 0xF000_0000, 0);
+        // The script grants that mask and nothing else, as a number.
+        let script = script();
+        assert!(script.contains("[IO.Pipes.PipeAccessRights] 1048706, 'Allow'"));
+        assert_eq!(script.matches("PipeAccessRule(").count(), 1);
+        assert!(!script.contains("'ReadWrite'"));
     }
 
     /// A terminator that records what it was asked.
