@@ -4,6 +4,8 @@
 //! Files over IPC: SFTP sessions to saved hosts, folders on this machine,
 //! and the transfers between them.
 
+pub(crate) mod local;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,6 +40,8 @@ pub(crate) enum EntryKindSpec {
     Link,
     Other,
     NoAccess,
+    /// The server left the type out.
+    Unknown,
 }
 
 impl From<EntryKind> for EntryKindSpec {
@@ -48,6 +52,7 @@ impl From<EntryKind> for EntryKindSpec {
             EntryKind::Link => Self::Link,
             EntryKind::Other => Self::Other,
             EntryKind::NoAccess => Self::NoAccess,
+            EntryKind::Unknown => Self::Unknown,
         }
     }
 }
@@ -146,6 +151,9 @@ pub(crate) struct TransferView {
     /// Where the bytes come from, and where they go.
     pub(crate) source: String,
     pub(crate) destination: String,
+    /// The ids of the saved hosts it reaches: its own and, for a host-to-host
+    /// copy, the source's.
+    pub(crate) hosts: Vec<String>,
     pub(crate) done: f64,
     pub(crate) total: f64,
     pub(crate) resumed_from: f64,
@@ -180,6 +188,11 @@ impl From<TransferState> for TransferView {
             name: state.name,
             source: state.source,
             destination: state.destination,
+            hosts: state
+                .hosts
+                .iter()
+                .map(|host| host.as_str().to_owned())
+                .collect(),
             done: as_number(state.progress.done),
             total: as_number(state.progress.total),
             resumed_from: as_number(state.progress.resumed_from),
@@ -276,10 +289,14 @@ pub(crate) async fn sftp_open(
     files: State<'_, Arc<Files>>,
     host: String,
     on_prompt: Channel<PromptRequest>,
+    on_closed: Channel<()>,
 ) -> Result<SftpHandle, CommandError> {
     let login = crate::ssh::login(&hosts, &vault, &gate, &host).await?;
     let prompter = crate::ssh::prompter(&broker, on_prompt);
-    let id = files.open(&login, prompter).await?;
+    let notify = Box::new(move || {
+        let _ = on_closed.send(());
+    });
+    let id = files.open_observed(&login, prompter, Some(notify)).await?;
     let home = match files.sftp(id)?.canonicalize(".").await {
         Ok(home) => home,
         Err(error) => {
@@ -328,11 +345,45 @@ pub(crate) async fn sftp_list(
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum ChangeSpec {
-    Mkdir { path: String },
-    RemoveFile { path: String },
-    RemoveDir { path: String },
-    Rename { from: String, to: String },
-    Chmod { path: String, mode: u32 },
+    Mkdir {
+        path: String,
+    },
+    TransferMkdir {
+        parent: String,
+        name: String,
+        local_source: bool,
+        #[serde(default)]
+        source_sessions: Vec<u32>,
+        mode: Option<u32>,
+        #[serde(default)]
+        modified: Option<u32>,
+    },
+    SealDirectory {
+        id: u32,
+        children: Vec<u32>,
+    },
+    RemoveFile {
+        path: String,
+    },
+    RemoveDir {
+        path: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Chmod {
+        path: String,
+        mode: u32,
+    },
+}
+
+/// One change to the server's files.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DirectoryWork {
+    pub(crate) id: u32,
+    pub(crate) work_path: String,
 }
 
 /// One change to the server's files.
@@ -342,21 +393,54 @@ pub(crate) async fn sftp_change(
     files: State<'_, Arc<Files>>,
     id: u32,
     change: ChangeSpec,
-) -> Result<(), CommandError> {
-    let sftp = files.sftp(session(id))?;
+) -> Result<Option<DirectoryWork>, CommandError> {
+    let sftp = || files.sftp(session(id));
     let result = match &change {
-        ChangeSpec::Mkdir { path } => sftp.mkdir(checked(path)?).await,
-        ChangeSpec::RemoveFile { path } => sftp.remove_file(checked(path)?).await,
-        ChangeSpec::RemoveDir { path } => sftp.remove_dir(checked(path)?).await,
-        ChangeSpec::Rename { from, to } => sftp.rename(checked(from)?, checked(to)?).await,
+        ChangeSpec::Mkdir { path } => sftp()?.mkdir(checked(path)?).await,
+        ChangeSpec::TransferMkdir {
+            parent,
+            name,
+            source_sessions,
+            mode,
+            modified,
+            ..
+        } => {
+            if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains(['/', '\0'])
+            {
+                return Err(invalid("Expected one remote file name"));
+            }
+            let path = tauminus_domain::remote_join(checked(parent)?, name);
+            let path = checked(&path)?;
+            let sources: Vec<_> = source_sessions.iter().copied().map(u64::from).collect();
+            let (row, work_path) = files
+                .stage_remote_directory(
+                    u64::from(id),
+                    &sources,
+                    name,
+                    path,
+                    mode.unwrap_or(0o700),
+                    modified.map(u64::from),
+                )
+                .await?;
+            return Ok(Some(DirectoryWork {
+                id: u32::try_from(row).map_err(invalid)?,
+                work_path,
+            }));
+        }
+        ChangeSpec::SealDirectory { .. } => {
+            return Err(invalid("Seal the copy through the transfer queue"));
+        }
+        ChangeSpec::RemoveFile { path } => sftp()?.remove_file(checked(path)?).await,
+        ChangeSpec::RemoveDir { path } => sftp()?.remove_dir(checked(path)?).await,
+        ChangeSpec::Rename { from, to } => sftp()?.rename(checked(from)?, checked(to)?).await,
         ChangeSpec::Chmod { path, mode } => {
             if *mode > 0o7777 {
                 return Err(invalid("the mode must be at most 7777 in octal"));
             }
-            sftp.chmod(checked(path)?, *mode).await
+            sftp()?.chmod(checked(path)?, *mode).await
         }
     };
-    result.map_err(sftp_failed)
+    result.map(|()| None).map_err(sftp_failed)
 }
 
 /// A folder on this machine. Links are listed as links, not followed.
@@ -364,48 +448,72 @@ pub(crate) async fn sftp_change(
 #[specta::specta]
 pub(crate) async fn local_list(path: String) -> Result<Listing, CommandError> {
     let path = PathBuf::from(checked(&path)?);
-    tauri::async_runtime::spawn_blocking(move || read_local(&path))
+    tauri::async_runtime::spawn_blocking(move || read_local(&path, MAX_LOCAL_ENTRIES))
         .await
         .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
 }
 
-fn read_local(path: &Path) -> Result<Listing, CommandError> {
+/// Inspects only the selected local path without following its final symlink.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn local_entry(path: String) -> Result<EntryView, CommandError> {
+    let path = PathBuf::from(checked(&path)?);
+    tauri::async_runtime::spawn_blocking(move || read_local_entry(&path))
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
+}
+
+fn read_local_entry(path: &Path) -> Result<EntryView, CommandError> {
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|e| CommandError::new(ErrorCode::NotFound, e.to_string()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("The file name cannot be represented as text"))?;
+    let kind = if metadata.file_type().is_symlink() {
+        EntryKindSpec::Link
+    } else if metadata.is_dir() {
+        EntryKindSpec::Dir
+    } else if metadata.is_file() {
+        EntryKindSpec::File
+    } else {
+        EntryKindSpec::Other
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| as_number(d.as_secs()));
+    Ok(EntryView {
+        name: name.to_owned(),
+        kind,
+        size: as_number(metadata.len()),
+        modified,
+        mode: mode_of(&metadata),
+    })
+}
+
+fn read_local(path: &Path, limit: usize) -> Result<Listing, CommandError> {
     let io = |e: std::io::Error| CommandError::new(ErrorCode::NotFound, e.to_string());
     let path = path.canonicalize().map_err(io)?;
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&path).map_err(io)? {
-        if entries.len() == MAX_LOCAL_ENTRIES {
-            break;
+        if entries.len() == limit {
+            return Err(CommandError::new(
+                ErrorCode::LimitReached,
+                format!("The folder contains more than {limit} entries"),
+            ));
         }
-        let Ok(entry) = entry else { continue };
-        let Ok(metadata) = entry.path().symlink_metadata() else {
-            continue;
-        };
-        let kind = if metadata.file_type().is_symlink() {
-            EntryKindSpec::Link
-        } else if metadata.is_dir() {
-            EntryKindSpec::Dir
-        } else if metadata.is_file() {
-            EntryKindSpec::File
-        } else {
-            EntryKindSpec::Other
-        };
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| as_number(d.as_secs()));
-        entries.push(EntryView {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            kind,
-            size: as_number(metadata.len()),
-            modified,
-            mode: mode_of(&metadata),
-        });
+        let entry = entry.map_err(io)?;
+        entries.push(read_local_entry(&entry.path())?);
     }
     Ok(Listing {
         parent: path.parent().map(|p| p.to_string_lossy().into_owned()),
-        path: path.to_string_lossy().into_owned(),
+        path: path
+            .to_str()
+            .ok_or_else(|| invalid("This folder path cannot be represented as text"))?
+            .to_owned(),
         entries,
     })
 }
@@ -575,8 +683,13 @@ pub(crate) fn transfer_pause(files: State<'_, Arc<Files>>, id: u32) -> Result<()
     clippy::needless_pass_by_value,
     reason = "Tauri injects State by value into command handlers"
 )]
-pub(crate) fn transfer_resume(files: State<'_, Arc<Files>>, id: u32) -> Result<(), CommandError> {
-    Ok(files.resume(u64::from(id))?)
+pub(crate) fn transfer_resume(
+    files: State<'_, Arc<Files>>,
+    broker: State<'_, Arc<PromptBroker>>,
+    id: u32,
+    on_prompt: Channel<PromptRequest>,
+) -> Result<(), CommandError> {
+    Ok(files.resume_with_prompter(u64::from(id), crate::ssh::prompter(&broker, on_prompt))?)
 }
 
 /// Queues a failed transfer again.
@@ -586,8 +699,13 @@ pub(crate) fn transfer_resume(files: State<'_, Arc<Files>>, id: u32) -> Result<(
     clippy::needless_pass_by_value,
     reason = "Tauri injects State by value into command handlers"
 )]
-pub(crate) fn transfer_retry(files: State<'_, Arc<Files>>, id: u32) -> Result<(), CommandError> {
-    Ok(files.retry(u64::from(id))?)
+pub(crate) fn transfer_retry(
+    files: State<'_, Arc<Files>>,
+    broker: State<'_, Arc<PromptBroker>>,
+    id: u32,
+    on_prompt: Channel<PromptRequest>,
+) -> Result<(), CommandError> {
+    Ok(files.retry_with_prompter(u64::from(id), crate::ssh::prompter(&broker, on_prompt))?)
 }
 
 /// A transfer outcome the view handled: the row and the revision of it that

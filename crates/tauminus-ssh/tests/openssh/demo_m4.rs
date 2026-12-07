@@ -4,9 +4,9 @@
 //! The M4 demo over an SSH connection to an independently started tmux.
 use super::*;
 use tauminus_app::inventory::{Reason, ScanFacts, SessionScanner};
-use tauminus_app::ports::{BoxFuture, ExecRequest, HostExec};
+use tauminus_app::ports::{ExecRequest, HostExec};
 use tauminus_app::workspaces::Workspaces;
-use tauminus_app::{AttachedHow, Change, LiveKey, Login, LoginSource, TmuxError};
+use tauminus_app::{AttachedHow, Change, TmuxError};
 use tauminus_domain::workspace::{PaneLaunch, PaneTree, SavedTab, TabKind, WorkspaceDoc};
 use tauminus_domain::{
     HostId, HostRef, Label, OsFamily, Placement, ProjectId, ProjectList, ProjectOrigin,
@@ -50,6 +50,7 @@ async fn save_and_quit(
             runtime_id: key.runtime_id.to_string(),
             witness,
             detached: false,
+            conversation: None,
         }),
     };
     // Destroy the writer runtime too: its sleeping autosave task holds the SQLite handle.
@@ -86,6 +87,7 @@ async fn load_session(path: &std::path::Path) -> (SessionKey, u64) {
         runtime_id,
         witness,
         detached: false,
+        conversation: None,
     }) = &tab.tree
     else {
         panic!("expected attached session: {:?}", tab.tree)
@@ -120,17 +122,6 @@ async fn attach_and_detach(rig: &AttachRig, key: &SessionKey, witness: u64) {
     .await
     .unwrap();
     assert_eq!(rig.names().await, "build");
-}
-
-struct DemoLogin(Login);
-
-impl LoginSource for DemoLogin {
-    fn login<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
-        Box::pin(async { Ok(self.0.clone()) })
-    }
-    fn live_key<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
-        Box::pin(async { Ok(LiveKey::of(&self.0)) })
-    }
 }
 
 async fn scan(rig: &AttachRig) -> Result<ScanFacts, Reason> {

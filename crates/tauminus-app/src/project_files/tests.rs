@@ -10,8 +10,8 @@ use tauminus_domain::project_files::{
 use tauminus_domain::{HostPath, HostRef, OsFamily};
 
 use crate::ports::{
-    Admission, BoxFuture, DecodedFileText, EntryKind, FileCodec, FsError, FsStat, HostFs,
-    ProjectFs, ProjectReadHandle, ProjectStage, PublishTarget, RemoteEntry,
+    Admission, BoxFuture, DecodedFileText, EntryKind, FileCodec, FsError, FsStat, HostAction,
+    HostFs, ProjectFs, ProjectReadHandle, ProjectStage, PublishTarget, RemoteEntry,
 };
 use crate::project_files::{
     Baseline, CreateKind, Expected, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError,
@@ -340,6 +340,15 @@ impl ProjectFs for FakeFs {
 
     fn probe_writable<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn staged_write_actions(
+        &self,
+        _staged_path: &str,
+        _size: u64,
+        _mode: Option<u32>,
+    ) -> Vec<HostAction> {
+        Vec::new()
     }
 
     fn write_staged<'a>(
@@ -2026,10 +2035,18 @@ async fn project_downloads_use_the_transfer_queue_and_confined_handle() {
         HostRef::Saved(tauminus_domain::HostId::parse("test").unwrap()),
     ] {
         let dir = tempfile::tempdir().unwrap();
+        // A download of a saved host's project reaches that host, and one of
+        // This computer reaches none.
+        let reaches = match &host {
+            HostRef::Local => Vec::new(),
+            HostRef::Saved(saved) => vec![saved.clone()],
+        };
         let project = ProjectScope { host, ..scope() };
         let id = queue
             .download_project(files.clone(), project.clone(), "test.png", dir.path())
             .unwrap();
+        let row = queue.transfers().into_iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row.hosts, reaches);
         let private = queue
             .download_project(files.clone(), project, "id_ed25519", dir.path())
             .unwrap();

@@ -174,10 +174,91 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: true,
   },
   {
+    id: "files.hidden",
+    group: "files",
+    kind: { type: "bool" },
+    default: false,
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
+    id: "files.open",
+    group: "files",
+    kind: { type: "choice", options: ["single", "double"] },
+    default: "single",
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
+    id: "files.preview",
+    group: "files",
+    kind: { type: "choice", options: ["editor", "preview"] },
+    default: "editor",
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
+    id: "files.wrap",
+    group: "files",
+    kind: { type: "bool" },
+    default: true,
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
+    id: "files.tabSize",
+    group: "files",
+    kind: { type: "choice", options: ["detect", "2", "4"] },
+    default: "detect",
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
+    id: "files.confirmDuplicate",
+    group: "files",
+    kind: { type: "bool" },
+    default: true,
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
+    id: "files.destination",
+    group: "files",
+    kind: { type: "text", max: 4096 },
+    default: "",
+    apply: "now",
+    host: false,
+    device: true,
+  },
+  {
     id: "files.concurrent",
     group: "files",
     kind: { type: "int", min: 1, max: 8 },
     default: 3,
+    apply: "now",
+    host: false,
+    device: true,
+  },
+  {
+    id: "history.enabled",
+    group: "history",
+    kind: { type: "bool" },
+    default: true,
+    apply: "now",
+    host: false,
+    device: true,
+  },
+  {
+    id: "history.retentionDays",
+    group: "history",
+    kind: { type: "int", min: 0, max: 3650 },
+    default: 365,
     apply: "now",
     host: false,
     device: true,
@@ -238,7 +319,7 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
   },
   {
     id: "vault.idleMinutes",
-    group: "vault",
+    group: "security",
     kind: { type: "int", min: 1, max: 1440 },
     default: 15,
     apply: "now",
@@ -498,6 +579,10 @@ function load(storage: Storage | undefined): State {
     // An unreadable copy starts empty; this is a test fake.
     return { app: {}, hosts: {}, imported: {} };
   }
+}
+
+export function fakeHistoryEnabled(storage: Storage): boolean {
+  return load(storage).app["history.enabled"] !== false;
 }
 
 /** A promise for the outcome of `work`, rejected when it throws. */

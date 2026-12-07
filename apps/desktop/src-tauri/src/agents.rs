@@ -15,6 +15,7 @@ use tauminus_app::HostBook;
 use tauminus_app::agents::{
     AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, StartRequest,
 };
+use tauminus_app::guard_broker::LaunchGuard;
 use tauminus_app::ports::{
     AgentEventSource, AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted,
     BoxFuture, EventSourceError, FoundAgent, HelperLocator, InventoryError, ProcessCheck,
@@ -433,6 +434,10 @@ impl AgentsState {
     /// never the row's stream and is no evidence of its screen, so its end changes
     /// nothing about the row. The session's panes are shown by streams of their own
     /// after this, and the one whose tag names the key joins the row.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the host link and the facts from one verified session"
+    )]
     pub(crate) async fn restore(
         &self,
         hosts: &crate::hosts::Hosts,
@@ -441,6 +446,7 @@ impl AgentsState {
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
         cli: Option<AgentCli>,
+        witness: u64,
     ) {
         if !self.verify(key, marker, launches) {
             return;
@@ -449,7 +455,7 @@ impl AgentsState {
         let lost = status
             .as_ref()
             .is_some_and(|status| status.borrow().is_lost());
-        self.adopt(key, marker, launches, cli, lost);
+        self.adopt(key, marker, launches, cli, lost, witness);
         // The host's helper is looked for, which can take as long as the host
         // takes to answer, after the row and its key exist: the terminal that is
         // being attached does not wait for it.
@@ -507,12 +513,13 @@ impl AgentsState {
         launches: &[tauminus_app::PaneLaunch],
         cli: Option<AgentCli>,
         lost: bool,
+        witness: u64,
     ) {
         // A row made while the link is down is stale at once. The host's own loss
         // is the link watcher's to set (it is the one writer of it, so the order of
         // a read here and a pass of the watcher cannot leave a loss behind a link that
         // is up), and its first pass does it from the link as it is.
-        if self.discover(key, marker, launches, cli) && lost {
+        if self.discover(key, marker, launches, cli, witness) && lost {
             self.sessions.mark_stale(key);
         }
     }
@@ -526,12 +533,13 @@ impl AgentsState {
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
         cli: Option<AgentCli>,
+        witness: u64,
     ) -> bool {
         let Some((token, pane)) = self.discovery_identity(key, marker, launches) else {
             return false;
         };
         self.sessions
-            .restored(key.clone(), token, pane, cli)
+            .restored(key.clone(), token, pane, cli, witness)
             .is_ok()
     }
 
@@ -1102,24 +1110,38 @@ impl HostGuards for HostBook {
     }
 }
 
-/// Starts nothing on a guarded host (ADR 0006, ADR 0038): an agent with no
-/// pre-tool check does not run where the prod guard is on, and the guard
-/// broker that would check its tool calls does not exist yet. A host whose
-/// guard state cannot be read counts as guarded. Every start goes through
-/// here, a resume included, since both are [`AgentRuntime::start`]; a cancel
-/// stops a turn the user already runs and passes.
+/// Starts an agent on a guarded host only through the guard (ADR 0006,
+/// ADR 0038): the launch asks the guard broker of the host, and the refusal
+/// carries the broker's reason. Without a broker (a build whose state database
+/// did not open) a guarded host starts nothing. A host whose guard state cannot
+/// be read counts as guarded, and is refused before the broker is asked. Every
+/// start goes through here, a resume included, since both are
+/// [`AgentRuntime::start`]; a cancel stops a turn the user already runs and
+/// passes.
 ///
-/// Remove this wrapper when the guard check is part of the launch plan
-/// (M6-06 for Claude Code, M6-07 for Codex and the others): then the plan
+/// [`LaunchGuard`] admits nothing until the launch plan carries the pre-tool
+/// hook (M6-06 for Claude Code, M6-07 for Codex and the others): then the plan
 /// decides per agent, and a custom command stays refused on a guarded host.
+/// Remove this wrapper's refusal for a missing broker when that lands.
 pub(crate) struct GuardedHostGate {
     inner: Arc<dyn AgentRuntime>,
     guards: Arc<dyn HostGuards>,
+    launch: Option<Arc<LaunchGuard>>,
 }
 
 impl GuardedHostGate {
     pub(crate) fn new(inner: Arc<dyn AgentRuntime>, guards: Arc<dyn HostGuards>) -> Self {
-        Self { inner, guards }
+        Self {
+            inner,
+            guards,
+            launch: None,
+        }
+    }
+
+    /// Asks `launch` for the broker of a guarded host before it starts.
+    pub(crate) fn with_launch(mut self, launch: Arc<LaunchGuard>) -> Self {
+        self.launch = Some(launch);
+        self
     }
 }
 
@@ -1135,12 +1157,21 @@ impl AgentRuntime for GuardedHostGate {
     ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
         Box::pin(async move {
             // This computer has no prod guard.
-            if let HostRef::Saved(id) = &start.host
-                && self.guards.guarded(id).await.unwrap_or(true)
-            {
-                return Err(guarded_start());
+            let HostRef::Saved(id) = &start.host else {
+                return self.inner.start(start).await;
+            };
+            match self.guards.guarded(id).await {
+                Ok(false) => self.inner.start(start).await,
+                Ok(true) => match &self.launch {
+                    Some(launch) => {
+                        launch
+                            .start_guarded(id, start.cli.name(), self.inner.start(start))
+                            .await
+                    }
+                    None => Err(guarded_start()),
+                },
+                Err(_) => Err(guarded_start()),
             }
-            self.inner.start(start).await
         })
     }
 
@@ -1178,6 +1209,9 @@ impl AgentRuntime for GuardedHostGate {
     /// host: the wrapper hides the runtime from the link watcher, so it
     /// passes the removal on.
     fn host_removed(&self, host: &HostRef) {
+        if let (HostRef::Saved(id), Some(launch)) = (host, &self.launch) {
+            launch.host_removed(id);
+        }
         self.inner.host_removed(host);
     }
 }
@@ -1355,13 +1389,23 @@ pub(crate) struct AgentRowView {
     pub(crate) stale: bool,
     /// When the status last changed, on the host's clock.
     pub(crate) changed_ms: f64,
+    /// When the host last confirmed the status, including a repeated report.
+    pub(crate) confirmed_ms: f64,
     pub(crate) attached: bool,
     /// A Completed or Failed result this device has not shown.
     pub(crate) unseen: bool,
+    /// Changes on fresh status evidence after a local cancel request.
+    pub(crate) cancel_report: u32,
     /// The agent CLI's conversation id, to resume it; never the identity.
     pub(crate) conversation: Option<String>,
     /// What reports status on the session's host.
     pub(crate) tracked: String,
+    /// The tmux pane the agent runs in (`%N` without the `%`), or `null` when
+    /// it is not known: the pane a row focuses among its tab's panes.
+    pub(crate) pane: Option<u32>,
+    /// Stable chronological sort key, compared lexically. A tmux session number
+    /// breaks ties only within its host and server.
+    pub(crate) start_order: String,
 }
 
 impl From<&AgentRow> for AgentRowView {
@@ -1371,7 +1415,8 @@ impl From<&AgentRow> for AgentRowView {
             clippy::cast_precision_loss,
             reason = "Unix milliseconds fit JavaScript Date's numeric representation"
         )]
-        let changed_ms = state.changed_at().0 as f64;
+        let (changed_ms, confirmed_ms) =
+            (state.changed_at().0 as f64, state.confirmed_at().0 as f64);
         Self {
             key: (&row.key).into(),
             cli: row.cli.map(|cli| cli.id().to_owned()),
@@ -1404,10 +1449,14 @@ impl From<&AgentRow> for AgentRowView {
             }),
             stale: state.is_stale(),
             changed_ms,
+            confirmed_ms,
             attached: row.attached.is_some(),
             unseen: row.unseen,
+            cancel_report: row.cancel_report,
             conversation: row.conversation.as_ref().map(|c| c.as_str().to_owned()),
             tracked: row.tracking.describe(),
+            pane: row.pane.map(|pane| pane.0),
+            start_order: row.order.clone(),
         }
     }
 }

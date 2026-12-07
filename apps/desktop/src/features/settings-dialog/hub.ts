@@ -21,6 +21,7 @@ import {
   readAgentsRegion,
   readAutoSave,
   readCloseBehavior,
+  readFileSettings,
   readHintShown,
   readKeymap,
   readLaunchMode,
@@ -104,8 +105,15 @@ export class SettingsHub {
     return this.#read;
   }
 
+  getViews = (): readonly SettingView[] => this.#views;
+  subscribeApp = (changed: () => void): (() => void) => this.onAppChange(changed);
+
   get views(): readonly SettingView[] {
     return this.#views;
+  }
+
+  get fileSettings() {
+    return readFileSettings(this.#views);
   }
 
   open(request?: Parameters<SettingsController["open"]>[0]): void {
@@ -338,6 +346,14 @@ export class SettingsHub {
   get showAvatars() {
     return this.#read && readShowAvatars(this.#views);
   }
+  /** A configured store must supply its opt-in before terminal history can be captured. */
+  get recordHistory(): boolean {
+    return (
+      this.client === undefined ||
+      this.#views.find((view) => view.id === "history.enabled")?.value.bool === true
+    );
+  }
+
   get agentsRegion() {
     return readAgentsRegion(this.#views);
   }

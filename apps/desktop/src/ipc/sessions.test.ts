@@ -127,7 +127,10 @@ it("opens a foreground agent on its own PTY and returns its agent key", async ()
     executable: null,
   };
   const key = { hostId: null, instance: "plain:1", runtimeId: "pty" };
-  commands.agentOpenPlain.mockResolvedValueOnce({ status: "ok", data: { session: 70, key } });
+  commands.agentOpenPlain.mockResolvedValueOnce({
+    status: "ok",
+    data: { session: 70, key, conversation: "thread-id" },
+  });
   const { opened } = savedOpen({
     kind: "plain-agent",
     hostId: null,
@@ -135,7 +138,11 @@ it("opens a foreground agent on its own PTY and returns its agent key", async ()
     label: "Codex",
     takeRequest: () => request,
   });
-  await expect(opened).resolves.toMatchObject({ id: 70, agentKey: key });
+  await expect(opened).resolves.toMatchObject({
+    id: 70,
+    agentKey: key,
+    conversation: { cli: "codex", id: "thread-id", hostId: null },
+  });
   expect(commands.agentOpenPlain).toHaveBeenCalledExactlyOnceWith(
     request,
     SIZE,
@@ -249,7 +256,7 @@ describe("opening a saved host", () => {
     expect(tmux.topology).not.toHaveBeenCalled();
     attachReply.resolve(ok(49));
 
-    await expect(opened).resolves.toMatchObject({ id: 49 });
+    await expect(opened).resolves.toMatchObject({ id: 49, tmuxPane: FIRST_WINDOW.pane });
     expect(tmux.attached).toHaveBeenCalledWith(control(7));
     expect(tmux.topology.mock.calls).toEqual([[early], [event]]);
     expect(commands.runtimeDetach).not.toHaveBeenCalled();
@@ -594,7 +601,7 @@ describe("opening a saved host", () => {
     };
     await expect(
       tauriSessions.open(spec, SIZE, { onOutput: () => {}, onExit: () => {} }),
-    ).resolves.toMatchObject({ id: 64 });
+    ).resolves.toMatchObject({ id: 64, tmuxPane: 3 });
     expect(commands.runtimePaneAttach.mock.calls[0]?.slice(0, 4)).toEqual([5, 2, 3, SIZE]);
     expect(commands.hostOpenBegin).not.toHaveBeenCalled();
   });
@@ -610,7 +617,7 @@ describe("opening a saved host", () => {
     const spec: SessionSpec = { ...TMUX, control: 5, window: 2, pane: 3 };
     await expect(
       tauriSessions.open(spec, SIZE, { onOutput: () => {}, onExit: () => {} }),
-    ).resolves.toMatchObject({ id: 65 });
+    ).resolves.toMatchObject({ id: 65, tmuxPane: 9 });
     expect(commands.runtimeWindowResolve.mock.calls).toEqual([[5, 2]]);
     expect(commands.runtimePaneAttach.mock.calls.map((c) => c.slice(0, 3))).toEqual([
       [5, 2, 3],

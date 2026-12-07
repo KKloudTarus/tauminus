@@ -14,7 +14,7 @@ export const GROUPS = [
   { id: "notifications", label: "Notifications", fills: "M5 Agents and the Agents list" },
   { id: "shortcuts", label: "Keyboard shortcuts", fills: null },
   { id: "security", label: "Security, vault & sync", fills: "M9 Host tools, Settings and updates" },
-  { id: "history", label: "History & recordings", fills: "M9 Host tools, Settings and updates" },
+  { id: "history", label: "History & recordings", fills: null },
   { id: "updates", label: "Updates & dependencies", fills: "M9 Host tools, Settings and updates" },
   { id: "about", label: "About & diagnostics", fills: "M9 Host tools, Settings and updates" },
 ] as const;
@@ -348,6 +348,68 @@ export const CATALOG: readonly Entry[] = [
     keywords: "key ssh vault login",
   },
   {
+    id: "vault.idleMinutes",
+    group: "security",
+    label: "Auto-lock vault",
+    description: "Lock the vault after 1 to 1440 minutes of inactivity, including time asleep.",
+    keywords: "security idle lock vault sleep",
+    unit: "minutes",
+  },
+  {
+    id: "files.hidden",
+    group: "files",
+    label: "Show hidden files",
+    description: "Include dotfiles and hidden folders in the project file tree.",
+    keywords: "files editor transfers",
+  },
+  {
+    id: "files.open",
+    group: "files",
+    label: "Open files with",
+    description: "Choose one click or two to open a file in the project tree.",
+    optionLabels: { single: "Single click", double: "Double click" },
+    keywords: "files editor transfers",
+  },
+  {
+    id: "files.preview",
+    group: "files",
+    label: "Open project files in",
+    description: "Open a file in the editor or start with its read-only preview.",
+    optionLabels: { editor: "Editor", preview: "Read-only preview" },
+    keywords: "files editor transfers",
+  },
+  {
+    id: "files.wrap",
+    group: "files",
+    label: "Editor word wrap",
+    description: "Wrap long lines in the editor.",
+    keywords: "files editor transfers",
+  },
+  {
+    id: "files.tabSize",
+    group: "files",
+    label: "Editor indent",
+    description:
+      "Keep the file’s detected indentation, or choose the number of spaces in newly opened files.",
+    optionLabels: { "2": "2 spaces", "4": "4 spaces", detect: "Detect from file" },
+    keywords: "files editor transfers",
+  },
+  {
+    id: "files.confirmDuplicate",
+    group: "files",
+    label: "Confirm file replacement",
+    description:
+      "Ask before a transfer may replace existing files. Transfers still require the Replace option.",
+    keywords: "files editor transfers",
+  },
+  {
+    id: "files.destination",
+    group: "files",
+    label: "Default destination folder",
+    description: "Local folder shown for downloads. Empty uses your home folder.",
+    keywords: "files editor transfers",
+  },
+  {
     id: "files.concurrent",
     group: "files",
     label: "Concurrent transfers",
@@ -355,6 +417,22 @@ export const CATALOG: readonly Entry[] = [
       "How many transfers run at once on this device, from 1 to 8. Each uses a session of its own on the host, and a server allows only so many. Lowering it interrupts nothing.",
     keywords: "queue parallel upload download sftp",
     unit: "transfers",
+  },
+  {
+    id: "history.enabled",
+    group: "history",
+    label: "Record command history",
+    description:
+      "Save commands and their output on this computer. Each host can also turn history off.",
+    keywords: "record commands history",
+  },
+  {
+    id: "history.retentionDays",
+    group: "history",
+    label: "Command history retention (days)",
+    description:
+      "Keep commands for this many days. Zero keeps them until the storage limit is reached.",
+    keywords: "prune keep days retention",
   },
   {
     id: "files.historyKeep",
@@ -370,7 +448,7 @@ export const CATALOG: readonly Entry[] = [
     group: "files",
     label: "Auto save",
     description:
-      "Saves a file in the editor 900 ms after you stop typing. Guarded and production hosts always save by hand, and so does a file whose last save did not go through, until you save it by hand.",
+      "Saves a file in the editor 900 ms after you stop typing. Production hosts and read-only files always save by hand. Guarded hosts and files whose last save failed also require a manual save.",
     keywords: "editor save automatic",
   },
 ];

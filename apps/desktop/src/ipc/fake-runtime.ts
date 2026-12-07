@@ -73,9 +73,9 @@ const PANE_RELEASE_WAIT_MS = 5_000;
 const EXIT_DELAY_MS = 15;
 const graceTimers = new Set<ReturnType<typeof setTimeout>>();
 /** What ends each live pane of a host when its link is lost, by host. */
-const losers = new Map<string, Set<() => void>>();
+const losers = new Map<string, Set<(offlineOutput?: string) => void>>();
 
-function onLoss(hostId: string, lose: () => void): () => void {
+function onLoss(hostId: string, lose: (offlineOutput?: string) => void): () => void {
   let set = losers.get(hostId);
   if (!set) {
     set = new Set();
@@ -184,10 +184,15 @@ function createSession(state: HostState, name: string, folder?: string): FakeSes
   return session;
 }
 
+/** A session made for an agent: its key, and the tmux pane the agent runs in. */
 export function createFakeAgentSession(hostId: string, cli: string, folder: string | null) {
   const state = host(hostId);
   const session = createSession(state, `tauminus-${cli}-${state.nextId}`, folder ?? undefined);
-  return { hostId, instance: state.instance, runtimeId: session.id };
+  const [first] = session.windows;
+  return {
+    key: { hostId, instance: state.instance, runtimeId: session.id },
+    pane: first ? paneOf(first) : null,
+  };
 }
 
 /** Most windows the backend tracks and lists for the bar; the rest are paged. */
@@ -290,14 +295,21 @@ export const fakeRuntimeControls = {
     state.sessions = [...state.sessions.filter((s) => s.id !== session.id), session];
     state.running = true;
   },
+  /** Replaces every session on the host with `sessions`, as a test's own host. */
+  setSessions(hostId: string, sessions: FakeSession[]) {
+    const state = host(hostId);
+    state.sessions = structuredClone(sessions);
+    state.running = sessions.length > 0;
+  },
   /**
    * The SSH link of a host drops: every client of it ends as the backend
-   * ends them, with the link lost. The sessions stay on the host.
+   * ends them, with the link lost. Each detached tmux pane can receive output
+   * on the host while its client is offline. Only a later attach reads it.
    */
-  loseLink(hostId: string) {
+  loseLink(hostId: string, offlineOutput?: string) {
     const lose = [...(losers.get(hostId) ?? [])];
     losers.delete(hostId);
-    for (const end of lose) end();
+    for (const end of lose) end(offlineOutput);
   },
   /** A window of a control's session is renamed on the host. */
   remoteRename(control: number, window: number, name: string) {
@@ -640,7 +652,8 @@ async function showWindow(
     hide();
     await close();
   };
-  const forget = onLoss(hostId, () => {
+  const forget = onLoss(hostId, (offlineOutput) => {
+    if (offlineOutput) state.transcripts.set(slot, text + offlineOutput);
     hidden = true;
     client.shown.delete(window);
     for (const free of client.waiting.get(window) ?? []) free();
@@ -656,7 +669,7 @@ async function showWindow(
     forget();
     await closing();
   };
-  return inner;
+  return Object.assign(inner, { tmuxPane: paneOf(shown) });
 }
 
 /**

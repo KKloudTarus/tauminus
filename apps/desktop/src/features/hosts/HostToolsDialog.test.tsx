@@ -8,7 +8,9 @@ import { type Locator, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
-import { fakeSessionsOver } from "@/ipc/fake.ts";
+import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
+import { FakeGuard, VERSION, WINDOWS_REASON, loginAt } from "@/ipc/fake-guard.ts";
+import { fakeHostLinks, setFakeLink } from "@/ipc/fake-host-links.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
@@ -23,8 +25,10 @@ import type {
   TriggerSetView,
 } from "@/ipc/index.ts";
 
+import { DeleteHostQuestion } from "./DeleteHostDialog.tsx";
 import { GROUP_CHANGING } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
+import { CHECKING_LOGIN, NO_LINK_REASON, RETARGETED_REASON } from "./GuardHelper.tsx";
 import { HostToolsDialog } from "./HostToolsDialog.tsx";
 
 const shells: AppShell[] = [];
@@ -132,13 +136,16 @@ async function open(
         : (view.groups.find((item) => item.name === at.group)?.id ?? "missing")
       : undefined;
   const rendered = await render(
-    <HostToolsDialog
-      shell={app}
-      initialHost={host}
-      initialEdit={"host" in at}
-      initialGroup={group}
-      onClose={() => {}}
-    />,
+    <>
+      <HostToolsDialog
+        shell={app}
+        initialHost={host}
+        initialEdit={"host" in at}
+        initialGroup={group}
+        onClose={() => {}}
+      />
+      <DeleteHostQuestion shell={app} />
+    </>,
   );
   const screen = page.getByRole("dialog", { name: "Host tools" });
   return {
@@ -1060,7 +1067,7 @@ describe("Host tools edit form", () => {
     },
   );
 
-  it("closes the host form when a failed delete's list drops the host, and says why on the Hosts page", async () => {
+  it("closes the host form when a failed delete's list drops the host, and says why in a toast", async () => {
     const base = fakeHosts();
     await base.saveHost({ label: "db", address: "db.lan" });
     await base.saveHost({ label: "web", address: "web.lan" });
@@ -1072,16 +1079,42 @@ describe("Host tools edit form", () => {
         throw new Error("the host list was saved, but the folder could not be flushed");
       },
     };
-    const { screen } = await open(client, { host: "db" });
+    const { screen, app } = await open(client, { host: "db" });
+    const toasts: string[] = [];
+    app.onToast((message) => toasts.push(message));
     await expect.element(screen.getByRole("heading", { name: "Edit db" })).toBeVisible();
-    await screen.getByRole("button", { name: "Delete" }).click();
-    await screen.getByRole("button", { name: "Confirm delete" }).click();
-    await expect.element(screen.getByText(/the folder could not be flushed/u)).toBeVisible();
+    await screen.getByRole("button", { name: "Delete…" }).click();
+    await page.getByRole("button", { name: "Delete host", exact: true }).click();
+    await expect
+      .poll(() => toasts)
+      .toContainEqual(expect.stringMatching(/db: .*the folder could not be flushed/u));
     expect(screen.getByRole("heading", { name: "Edit db" }).elements()).toHaveLength(0);
     const picker = screen.getByRole("combobox", { name: "Target host" });
     await expect.element(picker).toBeEnabled();
     await picker.selectOptions("web");
     await expect.element(screen.getByRole("heading", { name: "web" })).toBeVisible();
+  });
+
+  it("asks before deleting, and brings the picker back once the host is gone", async () => {
+    const base = fakeHosts();
+    await base.saveHost({ label: "db", address: "db.lan" });
+    await base.saveHost({ label: "web", address: "web.lan" });
+    const { screen, hosts } = await open(base, { host: "db" });
+    await expect.element(screen.getByRole("heading", { name: "Edit db" })).toBeVisible();
+    await screen.getByRole("button", { name: "Delete…" }).click();
+    const question = page.getByRole("dialog", { name: "Delete db from Tauminus?" });
+    await expect.element(question).toBeVisible();
+    // Nothing is deleted until the question is answered.
+    expect(hosts().map((item) => item.label)).toEqual(["db", "web"]);
+    await question.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(screen.getByRole("heading", { name: "Edit db" })).toBeVisible();
+    await screen.getByRole("button", { name: "Delete…" }).click();
+    await question.getByRole("button", { name: "Delete host" }).click();
+    await expect.poll(() => hosts().map((item) => item.label)).toEqual(["web"]);
+    expect(screen.getByRole("heading", { name: "Edit db" }).elements()).toHaveLength(0);
+    const picker = screen.getByRole("combobox", { name: "Target host" });
+    await expect.element(picker).toBeEnabled();
+    await expect.element(picker).toHaveValue("");
   });
 
   it("keeps the parent a deleted child group moved the host to, and its user", async () => {
@@ -1567,5 +1600,157 @@ describe("Host tools group form", () => {
     await expect.element(field).toHaveAttribute("aria-invalid", "true");
     expect(alert.element().closest("label")?.contains(field.element())).toBe(true);
     expect(groups()).toHaveLength(0);
+  });
+});
+
+async function guardedTools(settings: { user?: string } = {}) {
+  const client = fakeHosts();
+  await client.saveHost({ label: "prod-web", address: "10.0.0.5", tags: ["prod"], settings });
+  const guard = new FakeGuard();
+  const app = new AppShell({
+    sessions: fakeSessions,
+    hosts: client,
+    hostLinks: fakeHostLinks,
+    vault: fakeVault(),
+    guard: () => Promise.resolve(guard),
+    userAgent: "test",
+    storage: undefined,
+    root: document.documentElement,
+    clipboard: undefined,
+  });
+  shells.push(app);
+  await app.hosts.load();
+  const shown = app.hosts.getSnapshot().view.hosts[0]!;
+  setFakeLink(shown.id, { kind: "connected" });
+  return { app, guard, shown };
+}
+
+describe("Host tools guard helper", () => {
+  it("installs the helper of a guarded host from its page, and shows nothing for an unguarded one", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "prod-web", address: "p.lan", tags: ["prod"] });
+    await client.saveHost({ label: "dev", address: "d.lan", tags: [] });
+    const guard = new FakeGuard();
+    const app = new AppShell({
+      sessions: fakeSessions,
+      hosts: client,
+      hostLinks: fakeHostLinks,
+      vault: fakeVault(),
+      guard: () => Promise.resolve(guard),
+      userAgent: "test",
+      storage: undefined,
+      root: document.documentElement,
+      clipboard: undefined,
+    });
+    shells.push(app);
+    await app.hosts.load();
+    const id = (label: string) =>
+      app.hosts.getSnapshot().view.hosts.find((host) => host.label === label)!.id;
+    setFakeLink(id("prod-web"), { kind: "connected" });
+    const prod = await render(
+      <HostToolsDialog shell={app} initialHost={id("prod-web")} onClose={() => {}} />,
+    );
+    const part = page.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent("not installed");
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = page.getByRole("dialog", { name: "Install guard helper on prod-web" });
+    await dialog.getByRole("button", { name: "Install helper" }).click();
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
+    expect(guard.written).toEqual([id("prod-web")]);
+    await prod.unmount();
+    await render(<HostToolsDialog shell={app} initialHost={id("dev")} onClose={() => {}} />);
+    await expect.element(page.getByRole("dialog", { name: "Host tools" })).toBeVisible();
+    await expect.element(page.getByText("d.lan").first()).toBeInTheDocument();
+    expect(part.elements()).toHaveLength(0);
+  });
+
+  it("hides a manual step from a reconnect until the login it goes through is read", async () => {
+    const { app, guard, shown } = await guardedTools();
+    guard.setHost(shown.id, {
+      checkFailed: true,
+      login: loginAt("me@10.0.0.5:22", ["j@a.lan:22"]),
+    });
+    await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
+    const part = page.getByRole("region", { name: "Guard helper" });
+    const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    const copy = part.getByRole("button", { name: "Copy" });
+    await expect.element(manual).toMatchTextContent("me@10.0.0.5:22");
+    await expect.element(manual).toMatchTextContent("Throughj@a.lan:22");
+    await expect.element(copy).toBeVisible();
+    // A settings save routes the host through bastion B, which reaches
+    // another server at the same address where the helper works. The host
+    // list does not change. The link reconnects while B's login is looked up.
+    const release = guard.holdLogin();
+    guard.setHost(shown.id, {
+      checkFailed: false,
+      installed: true,
+      login: loginAt("me@10.0.0.5:22", ["j@b.lan:22"]),
+    });
+    setFakeLink(shown.id, { kind: "connecting", syncing: false });
+    await expect.element(part).toMatchTextContent(NO_LINK_REASON);
+    expect(copy.elements()).toHaveLength(0);
+    setFakeLink(shown.id, { kind: "connected" });
+    // B is connected and its login is not read yet: A's step and its Copy
+    // are already gone.
+    await expect.poll(() => guard.loginReads).toBe(3);
+    await expect.element(part).toMatchTextContent(CHECKING_LOGIN);
+    expect(manual.elements()).toHaveLength(0);
+    expect(copy.elements()).toHaveLength(0);
+    release();
+    // B's status is read under B's login without a click.
+    await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
+    expect(manual.elements()).toHaveLength(0);
+  });
+
+  it("says a guarded host whose link is down is not connected, and offers the install once it reconnects", async () => {
+    const { app, guard, shown } = await guardedTools();
+    guard.setHost(shown.id, { checkFailed: true, noLink: true });
+    setFakeLink(shown.id, {
+      kind: "unreachable",
+      sinceMs: null,
+      reason: "Connection refused",
+      class: "networkOrDns",
+    });
+    await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
+    const part = page.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent(NO_LINK_REASON);
+    await expect.poll(() => guard.loginAnswers).toBe(1);
+    await new Promise((done) => setTimeout(done, 50));
+    expect(part.getByText(CHECKING_LOGIN).elements()).toHaveLength(0);
+    expect(part.getByRole("group", { name: "Remove the file by hand" }).elements()).toHaveLength(0);
+    expect(part.getByRole("button", { name: "Copy" }).elements()).toHaveLength(0);
+    // The host has no helper. Reconnect in the same dialog: the status is
+    // read under the new login and offers the install.
+    guard.setHost(shown.id, { checkFailed: false, noLink: false });
+    await page.getByRole("button", { name: "Reconnect" }).click();
+    await expect.element(part.getByRole("button", { name: "Install helper" })).toBeVisible();
+    expect(part.getByText(NO_LINK_REASON).elements()).toHaveLength(0);
+  });
+
+  it("shows why a connected Windows host has no helper, with nothing to retry", async () => {
+    const { app, guard, shown } = await guardedTools();
+    // The backend stops at the host's system: its status names no login.
+    guard.setHost(shown.id, { windows: true });
+    expect((await guard.helperStatus(shown.id)).login).toBeNull();
+    await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
+    const part = page.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent(WINDOWS_REASON);
+    expect(part.getByText(RETARGETED_REASON).elements()).toHaveLength(0);
+    expect(part.getByText("login changed").elements()).toHaveLength(0);
+    expect(part.getByRole("button").elements()).toHaveLength(0);
+  });
+
+  it("keeps the offer for the user a vault identity logs in as", async () => {
+    // The list says ops; the host's identity logs in as deploy, without a helper.
+    const { app, guard, shown } = await guardedTools({ user: "ops" });
+    expect(shown.target?.destination.user).toBe("ops");
+    guard.setHost(shown.id, { login: loginAt("deploy@10.0.0.5:22") });
+    await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
+    const part = page.getByRole("region", { name: "Guard helper" });
+    await part.getByRole("button", { name: "Install helper" }).click();
+    const dialog = page.getByRole("dialog", { name: "Install guard helper on prod-web" });
+    await dialog.getByRole("button", { name: "Install helper" }).click();
+    await expect.element(dialog).toMatchTextContent(`Guard helper ${VERSION} is installed.`);
   });
 });

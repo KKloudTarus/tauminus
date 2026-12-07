@@ -163,10 +163,14 @@ mod sessions {
                     "source": "hook",
                     "stale": true,
                     "changedMs": 1_700_000_000_500.0,
+                    "confirmedMs": 1_700_000_000_500.0,
                     "attached": false,
                     "unseen": false,
+                    "cancelReport": 0,
                     "conversation": null,
                     "tracked": "Hook events are read; its screen is read only through a pane stream (a full tmux view shows whichever window is selected); process exits are not checked now",
+                    "pane": null,
+                    "startOrder": "000000006553f100000l0000000000000001",
                 }]
             })
         );
@@ -339,6 +343,7 @@ mod runtime {
                         RuntimeId::parse(&format!("${id}")).unwrap(),
                     ),
                     witness: 1_700_000_100,
+                    created_millis: 0,
                     // Each session has a pane of its own: `%10`, `%20`, ...
                     pane: (!self.no_pane.load(Ordering::Relaxed))
                         .then_some(launch_pane(u32::from(id) * 10)),
@@ -649,10 +654,15 @@ mod runtime {
         ] {
             let error = on(host, cli).unwrap_err();
             assert_eq!(error["code"], "unsupported", "{host} {cli}");
-            assert_eq!(
-                error["message"],
+            // A guarded host is refused with the guard's own reason (the
+            // broker has no link in this app); a host the book cannot read
+            // with the fixed one.
+            let message = if host == "prod" {
+                "agent sessions cannot be started here: The guard on this host could not start (no link). Start the agent again when the host is connected."
+            } else {
                 "agent sessions cannot be started here: agents wait for the guard on guarded hosts"
-            );
+            };
+            assert_eq!(error["message"], message, "{host} {cli}");
         }
         assert!(tmux.starts.lock().unwrap().is_empty());
         call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
@@ -668,6 +678,46 @@ mod runtime {
         let watching = &state.watching;
         assert!(watching.contains(&HostId::parse("web").unwrap()));
         assert!(!watching.contains(&HostId::parse("prod").unwrap()));
+    }
+
+    /// A guarded Windows host, through `agent_start` as the app composes it:
+    /// the host gate, the launch guard, the broker and the helper installer,
+    /// over the production saved hosts on a connection whose SFTP home is a
+    /// drive path. The refusal says the helper has no Windows build, the host
+    /// is sent no command, no session or row is made, and the broker the
+    /// launch asked for is gone again.
+    #[test]
+    fn a_guarded_windows_host_is_refused_for_its_missing_helper_and_sent_nothing() {
+        use tauminus_app::guard_broker::Unavailable;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("prod"));
+        hosts.host.set_home("/C:/Users/dev");
+        let (app, _scratch, tmux, _events) = app_over("agent-guarded-windows", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let mut request = start_request("claude-code", "web-app");
+        request["request"]["hostId"] = json!("prod");
+        let error = call(&app, "agent_start", request).unwrap_err();
+        assert_eq!(error["code"], "unsupported");
+        assert_eq!(
+            error["message"],
+            format!(
+                "agent sessions cannot be started here: {}",
+                Unavailable::WindowsHost.message()
+            )
+        );
+        assert!(
+            hosts
+                .host
+                .record(|host| host.execs.is_empty() && host.journals.is_empty()),
+            "a command reached the host: {:?}",
+            hosts.host.record(|host| host.execs.clone())
+        );
+        assert!(tmux.starts.lock().unwrap().is_empty());
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        assert_eq!(state.sessions.rows(), []);
+        assert!(!state.watching.contains(&hosts.id));
+        let guard = tauri::Manager::state::<crate::guard::GuardState>(&app);
+        let broker = &guard.0.as_ref().expect("the guard is composed").broker;
+        assert!(broker.state(&hosts.id).is_none());
     }
 
     /// Through the production wrapper: 16 unconfirmed starts on a host fill
@@ -834,6 +884,92 @@ mod runtime {
             }
             assert_eq!(seen, expected, "guarded: {guarded}");
         }
+    }
+
+    /// The launch path of a guarded host, through the use case and the gate
+    /// as production builds them: the broker is asked, the refusal carries its
+    /// reason, nothing is started on the host, and the broker the refused
+    /// launch started is gone again.
+    #[tokio::test]
+    async fn a_guarded_launch_is_refused_with_the_reason_of_the_broker() {
+        use tauminus_app::guard_broker::{
+            BrokerTransport, ExpectedHelper, GuardBroker, GuardDeps, LaunchGuard, LinkIncarnations,
+            OpenError, Opened, PolicyError, PolicySource, Snapshot, Unavailable,
+        };
+        struct Guarded;
+        impl HostGuards for Guarded {
+            fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+        struct NoHelper;
+        impl ExpectedHelper for NoHelper {
+            fn expected<'a>(
+                &'a self,
+                _: &'a HostId,
+            ) -> BoxFuture<'a, Result<tauminus_app::guard_broker::Expected, Unavailable>>
+            {
+                Box::pin(async { Err(Unavailable::NotInstalled) })
+            }
+        }
+        struct Policy;
+        impl PolicySource for Policy {
+            fn snapshot<'a>(
+                &'a self,
+                _: &'a HostId,
+            ) -> BoxFuture<'a, Result<Snapshot, PolicyError>> {
+                Box::pin(async { Err(PolicyError::Unavailable) })
+            }
+        }
+        struct Transport;
+        impl BrokerTransport for Transport {
+            fn open<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Opened, OpenError>> {
+                Box::pin(async { Err(OpenError::NoLink) })
+            }
+        }
+        struct Links;
+        impl LinkIncarnations for Links {
+            fn incarnation(&self, _: &HostId) -> Option<u64> {
+                Some(1)
+            }
+        }
+        let broker = GuardBroker::new(
+            GuardDeps {
+                transport: Arc::new(Transport),
+                policy: Arc::new(Policy),
+                helper: Arc::new(NoHelper),
+                jitter: Arc::new(|| 0.5),
+                stable: std::time::Duration::from_secs(10),
+            },
+            0,
+        );
+        let launch = LaunchGuard::new(Arc::clone(&broker), Arc::new(Links), true);
+        let tmux = Arc::new(Tmux::default());
+        let inner: Arc<dyn AgentRuntime> = Arc::new(tauminus_agents::TmuxAgentRuntime::new(
+            Arc::new(Inventory),
+            Arc::clone(&tmux) as Arc<dyn AgentTmux>,
+        ));
+        let sessions = AgentSessions::new(
+            Arc::new(GuardedHostGate::new(inner, Arc::new(Guarded)).with_launch(launch)),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1_700_000_000_000),
+        );
+        let request = StartRequest {
+            host: HostRef::Saved(HostId::parse("prod").unwrap()),
+            cli: AgentCli::ClaudeCode,
+            args: Vec::new(),
+            project: None,
+            folder: None,
+            executable: None,
+        };
+        let error = sessions.start(request).await.unwrap_err();
+        let AgentError::Runtime(AgentRuntimeError::Unavailable(why)) = error else {
+            panic!("not a refusal: {error:?}");
+        };
+        assert_eq!(why, Unavailable::NotInstalled.message());
+        assert!(tmux.starts.lock().unwrap().is_empty());
+        assert_eq!(sessions.rows(), Vec::new(), "a refused start made a row");
+        assert!(broker.state(&HostId::parse("prod").unwrap()).is_none());
     }
 
     #[tokio::test]
@@ -1151,6 +1287,39 @@ mod runtime {
     ) {
         let saved = Arc::clone(&hosts.hosts);
         app_with(name, move |builder| builder.manage(crate::TestHosts(saved)))
+    }
+
+    #[test]
+    fn inventory_rescan_restores_a_detached_tmux_agent_before_any_attach() {
+        let remote = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        let token = "12".repeat(16);
+        remote.host.reply_to("list_sessions()", "#version\ttmux 3.4\nA 10 20 $1 30 1 0 work\n=W=\nW $1 @0 0 1 codex\n=P=\nP $1 @0 0 0 %7 40 0 /srv\n#end\t0\tok\n");
+        remote.host.reply_to(
+            "MISMATCH",
+            &format!("A 32 {token}\nC 5 codex\nP %7 35 {token}40 40\n"),
+        );
+        let (app, _scratch, tmux, _) = app_over("detached-rescan", &remote);
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        assert!(state.sessions.rows().is_empty());
+        for _ in 0..2 {
+            let scan = call(&app, "inventory_scan", json!({"hostId": "web"})).unwrap();
+            assert_eq!(scan["failure"], Value::Null);
+            assert_eq!(scan["sessions"][0]["attached"], 0);
+            tauri::async_runtime::block_on(row_where(&state.sessions, |row| {
+                row.key.runtime_id.as_str() == "$1"
+            }));
+            let rows = state.sessions.rows();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].key.runtime_id.as_str(), "$1");
+            assert_eq!(rows[0].cli, Some(AgentCli::Codex));
+            assert_eq!(rows[0].pane, Some(PaneId(7)));
+            assert_eq!(
+                rows[0].order,
+                "000000000000001e000tweb/tmux:10:20/0000000000000001"
+            );
+            assert_eq!(rows[0].attached, None);
+        }
+        assert!(tmux.starts.lock().unwrap().is_empty());
     }
 
     /// The `--settings` an agent was launched with, if it has a hook.
@@ -1630,6 +1799,7 @@ mod runtime {
                 LaunchToken::from_bytes([21; 16]),
                 launch_pane(210),
                 None,
+                0,
             )
             .unwrap();
         tauri::async_runtime::block_on(start_feeds(
@@ -2581,6 +2751,7 @@ mod runtime {
             Some(&launch.agent),
             std::slice::from_ref(&launch),
             None,
+            0,
         ));
 
         // The link watcher is registered with the row, with no agent started.
@@ -2613,7 +2784,7 @@ mod runtime {
             key.instance.clone(),
             RuntimeId::parse("$42").unwrap(),
         );
-        tauri::async_runtime::block_on(state.restore(&hosts, &links, &other, None, &[], None));
+        tauri::async_runtime::block_on(state.restore(&hosts, &links, &other, None, &[], None, 0));
         assert_eq!(state.sessions.rows().len(), 1);
     }
 
@@ -2657,6 +2828,7 @@ mod runtime {
             Some(&mine),
             std::slice::from_ref(&launch),
             None,
+            0,
         ));
         assert!(state.sources.watched.contains(&mine));
         assert!(!state.sources.watched.contains(&other));
@@ -2783,6 +2955,8 @@ mod runtime {
                 agent: agent.clone(),
                 conversation: None,
                 pane: Some(launch_pane(610)),
+                witness: 0,
+                created_millis: 0,
             })),
             Arc::clone(&manager),
             || HostTime(1_700_000_000_000),
@@ -2795,7 +2969,7 @@ mod runtime {
             sessions.discovered(key.clone(), None, None, None).unwrap();
         } else {
             sessions
-                .restored(key.clone(), agent.clone(), launch_pane(610), None)
+                .restored(key.clone(), agent.clone(), launch_pane(610), None, 0)
                 .unwrap();
         }
 
@@ -3166,6 +3340,7 @@ mod runtime {
                 LaunchToken::from_bytes([31; 16]),
                 launch_pane(310),
                 None,
+                0,
             )
             .unwrap();
         let locator = Arc::new(Staggered {
@@ -3278,6 +3453,7 @@ mod runtime {
                     Some(&agent),
                     std::slice::from_ref(&launch),
                     None,
+                    0,
                 ),
             )
             .await
@@ -3324,6 +3500,7 @@ mod runtime {
             Some(&launch.agent),
             std::slice::from_ref(&launch),
             None,
+            0,
         ));
         let watching = state.watching.len();
         let relinking = state.relinking.len();
@@ -3418,6 +3595,7 @@ mod runtime {
                 LaunchToken::from_bytes([1; 16]),
                 launch_pane(10),
                 None,
+                0,
             )
             .unwrap();
         (id, web, key)
@@ -3767,7 +3945,7 @@ mod runtime {
         let feeds = Arc::default();
         let (link, status) = tokio::sync::watch::channel(LinkStatus::Connecting);
         sessions
-            .restored(key.clone(), agent.clone(), launch_pane(810), None)
+            .restored(key.clone(), agent.clone(), launch_pane(810), None, 0)
             .unwrap();
         watched.watch(agent.clone());
         let lines = format!(
@@ -3857,6 +4035,7 @@ mod runtime {
                 Some(&token(byte)),
                 std::slice::from_ref(&launch),
                 None,
+                0,
             ));
             key
         };
@@ -3930,6 +4109,7 @@ mod runtime {
             std::slice::from_ref(&launch),
             Some(AgentCli::ClaudeCode),
             false,
+            0,
         );
         let row = state.sessions.rows().remove(0);
         assert_eq!(row.cli, Some(AgentCli::ClaudeCode));
@@ -3993,6 +4173,7 @@ mod runtime {
             Some(&agent),
             std::slice::from_ref(&launch),
             None,
+            0,
         ));
         let row = state.sessions.rows().remove(0);
         assert_eq!(row.cli, None);
@@ -4064,6 +4245,7 @@ mod runtime {
             Some(&token(71)),
             std::slice::from_ref(&launch_a),
             None,
+            0,
         ));
         tauri::async_runtime::block_on(row_where(&state.sessions, |row| row.tracking.hooks));
         send(format!(
@@ -4093,7 +4275,7 @@ mod runtime {
             "no row yet"
         );
         // Steps two and three: the row, with the history and the live line in order.
-        state.adopt(&key_b, Some(&token(72)), &[launch_b], None, false);
+        state.adopt(&key_b, Some(&token(72)), &[launch_b], None, false, 0);
         let row = state
             .sessions
             .rows()
@@ -4152,6 +4334,7 @@ mod runtime {
                     std::slice::from_ref(&launch),
                     None,
                     false,
+                    0,
                 );
             };
             let deliver = |items: Vec<tauminus_app::ports::JournalItem>| {
@@ -4252,6 +4435,7 @@ mod runtime {
             std::slice::from_ref(&launch),
             None,
             false,
+            0,
         );
         let mut old = Decoder::new(web.clone(), watched.clone(), None).open_is_a_break();
         decode(
@@ -4322,6 +4506,7 @@ mod runtime {
                 Some(&token(byte)),
                 std::slice::from_ref(&launch),
                 None,
+                0,
             ));
             key
         };
@@ -4420,6 +4605,7 @@ mod runtime {
             Some(&launch.agent),
             std::slice::from_ref(&launch),
             None,
+            0,
         );
         assert_eq!(state.sessions.rows().len(), 1);
         assert_eq!(state.sessions.rows()[0].attached, None);
@@ -4468,7 +4654,7 @@ mod runtime {
                       launches: &[tauminus_app::PaneLaunch]| {
             let (feed, session, _stream) = begin_agent_stream(&app, Quiet);
             release_pty(&manager, session);
-            state.discover(key, marker, launches, None);
+            state.discover(key, marker, launches, None, 0);
             (feed, session)
         };
         let (a, b, c) = (key("$21"), key("$22"), key("$23"));
@@ -4544,7 +4730,7 @@ mod runtime {
 
         // B's window is linked into A's session, ahead of A's own.
         let linked = [pane(&a, 8, 80), pane(&a, 7, 70)];
-        assert!(state.discover(&a, Some(&token(7)), &linked, None));
+        assert!(state.discover(&a, Some(&token(7)), &linked, None, 0));
         assert_eq!(state.sessions.rows().len(), 2);
         // A's row has A's token: A's pane finds it, and B's pane finds B's row.
         let found = |agent: u8, id: u32| {
@@ -4561,15 +4747,16 @@ mod runtime {
         // No row: an unreadable marker, a key no pane has, two panes with the key,
         // and a key that another record owns.
         let c = key("$53");
-        assert!(!state.discover(&c, None, &[pane(&c, 6, 60)], None));
-        assert!(!state.discover(&c, Some(&token(5)), &[pane(&c, 6, 60)], None));
+        assert!(!state.discover(&c, None, &[pane(&c, 6, 60)], None, 0));
+        assert!(!state.discover(&c, Some(&token(5)), &[pane(&c, 6, 60)], None, 0));
         assert!(!state.discover(
             &c,
             Some(&token(6)),
             &[pane(&c, 6, 60), pane(&c, 6, 61)],
-            None
+            None,
+            0
         ));
-        assert!(!state.discover(&c, Some(&token(8)), &[pane(&c, 8, 80)], None));
+        assert!(!state.discover(&c, Some(&token(8)), &[pane(&c, 8, 80)], None, 0));
         assert!(!state.sessions.is_agent(&c));
     }
 
