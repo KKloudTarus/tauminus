@@ -512,6 +512,7 @@ export function Root({
           initialSection={hostTools.section}
           initialEdit={hostTools.edit}
           initialGroup={hostTools.group}
+          initialSnippet={hostTools.snippet}
           tunnelProject={hostTools.tunnelProject}
           onClose={() => shell.closeHostTools()}
         />

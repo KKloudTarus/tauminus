@@ -680,6 +680,7 @@ where
 
 #[tokio::test]
 async fn an_interrupted_download_resumes_where_it_stopped() {
+    use std::os::unix::fs::PermissionsExt as _;
     let Some(setup) = setup().await else { return };
     let size = 64 * MIB;
     write_pattern(&setup.scratch.path("remote"), size).await;
@@ -688,7 +689,8 @@ async fn an_interrupted_download_resumes_where_it_stopped() {
         setup.sftp.download(&job, tx, cancel)
     })
     .await;
-    assert!(setup.scratch.path("local.tauminus-part").exists());
+    let unfinished = std::fs::metadata(setup.scratch.path("local.tauminus-part")).unwrap();
+    assert_eq!(unfinished.permissions().mode() & 0o7177, 0);
     assert!(!setup.scratch.path("local").exists());
     let (tx, rx) = progress();
     let moved = setup.sftp.download(&job, tx, never()).await.unwrap();
@@ -703,6 +705,7 @@ async fn an_interrupted_download_resumes_where_it_stopped() {
 
 #[tokio::test]
 async fn an_interrupted_upload_resumes_where_it_stopped() {
+    use std::os::unix::fs::PermissionsExt as _;
     let Some(setup) = setup().await else { return };
     let size = 64 * MIB;
     write_pattern(&setup.scratch.path("local"), size).await;
@@ -715,6 +718,17 @@ async fn an_interrupted_upload_resumes_where_it_stopped() {
         !setup.scratch.path("remote").exists(),
         "not in place until whole"
     );
+    let part = std::fs::read_dir(&setup.scratch.0)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("remote.tauminus-part-")
+        })
+        .expect("the resumable upload retains its private part");
+    assert_eq!(part.metadata().unwrap().permissions().mode() & 0o7177, 0);
     let (tx, rx) = progress();
     let moved = setup.sftp.upload(&job, tx, never()).await.unwrap();
     let resumed = rx.borrow().resumed_from;
