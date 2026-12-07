@@ -37,3 +37,59 @@ it("opens failed work and all running tunnels from their status bar buttons", as
   await page.unmount();
   await files.close(session.id);
 });
+
+it("shows unreadable tunnel status until a newer read succeeds", async () => {
+  const client = fakeForwards(() => "api");
+  const forwards = new ForwardsStore(client, () => {});
+  await forwards.start("east", "api");
+  const active = await client.status();
+  const status = vi.spyOn(client, "status").mockResolvedValue(active);
+  const openHostTools = vi.fn<AppShell["openHostTools"]>();
+  const page = await render(
+    <WorkStatus
+      shell={{
+        files: undefined,
+        forwards,
+        openHostTools,
+        openTransferQueue: () => {},
+        unlockVaultThen: () => {},
+      }}
+    />,
+  );
+  const count = page.getByRole("button", { name: "1 tunnel" });
+  const unavailable = page.getByRole("button", { name: "Tunnel status unavailable" });
+  await expect.element(count).toBeVisible();
+
+  let completeOld!: (rows: typeof active) => void;
+  status.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        completeOld = resolve;
+      }),
+  );
+  const delayedSuccess = forwards.refresh();
+  status.mockRejectedValue(new Error("Forwarding service unavailable"));
+  await forwards.refresh();
+  completeOld(active);
+  await delayedSuccess;
+  await expect.element(unavailable).toBeVisible();
+  await expect.element(count).not.toBeInTheDocument();
+  await unavailable.click();
+  expect(openHostTools).toHaveBeenCalledWith(null, false, "Tunnels");
+
+  let rejectOld!: (error: Error) => void;
+  status.mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectOld = reject;
+      }),
+  );
+  const delayedFailure = forwards.refresh();
+  status.mockResolvedValue([]);
+  await forwards.refresh();
+  rejectOld(new Error("Late status failure"));
+  await delayedFailure;
+  await expect.element(unavailable).not.toBeInTheDocument();
+  await expect.element(count).not.toBeInTheDocument();
+  await page.unmount();
+});

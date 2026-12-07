@@ -35,8 +35,15 @@ function TransferCounts({ queue, open }: { queue: FilesStore; open: () => void }
 }
 
 function TunnelCount({ store, open }: { store: ForwardsStore; open: () => void }) {
-  const { running } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const { running, statusError } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   useEffect(() => store.watch(), [store]);
+  if (statusError !== undefined) {
+    return (
+      <button type="button" onClick={open} title={statusError}>
+        Tunnel status unavailable
+      </button>
+    );
+  }
   const active = [...running.values()].filter((rule) => rule.port !== null);
   return (
     active.length > 0 && (
