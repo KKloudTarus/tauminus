@@ -462,3 +462,84 @@ mod windows {
         collect_answering_cursor_queries(&mut handle).await;
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn full_native_pty_refuses_guarded_keys_before_drain_and_preserves_manual_input() {
+    use std::fs::OpenOptions;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauminus_app::ports::TestOutcome;
+
+    let pair = native_pty_system()
+        .openpty(pty_size(TerminalSize::new(80, 24).unwrap()))
+        .unwrap();
+    let mut slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pair.master.tty_name().unwrap())
+        .unwrap();
+    assert!(
+        Command::new("stty")
+            .arg("raw")
+            .arg("-echo")
+            .stdin(slave.try_clone().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let readiness = PtyReadiness::new(&*pair.master);
+    assert!(readiness.nonblocking());
+    let mut writer = pair.master.take_writer().unwrap();
+    let mut count = 0;
+    let mut quiet = 0;
+    while quiet < 3 {
+        match writer.write(&[b'm'; 1024]) {
+            Ok(n) if n > 0 => {
+                count += n;
+                quiet = 0;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                quiet += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => panic!("unexpected fill result {result:?}"),
+        }
+    }
+    let (sender, receiver) = mpsc::channel(INPUT_QUEUE);
+    let master = Mutex::new(pair.master);
+    let worker = thread::spawn(move || write_loop(&master, writer, receiver, &readiness));
+    let active = Arc::new(AtomicBool::new(true));
+    for (key, interrupt) in [(b'x', false), (3, true)] {
+        let valid = Arc::clone(&active);
+        let (guard, outcome) =
+            InputDelivery::for_test(interrupt, move || valid.load(Ordering::Acquire));
+        sender
+            .blocking_send(TerminalInput::Pending(
+                Box::new(TerminalInput::Data(vec![key])),
+                guard,
+            ))
+            .unwrap();
+        assert_eq!(outcome.recv_timeout(TIMEOUT).unwrap(), TestOutcome::Busy);
+    }
+    active.store(false, Ordering::Release);
+    let mut only_manual = vec![0; count];
+    slave.read_exact(&mut only_manual).unwrap();
+    assert!(only_manual.iter().all(|b| *b == b'm'));
+    let (guard, outcome) = InputDelivery::for_test(true, move || active.load(Ordering::Acquire));
+    sender
+        .blocking_send(TerminalInput::Pending(
+            Box::new(TerminalInput::Data(vec![3])),
+            guard,
+        ))
+        .unwrap();
+    assert_eq!(outcome.recv_timeout(TIMEOUT).unwrap(), TestOutcome::Refused);
+    sender
+        .blocking_send(TerminalInput::Text("end".into()))
+        .unwrap();
+    let mut final_bytes = [0; 3];
+    slave.read_exact(&mut final_bytes).unwrap();
+    assert_eq!(&final_bytes, b"end");
+    drop(sender);
+    worker.join().unwrap();
+}
