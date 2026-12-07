@@ -192,9 +192,10 @@ async fn local_forward_reaches_a_scoped_ipv6_listener() {
             .unwrap(),
     );
     let scan = tauminus_app::listeners::request(tauminus_domain::OsFamily::Posix);
-    let output = std::process::Command::new(&scan.argv[0])
+    let output = tokio::process::Command::new(&scan.argv[0])
         .args(&scan.argv[1..])
         .output()
+        .await
         .unwrap();
     assert!(output.status.success());
     let fields = String::from_utf8(output.stdout).unwrap();
