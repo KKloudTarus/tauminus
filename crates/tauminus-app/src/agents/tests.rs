@@ -1319,6 +1319,55 @@ async fn a_secret_prompt_that_arrives_before_the_writer_decides_refuses_the_writ
 }
 
 #[tokio::test]
+async fn an_active_file_offer_reports_why_an_automatic_interrupt_was_skipped() {
+    #[derive(Debug, Default)]
+    struct Offers(tokio::sync::Notify);
+
+    impl crate::ports::TransferHost for Offers {
+        fn offered(
+            &self,
+            _: SessionId,
+            _: u64,
+            _: tauminus_domain::Wants,
+            _: crate::ports::TransferKind,
+        ) {
+            self.0.notify_one();
+        }
+        fn event(&self, _: SessionId, _: crate::ports::TransferEvent) {}
+    }
+
+    let world = world();
+    let offers = Arc::new(Offers::default());
+    world.sessions.set_transfer_host(offers.clone());
+    let (id, output, mut input) = gate_stream_of(
+        &world,
+        SessionMeta {
+            transfers: true,
+            ..SessionMeta::of(SessionKind::Ssh)
+        },
+    );
+    output
+        .send(TerminalEvent::Output(
+            b"rz\r**\x18B00000000000000\r\x8a\x11".to_vec(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), offers.0.notified())
+        .await
+        .unwrap();
+    let offer = world.sessions.waiting_offer(id).unwrap().unwrap();
+    let refused = world
+        .agents
+        .write_input(id, "\u{3}".into(), None, vec![])
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::Transferring);
+    assert!(input.try_recv().is_err());
+    assert_eq!(world.sessions.waiting_offer(id).unwrap(), Some(offer));
+}
+
+#[tokio::test]
 async fn a_serial_line_under_xon_xoff_takes_no_automatic_input() {
     // The device can send XOFF with nothing queued and show a sign-in
     // prompt before XON: a write taken then would land there.

@@ -2216,11 +2216,16 @@ impl AgentSessions {
                     Err(refused(None, Refusal::Failed))
                 });
             });
-            if !self
+            match self
                 .sessions
-                .admit_text(id, permit, text, nonblocking, (check, report))?
+                .admit_text(id, permit, text, nonblocking, (check, report))
             {
-                return Ok(Err(refused(None, Refusal::Busy)));
+                Ok(true) => {}
+                Ok(false) => return Ok(Err(refused(None, Refusal::Busy))),
+                Err(crate::session::SessionError::Transferring) => {
+                    return Ok(Err(refused(None, Refusal::Transferring)));
+                }
+                Err(error) => return Err(error),
             }
         }
         written
