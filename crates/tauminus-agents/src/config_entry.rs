@@ -134,9 +134,42 @@ unchanged "$f" || exit 6
 : > "$work/sentinel" && ln "$work/sentinel" "$held" || exit 1
 mv -f "$f" "$held" || exit 1
 unchanged "$held" || exit 6
-# With a directory operand ln always addresses this exact basename and fails
-# if any writer has published there since the claim, including a symlink.
-ln "$next" . || exit 6
+# A writer may already hold the captured inode open. A kernel read lease
+# excludes writable descriptors (including ones opened before the claim).
+# Hold it across the final byte comparison and the no-replace publication.
+command -v python3 >/dev/null 2>&1 || exit 9
+python3 -I - "$held" "$work/base" "$next" "$f" <<'PY'
+import errno
+import fcntl
+import os
+import sys
+
+held, base, staged, target = sys.argv[1:]
+if sys.platform == 'darwin':
+    # XNU F_SETLEASE with expected write count zero.
+    set_lease = 106
+elif sys.platform.startswith('linux') and hasattr(fcntl, 'F_SETLEASE'):
+    set_lease = fcntl.F_SETLEASE
+else:
+    sys.exit(9)
+with open(held, 'rb') as original, open(base, 'rb') as snapshot:
+    try:
+        fcntl.fcntl(original, set_lease, fcntl.F_RDLCK)
+    except OSError as error:
+        sys.exit(8 if error.errno in (errno.EAGAIN, errno.EBUSY) else 9)
+    while True:
+        chunk = original.read(65536)
+        if chunk != snapshot.read(65536):
+            sys.exit(6)
+        if not chunk:
+            break
+    try:
+        os.link(staged, target)
+    except FileExistsError:
+        sys.exit(6)
+PY
+status=$?
+[ "$status" -eq 0 ] || exit "$status"
 published=yes"#;
 
 /// One line for one CLI's user config file.
@@ -200,6 +233,12 @@ pub enum EntryError {
         "hook removal is incomplete; inspect the sibling Tauminus recovery directory under held and try again"
     )]
     Interrupted,
+    #[error("another process has the config open for writing; close it and retry removal")]
+    OpenWriter,
+    #[error(
+        "this host cannot verify exclusive access to config writes; removal needs Python 3 and filesystem lease support"
+    )]
+    LeaseUnavailable,
     #[error("the recorded hook entry was not found on this host")]
     Unknown,
     #[error("ownership is unconfirmed; inspect this entry on its host")]
@@ -330,6 +369,8 @@ impl ConfigEntries {
             Err(EntryError::Failed(Some(5))) => Err(EntryError::Symlink),
             Err(EntryError::Failed(Some(6))) => Err(EntryError::Changed),
             Err(EntryError::Failed(Some(7))) => Err(EntryError::Interrupted),
+            Err(EntryError::Failed(Some(8))) => Err(EntryError::OpenWriter),
+            Err(EntryError::Failed(Some(9))) => Err(EntryError::LeaseUnavailable),
             Ok(()) => owned.retire(),
             Err(error) => Err(error),
         }

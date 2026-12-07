@@ -324,6 +324,27 @@ fn removal_preserves_a_concurrent_save_and_can_be_retried() {
     );
     assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::write(&file, b"original\nowned\n").unwrap();
+    let mut writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    assert_eq!(
+        run(),
+        Some(8),
+        "a writer retained across the final comparison blocks publication"
+    );
+    std::io::Write::write_all(&mut writer, b"descriptor save\n").unwrap();
+    drop(writer);
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        b"original\nowned\ndescriptor save\n"
+    );
+    assert_eq!(run(), Some(0));
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        b"original\ndescriptor save\n"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

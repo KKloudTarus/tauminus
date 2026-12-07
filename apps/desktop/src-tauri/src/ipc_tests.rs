@@ -397,6 +397,17 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     assert_eq!(list().as_array().unwrap().len(), 1);
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(&held, &file).unwrap();
+    let mut writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    assert!(
+        remove(true).is_err(),
+        "an outstanding writable descriptor retains the receipt"
+    );
+    assert_eq!(list()[0]["id"], id);
+    std::io::Write::write_all(&mut writer, b"\ndescriptor = saved").unwrap();
+    drop(writer);
     remove(true).unwrap();
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
@@ -404,7 +415,7 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     );
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
-        format!("{user}later = user")
+        format!("{user}later = user\ndescriptor = saved")
     );
     assert_eq!(list(), json!([]));
     assert!(remove(true).is_err());
@@ -419,7 +430,7 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     assert!(remove(true).is_err());
     assert_eq!(
         std::fs::read_to_string(&target).unwrap(),
-        format!("{user}later = user")
+        format!("{user}later = user\ndescriptor = saved")
     );
     assert!(file.is_symlink());
 }
