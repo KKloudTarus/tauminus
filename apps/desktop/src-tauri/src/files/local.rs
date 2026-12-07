@@ -240,15 +240,11 @@ pub(crate) fn transfer_local(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("Missing file name"))?;
-    let root = HostPath::parse(
-        if cfg!(windows) {
-            OsFamily::Windows
-        } else {
-            OsFamily::Posix
-        },
-        parent.to_str().ok_or_else(|| invalid("Invalid path"))?,
-    )
-    .map_err(invalid)?;
+    let parent = parent.to_str().ok_or_else(|| invalid("Invalid path"))?;
+    #[cfg(windows)]
+    let root = windows_transfer_root(parent)?;
+    #[cfg(not(windows))]
+    let root = HostPath::parse(OsFamily::Posix, parent).map_err(invalid)?;
     let id = files.download_project(
         Arc::clone(&project_files),
         ProjectScope {
@@ -259,4 +255,26 @@ pub(crate) fn transfer_local(
         &PathBuf::from(checked(&into)?),
     )?;
     u32::try_from(id).map_err(|_| CommandError::new(ErrorCode::Internal, "Too many transfers"))
+}
+
+/// Native listings carry canonical Win32 paths. Convert only ordinary disk
+/// and UNC roots; every resulting component still goes through HostPath.
+#[cfg(any(windows, test))]
+pub(super) fn windows_transfer_root(path: &str) -> Result<HostPath, CommandError> {
+    let Some(verbatim) = path.strip_prefix(r"\\?\") else {
+        return HostPath::parse(OsFamily::Windows, path).map_err(invalid);
+    };
+    if verbatim.contains('/') || verbatim.split('\\').any(|part| matches!(part, "." | "..")) {
+        return Err(invalid("Invalid verbatim transfer path"));
+    }
+    if let Some(unc) = verbatim.strip_prefix(r"UNC\") {
+        return HostPath::parse(OsFamily::Windows, &format!(r"\\{unc}")).map_err(invalid);
+    }
+    if !matches!(
+        verbatim.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+    ) {
+        return Err(invalid("Expected a local drive or UNC share"));
+    }
+    HostPath::parse(OsFamily::Windows, verbatim).map_err(invalid)
 }

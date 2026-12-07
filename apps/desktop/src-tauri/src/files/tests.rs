@@ -73,6 +73,71 @@ fn file_errors_map_to_stable_codes() {
     ));
 }
 
+#[test]
+fn local_transfer_accepts_only_ordinary_verbatim_windows_roots() {
+    for (native, ordinary) in [
+        (r"\\?\C:\Work", r"C:\Work"),
+        (r"\\?\UNC\files\share\Work", r"\\files\share\Work"),
+    ] {
+        assert_eq!(
+            local::windows_transfer_root(native).unwrap().as_str(),
+            ordinary
+        );
+    }
+    for invalid in [
+        r"\\?\Volume{test}\Work",
+        r"\\.\device",
+        r"\\?\C:\Work\..\other",
+        r"\\?\C:\Work\CON",
+    ] {
+        assert!(local::windows_transfer_root(invalid).is_err());
+    }
+}
+
+#[test]
+fn a_local_file_copies_between_paths_returned_by_native_listings() {
+    use tauri::Manager as _;
+
+    let (app, _scratch) = crate::ipc_tests::app("listing-transfer");
+    let root = std::env::temp_dir().join(format!("pane-copy-listing-{}", std::process::id()));
+    let from = root.join("Work");
+    let into = root.join("Backup");
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&into).unwrap();
+    std::fs::write(from.join("notes.txt"), b"fixture").unwrap();
+    tauri::async_runtime::block_on(async {
+        let source = local_list(from.to_str().unwrap().into()).await.unwrap();
+        let destination = local_list(into.to_str().unwrap().into()).await.unwrap();
+        let path = Path::new(&source.path).join(&source.entries[0].name);
+        let id = local::transfer_local(
+            app.state(),
+            app.state(),
+            path.to_str().unwrap().into(),
+            destination.path,
+        )
+        .unwrap();
+        let files = app.state::<Arc<Files>>();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let row = files
+                    .transfers()
+                    .into_iter()
+                    .find(|row| row.id == u64::from(id))
+                    .unwrap();
+                if row.status == TransferStatus::Completed {
+                    break;
+                }
+                assert_ne!(row.status, TransferStatus::Failed, "{row:?}");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    assert_eq!(std::fs::read(into.join("notes.txt")).unwrap(), b"fixture");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn state(status: TransferStatus) -> TransferState {
     TransferState {
         id: 7,
