@@ -1,0 +1,180 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Project diff notes over IPC.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tauminus_app::diff_notes::{DiffNotes, SaveDiffNote};
+use tauminus_app::state::{DiffNoteRecord, DiffNoteSideRecord, StateError};
+use tauminus_domain::ProjectId;
+use tauri::State;
+
+use crate::ipc::{CommandError, ErrorCode};
+use crate::settings::StateDb;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DiffNoteSideSpec {
+    Old,
+    New,
+}
+
+impl From<DiffNoteSideSpec> for DiffNoteSideRecord {
+    fn from(side: DiffNoteSideSpec) -> Self {
+        match side {
+            DiffNoteSideSpec::Old => Self::Old,
+            DiffNoteSideSpec::New => Self::New,
+        }
+    }
+}
+
+impl From<DiffNoteSideRecord> for DiffNoteSideSpec {
+    fn from(side: DiffNoteSideRecord) -> Self {
+        match side {
+            DiffNoteSideRecord::Old => Self::Old,
+            DiffNoteSideRecord::New => Self::New,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SaveDiffNoteSpec {
+    id: Option<String>,
+    project_id: String,
+    path: String,
+    side: DiffNoteSideSpec,
+    start_line: u32,
+    end_line: u32,
+    quoted: String,
+    body: String,
+}
+
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiffNoteView {
+    id: String,
+    project_id: String,
+    path: String,
+    side: DiffNoteSideSpec,
+    start_line: u32,
+    end_line: u32,
+    quoted: String,
+    body: String,
+    #[specta(type = specta_typescript::Number)]
+    created_ms: i64,
+}
+
+impl From<DiffNoteRecord> for DiffNoteView {
+    fn from(note: DiffNoteRecord) -> Self {
+        Self {
+            id: note.id,
+            project_id: note.project_id,
+            path: note.path,
+            side: note.side.into(),
+            start_line: note.start_line,
+            end_line: note.end_line,
+            quoted: note.quoted,
+            body: note.body,
+            created_ms: note.created_ms,
+        }
+    }
+}
+
+fn service(db: &StateDb) -> Result<DiffNotes, CommandError> {
+    db.store
+        .as_ref()
+        .map(|store| DiffNotes::new(Arc::clone(store)))
+        .map_err(|why| CommandError::new(ErrorCode::StoreFailed, why.clone()))
+}
+
+fn state_error(error: StateError) -> CommandError {
+    let code = match error {
+        StateError::Invalid { .. } => ErrorCode::InvalidArgument,
+        StateError::Limit { .. } => ErrorCode::LimitReached,
+        _ => ErrorCode::StoreFailed,
+    };
+    CommandError::new(code, error.to_string())
+}
+
+fn validate_project_id(id: &str) -> Result<(), CommandError> {
+    ProjectId::parse(id)
+        .map(|_| ())
+        .map_err(|error| CommandError::new(ErrorCode::InvalidArgument, error.to_string()))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_diff_notes_list(
+    db: State<'_, StateDb>,
+    project_id: String,
+) -> Result<Vec<DiffNoteView>, CommandError> {
+    validate_project_id(&project_id)?;
+    let notes = service(&db)?.list(project_id).await.map_err(state_error)?;
+    Ok(notes.into_iter().map(Into::into).collect())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_diff_notes_save(
+    db: State<'_, StateDb>,
+    note: SaveDiffNoteSpec,
+) -> Result<DiffNoteView, CommandError> {
+    validate_project_id(&note.project_id)?;
+    service(&db)?
+        .save(SaveDiffNote {
+            id: note.id,
+            project_id: note.project_id,
+            path: note.path,
+            side: note.side.into(),
+            start_line: note.start_line,
+            end_line: note.end_line,
+            quoted: note.quoted,
+            body: note.body,
+        })
+        .await
+        .map(Into::into)
+        .map_err(state_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_diff_notes_delete(
+    db: State<'_, StateDb>,
+    project_id: String,
+    id: String,
+) -> Result<bool, CommandError> {
+    validate_project_id(&project_id)?;
+    service(&db)?
+        .delete(project_id, id)
+        .await
+        .map_err(state_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_diff_notes_clear(
+    db: State<'_, StateDb>,
+    project_id: String,
+) -> Result<u32, CommandError> {
+    validate_project_id(&project_id)?;
+    let count = service(&db)?.clear(project_id).await.map_err(state_error)?;
+    u32::try_from(count)
+        .map_err(|error| CommandError::new(ErrorCode::StoreFailed, error.to_string()))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_diff_notes_format(
+    db: State<'_, StateDb>,
+    project_id: String,
+) -> Result<Option<String>, CommandError> {
+    validate_project_id(&project_id)?;
+    service(&db)?
+        .format_for_agent(project_id)
+        .await
+        .map_err(state_error)
+}

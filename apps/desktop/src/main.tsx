@@ -16,6 +16,7 @@ import { AppShell } from "@/app/shell.ts";
 import {
   type ForwardSpec,
   agentsClient,
+  diffNotesClient,
   filesClient,
   runtimeClient,
   migrationNoticeClient,
@@ -75,6 +76,7 @@ const inspector = new InspectorStore(await inspectorClient(), await gitClient())
 const shell = new AppShell({
   sessions: await sessionClient(),
   gateInput: (await agentsClient()).gateInput,
+  diffNotes: await diffNotesClient(),
   preflight: await preflightClient(),
   installs: await installClient(),
   dependencies: await hostDependenciesClient(),

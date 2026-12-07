@@ -1,9 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { AutomaticInput } from "@/features/terminal/auto-input.ts";
+import { AutomaticInput, type UserSendOutcome } from "@/features/terminal/auto-input.ts";
+import { asPaste, defusePaste } from "@/features/terminal/paste.ts";
 import { filePagerCommand } from "./file-pager.ts";
-import { agentsClient, tauriAgents, type AgentsClient, type AgentStartView } from "@/ipc/index.ts";
+import {
+  agentKeyId,
+  agentsClient,
+  applyAgentEvent,
+  tauriAgents,
+  type AgentInputGateView,
+  type AgentRowView,
+  type AgentsClient,
+  type AgentStartView,
+  type DiffNotesClient,
+} from "@/ipc/index.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
@@ -324,6 +335,25 @@ export interface TabLauncher {
   readonly fromStrip: boolean;
 }
 
+/** An open agent session in a specific project that may receive diff line notes. */
+export interface ProjectAgentTarget {
+  readonly paneId: PaneId;
+  readonly tabId: string;
+  readonly sessionId: number | undefined;
+  readonly title: string;
+  readonly hostLabel: string;
+  readonly projectName: string;
+  readonly statusLabel: string;
+}
+
+const AGENT_ACTIVITY_LABELS: Record<AgentRowView["activity"], string> = {
+  starting: "Starting",
+  working: "Working",
+  needsInput: "Needs input",
+  idle: "Idle",
+  unknown: "Unknown",
+};
+
 /** The system This computer runs, for its mark in the host tree. */
 export type LocalOs = "macOS" | "Windows" | "Linux";
 
@@ -455,6 +485,13 @@ export class AppShell {
   readonly #recents: RecentsClient | undefined;
   readonly preflight: PreflightClient | undefined;
   readonly agents: () => Promise<AgentsClient>;
+  readonly diffNotes: DiffNotesClient | undefined;
+  readonly #gateUserSend: (session: number) => AgentInputGateView | Promise<AgentInputGateView>;
+  #agentRows = new Map<string, AgentRowView>();
+  #agentRowsLoaded = false;
+  #watchingAgentRows = false;
+  #stopAgentRows: (() => void) | undefined;
+  #disposed = false;
   readonly dependencies: HostDependenciesClient | undefined;
   readonly installs: InstallClient | undefined;
   readonly platform: Platform;
@@ -463,7 +500,9 @@ export class AppShell {
 
   constructor(options: {
     gateInput?: AgentsClient["gateInput"];
+    gateUserSend?: AgentsClient["gateUserSend"];
     agents?: () => Promise<AgentsClient>;
+    diffNotes?: DiffNotesClient | undefined;
     preflight?: PreflightClient | undefined;
     dependencies?: HostDependenciesClient | undefined;
     installs?: InstallClient | undefined;
@@ -519,6 +558,10 @@ export class AppShell {
     this.#recents = options.recents;
     this.preflight = options.preflight;
     this.agents = options.agents ?? agentsClient;
+    this.diffNotes = options.diffNotes;
+    this.#gateUserSend =
+      options.gateUserSend ?? (async (session) => (await this.agents()).gateUserSend(session));
+    if (options.agents) this.#ensureAgentRows();
     this.dependencies = options.dependencies;
     this.installs = options.installs;
     this.hosts = new HostsStore(options.hosts);
@@ -1436,14 +1479,18 @@ export class AppShell {
   openPlainAgent(request: AgentStartView, label: string, hostLabel: string): Opened {
     // Pane splits and retries can copy this spec. Only the first open may start a process.
     let pending: AgentStartView | undefined = request;
+    const project = request.projectId ?? HOME_PROJECT;
     return this.#opened(
       this.workspace.newTab(
-        { host: request.hostId, project: request.projectId ?? HOME_PROJECT, kind: "agent" },
+        { host: request.hostId, project, kind: "agent" },
         {
           kind: "plain-agent",
           hostId: request.hostId,
           hostLabel,
           label,
+          project,
+          ...(request.folder ? { folder: request.folder } : {}),
+          hasRequest: () => pending !== undefined,
           takeRequest() {
             const first = pending;
             pending = undefined;
@@ -4035,7 +4082,287 @@ export class AppShell {
     return opened;
   }
 
+  /**
+   * Lists open agent sessions belonging strictly to `projectId` (verifying each
+   * pane individually, plus non-Home project existence and matching host/path).
+   * Plain terminals, non-agent split panes, and agents in other projects are
+   * never offered.
+   */
+  projectAgentTargets(projectId: string): ProjectAgentTarget[] {
+    this.#ensureAgentRows();
+    const targetProject = this.#resolveTargetProject(projectId);
+    if (!targetProject) return [];
+    const hosts = this.hosts.getSnapshot().view.hosts;
+    const names = this.tabNames.getSnapshot();
+    const hostLabel =
+      targetProject.host === null
+        ? "This computer"
+        : (hosts.find((h) => h.id === targetProject.host)?.label ?? "Saved host");
+    const out: ProjectAgentTarget[] = [];
+    for (const tab of this.workspace.getSnapshot().tabs) {
+      if (tab.kind === "diff" || tab.kind === "preview") continue;
+      const panes = paneIds(tab.root);
+      const baseTitle = names.get(tab.id) ?? tab.name;
+      for (const paneId of panes) {
+        const controller = this.workspace.terminal(paneId);
+        if (
+          !controller ||
+          !this.#isProjectAgentPane(tab, paneId, controller, projectId, targetProject)
+        ) {
+          continue;
+        }
+        const paneTitle = controller.title || controller.defaultTitle;
+        const title =
+          panes.length > 1
+            ? tab.name
+              ? `${baseTitle ?? tab.name} (${paneTitle})`
+              : baseTitle && baseTitle !== paneTitle
+                ? `${baseTitle} (${paneTitle})`
+                : paneTitle
+            : (baseTitle ?? paneTitle);
+        out.push({
+          paneId,
+          tabId: tab.id,
+          sessionId: controller.sessionId,
+          title,
+          hostLabel,
+          projectName: targetProject.name,
+          statusLabel: this.#agentStatusLabel(controller),
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Sends formatted diff line notes into `targetPaneId` as one paste without
+   * appending Enter (`\r` or `\n`), routed through the user-send gate and the
+   * target host's command guard. Deletes only the sent note IDs when the paste
+   * is delivered, and treats post-delivery cleanup errors as non-retryable.
+   */
+  async sendDiffNotes(
+    projectId: string,
+    targetPaneId: string,
+    payload: string,
+    sentNoteIds?: readonly string[],
+  ): Promise<UserSendOutcome> {
+    if (payload.length === 0) {
+      return { ok: false, reason: "No notes to send" };
+    }
+    // Never append or transmit a trailing newline or carriage return on a diff-note send.
+    const cleanPayload = payload.replace(/[\r\n]+$/u, "");
+    if (cleanPayload.length === 0) {
+      return { ok: false, reason: "No notes to send" };
+    }
+    const verifyTarget = (): string | undefined => {
+      const targetProject = this.#resolveTargetProject(projectId);
+      if (!targetProject) {
+        return "Target session is not an agent in this project";
+      }
+      const owner = this.workspace
+        .getSnapshot()
+        .tabs.find((tab) => paneIds(tab.root).includes(targetPaneId));
+      const paneController = this.workspace.terminal(targetPaneId);
+      if (
+        !owner ||
+        !paneController ||
+        !this.#isProjectAgentPane(owner, targetPaneId, paneController, projectId, targetProject)
+      ) {
+        return "Target session is not an agent in this project";
+      }
+      if (!this.#takesKeys(paneController)) {
+        return "Session unavailable";
+      }
+      if (this.#latched(targetPaneId) || paneController.atSecretPrompt) {
+        return "the terminal is asking for a password or another secret";
+      }
+      return undefined;
+    };
+    const initialProblem = verifyTarget();
+    if (initialProblem) {
+      return { ok: false, reason: initialProblem };
+    }
+    const controller = this.workspace.terminal(targetPaneId);
+    const session = controller?.sessionId;
+    if (!controller || session === undefined) {
+      return { ok: false, reason: "Session unavailable" };
+    }
+    let idsToDelete: readonly string[] = sentNoteIds ?? [];
+    if (sentNoteIds === undefined && this.diffNotes) {
+      try {
+        idsToDelete = (await this.diffNotes.list(projectId)).map((note) => note.id);
+      } catch {
+        idsToDelete = [];
+      }
+    }
+    const guards: AgentInputGuardView[] = [{ session, epoch: controller.inputEpoch, seen: null }];
+    const outcome = await this.automaticInput.sendUser(
+      controller,
+      (sessionId) => this.#gateUserSend(sessionId),
+      () => {
+        const pasted = defusePaste(
+          asPaste(cleanPayload, controller.terminal.modes.bracketedPasteMode),
+        );
+        controller.type(pasted, { paste: true, pasteConfirmed: true });
+      },
+      () => (controller.sessionId === session ? verifyTarget() : "Session unavailable"),
+      guards,
+    );
+    if (outcome.ok && this.diffNotes && idsToDelete.length > 0) {
+      const results = await Promise.allSettled(
+        idsToDelete.map((id) => this.diffNotes!.delete(projectId, id)),
+      );
+      const failed = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (failed) {
+        const detail =
+          failed.reason instanceof Error ? failed.reason.message : "Could not clear sent notes.";
+        return {
+          ok: true,
+          cleanupError: `Notes were sent, but sent notes could not be cleared: ${detail}`,
+        };
+      }
+    }
+    return outcome;
+  }
+
+  #resolveTargetProject(
+    projectId: string,
+  ):
+    | { readonly host: string | null; readonly path: string | undefined; readonly name: string }
+    | undefined {
+    const projectView = this.projects.getSnapshot().projects.find((p) => p.id === projectId);
+    if (projectId === HOME_PROJECT) {
+      if (projectView && (projectView.host !== null || projectView.path.trim().length === 0)) {
+        return undefined;
+      }
+      return {
+        host: null,
+        path: projectView?.path,
+        name: projectView?.name ?? "Home",
+      };
+    }
+    if (!projectView || !projectView.hostKnown || projectView.path.trim().length === 0) {
+      return undefined;
+    }
+    return {
+      host: projectView.host,
+      path: projectView.path,
+      name: projectView.name,
+    };
+  }
+
+  #isProjectAgentPane(
+    tab: Tab,
+    paneId: PaneId,
+    controller: TerminalController,
+    projectId: string,
+    targetProject: { readonly host: string | null; readonly path: string | undefined },
+  ): boolean {
+    if (tab.kind === "diff" || tab.kind === "preview") return false;
+    if (
+      tab.folder !== undefined &&
+      targetProject.path !== undefined &&
+      tab.folder !== targetProject.path
+    ) {
+      return false;
+    }
+    const spec = controller.spec;
+    if (spec.kind === "plain-agent") {
+      if (spec.hostId !== targetProject.host) return false;
+      const specProject =
+        spec.project ?? (tab.kind === "agent" ? this.tabPlace(tab).project : null);
+      if (specProject !== projectId) return false;
+      if (
+        spec.folder !== undefined &&
+        targetProject.path !== undefined &&
+        spec.folder !== targetProject.path
+      ) {
+        return false;
+      }
+      const startingOwnLaunch =
+        controller.getStatus().kind === "starting" &&
+        (controller.hasPlainAgentRequest || spec.hasRequest?.() !== false);
+      if (spec.key === undefined && !startingOwnLaunch) return false;
+      if (spec.key !== undefined) {
+        if (spec.key.hostId !== targetProject.host) return false;
+        const row = this.#agentRows.get(agentKeyId(spec.key));
+        if (
+          row &&
+          (row.key.hostId !== targetProject.host || (row.projectId ?? HOME_PROJECT) !== projectId)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (spec.kind === "runtime") {
+      if (spec.hostId !== targetProject.host) return false;
+      if (spec.project !== undefined && spec.project !== projectId) return false;
+      if (this.runtimeTabs.isSecondaryControlPane(paneId)) return false;
+      const row = this.#agentRows.get(
+        agentKeyId({
+          hostId: spec.hostId,
+          instance: spec.key.instance,
+          runtimeId: spec.key.runtimeId,
+        }),
+      );
+      if (row) {
+        return (
+          row.key.hostId === targetProject.host && (row.projectId ?? HOME_PROJECT) === projectId
+        );
+      }
+      if (this.#agentRowsLoaded) return false;
+      return tab.kind === "agent" && tab.host === targetProject.host && tab.project === projectId;
+    }
+    return false;
+  }
+
+  #agentStatusLabel(controller: TerminalController): string {
+    const spec = controller.spec;
+    const key =
+      spec.kind === "plain-agent"
+        ? spec.key
+        : spec.kind === "runtime"
+          ? { hostId: spec.hostId, instance: spec.key.instance, runtimeId: spec.key.runtimeId }
+          : undefined;
+    const row = key ? this.#agentRows.get(agentKeyId(key)) : undefined;
+    if (row) {
+      const base = AGENT_ACTIVITY_LABELS[row.activity];
+      return row.stale ? `${base} (cached)` : base;
+    }
+    const status = controller.getStatus().kind;
+    return status === "starting" ? "Starting" : "Unknown";
+  }
+
+  #ensureAgentRows(): void {
+    if (this.#watchingAgentRows || this.#disposed) return;
+    this.#watchingAgentRows = true;
+    void this.agents()
+      .then((client) =>
+        client.list((event) => {
+          if (this.#disposed) return;
+          this.#agentRowsLoaded = true;
+          this.#agentRows = applyAgentEvent(new Map(this.#agentRows), event);
+          this.#set({ ...this.#state });
+        }),
+      )
+      .then(
+        (stop) => {
+          if (this.#disposed) stop();
+          else this.#stopAgentRows = stop;
+        },
+        () => {
+          // Without an active backend channel, status falls back to Unknown.
+        },
+      );
+  }
+
   dispose(): void {
+    this.#disposed = true;
+    this.#stopAgentRows?.();
+    this.#stopAgentRows = undefined;
     this.automaticInput.dispose();
     this.#workspaceClient = undefined;
     // Closing the tabs below is not a change to keep.

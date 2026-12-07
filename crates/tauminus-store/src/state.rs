@@ -83,6 +83,10 @@ use tauminus_app::state::{
     TabRecord, WorkspaceRecord, WorkspaceSet, check_import, check_inventory, check_key,
     check_layout, check_lookup, check_pane_tree, check_seen, check_set, check_setting,
 };
+use tauminus_app::state::{
+    DiffNoteRecord, DiffNoteSideRecord, MAX_DIFF_NOTE_BYTES, MAX_DIFF_NOTES_PER_PROJECT,
+    check_diff_note,
+};
 use tauminus_app::workspaces::CURRENT_WORKSPACE;
 
 mod files;
@@ -1914,6 +1918,124 @@ impl StateStore for SqliteStateStore {
                 })
             }))?;
             rows.map(db).collect()
+        })
+    }
+
+    fn list_diff_notes(
+        &self,
+        project_id: String,
+    ) -> BoxFuture<'_, Result<Vec<DiffNoteRecord>, StateError>> {
+        early!(check_lookup("project id", &project_id));
+        self.run_sized(len(&project_id), move |conn| {
+            let sql = format!(
+                "SELECT id, path, side, start_line, end_line, quoted, body, created_ms, {}
+                 FROM diff_notes WHERE project_id = ?1
+                 ORDER BY path, start_line, end_line, side, created_ms, id LIMIT ?2",
+                over(&[
+                    ("id", MAX_ID_BYTES),
+                    ("path", MAX_DIFF_NOTE_BYTES),
+                    ("quoted", MAX_DIFF_NOTE_BYTES),
+                    ("body", MAX_DIFF_NOTE_BYTES),
+                ]),
+            );
+            let mut statement = db(conn.prepare_cached(&sql))?;
+            let limit = i64::try_from(MAX_DIFF_NOTES_PER_PROJECT + 1).unwrap_or(i64::MAX);
+            let rows = db(statement.query_map(params![project_id, limit], |r| {
+                check_over(r, 8)?;
+                Ok(DiffNoteRecord {
+                    id: r.get(0)?,
+                    project_id: project_id.clone(),
+                    path: r.get(1)?,
+                    side: if r.get::<_, bool>(2)? {
+                        DiffNoteSideRecord::New
+                    } else {
+                        DiffNoteSideRecord::Old
+                    },
+                    start_line: r.get(3)?,
+                    end_line: r.get(4)?,
+                    quoted: r.get(5)?,
+                    body: r.get(6)?,
+                    created_ms: r.get(7)?,
+                })
+            }))?;
+            let mut notes = Vec::new();
+            for row in rows {
+                if notes.len() == MAX_DIFF_NOTES_PER_PROJECT {
+                    return Err(StateError::Limit {
+                        what: "diff notes per project",
+                        max: MAX_DIFF_NOTES_PER_PROJECT,
+                    });
+                }
+                let note = db(row)?;
+                check_diff_note(&note).map_err(|error| StateError::Corrupt(error.to_string()))?;
+                notes.push(note);
+            }
+            Ok(notes)
+        })
+    }
+
+    fn upsert_diff_note(
+        &self,
+        mut note: DiffNoteRecord,
+    ) -> BoxFuture<'_, Result<DiffNoteRecord, StateError>> {
+        early!(check_diff_note(&note));
+        let bytes = len(&note.project_id)
+            + len(&note.id)
+            + len(&note.path)
+            + len(&note.quoted)
+            + len(&note.body);
+        self.run_sized(bytes, move |conn| {
+            write(conn, |tx| {
+                let limit = i64::try_from(MAX_DIFF_NOTES_PER_PROJECT).unwrap_or(i64::MAX);
+                let full: bool = db(tx.query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM diff_notes WHERE project_id = ?1 AND id = ?2)
+                         AND (SELECT COUNT(*) FROM diff_notes WHERE project_id = ?1) >= ?3",
+                    params![note.project_id, note.id, limit],
+                    |r| r.get(0),
+                ))?;
+                if full {
+                    return Err(StateError::Limit { what: "diff notes per project", max: MAX_DIFF_NOTES_PER_PROJECT });
+                }
+                note.created_ms = db(tx.query_row(
+                    "INSERT INTO diff_notes
+                        (project_id, id, path, side, start_line, end_line, quoted, body, created_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT (project_id, id) DO UPDATE SET path = excluded.path,
+                        side = excluded.side, start_line = excluded.start_line, end_line = excluded.end_line,
+                        quoted = excluded.quoted, body = excluded.body
+                     RETURNING created_ms",
+                    params![note.project_id, note.id, note.path, note.side == DiffNoteSideRecord::New,
+                        note.start_line, note.end_line, note.quoted, note.body, note.created_ms],
+                    |r| r.get(0),
+                ))?;
+                Ok(note)
+            })
+        })
+    }
+
+    fn delete_diff_note(
+        &self,
+        project_id: String,
+        id: String,
+    ) -> BoxFuture<'_, Result<bool, StateError>> {
+        early!(check_lookup("project id", &project_id));
+        early!(check_lookup("diff note id", &id));
+        self.run_sized(len(&project_id) + len(&id), move |conn| {
+            db(conn.execute(
+                "DELETE FROM diff_notes WHERE project_id = ?1 AND id = ?2",
+                params![project_id, id],
+            ))
+            .map(|count| count != 0)
+        })
+    }
+
+    fn clear_diff_notes(&self, project_id: String) -> BoxFuture<'_, Result<usize, StateError>> {
+        early!(check_lookup("project id", &project_id));
+        self.run_sized(len(&project_id), move |conn| {
+            db(conn.execute(
+                "DELETE FROM diff_notes WHERE project_id = ?1",
+                [&project_id],
+            ))
         })
     }
 

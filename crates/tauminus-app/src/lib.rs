@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod cloud;
 mod connections;
 pub mod copy;
+pub mod diff_notes;
 #[cfg(test)]
 mod fakes;
 mod files;
@@ -28,9 +29,9 @@ pub mod host_install;
 pub mod host_links;
 mod hosts;
 pub mod inventory;
-pub mod listeners;
 pub mod layout;
 pub mod link_settings;
+pub mod listeners;
 mod local;
 mod mosh;
 pub mod ports;

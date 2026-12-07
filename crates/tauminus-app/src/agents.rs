@@ -500,6 +500,12 @@ pub struct InputRefused {
     pub confirmation: Option<InputConfirmation>,
 }
 
+#[derive(Clone, Copy)]
+enum GateMode<'a> {
+    Automatic(Option<&'a InputConfirmation>),
+    UserSend,
+}
+
 /// What to start: an agent CLI on a host, for a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRequest {
@@ -2065,7 +2071,15 @@ impl AgentSessions {
         id: SessionId,
         confirmed: Option<&InputConfirmation>,
     ) -> Result<(), Box<InputRefused>> {
-        self.check_locked(&mut self.book(), id, confirmed)
+        self.check_locked(&mut self.book(), id, GateMode::Automatic(confirmed))
+    }
+
+    /// Checks whether a live agent can receive an explicit user send.
+    ///
+    /// # Errors
+    /// The current refusal, without a confirmation offer.
+    pub fn gate_user_send(&self, id: SessionId) -> Result<(), Box<InputRefused>> {
+        self.check_locked(&mut self.book(), id, GateMode::UserSend)
     }
 
     /// The view's input epoch of `id` is now `epoch`: a write it decided at
@@ -2115,6 +2129,31 @@ impl AgentSessions {
         confirmed: Option<&InputConfirmation>,
         guards: Vec<InputGuard>,
     ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        self.write_gated(id, text, GateMode::Automatic(confirmed), guards)
+            .await
+    }
+
+    /// Sends text explicitly requested by the user, with the same handoff
+    /// and pane guards as automatic input.
+    ///
+    /// # Errors
+    /// A session error, or the current refusal without a confirmation offer.
+    pub async fn write_user_send(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        self.write_gated(id, text, GateMode::UserSend, guards).await
+    }
+
+    async fn write_gated(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        mode: GateMode<'_>,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
         let refused = move |key, refusal| {
             Box::new(InputRefused {
                 skip: GateSkip { id, key, refusal },
@@ -2139,7 +2178,7 @@ impl AgentSessions {
         };
         {
             let mut book = self.book();
-            if let Err(refused) = self.check_locked(&mut book, id, confirmed) {
+            if let Err(refused) = self.check_locked(&mut book, id, mode) {
                 return Ok(Err(refused));
             }
             if let Err(refusal) = self.accept_epochs(&mut book, &guards) {
@@ -2156,7 +2195,13 @@ impl AgentSessions {
                 .iter()
                 .any(|g| g.session != id && g.seen.is_some())
                 .then(|| text.as_bytes().to_vec());
-            let ticket = confirmed.and_then(|_| book.prompt_tickets.get(&id).cloned());
+            let (ticket, handoff_mode) = match mode {
+                GateMode::Automatic(confirmed) => (
+                    confirmed.and_then(|_| book.prompt_tickets.get(&id).cloned()),
+                    GateMode::Automatic(None),
+                ),
+                GateMode::UserSend => (None, GateMode::UserSend),
+            };
             let agents = Arc::downgrade(self);
             let decide = answer.clone();
             let check: crate::ports::BeginWrite =
@@ -2173,7 +2218,7 @@ impl AgentSessions {
                                 refused(Some(ticket.offer.key.clone()), Refusal::Changed)
                             })
                     } else {
-                        agents.check_locked(&mut book, id, None)
+                        agents.check_locked(&mut book, id, handoff_mode)
                     };
                     if let Err(refusal) = result {
                         decide(Err(refusal));
@@ -2257,7 +2302,7 @@ impl AgentSessions {
         &self,
         book: &mut Book,
         id: SessionId,
-        confirmed: Option<&InputConfirmation>,
+        mode: GateMode<'_>,
     ) -> Result<(), Box<InputRefused>> {
         let hard = |refusal| {
             Box::new(InputRefused {
@@ -2273,11 +2318,15 @@ impl AgentSessions {
         if meta.software_flow {
             return Err(hard(Refusal::SoftwareFlow));
         }
+        let confirmed = match mode {
+            GateMode::Automatic(confirmed) => confirmed,
+            GateMode::UserSend => None,
+        };
         let key = book.current_stream_key(id);
         let Some(key) = key else {
             return if confirmed.is_some() {
                 Err(hard(Refusal::Changed))
-            } else if meta.agent || meta.tmux_client {
+            } else if matches!(mode, GateMode::UserSend) || meta.agent || meta.tmux_client {
                 Err(hard(Refusal::Unknown))
             } else {
                 Ok(())
@@ -2294,6 +2343,9 @@ impl AgentSessions {
                 confirmation,
             })
         };
+        if matches!(mode, GateMode::UserSend) {
+            return agent_gate::check_user_send(&state).map_err(|reason| refused(reason, None));
+        }
         let reason = agent_gate::check(&state).err();
         let prompt_source = state.source().filter(|_| {
             !meta.tmux_client && !state.is_stale() && reason == Some(Refusal::NeedsInput)

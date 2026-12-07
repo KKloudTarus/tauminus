@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Saves project diff notes and prepares one payload for an explicit send.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tauminus_domain::diff_notes::format_notes_for_agent;
+
+use crate::state::{DiffNoteRecord, DiffNoteSideRecord, StateError, StateStore};
+
+#[derive(Debug)]
+pub struct SaveDiffNote {
+    pub id: Option<String>,
+    pub project_id: String,
+    pub path: String,
+    pub side: DiffNoteSideRecord,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub quoted: String,
+    pub body: String,
+}
+
+pub struct DiffNotes {
+    store: Arc<dyn StateStore>,
+}
+
+impl std::fmt::Debug for DiffNotes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiffNotes").finish_non_exhaustive()
+    }
+}
+
+impl DiffNotes {
+    #[must_use]
+    pub fn new(store: Arc<dyn StateStore>) -> Self {
+        Self { store }
+    }
+
+    /// # Errors
+    /// The store refuses the key or cannot read its notes.
+    pub async fn list(&self, project_id: String) -> Result<Vec<DiffNoteRecord>, StateError> {
+        self.store.list_diff_notes(project_id).await
+    }
+
+    /// # Errors
+    /// A note violates the store's constraints or the write fails.
+    pub async fn save(&self, note: SaveDiffNote) -> Result<DiffNoteRecord, StateError> {
+        let created_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |age| i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
+        self.store
+            .upsert_diff_note(DiffNoteRecord {
+                id: note
+                    .id
+                    .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>())),
+                project_id: note.project_id,
+                path: note.path,
+                side: note.side,
+                start_line: note.start_line,
+                end_line: note.end_line,
+                quoted: note.quoted,
+                body: note.body,
+                created_ms,
+            })
+            .await
+    }
+
+    /// # Errors
+    /// The store refuses a key or the delete fails.
+    pub async fn delete(&self, project_id: String, id: String) -> Result<bool, StateError> {
+        self.store.delete_diff_note(project_id, id).await
+    }
+
+    /// # Errors
+    /// The store refuses the key or the delete fails.
+    pub async fn clear(&self, project_id: String) -> Result<usize, StateError> {
+        self.store.clear_diff_notes(project_id).await
+    }
+
+    /// # Errors
+    /// The store refuses the key or cannot read its notes.
+    pub async fn format_for_agent(&self, project_id: String) -> Result<Option<String>, StateError> {
+        let notes = self.list(project_id).await?;
+        Ok(format_notes_for_agent(&notes))
+    }
+}

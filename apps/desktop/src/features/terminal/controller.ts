@@ -525,12 +525,14 @@ export class TerminalController {
         readonly kind: "paste";
         readonly request: PasteRequest;
         readonly data: string;
+        readonly explicitPaste?: boolean;
         readonly delivery?: GuardDelivery;
         readonly broadcast?: () => void;
       }
     | {
         readonly kind: "input";
         readonly data: string;
+        readonly explicitPaste?: boolean;
         readonly delivery?: GuardDelivery;
         readonly broadcast?: () => void;
       }
@@ -921,7 +923,7 @@ export class TerminalController {
             isMultiLinePaste(data)));
       if (broadcast && !holdBroadcast) this.#onInput?.(data);
       if (data === "\u0003") this.interrupt();
-      else this.type(data, { paste: true, broadcast: holdBroadcast });
+      else this.#typeInput(data, { checkPaste: true, broadcast: holdBroadcast });
     });
     this.terminal.onBinary((data) => {
       if (!this.#inputLocked()) {
@@ -1843,9 +1845,9 @@ export class TerminalController {
    */
   typeShared(data: string): void {
     const pasted = pastedText(data);
-    this.type(
+    this.#typeInput(
       pasted === undefined ? data : asPaste(pasted, this.terminal.modes.bracketedPasteMode),
-      { paste: true },
+      { checkPaste: true },
     );
   }
 
@@ -1948,10 +1950,31 @@ export class TerminalController {
    * gated by `terminal.paste`. When `broadcast` is set, pastes are held from
    * broadcast peers until this pane confirms and delivers them.
    */
-  type(data: string, options?: { paste?: boolean; broadcast?: boolean }): void {
+  type(
+    data: string,
+    options?: { paste?: boolean; pasteConfirmed?: boolean; broadcast?: boolean },
+  ): void {
+    const explicitPaste = options?.paste === true;
+    this.#typeInput(data, {
+      checkPaste: explicitPaste,
+      explicitPaste,
+      ...(options?.pasteConfirmed ? { pasteConfirmed: true } : {}),
+      ...(options?.broadcast ? { broadcast: true } : {}),
+    });
+  }
+
+  #typeInput(
+    data: string,
+    options?: {
+      checkPaste?: boolean;
+      explicitPaste?: boolean;
+      pasteConfirmed?: boolean;
+      broadcast?: boolean;
+    },
+  ): void {
     if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !data)) return;
     if (this.#accepting && !this.#automatic) {
-      this.#accepting.follow.push(() => this.type(data, options));
+      this.#accepting.follow.push(() => this.#typeInput(data, options));
       return;
     }
     const delivery = this.#claimDelivery();
@@ -1961,19 +1984,23 @@ export class TerminalController {
       this.#noteTyping(data);
       this.#checkFill();
     }
-    const fromPaste = options?.paste === true;
+    const fromPaste = options?.checkPaste === true;
+    const explicitPaste = options?.explicitPaste === true;
+    const pasteConfirmed = options?.pasteConfirmed === true;
+    const guardOptions = explicitPaste ? { paste: true } : undefined;
     const broadcast = options?.broadcast === true ? () => this.#onInput?.(data) : undefined;
     if (this.#pasteQueue.length > 0) {
       if (
         fromPaste &&
-        (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
+        ((!pasteConfirmed && this.#config.paste === "ask") || this.#guardSource?.prod()) &&
         isMultiLinePaste(data)
       ) {
-        this.#enqueuePaste(data, broadcast, delivery);
+        this.#enqueuePaste(data, broadcast, delivery, explicitPaste);
       } else {
         this.#pasteQueue.push({
           kind: "input",
           data,
+          ...(explicitPaste ? { explicitPaste: true } : {}),
           ...(delivery ? { delivery } : {}),
           ...(broadcast ? { broadcast } : {}),
         });
@@ -1984,22 +2011,23 @@ export class TerminalController {
       const defer =
         broadcast !== undefined &&
         (this.#guard.pending ||
+          explicitPaste ||
           (fromPaste && (isMultiLinePaste(data) || pastedText(data) !== undefined)));
       if (defer) {
-        this.#guard.input(data, broadcast, delivery);
+        this.#guard.input(data, broadcast, delivery, guardOptions);
       } else {
         broadcast?.();
-        this.#guard.input(data, undefined, delivery);
+        this.#guard.input(data, undefined, delivery, guardOptions);
       }
     } else if (
       fromPaste &&
-      (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
+      ((!pasteConfirmed && this.#config.paste === "ask") || this.#guardSource?.prod()) &&
       isMultiLinePaste(data)
     ) {
-      this.#enqueuePaste(data, broadcast, delivery);
+      this.#enqueuePaste(data, broadcast, delivery, explicitPaste);
     } else if (this.#guard) {
       broadcast?.();
-      this.#guard.input(data, undefined, delivery);
+      this.#guard.input(data, undefined, delivery, guardOptions);
     } else {
       broadcast?.();
       this.#deliver(data, delivery);
@@ -2016,7 +2044,12 @@ export class TerminalController {
     this.#input.push({ kind: "text", data });
   }
 
-  #enqueuePaste(data: string, broadcast?: () => void, delivery?: GuardDelivery): void {
+  #enqueuePaste(
+    data: string,
+    broadcast?: () => void,
+    delivery?: GuardDelivery,
+    explicitPaste?: boolean,
+  ): void {
     const request: PasteRequest = {
       text: pasteBody(data),
       lines: pasteLineCount(data),
@@ -2025,6 +2058,7 @@ export class TerminalController {
       kind: "paste",
       request,
       data,
+      ...(explicitPaste ? { explicitPaste: true } : {}),
       ...(delivery ? { delivery } : {}),
       ...(broadcast ? { broadcast } : {}),
     });
@@ -2053,25 +2087,36 @@ export class TerminalController {
     const pending = this.#pasteQueue.shift();
     if (!pending || pending.kind !== "paste") return;
     if (paste && !this.#disposed && !this.#inputLocked()) {
-      this.#flushHeldInput(pending.data, pending.broadcast, pending.delivery);
+      this.#flushHeldInput(
+        pending.data,
+        pending.broadcast,
+        pending.delivery,
+        pending.explicitPaste,
+      );
     } else pending.delivery?.drop();
     while (this.#pasteQueue[0]?.kind === "input") {
       const next = this.#pasteQueue.shift();
       if (paste && next && !this.#disposed && !this.#inputLocked()) {
-        this.#flushHeldInput(next.data, next.broadcast, next.delivery);
+        this.#flushHeldInput(next.data, next.broadcast, next.delivery, next.explicitPaste);
       } else next?.delivery?.drop();
     }
     this.#notify();
     if (this.#pasteQueue.length === 0) this.focus();
   }
 
-  #flushHeldInput(data: string, broadcast?: () => void, delivery?: GuardDelivery): void {
+  #flushHeldInput(
+    data: string,
+    broadcast?: () => void,
+    delivery?: GuardDelivery,
+    explicitPaste?: boolean,
+  ): void {
+    const guardOptions = explicitPaste ? { paste: true } : undefined;
     if (this.#guard && this.#guardSource?.active()) {
-      this.#guard.input(data, broadcast, delivery);
+      this.#guard.input(data, broadcast, delivery, guardOptions);
     } else {
       broadcast?.();
       if (this.#guard) {
-        this.#guard.input(data, undefined, delivery);
+        this.#guard.input(data, undefined, delivery, guardOptions);
       } else {
         this.#deliver(data, delivery);
       }
@@ -2973,6 +3018,8 @@ export class TerminalController {
             label: this.#spec.label,
             hostId: this.#spec.hostId,
             hostLabel: this.#spec.hostLabel,
+            ...(this.#spec.project === undefined ? {} : { project: this.#spec.project }),
+            ...(this.#spec.folder === undefined ? {} : { folder: this.#spec.folder }),
             key: opened.agentKey,
           });
         }
@@ -3125,6 +3172,11 @@ export class TerminalController {
     return { ...spec, takeRequest: once(request) };
   }
 
+  /** Whether this pane took a plain-agent launch request of its own. */
+  get hasPlainAgentRequest(): boolean {
+    return this.#agentRequest !== undefined;
+  }
+
   /**
    * Starts a new agent from the same request after the connection to the
    * last one was lost. The person asks for it: the earlier process may
@@ -3147,6 +3199,8 @@ export class TerminalController {
       label: this.#spec.label,
       hostId: this.#spec.hostId,
       hostLabel: this.#spec.hostLabel,
+      ...(this.#spec.project === undefined ? {} : { project: this.#spec.project }),
+      ...(this.#spec.folder === undefined ? {} : { folder: this.#spec.folder }),
       takeRequest: once(request),
     });
     this.#reopen();

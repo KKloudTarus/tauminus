@@ -49,6 +49,8 @@ macro_rules! state_store_contract_tests {
             session_rows_have_their_own_size_limit,
             install_runs_round_trip_and_keep_open_rows,
             recents_move_to_front_and_keep_the_newest,
+            diff_notes_keep_project_scope_and_allow_updates_at_capacity,
+            diff_notes_measure_utf8_bytes_and_refuse_invalid_anchors,
             a_fresh_store_has_no_notice,
             writes_over_a_bound_are_refused,
             the_other_tables_refuse_rows_over_their_bounds,
@@ -67,6 +69,82 @@ macro_rules! state_store_contract_tests {
             }
         )*
     };
+}
+
+fn note(project: &str, index: usize) -> super::DiffNoteRecord {
+    super::DiffNoteRecord {
+        id: index.to_string(),
+        project_id: project.into(),
+        path: "src/lib.rs".into(),
+        side: super::DiffNoteSideRecord::New,
+        start_line: 7,
+        end_line: 7,
+        quoted: String::new(),
+        body: "Keep the public interface".into(),
+        created_ms: 10,
+    }
+}
+
+pub async fn diff_notes_keep_project_scope_and_allow_updates_at_capacity(
+    store: Arc<dyn StateStore>,
+) {
+    use super::MAX_DIFF_NOTES_PER_PROJECT as MAX;
+    for index in 0..MAX {
+        store.upsert_diff_note(note("one", index)).await.unwrap();
+    }
+    assert!(matches!(
+        store.upsert_diff_note(note("one", MAX)).await,
+        Err(StateError::Limit { max: MAX, .. })
+    ));
+    let mut updated = note("one", 0);
+    updated.body = "Updated body".into();
+    updated.created_ms = 90;
+    let saved = store.upsert_diff_note(updated).await.unwrap();
+    assert_eq!(saved.body, "Updated body");
+    assert_eq!(saved.created_ms, 10);
+    let other = note("two", 0);
+    store.upsert_diff_note(other.clone()).await.unwrap();
+    assert!(
+        store
+            .delete_diff_note("one".into(), "0".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .delete_diff_note("one".into(), "0".into())
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.clear_diff_notes("one".into()).await.unwrap(), MAX - 1);
+    assert!(
+        store
+            .list_diff_notes("one".into())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.list_diff_notes("two".into()).await.unwrap(), [other]);
+}
+
+pub async fn diff_notes_measure_utf8_bytes_and_refuse_invalid_anchors(store: Arc<dyn StateStore>) {
+    use super::MAX_DIFF_NOTE_BYTES as MAX;
+    let mut row = note("one", 0);
+    row.path = "ab".into();
+    row.body = "é".repeat((MAX - 2) / 2);
+    store.upsert_diff_note(row.clone()).await.unwrap();
+    row.body.push('é');
+    assert!(matches!(
+        store.upsert_diff_note(row).await,
+        Err(StateError::Limit { max: MAX, .. })
+    ));
+    let mut row = note("one", 1);
+    row.end_line = 6;
+    assert!(matches!(
+        store.upsert_diff_note(row).await,
+        Err(StateError::Invalid { .. })
+    ));
+    assert_eq!(store.list_diff_notes("one".into()).await.unwrap().len(), 1);
 }
 
 fn workspace(id: &str, position: u32) -> WorkspaceRecord {
@@ -1083,6 +1161,20 @@ pub async fn oversized_lookup_keys_are_refused(store: Arc<dyn StateStore>) {
     limit(store.inventory(long()).await.map(drop));
     limit(store.delete_inventory(long()).await.map(drop));
     limit(store.recents(long()).await.map(drop));
+    limit(store.list_diff_notes(long()).await.map(drop));
+    limit(
+        store
+            .delete_diff_note(long(), "note".into())
+            .await
+            .map(drop),
+    );
+    limit(
+        store
+            .delete_diff_note("project".into(), long())
+            .await
+            .map(drop),
+    );
+    limit(store.clear_diff_notes(long()).await.map(drop));
     let longest = "k".repeat(super::MAX_ID_BYTES);
     assert_eq!(store.setting(longest.clone()).await.unwrap(), None);
     assert!(!store.delete_setting(longest).await.unwrap());

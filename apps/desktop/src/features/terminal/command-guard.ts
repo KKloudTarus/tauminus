@@ -247,7 +247,13 @@ export class CommandGuard {
   }
 
   /** Input from the terminal: keystrokes, pastes, and terminal replies. */
-  input(data: string, onSent?: () => void, delivery?: GuardDelivery): void {
+  input(
+    data: string,
+    onSent?: () => void,
+    delivery?: GuardDelivery,
+    options?: { paste?: boolean },
+  ): void {
+    const forcePaste = options?.paste === true;
     if (this.#disposed) {
       delivery?.drop();
       return;
@@ -283,7 +289,7 @@ export class CommandGuard {
     };
     this.#queued += 1;
     this.#tail = this.#tail
-      .then(() => (epoch === this.#epoch ? this.#handle(data, send) : undefined))
+      .then(() => (epoch === this.#epoch ? this.#handle(data, send, forcePaste) : undefined))
       .catch((error: unknown) => console.error("prod guard failed:", errorKind(error)))
       .finally(() => {
         this.#queued -= 1;
@@ -341,7 +347,7 @@ export class CommandGuard {
     this.#forget();
   }
 
-  async #handle(data: string, send: GuardSend): Promise<void> {
+  async #handle(data: string, send: GuardSend, forcePaste = false): Promise<void> {
     if (this.#disposed) return;
     if (!this.#source.active()) {
       await send(data, () => this.#forget());
@@ -351,10 +357,10 @@ export class CommandGuard {
       (data === EDIT_KEY && this.#lastKey === EDIT_PREFIX) ||
       (data === VI_EDIT && this.#lastKey === "\u001b") ||
       data === `\u001b${VI_EDIT}`;
-    if (SUBMIT.has(data) || edits || data === COMMENT_AND_RUN) {
+    if (!forcePaste && (SUBMIT.has(data) || edits || data === COMMENT_AND_RUN)) {
       const always = edits ? [EDIT] : data === COMMENT_AND_RUN ? [COMMENTED] : [];
       await this.#submit(data, always, send);
-    } else if (pasted(unbracketed(data))) {
+    } else if (forcePaste || pasted(unbracketed(data))) {
       await this.#paste(data, send);
     } else {
       if (data === INTERRUPT) await send(data, () => this.#forget());

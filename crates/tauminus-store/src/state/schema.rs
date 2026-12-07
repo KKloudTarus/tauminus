@@ -7,8 +7,9 @@ use rusqlite::{Connection, TransactionBehavior};
 
 /// One entry per schema version. `user_version` holds how many have run.
 /// Migrations only append: an entry is never edited once shipped.
-pub(super) const MIGRATIONS: &[&str] =
-    &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+pub(super) const MIGRATIONS: &[&str] = &[
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+];
 
 const V1: &str = "
 CREATE TABLE workspaces (
@@ -202,6 +203,23 @@ ALTER TABLE install_runs ADD COLUMN elevate TEXT NOT NULL DEFAULT '';
 const V14: &str = "
 ALTER TABLE install_runs DROP COLUMN elevate;
 ALTER TABLE install_runs ADD COLUMN recovery TEXT NOT NULL DEFAULT '';
+";
+
+const V15: &str = "
+CREATE TABLE diff_notes (
+    project_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    side INTEGER NOT NULL CHECK (side IN (0, 1)),
+    start_line INTEGER NOT NULL CHECK (start_line >= 1),
+    end_line INTEGER NOT NULL CHECK (end_line >= start_line),
+    quoted TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id, id)
+) WITHOUT ROWID;
+CREATE INDEX diff_notes_by_project
+    ON diff_notes (project_id, path, start_line, end_line, side, created_ms, id);
 ";
 
 /// The largest file the store lets SQLite grow to. The bounds of ADR 0042 and

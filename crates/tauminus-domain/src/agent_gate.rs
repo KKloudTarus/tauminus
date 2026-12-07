@@ -116,5 +116,16 @@ pub const fn check(state: &AgentState) -> Result<(), Refusal> {
     }
 }
 
+/// Checks an explicit user send into an identified agent.
+///
+/// # Errors
+/// The first applicable refusal in the same order as the automatic gate.
+pub const fn check_user_send(state: &AgentState) -> Result<(), Refusal> {
+    match check(state) {
+        Err(Refusal::Advisory) => Ok(()),
+        verdict => verdict,
+    }
+}
+
 #[cfg(test)]
 mod tests;

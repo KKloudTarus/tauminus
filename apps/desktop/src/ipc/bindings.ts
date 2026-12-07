@@ -373,6 +373,10 @@ export const commands = {
 	key: AgentKeyView,
 	stamp: string,
 } | null, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed, guards })),
+	/**  Checks a live agent before a user-requested send. */
+	agentGateUserSend: (session: SessionHandle) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session })),
+	/**  Writes an explicit send only while the target and pane guards still hold. */
+	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards })),
 	/**
 	 *  The pane of `session` left or joined a broadcast, or its sign-in state
 	 *  changed: an automatic write the view decided before `epoch` is refused
@@ -947,6 +951,11 @@ export const commands = {
 	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
 	gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec, withCounts: boolean | null) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("git_status", { projectId, trigger, withCounts })),
 	gitDiff: (projectId: string, path: string, scope: "head" | "tabHead" | "staged" | "unstaged" | null) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
+	gitDiffNotesList: (projectId: string) => typedError<DiffNoteView[], CommandError>(__TAURI_INVOKE("git_diff_notes_list", { projectId })),
+	gitDiffNotesSave: (note: SaveDiffNoteSpec) => typedError<DiffNoteView, CommandError>(__TAURI_INVOKE("git_diff_notes_save", { note })),
+	gitDiffNotesDelete: (projectId: string, id: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("git_diff_notes_delete", { projectId, id })),
+	gitDiffNotesClear: (projectId: string) => typedError<number, CommandError>(__TAURI_INVOKE("git_diff_notes_clear", { projectId })),
+	gitDiffNotesFormat: (projectId: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("git_diff_notes_format", { projectId })),
 	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
 	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
 	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
@@ -1296,6 +1305,20 @@ export type CrumbView = {
 export type DependencyActionView = "install" | "update";
 
 export type DependencyStatusView = "notInstalled" | "upToDate" | "updateAvailable" | "unsupported" | "unknown" | "checkFailed";
+
+export type DiffNoteSideSpec = "old" | "new";
+
+export type DiffNoteView = {
+	id: string,
+	projectId: string,
+	path: string,
+	side: DiffNoteSideSpec,
+	startLine: number,
+	endLine: number,
+	quoted: string,
+	body: string,
+	createdMs: number,
+};
 
 /**  Which way an offer's files go. */
 export type Direction = 
@@ -2953,6 +2976,17 @@ export type S3Input = {
 	prefix?: string,
 	keyId: string,
 	secret: string,
+};
+
+export type SaveDiffNoteSpec = {
+	id: string | null,
+	projectId: string,
+	path: string,
+	side: DiffNoteSideSpec,
+	startLine: number,
+	endLine: number,
+	quoted: string,
+	body: string,
 };
 
 export type SavedTabSpec = {

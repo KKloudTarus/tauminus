@@ -243,6 +243,94 @@ fn agent_input_gate_refuses_a_vanished_stream_over_ipc() {
 }
 
 #[test]
+fn agent_user_send_commands_use_the_managed_input_gate() {
+    let (app, _dir) = app("agent-user-send");
+    assert_eq!(
+        call(&app, "agent_gate_user_send", json!({"session": 999_999})),
+        Ok(
+            json!({"kind":"skipped", "reason":"the terminal session is no longer open","confirmation":null,"busy":false})
+        )
+    );
+    let error = call(
+        &app,
+        "agent_write_user_send",
+        json!({"session": 999_999, "data": "note", "guards": []}),
+    )
+    .unwrap_err();
+    assert_eq!(error["code"], "not_found");
+}
+
+#[test]
+fn git_diff_notes_commands_save_format_and_remove_project_notes() {
+    let (app, _dir) = app("git-diff-notes");
+    let project = tauminus_domain::ProjectId::parse("project-1").unwrap();
+    let scope = json!({"projectId": project.as_str()});
+    assert_eq!(
+        call(&app, "git_diff_notes_list", scope.clone()),
+        Ok(json!([]))
+    );
+    let note = json!({
+        "id": null, "projectId": project.as_str(), "path": "src/lib.rs", "side": "old",
+        "startLine": 8, "endLine": 9, "quoted": "one\r\ntwo", "body": "Review these lines\n"
+    });
+    let saved = call(&app, "git_diff_notes_save", json!({"note": note})).unwrap();
+    assert!(saved["createdMs"].is_number());
+    assert_eq!(saved["side"], "old");
+    assert_eq!(
+        call(&app, "git_diff_notes_list", scope.clone()),
+        Ok(json!([saved]))
+    );
+    assert_eq!(
+        call(&app, "git_diff_notes_format", scope.clone()),
+        Ok(json!(
+            "src/lib.rs:L8-L9 (old)\n> one\n> two\nReview these lines"
+        ))
+    );
+    assert_eq!(
+        call(
+            &app,
+            "git_diff_notes_delete",
+            json!({"projectId": project.as_str(), "id": saved["id"]})
+        ),
+        Ok(json!(true))
+    );
+    assert_eq!(
+        call(&app, "git_diff_notes_format", scope.clone()),
+        Ok(json!(null))
+    );
+    call(&app, "git_diff_notes_save", json!({"note": note})).unwrap();
+    assert_eq!(call(&app, "git_diff_notes_clear", scope), Ok(json!(1)));
+}
+
+#[test]
+fn git_diff_notes_commands_report_limits_and_reject_invalid_project_ids() {
+    let (app, _dir) = app("git-diff-notes-errors");
+    let mut note = json!({
+        "id": null, "projectId": "project-1", "path": "src/lib.rs", "side": "new",
+        "startLine": 1, "endLine": 1, "quoted": "", "body": "x".repeat(4097)
+    });
+    let error = call(&app, "git_diff_notes_save", json!({"note": note})).unwrap_err();
+    assert_eq!(error["code"], "limit_reached");
+
+    let invalid = "bad/project";
+    note["body"] = json!("Review this");
+    note["projectId"] = json!(invalid);
+    for (command, payload) in [
+        ("git_diff_notes_list", json!({"projectId": invalid})),
+        ("git_diff_notes_save", json!({"note": note})),
+        (
+            "git_diff_notes_delete",
+            json!({"projectId": invalid, "id": "note"}),
+        ),
+        ("git_diff_notes_clear", json!({"projectId": invalid})),
+        ("git_diff_notes_format", json!({"projectId": invalid})),
+    ] {
+        let error = call(&app, command, payload).unwrap_err();
+        assert_eq!(error["code"], "invalid_argument", "{command}: {error}");
+    }
+}
+
+#[test]
 fn agent_input_guards_cross_ipc_and_a_bad_output_count_is_refused() {
     let (app, _dir) = app("agent-input-guards");
     assert_eq!(
