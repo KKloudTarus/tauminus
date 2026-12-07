@@ -70,7 +70,8 @@ pub(super) struct FsState {
     /// The seconds since the epoch each path was last changed; `NOW` when absent.
     pub(super) mtimes: BTreeMap<String, u64>,
     /// The attributes a look at a path leaves out, as a server may: `mtime`,
-    /// `size`, `mode` or `uid`.
+    /// `size`, `mode` or `uid`; `perms` leaves out the permissions, so the
+    /// type is unknown and the mode absent, as the SFTP adapter maps it.
     pub(super) unreported: BTreeSet<(String, &'static str)>,
     /// The commands that ran: the path of each `<path> version`.
     pub(super) log: Option<Arc<Mutex<Vec<String>>>>,
@@ -349,6 +350,10 @@ impl FakeFs {
         }
         if left_out("uid") {
             stat.entry.uid = None;
+        }
+        if left_out("perms") {
+            stat.entry.kind = EntryKind::Unknown;
+            stat.entry.mode = None;
         }
         stat
     }
@@ -736,6 +741,7 @@ pub(super) struct Server {
     pub(super) hosts: Arc<Hosts>,
     pub(super) commands: Arc<Commands>,
     pub(super) binding: String,
+    pub(super) endpoint: String,
 }
 
 /// The host's open connection: the server it reaches now. A host whose saved
@@ -765,6 +771,10 @@ struct Link(Arc<Server>);
 impl InstallLink for Link {
     fn binding(&self) -> &str {
         &self.0.binding
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.0.endpoint
     }
 
     fn family(&self) -> OsFamily {
@@ -832,6 +842,7 @@ pub(super) fn server(fs: &FakeFs, binding: &str) -> Server {
             ran: Mutex::default(),
         }),
         binding: binding.to_owned(),
+        endpoint: format!("dev@{binding}.example:22"),
     }
 }
 

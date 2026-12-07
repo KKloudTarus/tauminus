@@ -1001,9 +1001,19 @@ another way, the code's way is recorded here.
   everything over the one lease it took (`InstallLink`): the folders, the
   file, its `version` run and the second look. It never resolves the host
   again and never asks the locator, so a host retargeted meanwhile is not
-  asked and no verdict mixes two servers.
+  asked and no verdict mixes two servers. Before it returns, it reads the
+  host's saved login once more: when that is no longer the lease's login, the
+  verdict is `unchecked`, with no offer and no `rm` step, since advice about
+  one server followed on another could remove a working helper. The status
+  names the login it read (its binding and `user@host:port`), and the `rm`
+  step names that `user@host:port`. Host tools drops a status whose
+  `user@host:port` is not the host's current one, and mounts the section
+  again when the host's target changes, which clears what it showed.
 - Every negative verdict rests on facts the server reported. `unsafe-folder`
-  needs a reported kind, owner or mode that rules the folder out. An
+  needs a reported kind, owner or mode that rules the folder out. The SFTP
+  adapter keeps each attribute the server left out as absent: no
+  permissions give the kind `Unknown`, apart from `Other`, and no mode; no
+  owner, group, size or modification time give `None`. An
   attribute left out of an otherwise fitting folder or file, a look that
   failed, a run that did not finish or had no exit status, and a `uname` that
   named no system and machine give `unchecked`, with Check again. An install

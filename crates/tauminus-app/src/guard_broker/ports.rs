@@ -260,6 +260,9 @@ pub trait InstallLink: Send + Sync {
     /// The login binding the connection was authorized for
     /// (`preflight::login_binding`).
     fn binding(&self) -> &str;
+    /// `user@host:port` of the login the connection was made for, to name
+    /// where a manual step applies. No secret is in it.
+    fn endpoint(&self) -> &str;
     /// The family of the system at the other end.
     fn family(&self) -> OsFamily;
     /// Runs a command that reads the host over this connection.

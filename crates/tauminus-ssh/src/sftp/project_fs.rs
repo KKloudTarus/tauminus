@@ -259,11 +259,7 @@ impl SftpProjectFs {
         let mut pending = entries
             .iter()
             .enumerate()
-            .filter(|(_, listed)| {
-                listed.kind == EntryKind::Other
-                    && listed.mode.is_none()
-                    && !listed.name.contains('/')
-            })
+            .filter(|(_, listed)| listed.kind == EntryKind::Unknown && !listed.name.contains('/'))
             .map(|(index, _)| index)
             .collect::<Vec<_>>()
             .into_iter();

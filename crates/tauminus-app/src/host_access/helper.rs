@@ -277,6 +277,10 @@ enum Fit<T> {
 /// and the size must be reported to say more. The modification time is kept
 /// when the server reports it, and is not needed to run `version`. O(1).
 fn trusted(meta: &RemoteMetadata, uid: u32) -> Fit<Found> {
+    // A type the server left out rules nothing out.
+    if matches!(meta.kind, EntryKind::Unknown | EntryKind::NoAccess) {
+        return Fit::Unreported;
+    }
     if meta.kind != EntryKind::File {
         return Fit::RuledOut;
     }
@@ -302,6 +306,10 @@ fn trusted(meta: &RemoteMetadata, uid: u32) -> Fit<Found> {
 /// account, with no group or other write bit. Another party that could write
 /// into it could replace what is below it. O(1).
 fn trusted_dir(meta: &RemoteMetadata, uid: u32) -> Fit<()> {
+    // A type the server left out rules nothing out.
+    if matches!(meta.kind, EntryKind::Unknown | EntryKind::NoAccess) {
+        return Fit::Unreported;
+    }
     if meta.kind != EntryKind::Dir {
         return Fit::RuledOut;
     }

@@ -322,10 +322,18 @@ async fn an_intact_helper_with_no_modification_time_is_verified_by_its_run_and_n
 async fn an_attribute_left_out_is_inconclusive_and_never_none() {
     use crate::ports::Located;
     type Change = Box<dyn Fn(&mut RemoteMetadata)>;
-    let file: [(&str, Change); 3] = [
+    // "no type" is the SFTP adapter's shape for permissions left out.
+    let file: [(&str, Change); 4] = [
         ("no owner", Box::new(|m| m.owner = None)),
         ("no mode", Box::new(|m| m.mode = None)),
         ("no size", Box::new(|m| m.len = None)),
+        (
+            "no type",
+            Box::new(|m| {
+                m.kind = EntryKind::Unknown;
+                m.mode = None;
+            }),
+        ),
     ];
     for (name, change) in file {
         let hosts = helper_hosts("web").await;
@@ -346,9 +354,16 @@ async fn an_attribute_left_out_is_inconclusive_and_never_none() {
             "{name}"
         );
     }
-    let folder: [(&str, Change); 2] = [
+    let folder: [(&str, Change); 3] = [
         ("no owner", Box::new(|m| m.owner = None)),
         ("no mode", Box::new(|m| m.mode = None)),
+        (
+            "no type",
+            Box::new(|m| {
+                m.kind = EntryKind::Unknown;
+                m.mode = None;
+            }),
+        ),
     ];
     for (name, change) in folder {
         let hosts = helper_hosts("web").await;

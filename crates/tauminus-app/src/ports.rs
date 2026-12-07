@@ -1834,6 +1834,11 @@ pub enum EntryKind {
     /// The entry exists in a listing but its metadata could not be read due
     /// to missing permissions (ADR 0041, spec 11-R2).
     NoAccess,
+    /// The server left the type out: its attributes carry no permissions.
+    /// Kept apart from [`Self::Other`], which is a type the server reported,
+    /// so a check never reads a missing type as "not a directory" or "not a
+    /// file".
+    Unknown,
 }
 
 /// One entry of a directory, as the host describes it.
@@ -1843,6 +1848,8 @@ pub struct RemoteEntry {
     /// before it names anything on this machine, and sanitize before display.
     pub name: String,
     pub kind: EntryKind,
+    /// The size to list, 0 when the server left it out. A check reads
+    /// [`FsStat::known_size`], which keeps the absence.
     pub size: u64,
     /// Seconds since the epoch.
     pub modified: Option<u64>,

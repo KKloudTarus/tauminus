@@ -1606,4 +1606,38 @@ describe("Host tools guard helper", () => {
     await expect.element(page.getByText("d.lan").first()).toBeInTheDocument();
     expect(part.elements()).toHaveLength(0);
   });
+
+  it("clears the manual step shown for a host when its target changes", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "prod-web", address: "a.lan", tags: ["prod"] });
+    const guard = new FakeGuard();
+    const app = new AppShell({
+      sessions: fakeSessions,
+      hosts: client,
+      vault: fakeVault(),
+      guard: () => Promise.resolve(guard),
+      userAgent: "test",
+      storage: undefined,
+      root: document.documentElement,
+      clipboard: undefined,
+    });
+    shells.push(app);
+    await app.hosts.load();
+    const shown = app.hosts.getSnapshot().view.hosts[0]!;
+    guard.setHost(shown.id, { checkFailed: true, endpoint: "me@a.lan:22" });
+    await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);
+    const part = page.getByRole("region", { name: "Guard helper" });
+    const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual).toMatchTextContent("me@a.lan:22");
+    // Sync points the host at B, whose helper works; its status is slow.
+    const release = guard.holdStatus();
+    guard.setHost(shown.id, { checkFailed: false, installed: true, endpoint: "me@b.lan:22" });
+    await app.hosts.saveHost({ id: shown.id, label: "prod-web", address: "b.lan", tags: ["prod"] });
+    // The advice about A is gone before anything is read from B.
+    await expect.element(part).toMatchTextContent("Reading the host...");
+    expect(manual.elements()).toHaveLength(0);
+    release();
+    await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
+    expect(manual.elements()).toHaveLength(0);
+  });
 });

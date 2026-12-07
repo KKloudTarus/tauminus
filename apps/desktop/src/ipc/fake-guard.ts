@@ -61,6 +61,8 @@ export const PUBLISH_UNSUPPORTED_REASON =
   "Agents are unavailable on this guarded host: its SFTP server does not support hardlink@openssh.com, which puts the helper in place without replacing a file. OpenSSH 5.7 and later support it.";
 /** The helper's path on every fake host. */
 export const HELPER_PATH = `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
+/** The login a manual step names when the host sets no endpoint. */
+export const ENDPOINT = "dev@web.lan:22";
 /** What a host whose files could not be read says: nothing is known. */
 export const UNCHECKED_REASON =
   "The guard helper on this host could not be checked. Tauminus tries again.";
@@ -98,6 +100,11 @@ interface HostState {
   hardlink: boolean;
   /** The host's files cannot be read now. */
   unchecked: boolean;
+  /**
+   * `user@host:port` of the login a status reads the host under, `null` for a
+   * status that names no login.
+   */
+  endpoint: string | null;
   /** An older version is on the host. */
   older: string | null;
   installed: boolean;
@@ -117,6 +124,7 @@ export class FakeGuard implements GuardClient {
   readonly #listeners = new Set<(event: GuardApprovalEventView) => void>();
   #runs = 0;
   #corrupt = false;
+  #held: Promise<void> | undefined;
   /** The consent of every install, in order. */
   readonly consents: FakeConsent[] = [];
   /** The helper files written on hosts: the host id of each, in order. */
@@ -147,6 +155,7 @@ export class FakeGuard implements GuardClient {
         checkFailed: false,
         hardlink: true,
         unchecked: false,
+        endpoint: null,
         older: null,
         installed: false,
         confirmName: null,
@@ -182,10 +191,26 @@ export class FakeGuard implements GuardClient {
         | "hardlink"
         | "unchecked"
         | "installed"
+        | "endpoint"
       >
     >,
   ): void {
     Object.assign(this.#host(hostId), patch);
+  }
+
+  /**
+   * Holds every status read until the returned function is called, as a slow
+   * host does.
+   */
+  holdStatus(): () => void {
+    let resolve: (() => void) | undefined;
+    this.#held = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return () => {
+      this.#held = undefined;
+      resolve?.();
+    };
   }
 
   /** The next upload reads back as another file. */
@@ -321,7 +346,15 @@ export class FakeGuard implements GuardClient {
     };
   }
 
-  helperStatus(hostId: string): Promise<GuardHelperStatusView> {
+  async helperStatus(hostId: string): Promise<GuardHelperStatusView> {
+    await this.#held;
+    const state = this.#host(hostId);
+    const login =
+      state.endpoint === null ? null : { binding: state.endpoint, endpoint: state.endpoint };
+    return { ...(await this.#status(hostId)), login };
+  }
+
+  #status(hostId: string): Promise<Omit<GuardHelperStatusView, "login">> {
     const state = this.#host(hostId);
     const broker = state.live ? ({ state: "live" } as const) : ({ state: "none" } as const);
     if (state.windows) {
@@ -338,7 +371,7 @@ export class FakeGuard implements GuardClient {
         },
       });
     }
-    const without = (code: string, reason: string): Promise<GuardHelperStatusView> =>
+    const without = (code: string, reason: string): Promise<Omit<GuardHelperStatusView, "login">> =>
       Promise.resolve({
         hostId,
         broker,
@@ -381,7 +414,11 @@ export class FakeGuard implements GuardClient {
           reason: CHECK_FAILED_REASON,
           action: null,
           offer: null,
-          remove: { path: HELPER_PATH, command: `rm '${HELPER_PATH}'` },
+          remove: {
+            target: state.endpoint ?? ENDPOINT,
+            path: HELPER_PATH,
+            command: `rm '${HELPER_PATH}'`,
+          },
         },
       });
     }

@@ -5,6 +5,13 @@ use super::*;
 use tauminus_app::guard_broker::{Unavailable, wire::Key};
 use tauminus_app::state::MemoryStateStore;
 
+fn login() -> CheckedLogin {
+    CheckedLogin {
+        binding: "b1".into(),
+        endpoint: "dev@web.example:22".into(),
+    }
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("tauminus-guard-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -14,11 +21,14 @@ fn temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn a_windows_host_says_agents_are_unavailable_and_offers_no_action() {
-    let view = helper_view(HelperStatus::Unavailable {
-        why: Unavailable::WindowsHost,
-        offer: None,
-        remove: None,
-    });
+    let view = helper_view(
+        HelperStatus::Unavailable {
+            why: Unavailable::WindowsHost,
+            offer: None,
+            remove: None,
+        },
+        Some(&login()),
+    );
     let HelperStateView::Unavailable {
         code,
         reason,
@@ -45,11 +55,14 @@ fn a_failed_file_at_the_helper_path_carries_the_manual_step_and_no_action() {
         action,
         offer,
         remove,
-    } = helper_view(HelperStatus::Unavailable {
-        why: Unavailable::CheckFailed,
-        offer: None,
-        remove: Some(path.into()),
-    })
+    } = helper_view(
+        HelperStatus::Unavailable {
+            why: Unavailable::CheckFailed,
+            offer: None,
+            remove: Some(path.into()),
+        },
+        Some(&login()),
+    )
     else {
         panic!("not unavailable");
     };
@@ -59,10 +72,23 @@ fn a_failed_file_at_the_helper_path_carries_the_manual_step_and_no_action() {
     assert_eq!(
         remove,
         Some(RemoveStepView {
+            target: "dev@web.example:22".into(),
             path: path.into(),
             command: format!("rm '{path}'"),
         })
     );
+    // With no login to name, no removal is shown.
+    let HelperStateView::Unavailable { remove, .. } = helper_view(
+        HelperStatus::Unavailable {
+            why: Unavailable::CheckFailed,
+            offer: None,
+            remove: Some(path.into()),
+        },
+        None,
+    ) else {
+        panic!("not unavailable");
+    };
+    assert_eq!(remove, None);
 }
 
 #[test]
@@ -73,13 +99,16 @@ fn a_server_without_hardlink_names_the_extension_and_offers_nothing() {
         action,
         offer,
         remove,
-    } = helper_view(HelperStatus::Unavailable {
-        why: Unavailable::PublishUnsupported {
-            extension: tauminus_app::guard_broker::HARDLINK,
+    } = helper_view(
+        HelperStatus::Unavailable {
+            why: Unavailable::PublishUnsupported {
+                extension: tauminus_app::guard_broker::HARDLINK,
+            },
+            offer: None,
+            remove: None,
         },
-        offer: None,
-        remove: None,
-    })
+        Some(&login()),
+    )
     else {
         panic!("not unavailable");
     };
@@ -144,11 +173,14 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
             offer: got_offer,
             reason,
             remove,
-        } = helper_view(HelperStatus::Unavailable {
-            why,
-            offer: Some(Box::new(offer.clone())),
-            remove: None,
-        })
+        } = helper_view(
+            HelperStatus::Unavailable {
+                why,
+                offer: Some(Box::new(offer.clone())),
+                remove: None,
+            },
+            Some(&login()),
+        )
         else {
             panic!();
         };

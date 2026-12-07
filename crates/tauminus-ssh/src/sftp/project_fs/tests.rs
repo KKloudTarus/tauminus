@@ -3534,3 +3534,36 @@ async fn a_staged_write_runs_the_commands_it_says_it_runs_and_no_other() {
         assert!(again.iter().all(|step| step.action != REMOTE_OS_COMMAND));
     }
 }
+
+/// The guard's stat keeps every absence: no permissions is an unknown type
+/// with no mode, and no size is no known size, never an empty file.
+#[test]
+fn a_stat_keeps_each_attribute_the_server_left_out() {
+    let full = FileAttributes {
+        size: Some(12),
+        uid: Some(1000),
+        user: None,
+        gid: Some(100),
+        group: None,
+        permissions: Some(0o100_700),
+        atime: None,
+        mtime: Some(1_700_000_000),
+    };
+    let stat = SftpProjectFs::fs_stat("/home/dev/a", &full);
+    assert_eq!(stat.entry.name, "a");
+    assert_eq!(stat.entry.kind, EntryKind::File);
+    assert_eq!(stat.known_size, Some(12));
+    let empty = SftpProjectFs::fs_stat("/home/dev/a", &FileAttributes::empty());
+    assert_eq!(empty.entry.kind, EntryKind::Unknown);
+    assert_eq!(
+        (
+            empty.known_size,
+            empty.entry.mode,
+            empty.entry.uid,
+            empty.entry.gid,
+            empty.entry.modified,
+            empty.hard_links,
+        ),
+        (None, None, None, None, None, None)
+    );
+}

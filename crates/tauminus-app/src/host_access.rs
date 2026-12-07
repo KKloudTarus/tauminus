@@ -474,6 +474,10 @@ impl crate::guard_broker::InstallLink for PreflightLease {
         &self.binding
     }
 
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     fn family(&self) -> OsFamily {
         self.family
     }
@@ -1098,7 +1102,7 @@ impl SshHosts {
                     .push(sub_folder(&entry, false, account.as_ref())),
                 EntryKind::Link if links.len() < MAX_LINKS => links.push(entry.name),
                 EntryKind::Link => scan.links_skipped += 1,
-                EntryKind::File | EntryKind::Other | EntryKind::NoAccess => {}
+                EntryKind::File | EntryKind::Other | EntryKind::NoAccess | EntryKind::Unknown => {}
             }
         }
         scan.folders

@@ -751,6 +751,23 @@ pub enum HelperStatus {
     },
 }
 
+/// The login a status was read under: its binding
+/// (`preflight::login_binding`, the one the offer digest holds) and its
+/// `user@host:port`. A view drops a status whose login is not the host's
+/// current one, and names this endpoint in a manual step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedLogin {
+    pub binding: String,
+    pub endpoint: String,
+}
+
+/// A status and the login it was read under, `None` when no lease was taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedStatus {
+    pub login: Option<CheckedLogin>,
+    pub status: HelperStatus,
+}
+
 /// A host's helper: status for any caller, install for a click.
 pub struct HelperInstaller {
     version: String,
@@ -1047,31 +1064,60 @@ impl HelperInstaller {
     /// What the host has. Read-only, so a background caller may ask: it opens
     /// no channel to write, makes no folder and puts no file.
     pub async fn status(&self, host: &HostId) -> HelperStatus {
+        self.checked_status(host).await.status
+    }
+
+    /// [`Self::status`] with the login it was read under. The host's saved
+    /// login is read again last, after every look and run: when it is no
+    /// longer the lease's, the host was retargeted meanwhile and the verdict
+    /// is [`Unavailable::Unchecked`] with no offer and no removal, so advice
+    /// about one server is never shown for another.
+    pub async fn checked_status(&self, host: &HostId) -> CheckedStatus {
         let seen = match self.see(host).await {
             Ok(seen) => seen,
             Err(why) => {
-                return HelperStatus::Unavailable {
-                    why,
-                    offer: None,
-                    remove: None,
+                return CheckedStatus {
+                    login: None,
+                    status: HelperStatus::Unavailable {
+                        why,
+                        offer: None,
+                        remove: None,
+                    },
                 };
             }
         };
-        let (why, cure) = match self.diagnose(&seen).await {
-            Ok(path) => {
-                return HelperStatus::Installed {
-                    path,
-                    version: seen.plan.version.clone(),
+        let status = match self.diagnose(&seen).await {
+            Ok(path) => HelperStatus::Installed {
+                path,
+                version: seen.plan.version.clone(),
+            },
+            Err((why, cure)) => {
+                let (offer, remove) = match cure {
+                    Cure::Install { update } => {
+                        (self.offer(&seen, update).await.map(Box::new), None)
+                    }
+                    Cure::Remove => (None, Some(seen.plan.path.clone())),
+                    Cure::Nothing => (None, None),
                 };
+                HelperStatus::Unavailable { why, offer, remove }
             }
-            Err(found) => found,
         };
-        let (offer, remove) = match cure {
-            Cure::Install { update } => (self.offer(&seen, update).await.map(Box::new), None),
-            Cure::Remove => (None, Some(seen.plan.path.clone())),
-            Cure::Nothing => (None, None),
+        let status = if self.on_target(host, &seen.plan.binding).await {
+            status
+        } else {
+            HelperStatus::Unavailable {
+                why: Unavailable::Unchecked,
+                offer: None,
+                remove: None,
+            }
         };
-        HelperStatus::Unavailable { why, offer, remove }
+        CheckedStatus {
+            login: Some(CheckedLogin {
+                binding: seen.plan.binding.clone(),
+                endpoint: seen.link.endpoint().to_owned(),
+            }),
+            status,
+        }
     }
 
     /// Whether the file at the helper's path is this app's helper, by its
@@ -1837,7 +1883,7 @@ enum Look {
 fn same_file(first: Option<&FsStat>, again: Option<&FsStat>) -> bool {
     fn tells(stat: &FsStat) -> Option<(EntryKind, u32, u32, u64, u64)> {
         Some((
-            stat.entry.kind,
+            reported(stat.entry.kind)?,
             stat.entry.uid?,
             stat.entry.mode?,
             stat.known_size?,
@@ -1873,11 +1919,17 @@ fn fact_of(checks: &[Option<bool>]) -> Fact {
     }
 }
 
+/// The type the server reported, `None` when it left it out or its
+/// attributes could not be read.
+fn reported(kind: EntryKind) -> Option<EntryKind> {
+    (!matches!(kind, EntryKind::Unknown | EntryKind::NoAccess)).then_some(kind)
+}
+
 /// Whether a folder on the way to the helper is safe: a folder, not a link,
 /// of the account, with no group or other write bit. O(1).
 fn folder_fact(stat: &FsStat, account: &str) -> Fact {
     fact_of(&[
-        Some(stat.entry.kind == EntryKind::Dir),
+        reported(stat.entry.kind).map(|kind| kind == EntryKind::Dir),
         stat.entry.uid.map(|uid| uid.to_string() == account),
         stat.entry.mode.map(|mode| mode & 0o022 == 0),
     ])
@@ -1888,7 +1940,7 @@ fn folder_fact(stat: &FsStat, account: &str) -> Fact {
 /// owner and not empty, as the locator requires. O(1).
 fn file_fact(stat: &FsStat, account: &str) -> Fact {
     fact_of(&[
-        Some(stat.entry.kind == EntryKind::File),
+        reported(stat.entry.kind).map(|kind| kind == EntryKind::File),
         stat.entry.uid.map(|uid| uid.to_string() == account),
         stat.entry.mode.map(|mode| mode & 0o022 == 0),
         stat.entry.mode.map(|mode| mode & 0o100 != 0),
@@ -1919,7 +1971,11 @@ impl ExpectedHelper for HelperInstaller {
         Box::pin(async move {
             // The launch gate says what `status` says: one diagnosis.
             let seen = self.see(host).await?;
-            match self.diagnose(&seen).await {
+            let found = self.diagnose(&seen).await;
+            if !self.on_target(host, &seen.plan.binding).await {
+                return Err(Unavailable::Unchecked);
+            }
+            match found {
                 Ok(_) => Ok(expected(seen.target, &seen.bundled)),
                 Err((why, _)) => Err(why),
             }

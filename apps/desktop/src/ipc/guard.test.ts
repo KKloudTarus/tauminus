@@ -116,6 +116,7 @@ describe("tauriGuard", () => {
   it("reads the helper status and installs through the backend, as it answers", async () => {
     const status: GuardHelperStatusView = {
       hostId: "web",
+      login: { binding: "b1", endpoint: "dev@web.lan:22" },
       helper: {
         state: "unavailable",
         code: "not-installed",

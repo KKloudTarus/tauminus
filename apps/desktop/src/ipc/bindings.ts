@@ -1236,6 +1236,16 @@ export type CheckFor =
 /**  A new folder for this project, on its own host. Its own folder passes. */
 { kind: "project"; id: string };
 
+/**
+ *  The login a status was read under. `binding` is opaque: equal bindings
+ *  are the same login. `endpoint` is its `user@host:port`; a view drops a
+ *  status whose endpoint is not the host's current one.
+ */
+export type CheckedLoginView = {
+	binding: string,
+	endpoint: string,
+};
+
 export type ClashView = {
 	record: string,
 	field: string,
@@ -1394,7 +1404,9 @@ export type EndpointSpec = {
 	port: number,
 };
 
-export type EntryKindSpec = "file" | "dir" | "link" | "other" | "noAccess";
+export type EntryKindSpec = "file" | "dir" | "link" | "other" | "noAccess" | 
+/**  The server left the type out. */
+"unknown";
 
 /**  One entry of a folder, here or on the server. */
 export type EntryView = {
@@ -1930,6 +1942,8 @@ export type GuardFinding = {
 
 export type GuardHelperStatusView = {
 	hostId: string,
+	/**  `null` when the host could not be reached: no advice is given then. */
+	login: CheckedLoginView | null,
 	helper: HelperStateView,
 	broker: BrokerStateView,
 };
@@ -2960,10 +2974,12 @@ export type RefusalView = {
 };
 
 /**
- *  The manual step that clears the helper's path: the file, and the command
- *  that removes it, quoted for a POSIX shell.
+ *  The manual step that clears the helper's path: the login it applies to
+ *  as `user@host:port`, the file, and the command that removes it, quoted
+ *  for a POSIX shell.
  */
 export type RemoveStepView = {
+	target: string,
 	path: string,
 	command: string,
 };

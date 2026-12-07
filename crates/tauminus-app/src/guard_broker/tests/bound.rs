@@ -504,35 +504,83 @@ async fn an_intact_helper_with_no_modification_time_is_installed_or_unchecked_ne
     );
 }
 
-/// The review's retarget: status starts on host A, which has a working
-/// helper, and the saved entry is pointed at host B, with a broken one, while
-/// the status looks at the helper's path. Every read and run of that status
-/// stays on A's lease: it says installed, offers no removal, and B is asked
-/// nothing at all.
+/// The review's retarget: status starts on host A and the saved entry is
+/// pointed at host B while the status looks at the helper's path. Every read
+/// and run stays on A's lease, so B is asked nothing. The saved login is read
+/// again before the status returns: it is no longer A's, so the verdict is
+/// unchecked with no removal, whichever of the two has the broken file.
+/// Advice about A's file, followed on B, would remove B's working helper.
 #[tokio::test]
-async fn a_host_retargeted_during_status_is_never_asked_and_its_file_never_removed() {
-    let rig = rig();
-    intact(&rig);
-    let other = super::fake_host::FakeFs::with_home();
-    let mut at = super::fake_host::HOME.to_owned();
-    for part in helper_dir()
-        .trim_start_matches(super::fake_host::HOME)
-        .split('/')
-        .filter(|part| !part.is_empty())
-    {
-        at = format!("{at}/{part}");
-        other.set(
-            &at,
-            Node::Dir {
-                mode: 0o700,
-                uid: UID,
-            },
+async fn a_host_retargeted_during_status_is_never_asked_and_gets_no_advice() {
+    for broken_on_a in [false, true] {
+        let rig = rig();
+        if broken_on_a {
+            damaged(&rig);
+        } else {
+            intact(&rig);
+        }
+        let other = super::fake_host::FakeFs::with_home();
+        let mut at = super::fake_host::HOME.to_owned();
+        for part in helper_dir()
+            .trim_start_matches(super::fake_host::HOME)
+            .split('/')
+            .filter(|part| !part.is_empty())
+        {
+            at = format!("{at}/{part}");
+            other.set(
+                &at,
+                Node::Dir {
+                    mode: 0o700,
+                    uid: UID,
+                },
+            );
+        }
+        let replacement = super::fake_host::server(&other, "login-b");
+        if broken_on_a {
+            other.set(&helper_path(), file(&rig.bytes));
+        } else {
+            other.set(&helper_path(), file(b"broken"));
+        }
+        *replacement.commands.working.lock().unwrap() = Some(rig.bytes.clone());
+        let commands = Arc::clone(&replacement.commands);
+        let links = Arc::clone(&rig.links);
+        let bindings = Arc::clone(&rig.bindings);
+        rig.fs.state().on_lstat = Some((
+            helper_path(),
+            Box::new(move || {
+                *bindings.0.lock().unwrap() = "login-b".to_owned();
+                links.reach(replacement);
+            }),
+        ));
+        let checked = rig.installer.checked_status(&host()).await;
+        assert_eq!(checked.status, unchecked(), "broken on A: {broken_on_a}");
+        // The status names the login it read, A's, so a view that now shows
+        // B drops it.
+        let login = checked.login.expect("no login");
+        assert_eq!(login.binding, "login-a");
+        assert_eq!(login.endpoint, "dev@login-a.example:22");
+        assert!(
+            commands.ran.lock().unwrap().is_empty(),
+            "B was asked: {:?}",
+            commands.ran.lock().unwrap()
+        );
+        assert!(other.writes().is_empty(), "{:?}", other.writes());
+        assert_eq!(runs_of_target(&rig), 1, "A's file was not run on A");
+        assert_eq!(
+            *rig.locator.forgot.lock().unwrap(),
+            0,
+            "status asked the locator"
         );
     }
-    other.set(&helper_path(), file(b"broken"));
-    let replacement = super::fake_host::server(&other, "login-b");
-    *replacement.commands.working.lock().unwrap() = Some(rig.bytes.clone());
-    let commands = Arc::clone(&replacement.commands);
+}
+
+/// The same retarget seen by the launch gate: no verdict about A is given
+/// for a host that now resolves to B.
+#[tokio::test]
+async fn a_host_retargeted_during_the_launch_check_is_unchecked() {
+    let rig = rig();
+    intact(&rig);
+    let replacement = super::fake_host::server(&rig.fs, "login-b");
     let links = Arc::clone(&rig.links);
     let bindings = Arc::clone(&rig.bindings);
     rig.fs.state().on_lstat = Some((
@@ -542,40 +590,54 @@ async fn a_host_retargeted_during_status_is_never_asked_and_its_file_never_remov
             links.reach(replacement);
         }),
     ));
-    let status = rig.installer.status(&host()).await;
     assert_eq!(
-        status,
-        HelperStatus::Installed {
-            path: helper_path(),
-            version: super::fake_host::VERSION.to_owned(),
-        }
-    );
-    assert!(
-        commands.ran.lock().unwrap().is_empty(),
-        "B was asked: {:?}",
-        commands.ran.lock().unwrap()
-    );
-    assert!(other.writes().is_empty(), "{:?}", other.writes());
-    assert_eq!(runs_of_target(&rig), 1, "A's file was not run on A");
-    assert_eq!(
-        *rig.locator.forgot.lock().unwrap(),
-        0,
-        "status asked the locator"
+        rig.installer.expected(&host()).await.unwrap_err(),
+        Unavailable::Unchecked
     );
 }
 
-/// A folder on the way is unsafe only by what the server reported: owner or
-/// mode left out of an otherwise fitting folder is unchecked, with Check
-/// again and nothing to remove; a folder of another owner is unsafe.
+/// A status on a host that keeps its login names that login and keeps its
+/// advice: the removal of a broken file, with the endpoint it applies to.
+#[tokio::test]
+async fn a_status_names_the_login_it_read() {
+    let rig = rig();
+    damaged(&rig);
+    let checked = rig.installer.checked_status(&host()).await;
+    assert_eq!(
+        checked.status,
+        HelperStatus::Unavailable {
+            why: Unavailable::CheckFailed,
+            offer: None,
+            remove: Some(helper_path()),
+        }
+    );
+    assert_eq!(
+        checked.login,
+        Some(crate::guard_broker::CheckedLogin {
+            binding: "login-a".to_owned(),
+            endpoint: "dev@login-a.example:22".to_owned(),
+        })
+    );
+}
+
+/// A folder on the way is unsafe only by what the server reported: owner,
+/// mode or permissions (so the type too) left out of an otherwise fitting
+/// folder is unchecked, with Check again and nothing to remove; a folder of
+/// another owner is unsafe.
 #[tokio::test]
 async fn a_folder_attribute_left_out_is_unchecked_and_only_a_reported_one_is_unsafe() {
     let folder = super::fake_host::HOME.to_owned() + "/.local/share";
-    for field in ["uid", "mode"] {
+    for field in ["uid", "mode", "perms"] {
         let rig = rig();
         intact(&rig);
         rig.fs.state().unreported.insert((folder.clone(), field));
         assert_eq!(rig.installer.status(&host()).await, unchecked(), "{field}");
         assert_eq!(runs_of_target(&rig), 0, "{field}: the file was run");
+        assert_eq!(
+            rig.installer.expected(&host()).await.unwrap_err(),
+            Unavailable::Unchecked,
+            "{field}"
+        );
     }
     // Left out of the home, which every check starts from.
     let rig = rig();
@@ -612,17 +674,21 @@ async fn a_folder_attribute_left_out_is_unchecked_and_only_a_reported_one_is_uns
 /// the user retries.
 #[tokio::test]
 async fn an_install_over_a_folder_with_its_owner_left_out_fails_the_step_and_is_not_unsafe() {
-    let rig = rig();
-    folders(&rig);
-    let asked = request(&offer(&rig).await);
-    rig.fs
-        .state()
-        .unreported
-        .insert((super::fake_host::HOME.to_owned() + "/.local", "uid"));
-    assert_eq!(
-        rig.installer.install(asked, Origin::User).await,
-        InstallOutcome::Failed(crate::guard_broker::install::FailedAt::Folder)
-    );
+    for field in ["uid", "perms"] {
+        let rig = rig();
+        folders(&rig);
+        let asked = request(&offer(&rig).await);
+        rig.fs
+            .state()
+            .unreported
+            .insert((super::fake_host::HOME.to_owned() + "/.local", field));
+        assert_eq!(
+            rig.installer.install(asked, Origin::User).await,
+            InstallOutcome::Failed(crate::guard_broker::install::FailedAt::Folder),
+            "{field}"
+        );
+        assert!(rig.fs.writes().is_empty(), "{field}: {:?}", rig.fs.writes());
+    }
 }
 
 /// The two looks at the path show the same file only when both report every
@@ -631,7 +697,7 @@ async fn an_install_over_a_folder_with_its_owner_left_out_fails_the_step_and_is_
 /// ruled the file out.
 #[tokio::test]
 async fn a_file_attribute_left_out_by_either_look_is_unchecked_with_no_removal() {
-    for field in ["mtime", "size", "mode", "uid"] {
+    for field in ["mtime", "size", "mode", "uid", "perms"] {
         for nth in [1, 2] {
             let rig = rig();
             damaged(&rig);

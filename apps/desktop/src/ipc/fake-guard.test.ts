@@ -5,6 +5,7 @@ import { beforeEach, expect, it } from "vitest";
 
 import {
   FakeGuard,
+  ENDPOINT,
   HELPER_PATH,
   MAX_HELD,
   MAX_STREAMS,
@@ -138,7 +139,7 @@ it("never replaces a file that fails its check: no offer, the manual step, a ref
     code: "check-failed",
     action: null,
     offer: null,
-    remove: { path: HELPER_PATH, command: `rm '${HELPER_PATH}'` },
+    remove: { target: ENDPOINT, path: HELPER_PATH, command: `rm '${HELPER_PATH}'` },
   });
   const result = await guard.installHelper(installRequest("web", seen));
   expect(result).toMatchObject({ installed: false, kind: "rejected" });

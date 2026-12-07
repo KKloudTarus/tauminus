@@ -57,6 +57,37 @@ export function helperAction(helper: HelperState): HelperAction {
   return null;
 }
 
+/** What shows when the host's login changed while it was read. */
+export const RETARGETED_REASON = "The host's address changed while it was read. Check again.";
+
+/**
+ * The helper of a status read for the host at `endpoint` (`user@host:port`,
+ * `null` when the host has no target): a status read under another login is
+ * about another server, so its advice is dropped and the user checks again.
+ */
+export function helperFor(status: GuardHelperStatusView, endpoint: string | null): HelperState {
+  if (endpoint === null || status.login === null || status.login.endpoint === endpoint) {
+    return status.helper;
+  }
+  return {
+    state: "unavailable",
+    code: "unchecked",
+    reason: RETARGETED_REASON,
+    action: "retry",
+    offer: null,
+    remove: null,
+  };
+}
+
+/** `user@host:port` of a host's target, as the backend names a login. */
+export function endpointOf(
+  target: { readonly destination: { user: string; host: string; port: number } } | null,
+): string | null {
+  if (!target) return null;
+  const { user, host, port } = target.destination;
+  return `${user}@${host}:${port}`;
+}
+
 /** The step that clears the helper's path, when a file there fails its check. */
 export function removeStep(helper: HelperState | undefined): RemoveStepView | null {
   return helper?.state === "unavailable" ? helper.remove : null;
@@ -92,9 +123,13 @@ export function ManualStep({
       <legend>Remove the file by hand</legend>
       <p>
         Tauminus does not replace this file. Stop the agents on this host first, then remove it on
-        the host:
+        the host below, signed in as that user:
       </p>
       <dl className="tm-guard-facts">
+        <dt>Host</dt>
+        <dd>
+          <code className="tm-guard-mono">{step.target}</code>
+        </dd>
         <dt>Path</dt>
         <dd>
           <code className="tm-guard-mono">{step.path}</code>
@@ -148,12 +183,15 @@ type View =
 export function GuardHelperDialog({
   client,
   hostId,
+  endpoint = null,
   label,
   onClose,
   onChanged,
 }: {
   client: () => Promise<GuardClient>;
   hostId: string;
+  /** `user@host:port` of the host's target: a status of another login is dropped. */
+  endpoint?: string | null;
   /** The host's name, which a guarded install asks the user to type. */
   label: string;
   onClose: () => void;
@@ -174,8 +212,9 @@ export function GuardHelperDialog({
     client()
       .then((guard) => guard.helperStatus(hostId))
       .then(
-        ({ helper }) => {
+        (status) => {
           if (!alive.current) return;
+          const helper = helperFor(status, endpoint);
           const action = helperAction(helper);
           setView(
             action?.kind === "offer" && helper.state === "unavailable"
@@ -187,7 +226,7 @@ export function GuardHelperDialog({
           if (alive.current) setView({ step: "failed", message: messageOf(error) });
         },
       );
-  }, [client, hostId]);
+  }, [client, hostId, endpoint]);
   const load = () => {
     setView({ step: "loading" });
     setTyped("");
@@ -223,7 +262,7 @@ export function GuardHelperDialog({
       onChangedRef.current();
       // What the host has now: the installed helper, or the offer to review again.
       const after = await guard.helperStatus(hostId).then(
-        (status) => status.helper,
+        (status) => helperFor(status, endpoint),
         () => undefined,
       );
       if (alive.current) setView({ step: "ended", offer, result, after });
@@ -431,10 +470,17 @@ function Review({
 export function GuardHelperSection({
   client,
   hostId,
+  endpoint = null,
   label,
 }: {
   client: () => Promise<GuardClient>;
   hostId: string;
+  /**
+   * `user@host:port` of the host's target now. A status read under another
+   * login shows no advice; Host tools mounts the section again when the
+   * target changes, which clears what was shown.
+   */
+  endpoint?: string | null;
   label: string;
 }) {
   const [helper, setHelper] = useState<HelperState>();
@@ -450,13 +496,13 @@ export function GuardHelperSection({
         (status) => {
           if (id !== reads.current) return;
           setFailure(undefined);
-          setHelper(status.helper);
+          setHelper(helperFor(status, endpoint));
         },
         (error: unknown) => {
           if (id === reads.current) setFailure(messageOf(error));
         },
       );
-  }, [client, hostId]);
+  }, [client, hostId, endpoint]);
   useEffect(() => {
     fetchStatus();
     return () => {
@@ -490,6 +536,7 @@ export function GuardHelperSection({
         <GuardHelperDialog
           client={client}
           hostId={hostId}
+          endpoint={endpoint}
           label={label}
           onChanged={read}
           onClose={() => {

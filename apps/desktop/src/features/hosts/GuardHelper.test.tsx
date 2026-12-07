@@ -9,6 +9,7 @@ import { render } from "vitest-browser-react";
 
 import {
   CHECK_FAILED_REASON,
+  ENDPOINT,
   FakeGuard,
   NOEXEC_REASON,
   OS_LOOKUP,
@@ -20,7 +21,13 @@ import {
 } from "@/ipc/fake-guard.ts";
 import type { GuardHelperStatusView } from "@/ipc/index.ts";
 
-import { GuardHelperSection, ManualStep, helperAction, helperSize } from "./GuardHelper.tsx";
+import {
+  GuardHelperSection,
+  ManualStep,
+  RETARGETED_REASON,
+  helperAction,
+  helperSize,
+} from "./GuardHelper.tsx";
 
 const HOST = "web-id";
 const PATH = `/home/dev/.local/share/tauminus/guard/${VERSION}/tauminus-guard`;
@@ -154,6 +161,8 @@ describe("GuardHelperSection", () => {
     await expect.element(part).toMatchTextContent(CHECK_FAILED_REASON);
     const manual = part.getByRole("group", { name: "Remove the file by hand" });
     await expect.element(manual).toMatchTextContent(PATH);
+    // It names the login the step applies to.
+    await expect.element(manual).toMatchTextContent(ENDPOINT);
     await expect.element(manual.getByLabelText("Command")).toHaveTextContent(`rm '${PATH}'`);
     await expect.element(manual).toMatchTextContent("Stop the agents on this host first");
     // No action installs, replaces or repairs: Check again and Copy only.
@@ -170,6 +179,24 @@ describe("GuardHelperSection", () => {
     const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
     await dialog.getByRole("button", { name: "Install helper" }).click();
     await expect.element(dialog).toMatchTextContent(`Guard helper ${VERSION} is installed.`);
+  });
+
+  it("ignores a status read under a login that is not the host's current one", async () => {
+    const guard = new FakeGuard();
+    // The backend read host B's file, but the view still shows host A.
+    guard.setHost(HOST, { checkFailed: true, endpoint: "dev@b.lan:22" });
+    const props = { client: () => Promise.resolve(guard), hostId: HOST, label: "web" };
+    const view = await render(<GuardHelperSection {...props} endpoint="dev@a.lan:22" />);
+    const part = view.getByRole("region", { name: "Guard helper" });
+    await expect.element(part).toMatchTextContent(RETARGETED_REASON);
+    expect(part.getByRole("group", { name: "Remove the file by hand" }).elements()).toEqual([]);
+    expect(part.getByText("rm ").elements()).toEqual([]);
+    await expect.element(part.getByRole("button", { name: "Check again" })).toBeVisible();
+    // Once the view shows B, B's status and its step show, naming B.
+    await view.rerender(<GuardHelperSection {...props} endpoint="dev@b.lan:22" />);
+    const manual = part.getByRole("group", { name: "Remove the file by hand" });
+    await expect.element(manual).toMatchTextContent("dev@b.lan:22");
+    await expect.element(manual.getByLabelText("Command")).toHaveTextContent(`rm '${PATH}'`);
   });
 
   it("refuses an install confirmed before a failed file arrived and shows the manual step", async () => {
@@ -294,7 +321,7 @@ describe("GuardHelperSection", () => {
 const label = (state: GuardHelperStatusView["helper"]) => helperAction(state)?.label ?? null;
 
 describe("ManualStep", () => {
-  const step = { path: PATH, command: `rm '${PATH}'` };
+  const step = { target: ENDPOINT, path: PATH, command: `rm '${PATH}'` };
 
   it("copies the exact command and says so", async () => {
     const copied: string[] = [];
@@ -357,7 +384,7 @@ describe("helperAction", () => {
         reason: "check-failed",
         action: null,
         offer: null,
-        remove: { path: PATH, command: `rm '${PATH}'` },
+        remove: { target: ENDPOINT, path: PATH, command: `rm '${PATH}'` },
       }),
     ).toBe("Check again");
     expect(label(unavailable("publish-unsupported", null, false))).toBeNull();

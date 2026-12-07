@@ -22,9 +22,10 @@ use tauminus_app::HostBook;
 use tauminus_app::guard_broker::ApprovalId;
 use tauminus_app::guard_broker::wire::Choice;
 use tauminus_app::guard_broker::{
-    Action, Approval, ApprovalEvent, BrokerState, Bundled, GuardBroker, HelperInstaller,
-    HelperSource, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, MAX_HELPER_BYTES,
-    Origin, PolicyError, PolicySource, ReplyError, Snapshot, Target, Why, remove_command,
+    Action, Approval, ApprovalEvent, BrokerState, Bundled, CheckedLogin, GuardBroker,
+    HelperInstaller, HelperSource, HelperStatus, InstallOffer, InstallOutcome, InstallRequest,
+    MAX_HELPER_BYTES, Origin, PolicyError, PolicySource, ReplyError, Snapshot, Target, Why,
+    remove_command,
 };
 use tauminus_app::ports::{BoxFuture, HostAction, Transport};
 use tauminus_app::state::StateStore;
@@ -372,13 +373,25 @@ pub(crate) enum HelperStateView {
     },
 }
 
-/// The manual step that clears the helper's path: the file, and the command
-/// that removes it, quoted for a POSIX shell.
+/// The manual step that clears the helper's path: the login it applies to
+/// as `user@host:port`, the file, and the command that removes it, quoted
+/// for a POSIX shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoveStepView {
+    target: String,
     path: String,
     command: String,
+}
+
+/// The login a status was read under. `binding` is opaque: equal bindings
+/// are the same login. `endpoint` is its `user@host:port`; a view drops a
+/// status whose endpoint is not the host's current one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CheckedLoginView {
+    binding: String,
+    endpoint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
@@ -406,6 +419,8 @@ pub(crate) enum BrokerStateView {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GuardHelperStatusView {
     host_id: String,
+    /// `null` when the host could not be reached: no advice is given then.
+    login: Option<CheckedLoginView>,
     helper: HelperStateView,
     broker: BrokerStateView,
 }
@@ -427,7 +442,9 @@ fn broker_view(state: Option<BrokerState>) -> BrokerStateView {
     }
 }
 
-fn helper_view(status: HelperStatus) -> HelperStateView {
+/// The view of a status read under `login`. A removal is shown only with the
+/// login it applies to.
+fn helper_view(status: HelperStatus, login: Option<&CheckedLogin>) -> HelperStateView {
     match status {
         HelperStatus::Installed { path, version } => HelperStateView::Installed { path, version },
         HelperStatus::Unavailable { why, offer, remove } => HelperStateView::Unavailable {
@@ -435,7 +452,8 @@ fn helper_view(status: HelperStatus) -> HelperStateView {
             reason: why.message(),
             action: why.action().map(Into::into),
             offer: offer.map(|offer| Box::new((*offer).into())),
-            remove: remove.map(|path| RemoveStepView {
+            remove: remove.zip(login).map(|(path, login)| RemoveStepView {
+                target: login.endpoint.clone(),
                 command: remove_command(&path),
                 path,
             }),
@@ -681,10 +699,14 @@ pub(crate) async fn guard_helper_status(
 ) -> Result<GuardHelperStatusView, CommandError> {
     let guard = state.ready()?;
     let id = self::host_id(&host_id)?;
-    let helper = guard.installer.status(&id).await;
+    let checked = guard.installer.checked_status(&id).await;
     Ok(GuardHelperStatusView {
         host_id,
-        helper: helper_view(helper),
+        helper: helper_view(checked.status, checked.login.as_ref()),
+        login: checked.login.map(|login| CheckedLoginView {
+            binding: login.binding,
+            endpoint: login.endpoint,
+        }),
         broker: broker_view(guard.broker.state(&id)),
     })
 }

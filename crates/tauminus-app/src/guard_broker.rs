@@ -107,8 +107,9 @@ mod tests;
 pub use self::core::{Approval, ApprovalId, Expected, Snapshot, Why};
 pub use self::hub::{ApprovalEvent, ApprovalStream, Availability, BrokerState, LiveInfo};
 pub use self::install::{
-    HARDLINK, HelperInstaller, HelperStatus, InstallOffer, InstallOutcome, InstallRequest,
-    InstallerDeps, Origin, classify_versions, parse_version, remove_command,
+    CheckedLogin, CheckedStatus, HARDLINK, HelperInstaller, HelperStatus, InstallOffer,
+    InstallOutcome, InstallRequest, InstallerDeps, Origin, classify_versions, parse_version,
+    remove_command,
 };
 pub use self::launch::{Admission, LaunchGuard, LinkIncarnations};
 pub use self::ports::{
