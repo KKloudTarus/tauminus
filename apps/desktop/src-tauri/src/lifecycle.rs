@@ -811,7 +811,7 @@ pub(crate) struct LifecycleStatus {
 }
 
 /// Events pushed from Rust to the main webview over `app_lifecycle_watch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -820,12 +820,17 @@ pub(crate) struct LifecycleStatus {
 pub(crate) enum LifecycleEvent {
     /// Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit).
     QuitRequested,
+    AgentNoticeOpened {
+        key: crate::agents::AgentKeyView,
+    },
     /// The main window was hidden into the tray.
     HiddenToTray,
     /// The main window was restored from the tray.
     RestoredFromTray,
     /// The window maximized state changed.
-    MaximizedChanged { maximized: bool },
+    MaximizedChanged {
+        maximized: bool,
+    },
     /// System tray availability changed while the window was running.
     TrayAvailabilityChanged {
         tray_available: bool,

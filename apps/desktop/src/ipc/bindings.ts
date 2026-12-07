@@ -385,6 +385,10 @@ export const commands = {
 	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
+	/**  The live agent pane currently selected on this device, if any. */
+	agentNoticePane: (key: AgentKeyView | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+	/**  Read this session's mute state, optionally changing it on this device. */
+	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
 	 *  What the host has of the guard helper and of its broker. Reads the host and
 	 *  changes nothing on it.
@@ -2631,7 +2635,8 @@ export type LegacySkipView = {
 /**  Events pushed from Rust to the main webview over `app_lifecycle_watch`. */
 export type LifecycleEvent = 
 /**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
-{ kind: "quitRequested" } | 
+{ kind: "quitRequested" } |
+{ kind: "agentNoticeOpened"; key: AgentKeyView } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */

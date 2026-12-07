@@ -388,6 +388,7 @@ fn same_login(a: &Login, b: &Login) -> bool {
 
 #[derive(Default)]
 struct State {
+    notices: Option<tokio::sync::broadcast::Sender<(Option<HostId>, TransferStatus)>>,
     sessions: HashMap<u64, Session>,
     next_session: u64,
     machine: TransferMachine,
@@ -444,6 +445,37 @@ impl std::fmt::Debug for Files {
     }
 }
 
+impl State {
+    fn finished_transfer(
+        &mut self,
+        id: u64,
+        outcome: TransferOutcome,
+    ) -> Result<TransferStatus, TransferTransitionError> {
+        let status = self.machine.finish(id, outcome)?;
+        self.notify_transfer(id, status);
+        Ok(status)
+    }
+
+    fn notify_transfer(&self, id: u64, status: TransferStatus) {
+        if matches!(status, TransferStatus::Completed | TransferStatus::Failed)
+            && let Some(notices) = &self.notices
+        {
+            let host = self.items.get(&id).and_then(|item| match &item.target {
+                QueuedTarget::Remote(target) => Some(target.host.clone()),
+                QueuedTarget::Project(project) => match &project.scope.host {
+                    HostRef::Saved(id) => Some(id.clone()),
+                    HostRef::Local => None,
+                },
+                QueuedTarget::Directory(_) => self
+                    .sessions
+                    .get(&item.session)
+                    .map(|session| session.host.clone()),
+            });
+            let _ = notices.send((host, status));
+        }
+    }
+}
+
 impl Inner {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -467,6 +499,17 @@ impl Files {
                     .map_or(1, |d| d.as_secs().max(1)),
             }),
         }
+    }
+
+    /// Completed and failed transfers, for this device's notifications. No path or output leaves the queue.
+    pub fn notice_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(Option<HostId>, TransferStatus)> {
+        self.inner
+            .lock()
+            .notices
+            .get_or_insert_with(|| tokio::sync::broadcast::channel(256).0)
+            .subscribe()
     }
 
     /// The owner token of item `id` in this run: see [`Inner::epoch`] and
@@ -1813,7 +1856,7 @@ fn pump(inner: &Arc<Inner>) {
                 break;
             };
             let Some(item) = state.items.get(&id) else {
-                let _ = state.machine.finish(id, TransferOutcome::Stopped);
+                let _ = state.finished_transfer(id, TransferOutcome::Stopped);
                 continue;
             };
             let target = item.target.clone();
@@ -1844,7 +1887,7 @@ fn pump(inner: &Arc<Inner>) {
             };
             let refusal = refusal_of(&state, &target);
             if let Some(cause) = refusal {
-                let _ = state.machine.finish(id, TransferOutcome::Failed(cause));
+                let _ = state.finished_transfer(id, TransferOutcome::Failed(cause));
                 release(&mut state, id);
                 prune(&mut state);
                 continue;
@@ -1954,7 +1997,7 @@ fn start_directory_publication(
                 Ok(Err(e)) => TransferOutcome::Failed(e.to_string()),
                 Err(e) => TransferOutcome::Failed(e.to_string()),
             };
-            let status = state.machine.finish(id, outcome);
+            let status = state.finished_transfer(id, outcome);
             let mut cleanup = None;
             if let Some(item) = state.items.get_mut(&id) {
                 item.stop = None;
@@ -2013,7 +2056,7 @@ fn start_project_download(
                 Ok(Err(error)) => TransferOutcome::Failed(error),
                 Err(error) => TransferOutcome::Failed(error.to_string()),
             };
-            let status = state.machine.finish(id, outcome);
+            let status = state.finished_transfer(id, outcome);
             if let Some(item) = state.items.get_mut(&id) {
                 item.stop = None;
                 item.resume = Some(Start::Fresh);
@@ -2095,7 +2138,7 @@ async fn work(inner: Arc<Inner>, run: Run) {
         {
             outcome = TransferOutcome::Stopped;
         }
-        let status = state.machine.finish(run.id, outcome);
+        let status = state.finished_transfer(run.id, outcome);
         let discard = status == Ok(TransferStatus::Cancelled)
             && state.items.get(&run.id).is_some_and(|item| !item.retired);
         if discard {
@@ -2142,7 +2185,7 @@ fn rescue(inner: &Arc<Inner>, id: u64, key: &str) {
     {
         let mut state = inner.lock();
         let outcome = TransferOutcome::Failed("the transfer stopped unexpectedly".to_owned());
-        if state.machine.finish(id, outcome).is_ok()
+        if state.finished_transfer(id, outcome).is_ok()
             && let Some(item) = state.items.get_mut(&id)
         {
             item.stop = None;
@@ -2461,6 +2504,7 @@ fn refuse(inner: &Arc<Inner>, login: &Login, cause: &str) {
         .collect();
     for id in waiting {
         if state.machine.fail_queued(id, cause).is_ok() {
+            state.notify_transfer(id, TransferStatus::Failed);
             release(&mut state, id);
         }
     }

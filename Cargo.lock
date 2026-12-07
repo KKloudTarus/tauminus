@@ -5599,6 +5599,7 @@ dependencies = [
  "glob",
  "minisign-verify",
  "nix 0.28.0",
+ "notify-rust",
  "open",
  "semver",
  "serde",
