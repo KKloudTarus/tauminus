@@ -3,6 +3,7 @@
 
 import { HistoryStorage } from "./HistoryStorage.tsx";
 import type { AppShell } from "@/app/shell.ts";
+import { HookEntries } from "./HookEntries.tsx";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -728,10 +729,12 @@ export function SettingsDialog({
         {group === "agents" && (
           <>
             <p className="tm-set-note">Tauminus starts an agent only from New tab.</p>
-            <section aria-label="Hook entries">
-              <h3>Hook entries</h3>
-              <p>No entries added. The supported agents use per-run settings.</p>
-            </section>
+            <HookEntries
+              key={hostId ?? ""}
+              agents={agents}
+              host={hostId ?? null}
+              label={hostScope?.name ?? "This computer"}
+            />
             <section aria-label="Attach and restore">
               <h3>Attach and restore</h3>
               <p>
