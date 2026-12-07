@@ -13,9 +13,9 @@ import {
 import { sameReferences } from "./references.ts";
 
 export interface VaultState {
-  /** `undefined` until the first status arrives. */
+  /** Unavailable before the first read and after a failed refresh. */
   readonly status: VaultStatusSpec | undefined;
-  /** Empty while locked. */
+  /** Empty while locked or unavailable. */
   readonly identities: readonly IdentityView[];
 }
 
@@ -66,13 +66,20 @@ export class VaultStore {
 
   async refresh(): Promise<void> {
     const read = ++this.#read;
-    await this.#restoreIdle();
-    const status = await this.#client.status();
-    // The vault may have locked itself on the idle timer.
-    const identities = status.unlocked ? await this.#identities() : [];
-    if (read < this.#published) return;
-    this.#published = read;
-    this.#set({ status, identities });
+    try {
+      await this.#restoreIdle();
+      const status = await this.#client.status();
+      const identities = status.unlocked ? await this.#identities() : [];
+      this.#publish(
+        read,
+        identities === undefined
+          ? { status: { ...status, unlocked: false }, identities: [] }
+          : { status, identities },
+      );
+    } catch (error) {
+      this.#publish(read, EMPTY);
+      throw error;
+    }
   }
 
   async create(password: string): Promise<void> {
@@ -192,17 +199,19 @@ export class VaultStore {
       .catch((error: unknown) => console.warn("ignoring the saved vault idle time", error));
   }
 
-  /** The list, or empty when the vault locked between the two calls. */
-  async #identities(): Promise<IdentityView[]> {
+  /** An unlocked vault may have no identities. A lock during this read makes the list unknown. */
+  async #identities(): Promise<IdentityView[] | undefined> {
     try {
       return await this.#client.identities();
     } catch (error) {
-      if (error instanceof SessionCommandError && error.code === "vault_locked") return [];
+      if (error instanceof SessionCommandError && error.code === "vault_locked") return undefined;
       throw error;
     }
   }
 
-  #set(state: VaultState): void {
+  #publish(read: number, state: VaultState): void {
+    if (read < this.#published) return;
+    this.#published = read;
     // A focus with nothing new must not re-render the host tree. O(i).
     if (sameState(this.#state, state)) return;
     this.#state = state;

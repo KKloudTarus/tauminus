@@ -355,6 +355,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
 }
 
 /// Where the app keeps its files and finds the user's.
+#[derive(Clone)]
 pub(crate) struct Paths {
     pub(crate) config_dir: std::path::PathBuf,
     /// Data that belongs to this machine and run, such as the preview
@@ -1018,6 +1019,7 @@ fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<S
 /// app and the IPC tests share it, so a command never asks for state the
 /// app does not manage.
 pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
+    app.manage(paths.clone());
     let Paths {
         config_dir,
         local_data_dir,

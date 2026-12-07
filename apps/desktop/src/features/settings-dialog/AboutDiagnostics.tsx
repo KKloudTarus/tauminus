@@ -23,14 +23,16 @@ function environment(agent: string): string {
 export function diagnostics(
   version: string,
   platform: string,
-  hosts: readonly Pick<HostView, "protocol">[],
-  identities: number,
+  hosts: readonly Pick<HostView, "protocol">[] | undefined,
+  identities: number | undefined,
 ): string {
   return [
     `Tauminus ${version}, build ${TAUMINUS_BUILD_REVISION}`,
     `Environment: ${platform}`,
-    `Hosts: ${hosts.length} (${hosts.filter((host) => host.protocol === "ssh").length} SSH)`,
-    `Identities: ${identities}`,
+    hosts === undefined
+      ? "Hosts: Unknown"
+      : `Hosts: ${hosts.length} (${hosts.filter((host) => host.protocol === "ssh").length} SSH)`,
+    `Identities: ${identities ?? "Unknown"}`,
     "User names, addresses, paths and secrets removed.",
   ].join("\n");
 }
@@ -39,18 +41,29 @@ export function AboutDiagnostics({ shell }: { shell: AppShell }) {
   const [visible, setVisible] = useState(false);
   const [folder, setFolder] = useState("");
   const [message, setMessage] = useState("");
+  const [checkedVault, setCheckedVault] = useState<AppShell["vault"]>();
   const update = useSyncExternalStore(
     shell.updates?.subscribe ?? noWatch,
     shell.updates?.getSnapshot ?? emptyUpdate,
   );
-  const { view } = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
-  const { identities } = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
+  const hosts = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
+  const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const platform = environment(navigator.userAgent);
   const version = update.current ?? "version unavailable";
-  const report = diagnostics(version, platform, view.hosts, identities.length);
+  const report = diagnostics(
+    version,
+    platform,
+    hosts.status === "ready" ? hosts.view.hosts : undefined,
+    checkedVault === shell.vault && vault.status?.unlocked ? vault.identities.length : undefined,
+  );
   useEffect(() => {
     let current = true;
     void shell.updates?.loadVersion();
+    // An idle lock can have happened since the last window focus.
+    const checked = () => {
+      if (current) setCheckedVault(shell.vault);
+    };
+    void shell.vault.refresh().then(checked, checked);
     void shell.history?.storage().then(
       (path) => {
         if (current) setFolder(path);
