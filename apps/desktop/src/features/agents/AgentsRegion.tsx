@@ -214,8 +214,8 @@ export function useOpenRow(shell: AppShell, dismiss: () => void) {
   }, []);
   const [herdr, setHerdr] = useState<{ session: SessionRef; row: AgentRowView } | undefined>();
 
-  const open = async (target: OpenRow) => {
-    if (busy.current) return;
+  const open = async (target: OpenRow, accept?: () => boolean) => {
+    if (busy.current || herdr || (accept && !accept())) return;
     const { row } = target;
     const hostId = row.key.hostId;
     const key = { instance: row.key.instance, runtimeId: row.key.runtimeId };

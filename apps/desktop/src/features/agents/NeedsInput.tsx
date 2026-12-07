@@ -32,17 +32,16 @@ export function NeedsInputButton({ shell }: { shell: AppShell }) {
     shell.focusShownPane();
   });
   useEffect(() => {
-    if (!target || !loaded || !shell.takeNotificationTarget()) return;
+    if (!target || !loaded || notice.opening !== null || notice.dialog) return;
     const row = shell.agentSessions
       ?.backendRows()
       .find((item) => agentKeyId(item.key) === agentKeyId(target));
     if (row)
-      void notice.open({
-        row,
-        session: row.key.runtimeId,
-        place: row.key.hostId ?? "This computer",
-      });
-    else shell.toast("This agent session has ended");
+      void notice.open(
+        { row, session: row.key.runtimeId, place: row.key.hostId ?? "This computer" },
+        () => shell.takeNotificationTarget(target),
+      );
+    else if (shell.takeNotificationTarget(target)) shell.toast("This agent session has ended");
   }, [loaded, notice, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>

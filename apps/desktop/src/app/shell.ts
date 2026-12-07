@@ -676,7 +676,8 @@ export class AppShell {
     if (options.lifecycle) {
       this.#stopLifecycle = options.lifecycle.watch((event) => {
         if (event.kind === "agentNoticeOpened") {
-          this.#set({ ...this.#state, notificationTarget: event.key });
+          if (this.#state.notificationTarget) this.#pendingNotices.push(event.key);
+          else this.#set({ ...this.#state, notificationTarget: event.key });
         } else if (event.kind === "quitRequested") {
           this.openQuitDialog();
         } else if (event.kind === "maximizedChanged") {
@@ -4383,13 +4384,14 @@ export class AppShell {
     }
   }
 
-  takeNotificationTarget(): AgentKeyView | undefined {
-    const key = this.#state.notificationTarget;
-    if (key) {
-      const { notificationTarget: _target, ...rest } = this.#state;
-      this.#set(rest);
-    }
-    return key;
+  #pendingNotices: AgentKeyView[] = [];
+
+  takeNotificationTarget(expected: AgentKeyView): boolean {
+    if (this.#state.notificationTarget !== expected) return false;
+    const { notificationTarget: _target, ...rest } = this.#state;
+    const next = this.#pendingNotices.shift();
+    this.#set(next ? { ...rest, notificationTarget: next } : rest);
+    return true;
   }
 
   /**

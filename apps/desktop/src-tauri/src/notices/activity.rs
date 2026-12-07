@@ -13,26 +13,14 @@ pub(crate) fn native<R: Runtime>(
     title: &str,
     body: &str,
     sound: bool,
-) -> notify_rust::Notification {
-    let mut item = notify_rust::Notification::new();
-    item.summary(title).body(body).appname("Tauminus");
-    #[cfg(target_os = "windows")]
-    item.app_id(&app.config().identifier);
-    #[cfg(not(target_os = "windows"))]
-    let _ = app;
+) -> tauri_plugin_notification::NotificationBuilder<R> {
+    use tauri_plugin_notification::NotificationExt as _;
+    let item = app.notification().builder().title(title).body(body);
     if sound {
-        item.sound_name(if cfg!(target_os = "windows") {
-            "Default"
-        } else {
-            "default"
-        });
+        item.sound(if cfg!(windows) { "Default" } else { "default" })
+    } else {
+        item
     }
-    #[cfg(target_os = "linux")]
-    if !sound {
-        item.hint(notify_rust::Hint::SuppressSound(true));
-    }
-
-    item
 }
 
 pub(crate) fn event<R: Runtime>(

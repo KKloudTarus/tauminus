@@ -1329,6 +1329,7 @@ pub fn run() -> anyhow::Result<()> {
             let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
             install(app, paths);
             lifecycle::setup_tray(app);
+            notices::agents::listen(app.handle())?;
             notices::agents::watch(app.handle().clone());
             notices::activity::transfers(app.handle().clone());
             let notifier = app.handle().clone();

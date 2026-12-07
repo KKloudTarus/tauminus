@@ -628,6 +628,41 @@ describe("opening an Agents row", () => {
     });
   });
 
+  it("opens the second notified session after the first inventory lookup finishes", async () => {
+    const links = new DrivenLinks();
+    const held = deferredInventory();
+    const scan = vi.spyOn(held.client, "scan");
+    const { app, agents, host, lifecycle } = await setup({ links, inventory: held.client });
+    links.emit(connectedLink());
+    const first = await agents.start({ ...startRequest, hostId: host.id });
+    const second = await agents.start({ ...startRequest, hostId: host.id });
+    fakeRuntimeControls.setSessions(
+      host.id,
+      [first, second].map((key, index) => ({
+        id: key.runtimeId,
+        name: `work-${index}`,
+        witness: 1_700_000_800 + index,
+        windows: [{ index: 0, name: "shell", panes: 1 }],
+      })),
+    );
+    await show(app);
+    lifecycle.openAgentNotice(first);
+    await waitFor(() => expect(scan).toHaveBeenCalledOnce());
+    lifecycle.openAgentNotice(second);
+    await settle();
+    expect(app.getState().notificationTarget).toEqual(second);
+    expect(app.runtimeTabs.openTab(host.id, second)).toBeUndefined();
+    held.release();
+    await waitFor(() => {
+      expect(app.runtimeTabs.openTab(host.id, first)).toBeDefined();
+      const secondTab = app.runtimeTabs.openTab(host.id, second);
+      expect(secondTab).toBeDefined();
+      expect(app.workspace.activeTab?.id).toBe(secondTab?.id);
+    });
+    expect(app.getState().notificationTarget).toBeUndefined();
+    expect(scan).toHaveBeenCalledOnce();
+  });
+
   it("focuses an attached row's pane and leaves the tree's open state unchanged", async () => {
     const { app, agents, host, key, id, instance } = await hostRow();
     agents.report(key, { activity: "working" });

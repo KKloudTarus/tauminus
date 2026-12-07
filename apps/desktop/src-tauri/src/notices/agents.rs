@@ -135,7 +135,7 @@ impl Watcher {
         &mut self,
         app: &AppHandle<R>,
         event: ListEvent,
-        show: impl FnOnce(AppHandle<R>, AgentKeyView, String, String, bool) + Send + 'static,
+        show: impl FnOnce(AppHandle<R>, AgentNotification) + Send + 'static,
     ) {
         let notices = app.state::<AgentNotices>();
         match event {
@@ -242,33 +242,8 @@ async fn deliver<R: Runtime>(
     key: SessionKey,
     project_id: Option<tauminus_domain::ProjectId>,
     witness: Observation,
-    show: impl FnOnce(AppHandle<R>, AgentKeyView, String, String, bool) + Send + 'static,
+    show: impl FnOnce(AppHandle<R>, AgentNotification) + Send + 'static,
 ) {
-    let saved_host = match &key.host {
-        HostRef::Saved(id) => Some(id),
-        HostRef::Local => None,
-    };
-    let host = if let Some(id) = saved_host {
-        let hosts = app.state::<Hosts>();
-        let Ok(book) = hosts.book() else {
-            return;
-        };
-        book.snapshot()
-            .await
-            .host(id)
-            .map(|h| h.label.as_str().to_owned())
-            .unwrap_or_else(|| id.as_str().to_owned())
-    } else {
-        "This computer".to_owned()
-    };
-    let project = project_id
-        .as_ref()
-        .and_then(|id| app.state::<ProjectsState>().projects().ok()?.find(id).ok())
-        .map(|p| p.name.as_str().to_owned())
-        .unwrap_or_else(|| "Unassigned".to_owned());
-    // Only saved labels cross into the OS. The row's question, terminal bytes
-    // and any tool arguments are never part of the notification.
-    let body = agent_body(&host, &project);
     if let Err(error) = tauri::async_runtime::spawn_blocking(move || {
         let Some(row) = app.state::<AgentsState>().sessions.row(&key) else {
             return;
@@ -298,9 +273,15 @@ async fn deliver<R: Runtime>(
             return;
         };
         let sound = enabled(book, "notify.sound", None);
-        let key = AgentKeyView::from(&key);
-        let title = format!("Tauminus - {}", kind.label());
-        show(app, key, title, body, sound);
+        show(
+            app,
+            AgentNotification {
+                key,
+                project: project_id,
+                kind,
+                sound,
+            },
+        );
     })
     .await
     {
@@ -308,40 +289,57 @@ async fn deliver<R: Runtime>(
     }
 }
 
-fn show_native<R: Runtime>(
-    app: AppHandle<R>,
-    key: AgentKeyView,
-    title: String,
-    body: String,
+struct AgentNotification {
+    key: SessionKey,
+    project: Option<tauminus_domain::ProjectId>,
+    kind: Notice,
     sound: bool,
-) {
-    let mut notification = super::activity::native(&app, &title, &body, sound);
-    notification.action("default", "Open session");
-    match notification.show() {
-        Ok(handle) => {
-            let activate = move || {
-                activate_session(&app, key);
-            };
-            #[cfg(target_os = "windows")]
-            {
-                use notify_rust::NotificationResponse;
-                let _ = handle.wait_for_response(move |response: &NotificationResponse| {
-                    if response.is_default_action()
-                        || matches!(response, NotificationResponse::Action(key) if key == "default")
-                    {
-                        activate();
-                    }
-                });
-            }
-            #[cfg(not(target_os = "windows"))]
-            handle.wait_for_action(move |action| {
-                if action == "default" {
-                    activate();
-                }
-            });
-        }
-        Err(error) => tracing::warn!(%error,"could not show agent notification"),
+}
+
+fn show_native<R: Runtime>(app: AppHandle<R>, notice: AgentNotification) {
+    let host = match &notice.key.host {
+        HostRef::Saved(id) => app
+            .state::<Hosts>()
+            .book()
+            .ok()
+            .and_then(|book| book.label(id))
+            .map_or_else(|| id.as_str().to_owned(), |label| label.as_str().to_owned()),
+        HostRef::Local => "This computer".to_owned(),
+    };
+    let project = notice
+        .project
+        .as_ref()
+        .and_then(|id| app.state::<ProjectsState>().projects().ok()?.label(id))
+        .map_or_else(
+            || "Unassigned".to_owned(),
+            |label| label.as_str().to_owned(),
+        );
+    let body = agent_body(&host, &project);
+    let title = format!("Tauminus - {}", notice.kind.label());
+    if let Err(error) = super::activity::native(&app, &title, &body, notice.sound)
+        .extra("agentSession", AgentKeyView::from(&notice.key))
+        .show()
+    {
+        tracing::warn!(%error, "could not show agent notification");
     }
+}
+
+fn opened_session(action: &tauri_plugin_notification::ActionPerformed) -> Option<AgentKeyView> {
+    if action.action_id() != "tap" {
+        return None;
+    }
+    let key = action.notification()?.extra().get("agentSession")?;
+    serde_json::from_value(key.clone()).ok()
+}
+
+pub(crate) fn listen<R: Runtime>(app: &AppHandle<R>) -> tauri_plugin_notification::Result<()> {
+    use tauri_plugin_notification::NotificationExt as _;
+    let handle = app.clone();
+    app.notification().on_action(move |action| {
+        if let Some(key) = opened_session(action) {
+            activate_session(&handle, key);
+        }
+    })
 }
 
 pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView) {
@@ -397,8 +395,11 @@ mod tests {
                     .unwrap()
             });
             let shown = Arc::clone(&shown);
-            watcher.observe(app.handle(), event, move |_, key, title, _, _| {
-                shown.lock().unwrap().push((key, title));
+            watcher.observe(app.handle(), event, move |_, notice| {
+                shown
+                    .lock()
+                    .unwrap()
+                    .push((AgentKeyView::from(&notice.key), notice.kind));
             });
         };
         next(&mut watcher, &mut list);
@@ -463,12 +464,38 @@ mod tests {
             if quiet {
                 assert!(displayed.is_empty());
             } else {
-                assert_eq!(
-                    displayed.as_slice(),
-                    [(view, "Tauminus - Needs input".to_owned())]
-                );
+                assert_eq!(displayed.as_slice(), [(view, Notice::NeedsInput)]);
             }
         }
+    }
+
+    #[test]
+    fn only_an_agent_notification_tap_returns_the_session_from_the_plugin() {
+        let view = AgentKeyView {
+            host_id: Some("web".into()),
+            instance: "tmux:4242:1700000000".into(),
+            runtime_id: "$2".into(),
+        };
+        let read = |action, extra| {
+            let event = serde_json::from_value(serde_json::json!({
+                "actionId": action, "notification": { "id": 7, "extra": extra },
+            }))
+            .unwrap();
+            opened_session(&event)
+        };
+        assert_eq!(
+            read("tap", serde_json::json!({"agentSession": view})),
+            Some(view.clone())
+        );
+        assert_eq!(
+            read("dismiss", serde_json::json!({"agentSession": view})),
+            None
+        );
+        assert_eq!(read("tap", serde_json::json!({})), None);
+        assert_eq!(
+            read("tap", serde_json::json!({"agentSession": "invalid"})),
+            None
+        );
     }
 
     #[test]
