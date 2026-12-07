@@ -152,13 +152,32 @@ pub enum Event {
     Swept,
     /// The partial was written and read back: its SHA-256.
     Uploaded(String),
-    UploadFailed,
+    /// The upload failed. `left`: the write's own cleanup failed too, so the
+    /// staged file may remain at its path and no stage is held to remove it.
+    UploadFailed {
+        left: bool,
+    },
     Target(TargetFile),
     Exec(ExecVerdict),
     Published(Published),
     /// The partial was removed (`true`) or could not be.
     Discarded(bool),
     Final(ExecVerdict),
+}
+
+impl Event {
+    /// The step consumed the stage and could not remove the staged file: it
+    /// may remain at the partial path, and no stage is left for `settle` to
+    /// remove. Whatever ends the install next has to name the file.
+    #[must_use]
+    pub const fn left_partial(&self) -> bool {
+        matches!(
+            self,
+            Self::UploadFailed { left: true }
+                | Self::Published(Published::Failed { left: true })
+                | Self::Discarded(false)
+        )
+    }
 }
 
 /// How publishing the partial file came out.
@@ -402,8 +421,16 @@ impl Install {
                     self.discard_then(InstallOutcome::Corrupted)
                 }
             }
-            (Stage::Uploading, Event::UploadFailed) => {
-                self.end(InstallOutcome::Failed(FailedAt::Upload))
+            (Stage::Uploading, Event::UploadFailed { left }) => {
+                let failed = InstallOutcome::Failed(FailedAt::Upload);
+                self.end(if left {
+                    InstallOutcome::Left {
+                        path: self.plan.partial.clone(),
+                        cause: Box::new(failed),
+                    }
+                } else {
+                    failed
+                })
             }
             (Stage::Running, Event::Exec(ExecVerdict::Ok)) => {
                 self.stage = Stage::Inspecting;
@@ -1138,9 +1165,15 @@ impl HelperInstaller {
                 Step::Final => Event::Final(self.verdict(&seen, &plan.path, false).await),
             };
             // A change the fence withheld: the policy was saved during the
-            // step, and the step did not change the host.
+            // step, and the withheld change did not reach the host. A step
+            // that consumed the stage and could not take the file back still
+            // says so: the policy change is the cause, and the file is named.
             if seen.fence.withheld() {
-                break InstallOutcome::Rejected(Rejected::PolicyChanged);
+                break left_behind(
+                    &event,
+                    &plan.partial,
+                    InstallOutcome::Rejected(Rejected::PolicyChanged),
+                );
             }
             step = machine.next(event);
         };
@@ -1259,14 +1292,21 @@ impl HelperInstaller {
     async fn upload(&self, seen: &Seen, stage: &mut Option<Box<dyn ProjectStage>>) -> Event {
         let bytes = seen.bundled.bytes();
         if bytes.is_empty() || bytes.len() > super::ports::MAX_HELPER_BYTES {
-            return Event::UploadFailed;
+            return Event::UploadFailed { left: false };
         }
-        let Ok(written) = seen
+        let written = match seen
             .fs
             .write_staged(&seen.plan.partial, bytes, Some(FILE_MODE))
             .await
-        else {
-            return Event::UploadFailed;
+        {
+            Ok(written) => written,
+            // The adapter says in its error when it could not remove what it
+            // staged, and where it is.
+            Err(error) => {
+                return Event::UploadFailed {
+                    left: may_remain(&error),
+                };
+            }
         };
         *stage = Some(written);
         // The stage is private until its permissions are applied, and a file
@@ -1274,7 +1314,7 @@ impl HelperInstaller {
         if let Some(held) = stage.as_mut()
             && held.apply_permissions().await.is_err()
         {
-            return Event::UploadFailed;
+            return Event::UploadFailed { left: false };
         }
         // And a file open for writing cannot be run (`ETXTBSY` on Linux): the
         // writer is flushed and closed before anything runs the file. A deferred
@@ -1282,10 +1322,10 @@ impl HelperInstaller {
         if let Some(held) = stage.as_mut()
             && held.finish_writing().await.is_err()
         {
-            return Event::UploadFailed;
+            return Event::UploadFailed { left: false };
         }
         let Ok(handle) = seen.fs.open_read(&seen.plan.partial).await else {
-            return Event::UploadFailed;
+            return Event::UploadFailed { left: false };
         };
         let want = bytes.len() as u64;
         let mut hasher = Sha256::new();
@@ -1307,7 +1347,7 @@ impl HelperInstaller {
         .await;
         let _ = handle.close().await;
         if read.is_none() {
-            return Event::UploadFailed;
+            return Event::UploadFailed { left: false };
         }
         // A length that differs is a different digest: the machine compares.
         let digest = if offset == want {
@@ -1417,9 +1457,26 @@ impl HelperInstaller {
             Err(error) => Published::Failed {
                 // The adapter says in its error when it could not remove the
                 // staged file, and where it is.
-                left: error.to_string().contains(crate::ports::STAGE_MAY_REMAIN),
+                left: may_remain(&error),
             },
         }
+    }
+}
+
+/// The adapter's error says its own cleanup failed: the staged file may remain.
+fn may_remain(error: &FsError) -> bool {
+    error.to_string().contains(crate::ports::STAGE_MAY_REMAIN)
+}
+
+/// `outcome`, naming the partial when `event` says the step left it behind.
+fn left_behind(event: &Event, partial: &str, outcome: InstallOutcome) -> InstallOutcome {
+    if event.left_partial() {
+        InstallOutcome::Left {
+            path: partial.to_owned(),
+            cause: Box::new(outcome),
+        }
+    } else {
+        outcome
     }
 }
 

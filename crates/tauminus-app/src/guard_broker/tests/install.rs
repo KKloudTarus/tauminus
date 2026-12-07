@@ -10,7 +10,7 @@ use tauminus_domain::OsFamily;
 use tokio::sync::Notify;
 
 use super::fake_host::{
-    FakeFs, HOME, Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig, server,
+    FakeFs, Fault, HOME, Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig, server,
 };
 use super::fakes::{Channels, Policy};
 use crate::guard_broker::install::{
@@ -226,7 +226,9 @@ async fn an_upload_whose_checksum_differs_is_removed_and_reported() {
     for fault in ["corrupt", "longer"] {
         let rig = rig();
         match fault {
-            "corrupt" => rig.fs.state().corrupt_read = true,
+            "corrupt" => {
+                rig.fs.state().faults.insert(Fault::CorruptRead);
+            }
             _ => rig.fs.state().extra_read = 5,
         }
         assert_eq!(install(&rig).await, InstallOutcome::Corrupted, "{fault}");
@@ -496,7 +498,7 @@ async fn a_helper_that_reports_another_version_is_a_failed_check_and_is_not_publ
 #[tokio::test]
 async fn a_publish_that_fails_leaves_no_partial_and_the_old_file() {
     let rig = rig();
-    rig.fs.state().fail_publish = true;
+    rig.fs.state().faults.insert(Fault::Publish);
     assert_eq!(
         install(&rig).await,
         InstallOutcome::Failed(FailedAt::Rename)
@@ -913,8 +915,8 @@ async fn nothing_is_swept_without_a_consent_record() {
 #[tokio::test]
 async fn a_corrupt_upload_whose_removal_failed_is_reported_with_where_it_may_remain() {
     let rig = rig();
-    rig.fs.state().corrupt_read = true;
-    rig.fs.state().fail_discard = true;
+    rig.fs.state().faults.insert(Fault::CorruptRead);
+    rig.fs.state().faults.insert(Fault::Discard);
     let outcome = install(&rig).await;
     let InstallOutcome::Left { path, cause } = &outcome else {
         panic!("{outcome:?}");
@@ -935,7 +937,7 @@ async fn a_corrupt_upload_whose_removal_failed_is_reported_with_where_it_may_rem
     // The same for a failed check, and a failure the final guard meets.
     let rig = self::rig();
     *rig.commands.says.lock().unwrap() = Some("tauminus-guard 9.9.9 protocol 1\n".to_owned());
-    rig.fs.state().fail_discard = true;
+    rig.fs.state().faults.insert(Fault::Discard);
     assert!(matches!(
         install(&rig).await,
         InstallOutcome::Left {
@@ -943,6 +945,144 @@ async fn a_corrupt_upload_whose_removal_failed_is_reported_with_where_it_may_rem
             ..
         } if *cause == InstallOutcome::CheckFailed
     ));
+}
+
+/// Sets up a fault on a rig.
+type Setup = fn(&Rig);
+
+/// The ways an install ends once the partial is on the host: a name, the
+/// fault, and the outcome the install ends with when the partial is removed.
+fn ends_after_the_upload() -> [(&'static str, Setup, InstallOutcome); 9] {
+    let bump: Setup = |rig| {
+        let guard = Arc::clone(&rig.guard);
+        rig.fs.state().on_lstat = Some((
+            helper_path(),
+            Box::new(move || guard.0.lock().unwrap().revision += 1),
+        ));
+    };
+    let retarget: Setup = |rig| {
+        let bindings = Arc::clone(&rig.bindings);
+        rig.fs.state().on_lstat = Some((
+            helper_path(),
+            Box::new(move || *bindings.0.lock().unwrap() = "login-b".to_owned()),
+        ));
+    };
+    let bump_at_publish: Setup = |rig| {
+        let fs = rig.fs.clone();
+        let guard = Arc::clone(&rig.guard);
+        rig.fs.state().on_lstat = Some((
+            helper_path(),
+            Box::new(move || {
+                fs.state().on_lstat = Some((
+                    helper_path(),
+                    Box::new(move || guard.0.lock().unwrap().revision += 1),
+                ));
+            }),
+        ));
+    };
+    [
+        (
+            "the link drops during the upload's write",
+            |rig| {
+                rig.fs.state().faults.insert(Fault::Write);
+            },
+            InstallOutcome::Failed(FailedAt::Upload),
+        ),
+        (
+            "the read-back differs",
+            |rig| {
+                rig.fs.state().faults.insert(Fault::CorruptRead);
+            },
+            InstallOutcome::Corrupted,
+        ),
+        (
+            "the staged file says another version",
+            |rig| {
+                *rig.commands.says.lock().unwrap() =
+                    Some("tauminus-guard 9.9.9 protocol 1\n".to_owned());
+            },
+            InstallOutcome::CheckFailed,
+        ),
+        (
+            "the link drops while the staged file runs",
+            |rig| {
+                *rig.commands.refuse.lock().unwrap() =
+                    Some((255, "ssh: the connection closed".to_owned()));
+            },
+            InstallOutcome::CheckFailed,
+        ),
+        (
+            "the home runs nothing",
+            |rig| {
+                *rig.commands.refuse.lock().unwrap() =
+                    Some((126, "sh: Permission denied".to_owned()));
+            },
+            InstallOutcome::NoExec,
+        ),
+        (
+            "the link drops while the target is looked at",
+            |rig| {
+                rig.fs.state().drop_looks.insert(helper_path(), 1);
+            },
+            InstallOutcome::Unsafe,
+        ),
+        (
+            "the policy is saved before the publish",
+            bump,
+            InstallOutcome::Rejected(Rejected::PolicyChanged),
+        ),
+        (
+            "the host is retargeted before the publish",
+            retarget,
+            InstallOutcome::Rejected(Rejected::Differs),
+        ),
+        (
+            "the policy is saved during the publish's last look",
+            bump_at_publish,
+            InstallOutcome::Rejected(Rejected::PolicyChanged),
+        ),
+    ]
+}
+
+/// Every way an install ends once the partial is on the host, with its
+/// removal failing: the outcome names the partial and keeps why the install
+/// ended. A step that consumed the stage (the upload's own write, the publish)
+/// cannot hand it to the final removal, so it has to carry what its own
+/// cleanup said.
+#[tokio::test]
+async fn every_end_after_the_upload_whose_removal_fails_names_the_partial() {
+    for (name, setup, cause) in ends_after_the_upload() {
+        let rig = rig();
+        let asked = request(&offer(&rig).await);
+        setup(&rig);
+        rig.fs.state().faults.insert(Fault::Discard);
+        let outcome = rig.installer.install(asked, Origin::User).await;
+        let InstallOutcome::Left { path, cause: why } = &outcome else {
+            panic!("{name}: {outcome:?}");
+        };
+        assert_eq!(**why, cause, "{name}");
+        assert!(path.contains(".partial-"), "{name}: {path}");
+        assert!(rig.fs.node(path).is_some(), "{name}: the partial is gone");
+        assert_eq!(rig.fs.partials().len(), 1, "{name}");
+        assert!(rig.fs.node(&helper_path()).is_none(), "{name}: published");
+        let message = outcome.message();
+        assert!(message.contains("may remain"), "{name}: {message}");
+        assert!(message.contains(path.as_str()), "{name}: {message}");
+        // The removal works: the same end, with nothing left.
+        let rig = self::rig();
+        let asked = request(&offer(&rig).await);
+        setup(&rig);
+        assert_eq!(
+            rig.installer.install(asked, Origin::User).await,
+            cause,
+            "{name}, removed"
+        );
+        assert!(
+            rig.fs.partials().is_empty(),
+            "{name}: {:?}",
+            rig.fs.partials()
+        );
+    }
 }
 
 #[tokio::test]
@@ -999,8 +1139,8 @@ fn a_file_still_open_for_writing_is_busy_and_not_a_noexec_home() {
 #[tokio::test]
 async fn a_failed_rename_whose_cleanup_failed_too_names_the_partial() {
     let rig = rig();
-    rig.fs.state().fail_publish = true;
-    rig.fs.state().fail_discard = true;
+    rig.fs.state().faults.insert(Fault::Publish);
+    rig.fs.state().faults.insert(Fault::Discard);
     let outcome = install(&rig).await;
     let InstallOutcome::Left { path, cause } = &outcome else {
         panic!("{outcome:?}");
@@ -1014,7 +1154,7 @@ async fn a_failed_rename_whose_cleanup_failed_too_names_the_partial() {
     assert_eq!(rig.fs.partials().len(), 1);
     // Without the cleanup failure the same rename failure says it was removed.
     let rig = self::rig();
-    rig.fs.state().fail_publish = true;
+    rig.fs.state().faults.insert(Fault::Publish);
     let outcome = install(&rig).await;
     assert_eq!(outcome, InstallOutcome::Failed(FailedAt::Rename));
     assert!(outcome.message().contains("was removed"));

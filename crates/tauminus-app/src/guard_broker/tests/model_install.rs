@@ -46,7 +46,8 @@ fn events() -> Vec<Event> {
         Event::FolderFailed,
         Event::Uploaded(good.clone()),
         Event::Uploaded("cd".repeat(32)),
-        Event::UploadFailed,
+        Event::UploadFailed { left: false },
+        Event::UploadFailed { left: true },
         Event::Target(TargetFile::Absent),
         Event::Target(TargetFile::Trusted),
         Event::Target(TargetFile::Unsafe),
@@ -120,7 +121,7 @@ fn observe(step: &Step, event_before: &Event, trace: &mut Trace, origin: Origin)
         Step::Done(outcome) => {
             assert!(
                 !trace.partial_exists
-                    || matches!(event_before, Event::UploadFailed)
+                    || matches!(event_before, Event::UploadFailed { left: false })
                     || matches!(outcome, InstallOutcome::Left { .. }),
                 "ended with the partial file left: {outcome:?}"
             );
@@ -200,7 +201,8 @@ fn every_complete_install_ends_with_a_known_outcome_and_no_partial_file() {
             Step::Upload => vec![
                 Event::Uploaded(good),
                 Event::Uploaded("cd".repeat(32)),
-                Event::UploadFailed,
+                Event::UploadFailed { left: false },
+                Event::UploadFailed { left: true },
             ],
             Step::Inspect => vec![
                 Event::Target(TargetFile::Absent),

@@ -61,13 +61,10 @@ pub(super) struct FsState {
     pub(super) nodes: BTreeMap<String, Node>,
     /// Every write: `mkdir`, `write`, `publish`, `discard`.
     pub(super) writes: Vec<String>,
-    /// The read-back of a written file differs.
-    pub(super) corrupt_read: bool,
+    /// The faults the files show: each makes one kind of request fail.
+    pub(super) faults: BTreeSet<Fault>,
     /// The read-back has this many bytes more than were written.
     pub(super) extra_read: usize,
-    pub(super) fail_publish: bool,
-    /// Removing a staged file fails.
-    pub(super) fail_discard: bool,
     /// The staged files whose write handle is open: such a file cannot be run.
     pub(super) open_writers: BTreeSet<String>,
     /// The seconds since the epoch each path was last changed; `NOW` when absent.
@@ -81,6 +78,21 @@ pub(super) struct FsState {
     /// The looks (`lstat`, `list`) at a path that fail with a dropped link
     /// before it answers again: the count left for each path.
     pub(super) drop_looks: BTreeMap<String, usize>,
+}
+
+/// A fault of the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Fault {
+    /// The read-back of a written file differs.
+    CorruptRead,
+    /// The rename that publishes a staged file fails.
+    Publish,
+    /// Removing a staged file fails.
+    Discard,
+    /// The upload's write fails after the file is created, as a link that
+    /// drops mid-upload does: the write removes what it staged, unless
+    /// removing fails too.
+    Write,
 }
 
 /// The files of a host, and the fence the changes of this view go out under,
@@ -178,6 +190,25 @@ impl FakeFs {
             .filter(|path| path.contains(".partial-"))
             .cloned()
             .collect()
+    }
+
+    /// Removes the staged file at `path` after `failed`, as the adapter's
+    /// cleanup does: when the removal fails, the file stays and the error says
+    /// it may remain.
+    fn take_back(&self, path: &str, failed: FsError) -> Result<(), FsError> {
+        {
+            let mut state = self.state();
+            state.open_writers.remove(path);
+            if state.faults.contains(&Fault::Discard) {
+                return Err(FsError::Io(format!(
+                    "{failed}; {} {path}: the link dropped",
+                    crate::ports::STAGE_MAY_REMAIN
+                )));
+            }
+            state.nodes.remove(path);
+        }
+        self.note(format!("discard {path}"));
+        Err(failed)
     }
 
     /// Runs the `on_lstat` hook if it is for `path`: a look at it is held while
@@ -294,25 +325,19 @@ impl Stage {
                 Ok(())
             }
             Ok(failed) => failed,
-            Err(withheld) => {
-                {
-                    let mut state = fs.state();
-                    state.nodes.remove(&path);
-                    state.open_writers.remove(&path);
-                }
-                fs.note(format!("discard {path}"));
-                Err(withheld)
-            }
+            // The adapter takes the staged file back past the fence; when that
+            // fails too, its error names the file.
+            Err(withheld) => fs.take_back(&path, withheld),
         }
     }
 
     fn finish(self, to: &str, replace: bool) -> Result<(), FsError> {
         let mut state = self.fs.state();
         let exists = state.nodes.contains_key(to);
-        let refuse = state.fail_publish || (exists && !replace);
+        let refuse = state.faults.contains(&Fault::Publish) || (exists && !replace);
         let node = state.nodes.remove(&self.path);
         state.open_writers.remove(&self.path);
-        if refuse && state.fail_discard {
+        if refuse && state.faults.contains(&Fault::Discard) {
             // The publish failed and so did the removal: the file stays, and the
             // error says so the way the adapter does.
             if let Some(node) = node {
@@ -391,7 +416,7 @@ impl ProjectStage for Stage {
 
     fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
         Box::pin(async move {
-            if self.fs.state().fail_discard {
+            if self.fs.state().faults.contains(&Fault::Discard) {
                 return Err(FsError::Unsupported("link dropped".into()));
             }
             self.fs.state().nodes.remove(&self.path);
@@ -466,7 +491,7 @@ impl ProjectFs for FakeFs {
                 return Err(FsError::NotFound(path.to_owned()));
             };
             let mut bytes = bytes.clone();
-            if state.corrupt_read
+            if state.faults.contains(&Fault::CorruptRead)
                 && let Some(first) = bytes.first_mut()
             {
                 *first ^= 0xff;
@@ -502,6 +527,12 @@ impl ProjectFs for FakeFs {
                 self.state().open_writers.insert(staged_path.to_owned());
                 self.note(format!("write {staged_path} {}", data.len()));
             })?;
+            if self.state().faults.contains(&Fault::Write) {
+                self.take_back(
+                    staged_path,
+                    FsError::Disconnected("the link dropped".into()),
+                )?;
+            }
             let node = self.node(staged_path).unwrap();
             Ok(Box::new(Stage {
                 fs: self.clone(),
