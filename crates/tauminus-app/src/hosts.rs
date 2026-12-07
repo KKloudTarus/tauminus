@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, watch};
 use crate::link_settings::LinkSettingsSource;
 use crate::ports::{
     ConfigHost, HostStore, ImportDeadline, ImportExpired, ImportPublicationUncertain,
-    SshConfigSource, StoreError, StoreVersion,
+    SshConfigSource, StoreError, StoreLock, StoreVersion,
 };
 
 /// A change to one saved forwarding rule. Each edit reads the owning host while the book is locked.
@@ -403,6 +403,26 @@ impl PolicyMarks {
     }
 }
 
+/// See [`HostBook::policy_fence`].
+struct PolicyFence {
+    order: Arc<StdMutex<()>>,
+    marks: PolicyMarks,
+    id: HostId,
+    revision: u64,
+}
+
+impl crate::ports::QueueFence for PolicyFence {
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), crate::ports::Withheld> {
+        // The order lock, then the marks' lock: the order a change publishes in.
+        let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.marks.revision(&self.id).map(PolicyRevision::get) != Some(self.revision) {
+            return Err(crate::ports::Withheld::Stale);
+        }
+        queue();
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct LoginRevision {
     transport: watch::Sender<u64>,
@@ -600,6 +620,30 @@ impl HostBook {
         Reading::new(self.inventory.lock().await)
     }
 
+    /// Reads and publishes the persisted inventory, then holds both writer locks
+    /// through a change that depends on the reviewed assignments.
+    ///
+    /// # Errors
+    /// Returns a store error when the inventory cannot be locked or refreshed.
+    pub async fn reading_saved(
+        &self,
+    ) -> Result<(Reading<'_, Inventory>, StoreLock), HostBookError> {
+        let mut current = self.inventory.lock().await;
+        for _ in 0..3 {
+            let writers = self.store.hold_writers().await?;
+            let (loaded, version) = self.store.load().await?;
+            if version == self.version() {
+                return Ok((Reading::new(current), writers));
+            }
+            // Reconciliation may itself save policy revisions. Release the file
+            // lock for that version-checked save, then verify under the lock again.
+            drop(writers);
+            self.adopt_loaded(&mut current, loaded, version, None)
+                .await?;
+        }
+        Err(StoreError::Conflict.into())
+    }
+
     /// The decision whether an agent may start on `host` (ADR 0006, ADR 0038):
     /// not where the prod guard is on, nor where its state cannot be read. The
     /// fence is the list's revision read under the same lock as the guard: an
@@ -640,6 +684,19 @@ impl HostBook {
     /// whatever holds the handle. O(1).
     pub fn policy_marks(&self) -> PolicyMarks {
         self.marks.clone()
+    }
+
+    /// A fence over the policy of `id` at `revision`: a request sent under it
+    /// is queued only while the host's policy is still at `revision`, checked
+    /// under the lock a saved change takes to move the revision. A host no
+    /// longer saved withholds everything.
+    pub fn policy_fence(&self, id: &HostId, revision: u64) -> Arc<dyn crate::ports::QueueFence> {
+        Arc::new(PolicyFence {
+            order: Arc::clone(&self.order),
+            marks: self.marks.clone(),
+            id: id.clone(),
+            revision,
+        })
     }
 
     /// Follows transport and channel settings for a saved shell or tmux open.
@@ -1210,6 +1267,19 @@ impl HostBook {
     /// O(d·p).
     pub async fn guard_policy(&self, id: &HostId) -> Result<Policy, HostsError> {
         self.inventory.lock().await.guard_policy(id)
+    }
+
+    /// The guard policy of a host and its label, read under one lock: both
+    /// belong to the same saved list, so the label is the name a `prod`
+    /// policy of that revision asks for. O(log H + d·p).
+    pub async fn guard_policy_named(&self, id: &HostId) -> Result<(Policy, String), HostsError> {
+        let inventory = self.inventory.lock().await;
+        let policy = inventory.guard_policy(id)?;
+        let label = inventory
+            .host(id)
+            .map(|host| host.label.as_str().to_owned())
+            .ok_or_else(|| HostsError::NoSuchHost(id.clone()))?;
+        Ok((policy, label))
     }
 
     /// The current revision of a host's guard policy, for a verdict made

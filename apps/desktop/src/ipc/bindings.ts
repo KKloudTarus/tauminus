@@ -206,6 +206,8 @@ export const commands = {
 	hostEditForward: (id: string, edit: ForwardEditSpec) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_edit_forward", { id, edit })),
 	/**  Changes the picker flag without resubmitting connection settings or notes. */
 	hostSetFavourite: (id: string, favourite: boolean) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_favourite", { id, favourite })),
+	/**  Changes a single startup choice on the current saved host. */
+	hostSetStartupSnippet: (id: string, snippet: string, enabled: boolean) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_startup_snippet", { id, snippet, enabled })),
 	/**
 	 *  Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
 	 *  host would once saved with its group's settings, and closes the
@@ -256,7 +258,7 @@ export const commands = {
 	 *  The text to type to run a snippet: placeholders filled from `values`
 	 *  or their defaults, each line ended by Enter.
 	 */
-	snippetCommand: (id: string, values: { [key in string]: string }) => typedError<string, CommandError>(__TAURI_INVOKE("snippet_command", { id, values })),
+	snippetCommand: (id: string, values: { [key in string]: string }, expectedBody: string | null) => typedError<string, CommandError>(__TAURI_INVOKE("snippet_command", { id, values, expectedBody })),
 	/**  What to type into a new shell on a saved host. */
 	hostStartup: (host: string) => typedError<StartupView, CommandError>(__TAURI_INVOKE("host_startup", { host })),
 	triggerSetsList: () => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_sets_list")),
@@ -332,6 +334,8 @@ export const commands = {
 	 *  a capability that depends on it is `limited` with the condition.
 	 */
 	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
+	agentHookEntries: (hostId: string | null) => typedError<HookEntryView[], CommandError>(__TAURI_INVOKE("agent_hook_entries", { hostId })),
+	agentHookRemove: (hostId: string | null, id: string, confirmed: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("agent_hook_remove", { hostId, id, confirmed })),
 	/**
 	 *  Starts an agent in a new runtime session and answers with its key. The
 	 *  session opens without agent forwarding and gets no password fill or
@@ -381,6 +385,38 @@ export const commands = {
 	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
+	/**
+	 *  What the host has of the guard helper and of its broker. Reads the host and
+	 *  changes nothing on it.
+	 */
+	guardHelperStatus: (hostId: string) => typedError<GuardHelperStatusView, CommandError>(__TAURI_INVOKE("guard_helper_status", { hostId })),
+	/**
+	 *  The login the host resolves to now, read without connecting and without
+	 *  reading the host: what a view compares the login of a shown status with.
+	 *  `null` when the host does not resolve to a login.
+	 */
+	guardHelperLogin: (hostId: string) => typedError<{
+	binding: string,
+	endpoint: string,
+	via: string[],
+} | null, CommandError>(__TAURI_INVOKE("guard_helper_login", { hostId })),
+	/**
+	 *  Installs the helper on the host, after the user's yes. The dialog's offer
+	 *  comes back as the request: the host and the account are read again and the
+	 *  install runs only if they are what the user saw.
+	 */
+	guardHelperInstall: (request: InstallRequestView) => typedError<GuardInstallResultView, CommandError>(__TAURI_INVOKE("guard_helper_install", { request })),
+	/**
+	 *  Answers a call that waits for the user. The reply is written only if the
+	 *  request names a call of the live run under the revision it was held under.
+	 */
+	guardReply: (reply: GuardReplyView) => typedError<null, CommandError>(__TAURI_INVOKE("guard_reply", { reply })),
+	/**
+	 *  Streams the calls that wait for the user: those waiting now, then each new
+	 *  one once, and the end of each. A subscription that falls behind, or is
+	 *  replaced by a newer one, gets a `closed` event and the view subscribes again.
+	 */
+	guardApprovals: (onEvent: Channel<GuardApprovalEventView>) => typedError<null, CommandError>(__TAURI_INVOKE("guard_approvals", { onEvent })),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**  Named snapshots, including previously imported workspaces, in saved order. */
@@ -690,14 +726,28 @@ export const commands = {
 	 *  Opens SFTP to a saved host, on the connection its forwards share, with
 	 *  any question on `on_prompt`.
 	 */
-	sftpOpen: (host: string, onPrompt: Channel<PromptRequest>) => typedError<SftpHandle, CommandError>(__TAURI_INVOKE("sftp_open", { host, onPrompt })),
+	sftpOpen: (host: string, onPrompt: Channel<PromptRequest>, onClosed: Channel<null>) => typedError<SftpHandle, CommandError>(__TAURI_INVOKE("sftp_open", { host, onPrompt, onClosed })),
 	sftpClose: (id: number) => __TAURI_INVOKE<void>("sftp_close", { id }),
 	/**  A remote folder's entries, at most 100 000. */
 	sftpList: (id: number, path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
 	/**  One change to the server's files. */
-	sftpChange: (id: number, change: ChangeSpec) => typedError<null, CommandError>(__TAURI_INVOKE("sftp_change", { id, change })),
+	sftpChange: (id: number, change: ChangeSpec) => typedError<{
+	id: number,
+	workPath: string,
+} | null, CommandError>(__TAURI_INVOKE("sftp_change", { id, change })),
+	/**  Local changes initiated in a file pane. Removing a directory requires it to be empty. */
+	localChange: (change: ChangeSpec) => typedError<{
+	id: number,
+	workPath: string,
+} | null, CommandError>(__TAURI_INVOKE("local_change", { change })),
+	/**  Opens the native multi-file or folder picker for a local transfer source. */
+	transferPick: (folder: boolean) => typedError<string[], CommandError>(__TAURI_INVOKE("transfer_pick", { folder })),
+	/**  Queues a local file through the same anchored reader used for project downloads. */
+	transferLocal: (path: string, into: string) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into })),
 	/**  A folder on this machine. Links are listed as links, not followed. */
 	localList: (path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("local_list", { path })),
+	/**  Inspects only the selected local path without following its final symlink. */
+	localEntry: (path: string) => typedError<EntryView, CommandError>(__TAURI_INVOKE("local_entry", { path })),
 	/**  The user's home folder, where the local side starts. */
 	localHome: () => typedError<string, CommandError>(__TAURI_INVOKE("local_home")),
 	/**  Copies a remote file into a local folder under its checked name. */
@@ -723,9 +773,9 @@ export const commands = {
 	/**  Stops a transfer and keeps its part file, or holds a waiting one back. */
 	transferPause: (id: number) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_pause", { id })),
 	/**  Puts a paused transfer back in the queue at its old place. */
-	transferResume: (id: number) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resume", { id })),
+	transferResume: (id: number, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resume", { id, onPrompt })),
 	/**  Queues a failed transfer again. */
-	transferRetry: (id: number) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_retry", { id })),
+	transferRetry: (id: number, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_retry", { id, onPrompt })),
 	/**  Removes the finished rows from the list. No file is touched. */
 	transfersClearHistory: () => __TAURI_INVOKE<number>("transfers_clear_history"),
 	/**
@@ -735,7 +785,7 @@ export const commands = {
 	 */
 	transfersAck: (acks: AckSpec[]) => __TAURI_INVOKE<void>("transfers_ack", { acks }),
 	/**  Sends each later drop of files on the window to `on_drop`. */
-	fileDrops: (onDrop: Channel<DroppedFiles>) => __TAURI_INVOKE<void>("file_drops", { onDrop }),
+	fileDrops: (onDrop: Channel<DroppedFiles_Deserialize>) => __TAURI_INVOKE<void>("file_drops", { onDrop }),
 	/**
 	 *  Checks the readings of a command line about to run on a saved host
 	 *  against its prod guard. Lines are never logged: they may hold a secret
@@ -787,10 +837,12 @@ export const commands = {
 	 *  once now, either way; the check runs here, not in the view.
 	 */
 	vaultSetPresence: (on: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("vault_set_presence", { on })),
+	knownHostsList: () => typedError<KnownHostView[], CommandError>(__TAURI_INVOKE("known_hosts_list")),
+	knownHostRemove: (line: number, token: string) => typedError<null, CommandError>(__TAURI_INVOKE("known_host_remove", { line, token })),
 	identitiesList: () => typedError<IdentityView[], CommandError>(__TAURI_INVOKE("identities_list")),
 	/**  Adds or edits an identity. Returns its id. */
 	identitySave: (identity: IdentityEdit) => typedError<string, CommandError>(__TAURI_INVOKE("identity_save", { identity })),
-	identityDelete: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("identity_delete", { id })),
+	identityDelete: (id: string, expectedHosts: ([string, string])[]) => typedError<null, CommandError>(__TAURI_INVOKE("identity_delete", { id, expectedHosts })),
 	/**
 	 *  Adds an identity's public key to `~/.ssh/authorized_keys` on a saved
 	 *  host, signing in as a connect to that host would, prompts included.
@@ -1081,13 +1133,27 @@ export type AgentRowView = {
 	stale: boolean,
 	/**  When the status last changed, on the host's clock. */
 	changedMs: number | null,
+	/**  When the host last confirmed the status, including a repeated report. */
+	confirmedMs: number | null,
 	attached: boolean,
 	/**  A Completed or Failed result this device has not shown. */
 	unseen: boolean,
+	/**  Changes on fresh status evidence after a local cancel request. */
+	cancelReport: number,
 	/**  The agent CLI's conversation id, to resume it; never the identity. */
 	conversation: string | null,
 	/**  What reports status on the session's host. */
 	tracked: string,
+	/**
+	 *  The tmux pane the agent runs in (`%N` without the `%`), or `null` when
+	 *  it is not known: the pane a row focuses among its tab's panes.
+	 */
+	pane: number | null,
+	/**
+	 *  Stable chronological sort key, compared lexically. A tmux session number
+	 *  breaks ties only within its host and server.
+	 */
+	startOrder: string,
 };
 
 /**  What to start. */
@@ -1107,6 +1173,26 @@ export type AgentStartView = {
 export type AnswerSpec = { kind: "trustHostKey"; remember: boolean } | { kind: "secret"; value: string } | { kind: "responses"; values: string[] } | { kind: "cancel" };
 
 export type ApplyModeSpec = "now" | "apply" | "newSessions" | "reconnect" | "restart";
+
+/**  A call that waits for the user, once. */
+export type ApprovalView = {
+	hostId: string,
+	/**
+	 *  The channel run and the broker's request id: a call is named by the two,
+	 *  and a run number is never used twice.
+	 */
+	run: string,
+	id: string,
+	/**  The policy revision the call was held under. */
+	revision: string,
+	/**  An Allow needs the typed host name; the name is not here. */
+	confirmRequired: boolean,
+	agent: string,
+	session: string | null,
+	cwd: string,
+	command: string,
+	findings: FindingView[],
+};
 
 export type AuthMethodSpec = "agent" | "publicKey" | "keyboardInteractive" | "password";
 
@@ -1132,6 +1218,16 @@ export type BranchSnapshot = {
 	maxPathBytes: number,
 	maxPathsBytes: number,
 };
+
+export type BrokerStateView = 
+/**  No broker runs for the host. */
+{ state: "none" } | { state: "starting" } | { state: "live" } | 
+/**  The channel ended; the next try is after a wait. */
+{ state: "waiting"; reason: string } | 
+/**  A retry cannot cure it. */
+{ state: "needsAttention"; reason: string } | 
+/**  The host cannot run a broker until the user acts. */
+{ state: "blocked"; reason: string };
 
 /**  One opened folder of the folder browser. */
 export type BrowseView = {
@@ -1167,7 +1263,7 @@ export type ChallengeFieldSpec = {
 	echo: boolean,
 };
 
-export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
+export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "transferMkdir"; parent: string; name: string; local_source: boolean; mode: number | null; modified?: number | null } | { kind: "sealDirectory"; id: number; children: number[] } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
 
 export type ChangeView = {
 	path: string,
@@ -1183,6 +1279,19 @@ export type CheckFor =
 { kind: "host"; host?: string | null } | 
 /**  A new folder for this project, on its own host. Its own folder passes. */
 { kind: "project"; id: string };
+
+/**
+ *  A login: the one a status was read under, or the one a host resolves to
+ *  now. `binding` is opaque: equal bindings are the same route, effective
+ *  user and identity. A view shows a status only while its binding is the
+ *  host's current one. `endpoint` is the destination's `user@host:port` after
+ *  any identity override, and `via` the jump hosts in order.
+ */
+export type CheckedLoginView = {
+	binding: string,
+	endpoint: string,
+	via: string[],
+};
 
 export type ClashView = {
 	record: string,
@@ -1308,6 +1417,12 @@ export type DirectionSpec = "download" | "upload" |
 /**  From one host to another, through this machine. */
 "copy";
 
+/**  One change to the server's files. */
+export type DirectoryWork = {
+	id: number,
+	workPath: string,
+};
+
 export type DiscoveryView = {
 	name: string,
 	path: string,
@@ -1318,8 +1433,19 @@ export type DiscoveryView = {
 	observedMs: number | null,
 };
 
-export type DroppedFiles = {
+export type DroppedFiles = DroppedFiles_Serialize | DroppedFiles_Deserialize;
+
+export type DroppedFiles_Deserialize = {
 	paths: string[],
+	error: string | null,
+	/**  Where they were dropped, in CSS pixels from the window's top left. */
+	x: number | null,
+	y: number | null,
+};
+
+export type DroppedFiles_Serialize = {
+	paths: string[],
+	error?: string | null,
 	/**  Where they were dropped, in CSS pixels from the window's top left. */
 	x: number | null,
 	y: number | null,
@@ -1342,7 +1468,9 @@ export type EndpointSpec = {
 	port: number,
 };
 
-export type EntryKindSpec = "file" | "dir" | "link" | "other" | "noAccess";
+export type EntryKindSpec = "file" | "dir" | "link" | "other" | "noAccess" | 
+/**  The server left the type out. */
+"unknown";
 
 /**  One entry of a folder, here or on the server. */
 export type EntryView = {
@@ -1517,6 +1645,11 @@ export type FillOfferView = {
 	identity: string | null,
 	/**  The login it is for: `user@address`. */
 	login: string,
+};
+
+export type FindingView = {
+	rule: string,
+	command: string,
 };
 
 /**
@@ -1837,6 +1970,23 @@ export type GroupView = {
 	settings: SettingsSpec,
 };
 
+export type GuardActionView = "install" | "update" | "retry";
+
+export type GuardApprovalEventView = { kind: "request"; approval: ApprovalView } | 
+/**  A call the view showed is over, with the sentence for the dialog. */
+{ kind: "withdrawn"; hostId: string; run: string; id: string; reason: string } | 
+/**
+ *  The subscription ended: the backend dropped it because the view fell
+ *  behind, or a newer subscription took its place. Subscribing again gives
+ *  the calls that wait, once more.
+ */
+{ kind: "closed" } | 
+/**
+ *  Nothing happened: sent now and then so a channel whose window is gone is
+ *  noticed and its subscription released.
+ */
+{ kind: "alive" };
+
 /**
  *  What a verdict asks of the user, from least to most. On a host tagged
  *  `prod`, `highImpact` and `unread` ask for the typed host name; the
@@ -1844,12 +1994,51 @@ export type GroupView = {
  */
 export type GuardClass = "clean" | "ask" | "unread" | "highImpact";
 
+export type GuardDecisionView = "allow" | "deny";
+
 export type GuardFinding = {
 	/**  A stable rule name such as `recursive-delete`. */
 	rule: string,
 	reason: string,
 	/**  The command as the shell would run it, at most 200 characters. */
 	command: string,
+};
+
+export type GuardHelperStatusView = {
+	hostId: string,
+	/**  `null` when the host could not be reached: no advice is given then. */
+	login: CheckedLoginView | null,
+	helper: HelperStateView,
+	broker: BrokerStateView,
+};
+
+export type GuardInstallResultView = {
+	installed: boolean,
+	/**
+	 *  A fixed id: `installed`, `rejected`, `left` (the partial file may remain
+	 *  at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
+	 *  `unsafe`, `publishUnsupported` (the host's SFTP server lacks the
+	 *  extension `message` names) or `failed`.
+	 */
+	kind: string,
+	message: string,
+};
+
+/**  The reply of the user to one call that waits. */
+export type GuardReplyView = {
+	hostId: string,
+	/**  The run and request id the approval named, as it gave them. */
+	run: string,
+	id: string,
+	/**  The policy revision the approval named. */
+	revision: string,
+	decision: GuardDecisionView,
+	/**
+	 *  The host name the user typed. An Allow on a host that asks for it
+	 *  (`ApprovalView::confirm_required`) is refused without the right one; a
+	 *  Deny never needs it.
+	 */
+	confirmName: string | null,
 };
 
 /**  The prod guard's settings on a host or group. */
@@ -1876,6 +2065,16 @@ export type GuardVerdict = {
 	 */
 	class: GuardClass,
 };
+
+export type HelperStateView = { state: "installed"; path: string; version: string } | 
+/**
+ *  Agents are unavailable on the host: `reason` says why in words and `code`
+ *  is a fixed id. `action` is what the user can do, and `offer` is the
+ *  install that action confirms. `remove` is the step the user takes by
+ *  hand when a file that fails its check is at the helper's path: the app
+ *  never replaces it.
+ */
+{ state: "unavailable"; code: string; reason: string; action: GuardActionView | null; offer: InstallOfferView | null; remove: RemoveStepView | null };
 
 /**  A Herdr terminal's name, and the space its label names. */
 export type HerdrOriginView = {
@@ -1941,6 +2140,24 @@ export type HitView = {
 	style: number,
 	start: number,
 	end: number,
+};
+
+export type HookEntryView = {
+	id: string,
+	confirmed: boolean,
+	agent: string,
+	file: string,
+	line: string,
+};
+
+/**
+ *  One action of an install on the host: how it gets there, the request or the
+ *  command with its path, and the case it runs in (`null`: it always runs).
+ */
+export type HostActionView = {
+	transport: TransportView,
+	action: string,
+	when: string | null,
 };
 
 export type HostDependenciesView = {
@@ -2090,6 +2307,7 @@ export type IdentityEdit = {
 	user?: string | null,
 	password?: string | null,
 	privateKey?: string | null,
+	certificate?: string | null,
 	passphrase?: string | null,
 	generate?: KeyKindSpec | null,
 	/**  Whether this device shares it through sync; left out keeps it. */
@@ -2109,6 +2327,7 @@ export type IdentityView = {
 	hasPassword: boolean,
 	hasKey: boolean,
 	publicKey: string | null,
+	certificateValidity: [string, string] | null,
 	/**  This device shares it through sync. */
 	sync: boolean,
 	/**  Where a password manager holds a secret: names only. */
@@ -2201,6 +2420,36 @@ export type InspectorSpec = {
 
 export type InstallEvent = { kind: "step"; index: number; total: number; command: string } | { kind: "log"; line: string };
 
+/**  What the dialog of **Install helper** shows and confirms. */
+export type InstallOfferView = {
+	version: string,
+	sha256: string,
+	size: number,
+	account: string,
+	path: string,
+	/**
+	 *  What the install does on the host, in the order it does it, as the
+	 *  backend builds it from the steps it runs.
+	 */
+	steps: HostActionView[],
+	/**  The read-only lookups, in summary. */
+	lookups: HostActionView[],
+	/**
+	 *  The guard is on for the host: the install asks for its typed name. The
+	 *  name is not here, so a caller has nothing to echo: the backend compares
+	 *  what was typed with the host's own name.
+	 */
+	confirmRequired: boolean,
+	/**
+	 *  The digest of this offer (host, version, bundled digest, size, account,
+	 *  path, folders, the host's policy revision and the steps). The install must carry it
+	 *  back and the backend recomputes it, so an install is bound to the offer
+	 *  the user was shown.
+	 */
+	digest: string,
+	update: boolean,
+};
+
 export type InstallPlanView = {
 	operation: DependencyActionView,
 	sessions: string[],
@@ -2214,6 +2463,16 @@ export type InstallPlanView = {
 	commands: string[],
 	confirmName: string | null,
 	expiresMs: number | null,
+};
+
+/**
+ *  What the user confirmed in the dialog: the digest of the offer as it was
+ *  shown, and the host name typed when the offer asks for it.
+ */
+export type InstallRequestView = {
+	hostId: string,
+	digest: string,
+	confirmName: string | null,
 };
 
 export type InstallStatusView = {
@@ -2283,6 +2542,17 @@ export type KeychainSpec = { kind: "unavailable"; reason: string } | { kind: "of
  *  keychain's key is used.
  */
 { kind: "on"; presence: boolean };
+
+/**  One known host key, with public metadata and an opaque token for owned records. */
+export type KnownHostView = {
+	host: string,
+	algorithm: string,
+	fingerprint: string,
+	source: string,
+	status: string,
+	line: number,
+	token: string | null,
+};
 
 export type KnownView = "yes" | "no" | "unknown";
 
@@ -2788,6 +3058,19 @@ export type RefusalView = {
 	manual: string | null,
 };
 
+/**
+ *  The manual step that clears the helper's path: the login it applies to
+ *  as `user@host:port` with the jump hosts it goes through, the file, and the
+ *  command that removes it, quoted for a POSIX shell.
+ */
+export type RemoveStepView = {
+	target: string,
+	/**  `user@host:port` of each jump host, in order; empty for a direct login. */
+	via: string[],
+	path: string,
+	command: string,
+};
+
 export type ReportView = {
 	/**  Milliseconds since the Unix epoch. */
 	at: number | null,
@@ -3258,13 +3541,16 @@ export type SnippetInput = {
 	id?: string | null,
 	name: string,
 	folder?: string | null,
+	description?: string | null,
 	body: string,
 };
 
 export type SnippetView = {
 	id: string,
+	startup_ref: string,
 	name: string,
 	folder: string | null,
+	description: string,
 	body: string,
 	/**  Its placeholders in first-use order, for the form that fills them. */
 	variables: VariableView[],
@@ -3484,6 +3770,13 @@ export type TransferView = {
 };
 
 export type TransportSpec = "ssh" | "plainSsh" | "telnet" | "mosh";
+
+/**  How an install step reaches the host. */
+export type TransportView = 
+/**  A request on the SFTP channel. */
+"sftp" | 
+/**  A command on an SSH exec channel, which the account's login shell reads. */
+"exec";
 
 /**  A branch of the sidebar tree. A host with no id is This computer. */
 export type TreeNodeSpec = { kind: "host"; id: string | null } | { kind: "project"; id: string };

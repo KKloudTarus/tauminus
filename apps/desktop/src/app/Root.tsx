@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
@@ -16,8 +16,17 @@ import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
 import { DeleteHostQuestion } from "@/features/hosts/DeleteHostDialog.tsx";
+import { HostGuardHelperDialog, loginWatch } from "@/features/hosts/GuardHelper.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
+import {
+  AGENTS_DEFAULT,
+  AGENTS_MAX,
+  AGENTS_MIN,
+  AgentsRegion,
+  dragShare,
+  keyShare,
+} from "@/features/agents/AgentsRegion.tsx";
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import { isProd, messageOf } from "@/features/hosts/hosts-store.ts";
 import { type Action, displayChord } from "@/features/keymap/keymap.ts";
@@ -89,6 +98,7 @@ export function Root({
     pickedHost,
     workspaceAction,
     hostTools,
+    guardHelper,
     quitDialogOpen,
     quitTransfers,
     hostLinks,
@@ -159,6 +169,7 @@ export function Root({
   }, [shell]);
 
   const hostSnapshot = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
+  const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   // The production cue follows the host list: the focused pane's saved host
   // carries the prod tag (ADR 0006, D30). O(H).
   const focusedHost = sessionHost(focusedSpec)?.id;
@@ -273,7 +284,7 @@ export function Root({
                   className="hover:text-foreground"
                   onClick={() => focusedController.dismissClipboardNotice()}
                 >
-                  ×
+                  Ã—
                 </button>
               </span>
             ) : undefined}
@@ -508,15 +519,31 @@ export function Root({
       {hostTools && (
         <HostToolsDialog
           shell={shell}
+          key={hostTools.section ?? "Hosts"}
           initialHost={hostTools.host}
+          initialSection={hostTools.section}
           initialEdit={hostTools.edit}
           initialGroup={hostTools.group}
-          initialSection={hostTools.section}
+          initialSnippet={hostTools.snippet}
           tunnelProject={hostTools.tunnelProject}
           onClose={() => shell.closeHostTools()}
         />
       )}
       <DeleteHostQuestion shell={shell} />
+      {guardHelper && (
+        <HostGuardHelperDialog
+          key={guardHelper}
+          client={shell.guard}
+          hostId={guardHelper}
+          label={hostSnapshot.view.hosts.find((h) => h.id === guardHelper)?.label ?? ""}
+          watch={loginWatch(
+            hostSnapshot.view.hosts.find((h) => h.id === guardHelper),
+            hostLinks.get(guardHelper),
+            vault.identities,
+          )}
+          onClose={() => shell.closeGuardHelper()}
+        />
+      )}
       {workspaceAction && (
         <NamedWorkspaceDialog key={workspaceAction} action={workspaceAction} shell={shell} />
       )}
@@ -549,7 +576,63 @@ function HostSidebar({ shell }: { shell: AppShell }) {
   const reason = shell.commands.unavailableReason("app.settings");
   const keymap = useKeymap(shell);
   const settingsChord = keymap.chords("app.settings")[0];
-  return (
+  // The divider share and the collapsed flag live in the store, so the rail round-trip keeps them.
+  const chrome = useSyncExternalStore(shell.agentSessions?.subscribeChrome ?? noSubscribe, () =>
+    shell.agentSessions?.getChrome(),
+  );
+  const share = chrome?.share ?? AGENTS_DEFAULT;
+  const collapsed = chrome?.collapsed ?? false;
+  const setShare = (next: number) => shell.agentSessions?.setShare(next);
+  const container = useRef<HTMLDivElement>(null);
+  const agents = shell.agentSessions;
+  // The divider and the Agents region sit above the bottom bar: the hosts part
+  // and the Agents part share the height above the bar by `share`, and the
+  // divider's drag math uses that area, not the whole sidebar.
+  const below = agents && (
+    <>
+      {/* A focusable window splitter: a separator that takes pointer and key handlers. */}
+      {!collapsed && (
+        <>
+          {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- a focusable separator is the WAI-ARIA window splitter */}
+          <hr
+            aria-orientation="horizontal"
+            aria-valuemin={AGENTS_MIN}
+            aria-valuemax={AGENTS_MAX}
+            aria-valuenow={share}
+            aria-label="Resize Agents"
+            // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- a window splitter takes focus
+            tabIndex={0}
+            className="h-1.5 shrink-0 cursor-row-resize border-y border-line bg-surface-2"
+            onKeyDown={(event) => {
+              const next = keyShare(share, event.key);
+              if (next === undefined) return;
+              event.preventDefault();
+              setShare(next);
+            }}
+            onPointerDown={(event) => {
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+              const box = container.current?.getBoundingClientRect();
+              if (!box) return;
+              setShare(dragShare(event.clientY - box.top, box.height));
+            }}
+            onPointerUp={(event) => {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }}
+          />
+        </>
+      )}
+      <div
+        style={{ flex: collapsed ? "0 0 auto" : `${share} 1 0%` }}
+        className="flex min-h-0 flex-col"
+      >
+        <AgentsRegion store={agents} shell={shell} />
+      </div>
+    </>
+  );
+  const panel = (
     <HostsPanel
       shell={shell}
       onConnect={(host: HostView) => {
@@ -558,7 +641,7 @@ function HostSidebar({ shell }: { shell: AppShell }) {
         dismiss();
       }}
       onDone={dismiss}
-      onOpenVault={() => shell.legacy.open("vault")}
+      onOpenVault={() => shell.openVault()}
       {...(shell.sync ? { onOpenSync: () => shell.legacy.open("sync") } : {})}
       {...(shell.files ? { onFiles: (host: HostView) => shell.openFiles(host) } : {})}
       identities={vault.identities}
@@ -589,8 +672,16 @@ function HostSidebar({ shell }: { shell: AppShell }) {
           </Button>
         </>
       }
+      {...(agents
+        ? {
+            below,
+            hostsFlex: collapsed ? "1 1 0%" : `${100 - share} 1 0%`,
+            containerRef: container,
+          }
+        : {})}
     />
   );
+  return panel;
 }
 
 /** An app menu entry for a registered command: it runs it, or shows why it cannot. */
@@ -674,7 +765,7 @@ function EmptyState({
       <div className="w-full max-w-sm">
         <div className="mb-5 flex items-center gap-3">
           <span className="flex size-10 items-center justify-center rounded-xl border border-line-strong bg-surface-2 font-mono text-lg font-semibold text-accent">
-            τ
+            Ï„
           </span>
           <div>
             <p className="font-semibold">No open terminals.</p>

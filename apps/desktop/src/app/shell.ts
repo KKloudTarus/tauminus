@@ -1,9 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { AutomaticInput } from "@/features/terminal/auto-input.ts";
+import type { GuardRequest } from "@/features/terminal/command-guard.ts";
+import { AutomaticInput, type SendReport } from "@/features/terminal/auto-input.ts";
 import { filePagerCommand } from "./file-pager.ts";
-import { agentsClient, tauriAgents, type AgentsClient, type AgentStartView } from "@/ipc/index.ts";
+import {
+  agentsClient,
+  tauriAgents,
+  type AgentKeyView,
+  type AgentsClient,
+  type AgentStartView,
+  type GuardClient,
+  guardClient,
+} from "@/ipc/index.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
@@ -53,6 +62,8 @@ import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
 import { type HostImpact, computeHostImpact } from "@/features/hosts/host-impact.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
 import { InventoryStore } from "@/features/hosts/inventory-store.ts";
+import { agentKeyId } from "@/ipc/agents.ts";
+import { AgentsStore } from "@/features/agents/agents-store.ts";
 import { AvatarStore } from "@/features/hosts/avatar-store.ts";
 import { ProjectsStore } from "@/features/hosts/projects-store.ts";
 import { TreeState } from "@/features/hosts/tree-state.ts";
@@ -68,8 +79,7 @@ import { SyncStore } from "@/features/sync/sync-store.ts";
 import { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ForwardsStore } from "@/features/forwards/forwards-store.ts";
 import { describeRule } from "@/features/forwards/rules.ts";
-import { FilesStore } from "@/features/files/files-store.ts";
-import { SnippetsStore } from "@/features/snippets/snippets-store.ts";
+import { SnippetsStore, editableInput } from "@/features/snippets/snippets-store.ts";
 import { TriggersStore } from "@/features/triggers/triggers-store.ts";
 import { type Capture, CapturesStore, SendLimiter } from "@/features/triggers/captures-store.ts";
 import type { FiredBatch, TriggerSource } from "@/features/terminal/trigger-watcher.ts";
@@ -197,6 +207,15 @@ export interface ClosePrompt {
 
 export type WorkspaceAction = "save" | "open" | "delete" | "retained";
 
+export interface SnippetTarget {
+  project?: string | undefined;
+  serialPort?: string | undefined;
+  pane: PaneId;
+  host: string | null;
+  label: string;
+  session: number | undefined;
+}
+
 interface ShellState {
   /**
    * Host tools, at `host` or This computer. `edit` opens the host's edit
@@ -207,12 +226,15 @@ interface ShellState {
         host: string | null;
         edit: boolean;
         group?: string | null;
-        section?: "Tunnels";
+        section?: "SFTP" | "Keys & vaults" | "Tunnels" | "Terminal tools";
+        snippet?: { id: string; target: SnippetTarget };
         tunnelProject?: string;
       }
     | undefined;
   /** The saved host whose delete question is open (spec 4.1-R6). */
   deletingHost?: string | undefined;
+  /** The guard helper dialog, on this saved host: Install helper or Update helper. */
+  guardHelper?: string | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   paletteOpen: boolean;
@@ -349,6 +371,12 @@ export class AppShell {
   readonly lifecycle: LifecycleClient | undefined;
   /** The tmux sessions of each saved host, and the scans that read them. */
   readonly inventory: InventoryStore | undefined;
+  /**
+   * The agent sessions of every host, as the Agents region reads them; without
+   * it the region is hidden. Distinct from `agents` below, the client factory
+   * the tab strip reads a tab's live status through.
+   */
+  readonly agentSessions: AgentsStore | undefined;
   /** The projects the host tree shows. */
   readonly projects: ProjectsStore;
   /** Each project row's forge mark and GitHub owner avatar. */
@@ -458,7 +486,10 @@ export class AppShell {
   readonly #sessions: SessionClient;
   readonly #recents: RecentsClient | undefined;
   readonly preflight: PreflightClient | undefined;
+  /** The agent client factory the tab strip reads an agent tab's live status through. */
   readonly agents: () => Promise<AgentsClient>;
+  /** The guard of guarded hosts: the helper's status and its install. */
+  readonly guard: () => Promise<GuardClient>;
   readonly dependencies: HostDependenciesClient | undefined;
   readonly installs: InstallClient | undefined;
   readonly platform: Platform;
@@ -468,6 +499,7 @@ export class AppShell {
   constructor(options: {
     gateInput?: AgentsClient["gateInput"];
     agents?: () => Promise<AgentsClient>;
+    guard?: () => Promise<GuardClient>;
     preflight?: PreflightClient | undefined;
     dependencies?: HostDependenciesClient | undefined;
     installs?: InstallClient | undefined;
@@ -476,6 +508,8 @@ export class AppShell {
     hostLinks?: HostLinkClient;
     /** The session inventory; without it the host tree scans nothing. */
     inventory?: SessionInventoryClient;
+    /** The agent sessions store's client; without it the Agents region is hidden. */
+    agentSessions?: AgentsClient;
     vault: VaultClient;
     links?: LinkOpener;
     userAgent: string;
@@ -523,6 +557,7 @@ export class AppShell {
     this.#recents = options.recents;
     this.preflight = options.preflight;
     this.agents = options.agents ?? agentsClient;
+    this.guard = options.guard ?? guardClient;
     this.dependencies = options.dependencies;
     this.installs = options.installs;
     this.hosts = new HostsStore(options.hosts);
@@ -533,6 +568,8 @@ export class AppShell {
           this.hosts.notify(message),
         )
       : undefined;
+    this.agentSessions = options.agentSessions ? new AgentsStore(options.agentSessions) : undefined;
+    this.agentSessions?.start();
     this.projects = new ProjectsStore(options.projects);
     this.avatars = new AvatarStore(options.projects);
     // Each list the backend sends drops the avatars of projects and paths
@@ -647,13 +684,7 @@ export class AppShell {
     this.legacy.whenClosed("sync", () => {
       this.#afterReview = undefined;
     });
-    this.legacy.whenClosed("vault", () => {
-      this.#afterUnlock = undefined;
-    });
     // Loaded at start and kept current by each change; a failed load retries.
-    this.legacy.whenOpened("snippets", () => {
-      if (!this.snippets?.getSnapshot().loaded) void this.snippets?.load();
-    });
     this.legacy.whenOpened("triggers", () => {
       if (!this.triggers?.getSnapshot().loaded) void this.triggers?.load();
     });
@@ -898,6 +929,7 @@ export class AppShell {
       : undefined;
     void this.migration?.load();
     this.tabNames = new TabNames(this.workspace);
+    this.#startSeenWatch();
     this.workspace.subscribe(() => this.#syncWatched());
     // A closed pane leaves the broadcast. Read from the layout, which
     // changes before the pane is disposed. O(P), P ≤ 64.
@@ -1170,6 +1202,14 @@ export class AppShell {
   readonly #linkUnsubs = new Map<string, () => void>();
   readonly #clipboard: TextClipboard | undefined;
   readonly #history: HistoryClient | undefined;
+  /** Stops the Agents seen watcher. */
+  #stopSeenWatch: (() => void) | undefined;
+  /** The result keys a `seen` call is already in flight for, so none repeats. */
+  readonly #seenPending = new Set<string>();
+  /** Keys whose `seen` was rejected, with the `changedMs` it was blocked at: not retried until the next tab change, visibility change or new result. */
+  readonly #seenBlocked = new Map<string, number | null>();
+  /** The shown session key the watcher last saw, so the session becoming shown clears the override once. */
+  #watchShownKey: string | undefined;
 
   subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener);
@@ -1231,10 +1271,7 @@ export class AppShell {
   /** Opens the files of a saved host, closing any others first. */
   openFiles(host: HostView): void {
     if (!this.files) return;
-    this.legacy.getState().files?.store.close();
-    const store = new FilesStore(this.files, host.id, (retry) => this.unlockVaultThen(retry));
-    this.legacy.change({ files: { host, store } });
-    void store.open();
+    this.openHostTools(host.id, false, "SFTP");
   }
 
   openFileInTerminal(project: ProjectView, path: string, reader: string | null = null): Opened {
@@ -1307,11 +1344,6 @@ export class AppShell {
       });
     else if (pane.getStatus().kind === "running") whenRunning();
     return opened;
-  }
-
-  closeFiles(): void {
-    this.legacy.getState().files?.store.close();
-    this.legacy.change({ files: undefined });
   }
 
   /** Starts or stops a saved rule, with the forwarding list open to show it. */
@@ -1604,222 +1636,118 @@ export class AppShell {
     this.workspace.forEachTerminal((controller) => controller.refreshHighlights());
   }
 
-  /**
-   * Runs a snippet in the focused pane, or on `hosts` when given, asking
-   * first for its placeholders.
-   */
-  chooseSnippet(id: string, hosts?: readonly string[]): void {
-    const snippet = this.snippets?.find(id);
-    if (!snippet) return;
-    // The form opened next focuses itself; the pane must not take the keyboard first.
-    const closed = {
-      close: ["snippets"],
-      snippetHosts: undefined,
-      refocus: false,
-    } as const;
-    if (snippet.variables.length > 0) {
-      this.legacy.change({ ...closed, snippetToFill: { snippet, hosts } });
-      return;
+  /** Open sessions, including temporarily unavailable panes, so a run can report each one. */
+  snippetTargets(): SnippetTarget[] {
+    const targets: SnippetTarget[] = [];
+    for (const tab of this.workspace.getSnapshot().tabs) {
+      for (const pane of paneIds(tab.root)) {
+        const controller = this.workspace.terminal(pane);
+        if (!controller) continue;
+        const spec = controller.spec;
+        const host = sessionHost(spec)?.id ?? savedHostId(spec);
+        if (host === undefined && spec?.kind === "unavailable") continue;
+        const title = tab.name || controller.title || controller.defaultTitle;
+        const serialPort = spec?.kind === "serial" ? spec.port.path : undefined;
+        targets.push({
+          pane,
+          host: host ?? null,
+          label: serialPort ? `${title} (serial port ${serialPort})` : title,
+          serialPort,
+          project: paneProjectPath(spec, tab, this.projects.getSnapshot().projects),
+          session: controller.sessionId,
+        });
+      }
     }
-    this.legacy.change(closed);
-    void this.runSnippet(id, {}, hosts);
+    return targets;
   }
 
-  /** Asks which saved hosts to run a snippet on. */
-  chooseSnippetHosts(id: string): void {
-    const snippet = this.snippets?.find(id);
-    if (!snippet) return;
-    this.legacy.change({
-      close: ["snippets"],
-      snippetHosts: snippet,
-      refocus: false,
-    });
+  chooseSnippet(id: string): void {
+    const pane = this.workspace.activeTab?.focused;
+    const target = this.snippetTargets().find((item) => item.pane === pane);
+    if (!target) return;
+    this.openHostTools(target.host, false, "Terminal tools");
+    const tools = this.#state.hostTools;
+    if (tools) this.#set({ ...this.#state, hostTools: { ...tools, snippet: { id, target } } });
   }
 
-  closeSnippetHosts(): void {
-    if (this.legacy.getState().snippetHosts === undefined) return;
-    this.legacy.change({ snippetHosts: undefined });
-  }
-
-  closeSnippetForm(): void {
-    if (this.legacy.getState().snippetToFill === undefined) return;
-    this.legacy.change({ snippetToFill: undefined });
-  }
-
-  /**
-   * Types a snippet into the focused pane as keys, through the prod guard
-   * on a guarded host, which asks before it runs.
-   */
-  async runSnippet(
-    id: string,
-    values: Record<string, string>,
-    hosts?: readonly string[],
+  /** Snapshot the session before rendering variables; a replacement stream cannot inherit a run. */
+  async sendSnippet(
+    target: SnippetTarget,
+    text: string,
+    paste: boolean,
+    ask: (request: GuardRequest) => Promise<boolean>,
+    report: (row: {
+      outcome: "sent" | "skipped" | "declined";
+      reason: string;
+      confirmId?: number;
+    }) => void,
+    current: () => boolean,
   ): Promise<void> {
-    const snippets = this.snippets;
-    const controller = this.activeController();
-    this.closeSnippetForm();
-    if (!snippets) return;
-    if (hosts) {
-      await this.#runOnHosts(snippets, id, values, hosts);
+    const controller = this.workspace.terminal(target.pane);
+    const live = () =>
+      current() &&
+      controller?.sessionId === target.session &&
+      this.workspace.terminal(target.pane) === controller;
+    if (
+      !controller ||
+      !live() ||
+      target.session === undefined ||
+      controller.getStatus().kind !== "running"
+    ) {
+      report({ outcome: "skipped", reason: "Session unavailable" });
       return;
     }
-    if (!controller) {
-      this.hosts.notify("Open a terminal to run a snippet in");
+    if (this.#startupTyped.get(controller) === false) {
+      report({ outcome: "skipped", reason: "Startup snippets are still running" });
       return;
     }
-    try {
-      const session = controller.sessionId;
-      const text = await snippets.client.command(id, values);
-      await this.automaticInput.send(
-        controller,
-        "Snippet",
-        () => controller.type(text),
-        () =>
-          session !== undefined && controller.sessionId === session && this.#takesKeys(controller),
-        true,
-      );
-    } catch (error) {
-      this.hosts.notify(`Snippet: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    this.focusActivePane();
-  }
-
-  /**
-   * Opens `hosts` in a new tab, one pane each, and
-   * types the snippet into each once its session is up and its startup
-   * snippets typed. A host that cannot connect is left out and named.
-   */
-  async #runOnHosts(
-    snippets: SnippetsStore,
-    id: string,
-    values: Record<string, string>,
-    hosts: readonly string[],
-  ): Promise<void> {
-    let text: string;
-    try {
-      text = await snippets.client.command(id, values);
-    } catch (error) {
-      this.hosts.notify(`Snippet: ${error instanceof Error ? error.message : String(error)}`);
-      return;
-    }
-    const saved = this.hosts.getSnapshot().view.hosts;
-    const specs: SessionSpec[] = [];
-    const unable: string[] = [];
-    for (const hostId of hosts) {
-      const host = saved.find((h) => h.id === hostId);
-      const spec = host ? specFor(host) : "deleted";
-      if (typeof spec === "string") {
-        this.automaticInput.skipped(host?.label ?? hostId, undefined, "Snippet", spec);
-        unable.push(`${host?.label ?? hostId} (${spec})`);
-        continue;
-      }
-      specs.push(spec);
-    }
-    const { panes, reason } = this.#openGrid(specs);
-    for (const spec of specs.slice(panes.length)) {
-      if (spec.kind === "host" || spec.kind === "telnet" || spec.kind === "mosh") {
-        this.automaticInput.skipped(
-          spec.label,
-          undefined,
-          "Snippet",
-          reason ?? "No room for more panes",
-        );
-        unable.push(`${spec.label} (${reason ?? "no room for more panes"})`);
-      }
-    }
-    // One notice: each would replace the one before.
-    if (unable.length > 0) this.hosts.notify(`Not run on ${unable.join(", ")}`);
-    for (const pane of panes) {
-      const controller = this.workspace.terminal(pane);
-      if (!controller) continue;
-      const ready = this.#ready.get(controller);
-      if (!ready) {
-        this.automaticInput.skipped(
-          controller.defaultTitle,
-          controller.sessionId,
-          "Snippet",
-          controller.spec.kind === "telnet"
-            ? "Sign in on the Telnet session first"
-            : "Session unavailable",
-        );
-        continue;
-      }
-      void ready.promise.then((up) => {
-        if (up !== undefined) {
-          void this.automaticInput.send(
-            controller,
-            "Snippet",
-            () => controller.type(text),
-            () => controller.sessionId === up && this.#takesKeys(controller),
-            true,
-            true,
-          );
-        } else {
-          this.automaticInput.skipped(
-            controller.defaultTitle,
-            undefined,
-            "Snippet",
-            "Did not connect",
-          );
-          this.hosts.notify(`${controller.defaultTitle}: did not connect; the snippet did not run`);
-        }
+    if (paste && !editableInput(text)) {
+      report({
+        outcome: "skipped",
+        reason: "Edit the snippet to a single line without control characters before pasting",
       });
+      return;
     }
-    this.focusActivePane();
-  }
-
-  /**
-   * One new tab with a pane per spec, in a grid of about √n columns.
-   * Stops at the pane limit. Returns the panes opened, and the reason it
-   * stopped when it did.
-   */
-  #openGrid(specs: readonly SessionSpec[]): { panes: PaneId[]; reason?: string } {
-    const [first, ...rest] = specs;
-    if (!first) return { panes: [] };
-    const tab = this.workspace.newTab(HOME_TERMINAL, first);
-    if (!tab.ok) return { panes: [], reason: tab.reason };
-    try {
-      return this.#fillGrid(specs.length, rest);
-    } finally {
-      // A grid opened at once has equal panes; halving each split would not.
-      this.workspace.balance();
+    let declined = false;
+    let confirmedHost: string | undefined;
+    const guard = target.host ? this.hosts.guardFor(target.host) : undefined;
+    const unknownLine = () => !paste && guard?.prod() && controller.snippetLineUnknown;
+    const clearLine = "Clear the current input with Ctrl+C before running a production snippet";
+    if (unknownLine()) {
+      report({ outcome: "skipped", reason: clearLine });
+      return;
     }
-  }
-
-  /** The panes after the first, row then columns; see {@link #openGrid}. */
-  #fillGrid(count: number, rest: readonly SessionSpec[]): { panes: PaneId[]; reason?: string } {
-    const focused = () => this.workspace.activeTab?.focused;
-    const opened: PaneId[] = [];
-    const head = focused();
-    if (head) opened.push(head);
-    const columns = Math.ceil(Math.sqrt(count));
-    const rows = Math.ceil(count / columns);
-    const heads = head ? [head] : [];
-    let next = 0;
-    // The first row, left to right.
-    for (let c = 1; c < columns && next < rest.length; c += 1) {
-      const split = this.workspace.split("row", rest[next]);
-      if (!split.ok) return { panes: opened, reason: split.reason };
-      next += 1;
-      const pane = focused();
-      if (pane) {
-        opened.push(pane);
-        heads.push(pane);
-      }
-    }
-    // Then down each column.
-    for (const top of heads) {
-      this.workspace.focusPane(top);
-      for (let r = 1; r < rows && next < rest.length; r += 1) {
-        const split = this.workspace.split("column", rest[next]);
-        if (!split.ok) return { panes: opened, reason: split.reason };
-        next += 1;
-        const pane = focused();
-        if (pane) opened.push(pane);
-      }
-    }
-    if (head) this.workspace.focusPane(head);
-    return { panes: opened };
+    const confirm = async (request: GuardRequest) => {
+      if (!live()) return false;
+      const accepted = await ask(request);
+      declined = !accepted;
+      if (accepted && request.typed) confirmedHost = request.host;
+      return accepted && live();
+    };
+    const observe = (entry: SendReport) =>
+      report({
+        outcome: declined ? "declined" : entry.outcome,
+        reason: declined ? "Guard declined" : entry.reason,
+        ...(entry.confirmable && { confirmId: entry.id }),
+      });
+    await this.automaticInput.send(
+      controller,
+      paste ? "Paste snippet" : "Snippet",
+      () => controller.type(text, paste ? undefined : { snippetAsk: confirm }),
+      () => live() && this.#takesKeys(controller),
+      true,
+      true,
+      false,
+      undefined,
+      [],
+      observe,
+      () => {
+        if (unknownLine()) return clearLine;
+        return !paste && guard?.prod() && confirmedHost !== guard.name()
+          ? "Production confirmation required"
+          : undefined;
+      },
+    );
   }
 
   /**
@@ -2148,7 +2076,7 @@ export class AppShell {
             await this.automaticInput.send(
               controller,
               "Startup snippet",
-              () => controller.type(text),
+              () => controller.typeStartupSnippet(text),
               () => controller.sessionId === session,
               true,
             );
@@ -3014,15 +2942,15 @@ export class AppShell {
   unlockVaultThen(retry: () => void): void {
     void this.vault.retryOrAsk(retry, () => {
       this.#afterUnlock = retry;
-      this.legacy.open("vault");
+      this.openVault();
     });
   }
 
-  /** The vault dialog unlocked the vault: run what waited for it. */
+  /** Run the action that was waiting for the vault to unlock. */
   vaultUnlocked(): void {
     const retry = this.#afterUnlock;
     if (!retry) return;
-    this.legacy.close("vault");
+    this.closeHostTools();
     retry();
   }
 
@@ -3079,6 +3007,52 @@ export class AppShell {
       this.#set({ ...this.#state, pickedProject: undefined });
     }
     this.focusActivePane();
+  }
+
+  /**
+   * Shows the open tab of a session and focuses the pane that draws tmux pane
+   * `%pane`, whichever pane of the tab had focus. A window under the bar is
+   * shown first. With `pane` unknown the tab keeps its own focus. False when
+   * the key has no open tab.
+   */
+  showSessionPane(hostId: string, key: SessionKeyView, pane: number | null): boolean {
+    const current = this.runtimeTabs.keyForAgentPane(hostId, key, pane);
+    const tab = this.runtimeTabs.openTab(hostId, current);
+    if (!tab) return false;
+    this.showTab(tab.id);
+    if (pane === null) return true;
+    void this.runtimeTabs.paneFor(hostId, current, pane).then((found) => {
+      // The person may have moved on while a window was shown: the focus
+      // moves only while the tab is still the one shown.
+      if (this.workspace.activeTab?.id === tab.id) {
+        if (found !== undefined) this.workspace.focusPane(found);
+        else this.toast("The agent's pane could not be found in the open session");
+      }
+    });
+    return true;
+  }
+
+  #livePlainAgentKey(pane: PaneId): AgentKeyView | undefined {
+    const terminal = this.workspace.terminal(pane);
+    const spec = terminal?.spec;
+    return spec?.kind === "plain-agent" && isLive(terminal?.getStatus().kind)
+      ? spec.key
+      : undefined;
+  }
+
+  /**
+   * Finds the open tab and live pane carrying a plain agent's key. O(p).
+   */
+  plainAgentPane(key: AgentKeyView): { tab: Tab; pane: PaneId } | undefined {
+    const id = agentKeyId(key);
+    for (const tab of this.workspace.getSnapshot().tabs) {
+      for (const pane of paneIds(tab.root)) {
+        const plain = this.#livePlainAgentKey(pane);
+        if (!plain || agentKeyId(plain) !== id) continue;
+        return { tab, pane };
+      }
+    }
+    return undefined;
   }
 
   showTabFromPalette(tabId: string): void {
@@ -3858,7 +3832,7 @@ export class AppShell {
   openHostTools(
     id: string | null,
     edit = false,
-    section?: "Tunnels",
+    section?: "SFTP" | "Tunnels" | "Terminal tools",
     tunnelProject?: string,
   ): void {
     if (id !== null && !this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
@@ -3886,8 +3860,39 @@ export class AppShell {
     this.#set({ ...this.#state, hostTools: { host, edit: false, group: id } });
   }
 
+  openVault(): void {
+    this.settings.controller.close();
+    this.#set({
+      ...this.#state,
+      hostTools: {
+        host: this.#state.hostTools?.host ?? null,
+        edit: false,
+        section: "Keys & vaults",
+      },
+    });
+  }
+
   closeHostTools(): void {
+    this.#afterUnlock = undefined;
+    const openedVault = this.#state.hostTools?.section === "Keys & vaults";
     this.#set({ ...this.#state, hostTools: undefined });
+    if (openedVault)
+      requestAnimationFrame(() => {
+        if (!this.legacy.anyOpen() && !this.#state.hostTools) this.focusActivePane();
+      });
+  }
+
+  /**
+   * Opens the guard helper dialog on saved host `id`: the launcher's action
+   * for an agent that is unavailable for want of the helper (ADR 0045).
+   */
+  openGuardHelper(id: string): void {
+    if (!this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
+    this.#set({ ...this.#state, guardHelper: id });
+  }
+
+  closeGuardHelper(): void {
+    this.#set({ ...this.#state, guardHelper: undefined });
   }
 
   /**
@@ -4190,6 +4195,8 @@ export class AppShell {
     for (const unsub of this.#linkUnsubs.values()) unsub();
     this.#linkUnsubs.clear();
     this.inventory?.dispose();
+    this.#stopSeenWatch?.();
+    this.agentSessions?.dispose();
     this.tabNames.dispose();
     this.workspace.dispose();
     this.#listeners.clear();
@@ -4234,6 +4241,159 @@ export class AppShell {
     ) {
       this.#set({ ...this.#state, closeBehavior, minimizeBehavior });
     }
+  }
+
+  /**
+   * Marks a finished result seen once the user is shown it: its tab is the
+   * active tab with a live attached client and the window is visible. One
+   * watcher for the whole app; a result already in flight is not sent twice,
+   * and a failed attach marks nothing (there is no live client then). A
+   * rejection is reported through the existing notify.
+   */
+  #startSeenWatch(): void {
+    const agents = this.agentSessions;
+    if (!agents) return;
+    /** The terminals of the active tab, each subscribed to `check` while shown. */
+    const terminalSubs = new Map<TerminalController, () => void>();
+    /** Guards against re-entry when a terminal notifies at subscribe time. */
+    let checking = false;
+    /** The canonical key text of the live session the active tab shows, or `undefined`. */
+    const shownKey = (): string | undefined => {
+      const tab = this.workspace.activeTab;
+      if (!tab) return undefined;
+      const liveKey = (pane: PaneId): string | undefined => {
+        const plain = this.#livePlainAgentKey(pane);
+        if (plain) return agentKeyId(plain);
+        const runtime = this.runtimeTabs.runtimeInfo(pane);
+        if (runtime?.attachState !== "Attached") return undefined;
+        if (runtime.path !== "control")
+          return agentKeyId({ hostId: runtime.hostId, ...runtime.key });
+        const tmuxPane = this.workspace.terminal(pane)?.tmuxPane;
+        if (tmuxPane === undefined) return undefined;
+        // A pane can move between sessions on the same tmux server.
+        let sessionKey: AgentKeyView | undefined;
+        for (const row of agents.backendRows()) {
+          if (row.key.hostId !== runtime.hostId || row.key.instance !== runtime.key.instance)
+            continue;
+          if (row.pane === tmuxPane) return agentKeyId(row.key);
+          if (row.pane === null && row.key.runtimeId === runtime.key.runtimeId)
+            sessionKey = row.key;
+        }
+        return sessionKey && agentKeyId(sessionKey);
+      };
+      // The focused pane first; a tab that shows several panes falls back to
+      // the others when the focused one holds no session.
+      const focused = tab.focused;
+      const focusedKey = liveKey(focused);
+      if (focusedKey !== undefined || this.#state.maximized === tab.id) return focusedKey;
+      for (const pane of paneIds(tab.root)) {
+        if (pane === focused) continue;
+        const text = liveKey(pane);
+        if (text !== undefined) return text;
+      }
+      return undefined;
+    };
+    /**
+     * Follows the terminals of the active tab: each is subscribed to `check`
+     * while it is shown, so a status or attach change on a pane runs `check`.
+     * Releases the ones no longer shown and adds the new ones.
+     */
+    const followTerminals = () => {
+      const tab = this.workspace.activeTab;
+      const wanted = new Set<TerminalController>();
+      if (tab) {
+        for (const pane of paneIds(tab.root)) {
+          const terminal = this.workspace.terminal(pane);
+          if (terminal) wanted.add(terminal);
+        }
+      }
+      for (const [terminal, unsub] of terminalSubs) {
+        if (!wanted.has(terminal)) {
+          unsub();
+          terminalSubs.delete(terminal);
+        }
+      }
+      for (const terminal of wanted) {
+        if (!terminalSubs.has(terminal)) {
+          terminalSubs.set(terminal, terminal.subscribe(check));
+        }
+      }
+    };
+    const check = () => {
+      if (checking) return;
+      checking = true;
+      try {
+        followTerminals();
+        const visible =
+          !this.start.getSnapshot().open && !(typeof document !== "undefined" && document.hidden);
+        const text = visible ? shownKey() : undefined;
+        // A different session became the shown one: retry blocked results, and
+        // drop the memory-only unread override for the session now shown.
+        if (text !== this.#watchShownKey) {
+          this.#watchShownKey = text;
+          this.#seenBlocked.clear();
+          if (text !== undefined) {
+            const row = agents.backendRows().find((r) => agentKeyId(r.key) === text);
+            if (row) agents.clearUnread(row.key);
+          }
+        }
+        if (text === undefined) return;
+        for (const row of agents.backendRows()) {
+          if (!row.unseen || (row.result !== "completed" && row.result !== "failed")) continue;
+          const id = agentKeyId(row.key);
+          if (id !== text) continue;
+          if (
+            this.#seenPending.has(id) ||
+            (this.#seenBlocked.has(id) && this.#seenBlocked.get(id) === row.changedMs)
+          )
+            continue;
+          const sent = row.changedMs;
+          this.#seenPending.add(id);
+          void agents.client
+            .seen(row.key)
+            .catch((error: unknown) => {
+              this.#seenBlocked.set(id, sent);
+              this.hosts.notify(`Could not mark the result seen: ${messageOf(error)}`);
+            })
+            .finally(() => {
+              this.#seenPending.delete(id);
+              // A new result that arrived while this `seen` was in flight was
+              // skipped above, so check again. Only check when the row's
+              // changedMs moved on from the one sent, so it does not loop
+              // when nothing changed.
+              const now = agents.backendRows().find((r) => agentKeyId(r.key) === id);
+              if (now && now.changedMs !== sent) check();
+            });
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    const onVisibility = () => {
+      this.#seenBlocked.clear();
+      check();
+    };
+    const unsubStart = this.start.subscribe(check);
+    const unsubStore = agents.subscribe(check);
+    const unsubWorkspace = this.workspace.subscribe(check);
+    const unsubShell = this.subscribe(check);
+    const unsubTabs = this.runtimeTabs.subscribe(check);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    this.#stopSeenWatch = () => {
+      unsubStart();
+      unsubStore();
+      unsubWorkspace();
+      unsubShell();
+      unsubTabs();
+      for (const unsub of terminalSubs.values()) unsub();
+      terminalSubs.clear();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+    check();
   }
 
   #syncHostLinks(): void {

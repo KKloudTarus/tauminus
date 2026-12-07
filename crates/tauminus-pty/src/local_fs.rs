@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use tauminus_app::ports::{
-    Admission, BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
-    PublishTarget, RemoteEntry,
+    Admission, BoxFuture, EntryKind, FsError, FsStat, HostAction, ProjectFs, ProjectReadHandle,
+    ProjectStage, PublishTarget, RemoteEntry,
 };
 use tauminus_domain::OsFamily;
 use tauminus_domain::project_files::{LIST_MAX_ENTRIES, LIST_MAX_NAME_BYTES};
@@ -35,7 +35,24 @@ mod platform;
 #[path = "local_fs/windows.rs"]
 mod platform;
 
+pub use platform::LocalCopyStage;
 use platform::{Located, Root};
+
+fn copy_stage_name() -> String {
+    use std::hash::BuildHasher as _;
+    let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+    format!(".tauminus-copy-{nonce:016x}")
+}
+
+fn check_copy_name(name: &OsStr) -> std::io::Result<()> {
+    if Path::new(name).file_name() != Some(name) {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "Expected one native directory name",
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(windows)]
 pub(crate) use platform::create_private_directory;
@@ -266,6 +283,16 @@ impl ProjectFs for LocalProjectFs {
     fn probe_writable<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
         let path = PathBuf::from(path);
         self.rooted(move |root| root.locate(&path)?.open_regular(true).map(drop))
+    }
+
+    /// This computer's own files: no request or command reaches a host.
+    fn staged_write_actions(
+        &self,
+        _staged_path: &str,
+        _size: u64,
+        _mode: Option<u32>,
+    ) -> Vec<HostAction> {
+        Vec::new()
     }
 
     fn write_staged<'a>(

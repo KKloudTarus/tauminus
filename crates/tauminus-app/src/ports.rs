@@ -1138,6 +1138,22 @@ pub trait SshConnection: Send + Sync + 'static {
         })
     }
 
+    /// As [`Self::open_project_fs`], with every request of the session that
+    /// changes the host (a folder or file made, a write, a mode set, a rename, a
+    /// removal) sent under `fence` ([`submit`]). Removing the session's own
+    /// staged file after a failure is not fenced: it takes back what the session
+    /// wrote.
+    fn open_fenced_project_fs(
+        &self,
+        _fence: Arc<dyn QueueFence>,
+    ) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
+        Box::pin(async {
+            Err(ConnectError::Protocol(
+                "fenced project files are not supported on this connection".into(),
+            ))
+        })
+    }
+
     /// False once the session has ended.
     fn is_open(&self) -> bool;
 
@@ -1448,6 +1464,10 @@ impl From<tokio::time::Instant> for ImportDeadline {
 /// a load the caller read but did not take in cannot let its next save
 /// replace what that load found.
 pub trait HostStore: Send + Sync + 'static {
+    /// Excludes every writer of this store, including other processes, until dropped.
+    fn hold_writers(&self) -> BoxFuture<'_, Result<StoreLock, StoreError>> {
+        unsupported_store_lock()
+    }
     /// An empty inventory when nothing was saved yet, and the version read.
     fn load(&self)
     -> BoxFuture<'_, Result<(tauminus_domain::Inventory, StoreVersion), StoreError>>;
@@ -1495,6 +1515,7 @@ pub struct SyncData {
 /// `Debug` shows no secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SyncedIdentity {
+    pub certificate: Option<String>,
     pub id: String,
     pub name: String,
     pub user: Option<String>,
@@ -1515,6 +1536,10 @@ impl fmt::Debug for SyncedIdentity {
 
 /// Derives an OpenSSH private key's public half, `authorized_keys` form.
 pub trait KeyDeriver: Send + Sync + 'static {
+    /// Validates a user certificate against a locally derived public key.
+    fn check_certificate(&self, _public: &str, _certificate: &str) -> Result<(), String> {
+        Err("This key provider cannot validate certificates".into())
+    }
     /// # Errors
     /// Not a key, or the passphrase does not open it.
     fn public_key(&self, private_key: &str, passphrase: Option<&str>) -> Result<String, String>;
@@ -1661,6 +1686,18 @@ pub trait TrustStore: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreVersion(pub Option<u64>);
 
+/// An owned writer lock on a backing store. Its lifetime can span a vault commit.
+pub type StoreLock = Box<dyn Send + Sync>;
+
+pub(crate) fn unsupported_store_lock<'a>() -> BoxFuture<'a, Result<StoreLock, StoreError>> {
+    Box::pin(async {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the backing store cannot exclude other writers",
+        )))
+    })
+}
+
 /// One of the lists a sync saves on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPart {
@@ -1699,6 +1736,13 @@ pub trait SnippetStore: Send + Sync + 'static {
         &'a self,
         library: &'a tauminus_domain::Library,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
+    /// For split on-disk libraries, read the current legacy file afresh so a
+    /// legacy startup choice never resolves to a different upgraded command.
+    fn legacy_library(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<tauminus_domain::Library>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
     /// A fresh, unguessable id for a new snippet.
     fn new_id(&self) -> String;
 }
@@ -1818,6 +1862,11 @@ pub enum EntryKind {
     /// The entry exists in a listing but its metadata could not be read due
     /// to missing permissions (ADR 0041, spec 11-R2).
     NoAccess,
+    /// The server left the type out: its attributes carry no permissions.
+    /// Kept apart from [`Self::Other`], which is a type the server reported,
+    /// so a check never reads a missing type as "not a directory" or "not a
+    /// file".
+    Unknown,
 }
 
 /// One entry of a directory, as the host describes it.
@@ -1827,6 +1876,8 @@ pub struct RemoteEntry {
     /// before it names anything on this machine, and sanitize before display.
     pub name: String,
     pub kind: EntryKind,
+    /// The size to list, 0 when the server left it out. A check reads
+    /// [`FsStat::known_size`], which keeps the absence.
     pub size: u64,
     /// Seconds since the epoch.
     pub modified: Option<u64>,
@@ -2025,6 +2076,71 @@ pub trait RemoteWrite: Send + Sync + 'static {
     fn abort(&self, keep: bool) -> BoxFuture<'_, ()>;
 }
 
+/// A newly created directory held by its handle while its children transfer.
+pub trait CopyDirectory: Send + Sync + 'static {
+    fn finish(&self, stop: watch::Receiver<()>) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// Rebind interactive authentication when a new view retries a remote directory.
+    fn with_prompter(&self, _prompter: Arc<dyn Prompter>) -> Option<Arc<dyn CopyDirectory>> {
+        None
+    }
+    /// The original publication target, even after its browsing session closes.
+    fn destination_host(&self) -> Option<&tauminus_domain::HostId> {
+        None
+    }
+    /// The unpublished location, when an interrupted copy can be recovered.
+    fn unpublished(&self) -> Option<&str> {
+        None
+    }
+    fn discard_empty(&self) -> BoxFuture<'_, Result<(), SftpError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A private server-side directory and its publication receipt. These are
+/// retained by the queue independently of the SSH session that created them.
+#[derive(Clone, Debug)]
+pub enum DirectoryIdentity {
+    Native(String),
+    Sftp {
+        uid: u32,
+        nonce: String,
+        proof: Arc<SftpDirectoryProof>,
+    },
+}
+
+/// The queue retains this receipt when a request loses its SSH connection.
+pub struct SftpDirectoryProof {
+    /// Unpredictable entry name, visible only inside an owner-private directory.
+    pub marker: String,
+    pub phase: tokio::sync::Mutex<SftpDirectoryPhase>,
+}
+
+impl fmt::Debug for SftpDirectoryProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SftpDirectoryProof").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SftpDirectoryPhase {
+    Preparing,
+    Publishing,
+    /// The staged metadata was verified. This server cannot identify a marker-free rename after its reply is lost.
+    PublishingWithoutProof,
+    RetiringProof,
+    MetadataApplied,
+    Complete,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteCopyDirectory {
+    pub destination: String,
+    pub work_path: String,
+    pub identity: DirectoryIdentity,
+    pub mode: u32,
+    pub modified: Option<u64>,
+}
+
 /// Files on one server, over the SFTP subsystem of a connection.
 pub trait SftpPort: Send + Sync + 'static {
     /// At most 100 000 entries, without `.` and `..`.
@@ -2065,6 +2181,61 @@ pub trait SftpPort: Send + Sync + 'static {
     /// The absolute form of `path`; `.` is the login directory.
     fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, SftpError>>;
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>>;
+    /// Creates a transfer directory with restrictive permissions in the mkdir request itself.
+    fn mkdir_mode<'a>(
+        &'a self,
+        _path: &'a str,
+        _mode: u32,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "Creating a directory with permissions is unavailable".into(),
+            ))
+        })
+    }
+    /// Creates a protected directory on the destination filesystem for its children.
+    fn copy_directory<'a>(
+        &'a self,
+        _path: &'a str,
+        _mode: u32,
+        _modified: Option<u64>,
+    ) -> BoxFuture<'a, Result<RemoteCopyDirectory, SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "Directory handles are unavailable".into(),
+            ))
+        })
+    }
+    /// Applies the metadata to the staged directory and publishes without replacing a name.
+    fn publish_directory<'a>(
+        &'a self,
+        dir: &'a RemoteCopyDirectory,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        self.publish_directory_until(dir, None)
+    }
+    /// Check the stop signal immediately before the remote publication request.
+    /// After dispatch, observe the server result even if the sender drops.
+    fn publish_directory_until<'a>(
+        &'a self,
+        _dir: &'a RemoteCopyDirectory,
+        _stop: Option<&'a watch::Receiver<()>>,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "Directory publication is unavailable".into(),
+            ))
+        })
+    }
+    fn discard_empty_directory<'a>(
+        &'a self,
+        _dir: &'a RemoteCopyDirectory,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "Cannot discard the staged directory".into(),
+            ))
+        })
+    }
     fn remove_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>>;
     fn remove_dir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>>;
     /// Fails when `to` exists: renaming never replaces a file.
@@ -2839,6 +3010,12 @@ pub struct FsStat {
     pub hard_links: Option<u64>,
 }
 
+/// What a failed publish or save says when its own cleanup failed too: the
+/// staged file stays on the host. A caller that must tell the user whether the
+/// file was removed looks for it in the error text, since that is all the port
+/// carries; the adapters build the text with this prefix.
+pub const STAGE_MAY_REMAIN: &str = "staged file may remain at";
+
 /// Distinct errors returned by [`ProjectFs`] and [`HostFs`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FsError {
@@ -2896,6 +3073,64 @@ pub struct PublishTarget {
     pub mode: Option<u32>,
 }
 
+/// How an action reaches a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Transport {
+    /// A request on the SFTP channel.
+    Sftp,
+    /// A command on an SSH exec channel, which the account's login shell reads.
+    Exec,
+}
+
+impl Transport {
+    /// How the action is named to a person and in a record.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sftp => "SFTP",
+            Self::Exec => "SSH exec",
+        }
+    }
+}
+
+/// One action on a host, said before it runs: how it gets there, the request
+/// or the command with its path, and when it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostAction {
+    pub transport: Transport,
+    /// The request or the command, with its path.
+    pub action: String,
+    /// The case it runs in, in words; `None` when it always runs.
+    pub when: Option<String>,
+}
+
+impl HostAction {
+    #[must_use]
+    pub fn new(transport: Transport, action: impl Into<String>) -> Self {
+        Self {
+            transport,
+            action: action.into(),
+            when: None,
+        }
+    }
+
+    /// The same action, run only in the case `when` says.
+    #[must_use]
+    pub fn when(mut self, when: impl Into<String>) -> Self {
+        self.when = Some(when.into());
+        self
+    }
+
+    /// One line: the transport, the action and the case. O(length).
+    #[must_use]
+    pub fn line(&self) -> String {
+        match &self.when {
+            Some(when) => format!("{}: {} ({when})", self.transport.label(), self.action),
+            None => format!("{}: {}", self.transport.label(), self.action),
+        }
+    }
+}
+
 /// Unified host filesystem port implemented by the local filesystem adapter
 /// (`tauminus-pty`) and the SFTP adapter (`tauminus-ssh`).
 ///
@@ -2936,6 +3171,17 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// Checks write permission on an existing file by opening it for write
     /// without truncation and closing it (ADR 0041 step 2).
     fn probe_writable<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    /// What a [`ProjectFs::write_staged`] of `size` bytes to `staged_path`
+    /// with `mode` does on the host, in order: every request and command up to
+    /// the last byte written, for a caller that shows it before asking.
+    /// `staged_path` may hold a placeholder for a name not picked yet: it is
+    /// only formatted. Runs nothing.
+    fn staged_write_actions(
+        &self,
+        staged_path: &str,
+        size: u64,
+        mode: Option<u32>,
+    ) -> Vec<HostAction>;
     /// Exclusively creates a private stage, writes and flushes its contents,
     /// applies the requested permissions, and returns the owned stage.
     fn write_staged<'a>(
@@ -2972,9 +3218,31 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// Creates a single new directory, failing with [`FsError::AlreadyExists`]
     /// if it already exists.
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    /// As [`Self::mkdir`], with permissions: the folder is created with `mode`
+    /// (the server's umask may remove bits, never add them). A filesystem that
+    /// cannot say so, so the caller does not get a folder of the host's default
+    /// mode by surprise.
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        _path: &'a str,
+        _mode: u32,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async {
+            Err(FsError::Unsupported(
+                "this filesystem cannot create a folder with a mode".into(),
+            ))
+        })
+    }
     /// Creates a single new empty regular file with `O_CREAT | O_EXCL`,
     /// failing with [`FsError::AlreadyExists`] if it already exists.
     fn create_empty_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    /// Whether a stage of this filesystem can be published by
+    /// [`ProjectStage::publish_linked`]: the transport has the request
+    /// (`hardlink@openssh.com` on SFTP, as the server advertised it). O(1),
+    /// sends nothing.
+    fn publishes_linked(&self) -> bool {
+        false
+    }
 }
 
 /// An owned stage that verifies its identity before publication or cleanup.
@@ -3000,6 +3268,46 @@ pub trait ProjectStage: Send + Sync + 'static {
     ) -> BoxFuture<'static, Result<(), FsError>>;
     /// Publish only if the destination is absent.
     fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>>;
+    /// Publish only if nothing is at `to`, by one `link(2)` from the staged
+    /// file to `to` (`hardlink@openssh.com` on SFTP), which the server carries
+    /// out or refuses whole: anything at `to` refuses it with
+    /// [`FsError::AlreadyExists`], and nothing is ever replaced, on every
+    /// filesystem. The staged name is removed afterwards. `Ok(false)`: published,
+    /// and the staged name could not be removed, so it stays a second name of
+    /// the published file. A failure removes the staged file as the other
+    /// publishes do. [`FsError::Unsupported`] where the transport has no such
+    /// request ([`ProjectFs::publishes_linked`]), still that variant when the
+    /// removal of the staged file failed too.
+    fn publish_linked(self: Box<Self>, _to: &str) -> BoxFuture<'static, Result<bool, FsError>> {
+        Box::pin(async move {
+            let unsupported = "this stage cannot be published by a hard link";
+            Err(FsError::Unsupported(match self.discard().await {
+                Ok(()) => unsupported.to_owned(),
+                Err(error) => {
+                    format!("{unsupported}; {STAGE_MAY_REMAIN} the staged path: {error}")
+                }
+            }))
+        })
+    }
+    /// Gives the staged file the permissions `write_staged` was asked for now,
+    /// rather than at publication, so the file can be run before it is
+    /// published. A stage that cannot says so and stays private. Applying them
+    /// twice is the same as once, and a discard afterwards still removes the file.
+    fn apply_permissions(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
+        Box::pin(async {
+            Err(FsError::Unsupported(
+                "this stage applies its permissions at publication".into(),
+            ))
+        })
+    }
+    /// Flushes and closes the write handle now, rather than at publication. A
+    /// file that is open for writing cannot be run on Linux (`ETXTBSY`), so a
+    /// staged program is run only after this. The stage can still be published
+    /// and discarded by its path afterwards. Applying permissions needs the
+    /// handle, so it comes first. A filesystem with no such handle has nothing to do.
+    fn finish_writing(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>>;
 }
 
@@ -3101,10 +3409,54 @@ pub trait AgentEventSource: Send + Sync + 'static {
 /// Where the guard helper (`tauminus-guard`) is on a host, when the app
 /// knows. The helper writes the hook journal and streams it, so the launch
 /// plans a status hook and a journal reader starts only where this answers.
+/// What a look for the helper of a host found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Located {
+    /// The verified helper's absolute path.
+    Verified(String),
+    /// Confirmed absence: the server said no such file for the helper's file
+    /// or a folder on the way to it. Nothing else is `None`.
+    None,
+    /// Something is at the helper's path and is definitively not a helper this
+    /// app runs: its `version` run ended with a wrong line or a non-zero exit,
+    /// or the server reported attributes that rule it out (not a regular file,
+    /// another owner, a group or other write bit, no execute bit, empty), on the
+    /// file or a folder on the way. Never a kept verdict: each is from a look
+    /// made for this call.
+    Unusable,
+    /// Something is at the helper's path and could not be verified: the server
+    /// left out an attribute the check needs, or the path cannot be run as a
+    /// plain word. No verdict on the file, and it is tried again.
+    Inconclusive,
+    /// The look failed (a dropped channel, an error, the timeout): nothing is
+    /// known, and it is tried again.
+    Unknown,
+}
+
 pub trait HelperLocator: Send + Sync + 'static {
     /// The absolute path of the helper on `host`, `None` when none is known to
     /// be installed there.
     fn path<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Option<String>>;
+
+    /// As [`Self::path`], telling confirmed absence, an unusable file and an
+    /// unverifiable one from a look that failed. The default reads
+    /// [`Self::path`], which cannot tell them apart, so it never says
+    /// [`Located::None`] or [`Located::Unusable`]: no path is
+    /// [`Located::Inconclusive`].
+    fn locate<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Located> {
+        Box::pin(async move {
+            match self.path(host).await {
+                Some(path) => Located::Verified(path),
+                None => Located::Inconclusive,
+            }
+        })
+    }
+
+    /// Forgets what is kept of `host`, so the next [`Self::path`] looks at the
+    /// host again: an install ended there, and what it saw (a helper put there,
+    /// a home that runs nothing) must not lose to a verdict from before it. A
+    /// look that began before the forget does not keep its verdict.
+    fn forget(&self, _host: &HostRef) {}
 }
 
 /// An agent's pane, as a process check names it: the session and the pane
@@ -3286,6 +3638,13 @@ pub struct AgentStarted {
     /// session's active pane may
     /// be another window's.
     pub pane: Option<tauminus_domain::LaunchPane>,
+    /// The creation second the host's own runtime reported for the session
+    /// (`#{session_created}` of tmux), `0` when it could not be had: what the
+    /// record's start order is timed by.
+    pub witness: u64,
+    /// Milliseconds observed on the creating host before returning the tmux reply.
+    /// Zero when only the server's creation second is known.
+    pub created_millis: u32,
 }
 
 /// Starts agent CLIs in runtime sessions and reaches them by key (ADR 0044).
@@ -3394,6 +3753,9 @@ pub struct AgentTmuxStart {
 pub struct AgentTmuxCreated {
     pub key: tauminus_domain::SessionKey,
     pub witness: u64,
+    /// Milliseconds observed on the creating host before returning the tmux reply.
+    /// Zero when only the server's creation second is known.
+    pub created_millis: u32,
     /// The pane the new session's program runs in, with the pid of its
     /// process, once the host tagged it and read the tag back. `None` when it
     /// could not.
@@ -3463,6 +3825,12 @@ impl AdmissionFence {
     /// # Errors
     /// [`Withheld`], with nothing queued.
     pub fn enqueue<T>(&self, queue: impl std::future::Future<Output = T>) -> Result<T, Withheld> {
+        enqueue(self, queue)
+    }
+}
+
+impl QueueFence for AdmissionFence {
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), Withheld> {
         let _order = self
             .order
             .lock()
@@ -3470,13 +3838,72 @@ impl AdmissionFence {
         if self.revision.has_changed().unwrap_or(true) {
             return Err(Withheld::Stale);
         }
-        let mut queue = std::pin::pin!(queue);
+        queue();
+        Ok(())
+    }
+}
+
+/// A decision remote requests go out under, and the lock its source publishes
+/// a change under. A request is queued only while the decision holds, and the
+/// check and the queueing are one step relative to every change: a change is
+/// published either before the check, and nothing is queued, or after the
+/// request was queued.
+pub trait QueueFence: Send + Sync {
+    /// Runs `queue` under the lock, if the decision still holds. `queue` must
+    /// not wait: it only puts a request on the transport's send queue.
+    ///
+    /// # Errors
+    /// [`Withheld::Stale`] when the decision no longer holds: `queue` did not run.
+    fn hold(&self, queue: &mut dyn FnMut()) -> Result<(), Withheld>;
+}
+
+/// Polls `queue` once under `fence`, a poll that never waits, and returns what
+/// it gave. A future still pending after it is [`Withheld::Busy`] and dropped,
+/// which sends nothing: for a future that queues its request whole on the
+/// first poll and is ready then (the exec future's contract).
+///
+/// # Errors
+/// [`Withheld`], with nothing queued.
+pub fn enqueue<T>(
+    fence: &(impl QueueFence + ?Sized),
+    queue: impl std::future::Future<Output = T>,
+) -> Result<T, Withheld> {
+    let mut queue = std::pin::pin!(queue);
+    let mut first = None;
+    fence.hold(&mut || {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match queue.as_mut().poll(&mut context) {
-            std::task::Poll::Ready(done) => Ok(done),
-            std::task::Poll::Pending => Err(Withheld::Busy),
+        first = Some(queue.as_mut().poll(&mut context));
+    })?;
+    match first {
+        Some(std::task::Poll::Ready(done)) => Ok(done),
+        Some(std::task::Poll::Pending) | None => Err(Withheld::Busy),
+    }
+}
+
+/// Sends a request under `fence` and waits for its reply outside it: the
+/// first poll of `request` queues the request and runs under the fence's lock,
+/// and every later poll, the wait for the reply, runs after the lock is let
+/// go. `request` must put its request on the send queue in its first poll
+/// without waiting (an SFTP request does). No fence sends as it is.
+///
+/// # Errors
+/// [`Withheld::Stale`] when the decision no longer holds: nothing was sent.
+pub async fn submit<F: std::future::Future>(
+    fence: Option<&dyn QueueFence>,
+    request: F,
+) -> Result<F::Output, Withheld> {
+    let mut request = std::pin::pin!(request);
+    if let Some(fence) = fence {
+        let mut first = None;
+        fence.hold(&mut || {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            first = Some(request.as_mut().poll(&mut context));
+        })?;
+        if let Some(std::task::Poll::Ready(done)) = first {
+            return Ok(done);
         }
     }
+    Ok(request.await)
 }
 
 /// The tmux of a host, as far as agent sessions need it: start one running
