@@ -65,6 +65,17 @@ fn failed_lately(failed: &Failed, device: &str, seq: u64, now: u64) -> bool {
         })
 }
 
+/// Records a failed object read and returns how many times it has failed.
+fn record_failure(failed: &mut Failed, device: &str, seq: u64, now: u64) -> u32 {
+    let failure = failed
+        .entry(device.to_owned())
+        .or_default()
+        .entry(seq)
+        .or_default();
+    *failure = (now, failure.1.saturating_add(1));
+    failure.1
+}
+
 /// How long a base changed only by what other devices wrote waits before
 /// this device writes it again: a burst of edits elsewhere costs one
 /// object here, not one per edit.
@@ -266,9 +277,8 @@ struct State {
     /// merge.
     #[serde(default)]
     fingerprint: String,
-    /// The object numbers from each device that failed their checks: not
-    /// tried again while the target lists them. Exact numbers, never a
-    /// mark, so a forged one far ahead hides nothing behind it.
+    /// Failed reads are backed off by exact object number, so a forged one
+    /// far ahead hides nothing behind it. Unlisted failures are forgotten.
     #[serde(default)]
     failed: Failed,
     /// Whether a sync was saved whole here since this state began: until
@@ -1222,14 +1232,12 @@ impl Inner {
                     // device's next older one is read instead.
                     // Said the first time only.
                     Err(error) => {
-                        let entry = read.failed.entry(device.clone()).or_default();
-                        let tries = entry.get(seq).map_or(0, |(_, t)| *t);
-                        entry.insert(*seq, (now, tries.saturating_add(1)));
+                        let tries = record_failure(&mut read.failed, device, *seq, now);
                         failed += 1;
                         if !known {
                             budget -= 1;
                         }
-                        if tries > 0 {
+                        if tries > 1 {
                             continue;
                         }
                         last_error = Some(error);
@@ -1492,7 +1500,9 @@ impl Inner {
                 .is_none_or(|due| now < due && due <= now.saturating_add(ECHO_DELAY_MS))
             && now.saturating_sub(state.written) < KEEPALIVE_MS
         {
-            if state.cleanup_due() {
+            // A pending echo may cover a predecessor only in the local merge.
+            // Wait until those records have reached the published successor.
+            if state.cleanup_due() && state.echo_due.is_none() {
                 self.retire_predecessors(&mut state, merged_at)?;
                 self.save_state(&mut state, None)?;
             }
@@ -1580,7 +1590,7 @@ impl Inner {
             return Ok(());
         }
         let names = self.target.list().map_err(|e| target_error(&e))?;
-        let mut uncovered = BTreeSet::new();
+        let mut pending = BTreeSet::new();
         for name in names {
             let Some((device, seq)) = parse_object(&name) else {
                 continue;
@@ -1591,21 +1601,36 @@ impl Inner {
             if seq > *through {
                 continue;
             }
+            if failed_lately(&state.failed, device, seq, now) {
+                pending.insert(device.to_owned());
+                continue;
+            }
             let payload = match self.read_object(device, seq, &name) {
                 Ok(payload) => payload,
                 Err(error @ SyncError::Target(_)) => return Err(error),
-                // Only authenticated, understood objects belong to this handoff.
-                Err(_) => continue,
+                // A listed object may still be copying or temporarily unreadable.
+                // Keep its watermark until we can authenticate and check coverage.
+                Err(_) => {
+                    record_failure(&mut state.failed, device, seq, now);
+                    pending.insert(device.to_owned());
+                    continue;
+                }
             };
+            if let Some(failures) = state.failed.get_mut(device) {
+                failures.remove(&seq);
+                if failures.is_empty() {
+                    state.failed.remove(device);
+                }
+            }
             if payload.covered_by(state, now) {
                 self.target.remove(&name).map_err(|e| target_error(&e))?;
             } else {
-                uncovered.insert(device.to_owned());
+                pending.insert(device.to_owned());
             }
         }
         self.target.flush().map_err(|e| target_error(&e))?;
         for (device, through) in &mut state.publisher_history {
-            if !uncovered.contains(device) {
+            if !pending.contains(device) {
                 *through = None;
             }
         }
