@@ -219,6 +219,8 @@ struct Entry {
     cause: Option<String>,
     /// Sits in `order` (it may be stale there; see [`Machine::start_next`]).
     in_order: bool,
+    /// Held outside the FIFO until its descendants stop writing.
+    deferred: bool,
     /// Holds one of the running slots.
     slot: bool,
     stop: Option<StopKind>,
@@ -282,6 +284,15 @@ impl Machine {
     /// # Errors
     /// [`TransitionError::Full`] at [`MAX_LIVE`] live items.
     pub fn add(&mut self) -> Result<u64, TransitionError> {
+        self.insert(false)
+    }
+
+    /// Reserves a queued row without giving it a worker slot until it is released.
+    pub fn add_deferred(&mut self) -> Result<u64, TransitionError> {
+        self.insert(true)
+    }
+
+    fn insert(&mut self, deferred: bool) -> Result<u64, TransitionError> {
         if self.live() >= MAX_LIVE {
             return Err(TransitionError::Full);
         }
@@ -292,7 +303,8 @@ impl Machine {
             Entry {
                 status: TransferStatus::Queued,
                 cause: None,
-                in_order: true,
+                deferred,
+                in_order: !deferred,
                 slot: false,
                 stop: None,
                 finished_at: 0,
@@ -301,9 +313,30 @@ impl Machine {
                 meter: Meter::default(),
             },
         );
-        self.order.push_back(id);
+        if !deferred {
+            self.order.push_back(id);
+        }
         self.compact();
         Ok(id)
+    }
+
+    /// Makes a deferred row eligible. A paused row enters the FIFO when resumed.
+    pub fn release_deferred(&mut self, id: u64) {
+        if let Some(entry) = self.items.get_mut(&id)
+            && entry.deferred
+        {
+            entry.deferred = false;
+            if entry.status == TransferStatus::Queued {
+                entry.in_order = true;
+                let at = self.order.partition_point(|other| *other < id);
+                self.order.insert(at, id);
+            }
+        }
+    }
+
+    /// The transfer's status without copying its progress or error text.
+    pub fn status(&self, id: u64) -> Option<TransferStatus> {
+        self.items.get(&id).map(|entry| entry.status)
     }
 
     /// Drops stale ids from the FIFO and stale records from the history
@@ -463,8 +496,8 @@ impl Machine {
         let entry = self.entry(id)?;
         entry.status = TransferStatus::Queued;
         entry.cause = None;
-        let place = !entry.in_order;
-        entry.in_order = true;
+        let place = !entry.in_order && !entry.deferred;
+        entry.in_order = !entry.deferred;
         if was_failed {
             // History no longer holds it. Its stale record is skipped.
             entry.finished_at = 0;

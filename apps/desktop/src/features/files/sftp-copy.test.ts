@@ -38,6 +38,7 @@ describe("copySelection", () => {
       kind: "transferMkdir",
       parent: "/home/ops",
       name: "photos",
+      local_source: true,
       mode: null,
     });
   });
@@ -106,4 +107,37 @@ it("copies regular descendants on either side of a link and retains Unix backsla
     "/local/folder/before",
     "/local/folder/after\\name",
   ]);
+});
+
+it("seals inner and empty folders before their parent and preserves file retries after close", async () => {
+  const client = fakeFiles({ tickMs: 10, failOnce: ["cat.jpg"] });
+  await client.localChange({ kind: "mkdir", path: "/home/me/photos/empty" });
+  await client.localChange({ kind: "chmod", path: "/home/me/photos/empty", mode: 0o500 });
+  const session = (await client.open("db", () => Promise.resolve({ kind: "cancel" }))).id;
+  const ids: number[] = [];
+  await copySelection(
+    client,
+    { host: "", path: "/home/me" },
+    { host: "db", session, path: "/home/ops" },
+    [{ kind: "dir", name: "photos", mode: 0o555 }],
+    false,
+    ids,
+  );
+  await client.close(session);
+  await vi.waitFor(async () =>
+    expect((await client.transfers()).find((row) => row.name === "cat.jpg")?.status.kind).toBe(
+      "failed",
+    ),
+  );
+  const listing = () => client.list(session, "/home/ops");
+  expect((await listing()).entries.find((row) => row.name === "photos")?.mode).toBe(0o700);
+  const file = (await client.transfers()).find((row) => row.name === "cat.jpg")!;
+  await client.retry(file.id);
+  await vi.waitFor(async () =>
+    expect((await listing()).entries.find((row) => row.name === "photos")?.mode).toBe(0o555),
+  );
+  expect(
+    (await client.list(session, "/home/ops/photos")).entries.find((row) => row.name === "empty")
+      ?.mode,
+  ).toBe(0o500);
 });

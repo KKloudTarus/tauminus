@@ -205,12 +205,34 @@ async fn local_pane_rename_preserves_an_existing_destination() {
         from: from.to_str().unwrap().into(),
         to: to.to_str().unwrap().into(),
     };
-    assert!(local::local_change(change()).await.is_err());
+    assert!(local::apply_change(change()).await.is_err());
     assert_eq!(std::fs::read(&from).unwrap(), b"source");
     assert_eq!(std::fs::read(&to).unwrap(), b"destination");
     std::fs::remove_file(&to).unwrap();
-    local::local_change(change()).await.unwrap();
+    local::apply_change(change()).await.unwrap();
     assert_eq!(std::fs::read(to).unwrap(), b"source");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_folder_keeps_its_native_backslash_component() {
+    let dir = std::env::temp_dir().join(format!("pane-native-name-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let name = r"work\notes";
+    let make = |name: &str, local_source| ChangeSpec::TransferMkdir {
+        parent: dir.to_str().unwrap().into(),
+        name: name.into(),
+        local_source,
+        mode: Some(0o700),
+    };
+    assert!(local::apply_change(make(name, false)).await.is_err());
+    for invalid in [".", "..", "a/b", "a/", "./a", "/a"] {
+        assert!(local::apply_change(make(invalid, true)).await.is_err());
+    }
+    local::apply_change(make(name, true)).await.unwrap();
+    assert_eq!(read_local(&dir, 1).unwrap().entries[0].name, name);
+    assert!(dir.join(name).is_dir());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -227,7 +249,7 @@ async fn local_pane_owner_can_change_a_mode_zero_file_without_reading_it() {
         path: path.to_str().unwrap().into(),
         mode: 0o600,
     };
-    local::local_change(chmod(&file)).await.unwrap();
+    local::apply_change(chmod(&file)).await.unwrap();
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
         0o600
@@ -235,7 +257,7 @@ async fn local_pane_owner_can_change_a_mode_zero_file_without_reading_it() {
     let link = dir.join("link");
     std::os::unix::fs::symlink(&file, &link).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
-    let _ = local::local_change(chmod(&link)).await;
+    let _ = local::apply_change(chmod(&link)).await;
     assert_eq!(
         std::fs::metadata(file).unwrap().permissions().mode() & 0o7777,
         0o400
@@ -271,11 +293,12 @@ async fn remote_folder_component_uses_the_download_name_policy() {
     let make = |name: &str| ChangeSpec::TransferMkdir {
         parent: dir.to_str().unwrap().into(),
         name: name.into(),
+        local_source: false,
         mode: Some(0o700),
     };
-    assert!(local::local_change(make("notes\u{202e}")).await.is_err());
+    assert!(local::apply_change(make("notes\u{202e}")).await.is_err());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    local::local_change(make("notes")).await.unwrap();
+    local::apply_change(make("notes")).await.unwrap();
     assert!(dir.join("notes").is_dir());
     #[cfg(unix)]
     {
@@ -290,4 +313,94 @@ async fn remote_folder_component_uses_the_download_name_policy() {
         );
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tauri::Manager as _;
+
+    let (app, _scratch) = crate::ipc_tests::app("folder-mode");
+    let root = std::env::temp_dir().join(format!("pane-mode-{}", std::process::id()));
+    let source = root.join("source").join("folder");
+    let parent = root.join("target");
+    let target = parent.join("folder");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&parent).unwrap();
+    let child = source.join("file");
+    std::fs::write(&child, b"fixture bytes").unwrap();
+    let chmod = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    chmod(&source, 0o555);
+
+    tauri::async_runtime::block_on(async {
+        let files = app.state::<Arc<Files>>();
+        let folder = local::local_change(
+            app.state(),
+            ChangeSpec::TransferMkdir {
+                parent: parent.to_str().unwrap().into(),
+                name: "folder".into(),
+                local_source: true,
+                mode: Some(mode(&source)),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mode(&target), 0o700);
+        // Reserve the child's final name to exercise a real failure followed by a retry.
+        std::fs::write(target.join("file"), b"occupied").unwrap();
+        let file = local::transfer_local(
+            app.state(),
+            app.state(),
+            child.to_str().unwrap().into(),
+            target.to_str().unwrap().into(),
+        )
+        .unwrap();
+        files.pause(u64::from(folder)).unwrap();
+        local::local_change(
+            app.state(),
+            ChangeSpec::SealDirectory {
+                id: folder,
+                children: vec![file],
+            },
+        )
+        .await
+        .unwrap();
+        let wait = |id: u32, status: TransferStatus| {
+            let files = &files;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !files
+                        .transfers()
+                        .iter()
+                        .any(|row| row.id == u64::from(id) && row.status == status)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("waiting for {status:?}: {:?}", files.transfers()));
+            }
+        };
+        wait(file, TransferStatus::Failed).await;
+        assert_eq!(mode(&target), 0o700);
+        std::fs::remove_file(target.join("file")).unwrap();
+        files.retry(u64::from(file)).unwrap();
+        wait(file, TransferStatus::Completed).await;
+        assert_eq!(mode(&target), 0o700);
+        files.resume(u64::from(folder)).unwrap();
+        wait(folder, TransferStatus::Completed).await;
+    });
+    assert_eq!(
+        std::fs::read(target.join("file")).unwrap(),
+        b"fixture bytes"
+    );
+    assert_eq!(mode(&target), 0o555);
+    chmod(&target, 0o700);
+    chmod(&source, 0o700);
+    std::fs::remove_dir_all(root).unwrap();
 }

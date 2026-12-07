@@ -15,7 +15,24 @@ use crate::ipc::{CommandError, ErrorCode};
 /// Local changes initiated in a file pane. Removing a directory requires it to be empty.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn local_change(change: ChangeSpec) -> Result<(), CommandError> {
+pub(crate) async fn local_change(
+    files: State<'_, Arc<Files>>,
+    change: ChangeSpec,
+) -> Result<Option<u32>, CommandError> {
+    if let ChangeSpec::SealDirectory { id, children } = change {
+        files.seal_directory(u64::from(id), children.into_iter().map(u64::from).collect())?;
+        return Ok(None);
+    }
+    match apply_change(change).await? {
+        Some((path, name, handle)) => super::directory_row(&files, 0, &path, &name, handle),
+        None => Ok(None),
+    }
+}
+
+type PreparedDirectory = (String, String, Arc<dyn tauminus_app::ports::CopyDirectory>);
+pub(super) async fn apply_change(
+    change: ChangeSpec,
+) -> Result<Option<PreparedDirectory>, CommandError> {
     if let ChangeSpec::Rename { from, to } = &change {
         use tauminus_app::ports::ProjectFs as _;
         let parent = Path::new(checked(from)?)
@@ -29,23 +46,55 @@ pub(crate) async fn local_change(change: ChangeSpec) -> Result<(), CommandError>
         return fs
             .rename_no_replace(from, checked(to)?)
             .await
+            .map(|()| None)
             .map_err(invalid);
     }
     tauri::async_runtime::spawn_blocking(move || {
         let result = match change {
-            ChangeSpec::TransferMkdir { parent, name, mode } => {
-                let name = tauminus_domain::local_name(&name, tauminus_domain::LocalOs::current())
-                    .map_err(invalid)?;
-                let mut builder = std::fs::DirBuilder::new();
+            ChangeSpec::TransferMkdir {
+                parent,
+                name,
+                local_source,
+                mode,
+            } => {
+                if local_source {
+                    if Path::new(checked(&name)?).file_name() != Some(name.as_ref()) {
+                        return Err(invalid("Expected a single native file name"));
+                    }
+                } else {
+                    tauminus_domain::local_name(&name, tauminus_domain::LocalOs::current())
+                        .map_err(invalid)?;
+                }
+                let path = Path::new(checked(&parent)?).join(&name);
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::DirBuilderExt as _;
-                    builder.mode(mode.unwrap_or(0o700) & 0o777);
+                    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&path)
+                        .map_err(invalid)?;
+                    if let Some(mode) = mode.filter(|mode| mode & 0o777 != 0o700) {
+                        let file = std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+                            .open(&path)
+                            .map_err(invalid)?;
+                        return Ok(Some((
+                            path.to_string_lossy().into_owned(),
+                            name,
+                            Arc::new(LocalDirectory { file, mode })
+                                as Arc<dyn tauminus_app::ports::CopyDirectory>,
+                        )));
+                    }
+                    Ok(())
                 }
                 #[cfg(not(unix))]
-                let _ = mode;
-                builder.create(Path::new(checked(&parent)?).join(name))
+                {
+                    let _ = mode;
+                    std::fs::create_dir(path)
+                }
             }
+            ChangeSpec::SealDirectory { .. } => unreachable!("handled by transfer queue"),
             ChangeSpec::Mkdir { path } => std::fs::create_dir(checked(&path)?),
             ChangeSpec::RemoveFile { path } => std::fs::remove_file(checked(&path)?),
             ChangeSpec::RemoveDir { path } => std::fs::remove_dir(checked(&path)?),
@@ -72,10 +121,30 @@ pub(crate) async fn local_change(change: ChangeSpec) -> Result<(), CommandError>
                 }
             }
         };
-        result.map_err(invalid)
+        result.map(|()| None).map_err(invalid)
     })
     .await
     .map_err(invalid)?
+}
+
+#[cfg(unix)]
+struct LocalDirectory {
+    file: std::fs::File,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl tauminus_app::ports::CopyDirectory for LocalDirectory {
+    fn finish(
+        &self,
+    ) -> tauminus_app::ports::BoxFuture<'_, Result<(), tauminus_app::ports::SftpError>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        Box::pin(async {
+            self.file
+                .set_permissions(std::fs::Permissions::from_mode(self.mode & 0o777))
+                .map_err(|error| tauminus_app::ports::SftpError::Server(error.to_string()))
+        })
+    }
 }
 
 /// Opens the native multi-file or folder picker for a local transfer source.

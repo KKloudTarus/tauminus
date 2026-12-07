@@ -93,6 +93,7 @@ export interface FakeFilesOptions {
 /** A transfer the fake runs: its view and what it needs to land the file. */
 interface Job {
   view: TransferView;
+  directory?: { mode: number; children?: number[] };
   source: Node;
   to: Tree;
   target: string;
@@ -161,6 +162,17 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     for (const job of jobs.values()) {
       if (running >= limit) break;
       if (kind(job) !== "queued") continue;
+      if (
+        job.directory &&
+        (!job.directory.children ||
+          job.directory.children.some((id) => {
+            const child = jobs.get(id);
+            return (
+              child && (child.view.cleaning || !["completed", "cancelled"].includes(kind(child)))
+            );
+          }))
+      )
+        continue;
       running += 1;
       set(job, { status: { kind: "transferring" }, resume: null, note: null });
       job.since = Date.now();
@@ -169,6 +181,11 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
   };
 
   const advance = (job: Job) => {
+    if (job.directory) {
+      job.to.set(job.target, { ...DIR, mode: job.directory.mode });
+      set(job, { status: { kind: "completed" } });
+      return;
+    }
     const total = job.source.size;
     job.step += 1;
     const always = options.failAlways?.includes(job.view.name) === true;
@@ -222,10 +239,12 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     to: Tree,
     into: string,
     overwrite: boolean,
+    directoryMode?: number,
   ): number => {
     if (id !== 0 && !sessions.has(id)) throw new Error("no such file session");
     const source = from.get(path);
-    if (!source || source.dir) throw new Error(`${path} is not a file`);
+    if (!source || (source.dir && directoryMode === undefined))
+      throw new Error(`${path} is not a file`);
     const name = nameOf(path);
     const target = join(into, name);
     if (!overwrite && to.has(target)) throw new Error(`${target} already exists`);
@@ -257,7 +276,16 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       cleaning: false,
       revision: 0,
     };
-    jobs.set(transfer, { view, source, to, target, step: 0, since: 0, doneAtStart: 0 });
+    jobs.set(transfer, {
+      view,
+      source,
+      to,
+      target,
+      step: 0,
+      since: 0,
+      doneAtStart: 0,
+      ...(directoryMode === undefined ? {} : { directory: { mode: directoryMode } }),
+    });
     run();
     return transfer;
   };
@@ -304,12 +332,20 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     return true;
   };
 
-  const change = (c: ChangeSpec, nodes = remote) => {
+  const change = (c: ChangeSpec, nodes = remote, session = 0): number | void => {
     switch (c.kind) {
       case "transferMkdir": {
         const path = join(c.parent, c.name);
         change({ kind: "mkdir", path }, nodes);
-        nodes.set(path, { ...DIR, mode: (c.mode ?? 0o700) & 0o777 });
+        nodes.set(path, { ...DIR, mode: 0o700 });
+        if (c.mode !== null && (c.mode & 0o777) !== 0o700)
+          return start(session, "copy", nodes, path, nodes, c.parent, true, c.mode & 0o777);
+        return;
+      }
+      case "sealDirectory": {
+        const job = jobs.get(c.id);
+        if (job?.directory) job.directory.children = c.children;
+        run();
         return;
       }
       case "mkdir":
@@ -357,8 +393,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     },
     change: (_id, c) => {
       try {
-        change(c);
-        return Promise.resolve();
+        return Promise.resolve(change(c, remote, _id));
       } catch (error) {
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }
@@ -370,7 +405,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }
     },
-    localChange: (c) => attempt(() => change(c, local)),
+    localChange: (c) => settled(() => change(c, local)),
     pick: (folder) => Promise.resolve([folder ? "/home/me/photos" : "/home/me/notes.txt"]),
     localCopy: (path, into) => settled(() => start(0, "download", local, path, local, into, false)),
     localHome: () => Promise.resolve("/home/me"),

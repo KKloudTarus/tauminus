@@ -189,6 +189,7 @@ struct ProjectDownload {
 #[derive(Clone)]
 enum QueuedTarget {
     Remote(Box<Target>),
+    Directory(Option<Arc<dyn crate::ports::CopyDirectory>>),
     Project(ProjectDownload),
 }
 
@@ -196,7 +197,7 @@ impl QueuedTarget {
     fn remote(&self) -> Option<&Target> {
         match self {
             Self::Remote(target) => Some(target),
-            Self::Project(_) => None,
+            Self::Project(_) | Self::Directory(_) => None,
         }
     }
 }
@@ -279,6 +280,8 @@ struct State {
     next_session: u64,
     machine: TransferMachine,
     items: HashMap<u64, Item>,
+    /// None while the tree is enumerated, then descendants still able to write.
+    directories: HashMap<u64, Option<Vec<u64>>>,
     limits: TransferLimits,
     /// Files a transfer is writing: local paths, and `host/remote path` on
     /// a server, so two never share a partial copy or race to rename.
@@ -452,6 +455,55 @@ impl Files {
                 destination,
             }),
         )
+    }
+
+    /// Reserves a queue row for the directory mode, without occupying a worker slot.
+    pub fn directory(
+        &self,
+        session: u64,
+        path: &str,
+        name: &str,
+        handle: Arc<dyn crate::ports::CopyDirectory>,
+    ) -> Result<u64, FilesError> {
+        self.queue(
+            session,
+            Direction::Copy,
+            name.to_owned(),
+            path.to_owned(),
+            path.to_owned(),
+            format!("directory/{session}/{path}"),
+            QueuedTarget::Directory(Some(handle)),
+        )
+    }
+
+    /// Releases the directory once every descendant has stopped writing or retrying.
+    pub fn seal_directory(&self, id: u64, children: Vec<u64>) -> Result<(), FilesError> {
+        {
+            let mut state = self.inner.lock();
+            if children.iter().any(|child| *child <= id) {
+                return Err(FilesError::Sftp(SftpError::Server(
+                    "Invalid directory dependency".into(),
+                )));
+            }
+            if matches!(
+                state.machine.status(id),
+                None | Some(TransferStatus::Cancelled)
+            ) {
+                return Ok(());
+            }
+            let waiting = state
+                .directories
+                .get_mut(&id)
+                .ok_or(FilesError::NoTransfer)?;
+            if waiting.is_some() {
+                return Err(FilesError::Sftp(SftpError::Server(
+                    "Directory already sealed".into(),
+                )));
+            }
+            *waiting = Some(children);
+        }
+        pump(&self.inner);
+        Ok(())
     }
 
     /// The session's files, for listing and changes.
@@ -711,7 +763,9 @@ impl Files {
     /// Stops a transfer for good and removes its part files. False when it
     /// had already ended.
     pub fn cancel(&self, transfer: u64) -> bool {
-        cancel_one(&self.inner, transfer)
+        let changed = cancel_one(&self.inner, transfer);
+        pump(&self.inner);
+        changed
     }
 
     /// Cancels each of `transfers`, a group, and returns how many were
@@ -719,12 +773,14 @@ impl Files {
     pub fn cancel_many(&self, transfers: &[u64]) -> usize {
         // A group is at most the items there can be.
         let mut seen = HashSet::new();
-        transfers
+        let cancelled = transfers
             .iter()
             .take(2 * MAX_QUEUED)
             .filter(|id| seen.insert(**id))
             .filter(|id| cancel_one(&self.inner, **id))
-            .count()
+            .count();
+        pump(&self.inner);
+        cancelled
     }
 
     /// Removes the finished rows: Completed, Failed and Cancelled. It
@@ -737,7 +793,10 @@ impl Files {
         for id in &gone {
             state.items.remove(id);
         }
-        gone.len()
+        let count = gone.len();
+        drop(state);
+        pump(&self.inner);
+        count
     }
 
     /// Every transfer waiting, running, paused, or finished lately, oldest
@@ -840,7 +899,13 @@ impl Files {
                 return Err(FilesError::Busy(key));
             }
             check_source(&state, None, &target, &key)?;
-            let id = state.machine.add()?;
+            let id = if matches!(target, QueuedTarget::Directory(_)) {
+                let id = state.machine.add_deferred()?;
+                state.directories.insert(id, None);
+                id
+            } else {
+                state.machine.add()?
+            };
             state.writing.insert(key.clone(), id);
             state.take_seq += 1;
             let taken = state.take_seq;
@@ -1032,6 +1097,13 @@ fn cancel_one(inner: &Arc<Inner>, id: u64) -> bool {
                 None
             }
             TransferEffect::Discard => {
+                if let Some(Item {
+                    target: QueuedTarget::Directory(handle),
+                    ..
+                }) = state.items.get_mut(&id)
+                {
+                    *handle = None;
+                }
                 let job = take_for_discard(&mut state, id);
                 prune(&mut state);
                 job
@@ -1043,6 +1115,7 @@ fn cancel_one(inner: &Arc<Inner>, id: u64) -> bool {
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
             discard_and_report(&inner, id, &target, &key, hint.as_ref()).await;
+            pump(&inner);
         });
     }
     true
@@ -1304,8 +1377,34 @@ fn refusal_for(state: &State, login: &Login) -> Option<String> {
 fn pump(inner: &Arc<Inner>) {
     let mut runs = Vec::new();
     let mut project_runs = Vec::new();
+    let mut directory_runs = Vec::new();
     {
         let mut state = inner.lock();
+        let State {
+            directories,
+            machine,
+            cleaning,
+            ..
+        } = &mut *state;
+        directories.retain(|id, waiting| {
+            if matches!(machine.status(*id), None | Some(TransferStatus::Cancelled)) {
+                return false;
+            }
+            if let Some(children) = waiting {
+                children.retain(|child| {
+                    cleaning.contains(child)
+                        || !matches!(
+                            machine.status(*child),
+                            None | Some(TransferStatus::Completed | TransferStatus::Cancelled)
+                        )
+                });
+                if children.is_empty() {
+                    machine.release_deferred(*id);
+                    return false;
+                }
+            }
+            true
+        });
         loop {
             let limit = state.limits.concurrent;
             let Some(id) = state.machine.start_next(limit) else {
@@ -1318,6 +1417,10 @@ fn pump(inner: &Arc<Inner>) {
             let target = item.target.clone();
             let target = match target {
                 QueuedTarget::Remote(target) => *target,
+                QueuedTarget::Directory(handle) => {
+                    directory_runs.push((id, handle.expect("queued directory handle")));
+                    continue;
+                }
                 QueuedTarget::Project(project) => {
                     let (stop, cancel) = watch::channel(());
                     let item = state.items.get_mut(&id).expect("queued item");
@@ -1355,6 +1458,29 @@ fn pump(inner: &Arc<Inner>) {
                 cancel,
             });
         }
+    }
+    for (id, handle) in directory_runs {
+        let inner = Arc::clone(inner);
+        let worker = tokio::spawn(async move { handle.finish().await });
+        tokio::spawn(async move {
+            let result = worker.await;
+            {
+                let mut state = inner.lock();
+                let outcome = match result {
+                    Ok(Ok(())) => TransferOutcome::Done,
+                    Ok(Err(e)) => TransferOutcome::Failed(e.to_string()),
+                    Err(e) => TransferOutcome::Failed(e.to_string()),
+                };
+                if state.machine.finish(id, outcome) == Ok(TransferStatus::Completed)
+                    && let Some(item) = state.items.get_mut(&id)
+                {
+                    item.target = QueuedTarget::Directory(None);
+                }
+                release(&mut state, id);
+                prune(&mut state);
+            }
+            pump(&inner);
+        });
     }
     for (id, project, key, progress, cancel) in project_runs {
         start_project_download(Arc::clone(inner), id, project, key, progress, cancel);

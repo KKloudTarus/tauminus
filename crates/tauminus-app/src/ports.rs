@@ -1647,6 +1647,11 @@ pub trait RemoteWrite: Send + Sync + 'static {
     fn abort(&self, keep: bool) -> BoxFuture<'_, ()>;
 }
 
+/// A newly created directory held by its handle while its children transfer.
+pub trait CopyDirectory: Send + Sync + 'static {
+    fn finish(&self) -> BoxFuture<'_, Result<(), SftpError>>;
+}
+
 /// Files on one server, over the SFTP subsystem of a connection.
 pub trait SftpPort: Send + Sync + 'static {
     /// At most 100 000 entries, without `.` and `..`.
@@ -1696,6 +1701,18 @@ pub trait SftpPort: Send + Sync + 'static {
         Box::pin(async {
             Err(SftpError::Server(
                 "Creating a directory with permissions is unavailable".into(),
+            ))
+        })
+    }
+    /// Creates a private directory and retains its handle to apply the final mode.
+    fn copy_directory<'a>(
+        &'a self,
+        _path: &'a str,
+        _mode: u32,
+    ) -> BoxFuture<'a, Result<Arc<dyn CopyDirectory>, SftpError>> {
+        Box::pin(async {
+            Err(SftpError::Server(
+                "Directory handles are unavailable".into(),
             ))
         })
     }

@@ -3077,3 +3077,35 @@ async fn sftp_snapshot_metadata_tells_missing_from_present_without_following_lin
         assert!(denied.is_err(), "{denied:?}");
     }
 }
+
+#[tokio::test]
+async fn copied_directory_finishes_on_its_open_handle_after_browsing_closes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    let (_sshd, connection) = forwarding_login(&client, &sshd_bin).await;
+    let sftp = connection.open_sftp().await.unwrap();
+    let dir = client.scratch.path("folder");
+    let moved = client.scratch.path("moved");
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let pending = sftp
+        .copy_directory(dir.to_str().unwrap(), 0o4555)
+        .await
+        .unwrap();
+    drop(sftp);
+    drop(connection);
+    assert_eq!(mode(&dir), 0o700);
+    std::fs::write(dir.join("child"), b"contents").unwrap();
+    std::fs::rename(&dir, &moved).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let replacement = mode(&dir);
+    pending.finish().await.unwrap();
+    assert_eq!(mode(&dir), replacement);
+    assert_eq!(mode(&moved), 0o555);
+    assert_eq!(std::fs::read(moved.join("child")).unwrap(), b"contents");
+    std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o700)).unwrap();
+}

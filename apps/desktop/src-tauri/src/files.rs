@@ -336,7 +336,12 @@ pub(crate) enum ChangeSpec {
     TransferMkdir {
         parent: String,
         name: String,
+        local_source: bool,
         mode: Option<u32>,
+    },
+    SealDirectory {
+        id: u32,
+        children: Vec<u32>,
     },
     RemoveFile {
         path: String,
@@ -361,14 +366,23 @@ pub(crate) async fn sftp_change(
     files: State<'_, Arc<Files>>,
     id: u32,
     change: ChangeSpec,
-) -> Result<(), CommandError> {
+) -> Result<Option<u32>, CommandError> {
     let sftp = files.sftp(session(id))?;
     let result = match &change {
         ChangeSpec::Mkdir { path } => sftp.mkdir(checked(path)?).await,
-        ChangeSpec::TransferMkdir { parent, name, mode } => {
+        ChangeSpec::TransferMkdir {
+            parent, name, mode, ..
+        } => {
             let path = tauminus_domain::remote_join(checked(parent)?, name);
-            sftp.mkdir_mode(checked(&path)?, mode.unwrap_or(0o700) & 0o777)
-                .await
+            let path = checked(&path)?;
+            if let Some(mode) = mode.filter(|mode| mode & 0o777 != 0o700) {
+                let handle = sftp.copy_directory(path, mode).await.map_err(sftp_failed)?;
+                return directory_row(&files, id, path, name, handle);
+            }
+            sftp.mkdir_mode(path, 0o700).await
+        }
+        ChangeSpec::SealDirectory { .. } => {
+            return Err(invalid("Seal the copy through the transfer queue"));
         }
         ChangeSpec::RemoveFile { path } => sftp.remove_file(checked(path)?).await,
         ChangeSpec::RemoveDir { path } => sftp.remove_dir(checked(path)?).await,
@@ -380,7 +394,18 @@ pub(crate) async fn sftp_change(
             sftp.chmod(checked(path)?, *mode).await
         }
     };
-    result.map_err(sftp_failed)
+    result.map(|()| None).map_err(sftp_failed)
+}
+
+fn directory_row(
+    files: &Files,
+    session: u32,
+    path: &str,
+    name: &str,
+    handle: Arc<dyn tauminus_app::ports::CopyDirectory>,
+) -> Result<Option<u32>, CommandError> {
+    let id = files.directory(u64::from(session), path, name, handle)?;
+    u32::try_from(id).map(Some).map_err(invalid)
 }
 
 /// A folder on this machine. Links are listed as links, not followed.

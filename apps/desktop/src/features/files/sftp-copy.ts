@@ -40,47 +40,70 @@ export async function copySelection(
   ids: number[],
   onDirectory?: () => void,
 ): Promise<void> {
+  const directories: { id: number; start: number; depth: number }[] = [];
   const pending = entries
-    .map((entry) => ({ entry, from: source.path, into: dest.path }))
+    .map((entry) => ({ entry, from: source.path, into: dest.path, depth: 0 }))
     .toReversed();
-  while (pending.length) {
-    const { entry, from, into } = pending.pop()!;
-    if (
-      !entry.name ||
-      /[/\0]/.test(entry.name) ||
-      (((!dest.host && source.host) || /^[A-Za-z]:|^\\\\/.test(from)) &&
-        entry.name.includes("\\")) ||
-      entry.name === "." ||
-      entry.name === ".."
-    )
-      throw new Error("Invalid entry name.");
-    const path = joinPath(from, entry.name);
-    const target = joinPath(into, entry.name);
-    if (
-      source.host === dest.host &&
-      (canonical(path) === canonical(target) ||
-        (entry.kind === "dir" && canonical(target).startsWith(canonical(path) + "/")))
-    )
-      throw new Error("Choose a destination outside the source.");
-    if (entry.kind === "file") {
-      // oxlint-disable-next-line no-await-in-loop -- queue each file in selection order.
-      ids.push(await copyFile(client, { ...source, path }, { ...dest, path: into }, replace));
-      continue;
+  async function seal(depth: number) {
+    while (directories.length && directories[directories.length - 1]!.depth >= depth) {
+      const dir = directories.pop()!;
+      // oxlint-disable-next-line no-await-in-loop -- register descendants before their parent.
+      await client.localChange({
+        kind: "sealDirectory",
+        id: dir.id,
+        children: ids.slice(dir.start),
+      });
     }
-    if (entry.kind !== "dir") throw new Error("Only regular files and folders can be copied.");
-    // oxlint-disable-next-line no-await-in-loop -- read before creating a destination.
-    const children = await listAt(client, { ...source, path });
-    const mkdir = {
-      kind: "transferMkdir" as const,
-      parent: into,
-      name: entry.name,
-      mode: entry.mode ?? null,
-    };
-    // oxlint-disable-next-line no-await-in-loop -- create the parent before queueing its descendants.
-    await (dest.host ? client.change(handle(dest), mkdir) : client.localChange(mkdir));
-    onDirectory?.();
-    for (const child of children.entries.toReversed())
-      if (child.kind === "dir" || child.kind === "file")
-        pending.push({ entry: child, from: path, into: target });
+  }
+  try {
+    while (pending.length) {
+      const { entry, from, into, depth } = pending.pop()!;
+      // oxlint-disable-next-line no-await-in-loop -- close completed subtrees in postorder.
+      await seal(depth);
+      if (
+        !entry.name ||
+        /[/\0]/.test(entry.name) ||
+        (((!dest.host && source.host) || /^[A-Za-z]:|^\\\\/.test(from)) &&
+          entry.name.includes("\\")) ||
+        entry.name === "." ||
+        entry.name === ".."
+      )
+        throw new Error("Invalid entry name.");
+      const path = joinPath(from, entry.name);
+      const target = joinPath(into, entry.name);
+      if (
+        source.host === dest.host &&
+        (canonical(path) === canonical(target) ||
+          (entry.kind === "dir" && canonical(target).startsWith(canonical(path) + "/")))
+      )
+        throw new Error("Choose a destination outside the source.");
+      if (entry.kind === "file") {
+        // oxlint-disable-next-line no-await-in-loop -- queue each file in selection order.
+        ids.push(await copyFile(client, { ...source, path }, { ...dest, path: into }, replace));
+        continue;
+      }
+      if (entry.kind !== "dir") throw new Error("Only regular files and folders can be copied.");
+      // oxlint-disable-next-line no-await-in-loop -- read before creating a destination.
+      const children = await listAt(client, { ...source, path });
+      const mkdir = {
+        kind: "transferMkdir" as const,
+        parent: into,
+        name: entry.name,
+        local_source: !source.host,
+        mode: entry.mode ?? null,
+      };
+      // oxlint-disable-next-line no-await-in-loop -- create the parent before queueing its descendants.
+      const id = await (dest.host ? client.change(handle(dest), mkdir) : client.localChange(mkdir));
+      if (typeof id === "number") {
+        ids.push(id);
+        directories.push({ id, start: ids.length, depth });
+      }
+      onDirectory?.();
+      for (const child of children.entries.toReversed())
+        if (child.kind === "dir" || child.kind === "file")
+          pending.push({ entry: child, from: path, into: target, depth: depth + 1 });
+    }
+  } finally {
+    await seal(0);
   }
 }
