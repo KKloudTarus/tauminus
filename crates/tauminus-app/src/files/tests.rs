@@ -625,9 +625,28 @@ async fn cancel_while_requesting_the_destination_session_never_publishes_the_dir
 }
 
 #[tokio::test]
-async fn explicit_directory_retry_clears_its_hosts_login_refusal_after_children_finished() {
+async fn reopened_queue_answers_mfa_when_retrying_a_failed_directory() {
+    use crate::ports::{Answer, BoxFuture, Prompt, Secret};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct ActivePrompt(AtomicUsize);
+    impl Prompter for ActivePrompt {
+        fn ask(&self, prompt: Prompt) -> BoxFuture<'_, Answer> {
+            assert!(
+                matches!(prompt, Prompt::KeyboardInteractive { endpoint, fields, .. } if endpoint == "db.internal" && fields[0].text == "One-time code")
+            );
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Answer::Responses(vec![Secret::new("123456".into())]) })
+        }
+    }
+    let original = Arc::new(ActivePrompt::default());
+    let reopened = Arc::new(ActivePrompt::default());
     let (connector, files) = files();
-    let session = open(&files).await;
+    let session = files
+        .open(&login("db", "db.internal"), original.clone())
+        .await
+        .unwrap();
     let directory = queued_directory(&files, session);
     let child = download(&files, session, "child");
     until(&files, child, |row| row.status == TransferStatus::Completed).await;
@@ -638,12 +657,18 @@ async fn explicit_directory_retry_clears_its_hosts_login_refusal_after_children_
         row.status == TransferStatus::Failed
     })
     .await;
+    files.close(session);
     connector.refuse.store(false, Ordering::SeqCst);
-    files.retry(directory).unwrap();
+    connector.require_mfa.store(true, Ordering::SeqCst);
+    files
+        .retry_with_prompter(directory, reopened.clone())
+        .unwrap();
     until(&files, directory, |row| {
         row.status == TransferStatus::Completed
     })
     .await;
+    assert_eq!(original.0.load(Ordering::Relaxed), 0);
+    assert_eq!(reopened.0.load(Ordering::Relaxed), 1);
     let connection = Arc::clone(connector.made.lock().unwrap().last().unwrap());
     assert_eq!(
         *connection.sftp.published_directories.lock().unwrap(),

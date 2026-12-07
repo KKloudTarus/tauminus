@@ -1984,6 +1984,10 @@ pub trait RemoteWrite: Send + Sync + 'static {
 /// A newly created directory held by its handle while its children transfer.
 pub trait CopyDirectory: Send + Sync + 'static {
     fn finish(&self, stop: watch::Receiver<()>) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// Rebind interactive authentication when a new view retries a remote directory.
+    fn with_prompter(&self, _prompter: Arc<dyn Prompter>) -> Option<Arc<dyn CopyDirectory>> {
+        None
+    }
     /// The original publication target, even after its browsing session closes.
     fn destination_host(&self) -> Option<&tauminus_domain::HostId> {
         None
@@ -2110,7 +2114,16 @@ pub trait SftpPort: Send + Sync + 'static {
     /// Applies the metadata to the staged directory and publishes without replacing a name.
     fn publish_directory<'a>(
         &'a self,
+        dir: &'a RemoteCopyDirectory,
+    ) -> BoxFuture<'a, Result<(), SftpError>> {
+        self.publish_directory_until(dir, None)
+    }
+    /// Check the stop signal immediately before the remote publication request.
+    /// After dispatch, observe the server result even if the sender drops.
+    fn publish_directory_until<'a>(
+        &'a self,
         _dir: &'a RemoteCopyDirectory,
+        _stop: Option<&'a watch::Receiver<()>>,
     ) -> BoxFuture<'a, Result<(), SftpError>> {
         Box::pin(async {
             Err(SftpError::Server(

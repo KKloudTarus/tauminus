@@ -720,7 +720,7 @@ export const commands = {
 	/**  Puts a paused transfer back in the queue at its old place. */
 	transferResume: (id: number) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resume", { id })),
 	/**  Queues a failed transfer again. */
-	transferRetry: (id: number) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_retry", { id })),
+	transferRetry: (id: number, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_retry", { id, onPrompt })),
 	/**  Removes the finished rows from the list. No file is touched. */
 	transfersClearHistory: () => __TAURI_INVOKE<number>("transfers_clear_history"),
 	/**

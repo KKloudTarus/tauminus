@@ -53,7 +53,7 @@ export interface FilesClient {
   /** Puts a paused transfer back in the queue at its old place. */
   resume(transfer: number): Promise<void>;
   /** Queues a failed transfer again; it resumes or starts over as the plan says. */
-  retry(transfer: number): Promise<void>;
+  retry(transfer: number, onPrompt: PromptHandler): Promise<void>;
   /** Removes the finished rows from the list. No file is touched. */
   clearHistory(): Promise<number>;
   /**
@@ -105,7 +105,8 @@ export const tauriFiles: FilesClient = {
   cancelGroup: (transfers) => commands.transferCancelGroup([...transfers]),
   pause: (transfer) => unwrap(commands.transferPause(transfer)).then(() => {}),
   resume: (transfer) => unwrap(commands.transferResume(transfer)).then(() => {}),
-  retry: (transfer) => unwrap(commands.transferRetry(transfer)).then(() => {}),
+  retry: (transfer, onPrompt) =>
+    unwrap(commands.transferRetry(transfer, promptChannel(onPrompt))).then(() => {}),
   clearHistory: () => commands.transfersClearHistory(),
   ackTransfers: (acks) => commands.transfersAck(acks.map((a) => ({ ...a }))),
   onDrop: (onDrop) => {

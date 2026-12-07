@@ -34,6 +34,22 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> std::io::R
 // A single local OpenSSH subsystem, with a deterministic interruption between
 // two complete SFTP packets. No listener, user account, or external target.
 async fn session(binary: &Path, home: &Path, cut: Cut) -> Sftp {
+    session_with_gate(binary, home, cut, None).await
+}
+
+struct ReplyGate {
+    renames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    kind: u8,
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+async fn session_with_gate(
+    binary: &Path,
+    home: &Path,
+    cut: Cut,
+    mut gate: Option<ReplyGate>,
+) -> Sftp {
     let mut command = tokio::process::Command::new(binary);
     if matches!(cut, Cut::NoDirectorySetHandle | Cut::NoHandleRenameReply) {
         command.args(["-P", "fsetstat"]);
@@ -51,8 +67,14 @@ async fn session(binary: &Path, home: &Path, cut: Cut) -> Sftp {
     let (client, mut wire) = tokio::io::duplex(262_144);
     tokio::spawn(async move {
         let mut renamed = false;
+        let count = gate.as_ref().map(|g| g.renames.clone());
         while let Ok(request) = frame(&mut wire).await {
             let kind = request[0];
+            if kind == 18
+                && let Some(count) = &count
+            {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if cut == Cut::BeforeMetadata && renamed && kind == 10 {
                 break;
             } // FSETSTAT
@@ -77,6 +99,11 @@ async fn session(binary: &Path, home: &Path, cut: Cut) -> Sftp {
             if success && kind == 15 && cut == Cut::AfterRetirement {
                 break;
             } // RMDIR
+            if gate.as_ref().is_some_and(|g| g.kind == kind) {
+                let gate = gate.take().unwrap();
+                gate.reached.send(()).unwrap();
+                gate.release.await.unwrap();
+            }
             if send(&mut wire, &reply).await.is_err() {
                 break;
             }
@@ -132,6 +159,62 @@ fn binary() -> Option<PathBuf> {
 }
 
 #[tokio::test]
+async fn cancel_at_a_held_reply_stops_only_unsubmitted_directory_renames() {
+    let Some(bin) = binary() else { return };
+    // MKDIR creates the marker, SETSTAT prepares the fallback metadata, RENAME commits.
+    for (cut, kind) in [
+        (Cut::None, 14),
+        (Cut::NoDirectorySetHandle, 9),
+        (Cut::None, 18),
+    ] {
+        let f = Fixture::new();
+        let dest = f.home.join("copy");
+        let setup = session(&bin, &f.home, Cut::None).await;
+        let dir = setup
+            .prepare_sftp_directory(dest.to_str().unwrap(), 0o755, Some(1_700_000_000))
+            .await
+            .unwrap();
+        let (reached, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let renames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sftp = session_with_gate(
+            &bin,
+            &f.home,
+            cut,
+            Some(ReplyGate {
+                renames: renames.clone(),
+                kind,
+                reached,
+                release: held,
+            }),
+        )
+        .await;
+        let (stop, receiver) = tokio::sync::watch::channel(());
+        let task =
+            tokio::spawn(async move { sftp.publish_directory_until(&dir, Some(&receiver)).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stop);
+        release.send(()).unwrap();
+        let result = task.await.unwrap();
+        assert_eq!(
+            renames.load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(kind == 18)
+        );
+        if kind == 18 {
+            result.unwrap();
+            let stat = std::fs::metadata(&dest).unwrap();
+            assert_eq!((stat.mode() & 0o777, stat.mtime()), (0o755, 1_700_000_000));
+        } else {
+            assert!(matches!(result, Err(SftpError::Cancelled)));
+            assert!(!dest.exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn nested_sftp_publication_recovers_a_lost_rename_reply_and_interrupted_metadata() {
     let Some(bin) = binary() else { return };
     let f = Fixture::new();
@@ -153,21 +236,21 @@ async fn nested_sftp_publication_recovers_a_lost_rename_reply_and_interrupted_me
     assert!(
         session(&bin, &f.home, Cut::RenameReply)
             .await
-            .publish_sftp_directory(&inner)
+            .publish_sftp_directory(&inner, None)
             .await
             .is_err()
     );
     assert!(!Path::new(&inner.work_path).exists());
     session(&bin, &f.home, Cut::None)
         .await
-        .publish_sftp_directory(&inner)
+        .publish_sftp_directory(&inner, None)
         .await
         .unwrap();
     assert!(!dest.exists());
     assert!(
         session(&bin, &f.home, Cut::BeforeMetadata)
             .await
-            .publish_sftp_directory(&outer)
+            .publish_sftp_directory(&outer, None)
             .await
             .is_err()
     );
@@ -179,12 +262,12 @@ async fn nested_sftp_publication_recovers_a_lost_rename_reply_and_interrupted_me
     std::fs::create_dir(&dest).unwrap();
     std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700)).unwrap();
     let retry = session(&bin, &f.home, Cut::None).await;
-    assert!(retry.publish_sftp_directory(&outer).await.is_err());
+    assert!(retry.publish_sftp_directory(&outer, None).await.is_err());
     assert_eq!(std::fs::metadata(&dest).unwrap().mode() & 0o777, 0o700);
     std::fs::remove_dir(&dest).unwrap();
     std::fs::rename(&saved, &dest).unwrap();
-    retry.publish_sftp_directory(&outer).await.unwrap();
-    retry.publish_sftp_directory(&outer).await.unwrap();
+    retry.publish_sftp_directory(&outer, None).await.unwrap();
+    retry.publish_sftp_directory(&outer, None).await.unwrap();
     for (dir, mtime) in [
         (&dest, 1_700_000_000),
         (&dest.join("nested"), 1_600_000_000),
@@ -210,7 +293,7 @@ async fn a_server_without_directory_fsetstat_can_still_publish_in_a_protected_pa
         .await
         .unwrap();
     std::fs::write(Path::new(&dir.work_path).join("child"), b"data").unwrap();
-    sftp.publish_sftp_directory(&dir).await.unwrap();
+    sftp.publish_sftp_directory(&dir, None).await.unwrap();
     let attrs = std::fs::metadata(&dest).unwrap();
     assert_eq!(
         (attrs.mode() & 0o777, attrs.mtime()),
@@ -238,8 +321,8 @@ async fn restart_in_new_folder(sftp: &Sftp, base: &Path, name: &str, original: O
     if let Some(bytes) = original {
         std::fs::write(Path::new(&nested.work_path).join("child"), bytes).unwrap();
     }
-    sftp.publish_sftp_directory(&nested).await.unwrap();
-    sftp.publish_sftp_directory(&wrapper).await.unwrap();
+    sftp.publish_sftp_directory(&nested, None).await.unwrap();
+    sftp.publish_sftp_directory(&wrapper, None).await.unwrap();
     let copied = destination.join(name);
     let stat = std::fs::metadata(&copied).unwrap();
     assert_eq!((stat.mode() & 0o777, stat.mtime()), (0o555, 1_700_000_000));
@@ -263,10 +346,10 @@ async fn retirement_without_a_final_metadata_ack_retains_the_error() {
         .prepare_sftp_directory(dest.to_str().unwrap(), 0o555, Some(1_700_000_000))
         .await
         .unwrap();
-    assert!(cut.publish_sftp_directory(&stage).await.is_err());
+    assert!(cut.publish_sftp_directory(&stage, None).await.is_err());
     let error = session(&bin, &f.home, Cut::None)
         .await
-        .publish_sftp_directory(&stage)
+        .publish_sftp_directory(&stage, None)
         .await
         .unwrap_err();
     assert!(
@@ -297,7 +380,7 @@ async fn lost_fallback_rename_preserves_verified_metadata_and_keeps_the_uncertai
         .await
         .unwrap();
     std::fs::write(Path::new(&stage.work_path).join("child"), b"contents").unwrap();
-    assert!(cut.publish_sftp_directory(&stage).await.is_err());
+    assert!(cut.publish_sftp_directory(&stage, None).await.is_err());
     let attrs = std::fs::metadata(&dest).unwrap();
     assert_eq!(
         (attrs.mode() & 0o777, attrs.mtime()),
@@ -307,7 +390,7 @@ async fn lost_fallback_rename_preserves_verified_metadata_and_keeps_the_uncertai
     assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
     let error = session(&bin, &f.home, Cut::NoDirectorySetHandle)
         .await
-        .publish_sftp_directory(&stage)
+        .publish_sftp_directory(&stage, None)
         .await
         .unwrap_err();
     assert!(
@@ -347,14 +430,14 @@ async fn a_confirmed_child_resumes_private_cleanup_before_its_parent_publishes()
     assert!(
         session(&bin, &f.home, Cut::CleanupReply)
             .await
-            .publish_sftp_directory(&inner)
+            .publish_sftp_directory(&inner, None)
             .await
             .is_err()
     );
     assert!(!dest.exists());
     let retry = session(&bin, &f.home, Cut::None).await;
-    retry.publish_sftp_directory(&inner).await.unwrap();
-    retry.publish_sftp_directory(&outer).await.unwrap();
+    retry.publish_sftp_directory(&inner, None).await.unwrap();
+    retry.publish_sftp_directory(&outer, None).await.unwrap();
     for (path, mtime) in [
         (&dest, 1_700_000_000),
         (&dest.join("nested"), 1_600_000_000),

@@ -320,7 +320,9 @@ export class FilesStore {
   }
 
   async retry(transfer: number): Promise<void> {
-    await this.#act(() => this.#client.retry(transfer));
+    await this.#act(() =>
+      this.#client.retry(transfer, (prompt, withdrawn) => this.#ask(prompt, withdrawn)),
+    );
   }
 
   /** Removes the finished rows. Files that were transferred stay. */

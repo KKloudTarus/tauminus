@@ -314,6 +314,7 @@ impl Sftp {
         marker: &str,
         phase: &mut SftpDirectoryPhase,
         metadata: FileAttributes,
+        stop: Option<&tokio::sync::watch::Receiver<()>>,
     ) -> Result<(), SftpError> {
         if self.copy_lstat(&dir.destination).await?.is_some() {
             return Err(SftpError::Exists(dir.destination.clone()));
@@ -358,6 +359,9 @@ impl Sftp {
                             .into(),
                     ));
                 }
+                if stop.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
+                    return Err(SftpError::Cancelled);
+                }
                 *phase = SftpDirectoryPhase::PublishingWithoutProof;
                 self.raw
                     .rename(&dir.work_path, &dir.destination)
@@ -374,6 +378,9 @@ impl Sftp {
                     .mkdir(&stage_marker, attrs(0o700))
                     .await
                     .map_err(server_error)?;
+            }
+            if stop.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
+                return Err(SftpError::Cancelled);
             }
             *phase = SftpDirectoryPhase::Publishing;
             self.raw
@@ -425,6 +432,7 @@ impl Sftp {
     pub(super) async fn publish_sftp_directory(
         &self,
         dir: &RemoteCopyDirectory,
+        stop: Option<&tokio::sync::watch::Receiver<()>>,
     ) -> Result<(), SftpError> {
         let DirectoryIdentity::Sftp { uid, nonce, proof } = &dir.identity else {
             return Err(SftpError::Changed);
@@ -447,7 +455,7 @@ impl Sftp {
                 if !work.is_dir() || work.uid != Some(*uid) {
                     return Err(SftpError::Changed);
                 }
-                self.begin_publication(dir, &proof.marker, &mut phase, metadata)
+                self.begin_publication(dir, &proof.marker, &mut phase, metadata, stop)
                     .await?;
             } else {
                 self.resume_publication(dir, &proof.marker, *uid, &mut phase, metadata)

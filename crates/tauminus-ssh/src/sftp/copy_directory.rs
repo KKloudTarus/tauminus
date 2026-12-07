@@ -73,16 +73,31 @@ impl Sftp {
             .await
     }
 
-    pub(super) async fn directory_request(&self, args: &[&str]) -> Result<String, SftpError> {
+    pub(super) async fn directory_request(
+        &self,
+        args: &[&str],
+        stop: Option<&tokio::sync::watch::Receiver<()>>,
+    ) -> Result<String, SftpError> {
         let connection = self.connection.as_ref().ok_or(SftpError::Closed)?;
         let destination = args[1];
         let encoded: Vec<_> = args.iter().map(|s| HEXLOWER.encode(s.as_bytes())).collect();
         let args: Vec<_> = encoded.iter().map(String::as_str).collect();
         let command = python_command(HELPER, &args);
         let result = connection
-            .exec_capture(&command, Duration::from_secs(20), 32 * 1024)
+            .exec_capture_if(
+                || {
+                    if stop.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
+                        None
+                    } else {
+                        Some(command.as_str())
+                    }
+                },
+                Duration::from_secs(20),
+                32 * 1024,
+            )
             .await
-            .map_err(SftpError::Server)?;
+            .map_err(SftpError::Server)?
+            .ok_or(SftpError::Cancelled)?;
         let reply = framed_token(&result, "__TAUMINUS_DIR_BEGIN__", "__TAUMINUS_DIR_END__")
             .map_err(|_| {
                 SftpError::Server("Cannot verify safe directory publication on this server".into())
@@ -134,7 +149,9 @@ impl Sftp {
                 .prepare_sftp_directory(destination, mode, modified)
                 .await;
         }
-        let result = self.directory_request(&["prepare", destination]).await?;
+        let result = self
+            .directory_request(&["prepare", destination], None)
+            .await?;
         let mut fields = result.split_ascii_whitespace();
         let malformed = || SftpError::Server("Invalid directory staging receipt".into());
         let (Some("READY"), Some(encoded), Some(identity), None) =
@@ -185,20 +202,24 @@ impl Sftp {
     pub(super) async fn finish_directory(
         &self,
         dir: &RemoteCopyDirectory,
+        stop: Option<&tokio::sync::watch::Receiver<()>>,
     ) -> Result<(), SftpError> {
         let tauminus_app::ports::DirectoryIdentity::Native(identity) = &dir.identity else {
-            return self.publish_sftp_directory(dir).await;
+            return self.publish_sftp_directory(dir, stop).await;
         };
         let modified = dir.modified.map_or_else(|| "-".into(), |m| m.to_string());
         match self
-            .directory_request(&[
-                "publish",
-                &dir.destination,
-                &dir.work_path,
-                identity,
-                &dir.mode.to_string(),
-                &modified,
-            ])
+            .directory_request(
+                &[
+                    "publish",
+                    &dir.destination,
+                    &dir.work_path,
+                    identity,
+                    &dir.mode.to_string(),
+                    &modified,
+                ],
+                stop,
+            )
             .await?
             .as_str()
         {

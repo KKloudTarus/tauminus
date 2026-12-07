@@ -83,7 +83,7 @@ describe("fake queue", () => {
     const { client, id } = await session();
     const first = at(await queue(client, id, 1), 0);
     await expect(client.resume(first)).rejects.toThrow(/cannot resume/);
-    await expect(client.retry(first)).rejects.toThrow(/cannot retry/);
+    await expect(client.retry(first, cancelPrompt)).rejects.toThrow(/cannot retry/);
     await expect(client.pause(99)).rejects.toThrow(/no such transfer/);
     await vi.advanceTimersByTimeAsync(1000);
     await expect(client.pause(first)).rejects.toThrow(/cannot pause/);
@@ -96,7 +96,7 @@ describe("fake queue", () => {
     const [failed] = await client.transfers();
     expect(failed?.status).toEqual({ kind: "failed", reason: "the connection closed" });
     expect(failed?.resume).toEqual({ kind: "from", offset: 2_500_000 });
-    await client.retry(first);
+    await client.retry(first, cancelPrompt);
     await vi.advanceTimersByTimeAsync(1000);
     expect((await client.transfers())[0]).toMatchObject({
       status: { kind: "completed" },

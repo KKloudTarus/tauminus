@@ -146,6 +146,7 @@ struct Side {
     prompter: Arc<dyn Prompter>,
 }
 
+#[derive(Clone)]
 struct DirectoryPublication {
     queue: std::sync::Weak<Inner>,
     side: Side,
@@ -174,6 +175,15 @@ impl crate::ports::CopyDirectory for DirectoryPublication {
         })
     }
 
+    fn with_prompter(
+        &self,
+        prompter: Arc<dyn Prompter>,
+    ) -> Option<Arc<dyn crate::ports::CopyDirectory>> {
+        let mut next = self.clone();
+        next.side.prompter = prompter;
+        Some(Arc::new(next))
+    }
+
     fn destination_host(&self) -> Option<&HostId> {
         Some(&self.side.host)
     }
@@ -192,12 +202,9 @@ impl crate::ports::CopyDirectory for DirectoryPublication {
             .map_err(|reason| match reason {
                 Opened::Refused(message) | Opened::Later(message) => SftpError::Server(message),
             })?;
-            if stop.has_changed().is_err() {
-                return Err(SftpError::Cancelled);
-            }
-            // Once sent, keep observing the response. Dropping a publication
-            // request cannot undo a rename already accepted by the server.
-            session.publish_directory(&self.directory).await
+            session
+                .publish_directory_until(&self.directory, Some(&stop))
+                .await
         })
     }
 }
@@ -781,7 +788,7 @@ impl Files {
     /// [`FilesError::NoTransfer`], [`FilesError::Transition`] or
     /// [`FilesError::Busy`] when another transfer took its target.
     pub fn resume(&self, transfer: u64) -> Result<(), FilesError> {
-        self.requeue(transfer, TransferMachine::resume)
+        self.requeue(transfer, TransferMachine::resume, None)
     }
 
     /// Queues a failed transfer again. It resumes from its part file or
@@ -790,13 +797,26 @@ impl Files {
     /// # Errors
     /// As [`Files::resume`].
     pub fn retry(&self, transfer: u64) -> Result<(), FilesError> {
-        self.requeue(transfer, TransferMachine::retry)
+        self.requeue(transfer, TransferMachine::retry, None)
+    }
+
+    /// Queues a failed transfer with authentication dialogs owned by the current view.
+    ///
+    /// # Errors
+    /// As [`Files::resume`].
+    pub fn retry_with_prompter(
+        &self,
+        transfer: u64,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<(), FilesError> {
+        self.requeue(transfer, TransferMachine::retry, Some(prompter))
     }
 
     fn requeue(
         &self,
         transfer: u64,
         step: fn(&mut TransferMachine, u64) -> Result<(), TransferTransitionError>,
+        prompter: Option<Arc<dyn Prompter>>,
     ) -> Result<(), FilesError> {
         {
             let mut state = self.inner.lock();
@@ -839,6 +859,22 @@ impl Files {
                     .retain(|r| r.login.host != host && origin.as_ref() != Some(&r.login.host));
             }
             if let Some(item) = state.items.get_mut(&transfer) {
+                if let Some(prompter) = prompter {
+                    match &mut item.target {
+                        QueuedTarget::Remote(target) => {
+                            if let Some(origin) = &mut target.origin {
+                                origin.prompter = Arc::clone(&prompter);
+                            }
+                            target.prompter = prompter;
+                        }
+                        QueuedTarget::Directory(Some(handle)) => {
+                            if let Some(next) = handle.with_prompter(prompter) {
+                                *handle = next;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 item.note = None;
             }
         }

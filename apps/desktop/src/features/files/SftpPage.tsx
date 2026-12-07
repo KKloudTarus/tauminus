@@ -91,7 +91,10 @@ export function SftpPage({
     () => new FilesStore(client, "", (retry) => shell.unlockVaultThen(retry)),
     [client, shell],
   );
-  const transferRows = useSyncExternalStore(queue.subscribe, queue.getSnapshot).transfers;
+  const { transfers: transferRows, prompt: queuePrompt } = useSyncExternalStore(
+    queue.subscribe,
+    queue.getSnapshot,
+  );
   useEffect(() => {
     void queue.openQueue();
     return () => queue.close();
@@ -432,6 +435,7 @@ export function SftpPage({
         </form>
       )}
       <Transfers transfers={transferRows} store={queue} />
+      {queuePrompt && <PromptDialog prompt={queuePrompt.prompt} onAnswer={queuePrompt.answer} />}
       {[source, destination].map(
         (model) =>
           model.snapshot.prompt && (

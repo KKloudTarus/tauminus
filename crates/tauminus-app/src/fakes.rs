@@ -106,6 +106,7 @@ pub(crate) struct FakeConnector {
     /// Every connection made, so a test can close one.
     pub(crate) made: Mutex<Vec<Arc<FakeConnection>>>,
     pub(crate) refuse: AtomicBool,
+    pub(crate) require_mfa: AtomicBool,
     /// Files each new connection's server holds, by path.
     pub(crate) seeded: Mutex<std::collections::BTreeMap<String, FakeFile>>,
     /// Fails logins as an unreachable network would, for a while.
@@ -122,7 +123,7 @@ impl SshConnector for FakeConnector {
     fn connection<'a>(
         &'a self,
         _target: &'a SshTarget,
-        _prompter: Arc<dyn Prompter>,
+        prompter: Arc<dyn Prompter>,
         credentials: Arc<Credentials>,
         forward_agent: bool,
     ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
@@ -137,6 +138,21 @@ impl SshConnector for FakeConnector {
                     port: 22,
                     seconds: 15,
                 });
+            }
+            if self.require_mfa.load(Ordering::Relaxed) {
+                let prompt = Prompt::KeyboardInteractive {
+                    endpoint: "db.internal".into(),
+                    name: "MFA".into(),
+                    instructions: String::new(),
+                    fields: vec![crate::ports::ChallengeField {
+                        text: "One-time code".into(),
+                        echo: false,
+                    }],
+                };
+                if !matches!(prompter.ask(prompt).await, Answer::Responses(values) if values.len() == 1 && values[0].as_str() == "123456")
+                {
+                    return Err(ConnectError::Cancelled);
+                }
             }
             if self.fetch_password {
                 credentials
@@ -636,11 +652,15 @@ impl FakeSftp {
 }
 
 impl crate::ports::SftpPort for FakeSftp {
-    fn publish_directory<'a>(
+    fn publish_directory_until<'a>(
         &'a self,
         dir: &'a crate::ports::RemoteCopyDirectory,
+        stop: Option<&'a watch::Receiver<()>>,
     ) -> BoxFuture<'a, Result<(), crate::ports::SftpError>> {
         Box::pin(async move {
+            if stop.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
+                return Err(crate::ports::SftpError::Cancelled);
+            }
             self.published_directories
                 .lock()
                 .unwrap()

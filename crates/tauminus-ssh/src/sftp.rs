@@ -790,11 +790,12 @@ impl SftpPort for Sftp {
         Box::pin(self.prepare_directory(path, mode, modified))
     }
 
-    fn publish_directory<'a>(
+    fn publish_directory_until<'a>(
         &'a self,
         dir: &'a RemoteCopyDirectory,
+        stop: Option<&'a watch::Receiver<()>>,
     ) -> BoxFuture<'a, Result<(), SftpError>> {
-        Box::pin(self.finish_directory(dir))
+        Box::pin(self.finish_directory(dir, stop))
     }
     fn discard_empty_directory<'a>(
         &'a self,
@@ -804,8 +805,11 @@ impl SftpPort for Sftp {
             let tauminus_app::ports::DirectoryIdentity::Native(identity) = &dir.identity else {
                 return self.discard_sftp_directory(dir).await;
             };
-            self.directory_request(&["discard", &dir.destination, &dir.work_path, identity])
-                .await?;
+            self.directory_request(
+                &["discard", &dir.destination, &dir.work_path, identity],
+                None,
+            )
+            .await?;
             Ok(())
         })
     }
