@@ -672,6 +672,11 @@ it("requires a completed command and an empty primary prompt for a second OSC 63
   await refused();
   await show("pwd\r\n" + osc633("C") + "/srv\r\n$ ");
   await refused();
+  // A newly opened shell can publish its first prompt with no command status.
+  await show(osc633("D") + "\r\n" + osc633("A") + "$ " + osc633("B"));
+  await refused();
+  await show(osc633("D;0") + "\r\n" + osc633("A") + "$ " + osc633("B"));
+  await refused();
   await show(osc633("F") + "> " + osc633("G"));
   await refused();
   await show(osc633("C") + osc633("D;0"));
@@ -690,7 +695,7 @@ it("requires a completed command and an empty primary prompt for a second OSC 63
   await show(primary);
   await run("hostname");
   expect(confirm).toHaveBeenLastCalledWith(
-    expect.objectContaining({ typed: true, host: "db-prod" }),
+    expect.objectContaining({ typed: true, host: "db-prod", text: "hostname\n" }),
   );
   expect(confirm).toHaveBeenCalledTimes(4);
   expect(writes).toEqual(["pwd\r", "hostname\r"]);

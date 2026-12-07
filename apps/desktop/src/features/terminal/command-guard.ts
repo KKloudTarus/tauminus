@@ -504,7 +504,10 @@ export class CommandGuard {
     const lines = inner.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
     // A paste that ends a line runs what was on it before the paste too:
     // that is checked and shown with it, as Enter would read it.
-    const text = lines.includes("\n") ? (await this.#lineSoFar()) + lines : lines;
+    // Recovery already verified an empty line. The previous command's input
+    // anchor belongs to another prompt and cannot supply a prefix here.
+    const recovered = snippetAsk && this.#uncheckedLine && !this.uncheckedLine;
+    const text = lines.includes("\n") && !recovered ? (await this.#lineSoFar()) + lines : lines;
     if (this.#disposed) return;
     // A control such as Ctrl+C acts as a key: the shell drops what came
     // before it. Each piece between them is checked as its own line.

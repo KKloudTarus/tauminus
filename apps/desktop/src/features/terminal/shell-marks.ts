@@ -117,7 +117,9 @@ export class SnippetPromptMarks extends ShellMarks {
       this.submitted();
       this.#phase = "running";
     } else if (data === "D" || /^D;-?\d+$/u.test(data)) {
-      const completed = this.#phase === "running";
+      // A shell's first prompt can begin with bare D, including when a
+      // foreground process opens another shell on this same terminal.
+      const completed = this.#phase === "running" && data !== "D";
       this.submitted();
       if (completed) this.#phase = "ended";
     } else if (data === "A") {
