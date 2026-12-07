@@ -1582,10 +1582,7 @@ async fn launch_gate(rig: &Rig) -> (Result<(), String>, usize) {
         None,
         "a refused launch kept a broker"
     );
-    (
-        admitted,
-        channels.opens.load(Ordering::SeqCst),
-    )
+    (admitted, channels.opens.load(Ordering::SeqCst))
 }
 
 #[tokio::test(start_paused = true)]
@@ -1758,9 +1755,7 @@ async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_lau
 #[tokio::test]
 async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_launch() {
     let rig = rig();
-    rig.locator
-        .keeps
-        .store(true, Ordering::SeqCst);
+    rig.locator.keeps.store(true, Ordering::SeqCst);
     assert!(install(&rig).await.installed());
     *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
     rig.fs.state().remove(&helper_path());
@@ -1856,6 +1851,32 @@ async fn a_probe_that_fails_on_a_live_link_is_unchecked_and_the_next_check_offer
         let again = offer(&rig).await;
         assert_eq!(again.host, host(), "{program}: {error:?}");
     }
+}
+
+/// A link that could not be taken although its connection is up (the family
+/// read over SFTP failed) is Unchecked, and the next check offers the install;
+/// a host with no open connection says no link.
+#[tokio::test]
+async fn a_link_refused_on_a_live_connection_is_unchecked_and_the_next_check_offers_the_install() {
+    let rig = rig();
+    *rig.links.refuse.lock().unwrap() = Some(Unavailable::Unchecked);
+    let HelperStatus::Unavailable {
+        why,
+        offer: offered,
+        remove,
+    } = rig.installer.status(&host()).await
+    else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::Unchecked);
+    assert!(offered.is_none());
+    assert_eq!(remove, None);
+    assert_eq!(offer(&rig).await.host, host());
+    *rig.links.refuse.lock().unwrap() = Some(Unavailable::NoLink);
+    let HelperStatus::Unavailable { why, .. } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::NoLink);
 }
 
 /// A probe that failed after the SSH connection ended is the one failure that

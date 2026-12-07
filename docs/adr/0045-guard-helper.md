@@ -1040,8 +1040,11 @@ another way, the code's way is recorded here.
   failed, a run that did not finish or had no exit status, and a `uname` that
   named no system and machine give `unchecked`, with Check again. An install
   stops on such a folder as a failed step, never as unsafe.
-- `no-link` needs the host to have no link, or a step that failed after its
-  SSH connection closed (`InstallLink::is_open` is false). The error a step
+- `no-link` needs the host to have no open connection, or a step that failed
+  after its SSH connection closed (`InstallLink::is_open` is false). Taking
+  the link reads the system family over SFTP on a connection that has none
+  yet. When that read fails or stalls while a live connection of the host is
+  open, `InstallLinks::link` answers `unchecked`. The error a step
   returns does not decide it: a busy exec slot and a refused SFTP channel both
   come back as unreachable or disconnected on an open connection. Every step
   that fails on an open connection gives `unchecked`, with Check again over

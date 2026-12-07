@@ -544,13 +544,30 @@ impl crate::guard_broker::InstallLinks for SshHosts {
     fn link<'a>(
         &'a self,
         host: &'a HostId,
-    ) -> BoxFuture<'a, Option<Arc<dyn crate::guard_broker::InstallLink>>> {
+    ) -> BoxFuture<
+        'a,
+        Result<Arc<dyn crate::guard_broker::InstallLink>, crate::guard_broker::Unavailable>,
+    > {
         Box::pin(async move {
-            let lease = self
-                .install_lease(&HostRef::Saved(host.clone()))
-                .await
-                .ok()?;
-            Some(Arc::new(lease) as Arc<dyn crate::guard_broker::InstallLink>)
+            let at = HostRef::Saved(host.clone());
+            match self.install_lease(&at).await {
+                Ok(lease) => Ok(Arc::new(lease) as Arc<dyn crate::guard_broker::InstallLink>),
+                // The family read over SFTP failed or the lease stalled: the
+                // host is not shown as disconnected while a live connection
+                // of it is still open.
+                Err(LeaseFailure {
+                    reason:
+                        crate::preflight::Reason::ConnectFailed | crate::preflight::Reason::LeaseTimeout,
+                    ..
+                }) if self
+                    .connection_with(&at, true)
+                    .await
+                    .is_ok_and(|(_, connection)| connection.is_open()) =>
+                {
+                    Err(crate::guard_broker::Unavailable::Unchecked)
+                }
+                Err(_) => Err(crate::guard_broker::Unavailable::NoLink),
+            }
         })
     }
 

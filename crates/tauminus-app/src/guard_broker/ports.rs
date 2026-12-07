@@ -298,8 +298,14 @@ pub trait InstallLink: Send + Sync {
 /// Gives the open connection of a saved host. It never logs in and never
 /// prompts: an install cannot start a connection by itself.
 pub trait InstallLinks: Send + Sync + 'static {
-    /// `None` when the host has no open, authorized connection.
-    fn link<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Option<Arc<dyn InstallLink>>>;
+    /// [`super::Unavailable::NoLink`] when the host has no open, authorized
+    /// connection; [`super::Unavailable::Unchecked`] when it has one but a
+    /// read made while taking it (the system family over SFTP) failed or
+    /// stalled, for Check again over the same connection.
+    fn link<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> BoxFuture<'a, Result<Arc<dyn InstallLink>, super::Unavailable>>;
     /// The login a link to `host` is made under now, resolved without
     /// connecting: the one a status read now would name. `None` when the host
     /// does not resolve to a login.

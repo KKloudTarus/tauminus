@@ -27,6 +27,38 @@ async fn an_install_lease_never_logs_in_and_needs_a_connection_that_is_open() {
     assert_eq!(r.connector.logins.load(Ordering::SeqCst), logins);
 }
 
+/// The helper's link on a connection with no family known yet reads it over
+/// SFTP. A refused SFTP channel there leaves the helper unchecked while the SSH
+/// connection is up, and the next link over the same connection works; once
+/// the connection closes, the host has no link.
+#[tokio::test]
+async fn a_failed_family_read_on_a_live_connection_is_unchecked_and_retries() {
+    use crate::guard_broker::{InstallLinks, Unavailable};
+    let r = connected().await;
+    let id = match &r.web {
+        HostRef::Saved(id) => id.clone(),
+        HostRef::Local => unreachable!(),
+    };
+    r.hosts.families.lock().unwrap().clear();
+    r.conn.refuse_next_sftp.store(true, Ordering::SeqCst);
+    let logins = r.connector.logins.load(Ordering::SeqCst);
+    let refused = InstallLinks::link(&r.hosts, &id).await.err();
+    assert_eq!(refused, Some(Unavailable::Unchecked));
+    let link = InstallLinks::link(&r.hosts, &id).await.ok().unwrap();
+    assert_eq!(link.family(), OsFamily::Posix);
+    assert!(link.is_open());
+    assert_eq!(
+        r.connector.logins.load(Ordering::SeqCst),
+        logins,
+        "no login was made"
+    );
+    r.hosts.families.lock().unwrap().clear();
+    r.conn.refuse_next_sftp.store(true, Ordering::SeqCst);
+    r.conn.ended.store(true, Ordering::SeqCst);
+    let closed = InstallLinks::link(&r.hosts, &id).await.err();
+    assert_eq!(closed, Some(Unavailable::NoLink));
+}
+
 #[tokio::test]
 async fn the_command_the_channel_gets_ends_with_the_text_the_dialog_showed() {
     let r = connected().await;

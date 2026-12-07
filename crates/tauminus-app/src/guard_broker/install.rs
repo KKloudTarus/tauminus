@@ -992,7 +992,7 @@ impl HelperInstaller {
     /// must be up, and nothing is changed on the host.
     async fn see(&self, host: &HostId) -> Result<Seen, Unavailable> {
         // One connection for everything below, and for the install's steps.
-        let link = self.links.link(host).await.ok_or(Unavailable::NoLink)?;
+        let link = self.links.link(host).await?;
         if link.family() == OsFamily::Windows {
             return Err(Unavailable::WindowsHost);
         }

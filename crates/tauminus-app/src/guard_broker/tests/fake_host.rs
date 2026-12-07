@@ -14,6 +14,7 @@ use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER};
 use tauminus_domain::{HostId, HostRef, OsFamily};
 use tokio::sync::Notify;
 
+use crate::guard_broker::Unavailable;
 use crate::guard_broker::install::{HelperInstaller, InstallerDeps, expected_version_line};
 use crate::guard_broker::ports::{
     Bundled, ConsentRecord, GuardRecords, HelperSource, InstallLink, InstallLinks, RecordError,
@@ -756,6 +757,8 @@ pub(super) struct Links {
     pub(super) server: Mutex<Arc<Server>>,
     /// How many links were given.
     pub(super) given: Mutex<usize>,
+    /// The next link is refused with this, once.
+    pub(super) refuse: Mutex<Option<Unavailable>>,
 }
 
 impl Links {
@@ -765,10 +768,23 @@ impl Links {
 }
 
 impl InstallLinks for Links {
-    fn link<'a>(&'a self, _host: &'a HostId) -> BoxFuture<'a, Option<Arc<dyn InstallLink>>> {
+    fn link<'a>(
+        &'a self,
+        _host: &'a HostId,
+    ) -> BoxFuture<'a, Result<Arc<dyn InstallLink>, Unavailable>> {
+        let refused = self
+            .refuse
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let server = Arc::clone(&self.server.lock().unwrap_or_else(PoisonError::into_inner));
         *self.given.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-        Box::pin(async move { Some(Arc::new(Link(server)) as Arc<dyn InstallLink>) })
+        Box::pin(async move {
+            match refused {
+                Some(why) => Err(why),
+                None => Ok(Arc::new(Link(server)) as Arc<dyn InstallLink>),
+            }
+        })
     }
 
     fn login<'a>(
@@ -1374,6 +1390,7 @@ pub(super) fn rig() -> Rig {
     let links = Arc::new(Links {
         server: Mutex::new(Arc::new(first)),
         given: Mutex::new(0),
+        refuse: Mutex::default(),
     });
     let records = Arc::new(Records::default());
     *records.log.lock().unwrap() = Some(Arc::clone(&log));
