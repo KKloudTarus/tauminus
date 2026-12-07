@@ -15,6 +15,57 @@ async function opened(): Promise<FilesStore> {
 }
 
 describe("FilesStore", () => {
+  it("keeps simultaneous MFA retries independent, including withdrawal and closing", async () => {
+    const client = fakeFiles({ tickMs: 10, steps: 2, failOnce: ["app.log", "notes.txt"] });
+    const session = await client.open("db", async () => ({ kind: "cancel" }));
+    const ids = [
+      await client.download(session.id, "/home/ops/app.log", "/home/me", true),
+      await client.upload(session.id, "/home/me/notes.txt", "/home/ops", true),
+    ];
+    await vi.waitFor(async () =>
+      expect((await client.transfers()).map((r) => r.status.kind)).toEqual(["failed", "failed"]),
+    );
+    const queue = new FilesStore(client, "", () => {});
+    await queue.openQueue();
+    const requeue = client.retry.bind(client);
+    const seen: number[] = [];
+    const signals = new Map<number, AbortController>();
+    vi.spyOn(client, "retry").mockImplementation(async (id, ask) => {
+      const withdrawn = new AbortController();
+      signals.set(id, withdrawn);
+      const answer = await ask({ kind: "password", endpoint: String(id) }, withdrawn.signal);
+      if (answer.kind === "cancel") return;
+      expect(answer).toEqual({ kind: "secret", value: String(id) });
+      seen.push(id);
+      await requeue(id, ask);
+    });
+    const first = ids[0]!,
+      second = ids[1]!;
+    const retryBoth = () => [queue.retry(first), queue.retry(second)];
+    const cancelled = retryBoth();
+    signals.get(second)!.abort();
+    expect(queue.getSnapshot().prompt?.prompt).toEqual({
+      kind: "password",
+      endpoint: String(first),
+    });
+    queue.close();
+    await Promise.all(cancelled);
+    expect(seen).toEqual([]);
+    await queue.openQueue();
+    const running = retryBoth();
+    for (const id of ids) {
+      const shown = queue.getSnapshot().prompt;
+      expect(shown?.prompt).toEqual({ kind: "password", endpoint: String(id) });
+      shown?.answer({ kind: "secret", value: String(id) });
+    }
+    await Promise.all(running);
+    expect(seen).toEqual(ids);
+    await vi.waitFor(async () =>
+      expect((await client.transfers()).every((r) => r.status.kind === "completed")).toBe(true),
+    );
+    queue.close();
+  });
+
   it("opens on both home folders, folders first", async () => {
     const store = await opened();
     const { local, remote, status } = store.getSnapshot();

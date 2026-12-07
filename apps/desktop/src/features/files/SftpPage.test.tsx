@@ -365,51 +365,60 @@ it("restarts the original selection in a fresh folder after reopening Host tools
   ).toBe(true);
 });
 
-it("authenticates a directory retry in the reopened queue and publishes the staged folder", async () => {
-  const client = fakeFiles({ tickMs: 15 });
-  const props = { client, shell, hosts, target: "db", links: new Map(), compact: false };
-  const first = await render(<SftpPage {...props} />);
-  const dest = first.getByRole("region", { name: "Destination", exact: true });
-  const open = vi.spyOn(client, "open");
-  await dest.getByRole("button", { name: "Connect to browse" }).click();
-  const { id: session } = await open.mock.results[0]!.value;
-  const directory = await client.change(session, {
-    kind: "transferMkdir",
-    parent: "/home/ops",
-    name: "Copy",
-    local_source: true,
-    mode: 0o700,
-    modified: null,
-  });
-  if (typeof directory !== "object") throw Error("expected staged directory");
-  // A temporary collision leaves a failed directory receipt in the queue.
-  await client.change(session, { kind: "mkdir", path: "/home/ops/Copy" });
-  await client.change(session, { kind: "sealDirectory", id: directory.id, children: [] });
-  await expect
-    .poll(async () => (await client.transfers()).find((r) => r.id === directory.id)?.status.kind)
-    .toBe("failed");
-  await client.change(session, { kind: "removeDir", path: "/home/ops/Copy" });
-  await first.unmount();
-
-  const retry = client.retry.bind(client);
-  vi.spyOn(client, "retry").mockImplementation(async (id, ask) => {
-    const answer = await ask({
-      kind: "keyboardInteractive",
-      endpoint: "db",
-      name: "MFA",
-      instructions: "",
-      fields: [{ text: "One-time code", echo: false }],
+it.each(["retry", "resume"] as const)(
+  "authenticates directory %s in the reopened queue and publishes the staged folder",
+  async (action) => {
+    const client = fakeFiles({ tickMs: 15 });
+    const props = { client, shell, hosts, target: "db", links: new Map(), compact: false };
+    const first = await render(<SftpPage {...props} />);
+    const dest = first.getByRole("region", { name: "Destination", exact: true });
+    const open = vi.spyOn(client, "open");
+    await dest.getByRole("button", { name: "Connect to browse" }).click();
+    const { id: session } = await open.mock.results[0]!.value;
+    const directory = await client.change(session, {
+      kind: "transferMkdir",
+      parent: "/home/ops",
+      name: "Copy",
+      local_source: true,
+      mode: 0o700,
+      modified: null,
     });
-    expect(answer).toEqual({ kind: "responses", values: ["123456"] });
-    await retry(id, ask);
-  });
-  const reopened = await render(<SftpPage {...props} />);
-  await reopened.getByRole("button", { name: /^Retry / }).click();
-  await reopened.getByLabelText("One-time code").fill("123456");
-  await reopened.getByRole("button", { name: "Continue" }).click();
-  await expect
-    .poll(async () =>
-      (await client.list(session, "/home/ops")).entries.some((e) => e.name === "Copy"),
-    )
-    .toBe(true);
-});
+    if (typeof directory !== "object") throw Error("expected staged directory");
+    if (action === "retry") {
+      await client.change(session, { kind: "mkdir", path: "/home/ops/Copy" });
+    } else {
+      await client.pause(directory.id);
+    }
+    await client.change(session, { kind: "sealDirectory", id: directory.id, children: [] });
+    await expect
+      .poll(async () => (await client.transfers()).find((r) => r.id === directory.id)?.status.kind)
+      .toBe(action === "retry" ? "failed" : "paused");
+    if (action === "retry")
+      await client.change(session, { kind: "removeDir", path: "/home/ops/Copy" });
+    await first.unmount();
+
+    const requeue = client[action].bind(client);
+    vi.spyOn(client, action).mockImplementation(async (id, ask) => {
+      const answer = await ask({
+        kind: "keyboardInteractive",
+        endpoint: "db",
+        name: "MFA",
+        instructions: "",
+        fields: [{ text: "One-time code", echo: false }],
+      });
+      expect(answer).toEqual({ kind: "responses", values: ["123456"] });
+      await requeue(id, ask);
+    });
+    const reopened = await render(<SftpPage {...props} />);
+    await reopened
+      .getByRole("button", { name: action === "retry" ? /^Retry / : /^Resume / })
+      .click();
+    await reopened.getByLabelText("One-time code").fill("123456");
+    await reopened.getByRole("button", { name: "Continue" }).click();
+    await expect
+      .poll(async () =>
+        (await client.list(session, "/home/ops")).entries.some((e) => e.name === "Copy"),
+      )
+      .toBe(true);
+  },
+);

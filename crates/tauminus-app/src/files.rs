@@ -791,6 +791,18 @@ impl Files {
         self.requeue(transfer, TransferMachine::resume, None)
     }
 
+    /// Resumes with authentication dialogs owned by the current view.
+    ///
+    /// # Errors
+    /// As [`Files::resume`].
+    pub fn resume_with_prompter(
+        &self,
+        transfer: u64,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<(), FilesError> {
+        self.requeue(transfer, TransferMachine::resume, Some(prompter))
+    }
+
     /// Queues a failed transfer again. It resumes from its part file or
     /// transfers again, as the resume rules decide when it starts.
     ///

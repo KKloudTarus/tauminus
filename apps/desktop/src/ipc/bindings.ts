@@ -718,7 +718,7 @@ export const commands = {
 	/**  Stops a transfer and keeps its part file, or holds a waiting one back. */
 	transferPause: (id: number) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_pause", { id })),
 	/**  Puts a paused transfer back in the queue at its old place. */
-	transferResume: (id: number) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resume", { id })),
+	transferResume: (id: number, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resume", { id, onPrompt })),
 	/**  Queues a failed transfer again. */
 	transferRetry: (id: number, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_retry", { id, onPrompt })),
 	/**  Removes the finished rows from the list. No file is touched. */

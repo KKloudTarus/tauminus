@@ -626,6 +626,15 @@ async fn cancel_while_requesting_the_destination_session_never_publishes_the_dir
 
 #[tokio::test]
 async fn reopened_queue_answers_mfa_when_retrying_a_failed_directory() {
+    reopened_queue_publication(false).await;
+}
+
+#[tokio::test]
+async fn reopened_queue_answers_mfa_when_resuming_a_paused_directory() {
+    reopened_queue_publication(true).await;
+}
+
+async fn reopened_queue_publication(paused: bool) {
     use crate::ports::{Answer, BoxFuture, Prompt, Secret};
     use std::sync::atomic::AtomicUsize;
 
@@ -648,21 +657,32 @@ async fn reopened_queue_answers_mfa_when_retrying_a_failed_directory() {
         .await
         .unwrap();
     let directory = queued_directory(&files, session);
+    if paused {
+        files.pause(directory).unwrap();
+    }
     let child = download(&files, session, "child");
     until(&files, child, |row| row.status == TransferStatus::Completed).await;
     connector.made.lock().unwrap()[0].drop_link();
-    connector.refuse.store(true, Ordering::SeqCst);
+    connector.refuse.store(!paused, Ordering::SeqCst);
     files.seal_directory(directory, vec![child]).unwrap();
-    until(&files, directory, |row| {
-        row.status == TransferStatus::Failed
-    })
-    .await;
+    let status = if paused {
+        TransferStatus::Paused
+    } else {
+        TransferStatus::Failed
+    };
+    until(&files, directory, |row| row.status == status).await;
     files.close(session);
     connector.refuse.store(false, Ordering::SeqCst);
     connector.require_mfa.store(true, Ordering::SeqCst);
-    files
-        .retry_with_prompter(directory, reopened.clone())
-        .unwrap();
+    if paused {
+        files
+            .resume_with_prompter(directory, reopened.clone())
+            .unwrap();
+    } else {
+        files
+            .retry_with_prompter(directory, reopened.clone())
+            .unwrap();
+    }
     until(&files, directory, |row| {
         row.status == TransferStatus::Completed
     })

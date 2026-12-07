@@ -51,7 +51,7 @@ export interface FilesClient {
   /** Keeps the part file and frees the slot, or holds a waiting transfer back. */
   pause(transfer: number): Promise<void>;
   /** Puts a paused transfer back in the queue at its old place. */
-  resume(transfer: number): Promise<void>;
+  resume(transfer: number, onPrompt: PromptHandler): Promise<void>;
   /** Queues a failed transfer again; it resumes or starts over as the plan says. */
   retry(transfer: number, onPrompt: PromptHandler): Promise<void>;
   /** Removes the finished rows from the list. No file is touched. */
@@ -104,7 +104,8 @@ export const tauriFiles: FilesClient = {
   cancel: (transfer) => commands.transferCancel(transfer),
   cancelGroup: (transfers) => commands.transferCancelGroup([...transfers]),
   pause: (transfer) => unwrap(commands.transferPause(transfer)).then(() => {}),
-  resume: (transfer) => unwrap(commands.transferResume(transfer)).then(() => {}),
+  resume: (transfer, onPrompt) =>
+    unwrap(commands.transferResume(transfer, promptChannel(onPrompt))).then(() => {}),
   retry: (transfer, onPrompt) =>
     unwrap(commands.transferRetry(transfer, promptChannel(onPrompt))).then(() => {}),
   clearHistory: () => commands.transfersClearHistory(),

@@ -668,8 +668,13 @@ pub(crate) fn transfer_pause(files: State<'_, Arc<Files>>, id: u32) -> Result<()
     clippy::needless_pass_by_value,
     reason = "Tauri injects State by value into command handlers"
 )]
-pub(crate) fn transfer_resume(files: State<'_, Arc<Files>>, id: u32) -> Result<(), CommandError> {
-    Ok(files.resume(u64::from(id))?)
+pub(crate) fn transfer_resume(
+    files: State<'_, Arc<Files>>,
+    broker: State<'_, Arc<PromptBroker>>,
+    id: u32,
+    on_prompt: Channel<PromptRequest>,
+) -> Result<(), CommandError> {
+    Ok(files.resume_with_prompter(u64::from(id), crate::ssh::prompter(&broker, on_prompt))?)
 }
 
 /// Queues a failed transfer again.

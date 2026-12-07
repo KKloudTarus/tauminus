@@ -201,8 +201,6 @@ export class FilesStore {
         this.#unlock(() => void this.open());
       }
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
-    } finally {
-      if (version === this.#openVersion) this.#state.prompt?.answer(CANCEL);
     }
   }
 
@@ -210,7 +208,7 @@ export class FilesStore {
     this.#openVersion++;
     this.#loadVersion.local++;
     this.#loadVersion.remote++;
-    this.#state.prompt?.answer(CANCEL);
+    while (this.#prompts.length) this.#prompts[0]?.answer(CANCEL);
     this.#stopWatching();
     if (this.#session !== undefined) void this.#client.close(this.#session);
     this.#session = undefined;
@@ -316,7 +314,9 @@ export class FilesStore {
   }
 
   async resume(transfer: number): Promise<void> {
-    await this.#act(() => this.#client.resume(transfer));
+    await this.#act(() =>
+      this.#client.resume(transfer, (prompt, withdrawn) => this.#ask(prompt, withdrawn)),
+    );
   }
 
   async retry(transfer: number): Promise<void> {
@@ -541,20 +541,26 @@ export class FilesStore {
     setTimeout(reload, wait);
   }
 
+  readonly #prompts: PendingPrompt[] = [];
+
   #ask(prompt: PromptKind, withdrawn?: AbortSignal): Promise<AnswerSpec> {
-    if (this.#state.status === "closed") return Promise.resolve(CANCEL);
-    this.#state.prompt?.answer(CANCEL);
+    if (this.#state.status === "closed" || withdrawn?.aborted) return Promise.resolve(CANCEL);
     return new Promise((resolve) => {
+      const withdraw = () => pending.answer(CANCEL);
       const pending: PendingPrompt = {
         prompt,
         answer: (reply) => {
-          if (this.#state.prompt === pending) this.#set({ ...this.#state, prompt: undefined });
+          const index = this.#prompts.indexOf(pending);
+          if (index < 0) return;
+          withdrawn?.removeEventListener("abort", withdraw);
+          this.#prompts.splice(index, 1);
+          if (index === 0) this.#set({ ...this.#state, prompt: this.#prompts[0] });
           resolve(reply);
         },
       };
-      // No longer asked, as when a security key answered: it goes away.
-      withdrawn?.addEventListener("abort", () => pending.answer(CANCEL), { once: true });
-      this.#set({ ...this.#state, prompt: pending });
+      withdrawn?.addEventListener("abort", withdraw, { once: true });
+      this.#prompts.push(pending);
+      if (this.#prompts.length === 1) this.#set({ ...this.#state, prompt: pending });
     });
   }
 
