@@ -6,7 +6,6 @@
 
 import { useMemo, useSyncExternalStore } from "react";
 
-import { ForwardsDialog } from "@/features/forwards/ForwardsDialog.tsx";
 import { HistoryDialog } from "@/features/history/HistoryDialog.tsx";
 import { RecordingsDialog } from "@/features/recording/RecordingsDialog.tsx";
 import { SerialDialog } from "@/features/serial/SerialDialog.tsx";
@@ -46,9 +45,6 @@ export function LegacyDialogs({ shell }: { shell: AppShell }) {
           onCopy={(text) => shell.copyText(text)}
           onUnlock={(retry) => shell.unlockVaultThen(retry)}
         />
-      )}
-      {open.has("forwards") && shell.forwards && (
-        <ForwardsDialog store={shell.forwards} hosts={savedHosts} onClose={close("forwards")} />
       )}
       {open.has("snippets") && shell.snippets && (
         <SnippetsDialog

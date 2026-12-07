@@ -188,7 +188,7 @@ interface ShellState {
    * form; `group` opens the group form, a group's id or `null` for a new one.
    */
   hostTools?:
-    | { host: string | null; edit: boolean; section?: "SFTP"; group?: string | null }
+    | { host: string | null; edit: boolean; group?: string | null; section?: "SFTP" | "Tunnels" }
     | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
@@ -1175,7 +1175,7 @@ export class AppShell {
   /** Opens the files of a saved host, closing any others first. */
   openFiles(host: HostView): void {
     if (!this.files) return;
-    this.#set({ ...this.#state, hostTools: { host: host.id, edit: false, section: "SFTP" } });
+    this.openHostTools(host.id, false, "SFTP");
   }
 
   openFileInTerminal(project: ProjectView, path: string, reader: string | null = null): Opened {
@@ -1253,7 +1253,7 @@ export class AppShell {
   /** Starts or stops a saved rule, with the forwarding list open to show it. */
   toggleForward(hostId: string, ruleId: string): void {
     if (!this.forwards) return;
-    this.legacy.open("forwards");
+    this.openHostTools(hostId, false, "Tunnels");
     void this.forwards.toggle(hostId, ruleId);
   }
 
@@ -3643,10 +3643,10 @@ export class AppShell {
     });
   }
 
-  openHostTools(id: string | null, edit = false): void {
+  openHostTools(id: string | null, edit = false, section?: "SFTP" | "Tunnels"): void {
     if (id !== null && !this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
     this.settings.controller.close();
-    this.#set({ ...this.#state, hostTools: { host: id, edit } });
+    this.#set({ ...this.#state, hostTools: { host: id, edit, ...(section && { section }) } });
   }
 
   /**
