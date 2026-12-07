@@ -1072,6 +1072,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         .map_or(connector, |injected| Arc::clone(&injected));
     let connections = Arc::new(tauminus_app::Connections::new(Arc::clone(&connector)));
     app.manage(Arc::new(tauminus_app::Files::new(Arc::clone(&connections))));
+    app.manage::<inspector::AgentUploadPicker<R>>(Box::new(inspector::pick_upload_file::<R>));
     app.manage(files::UploadState(config_dir.join("transfers")));
     app.manage(files::Home(home.clone()));
     app.manage(drops::Drops::default());

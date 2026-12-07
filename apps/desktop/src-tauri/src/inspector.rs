@@ -18,6 +18,25 @@ use tauri::{Manager, State, ipc::Channel};
 pub(crate) mod pager;
 pub(crate) mod ports;
 
+pub(crate) type AgentUploadPicker<R> = Box<
+    dyn Fn(&tauri::AppHandle<R>) -> Result<Option<std::path::PathBuf>, CommandError> + Send + Sync,
+>;
+
+pub(crate) fn pick_upload_file<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .set_title("Upload file for agent")
+        .blocking_pick_file()
+        .map(|file| {
+            file.into_path()
+                .map_err(|_| unavailable("The selected file has no local path."))
+        })
+        .transpose()
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_upload_file<R: tauri::Runtime>(
@@ -35,16 +54,9 @@ pub(crate) async fn agent_upload_file<R: tauri::Runtime>(
     }
     let picker = app.clone();
     let source = tauri::async_runtime::spawn_blocking(move || {
-        use tauri_plugin_dialog::DialogExt;
-        picker
-            .dialog()
-            .file()
-            .set_title("Upload file for agent")
-            .blocking_pick_file()
-            .map(|file| {
-                let path = file.into_path().map_err(|e| unavailable(e.to_string()))?;
-                crate::zmodem::outgoing::DiskOutgoing::open(&path).map_err(unavailable)
-            })
+        let pick = picker.state::<AgentUploadPicker<R>>();
+        pick(&picker)?
+            .map(|path| crate::zmodem::outgoing::DiskOutgoing::open(&path).map_err(unavailable))
             .transpose()
     })
     .await
