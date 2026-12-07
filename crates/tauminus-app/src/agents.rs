@@ -2710,7 +2710,7 @@ impl AgentSessions {
         };
         if !self
             .sessions
-            .admit_text(id, permit, byte.to_string(), true, (check, report))
+            .admit_text(id, permit, byte.to_string(), true, (check, report), None)
             .map_err(failed)?
         {
             return Err(busy().into());
