@@ -805,6 +805,64 @@ describe("Host tools edit form", () => {
     expect(saved.notes).toBe("moved");
   });
 
+  it.each(["success", "flush failure"])(
+    "preserves the parent and its inherited user after a nested group deletion (%s)",
+    async (outcome) => {
+      const base = fakeHosts();
+      await base.saveGroup({ id: "parent", name: "Production", settings: { user: "deploy" } });
+      await base.saveGroup({ id: "child", name: "West", parent: "parent" });
+      await base.saveHost({ label: "db", address: "db.lan", group: "child" });
+      await base.saveHost({ label: "web", address: "web.lan", group: "parent" });
+      const deletes: string[] = [];
+      const client: HostsClient = {
+        ...base,
+        async deleteGroup(id) {
+          deletes.push(id);
+          const updated = await base.deleteGroup(id);
+          if (outcome === "flush failure") throw new Error("directory flush failed");
+          return updated;
+        },
+      };
+      const { screen, hosts, groups, left } = await open(client, { host: "db" });
+      const edit = screen.getByRole("button", { name: "Edit group" });
+      const remove = screen.getByRole("button", { name: "Delete", exact: true });
+      const confirm = screen.getByRole("button", { name: "Confirm delete" });
+      const cancel = screen.getByRole("button", { name: "Cancel" });
+      await edit.click();
+      await remove.click();
+      await confirm.click();
+      const failed = outcome === "flush failure";
+      const title = failed ? "Group West was removed" : "Edit db";
+      await expect.element(screen.getByRole("heading", { name: title })).toBeVisible();
+      await expect
+        .poll(() => screen.getByText(/directory flush failed/).query() !== null)
+        .toBe(failed);
+      await expect.element(confirm).not.toBeInTheDocument();
+      expect(remove.query() !== null).toBe(!failed);
+      if (failed) await cancel.click();
+      await expect.element(screen.getByRole("combobox", { name: "Group" })).toHaveValue("parent");
+      await expect.element(screen.getByRole("textbox", { name: /^User/u })).toHaveValue("");
+      await expect.element(screen.getByText(/deploy/)).toBeVisible();
+      await edit.click();
+      await expect
+        .element(screen.getByRole("heading", { name: "Edit group Production" }))
+        .toBeVisible();
+      await remove.click();
+      await expect.element(confirm).toBeVisible();
+      await cancel.click();
+      await screen.getByRole("textbox", { name: "Notes" }).fill("rotated logs");
+      await screen.getByRole("button", { name: "Save" }).click();
+      await expect.poll(left).toBe(true);
+      expect(deletes).toEqual(["child"]);
+      expect(groups().map((item) => item.id)).toEqual(["parent"]);
+      expect(hosts().find((item) => item.label === "db")).toMatchObject({
+        group: "parent",
+        notes: "rotated logs",
+      });
+      expect(hosts().find((item) => item.label === "web")?.group).toBe("parent");
+    },
+  );
+
   it("keeps the guard a deleted group gave an untagged host beside a pattern typed here", async () => {
     const client = fakeHosts();
     await client.saveGroup({

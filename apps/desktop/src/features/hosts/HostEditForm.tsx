@@ -144,7 +144,8 @@ export function HostForm({
   const [user, setUser] = useState(base.user);
   const [portText, setPortText] = useState(base.port);
   const [group, setGroup] = useState(base.group);
-  const [groupEditor, setGroupEditor] = useState<"new" | "edit">();
+  const selectedGroup = view.groups.find((item) => item.id === group);
+  const [groupEditor, setGroupEditor] = useState<"new" | GroupView>();
   const groupRun = useEditorRun();
   const inherited = inheritedConnection(view.groups, group, identities);
   const [tags, setTags] = useState(base.tags);
@@ -239,7 +240,13 @@ export function HostForm({
     setGroupEditor(undefined);
     setGroupDirty(false);
     if (savedGroup !== undefined) setGroup(savedGroup);
-    else if (!store.getSnapshot().view.groups.some((item) => item.id === group)) setGroup("");
+    else {
+      const inventory = store.getSnapshot().view;
+      if (group && !inventory.groups.some((item) => item.id === group)) {
+        const latest = inventory.hosts.find((item) => item.id === host.id) ?? host;
+        setGroup(onto(hostFields(latest)).group);
+      }
+    }
   };
 
   const submit = async (event: FormEvent) => {
@@ -336,7 +343,7 @@ export function HostForm({
     return (
       <GroupForm
         store={store}
-        group={groupEditor === "edit" ? view.groups.find((item) => item.id === group) : undefined}
+        group={groupEditor === "new" ? undefined : groupEditor}
         identities={identities}
         highlightSets={highlightSets}
         titleId={titleId}
@@ -468,8 +475,8 @@ export function HostForm({
         <button type="button" className="btn" onClick={() => setGroupEditor("new")}>
           New group
         </button>
-        {group && (
-          <button type="button" className="btn" onClick={() => setGroupEditor("edit")}>
+        {selectedGroup && (
+          <button type="button" className="btn" onClick={() => setGroupEditor(selectedGroup)}>
             Edit group
           </button>
         )}
@@ -626,7 +633,7 @@ export function HostForm({
 
 export function GroupForm({
   store,
-  group,
+  group: openedGroup,
   identities,
   highlightSets,
   titleId,
@@ -645,9 +652,10 @@ export function GroupForm({
   onCancel?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
+  const { view } = store.getSnapshot();
+  const group = openedGroup && view.groups.find((item) => item.id === openedGroup.id);
   const [identity, setIdentity] = useState(group?.settings.identity ?? "");
   const [triggers, setTriggers] = useState<readonly string[]>(() => group?.settings.triggers ?? []);
-  const { view } = store.getSnapshot();
   const [name, setName] = useState(group?.name ?? "");
   const [parent, setParent] = useState(group?.parent ?? "");
   const [user, setUser] = useState(group?.settings.user ?? "");
@@ -674,6 +682,23 @@ export function GroupForm({
   const excluded = group ? descendants(view.groups, group.id) : new Set<string>();
   const parentGuard = inheritedGuard(view.groups, parent);
   const fromParent = inheritedConnection(view.groups, parent, identities);
+
+  if (openedGroup && !group) {
+    return (
+      <Form
+        title={`Group ${openedGroup.name} was removed`}
+        titleId={titleId}
+        error={error}
+        blocked="This group is no longer in the host list."
+        saving={false}
+        onSubmit={(event) => event.preventDefault()}
+        onCancel={onCancel ?? (() => onDone())}
+        onDelete={undefined}
+      >
+        {null}
+      </Form>
+    );
+  }
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -1175,6 +1200,7 @@ function Form({
 }) {
   // Deleting takes a second click, so a slip of the mouse loses nothing.
   const [confirming, setConfirming] = useState(false);
+  if (confirming && !onDelete) setConfirming(false);
   const [deleteError, setDeleteError] = useState<string | undefined>();
   const shown = deleteError ?? error;
   const formRef = useRef<HTMLFormElement>(null);
