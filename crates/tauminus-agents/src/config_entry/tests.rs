@@ -316,6 +316,43 @@ fn a_preexisting_or_ambiguous_line_stays_in_the_file() {
     std::fs::remove_dir(root).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_checks_named_acl_entries_even_when_the_mode_is_unchanged() {
+    // The fixture models staging and a permission change in a private temporary
+    // directory. No account is switched and no permissions on real files change.
+    let result = std::process::Command::new("python3")
+        .args(["-I", "-c", r#"
+import errno, os, pathlib, stat, struct, subprocess, sys, tempfile
+policy = "system.posix_acl_access"
+def acl(named):
+    entries = [(1, 6, -1), (2, named, 65534), (4, 0, -1), (16, 4, -1), (32, 0, -1)]
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *e) for e in entries)
+with tempfile.TemporaryDirectory() as root:
+    held, base, staged, target = [pathlib.Path(root) / p for p in ("held", "base", "staged", "config")]
+    held.write_bytes(b"keep\nowned\n")
+    base.write_bytes(held.read_bytes())
+    staged.write_bytes(b"keep\n")
+    try:
+        os.setxattr(held, policy, acl(4))
+    except OSError as error:
+        if error.errno in (errno.ENOTSUP, errno.ENOSYS):
+            sys.exit(77)
+        raise
+    os.setxattr(staged, policy, os.getxattr(held, policy))
+    os.setxattr(held, policy, acl(0))
+    assert stat.S_IMODE(held.stat().st_mode) == stat.S_IMODE(staged.stat().st_mode)
+    publish = [sys.executable, "-I", "-c", sys.argv[1], held, base, staged, target]
+    assert subprocess.run(publish).returncode == 6
+    assert not target.exists() and os.getxattr(held, policy) == acl(0)
+    os.setxattr(staged, policy, os.getxattr(held, policy))
+    assert subprocess.run(publish).returncode == 0
+    assert target.read_bytes() == b"keep\n" and os.getxattr(target, policy) == acl(0)
+"#, include_str!("lease.py")])
+        .status().unwrap();
+    assert!(result.success() || result.code() == Some(77));
+}
+
 #[cfg(unix)]
 #[test]
 fn removal_preserves_a_concurrent_save_and_can_be_retried() {
