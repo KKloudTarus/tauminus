@@ -522,16 +522,21 @@ export const fakeSessions: SessionClient = {
       const key = fakeAgents.openPlain(request);
       const id = nextId++;
       fakeAgents.bindSession(id, key);
-      const session = new FakeShell(id, size, {
-        ...events,
-        onExit(code, lost) {
-          fakeAgents.unbindSession(id);
-          // A lost link leaves the agent's state unknown: its row stays, stale.
-          if (lost) fakeAgents.detach(key);
-          else fakeAgents.remove(key);
-          events.onExit(code, lost);
+      const session = new FakeShell(
+        id,
+        size,
+        {
+          ...events,
+          onExit(code, lost) {
+            fakeAgents.unbindSession(id);
+            // A lost link leaves the agent's state unknown: its row stays, stale.
+            if (lost) fakeAgents.detach(key);
+            else fakeAgents.remove(key);
+            events.onExit(code, lost);
+          },
         },
-      });
+        "\u001b[?2004h",
+      );
       session.userSendGate = () => fakeAgents.gateUserSend(id);
       return Object.assign(session, { agentKey: key });
     }

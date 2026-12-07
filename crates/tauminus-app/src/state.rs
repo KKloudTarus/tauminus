@@ -449,7 +449,7 @@ pub trait StateStore: Send + Sync + 'static {
         &self,
         project_id: String,
     ) -> BoxFuture<'_, Result<Vec<DiffNoteRecord>, StateError>>;
-    /// Saves the note, retaining the original creation time on update.
+    /// Saves the note at revision 1 or increments its stored revision on update.
     fn upsert_diff_note(
         &self,
         note: DiffNoteRecord,
@@ -459,6 +459,12 @@ pub trait StateStore: Send + Sync + 'static {
         project_id: String,
         id: String,
     ) -> BoxFuture<'_, Result<bool, StateError>>;
+    /// Deletes the listed revisions from a project in one operation.
+    fn delete_diff_notes_matching(
+        &self,
+        project_id: &str,
+        versions: Vec<(String, u32)>,
+    ) -> BoxFuture<'_, Result<usize, StateError>>;
     fn clear_diff_notes(&self, project_id: String) -> BoxFuture<'_, Result<usize, StateError>>;
 
     // The quarantine notice.
@@ -519,6 +525,12 @@ pub fn check_diff_note(note: &DiffNoteRecord) -> Result<(), StateError> {
     use tauminus_domain::diff_notes::ValidationError;
     id("project id", &note.project_id)?;
     id("diff note id", &note.id)?;
+    if note.revision == 0 {
+        return Err(StateError::Invalid {
+            what: "diff note revision",
+            why: "must be at least 1",
+        });
+    }
     note.validate().map_err(|error| {
         let why = match error {
             ValidationError::Path => "the path is blank or contains control characters",

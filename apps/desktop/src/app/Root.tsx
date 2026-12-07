@@ -358,8 +358,8 @@ export function Root({
                     path={active.diff.path}
                     diffNotes={shell.diffNotes}
                     agentTargets={() => shell.projectAgentTargets(active.project)}
-                    sendNotes={(paneId, payload, sentNoteIds) =>
-                      shell.sendDiffNotes(active.project, paneId, payload, sentNoteIds)
+                    sendNotes={(paneId, payload, sentNotes) =>
+                      shell.sendDiffNotes(active.project, paneId, payload, sentNotes)
                     }
                     location={
                       (diffProject.host === null

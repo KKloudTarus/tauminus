@@ -25,6 +25,7 @@ pub struct DiffNote {
     pub quoted: String,
     pub body: String,
     pub created_ms: i64,
+    pub revision: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -137,6 +138,7 @@ mod tests {
             quoted: String::new(),
             body: "Review this".into(),
             created_ms: 0,
+            revision: 1,
         }
     }
 

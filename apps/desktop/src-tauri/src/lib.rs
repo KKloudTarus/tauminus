@@ -329,6 +329,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         diff_notes::git_diff_notes_delete,
         diff_notes::git_diff_notes_clear,
         diff_notes::git_diff_notes_format,
+        diff_notes::git_diff_notes_prepare_send,
+        diff_notes::git_diff_notes_consume,
         git::git_stage,
         git::git_unstage,
         git::git_commit,

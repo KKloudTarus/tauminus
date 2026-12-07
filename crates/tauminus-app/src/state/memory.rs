@@ -868,11 +868,17 @@ impl StateStore for MemoryStateStore {
             let notes = inner.diff_notes.entry(note.project_id.clone()).or_default();
             if let Some(old) = notes.get(&note.id) {
                 note.created_ms = old.created_ms;
+                note.revision = old.revision.checked_add(1).ok_or(StateError::Limit {
+                    what: "diff note revision",
+                    max: u32::MAX as usize,
+                })?;
             } else if notes.len() >= MAX_DIFF_NOTES_PER_PROJECT {
                 return Err(StateError::Limit {
                     what: "diff notes per project",
                     max: MAX_DIFF_NOTES_PER_PROJECT,
                 });
+            } else {
+                note.revision = 1;
             }
             notes.insert(note.id.clone(), note.clone());
             Ok(note)
@@ -898,6 +904,35 @@ impl StateStore for MemoryStateStore {
                 }
                 deleted
             });
+        Box::pin(async move { result })
+    }
+
+    fn delete_diff_notes_matching(
+        &self,
+        project_id: &str,
+        versions: Vec<(String, u32)>,
+    ) -> BoxFuture<'_, Result<usize, StateError>> {
+        let result = (|| {
+            check_key("project id", project_id)?;
+            for (id, _) in &versions {
+                check_key("diff note id", id)?;
+            }
+            let mut inner = self.lock();
+            let Some(notes) = inner.diff_notes.get_mut(project_id) else {
+                return Ok(0);
+            };
+            let mut count = 0;
+            for (id, revision) in versions {
+                if notes.get(&id).is_some_and(|note| note.revision == revision) {
+                    notes.remove(&id);
+                    count += 1;
+                }
+            }
+            if notes.is_empty() {
+                inner.diff_notes.remove(project_id);
+            }
+            Ok(count)
+        })();
         Box::pin(async move { result })
     }
 

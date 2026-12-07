@@ -1971,6 +1971,9 @@ impl Reader {
         delivery: Option<&crate::ports::InputDelivery>,
     ) {
         let encoded = command.encode();
+        if let Some(delivery) = delivery {
+            delivery.expect_writes(encoded.len());
+        }
         // Guarded keys: each line has the reply of the check, then the
         // reply of the keys or of the refusal.
         let guarded = match &command {

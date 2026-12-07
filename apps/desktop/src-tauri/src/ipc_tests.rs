@@ -303,6 +303,46 @@ fn git_diff_notes_commands_save_format_and_remove_project_notes() {
 }
 
 #[test]
+fn git_diff_notes_commands_consume_the_revisions_in_the_prepared_paste() {
+    let (app, _dir) = app("git-diff-notes-prepare-consume");
+    let scope = json!({"projectId": "project-1"});
+    assert_eq!(
+        call(&app, "git_diff_notes_prepare_send", scope.clone()),
+        Ok(json!(null))
+    );
+    let mut note = json!({
+        "id": null, "projectId": "project-1", "path": "src/lib.rs", "side": "new",
+        "startLine": 1, "endLine": 1, "quoted": "", "body": "Review this"
+    });
+    let saved = call(&app, "git_diff_notes_save", json!({"note": note})).unwrap();
+    assert_eq!(saved["revision"], 1);
+    let prepared = call(&app, "git_diff_notes_prepare_send", scope.clone()).unwrap();
+    assert_eq!(
+        prepared,
+        json!({"payload": "src/lib.rs:L1\nReview this", "notes": [{"id": saved["id"], "revision": 1}]})
+    );
+
+    note["id"] = saved["id"].clone();
+    note["body"] = json!("Edited");
+    let edited = call(&app, "git_diff_notes_save", json!({"note": note})).unwrap();
+    assert_eq!(edited["revision"], 2);
+    let consume = |notes| {
+        call(
+            &app,
+            "git_diff_notes_consume",
+            json!({"projectId": "project-1", "notes": notes}),
+        )
+    };
+    assert_eq!(consume(&prepared["notes"]), Ok(json!(0)));
+    let updated = call(&app, "git_diff_notes_prepare_send", scope.clone()).unwrap();
+    assert_eq!(consume(&updated["notes"]), Ok(json!(1)));
+    assert_eq!(
+        call(&app, "git_diff_notes_prepare_send", scope),
+        Ok(json!(null))
+    );
+}
+
+#[test]
 fn git_diff_notes_commands_report_limits_and_reject_invalid_project_ids() {
     let (app, _dir) = app("git-diff-notes-errors");
     let mut note = json!({
@@ -324,6 +364,11 @@ fn git_diff_notes_commands_report_limits_and_reject_invalid_project_ids() {
         ),
         ("git_diff_notes_clear", json!({"projectId": invalid})),
         ("git_diff_notes_format", json!({"projectId": invalid})),
+        ("git_diff_notes_prepare_send", json!({"projectId": invalid})),
+        (
+            "git_diff_notes_consume",
+            json!({"projectId": invalid, "notes": []}),
+        ),
     ] {
         let error = call(&app, command, payload).unwrap_err();
         assert_eq!(error["code"], "invalid_argument", "{command}: {error}");

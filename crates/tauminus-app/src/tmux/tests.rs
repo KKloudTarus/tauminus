@@ -719,7 +719,8 @@ async fn a_refused_write_at_the_tmux_transport_preserves_the_next_reply() {
                         allowed
                     }),
                     Box::new(|_| {})
-                )
+                ),
+                None,
             )
             .unwrap()
     );
@@ -5636,7 +5637,8 @@ fn admit_interrupt(world: &World, id: SessionId) -> oneshot::Receiver<&'static s
                         started
                     }),
                     Box::new(|_| {})
-                )
+                ),
+                None,
             )
             .unwrap()
     );

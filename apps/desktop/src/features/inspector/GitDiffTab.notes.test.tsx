@@ -41,12 +41,14 @@ interface AgentHarness {
   readonly projects: FakeProjects;
   readonly hosts: ReturnType<typeof fakeHosts>;
   readonly writesBySession: Map<number, string[]>;
+  readonly sessionsById: Map<number, TerminalSession>;
   openAgent(options: {
     hostId: string | null;
     hostLabel: string;
     projectId: string;
     label: string;
     activity?: "idle" | "working" | "needsInput" | "unknown" | "starting";
+    bracketedPaste?: boolean;
   }): { tabId: string; paneId: string; getKey: () => AgentKeyView };
 }
 
@@ -65,10 +67,12 @@ function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
     ],
   });
   const writesBySession = new Map<number, string[]>();
+  const sessionsById = new Map<number, TerminalSession>();
   const pendingActivities = new Map<
     string,
     "idle" | "working" | "needsInput" | "unknown" | "starting"
   >();
+  const pendingBracketed = new Map<string, boolean>();
   const keysByLabel = new Map<string, AgentKeyView>();
 
   const sessions: SessionClient = {
@@ -76,9 +80,10 @@ function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
       if (spec.kind === "plain-agent") {
         const request = spec.takeRequest?.();
         if (!request) throw new Error("Missing agent start request");
+        const labelKey = `${request.projectId ?? ""}:${spec.label}`;
         const key = agents.openPlain(request);
-        keysByLabel.set(`${request.projectId ?? ""}:${spec.label}`, key);
-        const desired = pendingActivities.get(`${request.projectId ?? ""}:${spec.label}`) ?? "idle";
+        keysByLabel.set(labelKey, key);
+        const desired = pendingActivities.get(labelKey) ?? "idle";
         if (desired === "idle" || desired === "working") {
           agents.report(key, { activity: desired, source: "hook" });
         } else if (desired === "needsInput") {
@@ -86,6 +91,7 @@ function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
         } else if (desired === "unknown") {
           agents.report(key, { activity: "unknown", source: null });
         }
+        const enableBracketed = pendingBracketed.get(labelKey) ?? true;
         const inner: TerminalSession = await fakeSessions.open(
           {
             kind: "local",
@@ -100,7 +106,11 @@ function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
             },
           },
         );
+        if (enableBracketed) {
+          events.onOutput(new TextEncoder().encode("\u001b[?2004h"));
+        }
         agents.bindSession(inner.id, key);
+        sessionsById.set(inner.id, inner);
         writesBySession.set(inner.id, []);
         const baseWrite = inner.write.bind(inner);
         inner.write = async (data: string) => {
@@ -116,6 +126,7 @@ function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
         return Object.assign(inner, { agentKey: key });
       }
       const inner = await fakeSessions.open(spec, size, events);
+      sessionsById.set(inner.id, inner);
       writesBySession.set(inner.id, []);
       const baseWrite = inner.write.bind(inner);
       inner.write = async (data: string) => {
@@ -152,8 +163,11 @@ function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
     projects,
     hosts,
     writesBySession,
-    openAgent({ hostId, hostLabel, projectId, label, activity = "idle" }) {
-      pendingActivities.set(`${projectId}:${label}`, activity);
+    sessionsById,
+    openAgent({ hostId, hostLabel, projectId, label, activity = "idle", bracketedPaste = true }) {
+      const labelKey = `${projectId}:${label}`;
+      pendingActivities.set(labelKey, activity);
+      pendingBracketed.set(labelKey, bracketedPaste);
       const opened = shell.openPlainAgent(
         {
           hostId,
@@ -173,7 +187,7 @@ function createHarness(options?: { guardedHost?: boolean }): AgentHarness {
         tabId: tab.id,
         paneId: paneId!,
         getKey: () => {
-          const found = keysByLabel.get(`${projectId}:${label}`);
+          const found = keysByLabel.get(labelKey);
           if (!found) throw new Error(`Agent key for ${label} not initialized`);
           return found;
         },
@@ -325,6 +339,7 @@ describe("GitDiffTab diff line notes", () => {
     );
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
     await vi.waitFor(() =>
       expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
     );
@@ -348,13 +363,15 @@ describe("GitDiffTab diff line notes", () => {
       .toHaveTextContent("Claude Code (Idle)");
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
 
-    // Confirming delivers in ONE paste with NO trailing \r or \n, and clears project notes.
+    // Confirming delivers in ONE bracketed paste with NO trailing \r or \n, and clears project notes.
     await dialog.getByRole("button", { name: "Send notes" }).click();
     await vi.waitFor(() =>
       expect(harness.writesBySession.get(controller.sessionId!)?.length).toBe(1),
     );
     const [sent] = harness.writesBySession.get(controller.sessionId!)!;
-    expect(sent).toBe("src/auth.ts:L10\n>   if (!token) return false;\nReject expired tokens too.");
+    expect(sent).toBe(
+      "\u001b[200~src/auth.ts:L10\n>   if (!token) return false;\nReject expired tokens too.\u001b[201~",
+    );
     expect(sent!.endsWith("\n")).toBe(false);
     expect(sent!.endsWith("\r")).toBe(false);
     await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("0 notes");
@@ -403,6 +420,7 @@ describe("GitDiffTab diff line notes", () => {
 
     const view = await render(renderFile("src/auth.ts"));
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
     await vi.waitFor(() =>
       expect(document.querySelector('[aria-label="Add note on line 11"]')).not.toBeNull(),
     );
@@ -447,11 +465,11 @@ describe("GitDiffTab diff line notes", () => {
     );
     const [payload] = harness.writesBySession.get(controller.sessionId!)!;
     expect(payload).toBe(
-      [
+      `\u001b[200~${[
         "src/api.ts:L4\n> const retries = 3;\nCap retries with backoff.",
         "src/auth.ts:L10\n>   if (!token) return false;\nFirst line in auth.",
         "src/auth.ts:L11\n>   return checkSignature(token);\nSecond line in auth.",
-      ].join("\n\n"),
+      ].join("\n\n")}\u001b[201~`,
     );
     expect(payload).not.toContain("Temporary note to delete.");
   });
@@ -541,6 +559,7 @@ describe("GitDiffTab diff line notes", () => {
     );
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
     await vi.waitFor(() =>
       expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
     );
@@ -714,6 +733,7 @@ describe("GitDiffTab diff line notes", () => {
     );
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
     expect(controller.guarded).toBe(true);
     await vi.waitFor(() =>
       expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
@@ -753,7 +773,7 @@ describe("GitDiffTab diff line notes", () => {
     );
     const [delivered] = harness.writesBySession.get(controller.sessionId!)!;
     expect(delivered).toBe(
-      "src/auth.ts:L10\n>   if (!token) return false;\nCheck guarded paste behavior.",
+      "\u001b[200~src/auth.ts:L10\n>   if (!token) return false;\nCheck guarded paste behavior.\u001b[201~",
     );
     expect(await harness.diffNotes.list(remoteProject.id)).toHaveLength(0);
     await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("0 notes");
@@ -1035,6 +1055,7 @@ describe("GitDiffTab diff line notes", () => {
     );
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
     await vi.waitFor(() =>
       expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
     );
@@ -1067,17 +1088,17 @@ describe("GitDiffTab diff line notes", () => {
       expect(harness.writesBySession.get(controller.sessionId!)?.length).toBe(1),
     );
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([
-      "src/auth.ts:L10\n>   if (!token) return false;\nFirst snapshot note.",
+      "\u001b[200~src/auth.ts:L10\n>   if (!token) return false;\nFirst snapshot note.\u001b[201~",
     ]);
 
-    // Only the sent note ID was deleted; the intervening note is preserved!
+    // Only the sent note (id, revision) was consumed; the intervening note is preserved!
     const remaining = await harness.diffNotes.list(project.id);
     expect(remaining.map((note) => note.id)).toEqual([intervening.id]);
     await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
 
     // Now simulate a post-delivery cleanup failure: delivery succeeds once, dialog closes (non-retryable), and alert warns.
-    const deleteSpy = vi
-      .spyOn(harness.diffNotes, "delete")
+    const consumeSpy = vi
+      .spyOn(harness.diffNotes, "consume")
       .mockRejectedValueOnce(new Error("storage locked"));
 
     await view.getByRole("button", { name: "Send notes" }).click();
@@ -1097,7 +1118,7 @@ describe("GitDiffTab diff line notes", () => {
     await expect
       .element(view.getByTestId("diff-notes-error"))
       .toHaveTextContent("Notes were sent, but sent notes could not be cleared: storage locked");
-    deleteSpy.mockRestore();
+    consumeSpy.mockRestore();
   });
 
   it("offers and accepts only the agent pane in a mixed split tab, and rejects vanished non-Home projects (Blocker 3)", async () => {
@@ -1176,7 +1197,7 @@ describe("GitDiffTab diff line notes", () => {
     expect(harness.writesBySession.get(agentController.sessionId!)).toEqual([]);
   });
 
-  it("classifies a 1-line unbracketed explicit paste on a guarded host as kind: 'paste' in CommandGuard (Blocker 4)", async () => {
+  it("classifies a 1-line explicit paste on a guarded host as kind: 'paste' in CommandGuard (Blocker 4)", async () => {
     const harness = createHarness();
     const savedView = await harness.hosts.saveHost({
       label: "staging-box",
@@ -1212,10 +1233,10 @@ describe("GitDiffTab diff line notes", () => {
     );
 
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
     expect(controller.guarded).toBe(true);
-    expect(controller.terminal.modes.bracketedPasteMode).toBe(false);
 
-    // 1-line unbracketed explicit paste through sendDiffNotes -> must still trigger CommandGuard kind: "paste".
+    // 1-line explicit paste through sendDiffNotes -> must still trigger CommandGuard kind: "paste".
     const sendPromise = harness.shell.sendDiffNotes(
       remoteProject.id,
       agent.paneId,
@@ -1232,7 +1253,7 @@ describe("GitDiffTab diff line notes", () => {
 
     await expect(sendPromise).resolves.toEqual({ ok: true });
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([
-      "src/auth.ts:L10 check token",
+      "\u001b[200~src/auth.ts:L10 check token\u001b[201~",
     ]);
   });
 
@@ -1272,12 +1293,12 @@ describe("GitDiffTab diff line notes", () => {
     await expect.element(view.getByRole("alert")).toHaveTextContent("Delete failed on disk");
     deleteSpy.mockRestore();
 
-    const formatSpy = vi
-      .spyOn(harness.diffNotes, "format")
+    const prepareSpy = vi
+      .spyOn(harness.diffNotes, "prepareSend")
       .mockRejectedValueOnce(new Error("Preview format unavailable"));
     await view.getByRole("button", { name: "Send notes" }).click();
     await expect.element(view.getByRole("alert")).toHaveTextContent("Preview format unavailable");
-    formatSpy.mockRestore();
+    prepareSpy.mockRestore();
 
     // Hold a slow list("proj-1") in flight, then switch project prop to "proj-2".
     let resolveSlowOldList!: (notes: Awaited<ReturnType<DiffNotesClient["list"]>>) => void;
@@ -1330,11 +1351,477 @@ describe("GitDiffTab diff line notes", () => {
         quoted: "",
         body: "Must not leak into proj-2",
         createdMs: 1,
+        revision: 1,
       },
     ]);
     await new Promise((r) => setTimeout(r, 25));
     await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("0 notes");
     expect(view.getByText("Must not leak into proj-2").query()).toBeNull();
     listSpy.mockRestore();
+  });
+
+  it("refuses sending notes when bracketed paste mode is initially disabled, writing zero bytes and retaining notes (PR #384 Blocker 1a)", async () => {
+    const harness = createHarness();
+    const added = await harness.projects.add({
+      host: null,
+      path: "/home/me/app",
+      name: "app",
+      origin: "manual",
+    });
+    await harness.shell.projects.load();
+    const projectId = added.added.id;
+    mockPatch(harness.git, SAMPLE_HUNKS);
+
+    const agent = harness.openAgent({
+      hostId: null,
+      hostLabel: "This computer",
+      projectId,
+      label: "Unbracketed Claude",
+      activity: "idle",
+      bracketedPaste: false,
+    });
+    const controller = harness.shell.workspace.terminal(agent.paneId)!;
+
+    const view = await render(
+      <div style={{ width: 680, height: 600 }}>
+        <div style={{ height: 120 }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>
+        <GitDiffTab
+          git={harness.git}
+          project={projectId}
+          path="src/auth.ts"
+          location="This computer / app"
+          diffNotes={harness.diffNotes}
+          agentTargets={() => harness.shell.projectAgentTargets(projectId)}
+          sendNotes={(paneId, payload, sentNotes) =>
+            harness.shell.sendDiffNotes(projectId, paneId, payload, sentNotes)
+          }
+        />
+      </div>,
+    );
+
+    await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    expect(controller.terminal.modes.bracketedPasteMode).toBe(false);
+    await vi.waitFor(() =>
+      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
+    );
+
+    await view.getByRole("button", { name: "Add note on line 10" }).click();
+    await view.getByRole("textbox", { name: "Note" }).fill("Must never paste unbracketed.");
+    await view.getByRole("button", { name: "Save note" }).click();
+    await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
+
+    await view.getByRole("button", { name: "Send notes" }).click();
+    const dialog = view.getByRole("dialog", { name: "Send 1 note" });
+    await dialog.getByRole("button", { name: "Send notes" }).click();
+
+    await expect
+      .element(view.getByTestId("send-notes-error"))
+      .toHaveTextContent(
+        "Bracketed paste is not active in the target terminal, so multi-line notes cannot be pasted without pressing Enter.",
+      );
+    expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
+    expect(await harness.diffNotes.list(projectId)).toHaveLength(1);
+    await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
+  });
+
+  it("refuses delivery at write time when bracketed paste mode is turned off while CommandGuard is open, writing zero bytes and retaining notes (PR #384 Blocker 1b)", async () => {
+    const harness = createHarness();
+    const savedView = await harness.hosts.saveHost({
+      label: "staging-box",
+      address: "reconnect.test",
+      settings: { guard: { enabled: true } },
+    });
+    const savedHost = savedView.hosts.find((host) => host.label === "staging-box")!;
+    await harness.shell.hosts.load();
+    harness.projects.setFolder({ host: savedHost.id, path: "/srv/app" });
+    const project = (
+      await harness.projects.add({
+        host: savedHost.id,
+        path: "/srv/app",
+        name: "remote-app",
+        origin: "manual",
+      })
+    ).added;
+    await harness.shell.projects.load();
+    mockPatch(harness.git, SAMPLE_HUNKS);
+
+    const agent = harness.openAgent({
+      hostId: savedHost.id,
+      hostLabel: "staging-box",
+      projectId: project.id,
+      label: "Remote Claude",
+      activity: "idle",
+      bracketedPaste: true,
+    });
+    const controller = harness.shell.workspace.terminal(agent.paneId)!;
+
+    const view = await render(
+      <div style={{ width: 680, height: 620 }}>
+        <div style={{ height: 120 }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>
+        <GitDiffTab
+          git={harness.git}
+          project={project.id}
+          path="src/auth.ts"
+          location="staging-box / remote-app"
+          diffNotes={harness.diffNotes}
+          agentTargets={() => harness.shell.projectAgentTargets(project.id)}
+          sendNotes={(paneId, payload, sentNotes) =>
+            harness.shell.sendDiffNotes(project.id, paneId, payload, sentNotes)
+          }
+        />
+      </div>,
+    );
+
+    await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
+    );
+
+    await view.getByRole("button", { name: "Add note on line 10" }).click();
+    await view.getByRole("textbox", { name: "Note" }).fill("Mode toggled off during guard.");
+    await view.getByRole("button", { name: "Save note" }).click();
+
+    await view.getByRole("button", { name: "Send notes" }).click();
+    const sendDialog = view.getByRole("dialog", { name: "Send 1 note" });
+    await sendDialog.getByRole("button", { name: "Send notes" }).click();
+
+    await vi.waitFor(() => expect(controller.getGuardRequest()?.kind).toBe("paste"));
+    expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
+
+    // Turn off bracketed paste mode in the target terminal while CommandGuard is waiting for approval.
+    await new Promise<void>((resolve) => controller.terminal.write("\u001b[?2004l", resolve));
+    expect(controller.terminal.modes.bracketedPasteMode).toBe(false);
+
+    // Approve CommandGuard -> write-time check refuses cleanly without sending any bytes.
+    const guardModal = view.getByRole("dialog", { name: /Paste .* into staging-box\?/ });
+    await guardModal.getByRole("button", { name: "Paste" }).click();
+
+    await expect
+      .element(view.getByTestId("send-notes-error"))
+      .toHaveTextContent(
+        "Bracketed paste is not active in the target terminal, so multi-line notes cannot be pasted without pressing Enter.",
+      );
+    expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
+    expect(await harness.diffNotes.list(project.id)).toHaveLength(1);
+    await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
+  });
+
+  it("preserves a note edited while CommandGuard is open by checking revision on consume (PR #384 Blocker 2a)", async () => {
+    const harness = createHarness();
+    const savedView = await harness.hosts.saveHost({
+      label: "staging-box",
+      address: "reconnect.test",
+      settings: { guard: { enabled: true } },
+    });
+    const savedHost = savedView.hosts.find((host) => host.label === "staging-box")!;
+    await harness.shell.hosts.load();
+    harness.projects.setFolder({ host: savedHost.id, path: "/srv/app" });
+    const project = (
+      await harness.projects.add({
+        host: savedHost.id,
+        path: "/srv/app",
+        name: "remote-app",
+        origin: "manual",
+      })
+    ).added;
+    await harness.shell.projects.load();
+    mockPatch(harness.git, SAMPLE_HUNKS);
+
+    const agent = harness.openAgent({
+      hostId: savedHost.id,
+      hostLabel: "staging-box",
+      projectId: project.id,
+      label: "Remote Claude",
+      activity: "idle",
+    });
+    const controller = harness.shell.workspace.terminal(agent.paneId)!;
+
+    const view = await render(
+      <div style={{ width: 680, height: 620 }}>
+        <div style={{ height: 120 }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>
+        <GitDiffTab
+          git={harness.git}
+          project={project.id}
+          path="src/auth.ts"
+          location="staging-box / remote-app"
+          diffNotes={harness.diffNotes}
+          agentTargets={() => harness.shell.projectAgentTargets(project.id)}
+          sendNotes={(paneId, payload, sentNotes) =>
+            harness.shell.sendDiffNotes(project.id, paneId, payload, sentNotes)
+          }
+        />
+      </div>,
+    );
+
+    await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
+    );
+
+    await view.getByRole("button", { name: "Add note on line 10" }).click();
+    await view.getByRole("textbox", { name: "Note" }).fill("Original revision 1 body.");
+    await view.getByRole("button", { name: "Save note" }).click();
+
+    const [created] = await harness.diffNotes.list(project.id);
+    expect(created?.revision).toBe(1);
+
+    await view.getByRole("button", { name: "Send notes" }).click();
+    const sendDialog = view.getByRole("dialog", { name: "Send 1 note" });
+    await sendDialog.getByRole("button", { name: "Send notes" }).click();
+
+    await vi.waitFor(() => expect(controller.getGuardRequest()?.kind).toBe("paste"));
+
+    // Edit the same note while CommandGuard is open, incrementing its revision from 1 to 2.
+    const edited = await harness.diffNotes.save({
+      id: created!.id,
+      projectId: project.id,
+      path: created!.path,
+      side: created!.side,
+      startLine: created!.startLine,
+      endLine: created!.endLine,
+      quoted: created!.quoted,
+      body: "Updated revision 2 body edited while guard was open.",
+    });
+    expect(edited.revision).toBe(2);
+
+    const guardModal = view.getByRole("dialog", { name: /Paste .* into staging-box\?/ });
+    await guardModal.getByRole("button", { name: "Paste" }).click();
+
+    await vi.waitFor(() =>
+      expect(harness.writesBySession.get(controller.sessionId!)?.length).toBe(1),
+    );
+    expect(harness.writesBySession.get(controller.sessionId!)).toEqual([
+      "\u001b[200~src/auth.ts:L10\n>   if (!token) return false;\nOriginal revision 1 body.\u001b[201~",
+    ]);
+
+    // Because consume checks (id, revision: 1), the newer revision 2 note is preserved!
+    const remaining = await harness.diffNotes.list(project.id);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]).toMatchObject({
+      id: created!.id,
+      revision: 2,
+      body: "Updated revision 2 body edited while guard was open.",
+    });
+    await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
+    await expect
+      .element(view.getByText("Updated revision 2 body edited while guard was open."))
+      .toBeVisible();
+  });
+
+  it("uses one atomic prepareSend snapshot so a concurrent save after prepareSend is never deleted by consume (PR #384 Blocker 2b)", async () => {
+    const harness = createHarness();
+    const added = await harness.projects.add({
+      host: null,
+      path: "/home/me/app",
+      name: "app",
+      origin: "manual",
+    });
+    await harness.shell.projects.load();
+    const projectId = added.added.id;
+    mockPatch(harness.git, SAMPLE_HUNKS);
+
+    const agent = harness.openAgent({
+      hostId: null,
+      hostLabel: "This computer",
+      projectId,
+      label: "Claude Code",
+      activity: "idle",
+    });
+    const controller = harness.shell.workspace.terminal(agent.paneId)!;
+
+    const view = await render(
+      <div style={{ width: 680, height: 600 }}>
+        <div style={{ height: 120 }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>
+        <GitDiffTab
+          git={harness.git}
+          project={projectId}
+          path="src/auth.ts"
+          location="This computer / app"
+          diffNotes={harness.diffNotes}
+          agentTargets={() => harness.shell.projectAgentTargets(projectId)}
+          sendNotes={(paneId, payload, sentNotes) =>
+            harness.shell.sendDiffNotes(projectId, paneId, payload, sentNotes)
+          }
+        />
+      </div>,
+    );
+
+    await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+
+    const first = await harness.diffNotes.save({
+      id: null,
+      projectId,
+      path: "src/auth.ts",
+      side: "new",
+      startLine: 10,
+      endLine: 10,
+      quoted: "  if (!token) return false;",
+      body: "Included in atomic snapshot.",
+    });
+    await view.rerender(
+      <div style={{ width: 680, height: 600 }}>
+        <div style={{ height: 120 }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>
+        <GitDiffTab
+          key="reloaded"
+          git={harness.git}
+          project={projectId}
+          path="src/auth.ts"
+          location="This computer / app"
+          diffNotes={harness.diffNotes}
+          agentTargets={() => harness.shell.projectAgentTargets(projectId)}
+          sendNotes={(paneId, payload, sentNotes) =>
+            harness.shell.sendDiffNotes(projectId, paneId, payload, sentNotes)
+          }
+        />
+      </div>,
+    );
+    await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
+
+    const listSpy = vi.spyOn(harness.diffNotes, "list");
+    const formatSpy = vi.spyOn(harness.diffNotes, "format");
+    const realPrepare = harness.diffNotes.prepareSend.bind(harness.diffNotes);
+    let concurrentAddedId: string | undefined;
+    let injectConcurrentOnConfirm = false;
+    const prepareSpy = vi
+      .spyOn(harness.diffNotes, "prepareSend")
+      .mockImplementation(async (pid) => {
+        const snapshot = await realPrepare(pid);
+        if (injectConcurrentOnConfirm) {
+          injectConcurrentOnConfirm = false;
+          const addedAfterSnapshot = await harness.diffNotes.save({
+            id: null,
+            projectId,
+            path: "src/api.ts",
+            side: "new",
+            startLine: 4,
+            endLine: 4,
+            quoted: "const retries = 3;",
+            body: "Saved immediately after prepareSend snapshot.",
+          });
+          concurrentAddedId = addedAfterSnapshot.id;
+        }
+        return snapshot;
+      });
+
+    await view.getByRole("button", { name: "Send notes" }).click();
+    const dialog = view.getByRole("dialog", { name: "Send 1 note" });
+    await expect.element(dialog).toBeVisible();
+    // Opening preview used prepareSend once, without calling format() or list().
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(formatSpy).not.toHaveBeenCalled();
+    expect(listSpy).not.toHaveBeenCalled();
+
+    injectConcurrentOnConfirm = true;
+    await dialog.getByRole("button", { name: "Send notes" }).click();
+
+    await vi.waitFor(() =>
+      expect(harness.writesBySession.get(controller.sessionId!)?.length).toBe(1),
+    );
+    expect(prepareSpy).toHaveBeenCalledTimes(2);
+    expect(formatSpy).not.toHaveBeenCalled();
+    expect(harness.writesBySession.get(controller.sessionId!)).toEqual([
+      "\u001b[200~src/auth.ts:L10\n>   if (!token) return false;\nIncluded in atomic snapshot.\u001b[201~",
+    ]);
+
+    const remaining = await harness.diffNotes.list(projectId);
+    expect(remaining.map((n) => n.id)).toEqual([concurrentAddedId]);
+    expect(remaining.some((n) => n.id === first.id)).toBe(false);
+    await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
+
+    prepareSpy.mockRestore();
+    formatSpy.mockRestore();
+    listSpy.mockRestore();
+  });
+
+  it("reports partial/uncertain write when prefix write succeeds and tail write fails, without retrying or consuming notes (PR #384 Blocker 3)", async () => {
+    const harness = createHarness();
+    const added = await harness.projects.add({
+      host: null,
+      path: "/home/me/app",
+      name: "app",
+      origin: "manual",
+    });
+    await harness.shell.projects.load();
+    const projectId = added.added.id;
+    mockPatch(harness.git, SAMPLE_HUNKS);
+
+    const agent = harness.openAgent({
+      hostId: null,
+      hostLabel: "This computer",
+      projectId,
+      label: "Claude Code",
+      activity: "idle",
+    });
+    const controller = harness.shell.workspace.terminal(agent.paneId)!;
+
+    const view = await render(
+      <div style={{ width: 680, height: 600 }}>
+        <div style={{ height: 120 }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>
+        <GitDiffTab
+          git={harness.git}
+          project={projectId}
+          path="src/auth.ts"
+          location="This computer / app"
+          diffNotes={harness.diffNotes}
+          agentTargets={() => harness.shell.projectAgentTargets(projectId)}
+          sendNotes={(paneId, payload, sentNotes) =>
+            harness.shell.sendDiffNotes(projectId, paneId, payload, sentNotes)
+          }
+        />
+      </div>,
+    );
+
+    await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[aria-label="Add note on line 10"]')).not.toBeNull(),
+    );
+
+    await view.getByRole("button", { name: "Add note on line 10" }).click();
+    await view.getByRole("textbox", { name: "Note" }).fill("Retain on partial transport write.");
+    await view.getByRole("button", { name: "Save note" }).click();
+
+    const session = harness.sessionsById.get(controller.sessionId!)!;
+    const writeUserSendSpy = vi
+      .fn<NonNullable<TerminalSession["writeUserSend"]>>()
+      .mockResolvedValue({
+        kind: "skipped",
+        reason: "only part of the input reached the terminal; notes were kept and not retried",
+        confirmation: null,
+        busy: false,
+      });
+    session.writeUserSend = writeUserSendSpy;
+    const consumeSpy = vi.spyOn(harness.diffNotes, "consume");
+
+    await view.getByRole("button", { name: "Send notes" }).click();
+    const dialog = view.getByRole("dialog", { name: "Send 1 note" });
+    await dialog.getByRole("button", { name: "Send notes" }).click();
+
+    await expect
+      .element(view.getByTestId("send-notes-error"))
+      .toHaveTextContent(
+        "only part of the input reached the terminal; notes were kept and not retried",
+      );
+    expect(view.getByTestId("send-notes-error")).toHaveAttribute("role", "alert");
+    // Must NOT auto-retry when busy is false, and must NOT consume notes!
+    expect(writeUserSendSpy).toHaveBeenCalledTimes(1);
+    expect(consumeSpy).not.toHaveBeenCalled();
+    expect(await harness.diffNotes.list(projectId)).toHaveLength(1);
+    await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
   });
 });

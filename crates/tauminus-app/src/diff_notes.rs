@@ -22,6 +22,18 @@ pub struct SaveDiffNote {
     pub body: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct DiffNoteVersion {
+    pub id: String,
+    pub revision: u32,
+}
+
+#[derive(Debug)]
+pub struct PreparedDiffNotes {
+    pub payload: String,
+    pub notes: Vec<DiffNoteVersion>,
+}
+
 pub struct DiffNotes {
     store: Arc<dyn StateStore>,
 }
@@ -63,6 +75,7 @@ impl DiffNotes {
                 quoted: note.quoted,
                 body: note.body,
                 created_ms,
+                revision: 1,
             })
             .await
     }
@@ -84,5 +97,46 @@ impl DiffNotes {
     pub async fn format_for_agent(&self, project_id: String) -> Result<Option<String>, StateError> {
         let notes = self.list(project_id).await?;
         Ok(format_notes_for_agent(&notes))
+    }
+
+    /// Reads the paste and the versions it represents from the same snapshot.
+    ///
+    /// # Errors
+    /// The store refuses the key or cannot read its notes.
+    pub async fn prepare_send(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<PreparedDiffNotes>, StateError> {
+        let notes = self.list(project_id.to_owned()).await?;
+        Ok(
+            format_notes_for_agent(&notes).map(|payload| PreparedDiffNotes {
+                payload,
+                notes: notes
+                    .into_iter()
+                    .map(|note| DiffNoteVersion {
+                        id: note.id,
+                        revision: note.revision,
+                    })
+                    .collect(),
+            }),
+        )
+    }
+
+    /// # Errors
+    /// The store refuses a key or cannot delete the matching notes.
+    pub async fn consume_sent(
+        &self,
+        project_id: &str,
+        notes: Vec<DiffNoteVersion>,
+    ) -> Result<usize, StateError> {
+        self.store
+            .delete_diff_notes_matching(
+                project_id,
+                notes
+                    .into_iter()
+                    .map(|note| (note.id, note.revision))
+                    .collect(),
+            )
+            .await
     }
 }

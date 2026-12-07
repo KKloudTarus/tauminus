@@ -21,7 +21,9 @@ import {
   MAX_DIFF_NOTES_PER_PROJECT,
   type DiffNotesClient,
   type DiffNoteSideSpec,
+  type DiffNoteVersionSpec,
   type DiffNoteView,
+  type PreparedDiffNotesView,
 } from "@/ipc/index.ts";
 import type { DiffNoteAnchor } from "./diff-editor.ts";
 import { SendNotesDialog } from "./SendNotesDialog.tsx";
@@ -89,7 +91,7 @@ export function GitDiffTab({
     | ((
         targetPaneId: string,
         payload: string,
-        sentNoteIds: readonly string[],
+        sentNotes: readonly DiffNoteVersionSpec[],
       ) => Promise<UserSendOutcome>)
     | undefined;
 }) {
@@ -348,18 +350,15 @@ export function GitDiffTab({
     const current = ++notesTicket.current;
     setNotesError("");
     try {
-      const [listed, formatted] = await Promise.all([
-        diffNotes.list(targetProject),
-        diffNotes.format(targetProject),
-      ]);
+      const prepared = await diffNotes.prepareSend(targetProject);
       if (current !== notesTicket.current || activeProjectRef.current !== targetProject) return;
-      setNotes(listed);
-      if (listed.length === 0 || !formatted) {
+      if (!prepared || prepared.notes.length === 0 || !prepared.payload) {
         setSendPreview(null);
+        setNotes([]);
         setNotesError("No notes to send");
         return;
       }
-      setSendPreview({ noteCount: listed.length, formatted });
+      setSendPreview({ noteCount: prepared.notes.length, formatted: prepared.payload });
     } catch (failure) {
       if (current === notesTicket.current && activeProjectRef.current === targetProject) {
         setNotesError(failure instanceof Error ? failure.message : "Could not format notes.");
@@ -372,13 +371,9 @@ export function GitDiffTab({
       return { ok: false, reason: "Sending notes is unavailable in this view" };
     }
     const targetProject = project;
-    let listed: DiffNoteView[];
-    let formatted: string | null;
+    let prepared: PreparedDiffNotesView | null;
     try {
-      [listed, formatted] = await Promise.all([
-        diffNotes.list(targetProject),
-        diffNotes.format(targetProject),
-      ]);
+      prepared = await diffNotes.prepareSend(targetProject);
     } catch (failure) {
       return {
         ok: false,
@@ -388,17 +383,21 @@ export function GitDiffTab({
     if (activeProjectRef.current !== targetProject) {
       return { ok: false, reason: "Project changed before notes were sent" };
     }
-    notesTicket.current += 1;
-    setNotes(listed);
-    if (listed.length === 0 || !formatted) {
+    if (!prepared || prepared.notes.length === 0 || !prepared.payload) {
+      notesTicket.current += 1;
+      setNotes([]);
       setSendPreview({ noteCount: 0, formatted: "" });
       return { ok: false, reason: "No notes to send" };
     }
+    setSendPreview({ noteCount: prepared.notes.length, formatted: prepared.payload });
     if (!sendNotes) {
       return { ok: false, reason: "Sending notes is unavailable in this view" };
     }
-    const sentNoteIds = listed.map((note) => note.id);
-    return sendNotes(targetPaneId, formatted, sentNoteIds);
+    const outcome = await sendNotes(targetPaneId, prepared.payload, prepared.notes);
+    if (!outcome.ok && activeProjectRef.current === targetProject) {
+      void reloadNotes(targetProject, true);
+    }
+    return outcome;
   };
 
   const { hostLabel: defaultHostLabel, projectName: defaultProjectName } = parseLocation(location);

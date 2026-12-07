@@ -103,7 +103,9 @@ export type {
 export {
   type DiffNotesClient,
   type DiffNoteSideSpec,
+  type DiffNoteVersionSpec,
   type DiffNoteView,
+  type PreparedDiffNotesView,
   type SaveDiffNoteSpec,
   MAX_DIFF_NOTE_BYTES,
   MAX_DIFF_NOTES_PER_PROJECT,

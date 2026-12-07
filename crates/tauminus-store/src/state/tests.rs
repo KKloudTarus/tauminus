@@ -2964,6 +2964,7 @@ fn a_version_14_file_gains_project_diff_notes_and_keeps_its_settings() {
         quoted: "first\nsecond".into(),
         body: "Keep these lines".into(),
         created_ms: 42,
+        revision: 1,
     };
     futures_block(opened.store.upsert_diff_note(note.clone())).unwrap();
     drop(opened);

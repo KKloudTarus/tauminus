@@ -149,6 +149,7 @@ fn unknown_starting_stale_and_inferred_have_distinct_reasons() {
         Refusal::Gone,
         Refusal::Changed,
         Refusal::Failed,
+        Refusal::PartialWrite,
         Refusal::SecretPrompt,
         Refusal::SoftwareFlow,
         Refusal::Transferring,

@@ -6,6 +6,16 @@ import { SessionCommandError } from "./sessions.ts";
 
 export type DiffNoteSideSpec = "old" | "new";
 
+export interface DiffNoteVersionSpec {
+  id: string;
+  revision: number;
+}
+
+export interface PreparedDiffNotesView {
+  payload: string;
+  notes: DiffNoteVersionSpec[];
+}
+
 export interface DiffNoteView {
   id: string;
   projectId: string;
@@ -16,6 +26,7 @@ export interface DiffNoteView {
   quoted: string;
   body: string;
   createdMs: number;
+  revision: number;
 }
 
 export interface SaveDiffNoteSpec {
@@ -124,6 +135,8 @@ export interface DiffNotesClient {
   delete(projectId: string, id: string): Promise<boolean>;
   clear(projectId: string): Promise<number>;
   format(projectId: string): Promise<string | null>;
+  prepareSend(projectId: string): Promise<PreparedDiffNotesView | null>;
+  consume(projectId: string, notes: readonly DiffNoteVersionSpec[]): Promise<number>;
 }
 
 type Result<T> = Promise<{ status: "ok"; data: T } | { status: "error"; error: CommandError }>;
@@ -140,4 +153,6 @@ export const tauriDiffNotes: DiffNotesClient = {
   delete: (projectId, id) => unwrap(commands.gitDiffNotesDelete(projectId, id)),
   clear: (projectId) => unwrap(commands.gitDiffNotesClear(projectId)),
   format: (projectId) => unwrap(commands.gitDiffNotesFormat(projectId)),
+  prepareSend: (projectId) => unwrap(commands.gitDiffNotesPrepareSend(projectId)),
+  consume: (projectId, notes) => unwrap(commands.gitDiffNotesConsume(projectId, [...notes])),
 };

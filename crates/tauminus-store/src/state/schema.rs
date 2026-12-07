@@ -216,6 +216,7 @@ CREATE TABLE diff_notes (
     quoted TEXT NOT NULL,
     body TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
     PRIMARY KEY (project_id, id)
 ) WITHOUT ROWID;
 CREATE INDEX diff_notes_by_project

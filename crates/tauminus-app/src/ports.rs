@@ -81,6 +81,9 @@ pub(crate) type BeginWrite =
 /// transport. Called at most once; a delivery dropped undecided reports false.
 pub(crate) type ReportWrite = Box<dyn FnOnce(bool) + Send>;
 
+/// Receives whether the entire explicit send reached its transport.
+pub(crate) type ReportComplete = Box<dyn FnOnce(bool) + Send>;
+
 pub(crate) struct WriteDecision {
     check: std::sync::Mutex<Option<BeginWrite>>,
     report: std::sync::Mutex<Option<ReportWrite>>,
@@ -120,6 +123,8 @@ struct DeliveryState {
     /// An interrupt: also skipped behind a reply a shared writer awaits.
     nonblocking: bool,
     decision: Option<Arc<WriteDecision>>,
+    // tmux may queue several native writes for one logical send.
+    completion: std::sync::Mutex<Option<(usize, ReportComplete)>>,
 }
 
 impl Drop for DeliveryState {
@@ -131,6 +136,14 @@ impl Drop for DeliveryState {
             && decision.allowed.get() == Some(&true)
         {
             decision.report(true);
+        }
+        // A native writer may be cancelled while waiting to send the tail.
+        let completion = self
+            .completion
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, report)) = completion.take() {
+            report(false);
         }
     }
 }
@@ -157,6 +170,15 @@ impl InputDelivery {
         nonblocking: bool,
         check: Option<(BeginWrite, ReportWrite)>,
     ) -> Option<Self> {
+        Self::reserve_with_completion(pending, nonblocking, check, None)
+    }
+
+    pub(crate) fn reserve_with_completion(
+        pending: &Arc<std::sync::atomic::AtomicUsize>,
+        nonblocking: bool,
+        check: Option<(BeginWrite, ReportWrite)>,
+        complete: Option<ReportComplete>,
+    ) -> Option<Self> {
         use std::sync::atomic::Ordering;
         // A conditional write never queues behind another write of its
         // session: it is refused as busy instead.
@@ -171,6 +193,7 @@ impl InputDelivery {
             Arc::new(DeliveryState {
                 pending: Arc::clone(pending),
                 nonblocking,
+                completion: std::sync::Mutex::new(complete.map(|report| (1, report))),
                 decision: check.map(|(check, report)| {
                     Arc::new(WriteDecision {
                         check: std::sync::Mutex::new(Some(check)),
@@ -312,6 +335,64 @@ impl InputDelivery {
         if let Some(decision) = &self.0.decision {
             decision.report(false);
         }
+        self.failed_tail();
+    }
+
+    /// Report that a delivery could not send its remaining bytes.
+    pub fn failed_tail(&self) {
+        let completion = self
+            .0
+            .completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((_, report)) = completion {
+            report(false);
+        }
+    }
+
+    /// Report one complete native write. Tmux may require several.
+    pub fn finished(&self) {
+        if !self
+            .0
+            .decision
+            .as_ref()
+            .is_some_and(|decision| decision.allowed.get() == Some(&true))
+        {
+            return;
+        }
+        let report = {
+            let mut completion = self
+                .0
+                .completion
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some((remaining, _)) = completion.as_mut() else {
+                return;
+            };
+            *remaining -= 1;
+            if *remaining == 0 {
+                completion.take().map(|(_, report)| report)
+            } else {
+                None
+            }
+        };
+        if let Some(report) = report {
+            report(true);
+        }
+    }
+
+    /// Set the number of native writes before tmux queues any of them.
+    pub(crate) fn expect_writes(&self, count: usize) {
+        if let Some((remaining, _)) = self
+            .0
+            .completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            *remaining = count;
+        }
     }
 
     /// Refuse a write that would have to wait for a queue or a transport.
@@ -392,8 +473,8 @@ impl TerminalInput {
         }
     }
 
-    /// Keep the returned lease until the native write completes, and call
-    /// [`InputDelivery::failed`] on it if that write fails.
+    /// Keep the returned lease until the native write completes. Report its
+    /// outcome with [`InputDelivery::finished`] or [`InputDelivery::failed`].
     pub fn at_writer(self) -> Option<(Self, Option<InputDelivery>)> {
         let (input, delivery) = self.split_delivery();
         if delivery.as_ref().is_some_and(|d| !d.begin()) {

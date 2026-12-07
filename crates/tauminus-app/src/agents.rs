@@ -2134,7 +2134,7 @@ impl AgentSessions {
     }
 
     /// Sends text explicitly requested by the user, with the same handoff
-    /// and pane guards as automatic input.
+    /// and pane guards as automatic input. Success waits for every write.
     ///
     /// # Errors
     /// A session error, or the current refusal without a confirmation offer.
@@ -2166,6 +2166,15 @@ impl AgentSessions {
         let nonblocking = text.contains(char::from(3));
         let admitted = Instant::now();
         let (reply, written) = tokio::sync::oneshot::channel();
+        let (complete, completed) = if matches!(mode, GateMode::UserSend) {
+            let (reply, completed) = tokio::sync::oneshot::channel();
+            let complete: crate::ports::ReportComplete = Box::new(move |sent| {
+                let _ = reply.send(sent);
+            });
+            (Some(complete), Some(completed))
+        } else {
+            (None, None)
+        };
         // Held only by the check and the report: once both are gone without
         // answering, the wait below ends.
         let answer = {
@@ -2263,7 +2272,7 @@ impl AgentSessions {
             });
             match self
                 .sessions
-                .admit_text(id, permit, text, nonblocking, (check, report))
+                .admit_text(id, permit, text, nonblocking, (check, report), complete)
             {
                 Ok(true) => {}
                 Ok(false) => return Ok(Err(refused(None, Refusal::Busy))),
@@ -2273,9 +2282,16 @@ impl AgentSessions {
                 Err(error) => return Err(error),
             }
         }
-        written
+        let first = written
             .await
-            .map_err(|_| crate::session::SessionError::NotFound(id))
+            .map_err(|_| crate::session::SessionError::NotFound(id))?;
+        if first.is_ok()
+            && let Some(completed) = completed
+            && !completed.await.unwrap_or(false)
+        {
+            return Ok(Err(refused(None, Refusal::PartialWrite)));
+        }
+        Ok(first)
     }
 
     /// Whether the prompt a confirmation was offered for still stands: the

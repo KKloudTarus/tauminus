@@ -14,6 +14,7 @@ import {
   type AgentsClient,
   type AgentStartView,
   type DiffNotesClient,
+  type DiffNoteVersionSpec,
 } from "@/ipc/index.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
@@ -4135,16 +4136,18 @@ export class AppShell {
   }
 
   /**
-   * Sends formatted diff line notes into `targetPaneId` as one paste without
-   * appending Enter (`\r` or `\n`), routed through the user-send gate and the
-   * target host's command guard. Deletes only the sent note IDs when the paste
-   * is delivered, and treats post-delivery cleanup errors as non-retryable.
+   * Sends formatted diff line notes into `targetPaneId` as one bracketed paste
+   * without appending Enter (`\r` or `\n`), routed through the user-send gate
+   * and the target host's command guard. Requires verified bracketed paste mode
+   * both at admission and immediately before writing bytes. Consumes only the
+   * exact `(id, revision)` note versions when full delivery succeeds, and treats
+   * post-delivery cleanup errors as non-retryable.
    */
   async sendDiffNotes(
     projectId: string,
     targetPaneId: string,
     payload: string,
-    sentNoteIds?: readonly string[],
+    sentNotes?: readonly DiffNoteVersionSpec[],
   ): Promise<UserSendOutcome> {
     if (payload.length === 0) {
       return { ok: false, reason: "No notes to send" };
@@ -4176,6 +4179,9 @@ export class AppShell {
       if (this.#latched(targetPaneId) || paneController.atSecretPrompt) {
         return "the terminal is asking for a password or another secret";
       }
+      if (!paneController.terminal.modes.bracketedPasteMode) {
+        return "Bracketed paste is not active in the target terminal, so multi-line notes cannot be pasted without pressing Enter.";
+      }
       return undefined;
     };
     const initialProblem = verifyTarget();
@@ -4187,12 +4193,15 @@ export class AppShell {
     if (!controller || session === undefined) {
       return { ok: false, reason: "Session unavailable" };
     }
-    let idsToDelete: readonly string[] = sentNoteIds ?? [];
-    if (sentNoteIds === undefined && this.diffNotes) {
+    let notesToConsume: readonly DiffNoteVersionSpec[] = sentNotes ?? [];
+    if (sentNotes === undefined && this.diffNotes) {
       try {
-        idsToDelete = (await this.diffNotes.list(projectId)).map((note) => note.id);
+        notesToConsume = (await this.diffNotes.list(projectId)).map((note) => ({
+          id: note.id,
+          revision: note.revision,
+        }));
       } catch {
-        idsToDelete = [];
+        notesToConsume = [];
       }
     }
     const guards: AgentInputGuardView[] = [{ session, epoch: controller.inputEpoch, seen: null }];
@@ -4200,24 +4209,17 @@ export class AppShell {
       controller,
       (sessionId) => this.#gateUserSend(sessionId),
       () => {
-        const pasted = defusePaste(
-          asPaste(cleanPayload, controller.terminal.modes.bracketedPasteMode),
-        );
+        const pasted = defusePaste(asPaste(cleanPayload, true));
         controller.type(pasted, { paste: true, pasteConfirmed: true });
       },
       () => (controller.sessionId === session ? verifyTarget() : "Session unavailable"),
       guards,
     );
-    if (outcome.ok && this.diffNotes && idsToDelete.length > 0) {
-      const results = await Promise.allSettled(
-        idsToDelete.map((id) => this.diffNotes!.delete(projectId, id)),
-      );
-      const failed = results.find(
-        (result): result is PromiseRejectedResult => result.status === "rejected",
-      );
-      if (failed) {
-        const detail =
-          failed.reason instanceof Error ? failed.reason.message : "Could not clear sent notes.";
+    if (outcome.ok && this.diffNotes && notesToConsume.length > 0) {
+      try {
+        await this.diffNotes.consume(projectId, notesToConsume);
+      } catch (failure) {
+        const detail = failure instanceof Error ? failure.message : "Could not clear sent notes.";
         return {
           ok: true,
           cleanupError: `Notes were sent, but sent notes could not be cleared: ${detail}`,

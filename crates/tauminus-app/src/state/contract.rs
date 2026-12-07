@@ -49,6 +49,7 @@ macro_rules! state_store_contract_tests {
             session_rows_have_their_own_size_limit,
             install_runs_round_trip_and_keep_open_rows,
             recents_move_to_front_and_keep_the_newest,
+            diff_notes_consume_only_the_prepared_revisions,
             diff_notes_keep_project_scope_and_allow_updates_at_capacity,
             diff_notes_measure_utf8_bytes_and_refuse_invalid_anchors,
             a_fresh_store_has_no_notice,
@@ -82,7 +83,59 @@ fn note(project: &str, index: usize) -> super::DiffNoteRecord {
         quoted: String::new(),
         body: "Keep the public interface".into(),
         created_ms: 10,
+        revision: 1,
     }
+}
+
+pub async fn diff_notes_consume_only_the_prepared_revisions(store: Arc<dyn StateStore>) {
+    use crate::diff_notes::DiffNotes;
+
+    let notes = DiffNotes::new(Arc::clone(&store));
+    assert!(notes.prepare_send("one").await.unwrap().is_none());
+    let original = store.upsert_diff_note(note("one", 0)).await.unwrap();
+    let matching = store.upsert_diff_note(note("one", 1)).await.unwrap();
+    let other = store.upsert_diff_note(note("two", 1)).await.unwrap();
+    let prepared = notes.prepare_send("one").await.unwrap().unwrap();
+    assert_eq!(prepared.notes.len(), 2);
+    assert_eq!(prepared.notes[0].id, original.id);
+    assert_eq!(prepared.notes[0].revision, 1);
+
+    let edited = store
+        .upsert_diff_note(super::DiffNoteRecord {
+            body: "Edited after preparing the send".into(),
+            ..original
+        })
+        .await
+        .unwrap();
+    assert_eq!(edited.revision, 2);
+    assert!(!prepared.payload.contains(&edited.body));
+    let added = store.upsert_diff_note(note("one", 2)).await.unwrap();
+
+    assert!(matches!(
+        store
+            .delete_diff_notes_matching("one", vec![(matching.id.clone(), 1), (String::new(), 1)])
+            .await,
+        Err(StateError::Invalid { .. })
+    ));
+
+    assert_eq!(
+        notes
+            .consume_sent("one", vec![prepared.notes[0].clone()])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        notes
+            .consume_sent("one", prepared.notes.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(notes.consume_sent("one", prepared.notes).await.unwrap(), 0);
+    assert_eq!(notes.list("one".into()).await.unwrap(), [edited, added]);
+    assert_eq!(matching.revision, 1);
+    assert_eq!(notes.list("two".into()).await.unwrap(), [other]);
 }
 
 pub async fn diff_notes_keep_project_scope_and_allow_updates_at_capacity(

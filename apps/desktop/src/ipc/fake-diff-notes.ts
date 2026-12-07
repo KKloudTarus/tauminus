@@ -6,12 +6,14 @@ import {
   compareDiffNotes,
   diffNoteByteLength,
   type DiffNotesClient,
+  type DiffNoteVersionSpec,
   type DiffNoteView,
   formatDiffNotes,
   isBlankDiffNoteBody,
   isValidDiffNotePath,
   MAX_DIFF_NOTE_BYTES,
   MAX_DIFF_NOTES_PER_PROJECT,
+  type PreparedDiffNotesView,
   type SaveDiffNoteSpec,
 } from "./diff-notes.ts";
 import { SessionCommandError } from "./sessions.ts";
@@ -102,6 +104,7 @@ export function fakeDiffNotes(): DiffNotesClient {
         quoted: spec.quoted,
         body: spec.body,
         createdMs: existing ? existing.createdMs : (clockMs += 1),
+        revision: existing ? existing.revision + 1 : 1,
       };
       notes.set(id, saved);
       return Promise.resolve({ ...saved });
@@ -128,6 +131,37 @@ export function fakeDiffNotes(): DiffNotesClient {
       const notes = byProject.get(projectId);
       if (!notes || notes.size === 0) return Promise.resolve(null);
       return Promise.resolve(formatDiffNotes([...notes.values()]));
+    },
+
+    prepareSend(projectId): Promise<PreparedDiffNotesView | null> {
+      checkIdentifier("project id", projectId);
+      const notes = byProject.get(projectId);
+      if (!notes || notes.size === 0) return Promise.resolve(null);
+      const ordered = [...notes.values()].toSorted(compareDiffNotes);
+      const payload = formatDiffNotes(ordered);
+      if (!payload) return Promise.resolve(null);
+      return Promise.resolve({
+        payload,
+        notes: ordered.map((note) => ({ id: note.id, revision: note.revision })),
+      });
+    },
+
+    consume(projectId, expected: readonly DiffNoteVersionSpec[]): Promise<number> {
+      checkIdentifier("project id", projectId);
+      for (const entry of expected) {
+        checkIdentifier("diff note id", entry.id);
+      }
+      const notes = byProject.get(projectId);
+      if (!notes || notes.size === 0 || expected.length === 0) return Promise.resolve(0);
+      let deleted = 0;
+      for (const entry of expected) {
+        const current = notes.get(entry.id);
+        if (current && current.revision === entry.revision) {
+          notes.delete(entry.id);
+          deleted += 1;
+        }
+      }
+      return Promise.resolve(deleted);
     },
   };
 }

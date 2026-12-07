@@ -261,6 +261,8 @@
     "allow-git-diff-notes-delete",
     "allow-git-diff-notes-clear",
     "allow-git-diff-notes-format",
+    "allow-git-diff-notes-prepare-send",
+    "allow-git-diff-notes-consume",
     "allow-git-stage",
     "allow-git-unstage",
     "allow-git-commit",

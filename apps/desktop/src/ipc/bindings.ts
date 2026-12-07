@@ -956,6 +956,11 @@ export const commands = {
 	gitDiffNotesDelete: (projectId: string, id: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("git_diff_notes_delete", { projectId, id })),
 	gitDiffNotesClear: (projectId: string) => typedError<number, CommandError>(__TAURI_INVOKE("git_diff_notes_clear", { projectId })),
 	gitDiffNotesFormat: (projectId: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("git_diff_notes_format", { projectId })),
+	gitDiffNotesPrepareSend: (projectId: string) => typedError<{
+	payload: string,
+	notes: DiffNoteVersionSpec[],
+} | null, CommandError>(__TAURI_INVOKE("git_diff_notes_prepare_send", { projectId })),
+	gitDiffNotesConsume: (projectId: string, notes: DiffNoteVersionSpec[]) => typedError<number, CommandError>(__TAURI_INVOKE("git_diff_notes_consume", { projectId, notes })),
 	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
 	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
 	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
@@ -1308,6 +1313,11 @@ export type DependencyStatusView = "notInstalled" | "upToDate" | "updateAvailabl
 
 export type DiffNoteSideSpec = "old" | "new";
 
+export type DiffNoteVersionSpec = {
+	id: string,
+	revision: number,
+};
+
 export type DiffNoteView = {
 	id: string,
 	projectId: string,
@@ -1318,6 +1328,7 @@ export type DiffNoteView = {
 	quoted: string,
 	body: string,
 	createdMs: number,
+	revision: number,
 };
 
 /**  Which way an offer's files go. */
@@ -2591,6 +2602,11 @@ export type PlainAgentOpened = {
 };
 
 export type PlanReply = { kind: "offered"; plan: InstallPlanView } | { kind: "refused"; refusal: RefusalView };
+
+export type PreparedDiffNotesView = {
+	payload: string,
+	notes: DiffNoteVersionSpec[],
+};
 
 export type PreparedView = {
 	handle: number,

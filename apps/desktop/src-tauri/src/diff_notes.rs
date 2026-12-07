@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauminus_app::diff_notes::{DiffNotes, SaveDiffNote};
+use tauminus_app::diff_notes::{DiffNoteVersion, DiffNotes, SaveDiffNote};
 use tauminus_app::state::{DiffNoteRecord, DiffNoteSideRecord, StateError};
 use tauminus_domain::ProjectId;
 use tauri::State;
@@ -66,6 +66,21 @@ pub(crate) struct DiffNoteView {
     body: String,
     #[specta(type = specta_typescript::Number)]
     created_ms: i64,
+    revision: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiffNoteVersionSpec {
+    id: String,
+    revision: u32,
+}
+
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreparedDiffNotesView {
+    payload: String,
+    notes: Vec<DiffNoteVersionSpec>,
 }
 
 impl From<DiffNoteRecord> for DiffNoteView {
@@ -80,6 +95,7 @@ impl From<DiffNoteRecord> for DiffNoteView {
             quoted: note.quoted,
             body: note.body,
             created_ms: note.created_ms,
+            revision: note.revision,
         }
     }
 }
@@ -177,4 +193,51 @@ pub(crate) async fn git_diff_notes_format(
         .format_for_agent(project_id)
         .await
         .map_err(state_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_diff_notes_prepare_send(
+    db: State<'_, StateDb>,
+    project_id: String,
+) -> Result<Option<PreparedDiffNotesView>, CommandError> {
+    validate_project_id(&project_id)?;
+    let prepared = service(&db)?
+        .prepare_send(&project_id)
+        .await
+        .map_err(state_error)?;
+    Ok(prepared.map(|prepared| PreparedDiffNotesView {
+        payload: prepared.payload,
+        notes: prepared
+            .notes
+            .into_iter()
+            .map(|note| DiffNoteVersionSpec {
+                id: note.id,
+                revision: note.revision,
+            })
+            .collect(),
+    }))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_diff_notes_consume(
+    db: State<'_, StateDb>,
+    project_id: String,
+    notes: Vec<DiffNoteVersionSpec>,
+) -> Result<u32, CommandError> {
+    validate_project_id(&project_id)?;
+    let versions = notes
+        .into_iter()
+        .map(|note| DiffNoteVersion {
+            id: note.id,
+            revision: note.revision,
+        })
+        .collect();
+    let count = service(&db)?
+        .consume_sent(&project_id, versions)
+        .await
+        .map_err(state_error)?;
+    u32::try_from(count)
+        .map_err(|error| CommandError::new(ErrorCode::StoreFailed, error.to_string()))
 }
