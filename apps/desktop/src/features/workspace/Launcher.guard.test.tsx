@@ -6,6 +6,7 @@ import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
+import { FakeAgents } from "@/ipc/fake-agents.ts";
 import { FakeGuard, NOEXEC_REASON, WINDOWS_REASON } from "@/ipc/fake-guard.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeInventory } from "@/ipc/fake-preflight.ts";
@@ -15,6 +16,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import { guardEntries, Launcher } from "./Launcher.tsx";
 
 const shells: AppShell[] = [];
+const claudeReason = "This CLI cannot enforce the guard hook.";
 afterEach(() => {
   for (const made of shells.splice(0)) made.dispose();
 });
@@ -30,6 +32,19 @@ async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"]
   const guard = new FakeGuard();
   const hosts = fakeHosts();
   const preflight = new FakeInventory();
+  const agents = new FakeAgents();
+  agents.capabilityRows = [
+    {
+      id: "claude-code",
+      name: "Claude Code",
+      launch: { state: "available" },
+      status: "hook",
+      statusNote: null,
+      structured: { state: "available" },
+      resume: { state: "available" },
+      preToolHook: { state: "unavailable", reason: claudeReason },
+    },
+  ];
   const settings = fakeSettings();
   await hosts.saveHost({ label: "web", address: "web.lan", tags });
   const shell = new AppShell({
@@ -39,6 +54,7 @@ async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"]
     vault: fakeVault(),
     guard: () => Promise.resolve(guard),
     preflight,
+    agents: () => Promise.resolve(agents),
     userAgent: "test",
     storage: undefined,
     root: document.documentElement,
@@ -50,7 +66,17 @@ async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"]
   const hostId = shell.hosts.getSnapshot().view.hosts[0]!.id;
   if (custom) await settings.override(hostId, "agents.customExecutable", custom);
   // The host's agents are found, so only the guard can make them unavailable.
-  await preflight.run(hostId);
+  const inventory = await preflight.run(hostId);
+  const claude = inventory.probes.find((p) => p.group === "claude")!;
+  claude.status = "found";
+  claude.data = [
+    {
+      ...inventory.probes.find((p) => p.group === "codex")!.data[0]!,
+      name: "claude",
+      path: "/usr/bin/claude",
+    },
+  ];
+  vi.spyOn(preflight, "get").mockResolvedValue(inventory);
   await prepare(guard, hostId);
   vi.spyOn(shell, "launchPlace").mockReturnValue({
     host: "web",
@@ -84,6 +110,9 @@ const codex = (view: Awaited<ReturnType<typeof launcherOn>>["view"]) =>
 
 it("offers Install helper beside agents the missing helper makes unavailable, and opens it", async () => {
   const { shell, hostId, view } = await launcherOn();
+  await expect
+    .element(view.getByRole("menuitem", { name: "Claude Code", exact: true }))
+    .toHaveAttribute("data-reason", expect.stringContaining("not installed"));
   await expect
     .element(codex(view))
     .toHaveAttribute("data-reason", expect.stringContaining("not installed"));
@@ -120,13 +149,19 @@ it("gives agents the reason only on a Windows host and a noexec home", async () 
   expect(noExec.view.getByRole("menuitem", { name: /helper/ }).elements()).toHaveLength(0);
 });
 
-it("lets agents start on an installed helper and on a host that is not guarded", async () => {
+it("shows Claude’s hook limitation after helper installation and permits an unguarded launch", async () => {
   const installed = await launcherOn(install);
+  const guardedClaude = installed.view.getByRole("menuitem", { name: "Claude Code", exact: true });
+  await expect.element(guardedClaude).toHaveAttribute("data-reason", claudeReason);
+  await expect.element(guardedClaude).toHaveAttribute("aria-disabled", "true");
   await expect.element(codex(installed.view)).toBeInTheDocument();
   await expect.element(codex(installed.view)).not.toHaveAttribute("data-reason");
   expect(installed.view.getByRole("menuitem", { name: /helper/ }).elements()).toHaveLength(0);
   await installed.view.unmount();
   const plain = await launcherOn(() => {}, []);
+  await expect
+    .element(plain.view.getByRole("menuitem", { name: "Claude Code", exact: true }))
+    .not.toHaveAttribute("data-reason");
   await expect.element(codex(plain.view)).toBeInTheDocument();
   await expect.element(codex(plain.view)).not.toHaveAttribute("data-reason");
   expect(plain.view.getByRole("menuitem", { name: /helper/ }).elements()).toHaveLength(0);

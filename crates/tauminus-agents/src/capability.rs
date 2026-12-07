@@ -88,24 +88,21 @@ pub fn capabilities(cli: AgentCli, family: Option<OsFamily>) -> Capabilities {
     }
 }
 
-/// Claude Code takes its hooks through `--settings` on a POSIX host only:
-/// on a Windows host they are not measured, so a launch there plans none.
+/// Status hooks on POSIX are independent of the enforced shell checks required
+/// for guarded hosts (ADR 0045).
 fn claude_code(family: Option<OsFamily>) -> Capabilities {
-    let (status, status_note, pre_tool_hook) = match family {
+    let (status, status_note) = match family {
         Some(OsFamily::Posix) => (
             Source::Hook,
             "hooks report only once the status hook is installed on the host; until then, OSC 7501 and screen rules",
-            Support::Available,
         ),
         Some(OsFamily::Windows) => (
             Source::Osc7501,
             "hooks on a Windows host are not measured yet, so OSC 7501 and screen rules report",
-            Support::Unavailable("not measured on a Windows host yet"),
         ),
         None => (
             Source::Hook,
             "hooks report on a POSIX host only, once the status hook is installed there; otherwise OSC 7501 and screen rules",
-            Support::Limited("POSIX hosts only; not measured on a Windows host yet"),
         ),
     };
     Capabilities {
@@ -115,7 +112,11 @@ fn claude_code(family: Option<OsFamily>) -> Capabilities {
         status_note: Some(status_note),
         structured: Support::Available,
         resume: Support::Available,
-        pre_tool_hook,
+        pre_tool_hook: Support::Unavailable(if family == Some(OsFamily::Windows) {
+            "The guard helper has no Windows build."
+        } else {
+            tauminus_app::guard_broker::launch::CLAUDE_GUARD_UNAVAILABLE
+        }),
     }
 }
 

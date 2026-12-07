@@ -981,16 +981,17 @@ fn manage_agents<R: tauri::Runtime>(
         agents::now,
     ));
     // The broker of a host stops with the last session that used it.
-    if let Some(launch) = launch {
-        tauri::async_runtime::spawn(launch.follow(agent_sessions.subscribe()));
+    if let Some(launch) = &launch {
+        tauri::async_runtime::spawn(Arc::clone(launch).follow(agent_sessions.subscribe()));
     }
+    // Foreground launches must report the same helper or Claude Code refusal.
+    app.manage(launch);
     app.manage(agents::AgentsState::new(agent_sessions, screens, sources));
 }
 
 /// What a launch on a guarded host asks of the guard broker. `None` for a build
 /// without the guard (the state database did not open) or without saved links.
-/// The launch plan carries no hook yet (`M6-06`), so the guard admits nothing
-/// and a guarded host stays refused, with the broker's reason.
+/// Each CLI's admission is decided only after the broker reports readiness.
 fn launch_guard<R: tauri::Runtime>(
     app: &tauri::App<R>,
 ) -> Option<Arc<tauminus_app::guard_broker::LaunchGuard>> {

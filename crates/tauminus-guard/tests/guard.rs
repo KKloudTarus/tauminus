@@ -29,6 +29,10 @@ use std::time::{Duration, Instant};
 use nix::fcntl::{Flock, FlockArg};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tauminus_agents::launch::{LaunchPlan, LaunchRequest, plan_guarded_claude};
+use tauminus_app::ports::FoundAgent;
+use tauminus_domain::OsFamily;
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const STEM: &str = "0011223344556677-8899aabbccddeeff";
@@ -196,17 +200,21 @@ impl Broker {
     }
 
     fn expect_within(&self, kind: &str, within: Duration) -> Value {
+        self.expect_one_of(&[kind], within)
+    }
+
+    fn expect_one_of(&self, kinds: &[&str], within: Duration) -> Value {
         let deadline = Instant::now() + within;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let value = self
                 .frames
                 .recv_timeout(left)
-                .unwrap_or_else(|_| panic!("no {kind} frame"));
-            if value["type"] == "heartbeat" && kind != "heartbeat" {
+                .unwrap_or_else(|_| panic!("no {kinds:?} frame"));
+            if value["type"] == "heartbeat" && !kinds.contains(&"heartbeat") {
                 continue;
             }
-            assert_eq!(value["type"], kind, "{value}");
+            assert!(kinds.contains(&value["type"].as_str().unwrap()), "{value}");
             return value;
         }
     }
@@ -279,6 +287,217 @@ fn check(socket: &Path, spool: &Path, agent: usize, command: &str) -> Child {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Starts the exec-form hook selected by the event and tool, using the launch
+/// environment that Claude would inherit. The tool payload goes only to stdin.
+fn run_planned_hook(plan: &LaunchPlan, settings: &Value, input: &Value) -> Child {
+    let event = input["hook_event_name"].as_str().unwrap();
+    let groups = settings["hooks"][event].as_array().unwrap();
+    let mut hooks = groups
+        .iter()
+        .filter(|group| {
+            group["matcher"].as_str().is_none_or(|matcher| {
+                matcher
+                    .split('|')
+                    .any(|tool| Some(tool) == input["tool_name"].as_str())
+            })
+        })
+        .flat_map(|group| group["hooks"].as_array().unwrap())
+        .filter(|hook| hook["command"] == HELPER);
+    let hook = hooks.next().expect("no guard hook for this event and tool");
+    assert!(hooks.next().is_none(), "duplicate guard hook for {input}");
+    assert_eq!(hook["type"], "command");
+    assert_eq!(hook["onFailure"], "block");
+    assert_eq!(hook["timeout"], 330);
+    let mut child = Command::new(hook["command"].as_str().unwrap())
+        .args(
+            hook["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
+        )
+        .env_clear()
+        .envs(plan.env.iter().map(|(key, value)| (*key, value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), input).unwrap();
+    child
+}
+
+fn guarded_claude_plan(broker: &Broker) -> LaunchPlan {
+    let request = LaunchRequest {
+        cli: AgentCli::ClaudeCode,
+        args: vec![],
+        agent: LaunchToken::parse(&key(1)).unwrap(),
+        session: None,
+        hook: None,
+        family: OsFamily::Posix,
+        executable: None,
+        conversation: None,
+    };
+    plan_guarded_claude(
+        &FoundAgent {
+            executable: "/bin/claude".into(),
+            version: Some("2.1.332".into()),
+        },
+        &request,
+        HELPER,
+        broker.socket.to_str().unwrap(),
+        broker.spool.to_str().unwrap(),
+    )
+    .unwrap()
+}
+
+fn hook_settings(plan: &LaunchPlan) -> Value {
+    let settings_arg = plan
+        .argv
+        .windows(2)
+        .find(|pair| pair[0] == "--settings")
+        .unwrap();
+    serde_json::from_str(&settings_arg[1]).unwrap()
+}
+
+#[test]
+fn generated_claude_hooks_apply_the_brokers_verdict() {
+    let broker = Broker::start(1);
+    let agent = key(1);
+    let plan = guarded_claude_plan(&broker);
+    let settings = hook_settings(&plan);
+    let within = Duration::from_secs(10);
+    let run = |input: &Value| run_planned_hook(&plan, &settings, input);
+    let probe =
+        run(&json!({"hook_event_name": "SessionStart", "source": "startup", "cwd": "/srv"}));
+    let output = output_within(probe, within);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(broker.expect("probe")["agent"], agent);
+
+    // A host rule holds this read-only command for a desktop answer.
+    broker.send(&json!({
+        "type": "policy", "revision": 2, "active": true, "allow": [], "deny": [CLEAN]
+    }));
+    broker.expect("applied");
+    for (event, tool) in [
+        ("PreToolUse", "Bash"),
+        ("PreToolUse", "PowerShell"),
+        ("PreToolUse", "Monitor"),
+        ("PreSkillShellCommand", "Bash"),
+        ("PreSkillShellCommand", "PowerShell"),
+    ] {
+        let mut input = json!({
+            "hook_event_name": event, "tool_name": tool, "cwd": "/srv",
+            "tool_input": {"command": CLEAN}
+        });
+        if event == "PreSkillShellCommand" {
+            input["command_name"] = json!("show-status");
+            input["command_source"] = json!("projectSettings");
+            input["invoked_by"] = json!("user");
+        }
+        for decision in ["deny", "allow"] {
+            let mut child = run(&input);
+            let held = broker.expect("held");
+            assert_eq!(held["agent"], agent);
+            assert_eq!(held["cwd"], "/srv");
+            assert_eq!(held["command"], CLEAN);
+            assert_eq!(held["findings"][0]["rule"], "denied");
+            assert!(child.try_wait().unwrap().is_none());
+            broker.send(&json!({
+                "type": "answer", "id": held["id"], "revision": 2, "decision": decision
+            }));
+            let output = output_within(child, within);
+            assert!(output.stdout.is_empty());
+            if decision == "deny" {
+                assert_eq!(output.status.code(), Some(2), "{event}/{tool}");
+                assert!(stderr(&output).starts_with("denied-by-user: "));
+                assert_eq!(broker.expect("cancelled")["id"], held["id"]);
+            } else {
+                assert!(output.status.success(), "{}", stderr(&output));
+                assert!(output.stderr.is_empty());
+            }
+            let call = broker.expect("call");
+            assert_eq!(call["id"], held["id"]);
+            assert_eq!(
+                call["outcome"],
+                if decision == "deny" {
+                    "denied"
+                } else {
+                    "allowed"
+                }
+            );
+        }
+    }
+    let monitor = run(&json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Monitor", "cwd": "/srv",
+        "tool_input": {"url": "wss://example.invalid/events"}
+    }));
+    let output = output_within(monitor, within);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).starts_with("bad-input: "));
+    let (output, _dir) = broker.finish();
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn generated_bash_hook_denies_the_entire_corpus_without_approval() {
+    let broker = Broker::start(1);
+    broker.beat();
+    let plan = guarded_claude_plan(&broker);
+    let settings = hook_settings(&plan);
+    let corpus = include_str!("../../tauminus-domain/tests/guard/dangerous.txt");
+    let mut count = 0;
+    for entry in corpus
+        .lines()
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    {
+        let (rule, escaped) = entry.split_once('\t').expect("rule<TAB>command");
+        let command = escaped.replace("<NL>", "\n");
+        // The command is inert JSON on the check's stdin. Only the actual
+        // helper from the generated argv is ever spawned by this fixture.
+        let input = json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "cwd": "/srv", "tool_input": {"command": command}
+        });
+        let mut child = run_planned_hook(&plan, &settings, &input);
+        let response = broker.expect_one_of(&["held", "call"], Duration::from_secs(10));
+        assert_eq!(response["command"], command);
+        assert!(
+            response["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rule"] == rule),
+            "corpus entry {} should be flagged by {rule}",
+            count + 1
+        );
+        let call = if response["type"] == "held" {
+            assert!(child.try_wait().unwrap().is_none());
+            broker.send(&json!({
+                "type": "answer", "id": response["id"], "revision": 1, "decision": "deny"
+            }));
+            assert_eq!(broker.expect("cancelled")["id"], response["id"]);
+            let call = broker.expect("call");
+            assert_eq!(call["id"], response["id"]);
+            assert_eq!(call["reason"], "denied-by-user");
+            call
+        } else {
+            // Some input is incomplete. The broker refuses it before a user
+            // could be asked to approve it.
+            assert_eq!(response["reason"], "incomplete");
+            response
+        };
+        let output = output_within(child, Duration::from_secs(10));
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr(&output).starts_with(call["reason"].as_str().unwrap()));
+        assert_eq!(call["outcome"], "denied");
+        count += 1;
+    }
+    assert!(count >= 389, "checked {count} dangerous corpus entries");
+    let (output, _dir) = broker.finish();
+    assert!(output.status.success(), "{}", stderr(&output));
 }
 
 #[test]

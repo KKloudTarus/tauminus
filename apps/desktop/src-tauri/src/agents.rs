@@ -1119,10 +1119,8 @@ impl HostGuards for HostBook {
 /// [`AgentRuntime::start`]; a cancel stops a turn the user already runs and
 /// passes.
 ///
-/// [`LaunchGuard`] admits nothing until the launch plan carries the pre-tool
-/// hook (M6-06 for Claude Code, M6-07 for Codex and the others): then the plan
-/// decides per agent, and a custom command stays refused on a guarded host.
-/// Remove this wrapper's refusal for a missing broker when that lands.
+/// A live broker still refuses Claude Code under ADR 0045, and the other CLIs
+/// until their launch can enforce the guard.
 pub(crate) struct GuardedHostGate {
     inner: Arc<dyn AgentRuntime>,
     guards: Arc<dyn HostGuards>,
@@ -1165,7 +1163,7 @@ impl AgentRuntime for GuardedHostGate {
                 Ok(true) => match &self.launch {
                     Some(launch) => {
                         launch
-                            .start_guarded(id, start.cli.name(), self.inner.start(start))
+                            .start_guarded(id, start.cli, || self.inner.start(start))
                             .await
                     }
                     None => Err(guarded_start()),

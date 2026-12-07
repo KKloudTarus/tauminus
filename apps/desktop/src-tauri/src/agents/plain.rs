@@ -8,7 +8,10 @@ use serde::Serialize;
 use specta::Type;
 use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
+use tauminus_app::guard_broker::LaunchGuard;
+use tauminus_app::ports::AgentRuntimeError;
 use tauminus_app::{LocalShells, PlainStaging, SessionManager};
+use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -134,6 +137,7 @@ pub(crate) async fn agent_open_plain(
     preflight: State<'_, crate::preflight::PreflightState>,
     hosts: State<'_, crate::hosts::Hosts>,
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
+    launch_guard: State<'_, Option<Arc<LaunchGuard>>>,
     request: AgentStartView,
     size: GridSize,
     on_output: Channel<OutputChunk>,
@@ -142,12 +146,24 @@ pub(crate) async fn agent_open_plain(
     let request: StartRequest = request.try_into()?;
     let size = TerminalSize::try_from(size)?;
     let host = request.host.clone();
+    let link = super::launch_link(&hosts, &links, &host).await?;
     if let HostRef::Saved(id) = &host
-        && hosts.book()?.guarded(id).await.unwrap_or(true)
+        && hosts
+            .book()?
+            .guarded(id)
+            .await
+            .map_err(|_| AgentError::Runtime(guarded_start()))?
     {
+        if request.cli == AgentCli::ClaudeCode
+            && let Some(guard) = launch_guard.inner()
+        {
+            guard
+                .admit(id, request.cli)
+                .await
+                .map_err(|why| AgentError::Runtime(AgentRuntimeError::Unavailable(why)))?;
+        }
         return Err(AgentError::Runtime(guarded_start()).into());
     }
-    let link = super::launch_link(&hosts, &links, &host).await?;
     let (preflight_book, folders) = preflight
         .0
         .as_ref()

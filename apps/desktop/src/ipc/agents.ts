@@ -28,6 +28,7 @@ export type {
   AgentRowView,
   AgentStartView,
 };
+export type { SupportView } from "./bindings.ts";
 
 /**
  * The agent CLIs Tauminus knows and what it can use of each (spec 9.1-R5),

@@ -8,7 +8,7 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
-import type { AgentKeyView } from "@/ipc/agents.ts";
+import type { AgentKeyView, SupportView } from "@/ipc/agents.ts";
 import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
 import { HOME_PROJECT } from "./workspace.ts";
 import { tauriLinks } from "@/ipc/links.ts";
@@ -118,7 +118,7 @@ export function agentRows(
   expanded: boolean,
   toggle: () => void,
   setup: (url: string) => void,
-  unavailable?: string,
+  unavailable?: (group: string) => string | undefined,
   launch?: (group: string) => void,
 ): MenuItem[] {
   const installed: MenuItem[] = [];
@@ -131,15 +131,16 @@ export function agentRows(
         { label: "Setup " + label, run: () => setup(url) },
       );
     } else {
+      const reason = unavailable?.(group);
       installed.push({
         label,
         icon: <AgentMark />,
         ...(probe?.data[0] ? { hint: probe.data[0].path } : {}),
-        ...(launch && !unavailable && probe?.status === "found" && probe.data.length
+        ...(launch && !reason && probe?.status === "found" && probe.data.length
           ? { run: () => launch(group) }
           : {
               reason:
-                unavailable ??
+                reason ??
                 (probe?.data.length ? "Agent launch is unavailable" : (probe?.reason ?? NO_AGENTS)),
             }),
       });
@@ -217,19 +218,28 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
   const guarded =
     hostId !== null &&
     shell.hosts.getSnapshot().view.hosts.some((host) => host.id === hostId && host.guarded);
-  const [helper, setHelper] = useState<{ host: string; helper: HelperState }>();
+  const [helper, setHelper] = useState<{
+    host: string;
+    helper: HelperState;
+    claudeGuard?: SupportView;
+  }>();
   useEffect(() => {
     if (!guarded || hostId === null) return undefined;
     let active = true;
     void shell
       .guard()
       .then((guard) => guard.helperStatus(hostId))
-      .then(
-        (status) => {
-          if (active) setHelper({ host: hostId, helper: status.helper });
-        },
-        () => {},
-      );
+      .then(async ({ helper: status }) => {
+        if (!active) return;
+        setHelper({ host: hostId, helper: status });
+        if (status.state !== "installed") return;
+        // The helper is built for POSIX hosts. Its installation alone cannot
+        // establish that the installed CLI can enforce its hook.
+        const rows = await (await shell.agents()).capabilities("posix");
+        const hook = rows.find((row) => row.id === "claude-code")?.preToolHook;
+        if (active && hook) setHelper({ host: hostId, helper: status, claudeGuard: hook });
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -372,6 +382,11 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
   };
   // Why no agent row runs: the place, or the host's guard helper.
   const blocked = place.unavailable ?? guard.reason;
+  const claudeGuard = helper?.host === hostId ? helper.claudeGuard : undefined;
+  const claudeReason =
+    guarded && claudeGuard?.state !== "available"
+      ? (claudeGuard?.reason ?? "Claude Code’s guard support has not been verified for this host.")
+      : undefined;
   return (
     <Menu
       {...(menuId === undefined ? {} : { id: menuId })}
@@ -399,7 +414,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
                 (url) => {
                   void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
                 },
-                blocked,
+                (group) => blocked ?? (group === "claude" ? claudeReason : undefined),
                 (group) => void launch(group),
               )
             : [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),

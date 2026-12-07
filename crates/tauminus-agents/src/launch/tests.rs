@@ -13,6 +13,8 @@ use tauminus_domain::agent_status::{
 use super::*;
 use crate::capability::{Support, matrix};
 
+mod guarded_claude;
+
 const AGENT: &str = "0123456789abcdef0123456789abcdef";
 const SESSION: &str = "fedcba9876543210fedcba9876543210";
 
@@ -356,18 +358,21 @@ fn the_matrix_marks_what_each_agent_lacks_with_a_reason() {
 fn the_matrix_follows_the_host_os_for_claude_code_hooks() {
     let posix = capabilities(AgentCli::ClaudeCode, Some(OsFamily::Posix));
     assert_eq!(posix.status, Source::Hook);
-    assert_eq!(posix.pre_tool_hook, Support::Available);
+    let Support::Unavailable(why) = posix.pre_tool_hook else {
+        panic!("Claude Code must stay unavailable on guarded hosts");
+    };
+    assert!(why.contains("managed settings"));
     // A Windows host gets no hook in its plan, so the matrix shows none.
     let windows = capabilities(AgentCli::ClaudeCode, Some(OsFamily::Windows));
     assert_eq!(windows.status, Source::Osc7501);
-    assert!(matches!(windows.pre_tool_hook, Support::Unavailable(_)));
+    assert!(matches!(windows.pre_tool_hook, Support::Unavailable(why) if why.contains("Windows")));
     let mut request = request(AgentCli::ClaudeCode, &[]);
     request.family = OsFamily::Windows;
     request.hook = Some(HookCommand::new("/usr/bin/hook", &[]).unwrap());
     assert_eq!(plan("claude.exe", &request).unwrap().status, windows.status);
-    // Before the host's OS is known, the hook is limited to POSIX hosts.
+    // Knowing the OS can explain an additional limitation, but cannot enable the guard.
     let unknown = capabilities(AgentCli::ClaudeCode, None);
-    assert!(matches!(unknown.pre_tool_hook, Support::Limited(_)));
+    assert_eq!(unknown.pre_tool_hook, posix.pre_tool_hook);
     assert!(unknown.status_note.unwrap().contains("POSIX"));
     // The other agents do not depend on the host's OS.
     for cli in AgentCli::ALL
