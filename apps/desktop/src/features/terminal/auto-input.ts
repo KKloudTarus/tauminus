@@ -64,9 +64,8 @@ export class AutomaticInput {
   #reports: SendReport[] = [];
   #listeners = new Set<() => void>();
   #pending = new Map<number, () => Promise<boolean>>();
-  #tails = new Map<number, Promise<boolean>>();
+  #queues = new Map<number, { tail?: Promise<boolean>; depth: number }>();
   #epochs = new WeakMap<Target, number>();
-  #depth = new Map<number, number>();
 
   getSnapshot = () => this.#reports;
   subscribe = (notify: () => void) => {
@@ -157,7 +156,7 @@ export class AutomaticInput {
     // dropped by the epoch above, and the native write decides at once
     // whether the pane's writer can take it, refusing it as busy otherwise.
     const session = controller.sessionId;
-    if (session !== undefined) this.#tails.delete(session);
+    if (session !== undefined) this.#queues.delete(session);
     return this.send(controller, action, deliver, valid, false, false, true, undefined, guards);
   }
 
@@ -191,9 +190,7 @@ export class AutomaticInput {
           : valid()
             ? undefined
             : "Session unavailable";
-    const blocked = invalid();
-    if (this.#disposed || session === undefined || blocked)
-      return Promise.resolve(skip(blocked ?? "Session unavailable"));
+    if (session === undefined) return Promise.resolve(skip("Session unavailable"));
     const run = async (confirmed: AgentInputConfirmationView | null): Promise<boolean> => {
       // Reserve this position at acceptance. Later peer input stays behind the
       // suffix, and a refusal on its source cancels this copy.
@@ -271,22 +268,23 @@ export class AutomaticInput {
       });
     };
     const enqueue = (key: AgentInputConfirmationView | null): Promise<boolean> => {
-      const tail = this.#tails.get(session);
-      const depth = this.#depth.get(session) ?? 0;
-      if (!priority && depth >= 64) return Promise.resolve(skip("Input busy"));
-      this.#depth.set(session, depth + 1);
+      const blocked = invalid();
+      if (this.#disposed || blocked) return Promise.resolve(skip(blocked ?? "Session unavailable"));
+      const queue = this.#queues.get(session) ?? { depth: 0 };
+      if (!priority && queue.depth >= 64) return Promise.resolve(skip("Input busy"));
+      this.#queues.set(session, queue);
+      queue.depth++;
+      const tail = queue.tail;
       const next = tail
         ? tail.then(
             () => run(key),
             () => run(key),
           )
         : run(key);
-      this.#tails.set(session, next);
+      queue.tail = next;
       const release = () => {
-        const remaining = (this.#depth.get(session) ?? 1) - 1;
-        if (remaining) this.#depth.set(session, remaining);
-        else this.#depth.delete(session);
-        if (this.#tails.get(session) === next) this.#tails.delete(session);
+        queue.depth--;
+        if (queue.depth === 0 && this.#queues.get(session) === queue) this.#queues.delete(session);
       };
       void next.then(release, release);
       return next;

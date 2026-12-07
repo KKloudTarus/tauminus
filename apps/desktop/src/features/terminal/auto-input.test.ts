@@ -123,6 +123,66 @@ describe("Automatic input", () => {
     expect(checks).toBe(1);
   });
 
+  it("accepts new keys after an interrupt discards a full queue of earlier keys", async () => {
+    const pending = deferred<InputDecision<AgentInputConfirmationView>>();
+    let checks = 0;
+    const store = new AutomaticInput(() => (++checks === 1 ? pending.promise : allowed));
+    const pane = target();
+    const delivered: string[] = [];
+    const earlier = Array.from({ length: 64 }, () =>
+      store.send(pane, "Broadcast keys", () => delivered.push("old")),
+    );
+    try {
+      expect(await store.interrupt(pane, "Interrupt", () => delivered.push("interrupt"))).toBe(
+        true,
+      );
+      expect(await store.send(pane, "Broadcast keys", () => delivered.push("new"))).toBe(true);
+    } finally {
+      pending.resolve(allowed);
+      await Promise.all(earlier);
+    }
+    expect(delivered).toEqual(["interrupt", "new"]);
+  });
+
+  it("keeps the replacement queue bounded while discarded keys finish", async () => {
+    const first = deferred<InputDecision<AgentInputConfirmationView>>();
+    const second = deferred<InputDecision<AgentInputConfirmationView>>();
+    const probes = [first.promise, second.promise];
+    const store = new AutomaticInput(() => probes.shift() ?? allowed);
+    const pane = target();
+    const send = vi.fn<() => void>();
+    const oldKey = store.send(pane, "Broadcast keys", send);
+    await store.interrupt(pane, "Interrupt", () => {});
+    const newKeys = Array.from({ length: 64 }, () => store.send(pane, "Broadcast keys", send));
+    first.resolve(allowed);
+    expect(await oldKey).toBe(false);
+    const overflow = store.send(pane, "Broadcast keys", send);
+    second.resolve(allowed);
+    expect(await overflow).toBe(false);
+    expect(await Promise.all(newKeys)).toEqual(Array<boolean>(64).fill(true));
+    expect(send).toHaveBeenCalledTimes(64);
+    expect(await store.send(pane, "Broadcast keys", send)).toBe(true);
+  });
+
+  it("does not reserve a replacement queue slot for a confirmation invalidated by Ctrl+C", async () => {
+    const pending = deferred<InputDecision<AgentInputConfirmationView>>();
+    let checks = 0;
+    const store = new AutomaticInput(() => [needsInput, pending.promise][checks++] ?? allowed);
+    const pane = target();
+    const send = vi.fn<() => void>();
+    await store.send(pane, "Run snippet", send, undefined, true);
+    const report = store.getSnapshot()[0]!;
+    await store.interrupt(pane, "Interrupt", () => {});
+    const keys = Array.from({ length: 63 }, () => store.send(pane, "Broadcast keys", send));
+    const stale = store.confirm(report.id);
+    const lastKey = store.send(pane, "Broadcast keys", send);
+    pending.resolve(allowed);
+    expect(await stale).toBe(false);
+    expect(await lastKey).toBe(true);
+    expect(await Promise.all(keys)).toEqual(Array<boolean>(63).fill(true));
+    expect(send).toHaveBeenCalledTimes(64);
+  });
+
   it("skips an interrupt a busy writer cannot take and never sends it later", async () => {
     const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async () => busy);
     const store = new AutomaticInput(async () => allowed);
