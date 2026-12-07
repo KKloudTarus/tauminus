@@ -110,7 +110,8 @@ test("M3 demo adds a host and keeps its selected terminal through a 30-second ou
   await openStatus();
   await expect(value("Connection")).toContainText("Reconnecting, attempt 1, next try");
   await expect(value("Runtime")).toHaveText("Unverifiable, last seen running tmux");
-  await expect(value("Freshness")).toHaveText(/^Cached at \d{2}:\d{2}$/u);
+  // Host tools includes the date when the last observation was on the previous day.
+  await expect(value("Freshness")).toHaveText(/^Cached at (?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$/u);
   await page.keyboard.press("Escape");
   await expect(tools).toHaveCount(0);
   await ui.terminalInput.focus();
@@ -144,5 +145,7 @@ test("M3 demo adds a host and keeps its selected terminal through a 30-second ou
   await openStatus();
   await expect(value("Connection")).toHaveText("Connected");
   await expect(value("Runtime")).toHaveText("Running tmux");
-  await expect(value("Freshness")).toHaveText(/^Live, read at \d{2}:\d{2}/u);
+  await expect(value("Freshness")).toHaveText(
+    /^Live, read at (?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$/u,
+  );
 });
