@@ -7,7 +7,6 @@ import {
   useCallback,
   useEffect,
   useId,
-  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -20,13 +19,16 @@ import type {
   TriggersClient,
 } from "@/ipc/index.ts";
 
+import { HighlightFields } from "@/features/hosts/HostEditForm.tsx";
+import { inheritedHighlightSets } from "@/features/hosts/host-edit.ts";
+import { type HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
 import type { TriggersStore } from "./triggers-store.ts";
 
 const BUTTON = "btn btn-ghost btn-xs";
 const FIELD = "field";
 
 /** The terminal palette's colours, by the index rules store. */
-export const PALETTE_NAMES = [
+const PALETTE_NAMES = [
   "Black",
   "Red",
   "Green",
@@ -48,12 +50,36 @@ export const PALETTE_NAMES = [
 type Editing = { kind: "new" } | { kind: "edit"; set: TriggerSetView };
 
 /** Highlight sets: add, edit, delete, and choose those every session gets. */
-export function TriggersDialog({ store, onClose }: { store: TriggersStore; onClose: () => void }) {
-  const titleId = useId();
+export function HighlightSettings({
+  store,
+  hosts,
+  hostId,
+}: {
+  store: TriggersStore;
+  hosts: HostsStore;
+  hostId: string | undefined;
+}) {
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const dialog = useRef<HTMLDialogElement>(null);
+  const { view } = useSyncExternalStore(hosts.subscribe, hosts.getSnapshot);
+  const host = view.hosts.find((h) => h.id === hostId);
   const [editing, setEditing] = useState<Editing | undefined>();
-  useEffect(() => dialog.current?.focus(), []);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!store.getSnapshot().loaded) void store.load();
+  }, [store]);
+  const assign = async (ids: readonly string[]) => {
+    if (!host || saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      await hosts.setHighlightSets(host.id, host.settings.triggers ?? [], ids);
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setSaving(false);
+    }
+  };
   const edit = useCallback(
     (id: string) => {
       const set = store.getSnapshot().sets.find((s) => s.id === id);
@@ -68,72 +94,64 @@ export function TriggersDialog({ store, onClose }: { store: TriggersStore; onClo
   );
 
   return (
-    <div className="overlay">
-      <dialog
-        ref={dialog}
-        open
-        aria-labelledby={titleId}
-        tabIndex={-1}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            if (editing) setEditing(undefined);
-            else onClose();
-          }
-        }}
-        className="panel static m-0 max-h-[80vh] w-[min(760px,94vw)] overflow-y-auto p-4 outline-none"
-      >
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <h2 id={titleId} className="text-base font-medium">
-            Highlight sets
-          </h2>
-          <div className="flex gap-1">
+    <section aria-label="Highlights and triggers" className="tm-set-rows">
+      <h3>Highlights and triggers</h3>
+      {hostId === undefined ? (
+        <>
+          <div>
             <button type="button" className={BUTTON} onClick={() => setEditing({ kind: "new" })}>
               New set
             </button>
-            <button type="button" className={BUTTON} onClick={onClose}>
-              Close
-            </button>
           </div>
-        </div>
-        {state.error && (
-          <p role="alert" className="mb-2 text-error">
-            {state.error}
-          </p>
-        )}
-        {editing && (
-          <SetEditor
-            key={editing.kind === "edit" ? editing.set.id : "new"}
-            set={editing.kind === "edit" ? editing.set : undefined}
-            client={store.client}
-            onSave={async (input) => {
-              if (await store.save(input)) setEditing(undefined);
-            }}
-            onCancel={() => setEditing(undefined)}
-          />
-        )}
-        {state.loaded && state.sets.length === 0 && !editing && (
-          <p className="opacity-70">
-            No highlight sets yet. A set colours what its patterns match in a terminal; attach it to
-            hosts and groups in their settings, or apply it to every session here.
-          </p>
-        )}
-        <ul aria-label="Highlight sets" className="flex flex-col gap-1">
-          {state.sets.map((set) => (
-            <SetRow
-              key={set.id}
-              id={set.id}
-              name={set.name}
-              rules={set.rules.length}
-              isDefault={set.rank !== null && set.rank !== undefined}
-              onEdit={edit}
-              onDelete={remove}
-              onDefault={setDefault}
+          {editing && (
+            <SetEditor
+              key={editing.kind === "edit" ? editing.set.id : "new"}
+              set={editing.kind === "edit" ? editing.set : undefined}
+              client={store.client}
+              onSave={async (input) => {
+                if (await store.save(input)) setEditing(undefined);
+              }}
+              onCancel={() => setEditing(undefined)}
             />
-          ))}
-        </ul>
-      </dialog>
-    </div>
+          )}
+          {state.loaded && state.sets.length === 0 && !editing && (
+            <p className="opacity-70">
+              No highlight sets yet. A set colours what its patterns match in a terminal; attach it
+              to hosts and groups in their settings, or apply it to every session here.
+            </p>
+          )}
+          <ul aria-label="Highlight sets" className="flex flex-col gap-1">
+            {state.sets.map((set) => (
+              <SetRow
+                key={set.id}
+                id={set.id}
+                name={set.name}
+                rules={set.rules.length}
+                isDefault={set.rank !== null && set.rank !== undefined}
+                onEdit={edit}
+                onDelete={remove}
+                onDefault={setDefault}
+              />
+            ))}
+          </ul>
+        </>
+      ) : host && state.loaded ? (
+        <fieldset disabled={saving}>
+          <legend>Sets for {host.label}</legend>
+          <HighlightFields
+            value={host.settings.triggers ?? []}
+            sets={state.sets}
+            inherited={inheritedHighlightSets(
+              view.groups,
+              host.group ?? "",
+              host.settings.triggers ?? [],
+            )}
+            onChange={(ids) => void assign(ids)}
+          />
+        </fieldset>
+      ) : null}
+      {(error || state.error) && <p role="alert">{error || state.error}</p>}
+    </section>
   );
 }
 
@@ -336,6 +354,7 @@ function RuleEditor({
       clearTimeout(timer);
     };
   }, [client, rule.pattern]);
+  const problemId = useId();
   const label = `Rule ${index + 1}`;
   const { action } = rule;
   const style = (change: Partial<StyleSpec>) => {
@@ -351,6 +370,8 @@ function RuleEditor({
       <div className="flex items-center gap-2">
         <input
           aria-label={`${label} pattern`}
+          aria-invalid={problem ? true : undefined}
+          aria-describedby={problem ? problemId : undefined}
           value={rule.pattern}
           onChange={(e) => onChange({ ...rule, pattern: e.target.value })}
           className={`${FIELD} flex-1 font-mono`}
@@ -369,7 +390,7 @@ function RuleEditor({
         </button>
       </div>
       {problem && (
-        <p role="alert" className="text-xs text-error">
+        <p id={problemId} role="alert" className="text-xs text-error">
           {problem}
         </p>
       )}
@@ -379,7 +400,12 @@ function RuleEditor({
           value={action.kind}
           onChange={(e) => {
             const kind = ACTIONS.find((a) => a.kind === e.target.value)?.kind;
-            if (kind) onChange({ ...rule, action: actionOf(kind, action) });
+            if (kind)
+              onChange({
+                ...rule,
+                enabled: kind === "send" ? false : rule.enabled,
+                action: actionOf(kind, action),
+              });
           }}
           className="field w-auto min-h-7 py-0.5 text-xs"
         >
@@ -440,6 +466,7 @@ function RuleEditor({
         <label className="flex items-center gap-1">
           <input
             type="checkbox"
+            aria-label={`Enable ${label}`}
             checked={rule.enabled}
             onChange={(e) => onChange({ ...rule, enabled: e.target.checked })}
           />

@@ -67,6 +67,8 @@ export interface FrameProps {
   /** The Inspector's content. Absent until the Inspector exists; its toggle then says why it is off. */
   inspector?: ReactNode;
   inspectorReason?: string;
+  /** A new request reveals the Inspector, including when it is a sheet. */
+  inspectorRequest?: number;
   /** The docked Inspector's width, saved per device. The window may show it narrower. */
   inspectorWidth?: number;
   /** The user moved the Inspector's edge, by drag or key. */
@@ -117,6 +119,7 @@ export function Frame({
   rail,
   inspector,
   inspectorReason,
+  inspectorRequest = 0,
   inspectorWidth = INSPECTOR_WIDTH,
   onInspectorWidthChange,
   onInspectorVisibilityChange,
@@ -178,6 +181,12 @@ export function Frame({
     onModeChange?.(mode);
   }, [mode, onModeChange]);
   const [inspectorSheet, setInspectorSheet] = useState(false);
+  const [lastRequest, setLastRequest] = useState(inspectorRequest);
+  if (inspectorRequest !== lastRequest) {
+    setLastRequest(inspectorRequest);
+    if (mode === "wide") setInspectorOpen(true);
+    else setInspectorSheet(true);
+  }
   // A sheet that no longer applies is closed, so growing the window never
   // leaves a scrim behind or brings the sheet back later.
   const navSheetOpen = navSheet && mode === "narrow" && !cover;

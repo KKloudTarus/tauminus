@@ -64,6 +64,9 @@ export function tabActions(
           },
         ]
       : []),
+    ...(tab.kind !== "diff" && tab.kind !== "preview"
+      ? [{ label: "Captured lines", run: showFirst(() => shell.openCaptures()) }]
+      : []),
     { label: "Session info", icon: <Info />, run: () => shell.showSessionInfo(tab.id) },
     { label: "Rename tab", icon: <Pencil />, hint: "F2", run: onRename },
     "sep",

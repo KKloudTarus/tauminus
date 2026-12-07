@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
+import { CapturesPanel } from "@/features/triggers/CapturesPanel.tsx";
 import { Inspector } from "@/features/inspector/Inspector.tsx";
 import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 
@@ -91,6 +92,8 @@ export function Root({
     sidebar,
     restorePath,
     inspectorWidth,
+    inspectorRequest,
+    capturesOpen,
     addingHost,
     navSheet,
     maximized,
@@ -292,6 +295,7 @@ export function Root({
         }
         sidebarLayout={sidebar}
         onSidebarLayoutChange={(next) => shell.setSidebar(next)}
+        inspectorRequest={inspectorRequest}
         inspectorWidth={inspectorWidth}
         onInspectorWidthChange={(width) => shell.setInspectorWidth(width)}
         treeHeld={addingHost}
@@ -302,7 +306,13 @@ export function Root({
         onSearch={() => shell.commands.run("palette.open")}
         onDismiss={() => shell.focusActivePane()}
         inspector={
-          inspector ? (
+          capturesOpen ? (
+            <CapturesPanel
+              store={shell.captures}
+              onCopy={(text) => shell.copyText(text)}
+              onClose={() => shell.closeCaptures()}
+            />
+          ) : inspector ? (
             <Inspector
               store={inspector}
               project={project}
