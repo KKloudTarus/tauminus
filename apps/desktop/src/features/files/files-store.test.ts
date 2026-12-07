@@ -631,3 +631,20 @@ describe("helpers", () => {
     ).toEqual(["z", "a", "b"]);
   });
 });
+
+it("does not restart polling when an enqueue finishes after the pane closes",async()=>{
+  vi.useFakeTimers();
+  try {
+    const client=fakeFiles();
+    const store=new FilesStore(client,"db",()=>{});
+    await store.open();
+    let finish!: (id:number)=>void;
+    vi.spyOn(client,"upload").mockImplementation(()=>new Promise(resolve=>{finish=resolve;}));
+    store.select("local","notes.txt");
+    const enqueue=store.upload();
+    store.close();
+    finish(3);
+    await enqueue;
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});

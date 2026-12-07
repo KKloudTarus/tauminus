@@ -192,3 +192,53 @@ fn the_revision_reaches_the_view_and_an_ack_names_one() {
     let ack: AckSpec = serde_json::from_str(r#"{"id":3,"revision":7}"#).unwrap();
     assert_eq!((ack.id, ack.revision), (3, 7));
 }
+
+#[tokio::test]
+async fn local_pane_rename_preserves_an_existing_destination() {
+    let dir = std::env::temp_dir().join(format!("tauminus-pane-rename-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let from = dir.join("from");
+    let to = dir.join("to");
+    std::fs::write(&from, b"source").unwrap();
+    std::fs::write(&to, b"destination").unwrap();
+    let change = || ChangeSpec::Rename {
+        from: from.to_str().unwrap().into(),
+        to: to.to_str().unwrap().into(),
+    };
+    assert!(local::local_change(change()).await.is_err());
+    assert_eq!(std::fs::read(&from).unwrap(), b"source");
+    assert_eq!(std::fs::read(&to).unwrap(), b"destination");
+    std::fs::remove_file(&to).unwrap();
+    local::local_change(change()).await.unwrap();
+    assert_eq!(std::fs::read(to).unwrap(), b"source");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_pane_owner_can_change_a_mode_zero_file_without_reading_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("tauminus-pane-chmod-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("private");
+    std::fs::write(&file, b"fixture").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+    let chmod = |path: &Path| ChangeSpec::Chmod {
+        path: path.to_str().unwrap().into(),
+        mode: 0o600,
+    };
+    local::local_change(chmod(&file)).await.unwrap();
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let _ = local::local_change(chmod(&link)).await;
+    assert_eq!(
+        std::fs::metadata(file).unwrap().permissions().mode() & 0o7777,
+        0o400
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

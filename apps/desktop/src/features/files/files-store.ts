@@ -401,6 +401,7 @@ export class FilesStore {
 
   /** Reads transfers once a second until none is queued or running. */
   #watch(): void {
+    if (this.#state.status === "closed") return;
     this.#watched += 1;
     if (this.#timer !== undefined) return;
     this.#timer = setInterval(() => void this.#readTransfers(), 1000);

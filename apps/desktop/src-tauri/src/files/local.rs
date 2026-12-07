@@ -16,21 +16,41 @@ use crate::ipc::{CommandError, ErrorCode};
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn local_change(change: ChangeSpec) -> Result<(), CommandError> {
+    if let ChangeSpec::Rename { from, to } = &change {
+        use tauminus_app::ports::ProjectFs as _;
+        let parent = Path::new(checked(from)?)
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or_else(|| invalid("Missing source folder"))?;
+        let fs = Arc::new(tauminus_pty::LocalProjectFs::new())
+            .bind_root(parent)
+            .await
+            .map_err(invalid)?;
+        return fs
+            .rename_no_replace(from, checked(to)?)
+            .await
+            .map_err(invalid);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let result = match change {
             ChangeSpec::Mkdir { path } => std::fs::create_dir(checked(&path)?),
             ChangeSpec::RemoveFile { path } => std::fs::remove_file(checked(&path)?),
             ChangeSpec::RemoveDir { path } => std::fs::remove_dir(checked(&path)?),
-            ChangeSpec::Rename { from, to } => std::fs::rename(checked(&from)?, checked(&to)?),
+            ChangeSpec::Rename { .. } => unreachable!("rename handled above"),
             ChangeSpec::Chmod { path, mode } => {
                 if mode > 0o7777 {
                     return Err(invalid("Invalid permissions"));
                 }
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let file = std::fs::File::open(checked(&path)?).map_err(invalid)?;
-                    file.set_permissions(std::fs::Permissions::from_mode(mode))
+                    use nix::sys::stat::{FchmodatFlags, Mode, fchmodat};
+                    fchmodat(
+                        None,
+                        Path::new(checked(&path)?),
+                        Mode::from_bits_truncate(mode.try_into().map_err(invalid)?),
+                        FchmodatFlags::NoFollowSymlink,
+                    )
+                    .map_err(std::io::Error::from)
                 }
                 #[cfg(not(unix))]
                 {
