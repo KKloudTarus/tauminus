@@ -244,3 +244,71 @@ async fn a_host_edited_between_the_two_saves_is_merged_again_and_held() {
         "{held:?}"
     );
 }
+
+#[tokio::test]
+async fn excluding_credentials_keeps_a_pending_identity_held_through_each_sync() {
+    use crate::settings::{MemorySettingsStore, SettingsBook, SharedSettings};
+    use crate::state::MemoryStateStore;
+    use crate::trust::TrustError;
+    use crate::vault::{
+        IdentityInput,
+        tests::{secret, vault},
+    };
+    use tauminus_domain::settings::{Registry, Scope, Value};
+    let (_, vault) = vault();
+    vault.create(secret("local password")).await.unwrap();
+    let id = vault
+        .save_identity(IdentityInput {
+            name: "review this one".into(),
+            password: Some(secret("local fixture")),
+            sync: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let trust = trust().await;
+    let local = SyncData::default();
+    let prints = vault.identity_prints(None).await.unwrap();
+    trust
+        .note((&local, &Prints::new()), (&local, &prints))
+        .await
+        .unwrap();
+    let book = Arc::new(
+        SettingsBook::open(
+            Registry::builtin(),
+            Arc::new(MemorySettingsStore::new()),
+            Arc::new(MemoryStateStore::new()),
+        )
+        .await
+        .unwrap(),
+    );
+    book.write(&Scope::App, "sync.credentials", Value::Bool(false))
+        .await
+        .unwrap();
+    let syncer = Syncer::default().with_settings(Some(Arc::new(SharedSettings::new(
+        book,
+        Arc::new(MemorySettingsStore::new()),
+    ))));
+    let (hosts, snippets, _) = books().await;
+    let remote = remote(&hosts, 0);
+    let shared = SharedIdentities {
+        vault: &vault,
+        deriver: Arc::new(crate::fakes::Derive),
+    };
+    for _ in 0..2 {
+        let merged = syncer
+            .run(&hosts, &snippets, None, Some(&shared), &trust, &remote)
+            .await
+            .unwrap();
+        assert!(merged.data.identities.is_empty());
+        assert!(matches!(
+            trust
+                .check_identity(
+                    async |ids| vault.identity_prints(Some(ids)).await.unwrap(),
+                    &id
+                )
+                .await,
+            Err(TrustError::NeedsReview(_))
+        ));
+    }
+}

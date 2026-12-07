@@ -550,9 +550,26 @@ impl Core {
     ///
     /// # Errors
     /// The store's error.
-    async fn retain_hosts(&self, keep: impl Fn(&HostId) -> bool) -> Result<(), SettingsBookError> {
+    async fn retain_hosts(
+        &self,
+        keep: impl Fn(&HostId) -> bool,
+        preserve_shared: bool,
+    ) -> Result<(), SettingsBookError> {
         let mut next = self.read_inner().doc.clone();
-        next.hosts.retain(|h, _| keep(h));
+        next.hosts.retain(|host, fields| {
+            if keep(host) {
+                return true;
+            }
+            if !preserve_shared {
+                return false;
+            }
+            fields.retain(|id, _| {
+                self.registry
+                    .get(id)
+                    .is_none_or(|def| def.sync != tauminus_domain::settings::SyncRule::Local)
+            });
+            !fields.is_empty()
+        });
         self.save_doc(next).await
     }
 
@@ -1061,7 +1078,17 @@ impl SettingsBook {
         &self,
         keep: impl Fn(&HostId) -> bool + Send + 'static,
     ) -> Result<(), SettingsBookError> {
-        self.run(move |c| async move { c.retain_hosts(keep).await })
+        self.run(move |c| async move { c.retain_hosts(keep, false).await })
+            .await
+    }
+
+    /// On startup a host can be absent because the peer shared its settings
+    /// independently. Retain its shared and unknown fields for the next sync.
+    pub async fn retain_sync_or_present_hosts(
+        &self,
+        present: impl Fn(&HostId) -> bool + Send + 'static,
+    ) -> Result<(), SettingsBookError> {
+        self.run(move |c| async move { c.retain_hosts(present, true).await })
             .await
     }
 

@@ -105,7 +105,7 @@ impl Syncer {
         };
         for _ in 0..ATTEMPTS {
             let scope = current_scope();
-            let identities = identities.filter(|_| !scope.exclude_credentials);
+            let shared_identities = identities.filter(|_| !scope.exclude_credentials);
             let projects = projects.filter(|_| !scope.exclude_projects);
             let sync_settings = self.settings.as_ref().filter(|_| !scope.exclude_settings);
             let local = SyncData {
@@ -120,7 +120,7 @@ impl Syncer {
                 },
                 setting_devices: Default::default(),
                 setting_alternatives: Default::default(),
-                identities: match identities {
+                identities: match shared_identities {
                     Some(shared) => shared.vault.synced_identities().await?,
                     None => Vec::new(),
                 },
@@ -129,7 +129,7 @@ impl Syncer {
             if current_scope() != scope {
                 continue;
             }
-            let (before, after) = match identities {
+            let (before, after) = match shared_identities {
                 Some(shared) => {
                     // Read under one lock with the check that the shared
                     // identities are still what the merge began with.
@@ -142,7 +142,15 @@ impl Syncer {
                         None => continue,
                     }
                 }
-                None => (Prints::new(), Prints::new()),
+                None => match identities {
+                    Some(vault) => {
+                        // Scope excludes transport. Local trust still needs the
+                        // current fingerprints to keep outstanding identity reviews.
+                        let prints = vault.vault.identity_prints(None).await?;
+                        (prints.clone(), prints)
+                    }
+                    None => (Prints::new(), Prints::new()),
+                },
             };
             // Noted before anything is saved: a crash after the save
             // leaves no change unseen.
@@ -153,7 +161,7 @@ impl Syncer {
             // Each part saved is adopted at once: a sync that stops after
             // this compares against what this device holds, so it never
             // takes another device's values for edits of its own.
-            if let Some(shared) = identities {
+            if let Some(shared) = shared_identities {
                 match shared
                     .vault
                     .apply_synced(

@@ -534,7 +534,60 @@ async fn the_target_holds_only_ciphertext() {
         })
         .await
         .unwrap();
-    a.sync().await;
+    let mut local = project_data("local");
+    local.hosts = a.hosts.snapshot().await;
+    local.snippets = a.snippets.snapshot().await;
+    local
+        .projects
+        .rename(
+            &tauminus_domain::ProjectId::parse("alpha").unwrap(),
+            Label::parse("project-canary-6e4").unwrap(),
+        )
+        .unwrap();
+    let mut settings = tauminus_domain::settings::SettingsDoc::default();
+    settings.app.insert(
+        "appearance.theme".into(),
+        tauminus_domain::settings::Value::Text("dark".into()),
+    );
+    local.settings = Some(settings);
+    a.remote.merge(local).await.unwrap();
+    adopt_all(&a.remote).await;
+    a.remote.adopt(SyncPart::Settings).await.unwrap();
+    a.remote.publish().await.unwrap();
+
+    // The production payload shape predating documents. Deserialize actual
+    // decrypted bytes and give its legacy records to the existing list reader.
+    #[derive(serde::Deserialize)]
+    struct EarlierPayload {
+        device: String,
+        seq: u64,
+        #[serde(default)]
+        written: u64,
+        doc: Doc,
+        #[serde(default)]
+        clashes: Vec<Clash>,
+    }
+    let (state, _) = a.remote.inner.load().unwrap();
+    let name = object_name(&state.device, state.seq);
+    let sealed = a.remote.inner.target.get(&name, MAX_OBJECT).unwrap();
+    let bytes = unpack(&a.remote.inner.key.open(&name, &sealed).unwrap(), MAX_PLAIN).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        value["documents"]["settings"].is_object() && value["documents"]["projects"].is_object()
+    );
+    let old: EarlierPayload = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(old.device, state.device);
+    assert_eq!(old.seq, state.seq);
+    assert!(old.written > 0 && old.clashes.is_empty());
+    let (legacy, _, _) = lists_of(&old.doc).unwrap();
+    assert_eq!(legacy.hosts, a.hosts.snapshot().await);
+    assert_eq!(legacy.snippets, a.snippets.snapshot().await);
+    assert!(
+        !old.doc
+            .records
+            .keys()
+            .any(|key| settings::is_record(key) || projects::is_record(key))
+    );
     b.sync().await;
     assert!(b.host("h1").await.is_some());
     let mut files = 0;
@@ -554,7 +607,12 @@ async fn the_target_holds_only_ciphertext() {
             );
             // Long enough that random ciphertext holds none by chance: a
             // two-byte id would turn up in one object in a few dozen.
-            for secret in [canary, "canary-label-91c", "canary-body-55e"] {
+            for secret in [
+                canary,
+                "canary-label-91c",
+                "canary-body-55e",
+                "project-canary-6e4",
+            ] {
                 assert!(
                     !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
                     "{secret} in {path:?}"
@@ -3672,55 +3730,66 @@ async fn disabling_categories_republishes_without_their_values_or_tombstones() {
     assert!(a.remote.inner.settings_path("doc").is_file());
 }
 
+async fn open_settings(
+    path: &Path,
+) -> (
+    Arc<tauminus_app::settings::SettingsBook>,
+    Arc<tauminus_app::settings::SharedSettings>,
+    Arc<tauminus_store::state::SqliteStateStore>,
+) {
+    use tauminus_app::settings::{SettingsBook, SharedSettings};
+    use tauminus_domain::settings::Registry;
+    use tauminus_store::JsonSettingsStore;
+    let state = Arc::new(
+        tauminus_store::state::SqliteStateStore::open(path)
+            .unwrap()
+            .store,
+    );
+    let book = Arc::new(
+        SettingsBook::open(
+            Registry::builtin(),
+            Arc::new(JsonSettingsStore::new(path.join("settings.json"))),
+            state.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let settings = Arc::new(SharedSettings::new(
+        Arc::clone(&book),
+        Arc::new(JsonSettingsStore::new(path.join("setting-reviews.json"))),
+    ));
+    (book, settings, state)
+}
+async fn sync_device_settings(
+    device: &Device,
+    settings: &Arc<tauminus_app::settings::SharedSettings>,
+) {
+    Syncer::default()
+        .with_settings(Some(Arc::clone(settings)))
+        .run(
+            &device.hosts,
+            &device.snippets,
+            None,
+            None,
+            &device.trust,
+            &device.remote,
+        )
+        .await
+        .unwrap();
+}
 #[tokio::test]
 async fn setting_conflict_choices_persist_through_real_stores_and_publication() {
-    use tauminus_app::settings::{SettingsBook, SharedSettings};
-    use tauminus_domain::settings::{Registry, Scope, Value as Setting};
-    use tauminus_store::JsonSettingsStore;
-    async fn open(path: &Path) -> (Arc<SettingsBook>, Arc<SharedSettings>) {
-        let book = Arc::new(
-            SettingsBook::open(
-                Registry::builtin(),
-                Arc::new(JsonSettingsStore::new(path.join("settings.json"))),
-                Arc::new(
-                    tauminus_store::state::SqliteStateStore::open(path)
-                        .unwrap()
-                        .store,
-                ),
-            )
-            .await
-            .unwrap(),
-        );
-        let settings = Arc::new(SharedSettings::new(
-            Arc::clone(&book),
-            Arc::new(JsonSettingsStore::new(path.join("setting-reviews.json"))),
-        ));
-        (book, settings)
-    }
-    async fn run(device: &Device, settings: &Arc<SharedSettings>) {
-        Syncer::default()
-            .with_settings(Some(Arc::clone(settings)))
-            .run(
-                &device.hosts,
-                &device.snippets,
-                None,
-                None,
-                &device.trust,
-                &device.remote,
-            )
-            .await
-            .unwrap();
-    }
+    use tauminus_domain::settings::{Scope, Value as Setting};
     let id = "appearance.theme";
     for use_peer in [true, false] {
         let (a, b, root) = pair(&format!("settings-choose-{use_peer}")).await;
-        let (left, ls) = open(&root.join("a")).await;
-        let (right, rs) = open(&root.join("b")).await;
+        let (left, ls, _) = open_settings(&root.join("a")).await;
+        let (right, rs, _) = open_settings(&root.join("b")).await;
         left.write(&Scope::App, id, Setting::Text("system".into()))
             .await
             .unwrap();
-        run(&a, &ls).await;
-        run(&b, &rs).await;
+        sync_device_settings(&a, &ls).await;
+        sync_device_settings(&b, &rs).await;
         left.write(&Scope::App, id, Setting::Text("light".into()))
             .await
             .unwrap();
@@ -3728,27 +3797,148 @@ async fn setting_conflict_choices_persist_through_real_stores_and_publication() 
             .write(&Scope::App, id, Setting::Text("dark".into()))
             .await
             .unwrap();
-        run(&a, &ls).await;
-        run(&b, &rs).await;
+        sync_device_settings(&a, &ls).await;
+        sync_device_settings(&b, &rs).await;
         let reviews = rs.reviews().await.unwrap();
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].incoming, Some(Setting::Text("light".into())));
         assert_eq!(right.get(id, None).unwrap().0, Setting::Text("dark".into()));
-        run(&b, &rs).await;
-        let (right, rs) = open(&root.join("b")).await;
+        sync_device_settings(&b, &rs).await;
+        drop(right);
+        drop(rs);
+        let (right, rs, _) = open_settings(&root.join("b")).await;
         let fingerprint = reviews[0].fingerprint.clone();
         assert_eq!(rs.reviews().await.unwrap()[0].fingerprint, fingerprint);
         assert!(rs.resolve(fingerprint.clone(), use_peer).await.unwrap());
         assert!(!rs.resolve(fingerprint, !use_peer).await.unwrap());
-        run(&b, &rs).await;
+        sync_device_settings(&b, &rs).await;
         let chosen = Setting::Text(if use_peer { "light" } else { "dark" }.into());
         assert_eq!(right.get(id, None).unwrap().0, chosen);
         assert!(rs.reviews().await.unwrap().is_empty());
         let target = Arc::new(Folder::new(root.join("target")));
         let key = join(target.as_ref(), "correct horse").unwrap();
         let c = device(&root.join("c"), &target, key).await;
-        let (observer, settings) = open(&root.join("c")).await;
-        run(&c, &settings).await;
+        let (observer, settings, _) = open_settings(&root.join("c")).await;
+        sync_device_settings(&c, &settings).await;
+        assert!(settings.reviews().await.unwrap().is_empty());
         assert_eq!(observer.get(id, None).unwrap().0, chosen);
+    }
+}
+
+#[tokio::test]
+async fn absent_host_overrides_and_opaque_raw_json_survive_restart_and_republication() {
+    use tauminus_app::state::{DeviceClass, StateStore};
+    use tauminus_domain::settings::{Scope, Value as Setting};
+    let (a, b, root) = pair("opaque-absent-host").await;
+    let path = root.join("a");
+    let raw = r#"{"value":1, "value":2, "amount":1.00}"#;
+    let host = HostId::parse("absent").unwrap();
+    let source = format!(
+        r#"{{"version":1,"app":{{"future.payload":{raw}}},"hosts":{{"absent":{{"connections.keepalive":30}}}}}}"#
+    );
+    std::fs::write(path.join("settings.json"), source).unwrap();
+    a.hosts
+        .edit(|inventory| {
+            inventory.put_host(new_host("absent", "before removal", "before.internal"))
+        })
+        .await
+        .unwrap();
+    let (left, settings, state) = open_settings(&path).await;
+    state
+        .note_seen("seen-canary-8001".into(), 97)
+        .await
+        .unwrap();
+    state
+        .put_layout(
+            DeviceClass::Desktop,
+            r#"{"layout":"layout-canary-92"}"#.into(),
+        )
+        .await
+        .unwrap();
+    left.write(
+        &Scope::App,
+        "agents.defaultRuntime",
+        Setting::Text("tmux".into()),
+    )
+    .await
+    .unwrap();
+    sync_device_settings(&a, &settings).await;
+    let (right, rs, _) = open_settings(&root.join("b")).await;
+    sync_device_settings(&b, &rs).await;
+    assert!(b.host("absent").await.is_some());
+    // The device deleting the host excludes settings, so its deletion supplies
+    // no settings tombstone to the receiver.
+    left.write(&Scope::App, "sync.settings", Setting::Bool(false))
+        .await
+        .unwrap();
+    a.hosts
+        .edit(|inventory| inventory.remove_host(&host).map(drop))
+        .await
+        .unwrap();
+    sync_device_settings(&a, &settings).await;
+    sync_device_settings(&b, &rs).await;
+    assert!(b.host("absent").await.is_none());
+    let on_disk = std::fs::read_to_string(root.join("b/settings.json")).unwrap();
+    assert!(on_disk.contains(raw), "{on_disk}");
+    let (right, rs, _) = {
+        drop(right);
+        drop(rs);
+        open_settings(&root.join("b")).await
+    };
+    right.retain_sync_or_present_hosts(|_| false).await.unwrap();
+    right
+        .write(
+            &Scope::App,
+            "appearance.theme",
+            Setting::Text("dark".into()),
+        )
+        .await
+        .unwrap();
+    sync_device_settings(&b, &rs).await;
+    let values = rs.snapshot().await.unwrap();
+    assert_eq!(
+        values.hosts[&host]["connections.keepalive"],
+        Setting::Int(30)
+    );
+    assert_eq!(values.app["future.payload"], Setting::Opaque(raw.into()));
+    for (name, _) in a
+        .remote
+        .inner
+        .target
+        .list()
+        .unwrap()
+        .iter()
+        .filter_map(|n| parse_object(n).map(|p| (n, p)))
+    {
+        let wire = a.remote.inner.target.get(name, MAX_OBJECT).unwrap();
+        let bytes = unpack(&a.remote.inner.key.open(name, &wire).unwrap(), MAX_PLAIN).unwrap();
+        let plain = String::from_utf8_lossy(&bytes);
+        for local in [
+            "seen-canary-8001",
+            "layout-canary-92",
+            "agents.defaultRuntime",
+            "tmux",
+        ] {
+            assert!(!plain.contains(local), "{local}");
+        }
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let (peer, _) = b.remote.inner.load().unwrap();
+        if value["device"].as_str() != Some(peer.device.as_str()) {
+            assert!(value["documents"].get("settings").is_none());
+            continue;
+        }
+        let doc: Doc =
+            serde_json::from_value(value["documents"]["settings"]["doc"].clone()).unwrap();
+        assert_eq!(
+            doc.records["setting:app"].fields["future.payload"]
+                .value
+                .as_str(),
+            Some(raw)
+        );
+        assert!(
+            !doc.records["setting:host/absent"].fields["connections.keepalive"]
+                .value
+                .is_null()
+        );
     }
 }

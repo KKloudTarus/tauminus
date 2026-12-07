@@ -3,10 +3,11 @@
 
 //! A versioned settings part alongside the legacy hosts and snippets document.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, value::RawValue};
 use tauminus_domain::settings::{Registry, SettingsDoc, SyncRule};
 
 use super::projects::{Metadata, Prepared};
@@ -27,46 +28,68 @@ fn shared(registry: &Registry, id: &str) -> bool {
         .is_none_or(|def| def.sync != SyncRule::Local)
 }
 
+// The disk adapter preserves the original spelling of opaque JSON, including
+// duplicate object members. Keep its raw text through the CRDT too.
+#[derive(Serialize, Deserialize)]
+struct RawSettings {
+    version: u32,
+    app: BTreeMap<String, Box<RawValue>>,
+    hosts: BTreeMap<String, BTreeMap<String, Box<RawValue>>>,
+}
+
 fn flat(local: &SettingsDoc, registry: &Registry) -> Result<Flat, String> {
     let bytes = interchange::settings_to_json(local)?;
-    let file: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let file: RawSettings = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let mut flat = Flat::new();
-    let mut add = |key, record: &Value| {
-        let fields = flat.entry(key).or_default();
-        for (id, value) in record.as_object().into_iter().flatten() {
-            if shared(registry, id) {
-                // Cell null removes a field. The single-element array also carries opaque JSON null.
-                fields.insert(id.clone(), json!([value]));
+    let mut add = |key, fields: BTreeMap<String, Box<RawValue>>| {
+        let record = flat.entry(key).or_default();
+        for (id, value) in fields {
+            if shared(registry, &id) {
+                // A JSON string holding the raw bytes also distinguishes an
+                // opaque JSON null from the CRDT's field-deletion marker.
+                record.insert(id, Value::String(value.get().to_owned()));
             }
         }
     };
-    add("setting:app".to_owned(), &file["app"]);
-    for (host, record) in file["hosts"].as_object().into_iter().flatten() {
+    add("setting:app".to_owned(), file.app);
+    for (host, record) in file.hosts {
         add(format!("setting:host/{host}"), record);
     }
     Ok(flat)
 }
 
 fn project(doc: &Doc, local: &SettingsDoc, registry: &Registry) -> Result<SettingsDoc, String> {
-    let mut file = json!({"version": interchange::SETTINGS_VERSION, "app": {}, "hosts": {}});
+    let mut file = RawSettings {
+        version: interchange::SETTINGS_VERSION,
+        app: BTreeMap::new(),
+        hosts: BTreeMap::new(),
+    };
     for (key, record) in &doc.records {
         if !record.alive() {
             continue;
         }
-        let mut values = serde_json::Map::new();
+        let mut values = BTreeMap::new();
         for (id, cell) in &record.fields {
             if cell.value.is_null() || !shared(registry, id) {
                 continue;
             }
-            let Some([value]) = cell.value.as_array().map(Vec::as_slice) else {
+            let raw = if let Some(raw) = cell.value.as_str() {
+                raw.to_owned()
+            } else if let Some([value]) = cell.value.as_array().map(Vec::as_slice) {
+                // Settings snapshots written before raw JSON was preserved.
+                value.to_string()
+            } else {
                 return Err("invalid settings field".to_owned());
             };
-            values.insert(id.clone(), value.clone());
+            values.insert(
+                id.clone(),
+                RawValue::from_string(raw).map_err(|e| e.to_string())?,
+            );
         }
         if key == "setting:app" {
-            file["app"] = Value::Object(values);
+            file.app = values;
         } else if let Some(host) = key.strip_prefix("setting:host/") {
-            file["hosts"][host] = Value::Object(values);
+            file.hosts.insert(host.to_owned(), values);
         }
     }
     let bytes = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
@@ -177,6 +200,17 @@ impl Inner {
         let staged = self.load_doc(&path, "settings.staged")?;
         let registry = Registry::builtin();
         let mut fields = flat(settings, &registry).map_err(SyncError::Invalid)?;
+        if first {
+            // With no adopted settings base, a missing local field has never
+            // been reset here. Do not turn its absence into a competing edit.
+            for (key, peer) in &read.settings.records {
+                if let Some(here) = fields.get_mut(key) {
+                    for (id, cell) in &peer.fields {
+                        here.entry(id.clone()).or_insert_with(|| cell.value.clone());
+                    }
+                }
+            }
+        }
         // An empty override map means all its fields were reset. The same host
         // can gain overrides again, so keep the record and tombstone its fields.
         for key in state.settings.records.keys() {
