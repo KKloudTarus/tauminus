@@ -193,6 +193,7 @@ export function HostToolsDialog({
   shell,
   initialHost,
   initialSection = "Hosts",
+  initialQueueOpen = false,
   initialEdit = false,
   initialGroup,
   initialTerminalTab,
@@ -203,6 +204,7 @@ export function HostToolsDialog({
   shell: AppShell;
   initialHost: string | null;
   initialSection?: Section | undefined;
+  initialQueueOpen?: boolean | undefined;
   initialEdit?: boolean;
   initialTerminalTab?: "History" | "Session logs" | undefined;
   initialSnippet?: { id: string; target: SnippetTarget } | undefined;
@@ -755,6 +757,7 @@ export function HostToolsDialog({
                 <SftpPage
                   key={target}
                   client={shell.files}
+                  initialQueueOpen={initialQueueOpen}
                   shell={shell}
                   target={target}
                   hosts={view.hosts}

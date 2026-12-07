@@ -21,6 +21,9 @@ import {
   type Location,
 } from "./sftp-copy.ts";
 import { Transfers } from "./TransferQueue.tsx";
+import { sharedQueue } from "./shared-queue.ts";
+import { transferDestination } from "./transfer-text.ts";
+import type { TransferView } from "@/ipc/index.ts";
 import "./sftp.css";
 
 export type PaneName = "Source" | "Destination";
@@ -73,6 +76,7 @@ export function SftpPage({
   hosts,
   links,
   compact,
+  initialQueueOpen = false,
 }: {
   client: FilesClient;
   shell: Pick<AppShell, "unlockVaultThen">;
@@ -80,6 +84,7 @@ export function SftpPage({
   hosts: readonly Pick<HostView, "id" | "label" | "protocol">[];
   links: ReadonlyMap<string, LinkView>;
   compact: boolean;
+  initialQueueOpen?: boolean;
 }) {
   const [sourceHost, setSourceHost] = useState("");
   const [destinationHost, setDestinationHost] = useState(target);
@@ -95,17 +100,44 @@ export function SftpPage({
   const [restart, setRestart] = useState<CopyGroup>();
   const [newFolder, setNewFolder] = useState("");
   const queue = useMemo(
-    () => new FilesStore(client, "", (retry) => shell.unlockVaultThen(retry)),
+    () => sharedQueue(client, (retry) => shell.unlockVaultThen(retry)),
     [client, shell],
   );
-  const { transfers: transferRows, prompt: queuePrompt } = useSyncExternalStore(
-    queue.subscribe,
-    queue.getSnapshot,
-  );
+  const {
+    transfers: transferRows,
+    prompt: queuePrompt,
+    queueRead,
+  } = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
+  const [expanded, setExpanded] = useState(initialQueueOpen);
   useEffect(() => {
-    void queue.openQueue();
-    return () => queue.close();
+    const stop = queue.watchQueue(false);
+    return () => {
+      queue.dismissPrompts();
+      stop();
+    };
   }, [queue]);
+  useEffect(() => (expanded ? queue.watchQueue(true) : undefined), [queue, expanded]);
+  const hostNames = useMemo(() => new Map(hosts.map((host) => [host.id, host.label])), [hosts]);
+  const [reveal, setReveal] = useState<{ host: string; folder: string; name: string }>();
+  const showDestination = (row: TransferView) => {
+    const { host, path } = transferDestination(row);
+    const windows = /^[A-Za-z]:[\\/]|^\\\\/u.test(path);
+    const at = windows
+      ? Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"))
+      : path.lastIndexOf("/");
+    if (at < 0 || at === path.length - 1) return;
+    const folder = path.slice(0, at === 0 || (windows && at === 2) ? at + 1 : at);
+    setDestinationHost(host);
+    setStep("Destination");
+    setReveal({ host, folder, name: path.slice(at + 1) });
+  };
+  useEffect(() => {
+    if (reveal && reveal.host === destination.host && destination.ready) {
+      void destination.store.reveal(destination.which, reveal.folder, reveal.name).then(() => {
+        setReveal((pending) => (pending === reveal ? undefined : pending));
+      });
+    }
+  }, [reveal, destination.host, destination.ready, destination.store, destination.which]);
   useEffect(() => {
     if (groups.length) void queue.refreshQueue();
   }, [queue, groups]);
@@ -301,7 +333,10 @@ export function SftpPage({
           </div>
         )}
         {(!compact || step === "Destination") &&
-          pane("Destination", destination, setDestinationHost)}
+          pane("Destination", destination, (id) => {
+            setReveal(undefined);
+            setDestinationHost(id);
+          })}
       </div>
       <label>
         <input
@@ -312,41 +347,46 @@ export function SftpPage({
         />{" "}
         Replace files of the same name
       </label>
-      {groups
-        .filter((group) =>
-          group.ids.some((id) =>
-            transferRows.some(
-              (row) => row.id === id && (group.ids.length > 1 || row.status.kind === "failed"),
+      {expanded &&
+        groups
+          .filter((group) =>
+            group.ids.some((id) =>
+              transferRows.some(
+                (row) => row.id === id && (group.ids.length > 1 || row.status.kind === "failed"),
+              ),
             ),
-          ),
-        )
-        .map((group) => (
-          <div key={group.ids[0]} className="sftp-actions">
-            <span>
-              {group.ids.length} items → {group.path}
-            </span>
-            {group.roots.length > 0 &&
-              group.ids.some((id) =>
-                transferRows.some((row) => row.id === id && row.status.kind === "failed"),
-              ) && (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={working}
-                  onClick={() => {
-                    setRestart(group);
-                    setNewFolder("");
-                  }}
-                >
-                  Restart group in a new folder
-                </button>
-              )}
-            <button className="btn" type="button" onClick={() => void queue.cancelGroup(group.ids)}>
-              Cancel group
-            </button>
-          </div>
-        ))}
-      {restart && (
+          )
+          .map((group) => (
+            <div key={group.ids[0]} className="sftp-actions">
+              <span>
+                {group.ids.length} items → {group.path}
+              </span>
+              {group.roots.length > 0 &&
+                group.ids.some((id) =>
+                  transferRows.some((row) => row.id === id && row.status.kind === "failed"),
+                ) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={working}
+                    onClick={() => {
+                      setRestart(group);
+                      setNewFolder("");
+                    }}
+                  >
+                    Restart group in a new folder
+                  </button>
+                )}
+              <button
+                className="btn"
+                type="button"
+                onClick={() => void queue.cancelGroup(group.ids)}
+              >
+                Cancel group
+              </button>
+            </div>
+          ))}
+      {expanded && restart && (
         <form
           aria-label="Restart transfer group"
           className="grid gap-2"
@@ -429,7 +469,15 @@ export function SftpPage({
           </div>
         </form>
       )}
-      <Transfers transfers={transferRows} store={queue} />
+      <Transfers
+        transfers={transferRows}
+        queueRead={queueRead}
+        store={queue}
+        expanded={expanded}
+        toggle={() => setExpanded(!expanded)}
+        reveal={showDestination}
+        hostNames={hostNames}
+      />
       {queuePrompt && (
         <PromptDialog
           key={queuePrompt.instance}

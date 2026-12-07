@@ -215,6 +215,7 @@ it.each(["cancel", "restart"] as const)(
     const dest = reopened.getByRole("region", { name: "Destination", exact: true });
     await dest.getByRole("button", { name: "Connect to browse" }).click();
     continueQueueing.resolve();
+    await reopened.getByRole("button", { name: /^Transfers / }).click();
     const restart = reopened.getByRole("button", { name: "Restart group in a new folder" });
     await expect.element(restart).toBeVisible();
     const cancel = reopened.getByRole("button", { name: "Cancel group" });
@@ -335,6 +336,7 @@ it("keeps a partial-copy error through refreshes and shows newly created empty f
   await expect.element(dest.getByRole("alert")).toHaveTextContent("Directory creation refused");
   await dest.getByRole("button", { name: "Refresh" }).click();
   await expect.element(dest.getByRole("alert")).toHaveTextContent("Directory creation refused");
+  await page.getByRole("button", { name: /^Transfers / }).click();
   await expect
     .element(page.getByRole("list", { name: "Transfers" }).getByText("notes.txt"))
     .toBeVisible();
@@ -361,6 +363,7 @@ it("keeps the queue and a destination failure visible after selecting a disconne
   await page.getByRole("button", { name: "Copy selected to Destination" }).click();
   await source.getByRole("combobox").selectOptions("idle");
   await expect.element(source.getByText("No listing is cached for this host.")).toBeVisible();
+  await page.getByRole("button", { name: /^Transfers / }).click();
   await expect.element(page.getByRole("button", { name: "Retry notes.txt" })).toBeVisible();
   await expect.element(dest.getByRole("alert")).toBeVisible();
 });
@@ -392,7 +395,10 @@ it("shows a skipped drop path and a later host write failure on the same destina
     y: y + 2,
     error: "Skipped a path that cannot be represented",
   });
+  await page.getByRole("button", { name: /^Transfers / }).click();
   await expect.element(page.getByRole("button", { name: "Retry notes.txt" })).toBeVisible();
+  const failedRow = page.getByRole("list", { name: "Transfers" }).getByRole("listitem");
+  expect(failedRow.element().textContent).toContain("Failed: the connection closed");
   expect(inspect).toHaveBeenCalledWith("/home/me/notes.txt");
   expect(parentListing).not.toHaveBeenCalled();
   await expect
@@ -520,6 +526,7 @@ it("restarts the original selection in a fresh folder after reopening Host tools
   const source = first.getByRole("region", { name: "Source", exact: true });
   await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
   await first.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await first.getByRole("button", { name: /^Transfers / }).click();
   await expect
     .element(first.getByRole("button", { name: "Restart group in a new folder" }))
     .toBeVisible();
@@ -529,6 +536,7 @@ it("restarts the original selection in a fresh folder after reopening Host tools
     .getByRole("region", { name: "Destination", exact: true })
     .getByRole("button", { name: "Connect to browse" })
     .click();
+  await reopened.getByRole("button", { name: /^Transfers / }).click();
   await reopened.getByRole("button", { name: "Restart group in a new folder" }).click();
   const form = reopened.getByRole("form", { name: "Restart transfer group" });
   const mkdir = vi.spyOn(client, "change");
@@ -590,6 +598,7 @@ it.each(["retry", "resume"] as const)(
       await requeue(id, ask);
     });
     const reopened = await render(<SftpPage {...props} />);
+    await reopened.getByRole("button", { name: /^Transfers / }).click();
     await reopened
       .getByRole("button", { name: action === "retry" ? /^Retry / : /^Resume / })
       .click();

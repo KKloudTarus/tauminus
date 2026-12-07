@@ -17,6 +17,7 @@ import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
 import { DeleteHostQuestion } from "@/features/hosts/DeleteHostDialog.tsx";
 import { HostGuardHelperDialog, loginWatch } from "@/features/hosts/GuardHelper.tsx";
+import { WorkStatus } from "@/features/files/WorkStatus.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import {
@@ -241,6 +242,7 @@ export function Root({
                 onOpenUpdates={() => shell.settings.open({ group: "updates" })}
               />
             )}
+            <WorkStatus shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
             {clipboardSkipped && (
               <output>
@@ -523,6 +525,7 @@ export function Root({
           key={hostTools.section ?? "Hosts"}
           initialHost={hostTools.host}
           initialSection={hostTools.section}
+          initialQueueOpen={hostTools.queueExpanded}
           initialEdit={hostTools.edit}
           initialGroup={hostTools.group}
           initialTerminalTab={hostTools.terminalTab}
