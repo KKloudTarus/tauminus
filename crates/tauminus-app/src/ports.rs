@@ -1998,7 +1998,33 @@ pub trait CopyDirectory: Send + Sync + 'static {
 #[derive(Clone, Debug)]
 pub enum DirectoryIdentity {
     Native(String),
-    Sftp { uid: u32, nonce: String },
+    Sftp {
+        uid: u32,
+        nonce: String,
+        proof: Arc<SftpDirectoryProof>,
+    },
+}
+
+/// The queue retains this receipt when a request loses its SSH connection.
+pub struct SftpDirectoryProof {
+    /// Unpredictable entry name, visible only inside an owner-private directory.
+    pub marker: String,
+    pub phase: tokio::sync::Mutex<SftpDirectoryPhase>,
+}
+
+impl fmt::Debug for SftpDirectoryProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SftpDirectoryProof").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SftpDirectoryPhase {
+    Preparing,
+    Publishing,
+    RetiringProof,
+    MetadataApplied,
+    Complete,
 }
 
 #[derive(Clone, Debug)]

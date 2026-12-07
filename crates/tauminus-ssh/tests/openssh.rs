@@ -3278,3 +3278,6 @@ async fn an_sftp_only_account_copies_read_only_and_writable_folders_with_final_t
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
+
+#[path = "openssh/sftp_start_root.rs"]
+mod sftp_start_root;
