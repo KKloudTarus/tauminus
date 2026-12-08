@@ -3,6 +3,25 @@
 Measurements that back performance claims. Each entry records the build, the
 machine, and the exact command, so it can be repeated.
 
+## Four-pane mixed load
+
+The opt-in Linux `Mixed-load bench` workflow builds the release desktop with
+`VITE_TAUMINUS_BENCH=1 pnpm exec vite build --mode bench-mixed`. Three panes run
+`xtask flood yes 60` while the fourth measures input-to-paint latency. One local
+fixture process reports Working through its agent PTY once a second. The Files
+queue downloads 32 MiB through a read-only loopback SFTP server paced at 256 KiB/s.
+The measured desktop has only the loopback network interface.
+
+The runner samples the backend and its WebKit descendants about once per second.
+The RSS budget applies to the sum of WebKit RSS. Every in-flood sample must be
+within 50,000,000 bytes of the four-pane idle median taken before starting the
+agent and download. The process identities must match throughout both windows.
+Dropped frames must stay below 5% and input p99 below 50 ms. The report records
+the actual values, terminal session IDs, agent key, transfer ID and timed progress
+samples. It also checks that all three flood commands finish and verifies the
+published download against the source. Run the workflow manually or push a
+`measure/mixed-load/**` branch. Its artifact contains `mixed.json` and the logs.
+
 ## Large-list budgets
 
 The List performance job runs one Chromium worker against a production build of the desktop

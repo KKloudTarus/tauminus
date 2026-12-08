@@ -477,6 +477,28 @@ async function measure(
   );
   await sleep(1000);
 
+  if (import.meta.env.MODE === "bench-mixed") {
+    const { mixedLoad } = await import("./mixed.ts");
+    const report = await mixedLoad(
+      shell,
+      panes,
+      () =>
+        scenario(
+          "60 s flood in three panes with a working agent and SFTP download",
+          quiet,
+          undefined,
+          () => {
+            for (const p of floods) type(p, "xtask flood yes 60 mixed");
+          },
+          () => floods.every((p) => floodFinished(p, "mixed")),
+          120_000,
+        ),
+      () => floods.every((p) => tail(p).split("\n").includes("y")),
+    );
+    type(quiet, `xtask flood report ${toHex(JSON.stringify(report))}`);
+    return;
+  }
+
   const results: ScenarioResult[] = [];
   // The display's own pace with nothing to parse: the baseline the other
   // scenarios' frame counts are read against. A virtual display may not
