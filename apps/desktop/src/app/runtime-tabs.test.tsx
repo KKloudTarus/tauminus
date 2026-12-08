@@ -751,6 +751,7 @@ describe("a session with more windows than the bar lists", () => {
     expect(bar()?.windows).toHaveLength(256);
   });
 
+  // This exercises 444 successive window switches in the mounted workbench.
   it("keeps what a tab tracks bounded however many windows are shown from the list", async () => {
     const { app, tabId, bar } = await attachedWith(1000);
     for (let n = 256; n < 700; n += 1) {
@@ -759,10 +760,11 @@ describe("a session with more windows than the bar lists", () => {
       const view = page!.windows.find((w) => w.window === n)!;
       // oxlint-disable-next-line no-await-in-loop -- one window at a time
       await app.runtimeTabs.showWindow(tabId, view);
+      expect(bar()!.active).toBe(n);
       expect(bar()!.windows.length).toBeLessThanOrEqual(256);
     }
     expect(bar()!.windows.length + bar()!.more).toBe(1000);
-  });
+  }, 90_000);
 });
 
 /** Two attached tabs of big sessions: `$2` of 300 windows, and `$0` of 260. */
