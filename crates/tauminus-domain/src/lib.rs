@@ -32,6 +32,7 @@ mod output;
 mod password_prompt;
 mod placement;
 pub mod preflight;
+pub mod pane_paste;
 mod preview;
 mod project;
 pub mod project_files;

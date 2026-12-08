@@ -642,7 +642,7 @@ struct PaneState {
     /// Its cursor, read just before its screen.
     cursor: Option<PaneCursor>,
     /// Fresh mode declarations from this pane while its screen capture is pending.
-    capture_paste: Option<Box<capture_paste::CapturePaste>>,
+    capture_paste: Option<Box<CapturePaste>>,
     capture_paused: bool,
     /// The showing's first guarded capture was answered: tmux holds the pane
     /// in the window the showing is for. No input is sent before.
@@ -2180,7 +2180,7 @@ impl Reader {
                         state
                             .capture_paste
                             .get_or_insert_with(|| {
-                                let mut paste = Box::<capture_paste::CapturePaste>::default();
+                                let mut paste = Box::<CapturePaste>::default();
                                 if let Some(on) = native_mode {
                                     paste.native_mode(on);
                                 }
@@ -2813,7 +2813,7 @@ impl Terminator for PaneTerminator {
 }
 
 mod attach;
-mod capture_paste;
+use tauminus_domain::pane_paste::CapturePaste;
 pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;

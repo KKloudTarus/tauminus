@@ -3752,7 +3752,7 @@ time.sleep(10)
                     lock(&pane.state)
                         .capture_paste
                         .as_ref()
-                        .is_some_and(|p| p.enabled() == enabled)
+                        .is_some_and(|p| (p.observed() == Some(true)) == enabled)
                 })
                 .await;
                 std::fs::write(dir.join("release-snapshot"), []).unwrap();
