@@ -2159,6 +2159,24 @@ pub struct Upload {
     pub owner: u64,
 }
 
+/// The selected local file held across automatic reconnects for a single upload run.
+#[derive(Debug)]
+pub struct PinnedUploadSource {
+    pub file: tokio::fs::File,
+    pub identity: DirIdentity,
+    pub metadata: std::fs::Metadata,
+}
+
+/// A new explicit run selects its source again. Automatic attempts share the
+/// open file and the one-time invalidation of the previous writable receipt.
+#[derive(Debug, Default)]
+pub struct UploadAttempt {
+    pub source: Option<PinnedUploadSource>,
+    pub retire_previous: Arc<std::sync::atomic::AtomicBool>,
+    pub interactive: bool,
+    pub approval: Option<crate::FileVersion>,
+}
+
 /// Low bits of an owner token that hold the queue item id; the bits above
 /// them name the run of the program that made it. A part file recorded for
 /// an owner of an earlier run belongs to no live item.
@@ -2529,6 +2547,21 @@ pub trait SftpPort: Send + Sync + 'static {
         _approval: Option<crate::FileVersion>,
     ) -> BoxFuture<'a, Result<u64, SftpError>> {
         self.upload(job, progress, cancel)
+    }
+
+    /// Run one attempt with the state retained by the queue across reconnects.
+    fn upload_attempt<'a>(
+        &'a self,
+        job: &'a Upload,
+        progress: watch::Sender<TransferProgress>,
+        cancel: watch::Receiver<()>,
+        attempt: &'a mut UploadAttempt,
+    ) -> BoxFuture<'a, Result<u64, SftpError>> {
+        if attempt.interactive {
+            self.upload_interactive(job, progress, cancel, attempt.approval)
+        } else {
+            self.upload(job, progress, cancel)
+        }
     }
 
     /// What running `job` now would do, without moving a byte: continue

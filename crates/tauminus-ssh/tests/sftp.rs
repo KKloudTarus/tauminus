@@ -628,7 +628,7 @@ async fn unavailable_upload_cleanup_retains_only_a_deletion_receipt() {
     assert!(
         receipts
             .iter()
-            .any(|name| name.to_string_lossy().ends_with(".discard"))
+            .any(|name| name.to_string_lossy().ends_with(".discards"))
     );
     assert!(
         !receipts
@@ -658,14 +658,66 @@ async fn unavailable_upload_cleanup_retains_only_a_deletion_receipt() {
     std::fs::remove_dir(&job.local).unwrap();
     std::fs::write(&job.local, b"revised note!").unwrap();
 
-    // Both fixture sessions see the same scratch directory. This server
-    // accepts deletion, as a restored session would.
-    let restored = self::setup().await.unwrap();
+    // This same server permits create and rename while it still refuses remove.
+    // Pause the fresh retry after acknowledged writes and resume its new stage.
+    let size = 16 * MIB;
+    write_pattern(&job.local, size).await;
+    let expected = sha256(&job.local).await;
+    let retired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut retry = tauminus_app::ports::UploadAttempt {
+        retire_previous: Arc::clone(&retired),
+        ..Default::default()
+    };
+    interrupted(MIB as u64, |report, cancel| {
+        setup.sftp.upload_attempt(&job, report, cancel, &mut retry)
+    })
+    .await;
+    drop(retry);
+    assert!(!retired.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!Path::new(&job.remote).exists());
+    let tauminus_domain::Start::Resume { offset } = setup
+        .sftp
+        .resume_plan(&TransferJob::Upload(job.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("the fresh stage retains its acknowledged prefix");
+    };
+    assert!(offset >= MIB as u64 && offset < size as u64);
+    let mut resumed = tauminus_app::ports::UploadAttempt {
+        retire_previous: retired,
+        ..Default::default()
+    };
     let (report, updates) = progress();
-    let copied = restored.sftp.upload(&job, report, never()).await.unwrap();
-    assert_eq!(copied, 13);
-    assert_eq!(updates.borrow().resumed_from, 0);
-    assert_eq!(std::fs::read(&job.remote).unwrap(), b"revised note!");
+    let copied = setup
+        .sftp
+        .upload_attempt(&job, report, never(), &mut resumed)
+        .await
+        .unwrap();
+    drop(resumed);
+    assert_eq!(updates.borrow().resumed_from, offset);
+    assert_eq!(copied + offset, size as u64);
+    assert_eq!(sha256(Path::new(&job.remote)).await, expected);
+    let directory = std::fs::read_dir(&job.state)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(
+        directory
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".discards")
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    // Once deletion is available, the earlier receipt still names its stage.
+    let restored = self::setup().await.unwrap();
+    restored
+        .sftp
+        .discard(&TransferJob::Upload(job.clone()))
+        .await
+        .unwrap();
+    assert_eq!(sha256(Path::new(&job.remote)).await, expected);
     assert_eq!(std::fs::read_dir(&job.state).unwrap().count(), 0);
     assert!(
         !std::fs::read_dir(&setup.scratch.0)

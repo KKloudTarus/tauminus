@@ -2723,12 +2723,27 @@ async fn reconnect_after_a_changed_source_retries_only_cleanup_until_the_user_re
     assert_eq!(cleaned.status, TransferStatus::Failed);
     assert_eq!(fake.uploads.lock().unwrap().len(), 1);
     assert!(fake.part.lock().unwrap().is_none());
+    fake.size.store(20, Ordering::SeqCst);
+    *fake.delay.lock().unwrap() = Duration::from_millis(250);
     files.retry(id).unwrap();
+    let restarted = until(&files, id, |row| {
+        row.progress.done > 0 && row.progress.done < 20
+    })
+    .await;
+    assert_eq!(restarted.progress.resumed_from, 0);
+    files.pause(id).unwrap();
+    let paused = until(&files, id, |row| row.status == TransferStatus::Paused).await;
+    let Some(Start::Resume { offset }) = paused.resume else {
+        panic!("fresh stage should be resumable")
+    };
+    assert!(offset > 0);
+    *fake.delay.lock().unwrap() = Duration::ZERO;
+    files.resume(id).unwrap();
     let done = until(&files, id, |row| row.status == TransferStatus::Completed).await;
-    assert_eq!(done.progress.resumed_from, 0);
+    assert_eq!(done.progress.resumed_from, offset);
     let attempts = fake.uploads.lock().unwrap();
-    assert_eq!(attempts.len(), 2);
-    assert!(!attempts[1].resume);
+    assert_eq!(attempts.len(), 3);
+    assert!(attempts[1].resume && attempts[2].resume);
 }
 
 #[tokio::test]

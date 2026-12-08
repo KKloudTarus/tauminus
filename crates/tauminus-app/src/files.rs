@@ -335,6 +335,8 @@ struct Target {
     job: TransferJob,
     origin: Option<Side>,
     conflicts: bool,
+    /// Revoke the old writable receipt once, including after a local recording failure.
+    retire_upload: Arc<std::sync::atomic::AtomicBool>,
     approval: Option<FileVersion>,
 }
 
@@ -1040,6 +1042,7 @@ impl Files {
             local.display().to_string(),
             key,
             QueuedTarget::Remote(Box::new(Target {
+                retire_upload: Arc::default(),
                 host,
                 login,
                 prompter,
@@ -1113,6 +1116,7 @@ impl Files {
             remote,
             key,
             QueuedTarget::Remote(Box::new(Target {
+                retire_upload: Arc::default(),
                 host,
                 login,
                 prompter,
@@ -1201,6 +1205,7 @@ impl Files {
             format!("{host}:{to}"),
             key,
             QueuedTarget::Remote(Box::new(Target {
+                retire_upload: Arc::default(),
                 host,
                 login,
                 prompter,
@@ -1322,6 +1327,9 @@ impl Files {
                 }
                 return Err(error.into());
             }
+            // A retry takes responsibility for the durable receipts. An earlier
+            // queued discard must never act on the new run's paused stage.
+            state.pending.retain(|pending| pending.id != transfer);
             // A user action clears the verdict of the hosts it reaches.
             if let Some((host, origin)) = hosts {
                 state
@@ -2680,13 +2688,10 @@ async fn work(inner: Arc<Inner>, run: Run) {
             item.stop = None;
             item.note = completion_note;
             item.resume = plan;
-            // A local receipt update can also fail. This row must still start
-            // fresh if its user retries before the old stage can be removed.
-            if changed_stage
-                && let QueuedTarget::Remote(target) = &mut item.target
-                && let TransferJob::Upload(job) = &mut target.job
-            {
-                job.resume = false;
+            if changed_stage && let QueuedTarget::Remote(target) = &item.target {
+                target
+                    .retire_upload
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
             item.conflict_version = None;
             // A download's part files are local, so its dead session still
@@ -2827,6 +2832,12 @@ async fn attempt(
     last: &mut Option<Arc<dyn SftpPort>>,
     origin: &mut Option<Arc<dyn SftpPort>>,
 ) -> Ended {
+    let mut upload_attempt = crate::ports::UploadAttempt {
+        retire_previous: Arc::clone(&run.target.retire_upload),
+        interactive: run.target.conflicts,
+        approval: run.target.approval,
+        ..Default::default()
+    };
     let mut cancelled = run.cancel.clone();
     let mut why = SftpError::Closed.to_string();
     // Why the source side of a copy could not be opened, for `why`.
@@ -2890,21 +2901,17 @@ async fn attempt(
                     )
                     .await
                     .map(|receipt| receipt.warning),
-                TransferJob::Upload(job) if run.target.conflicts => session
-                    .upload_interactive(
-                        job,
-                        run.progress.clone(),
-                        run.cancel.clone(),
-                        run.target.approval,
-                    )
-                    .await
-                    .map(|_| None),
                 TransferJob::Download(job) => session
                     .download(job, run.progress.clone(), run.cancel.clone())
                     .await
                     .map(|_| None),
                 TransferJob::Upload(job) => session
-                    .upload(job, run.progress.clone(), run.cancel.clone())
+                    .upload_attempt(
+                        job,
+                        run.progress.clone(),
+                        run.cancel.clone(),
+                        &mut upload_attempt,
+                    )
                     .await
                     .map(|_| None),
                 TransferJob::Copy(job) => {
