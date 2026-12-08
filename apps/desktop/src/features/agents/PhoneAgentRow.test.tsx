@@ -21,7 +21,7 @@ async function setup(allowCancel = true) {
         info={{ label: "Session info", reason: "Open the session first" }}
         cancel={
           allowCancel
-            ? { label: "Cancel task", run: cancel }
+            ? { label: "Cancel task", danger: true, run: cancel }
             : { label: "Cancel task", reason: "Agent status is unknown" }
         }
       >
@@ -92,6 +92,23 @@ it("yields to a vertical scroll of 10px and ignores an unavailable swipe", async
   expect(read).not.toHaveBeenCalled();
   expect(cancel).not.toHaveBeenCalled();
   expect(open).not.toHaveBeenCalled();
+});
+
+it("shows the destructive color on both Cancel actions when the legacy alias is absent", async () => {
+  await render(<style>{"body { --danger: initial; --tm-red: rgb(171, 49, 92); }"}</style>);
+  const { down, move, up, cancel } = await setup();
+  await down();
+  await move(-24, 0);
+  const swipe = page.getByText("Cancel", { exact: true });
+  await expect.element(swipe).toBeVisible();
+  expect(getComputedStyle(swipe.element()).color).toBe("rgb(171, 49, 92)");
+  await up(-24);
+  expect(cancel).not.toHaveBeenCalled();
+
+  await page.getByRole("button", { name: "Actions for Build" }).click();
+  const action = page.getByRole("dialog").getByRole("button", { name: "Cancel task" });
+  await expect.element(action).toBeVisible();
+  expect(getComputedStyle(action.element()).color).toBe("rgb(171, 49, 92)");
 });
 
 it("opens the same sheet by long press and the visible button, and keeps a tap separate", async () => {

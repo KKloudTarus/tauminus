@@ -61,7 +61,7 @@
 }
 .tm-agent-swipe-cancel {
   right: 0;
-  color: var(--danger);
+  color: var(--tm-red);
   background: var(--tm-phone-pressed);
 }
 .tm-sheet.tm-agent-action-sheet {
@@ -94,5 +94,5 @@
   border-top: 1px solid var(--tm-phone-hairline);
 }
 .tm-agent-action-sheet > button[data-danger] {
-  color: var(--danger);
+  color: var(--tm-red);
 }
