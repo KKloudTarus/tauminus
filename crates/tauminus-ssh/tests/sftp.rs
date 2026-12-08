@@ -1203,7 +1203,6 @@ async fn cancelling_a_partial_agent_upload_over_openssh_discards_only_its_file()
 
 #[tokio::test]
 async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection() {
-    use std::os::unix::fs::PermissionsExt as _;
     use tauminus_app::project_files::contract::project_files_for_test;
     use tauminus_app::{FilesError, ProjectScope, TransferStatus};
     use tauminus_domain::HostRef;
@@ -1305,15 +1304,18 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
     assert_eq!(row.source, "brief_.txt");
     assert_ne!(new_path, old_path);
     assert_eq!(std::fs::read(old_path).unwrap(), b"existing file");
+    assert_private_upload(Path::new(&new_path), b"selected after reconnect");
+}
+
+fn assert_private_upload(path: &Path, contents: &[u8]) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    assert_eq!(std::fs::read(path).unwrap(), contents);
     assert_eq!(
-        std::fs::read(&new_path).unwrap(),
-        b"selected after reconnect"
-    );
-    assert_eq!(
-        std::fs::metadata(&new_path).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let parent = Path::new(&new_path).parent().unwrap();
+    let parent = path.parent().unwrap();
     assert_eq!(
         std::fs::metadata(parent).unwrap().permissions().mode() & 0o777,
         0o700

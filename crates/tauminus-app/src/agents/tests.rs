@@ -3563,43 +3563,47 @@ mod streams {
         assert_eq!(row(&world.agents, &key).cancel_report, 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn smart_answer_rechecks_the_question_at_the_receiving_writer_and_spends_it_once() {
+    fn offer_smart_question(
+        world: &World,
+        key: &SessionKey,
+        session: SessionId,
+        seq: u64,
+        label: &str,
+    ) -> u64 {
         use tauminus_domain::osc_status::{AgentQuestion, StatusState};
-        let world = world();
-        let host = HostRef::Local;
-        let token = LaunchToken::from_bytes([3; 16]);
-        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
+
         world
             .agents
-            .record_plain(request(&host), key.clone(), token.clone(), None, None)
-            .unwrap();
-        let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
-        world.agents.attach(slot, session).unwrap();
-        let ask = |seq, label: &str| {
-            world
-                .agents
-                .pane(
-                    session,
-                    &PaneSignal::Question {
-                        evidence: Evidence::Osc7501(
-                            Stamp {
-                                seq,
-                                at: HostTime(seq),
-                            },
-                            StatusState::Blocked(Some(InputKind::Question)),
-                        ),
-                        question: AgentQuestion {
-                            text: "Choose".into(),
-                            keys: vec![('y', label.to_owned())],
+            .pane(
+                session,
+                &PaneSignal::Question {
+                    evidence: Evidence::Osc7501(
+                        Stamp {
+                            seq,
+                            at: HostTime(seq),
                         },
+                        StatusState::Blocked(Some(InputKind::Question)),
+                    ),
+                    question: AgentQuestion {
+                        text: "Choose".into(),
+                        keys: vec![('y', label.to_owned())],
                     },
-                )
-                .unwrap();
-            row(&world.agents, &key).state.prompt_revision()
-        };
-        let first = ask(1, "First");
-        let initial = row(&world.agents, &key).state;
+                },
+            )
+            .unwrap();
+        row(&world.agents, key).state.prompt_revision()
+    }
+
+    async fn check_smart_answer_state(
+        world: &World,
+        key: &SessionKey,
+        session: SessionId,
+        first: u64,
+        receiver: &mut mpsc::Receiver<crate::ports::TerminalInput>,
+    ) {
+        use tauminus_domain::osc_status::StatusState;
+
+        let initial = row(&world.agents, key).state;
         let stamp = Stamp {
             seq: 2,
             at: HostTime(2),
@@ -3642,7 +3646,7 @@ mod streams {
         ] {
             {
                 let mut book = world.agents.book();
-                let record = book.records.get_mut(&key).unwrap();
+                let record = book.records.get_mut(key).unwrap();
                 record.state = state;
                 record.question.as_mut().unwrap().0 = observed;
             }
@@ -3656,10 +3660,26 @@ mod streams {
         }
         {
             let mut book = world.agents.book();
-            let record = book.records.get_mut(&key).unwrap();
+            let record = book.records.get_mut(key).unwrap();
             record.state = initial;
             record.question.as_mut().unwrap().0 = first;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_answer_rechecks_the_question_at_the_receiving_writer_and_spends_it_once() {
+        let world = world();
+        let host = HostRef::Local;
+        let token = LaunchToken::from_bytes([3; 16]);
+        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token.clone(), None, None)
+            .unwrap();
+        let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
+        world.agents.attach(slot, session).unwrap();
+        let first = offer_smart_question(&world, &key, session, 1, "First");
+        check_smart_answer_state(&world, &key, session, first, &mut receiver).await;
         let (other, _other_stream, mut other_writer) = gate_stream_with_input(&world, true);
         let (wrong_stream, bytes) = tokio::join!(
             world.agents.answer_question(key.clone(), other, first, 'y'),
@@ -3702,7 +3722,7 @@ mod streams {
                 .answer_question(key.clone(), session, first, 'y'),
             async {
                 let pending = receiver.recv().await.unwrap();
-                let next = ask(2, "Second");
+                let next = offer_smart_question(&world, &key, session, 2, "Second");
                 assert!(pending.at_writer().is_none());
                 next
             }

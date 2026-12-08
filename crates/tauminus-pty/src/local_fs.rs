@@ -1126,7 +1126,7 @@ mod tests {
 
     #[tokio::test]
     async fn replacement_queue_reports_which_bytes_reached_the_destination() {
-        use std::{fs, path::Path, time::Duration};
+        use std::{fs, path::Path};
         use tauminus_app::project_files::contract::project_files_for_test;
         use tauminus_app::{FileVersion, ProjectScope, TransferStatus};
         use tauminus_domain::{HostRef, OsFamily};
@@ -1183,21 +1183,7 @@ mod tests {
                     Some((name, approval)),
                 )
                 .unwrap();
-            let row = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let row = queue
-                        .transfers()
-                        .into_iter()
-                        .find(|row| row.id == id)
-                        .unwrap();
-                    if row.status.is_finished() {
-                        break row;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            let row = finished_transfer(&queue, id).await;
             let workspace = fs::read_dir(&into)
                 .unwrap()
                 .map(|e| e.unwrap().path())
@@ -1231,6 +1217,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    async fn finished_transfer(
+        queue: &tauminus_app::Files,
+        id: u64,
+    ) -> tauminus_app::TransferState {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let row = queue
+                    .transfers()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap();
+                if row.status.is_finished() {
+                    break row;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
     }
 
     fn local_transfer_queue() -> tauminus_app::Files {
