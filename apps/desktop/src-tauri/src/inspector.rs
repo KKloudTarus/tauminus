@@ -1935,7 +1935,7 @@ mod tests {
         );
 
         let mut bytes = vec![
-            "Ã©\"quoted\"".into(),
+            "é\"quoted\"".into(),
             "a".repeat(4096),
             "b".repeat(4096),
             "c".repeat(4096),

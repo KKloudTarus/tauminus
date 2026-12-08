@@ -126,7 +126,7 @@ async fn linux_python_probes_read_actual_acls_and_the_stage_nonce() {
     SysRng.try_fill_bytes(&mut random).unwrap();
     let parent = std::env::temp_dir().join(format!("tauminus-acl-{}", hex(&random)));
     std::fs::create_dir(&parent).unwrap();
-    let path = parent.join("space ' \" $HOME \\ cafÃ© !\n\n");
+    let path = parent.join("space ' \" $HOME \\ café !\n\n");
     let nonce = [0x87; 32];
     std::fs::write(&path, nonce).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();

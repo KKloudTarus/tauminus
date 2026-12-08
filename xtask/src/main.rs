@@ -190,6 +190,8 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
         &[
             // base64 encodes the Windows listener query in memory (ADR 0010).
             "base64",
+            // rand permits in-memory sampling from a caller-supplied generator (ADR 0003).
+            "rand",
             "serde",
             "serde_json",
             // sha1 hashes Git object bytes in memory for Inspector diffs (ADR 0041).
@@ -262,10 +264,29 @@ fn layer_violations(metadata: &serde_json::Value) -> Vec<String> {
             let name = dependency["name"].as_str().unwrap_or_default();
             if !allowed.contains(&name) {
                 violations.push(format!("{crate_name} must not depend on {name}"));
+            } else if *crate_name == "tauminus-app"
+                && name == "rand"
+                && rand_enables_os_entropy(dependency)
+            {
+                violations.push(
+                    "tauminus-app must disable rand's default, sys_rng and thread_rng features"
+                        .to_owned(),
+                );
             }
         }
     }
     violations
+}
+
+/// The locked rand defaults include the system generator and the thread generator it seeds.
+fn rand_enables_os_entropy(dependency: &serde_json::Value) -> bool {
+    let requests_os_rng = |feature: &serde_json::Value| {
+        matches!(feature.as_str(), Some("default" | "sys_rng" | "thread_rng"))
+    };
+    dependency["uses_default_features"].as_bool() != Some(false)
+        || dependency["features"]
+            .as_array()
+            .is_some_and(|features| features.iter().any(requests_os_rng))
 }
 
 /// Every adapter crate. A workspace crate named `tauminus-*` that is neither the
@@ -447,6 +468,29 @@ mod tests {
             layer_violations(&metadata(&[("thiserror", None), ("sha2", None)])),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn app_rand_may_sample_in_memory_but_must_get_os_entropy_from_an_adapter() {
+        for (kind, defaults, features, allowed) in [
+            (None, false, vec![], true),
+            (None, false, vec!["std_rng"], true),
+            (None, true, vec![], false),
+            (None, false, vec!["default"], false),
+            (None, false, vec!["sys_rng"], false),
+            (None, false, vec!["thread_rng"], false),
+            (Some("build"), false, vec!["sys_rng"], false),
+            (Some("dev"), true, vec!["thread_rng"], true),
+        ] {
+            let mut manifest = metadata(&[]);
+            manifest["packages"][1]["dependencies"] = serde_json::json!([{
+                "name": "rand",
+                "kind": kind,
+                "uses_default_features": defaults,
+                "features": features,
+            }]);
+            assert_eq!(layer_violations(&manifest).is_empty(), allowed, "{manifest}");
+        }
     }
 
     #[test]
