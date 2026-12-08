@@ -272,7 +272,9 @@ test("a disconnected phone terminal explains the input lock and accepts no termi
   await page.setViewportSize(phone);
   await enter(page, "drop");
   await expect(ui.focusedScreen).toContainText("[connection lost]");
-  await expect(page.getByPlaceholder("Input locked: router is not connected")).toBeDisabled();
+  await expect(
+    page.getByRole("textbox", { name: "Input locked: router is not connected" }),
+  ).toBeDisabled();
   await ui.inputOf(ui.focusedPane).focus();
   await page.keyboard.type("unsent-phone-input");
   await page.keyboard.press("Enter");
@@ -291,11 +293,11 @@ test("the phone keeps the tmux window bar above the focused pane", async ({ page
   await expect(bar).toBeVisible();
   await page.setViewportSize(phone);
   await expect(bar).toBeVisible();
+  await expect(bar.getByRole("tab")).toHaveCount(6);
   const top = await bar.boundingBox();
   const pane = await ui.focusedPane.boundingBox();
   if (!top || !pane) throw new Error("Missing tmux window bar or pane");
   expect(top.y + top.height).toBeLessThanOrEqual(pane.y + 1);
-  await expect(bar.getByRole("tab")).toHaveCount(6);
   expect(top.x).toBeGreaterThanOrEqual(0);
   expect(top.x + top.width).toBeLessThanOrEqual(phone.width);
 });

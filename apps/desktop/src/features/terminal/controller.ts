@@ -304,7 +304,7 @@ export class TerminalController {
 
   /** Phone controls name a single recipient, including when broadcast is active. */
   inputToPane(data: string, paste = false, accepted?: () => void): void {
-    if (this.#status.kind !== "running" || this.#inputLocked()) return;
+    if (this.#status.kind !== "running" || this.inputLocked) return;
     this.#singlePaneInput = true;
     this.#phoneAccepted = accepted;
     try {
@@ -331,7 +331,7 @@ export class TerminalController {
     if (
       !session?.answerQuestion ||
       this.#status.kind !== "running" ||
-      this.#inputLocked() ||
+      this.inputLocked ||
       this.hasAnsweredQuestion(key, revision)
     )
       return Promise.resolve(false);
@@ -342,7 +342,7 @@ export class TerminalController {
       this.#input.push({
         kind: "automatic",
         write: async () => {
-          if (this.#session !== session || this.#inputLocked() || !session.answerQuestion)
+          if (this.#session !== session || this.inputLocked || !session.answerQuestion)
             return false;
           await session.answerQuestion(key, revision, hotkey);
           return true;
@@ -962,7 +962,7 @@ export class TerminalController {
       return true;
     });
     this.terminal.onData((raw) => {
-      if (this.#inputLocked()) return;
+      if (this.inputLocked) return;
       // tmux answers its panes' queries itself: an answer from here would
       // reach the program twice.
       if (this.#controlPane && this.#isReply(raw)) return;
@@ -1000,7 +1000,7 @@ export class TerminalController {
         this.type(data, { paste: true, broadcast: holdBroadcast, accepted: this.#phoneAccepted });
     });
     this.terminal.onBinary((data) => {
-      if (!this.#inputLocked()) {
+      if (!this.inputLocked) {
         this.#used = true;
         const send = () => this.#input.push({ kind: "bytes", data: binaryStringToBytes(data) });
         if (this.#accepting) this.#accepting.follow.push(send);
@@ -1084,8 +1084,10 @@ export class TerminalController {
    * reach the session before it shows what is there (spec 4.6-R7).
    */
   lockUntilFreshScreen(): void {
+    if (this.#staleScreen) return;
     this.#staleScreen = true;
-    this.terminal.options.disableStdin = this.#inputLocked();
+    this.terminal.options.disableStdin = this.inputLocked;
+    this.#notify();
   }
 
   /** Input waits for this pane's session to send a fresh screen. */
@@ -1324,7 +1326,7 @@ export class TerminalController {
     if (this.#status.kind === "cached") {
       this.#setStatus({ kind: "running" });
     } else {
-      this.terminal.options.disableStdin = this.#inputLocked();
+      this.terminal.options.disableStdin = this.inputLocked;
       this.#notify();
     }
   }
@@ -1524,7 +1526,8 @@ export class TerminalController {
       .catch((error: unknown) => this.#linkFailed(error));
   }
 
-  #inputLocked(): boolean {
+  /** Whether this screen can accept input after losing its connection. */
+  get inputLocked(): boolean {
     return this.#afterLoss || this.#staleScreen || this.#status.kind === "cached";
   }
 
@@ -1643,7 +1646,7 @@ export class TerminalController {
     if (
       this.#disposed ||
       this.#status.kind !== "running" ||
-      this.#inputLocked() ||
+      this.inputLocked ||
       this.#transferring() ||
       !this.#config.historySuggestions ||
       this.#completion ||
@@ -1750,7 +1753,7 @@ export class TerminalController {
   }
 
   #acceptText(text: string, valid: () => boolean, close: () => void): void {
-    if (this.#status.kind !== "running" || this.#inputLocked() || this.atSecretPrompt) return;
+    if (this.#status.kind !== "running" || this.inputLocked || this.atSecretPrompt) return;
     const deliver = () => this.type(text);
     if (this.#accepting) return;
     if (this.#onAccept) {
@@ -1812,7 +1815,7 @@ export class TerminalController {
 
   /** Types the rest of suggestion `index`, and a space, without Enter. */
   acceptCompletion(index?: number): void {
-    if (this.#inputLocked()) return;
+    if (this.inputLocked) return;
     const open = this.#completion;
     const item = open?.items[index ?? open.selected];
     if (!open || !item || !item.name.startsWith(open.current)) return;
@@ -1957,7 +1960,7 @@ export class TerminalController {
    */
   get canSendFromTrigger(): boolean {
     return !(
-      this.#inputLocked() ||
+      this.inputLocked ||
       this.terminal.buffer.active.type === "alternate" ||
       this.atSecretPrompt ||
       this.#typing
@@ -2027,7 +2030,7 @@ export class TerminalController {
   /** Capture one synchronous type/interrupt call; deferred stages own its delivery. */
   withAutomaticInput(admission: AutomaticAdmission, deliver: () => void): void {
     const session = this.#session;
-    if (!session || this.#disposed || this.#status.kind !== "running" || this.#inputLocked()) {
+    if (!session || this.#disposed || this.#status.kind !== "running" || this.inputLocked) {
       admission.finish(false);
       return;
     }
@@ -2059,7 +2062,7 @@ export class TerminalController {
                 this.#session !== session ||
                 this.#disposed ||
                 this.#status.kind !== "running" ||
-                this.#inputLocked()
+                this.inputLocked
               )
                 return false;
               const promptRevision = this.#snippetMarks.revision;
@@ -2085,7 +2088,7 @@ export class TerminalController {
 
   /** Ctrl+C at once, ahead of input the prod guard holds for a check. */
   interrupt(): void {
-    if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !this.#input.idle))
+    if (this.inputLocked || this.#automatic?.claimed || (this.#automatic && !this.#input.idle))
       return;
     if (!this.#automatic) this.#accepting = undefined;
     const delivery = this.#claimDelivery();
@@ -2124,7 +2127,7 @@ export class TerminalController {
       snippetAsk?: (request: GuardRequest) => Promise<boolean>;
     },
   ): void {
-    if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !data)) return;
+    if (this.inputLocked || this.#automatic?.claimed || (this.#automatic && !data)) return;
     if (this.#accepting && !this.#automatic) {
       this.#accepting.follow.push(() => this.type(data, options));
       return;
@@ -2252,12 +2255,12 @@ export class TerminalController {
   answerPaste(paste: boolean): void {
     const pending = this.#pasteQueue.shift();
     if (!pending || pending.kind !== "paste") return;
-    if (paste && !this.#disposed && !this.#inputLocked()) {
+    if (paste && !this.#disposed && !this.inputLocked) {
       this.#flushHeldInput(pending.data, pending.broadcast, pending.delivery);
     } else pending.delivery?.drop();
     while (this.#pasteQueue[0]?.kind === "input") {
       const next = this.#pasteQueue.shift();
-      if (paste && next && !this.#disposed && !this.#inputLocked()) {
+      if (paste && next && !this.#disposed && !this.inputLocked) {
         this.#flushHeldInput(next.data, next.broadcast, next.delivery);
       } else next?.delivery?.drop();
     }
@@ -3029,7 +3032,7 @@ export class TerminalController {
   /** The session to send input to, waiting for one that is still opening. */
   async #writable(): Promise<TerminalSession | undefined> {
     // Keys typed at a lost session were meant for it, not for the next.
-    if (this.#inputLocked()) return undefined;
+    if (this.inputLocked) return undefined;
     const epoch = this.#openEpoch;
     const pending = this.#opening ? this.#opened : undefined;
     const session = this.#session ?? (await pending);
@@ -3596,7 +3599,7 @@ export class TerminalController {
       this.#clearGhost();
       this.#suggestCache = undefined;
     }
-    this.terminal.options.disableStdin = this.#inputLocked();
+    this.terminal.options.disableStdin = this.inputLocked;
     // A recording ends with the session it records.
     if (status.kind !== "running") {
       this.#recording = undefined;

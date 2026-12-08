@@ -120,6 +120,10 @@ function usePhoneTerminalPlace(shell: Workbench) {
     terminal?.subscribe ?? noSubscribe,
     () => terminal?.hostLink,
   );
+  const inputLocked = useSyncExternalStore(
+    terminal?.subscribe ?? noSubscribe,
+    () => terminal?.inputLocked ?? false,
+  );
   // A tab retains its placement while its focused pane can belong to a different host.
   const inputLink = target && connectionOf(hostLinks.get(target.id) ?? paneLink);
   const tabLink =
@@ -131,9 +135,14 @@ function usePhoneTerminalPlace(shell: Workbench) {
     : tabHost === null || (target?.id === tabHost && status?.kind === "running")
       ? "Connected"
       : "Connection unknown";
-  const locked =
-    !!target && (inputLink ? inputLink.kind !== "connected" : status?.kind !== "running");
-  return { active, tabs, project, projects, host, tabHost, state, locked, inputHost, terminal };
+  let lockReason: string | undefined;
+  if (target && (inputLocked || status?.kind !== "running")) {
+    if (inputLink?.kind !== "connected") lockReason = `Input locked: ${inputHost} is not connected`;
+    else if (terminal?.awaitingFreshScreen)
+      lockReason = `Input locked: waiting for a fresh screen from ${inputHost}`;
+    else lockReason = `Input locked: the session on ${inputHost} is not ready`;
+  }
+  return { active, tabs, project, projects, host, tabHost, state, lockReason, inputHost, terminal };
 }
 
 export function PhoneTerminalHeader({
@@ -235,6 +244,7 @@ export function PhoneTerminalHeader({
           type="button"
           aria-label={`Show ${visibleTabs.length} ${visibleTabs.length === 1 ? "tab" : "tabs"}`}
           aria-haspopup="dialog"
+          aria-expanded={sheet}
           disabled={!active}
           onClick={() => setSheet(true)}
         >
@@ -303,7 +313,7 @@ export function PhoneTerminalHeader({
 
 /** A composer belongs to the pane and live session that opened it. */
 export function usePhoneComposer(shell: Workbench) {
-  const { active, terminal, locked } = usePhoneTerminalPlace(shell);
+  const { active, terminal, lockReason } = usePhoneTerminalPlace(shell);
   const session = useSyncExternalStore(
     terminal?.subscribe ?? noSubscribe,
     () => terminal?.sessionId,
@@ -316,7 +326,7 @@ export function usePhoneComposer(shell: Workbench) {
     () => terminal?.atSecretPrompt ?? false,
   );
   const recipient =
-    session === undefined || locked || secret
+    session === undefined || lockReason || secret
       ? undefined
       : JSON.stringify([active?.focused, session]);
   const [open, setOpen] = useState<string>();
@@ -339,7 +349,7 @@ export function PhoneTerminalBody({
   git?: GitClient | undefined;
   composer: ReturnType<typeof usePhoneComposer>;
 }) {
-  const { active, locked, inputHost, projects, terminal } = usePhoneTerminalPlace(shell);
+  const { active, lockReason, inputHost, projects, terminal } = usePhoneTerminalPlace(shell);
   const spec = terminal?.spec;
   const hostId = sessionHost(spec)?.id ?? null;
   const projectId =
@@ -351,13 +361,13 @@ export function PhoneTerminalBody({
           ? active.project
           : undefined;
   const project = projects.projects.find((p) => p.id === projectId && p.host === hostId);
-  const branch = useProjectBranch(git, project, composer.composing && !locked && !!project?.path);
+  const branch = useProjectBranch(git, project, composer.composing && !lockReason && !!project?.path);
   return (
     <>
       <div className="tm-phone-pane-slot" hidden={composer.composing} inert={composer.composing}>
         {children}
       </div>
-      {terminal && active && !locked && (active.kind === "terminal" || active.kind === "agent") && (
+      {terminal && active && !lockReason && (active.kind === "terminal" || active.kind === "agent") && (
         <PhoneInput
           key={JSON.stringify([active.focused, composer.session, composer.secret])}
           shell={shell}
@@ -371,12 +381,12 @@ export function PhoneTerminalBody({
           compose={composer.compose}
         />
       )}
-      {locked && (
+      {lockReason && (
         <input
-          aria-label="Terminal input locked"
+          aria-label={lockReason}
           className="tm-phone-input-locked"
           disabled
-          placeholder={`Input locked: ${inputHost} is not connected`}
+          placeholder={lockReason}
         />
       )}
     </>
