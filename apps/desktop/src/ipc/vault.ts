@@ -5,7 +5,6 @@ import {
   type IdentityEdit,
   type IdentityView as WireIdentity,
   type KnownHostView,
-  type KeychainSpec,
   type KeyKindSpec,
   type SecretRefSpec,
   type SecretRefsSpec,
@@ -20,7 +19,6 @@ export type IdentityView = Omit<WireIdentity, "references"> & { references: Secr
 export type {
   KnownHostView,
   IdentityEdit,
-  KeychainSpec,
   KeyKindSpec,
   SecretRefSpec,
   SecretRefsSpec,
