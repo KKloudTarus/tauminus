@@ -10,6 +10,25 @@ from check_retired import findings
 
 
 class DeletionMapTest(unittest.TestCase):
+    def test_removed_command_families_in_generated_bindings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            bindings = root / "apps/desktop/src/ipc/bindings.ts"
+            bindings.parent.mkdir(parents=True)
+            bindings.write_text(
+                'const a = __TAURI_INVOKE("ai_preview");\n'
+                'const b = __TAURI_INVOKE<Record<string, number>>("ai_another");\n'
+                'const c = __TAURI_INVOKE("tmux_pane_attach");\n'
+                'const d = __TAURI_INVOKE("agent_start", { label: "ai_preview" });\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(list(findings(root)), [
+                "apps/desktop/src/ipc/bindings.ts:1: retired identifier ai_preview",
+                "apps/desktop/src/ipc/bindings.ts:2: retired identifier ai_another",
+                "apps/desktop/src/ipc/bindings.ts:3: retired identifier tmux_pane_attach",
+            ])
+
     def test_retired_paths_and_commands_in_the_working_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

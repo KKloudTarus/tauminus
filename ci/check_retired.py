@@ -60,8 +60,11 @@ REMOVED = {
 # Check the API identifiers, leaving those stored wire formats readable.
 IDENTIFIERS = re.compile(
     r"\b(AiSettingsStore|AiTransport|AiKey|session_probe|ssh_open|"
-    r"sftp_edit|edit_done|edits_status)\b"
+    r"sftp_edit|edit_done|edits_status|tmux_open|tmux_pane_attach|"
+    r"tmux_new_window|tmux_detach)\b"
 )
+GENERATED_BINDINGS = Path("apps/desktop/src/ipc/bindings.ts")
+AI_INVOKE = re.compile(r'\b__TAURI_INVOKE(?:<[^(\n]+>)?\(\s*"(ai_\w+)"')
 
 
 def findings(root):
@@ -87,6 +90,9 @@ def findings(root):
             match = IDENTIFIERS.search(line)
             if match:
                 yield f"{path.as_posix()}:{line_no}: retired identifier {match[0]}"
+            if path == GENERATED_BINDINGS:
+                for command in AI_INVOKE.findall(line):
+                    yield f"{path.as_posix()}:{line_no}: retired identifier {command}"
 
 
 def main():
