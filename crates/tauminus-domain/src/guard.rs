@@ -2559,13 +2559,18 @@ fn any_option_value(
                 return true;
             }
         } else if !known_values.is_empty()
+            && args
+                .get(at + 1)
+                .is_some_and(|next| next.text == "--" || !next.text.starts_with('-'))
             && (known_values.contains(&word.text.as_str())
                 || long_option_before_value(&word.text, known_values)
                 || (word.text.starts_with('-')
                     && !word.text.starts_with("--")
                     && short_option_takes_next(&word.text, known_values)))
         {
-            // An option's value can be the literal word "--".
+            // Only skip `--` or non-option values; option-like words still
+            // pass through the execution-flag checks if an abbreviation or
+            // cluster is misread.
             skip_next = true;
         }
     }
