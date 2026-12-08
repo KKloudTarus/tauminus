@@ -552,6 +552,51 @@ fn upload(setup: &Setup, local: &str, remote: &str) -> Upload {
 }
 
 #[tokio::test]
+async fn renaming_the_selected_upload_file_stops_publication() {
+    let Some(setup) = setup().await else { return };
+    for resume in [false, true] {
+        let mut job = upload(&setup, "notes.txt", "published.txt");
+        job.overwrite = false;
+        job.resume = resume;
+        job.owner = 7;
+        std::fs::write(&job.local, b"meeting notes").unwrap();
+        let moved = setup.scratch.path("filed.txt");
+        let (report, mut updates) = progress();
+        let (result, ()) = tokio::join!(setup.sftp.upload(&job, report, never()), async {
+            drop(
+                updates
+                    .wait_for(|progress| progress.total > 0)
+                    .await
+                    .unwrap(),
+            );
+            std::fs::rename(&job.local, &moved).unwrap();
+            std::fs::write(&job.local, b"revised notes").unwrap();
+        });
+        assert!(matches!(result, Err(SftpError::Changed)), "{result:?}");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"meeting notes");
+        assert!(!Path::new(&job.remote).exists());
+        assert_eq!(std::fs::read_dir(&job.state).unwrap().count(), 0);
+        assert!(
+            std::fs::read_dir(&setup.scratch.0)
+                .unwrap()
+                .map(Result::unwrap)
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("published.txt.tauminus-part-"))
+        );
+
+        let (report, updates) = progress();
+        let copied = setup.sftp.upload(&job, report, never()).await.unwrap();
+        assert_eq!(updates.borrow().resumed_from, 0);
+        assert_eq!(copied, 13);
+        assert_eq!(std::fs::read(&job.remote).unwrap(), b"revised notes");
+        std::fs::remove_file(&job.remote).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_new_interactive_upload_preserves_a_file_created_while_it_runs() {
     let Some(setup) = setup().await else { return };
     let mut job = upload(&setup, "incoming", "notes (1).txt");
