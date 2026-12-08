@@ -1806,10 +1806,13 @@ pub(crate) async fn agent_write_input(
 pub(crate) fn agent_gate_user_send(
     agents: State<'_, AgentsState>,
     session: SessionHandle,
+    offer_confirmation: Option<bool>,
 ) -> Result<AgentInputGateView, CommandError> {
-    Ok(input_verdict(
-        agents.sessions.gate_user_send(session.into()),
-    ))
+    Ok(input_verdict(if offer_confirmation == Some(true) {
+        agents.sessions.gate_context_send(session.into())
+    } else {
+        agents.sessions.gate_user_send(session.into())
+    }))
 }
 
 /// Writes an explicit send only while the target and pane guards still hold.
@@ -1821,6 +1824,7 @@ pub(crate) async fn agent_write_user_send(
     data: String,
     guards: Vec<AgentInputGuardSpec>,
     confirmed: Option<AgentInputConfirmationView>,
+    offer_confirmation: Option<bool>,
 ) -> Result<AgentInputGateView, CommandError> {
     let confirmed = input_confirmation(confirmed)?;
     let guards = guards
@@ -1832,6 +1836,12 @@ pub(crate) async fn agent_write_user_send(
             agents
                 .sessions
                 .write_confirmed_user_send(session.into(), data, ticket, guards)
+                .await?
+        }
+        None if offer_confirmation == Some(true) => {
+            agents
+                .sessions
+                .write_context_send(session.into(), data, guards)
                 .await?
         }
         None => {

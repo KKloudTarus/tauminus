@@ -550,6 +550,7 @@ pub struct InputRefused {
 enum GateMode<'a> {
     Automatic(Option<&'a InputConfirmation>),
     UserSend,
+    ContextSend,
     ConfirmedUserSend(&'a InputConfirmation),
 }
 
@@ -2364,6 +2365,13 @@ impl AgentSessions {
         self.check_locked(&mut self.book(), id, GateMode::UserSend)
     }
 
+    /// Check an explicit context paste and offer the original prompt's ticket on refusal.
+    /// # Errors
+    /// The refusal and, for an identified current prompt, its one-use confirmation.
+    pub fn gate_context_send(&self, id: SessionId) -> Result<(), Box<InputRefused>> {
+        self.check_locked(&mut self.book(), id, GateMode::ContextSend)
+    }
+
     /// The view's input epoch of `id` is now `epoch`: a write it decided at
     /// an older one is refused where its transport takes it. Kept as the
     /// newest seen, so a late call changes nothing. O(1), and O(n) over the
@@ -2427,6 +2435,19 @@ impl AgentSessions {
         guards: Vec<InputGuard>,
     ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
         self.write_gated(id, text, GateMode::UserSend, guards).await
+    }
+
+    /// Write explicit context, or return the offer for the prompt that refused the write.
+    /// # Errors
+    /// A session error, or the current gate refusal.
+    pub async fn write_context_send(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        self.write_gated(id, text, GateMode::ContextSend, guards)
+            .await
     }
 
     /// Send context after the user confirms this exact Needs input prompt.
@@ -2506,6 +2527,7 @@ impl AgentSessions {
                     GateMode::Automatic(None),
                 ),
                 GateMode::UserSend => (None, GateMode::UserSend),
+                GateMode::ContextSend => (None, GateMode::ContextSend),
                 GateMode::ConfirmedUserSend(_) => (
                     book.prompt_tickets.get(&id).cloned(),
                     GateMode::Automatic(None),
@@ -2637,14 +2659,17 @@ impl AgentSessions {
         }
         let confirmed = match mode {
             GateMode::Automatic(confirmed) => confirmed,
-            GateMode::UserSend => None,
+            GateMode::UserSend | GateMode::ContextSend => None,
             GateMode::ConfirmedUserSend(confirmed) => Some(confirmed),
         };
         let key = book.current_stream_key(id);
         let Some(key) = key else {
             return if confirmed.is_some() {
                 Err(hard(Refusal::Changed))
-            } else if matches!(mode, GateMode::UserSend) || meta.agent || meta.tmux_client {
+            } else if matches!(mode, GateMode::UserSend | GateMode::ContextSend)
+                || meta.agent
+                || meta.tmux_client
+            {
                 Err(hard(Refusal::Unknown))
             } else {
                 Ok(())
@@ -2664,7 +2689,12 @@ impl AgentSessions {
         if matches!(mode, GateMode::UserSend) {
             return agent_gate::check_user_send(&state).map_err(|reason| refused(reason, None));
         }
-        let reason = agent_gate::check(&state).err();
+        let reason = if matches!(mode, GateMode::ContextSend) {
+            agent_gate::check_user_send(&state)
+        } else {
+            agent_gate::check(&state)
+        }
+        .err();
         let prompt_source = state.source().filter(|_| {
             !meta.tmux_client && !state.is_stale() && reason == Some(Refusal::NeedsInput)
         });

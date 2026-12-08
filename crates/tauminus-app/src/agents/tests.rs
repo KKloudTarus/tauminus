@@ -1292,13 +1292,18 @@ async fn a_held_guard_call_requires_its_current_confirmation_at_the_receiver() {
     );
 
     let paste = "\x1b[200~src/main.rs\x1b[201~";
-    let unconfirmed = world.agents.write_user_send(id, paste.into(), Vec::new());
+    let preflight = world.agents.gate_context_send(id).unwrap_err();
+    assert_eq!(preflight.skip.refusal, Refusal::NeedsInput);
+    let unconfirmed = world
+        .agents
+        .write_context_send(id, paste.into(), Vec::new());
     tokio::pin!(unconfirmed);
-    tokio::select! {
-        result = &mut unconfirmed => assert_eq!(result.unwrap().unwrap_err().skip.refusal, Refusal::NeedsInput),
+    let refusal = tokio::select! {
+        result = &mut unconfirmed => result.unwrap().unwrap_err(),
         message = receiver.recv() => panic!("unconfirmed paste reached the receiver: {message:?}"),
-    }
-    let old = offered(&world, id);
+    };
+    assert_eq!(refusal, preflight);
+    let old = refusal.confirmation.unwrap();
     let pending = world
         .agents
         .write_confirmed_user_send(id, paste.into(), &old, Vec::new());
@@ -1359,7 +1364,7 @@ async fn context_paste_checks_the_confirmed_session_and_waits_for_the_receiver()
     );
     let ticket = world
         .agents
-        .gate_input(id, None)
+        .gate_context_send(id)
         .unwrap_err()
         .confirmation
         .unwrap();

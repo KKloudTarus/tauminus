@@ -15,7 +15,6 @@ import {
   agentsClient,
   applyAgentEvent,
   tauriAgents,
-  type AgentInputGateView,
   type AgentInputConfirmationView,
   type AgentRowView,
   type AgentKeyView,
@@ -540,7 +539,7 @@ export class AppShell {
   /** The agent client factory the tab strip reads an agent tab's live status through. */
   readonly agents: () => Promise<AgentsClient>;
   readonly diffNotes: DiffNotesClient | undefined;
-  readonly #gateUserSend: (session: number) => AgentInputGateView | Promise<AgentInputGateView>;
+  readonly #gateUserSend: AgentsClient["gateUserSend"];
   #agentRows = new Map<string, AgentRowView>();
   #agentRowsLoaded = false;
   #watchingAgentRows = false;
@@ -619,7 +618,9 @@ export class AppShell {
     this.agents = options.agents ?? agentsClient;
     this.diffNotes = options.diffNotes;
     this.#gateUserSend =
-      options.gateUserSend ?? (async (session) => (await this.agents()).gateUserSend(session));
+      options.gateUserSend ??
+      (async (session, offerConfirmation) =>
+        (await this.agents()).gateUserSend(session, offerConfirmation));
     if (options.agents) this.#ensureAgentRows();
     this.guard = options.guard ?? guardClient;
     this.dependencies = options.dependencies;
@@ -3595,13 +3596,7 @@ export class AppShell {
     ) {
       return Promise.resolve({ ok: false, reason: "The selected agent session changed." });
     }
-    const outcome = await this.sendDiffNotes(project, target.paneId, payload, [], confirmed);
-    if (!outcome.ok && !confirmed && outcome.reason === "the agent is waiting for your input") {
-      const offer = await (await this.agents()).gateInput(target.sessionId, null);
-      if (offer.kind === "skipped" && offer.confirmation)
-        return { ...outcome, confirmation: offer.confirmation };
-    }
-    return outcome;
+    return this.sendDiffNotes(project, target.paneId, payload, [], confirmed, true);
   }
 
   /**
@@ -4539,6 +4534,7 @@ export class AppShell {
     payload: string,
     sentNotes: readonly DiffNoteVersionSpec[],
     confirmed?: AgentInputConfirmationView,
+    offerConfirmation = false,
   ): Promise<UserSendOutcome> {
     if (payload.length === 0) {
       return { ok: false, reason: "No notes to send" };
@@ -4587,7 +4583,7 @@ export class AppShell {
       (sessionId) =>
         confirmed
           ? this.agents().then((agents) => agents.gateInput(sessionId, confirmed))
-          : this.#gateUserSend(sessionId),
+          : this.#gateUserSend(sessionId, offerConfirmation),
       () => {
         const pasted = defusePaste(asPaste(cleanPayload, true));
         controller.type(pasted, { paste: true, pasteConfirmed: true });
@@ -4595,6 +4591,7 @@ export class AppShell {
       () => (controller.sessionId === session ? verifyTarget() : "Session unavailable"),
       guards,
       confirmed,
+      offerConfirmation,
     );
     if (outcome.ok && this.diffNotes && sentNotes.length > 0) {
       try {

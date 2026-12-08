@@ -120,8 +120,8 @@ function createHarness(options?: { guardedHost?: boolean; files?: FilesClient })
           writesBySession.get(inner.id)?.push(data);
           await baseWrite(data);
         };
-        inner.writeUserSend = async (data) => {
-          const gate = agents.gateUserSend(inner.id);
+        inner.writeUserSend = async (data, _guards, confirmed, offerConfirmation) => {
+          const gate = agents.receiveUserSend(inner.id, confirmed, offerConfirmation);
           if (gate.kind !== "allowed") return gate;
           await inner.write(data);
           return { kind: "allowed" };
@@ -144,7 +144,7 @@ function createHarness(options?: { guardedHost?: boolean; files?: FilesClient })
     sessions,
     agents: () => Promise.resolve(agents),
     gateInput: () => agents.gateInput(),
-    gateUserSend: (session) => agents.gateUserSend(session),
+    gateUserSend: (session, offerConfirmation) => agents.gateUserSend(session, offerConfirmation),
     diffNotes,
     ...(options?.files ? { files: options.files } : {}),
     hosts,
@@ -302,6 +302,83 @@ const SAMPLE_HUNKS: Record<string, GitDiffHunkView[]> = {
 };
 
 describe("GitDiffTab diff line notes", () => {
+  it.each(["admission", "handoff"])(
+    "offers the refusing prompt's confirmation at %s and sends only the freshly confirmed path",
+    async (boundary) => {
+      const harness = createHarness();
+      const { shell, projects, agents, writesBySession } = harness;
+      const { added } = await projects.add({
+        host: null,
+        path: "/home/me/app",
+        name: "app",
+        origin: "manual",
+      });
+      await shell.projects.load();
+      const agent = harness.openAgent({
+        hostId: null,
+        hostLabel: "This computer",
+        projectId: added.id,
+        label: "Claude Code",
+        activity: "needsInput",
+      });
+      const controller = shell.workspace.terminal(agent.paneId)!;
+      const view = await render(<Root shell={shell} />);
+      await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+      const gate = agents.gateUserSend;
+      const checked = vi.spyOn(agents, "gateUserSend").mockImplementation((session, offer) => {
+        const result = gate(session, offer);
+        return result.kind === "skipped" && result.confirmation
+          ? { ...result, reason: "There is an open question." }
+          : result;
+      });
+      if (boundary === "handoff") checked.mockReturnValueOnce({ kind: "allowed" });
+      shell.showAgentPath(added.id, "docs/build.md");
+      const dialog = view.getByRole("dialog", { name: "Send path to agent" });
+      const send = dialog.getByRole("button", { name: "Send to agent" });
+      const confirm = dialog.getByRole("button", { name: /Confirm paste into Claude Code/ });
+      const writes = () => writesBySession.get(controller.sessionId!);
+      await send.click();
+      await expect
+        .element(dialog.getByRole("alert"))
+        .toHaveTextContent("There is an open question.");
+      expect(writes()).toEqual([]);
+      agents.report(agent.getKey(), {
+        activity: "needsInput",
+        source: "hook",
+        question: "A new question",
+      });
+      await confirm.click();
+      await expect
+        .element(dialog.getByRole("alert"))
+        .toHaveTextContent("status changed since confirmation");
+      expect(writes()).toEqual([]);
+      await send.click();
+      await confirm.click();
+      await vi.waitFor(() => expect(writes()).toEqual(["\u001b[200~docs/build.md\u001b[201~"]));
+
+      const originalSession = controller.sessionId!;
+      shell.showAgentPath(added.id, "docs/other.md");
+      await send.click();
+      await expect.element(confirm).toBeVisible();
+      shell.workspace.closeTab(agent.tabId);
+      const replacement = harness.openAgent({
+        hostId: null,
+        hostLabel: "This computer",
+        projectId: added.id,
+        label: "Claude Code",
+        activity: "needsInput",
+      });
+      const replacementController = shell.workspace.terminal(replacement.paneId)!;
+      await vi.waitFor(() => expect(replacementController.sessionId).toBeDefined());
+      await confirm.click();
+      await expect
+        .element(dialog.getByRole("alert"))
+        .toHaveTextContent("The selected agent session changed.");
+      expect(writesBySession.get(originalSession)).toEqual(["\u001b[200~docs/build.md\u001b[201~"]);
+      expect(writesBySession.get(replacementController.sessionId!)).toEqual([]);
+    },
+  );
+
   it("pastes the relative path and the reported upload destination into only the selected agent", async () => {
     const files = fakeFiles();
     const remote = "/tmp/tauminus-agent-fixture/flight_plan.txt";

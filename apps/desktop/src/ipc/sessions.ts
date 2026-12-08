@@ -319,6 +319,7 @@ export interface TerminalSession {
     data: string,
     guards: readonly AgentInputGuardView[],
     confirmed?: AgentInputConfirmationView,
+    offerConfirmation?: boolean,
   ): Promise<AgentInputGateView>;
   /**
    * The pane's input epoch is now `epoch`: a write decided at an older one
@@ -523,8 +524,16 @@ export const tauriSessions: SessionClient = {
       write: (data) => done(commands.sessionWrite(id, data)),
       writeAutomatic: (data, confirmed, guards) =>
         unwrap(commands.agentWriteInput(id, data, confirmed, [...guards])),
-      writeUserSend: (data, guards, confirmed) =>
-        unwrap(commands.agentWriteUserSend(id, data, [...guards], confirmed ?? null)),
+      writeUserSend: (data, guards, confirmed, offerConfirmation) =>
+        unwrap(
+          commands.agentWriteUserSend(
+            id,
+            data,
+            [...guards],
+            confirmed ?? null,
+            offerConfirmation ?? null,
+          ),
+        ),
       inputChanged: (epoch) => commands.agentInputChanged(id, epoch),
       writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
       resize: (next) => done(commands.sessionResize(id, next)),

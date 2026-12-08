@@ -380,9 +380,9 @@ export const commands = {
 	stamp: string,
 } | null, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed, guards })),
 	/**  Checks a live agent before a user-requested send. */
-	agentGateUserSend: (session: SessionHandle) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session })),
+	agentGateUserSend: (session: SessionHandle, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session, offerConfirmation })),
 	/**  Writes an explicit send only while the target and pane guards still hold. */
-	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[], confirmed: AgentInputConfirmationView | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards, confirmed })),
+	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[], confirmed: AgentInputConfirmationView | null, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards, confirmed, offerConfirmation })),
 	/**
 	 *  The pane of `session` left or joined a broadcast, or its sign-in state
 	 *  changed: an automatic write the view decided before `epoch` is refused

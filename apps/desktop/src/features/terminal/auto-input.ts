@@ -318,6 +318,7 @@ export class AutomaticInput {
     valid: () => string | undefined = () => undefined,
     guards: readonly AgentInputGuardView[] = [],
     confirmed?: AgentInputConfirmationView,
+    offerConfirmation = false,
   ): Promise<UserSendOutcome> {
     const session = controller.sessionId;
     const epoch = this.#epochs.get(controller);
@@ -349,7 +350,13 @@ export class AutomaticInput {
                 }),
               ]);
         if (verdict.kind === "skipped") {
-          return { ok: false, reason: verdict.reason };
+          return {
+            ok: false,
+            reason: verdict.reason,
+            ...(offerConfirmation && !confirmed && verdict.confirmation
+              ? { confirmation: verdict.confirmation }
+              : {}),
+          };
         }
       } catch {
         return { ok: false, reason: "Status unreadable" };
@@ -360,6 +367,7 @@ export class AutomaticInput {
       if (after) return { ok: false, reason: after };
       return new Promise<UserSendOutcome>((resolve) => {
         let failureReason: string | undefined;
+        let confirmation: AgentInputConfirmationView | undefined;
         const admission: AutomaticAdmission = {
           write: async (stream, data) => {
             const until = Date.now() + RETRY_FOR_MS;
@@ -371,9 +379,10 @@ export class AutomaticInput {
               }
               let verdict: AgentInputGateView;
               try {
-                const pending = confirmed
-                  ? stream.writeUserSend(data, guards, confirmed)
-                  : stream.writeUserSend(data, guards);
+                const pending =
+                  offerConfirmation || confirmed
+                    ? stream.writeUserSend(data, guards, confirmed, offerConfirmation)
+                    : stream.writeUserSend(data, guards);
                 // oxlint-disable-next-line no-await-in-loop -- a retry follows a busy answer
                 verdict = await pending;
               } catch (error) {
@@ -384,6 +393,8 @@ export class AutomaticInput {
               if (verdict.kind === "allowed") return true;
               if (!verdict.busy || Date.now() + wait > until) {
                 failureReason = verdict.reason;
+                if (offerConfirmation && !confirmed)
+                  confirmation = verdict.confirmation ?? undefined;
                 return false;
               }
               // oxlint-disable-next-line no-await-in-loop -- each try waits on the one before
@@ -392,7 +403,13 @@ export class AutomaticInput {
           },
           finish: (sent) => {
             resolve(
-              sent ? { ok: true } : { ok: false, reason: failureReason ?? "Paste was cancelled" },
+              sent
+                ? { ok: true }
+                : {
+                    ok: false,
+                    reason: failureReason ?? "Paste was cancelled",
+                    ...(confirmation && { confirmation }),
+                  },
             );
           },
         };
