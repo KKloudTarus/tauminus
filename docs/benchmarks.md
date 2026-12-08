@@ -3,6 +3,36 @@
 Measurements that back performance claims. Each entry records the build, the
 machine, and the exact command, so it can be repeated.
 
+## Four-pane mixed load
+
+The opt-in Linux `Mixed-load bench` workflow builds the release desktop with
+`VITE_TAUMINUS_BENCH=1 pnpm exec vite build --mode bench-mixed`. Three panes run
+`xtask flood yes 60` while the fourth measures input-to-paint latency. One local
+fixture process reports Working through its agent PTY once a second. The Files
+queue copies a selected remote file into an empty local folder using the Files
+page's copy command. The read-only loopback SFTP server paces the 32 MiB download at 256 KiB/s.
+The measured desktop has only the loopback network interface.
+
+The runner samples the backend and its WebKit descendants about once per second.
+The RSS budget applies to the sum of WebKit RSS. Every in-flood sample must be
+within 50,000,000 bytes of the four-pane idle median taken before starting the
+agent and download. The process identities must match throughout both windows.
+Dropped frames must stay below 5% using per-gap drops, lost frames relative to
+60 Hz, and the fraction of completed 60 Hz deadlines with no matching callback.
+Timing the origin and each callback to the nearest millisecond leaves up to
+1 ms of uncertainty in their difference. If either neighboring refresh is
+plausible, the callback matches the earliest available one. The
+window ends when the last of the three panes parses its flood completion marker.
+An input already in flight contributes its observed latency. Input p99 must stay below 50 ms. At least 100 probes
+must span the timed flood, with gaps no longer than three seconds. Adjacent readings
+must show fresh parsed writes and render events in every visible flooding pane and simultaneous progress on
+the agent PTY and download with no interior gaps. The continuous interval must
+reach within 2.5 s of both ends of the flood (one sample plus scheduling). The report records
+the actual values, terminal session IDs, agent key, transfer ID and timed progress
+samples. It also checks that all three flood commands finish and verifies the
+published download against the source. Run the workflow manually or push a
+`measure/mixed-load/**` branch. Its artifact contains `mixed.json` and the logs.
+
 ## Large-list budgets
 
 The List performance job runs one Chromium worker against a production build of the desktop
@@ -103,7 +133,8 @@ Changing a visible span outside CodeMirror 100 times at the same cadence took
 18.2 ms p95 with the same post-frame check. A `MessageChannel` task posted from
 the first frame of each editor input measured 18.4 ms p95. These observations
 time JavaScript callbacks. The time at which the display presented the glyph
-remains unmeasured. [Native report and samples](https://github.com/hofang42/tauminus/actions/runs/48077726565/artifacts/16178567751)
+remains unmeasured. The `bench-windows-latest-auto` artifact contains the native
+report and samples. [Windows benchmark run](https://github.com/hofang42/tauminus/actions/runs/48077726565)
 
 ### Release measurements on the hosted runners
 
@@ -604,4 +635,5 @@ callback, which also carried the matching echo. That interval includes
 the trip through the PTY and scheduling the webview callback. The trace
 cannot separate those costs. The blank-page callbacks ran at about 60 Hz
 on both runners. Their power reports omit the physical refresh rate.
-[DOM trace](https://github.com/hofang42/tauminus/actions/runs/47991569395/artifacts/16138667020) · [Auto trace](https://github.com/hofang42/tauminus/actions/runs/47991569395/artifacts/16139130221)
+The traces are in the `bench-macos-latest-dom` and `bench-macos-latest-auto`
+artifacts. [Benchmark run](https://github.com/hofang42/tauminus/actions/runs/47991569395)
