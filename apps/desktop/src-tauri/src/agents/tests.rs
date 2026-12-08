@@ -262,14 +262,14 @@ mod sessions {
             let rows = agents.rows();
             serde_json::to_value(AgentRowView::from(&rows[0])).unwrap()
         };
-        let stamp = |seq, at| Stamp {
+        let stamp = |seq, elapsed_ms| Stamp {
             seq,
-            at: HostTime(at),
+            at: HostTime(1_700_000_000_000 + elapsed_ms),
         };
 
         let working = observe(Evidence::Osc7501(stamp(1, 50), StatusState::Working), None);
         assert_eq!(working["activity"], "working");
-        assert_eq!(working["changedMs"], 50.0);
+        assert_eq!(working["changedMs"], 1_700_000_000_050.0);
 
         let prompt = observe(
             Evidence::Screen(
@@ -286,22 +286,22 @@ mod sessions {
         );
         assert_eq!(prompt["activity"], "needsInput");
         assert_eq!(prompt["inputKind"], "permission");
-        assert_eq!(prompt["changedMs"], 100.0);
+        assert_eq!(prompt["changedMs"], 1_700_000_000_100.0);
         assert_eq!(
             prompt["explanation"]["confirmed"],
             serde_json::json!({
-                "source": "screen", "observedMs": 100.0,
+                "source": "screen", "observedMs": 1_700_000_000_100.0,
                 "text": "Allow edit?", "rule": "permission", "version": 7
             })
         );
 
         let cleared = observe(Evidence::Screen(stamp(2, 300), ScreenReport::Idle), None);
         assert_eq!(cleared["activity"], "working");
-        assert_eq!(cleared["changedMs"], 300.0);
+        assert_eq!(cleared["changedMs"], 1_700_000_000_300.0);
         assert_eq!(
             cleared["explanation"]["confirmed"],
             serde_json::json!({
-                "source": "osc7501", "observedMs": 50.0,
+                "source": "osc7501", "observedMs": 1_700_000_000_050.0,
                 "text": "Working", "rule": null, "version": null
             })
         );
