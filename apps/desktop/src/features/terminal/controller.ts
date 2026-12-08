@@ -431,6 +431,7 @@ export class TerminalController {
   readonly #runtime: RuntimeEvents | undefined;
   /** Whether this pane is a pane of a control-mode client, whose queries tmux answers itself. */
   #controlPane = false;
+  #verifiedNotePasteEpoch: number | undefined;
   /** Cursor position queries (DSR 6) a tmux pane's program sent, not yet answered. */
   #cursorQueries = 0;
   /** The last bytes of output, where a query may have started. */
@@ -599,12 +600,14 @@ export class TerminalController {
         readonly kind: "paste";
         readonly request: PasteRequest;
         readonly data: string;
+        readonly explicitPaste?: boolean;
         readonly delivery?: GuardDelivery;
         readonly broadcast?: () => void;
       }
     | {
         readonly kind: "input";
         readonly data: string;
+        readonly explicitPaste?: boolean;
         readonly delivery?: GuardDelivery;
         readonly broadcast?: () => void;
       }
@@ -939,6 +942,22 @@ export class TerminalController {
         void this.#refreshGhost();
       });
     }
+    // Capture redraws start by restoring the normal screen. That invalidates
+    // note delivery evidence even when an older tmux cannot report mode 2004
+    // and ordinary keyboard paste keeps using xterm's last known setting.
+    for (const final of ["h", "l", "r"]) {
+      this.terminal.parser.registerCsiHandler({ prefix: "?", final }, (params) => {
+        if (this.#controlPane && this.#outputEpochs[0]?.epoch === this.#openEpoch) {
+          for (const mode of params) {
+            if (mode === 2004)
+              this.#verifiedNotePasteEpoch = final === "h" ? this.#openEpoch : undefined;
+            else if (mode === 47 || mode === 1047 || mode === 1049)
+              this.#verifiedNotePasteEpoch = undefined;
+          }
+        }
+        return false;
+      });
+    }
     // iTerm2 shell integration identifies itself separately from its OSC 133
     // prompt marks. Remember only a bounded shell name for this session.
     this.terminal.parser.registerOscHandler(1337, (data) => {
@@ -1039,7 +1058,11 @@ export class TerminalController {
       if (broadcast && !holdBroadcast) this.#onInput?.(data);
       if (data === "\u0003") this.interrupt();
       else
-        this.type(data, { paste: true, broadcast: holdBroadcast, accepted: this.#phoneAccepted });
+        this.#typeInput(data, {
+          checkPaste: true,
+          broadcast: holdBroadcast,
+          accepted: this.#phoneAccepted,
+        });
     });
     this.terminal.onBinary((data) => {
       if (!this.inputLocked) {
@@ -1614,6 +1637,28 @@ export class TerminalController {
     return acknowledgement;
   }
 
+  /** Why multiline diff notes cannot safely be inserted into this agent. */
+  get diffNotePasteProblem(): string | undefined {
+    const tmux = this.#spec.kind === "runtime" && this.#spec.key.instance.startsWith("tmux:");
+    if (tmux && !this.#controlPane) {
+      // The ordinary tmux client enables paste on its outer PTY independently of the pane.
+      return "This tmux attachment cannot verify the agent pane’s paste mode. Your notes are saved. Copy the preview or choose another agent.";
+    }
+    if (
+      this.terminal.modes.bracketedPasteMode &&
+      (!tmux || this.#verifiedNotePasteEpoch === this.#openEpoch)
+    ) {
+      return undefined;
+    }
+    const hint = tmux
+      ? " Stock tmux 3.7 or later can report the pane’s existing mode on reattach."
+      : "";
+    return (
+      "Could not verify bracketed paste. Your notes are saved. Enable bracketed paste in this agent while the tab is open, or choose another agent." +
+      hint
+    );
+  }
+
   /** Whether the shell is asking for a password or another secret now. */
   get atSecretPrompt(): boolean {
     return atSecretPrompt(this.terminal.buffer.active);
@@ -2055,9 +2100,9 @@ export class TerminalController {
    */
   typeShared(data: string): void {
     const pasted = pastedText(data);
-    this.type(
+    this.#typeInput(
       pasted === undefined ? data : asPaste(pasted, this.terminal.modes.bracketedPasteMode),
-      { paste: true },
+      { checkPaste: true },
     );
   }
 
@@ -2171,6 +2216,27 @@ export class TerminalController {
     data: string,
     options?: {
       paste?: boolean;
+      pasteConfirmed?: boolean;
+      broadcast?: boolean;
+      snippetAsk?: (request: GuardRequest) => Promise<boolean>;
+    },
+  ): void {
+    const explicitPaste = options?.paste === true;
+    this.#typeInput(data, {
+      checkPaste: explicitPaste,
+      explicitPaste,
+      ...(options?.snippetAsk ? { snippetAsk: options.snippetAsk } : {}),
+      ...(options?.pasteConfirmed ? { pasteConfirmed: true } : {}),
+      ...(options?.broadcast ? { broadcast: true } : {}),
+    });
+  }
+
+  #typeInput(
+    data: string,
+    options?: {
+      checkPaste?: boolean;
+      explicitPaste?: boolean;
+      pasteConfirmed?: boolean;
       broadcast?: boolean;
       accepted?: (() => void) | undefined;
       snippetAsk?: (request: GuardRequest) => Promise<boolean>;
@@ -2178,7 +2244,7 @@ export class TerminalController {
   ): void {
     if (this.inputLocked || this.#automatic?.claimed || (this.#automatic && !data)) return;
     if (this.#accepting && !this.#automatic) {
-      this.#accepting.follow.push(() => this.type(data, options));
+      this.#accepting.follow.push(() => this.#typeInput(data, options));
       return;
     }
     const delivery = this.#claimDelivery();
@@ -2199,7 +2265,9 @@ export class TerminalController {
       this.#noteTyping(data);
       this.#checkFill();
     }
-    const fromPaste = options?.paste === true;
+    const fromPaste = options?.checkPaste === true;
+    const explicitPaste = options?.explicitPaste === true;
+    const pasteConfirmed = options?.pasteConfirmed === true;
     const broadcast =
       options?.accepted ?? (options?.broadcast === true ? () => this.#onInput?.(data) : undefined);
     if (
@@ -2217,14 +2285,15 @@ export class TerminalController {
     if (this.#pasteQueue.length > 0) {
       if (
         fromPaste &&
-        (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
+        ((!pasteConfirmed && this.#config.paste === "ask") || this.#guardSource?.prod()) &&
         isMultiLinePaste(data)
       ) {
-        this.#enqueuePaste(data, broadcast, delivery);
+        this.#enqueuePaste(data, broadcast, delivery, explicitPaste);
       } else {
         this.#pasteQueue.push({
           kind: "input",
           data,
+          ...(explicitPaste ? { explicitPaste: true } : {}),
           ...(delivery ? { delivery } : {}),
           ...(broadcast ? { broadcast } : {}),
         });
@@ -2236,22 +2305,23 @@ export class TerminalController {
         broadcast !== undefined &&
         (options?.accepted !== undefined ||
           this.#guard.pending ||
+          explicitPaste ||
           (fromPaste && (isMultiLinePaste(data) || pastedText(data) !== undefined)));
       if (defer) {
-        this.#guard.input(data, broadcast, delivery);
+        this.#guard.input(data, broadcast, delivery, undefined, explicitPaste);
       } else {
         broadcast?.();
-        this.#guard.input(data, undefined, delivery);
+        this.#guard.input(data, undefined, delivery, undefined, explicitPaste);
       }
     } else if (
       fromPaste &&
-      (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
+      ((!pasteConfirmed && this.#config.paste === "ask") || this.#guardSource?.prod()) &&
       isMultiLinePaste(data)
     ) {
-      this.#enqueuePaste(data, broadcast, delivery);
+      this.#enqueuePaste(data, broadcast, delivery, explicitPaste);
     } else if (this.#guard) {
       broadcast?.();
-      this.#guard.input(data, undefined, delivery);
+      this.#guard.input(data, undefined, delivery, undefined, explicitPaste);
     } else {
       broadcast?.();
       this.#deliver(data, delivery);
@@ -2268,7 +2338,12 @@ export class TerminalController {
     this.#input.push({ kind: "text", data });
   }
 
-  #enqueuePaste(data: string, broadcast?: () => void, delivery?: GuardDelivery): void {
+  #enqueuePaste(
+    data: string,
+    broadcast?: () => void,
+    delivery?: GuardDelivery,
+    explicitPaste?: boolean,
+  ): void {
     const request: PasteRequest = {
       text: pasteBody(data),
       lines: pasteLineCount(data),
@@ -2277,6 +2352,7 @@ export class TerminalController {
       kind: "paste",
       request,
       data,
+      ...(explicitPaste ? { explicitPaste: true } : {}),
       ...(delivery ? { delivery } : {}),
       ...(broadcast ? { broadcast } : {}),
     });
@@ -2305,25 +2381,35 @@ export class TerminalController {
     const pending = this.#pasteQueue.shift();
     if (!pending || pending.kind !== "paste") return;
     if (paste && !this.#disposed && !this.inputLocked) {
-      this.#flushHeldInput(pending.data, pending.broadcast, pending.delivery);
+      this.#flushHeldInput(
+        pending.data,
+        pending.broadcast,
+        pending.delivery,
+        pending.explicitPaste,
+      );
     } else pending.delivery?.drop();
     while (this.#pasteQueue[0]?.kind === "input") {
       const next = this.#pasteQueue.shift();
       if (paste && next && !this.#disposed && !this.inputLocked) {
-        this.#flushHeldInput(next.data, next.broadcast, next.delivery);
+        this.#flushHeldInput(next.data, next.broadcast, next.delivery, next.explicitPaste);
       } else next?.delivery?.drop();
     }
     this.#notify();
     if (this.#pasteQueue.length === 0) this.focus();
   }
 
-  #flushHeldInput(data: string, broadcast?: () => void, delivery?: GuardDelivery): void {
+  #flushHeldInput(
+    data: string,
+    broadcast?: () => void,
+    delivery?: GuardDelivery,
+    explicitPaste?: boolean,
+  ): void {
     if (this.#guard && this.#guardSource?.active()) {
-      this.#guard.input(data, broadcast, delivery);
+      this.#guard.input(data, broadcast, delivery, undefined, explicitPaste);
     } else {
       broadcast?.();
       if (this.#guard) {
-        this.#guard.input(data, undefined, delivery);
+        this.#guard.input(data, undefined, delivery, undefined, explicitPaste);
       } else {
         this.#deliver(data, delivery);
       }
@@ -3243,7 +3329,7 @@ export class TerminalController {
         const setAside = this.#setAsideCache;
         this.#setAsideCache = false;
         if (this.#spec.kind === "plain-agent" && opened.agentKey) {
-          const { label, hostId, hostLabel, exited } = this.#spec;
+          const { label, hostId, hostLabel, exited, project, folder } = this.#spec;
           const conversation = opened.conversation ?? this.#spec.conversation;
           this.#setSpec({
             kind: "plain-agent",
@@ -3251,6 +3337,8 @@ export class TerminalController {
             hostId,
             hostLabel,
             key: opened.agentKey,
+            ...(project !== undefined ? { project } : {}),
+            ...(folder !== undefined ? { folder } : {}),
             ...(conversation ? { conversation } : {}),
             ...(exited ? { exited } : {}),
           });
@@ -3422,6 +3510,11 @@ export class TerminalController {
     return { ...spec, takeRequest: once(request) };
   }
 
+  /** Whether this pane took a plain-agent launch request of its own. */
+  get hasPlainAgentRequest(): boolean {
+    return this.#agentRequest !== undefined;
+  }
+
   /**
    * Starts a new agent from the same request after the connection to the
    * last one was lost. The person asks for it: the earlier process may
@@ -3444,6 +3537,8 @@ export class TerminalController {
       label: this.#spec.label,
       hostId: this.#spec.hostId,
       hostLabel: this.#spec.hostLabel,
+      ...(this.#spec.project === undefined ? {} : { project: this.#spec.project }),
+      ...(this.#spec.folder === undefined ? {} : { folder: this.#spec.folder }),
       takeRequest: once(request),
     });
     this.#reopen();
