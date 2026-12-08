@@ -409,7 +409,7 @@ export function HostToolsDialog({
       size="lg"
       title={compact && level === "page" ? section : "Host tools"}
       label="Host tools"
-      backToMore={backToMore}
+      backLabel={backToMore && !editing && level !== "page" ? "Back to More" : "Back"}
       className="tm-host-tools"
       dirty={dirty && !savingTunnel && !snippetSaving}
       dismissBlocked={

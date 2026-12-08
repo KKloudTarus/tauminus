@@ -904,7 +904,7 @@ export function SettingsDialog({
     <Dialog
       size="lg"
       title="Settings"
-      backToMore={backToMore}
+      backLabel={backToMore && !showGroup && !searching ? "Back to More" : "Back"}
       className="tm-settings"
       dirty={dirty || highlightDirty}
       leaveRef={leave}

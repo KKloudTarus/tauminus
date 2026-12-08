@@ -55,8 +55,10 @@ export function Inspector({
   editor,
   onOpenFile,
   phone,
+  screenTab,
 }: {
   phone?: PhonePanel | undefined;
+  screenTab?: "files" | "changes" | undefined;
   onOpenFile?: () => void;
   store: InspectorStore;
   project: ProjectView | undefined;
@@ -66,7 +68,7 @@ export function Inspector({
   editor?: EditorStore;
 }) {
   const frame = useFrame();
-  const active = visible && (frame.inspectorVisible ?? true);
+  const active = visible && (screenTab !== undefined || (frame.inspectorVisible ?? true));
   const [adding, setAdding] = useState(false);
   const hostSnapshot = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const vaultSnapshot = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
@@ -133,6 +135,7 @@ export function Inspector({
         <TreePane
           key={JSON.stringify([project.id, project.host, project.path, context])}
           phone={phone}
+          screenTab={screenTab}
           gitClient={store.git}
           tree={tree}
           portsSelected={portsProject === project.id}
@@ -168,8 +171,10 @@ function TreePane({
   editor,
   onOpenFile,
   phone,
+  screenTab,
 }: {
   phone?: PhonePanel | undefined;
+  screenTab?: "files" | "changes" | undefined;
   onOpenFile?: () => void;
   gitClient: GitClient | undefined;
   portsSelected: boolean;
@@ -183,7 +188,7 @@ function TreePane({
 }) {
   const frame = useFrame();
   const [fileTab, setFileTab] = useState<"files" | "changes">("files");
-  const tab = phone?.panel ?? (portsSelected ? "ports" : fileTab);
+  const tab = phone?.panel ?? screenTab ?? (portsSelected ? "ports" : fileTab);
   const setTab = (next: "files" | "changes" | "ports") => {
     selectPorts(next === "ports");
     if (next !== "ports") setFileTab(next);
@@ -607,7 +612,7 @@ function TreePane({
   }, [rows, state.folders]);
   return (
     <>
-      {!phone && (
+      {!phone && !screenTab && (
         <div
           className="inspector-tabs"
           role="tablist"
