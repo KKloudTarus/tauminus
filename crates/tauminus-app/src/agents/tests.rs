@@ -1275,6 +1275,75 @@ async fn user_send_refuses_unknown_and_waiting_with_no_ticket_or_queued_bytes() 
 }
 
 #[tokio::test]
+async fn a_held_guard_call_requires_its_current_confirmation_at_the_receiver() {
+    use crate::ports::TerminalInput;
+    use std::task::Poll;
+
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    let key = idle_agent(&world, &web, id.get()).await;
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    let held = HashSet::from([(web, token(1))]);
+    world.agents.set_guard_permissions(held.clone());
+    assert_eq!(
+        row(&world.agents, &key).state.activity(),
+        Activity::NeedsInput
+    );
+
+    let paste = "\x1b[200~src/main.rs\x1b[201~";
+    let unconfirmed = world.agents.write_user_send(id, paste.into(), Vec::new());
+    tokio::pin!(unconfirmed);
+    tokio::select! {
+        result = &mut unconfirmed => assert_eq!(result.unwrap().unwrap_err().skip.refusal, Refusal::NeedsInput),
+        message = receiver.recv() => panic!("unconfirmed paste reached the receiver: {message:?}"),
+    }
+    let old = offered(&world, id);
+    let pending = world
+        .agents
+        .write_confirmed_user_send(id, paste.into(), &old, Vec::new());
+    tokio::pin!(pending);
+    let message = tokio::select! {
+        result = &mut pending => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    // Replace the held prompt within one clock tick, after admission.
+    world.agents.set_guard_permissions(HashSet::new());
+    world.agents.set_guard_permissions(held);
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("stale consent wrote bytes"), |()| true),
+        Poll::Ready(None)
+    );
+    assert_eq!(
+        pending.await.unwrap().unwrap_err().skip.refusal,
+        Refusal::Changed
+    );
+    let current = offered(&world, id);
+    assert_ne!(old, current);
+    let send = world
+        .agents
+        .write_confirmed_user_send(id, paste.into(), &current, Vec::new());
+    tokio::pin!(send);
+    let message = tokio::select! {
+        result = &mut send => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    let (content, delivery) = message.split_delivery();
+    assert_eq!(content, TerminalInput::Text(paste.into()));
+    let delivery = delivery.unwrap();
+    assert_eq!(
+        delivery.poll_start(|| Poll::Ready(()), |()| true),
+        Poll::Ready(Some(()))
+    );
+    delivery.finished();
+    send.await.unwrap().unwrap();
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn context_paste_checks_the_confirmed_session_and_waits_for_the_receiver() {
     use crate::ports::TerminalInput;
     use std::task::Poll;

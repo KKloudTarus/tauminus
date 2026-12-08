@@ -69,7 +69,13 @@ export function SendNotesDialog({
         setError(outcome.reason);
       }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Could not send notes.");
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : title
+            ? "Could not send context."
+            : "Could not send notes.",
+      );
     } finally {
       setSending(false);
     }

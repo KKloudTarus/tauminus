@@ -4570,7 +4570,7 @@ export class AppShell {
       if (this.#latched(targetPaneId) || paneController.atSecretPrompt) {
         return "the terminal is asking for a password or another secret";
       }
-      return paneController.diffNotePasteProblem;
+      return paneController.agentPasteProblem(sentNotes === undefined || sentNotes.length > 0);
     };
     const initialProblem = verifyTarget();
     if (initialProblem) {

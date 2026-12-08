@@ -2359,7 +2359,10 @@ describe("a cached runtime pane on a host link", () => {
     pane.sessions.resolveOpen();
     pane.sessions.events.onOutput(bytesOf("\u001b[?2004h"));
     await vi.waitFor(() => expect(pane.controller.terminal.modes.bracketedPasteMode).toBe(true));
-    expect(pane.controller.diffNotePasteProblem).toContain("cannot verify the agent pane");
+    expect(pane.controller.agentPasteProblem(true)).toContain("cannot verify the agent pane");
+    expect(pane.controller.agentPasteProblem(false)).toBe(
+      "This tmux attachment cannot verify the agent pane’s paste mode. Choose another agent.",
+    );
   });
 
   /** A pane cached over "cached top", attached again by a client that marks no first screen. */

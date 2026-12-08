@@ -876,23 +876,31 @@ impl Book {
         self.tracking.get(host).copied().unwrap_or_default()
     }
 
-    fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
-        let permission = record.agent.as_ref().and_then(|token| {
+    /// Status shown to the user and checked under the same lock at input handoff.
+    fn effective_state(&self, key: &SessionKey, record: &Record) -> (AgentState, bool) {
+        match record.agent.as_ref().and_then(|token| {
             self.guard_permissions
                 .get(&(key.host.clone(), token.clone()))
-        });
+        }) {
+            Some(since) => (record.state.awaiting_guard(*since), true),
+            None => (record.state, false),
+        }
+    }
+
+    fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
+        let (state, guard_held) = self.effective_state(key, record);
         AgentRow {
             key: key.clone(),
             agent: record.agent.clone(),
             cli: record.cli,
             project: record.project.clone(),
-            guard_held: permission.is_some(),
-            state: permission.map_or(record.state, |since| record.state.awaiting_guard(*since)),
+            guard_held,
+            state,
             question: record
                 .question
                 .as_ref()
                 .and_then(|(revision, asked, text)| {
-                    (permission.is_none()
+                    (!guard_held
                         && record.state.prompt_revision() == *revision
                         && !record.state.is_stale())
                     .then(|| (*asked, text.clone()))
@@ -995,6 +1003,11 @@ impl AgentSessions {
             })
             .collect();
         for key in changed {
+            // A second permission can arrive within the same clock tick. Its
+            // matching timestamp cannot extend consent for the previous one.
+            if let Some(id) = book.records.get(&key).and_then(|record| record.attached) {
+                book.prompt_tickets.remove(&id);
+            }
             self.publish(&book, &key);
         }
     }
@@ -2579,7 +2592,7 @@ impl AgentSessions {
                 .is_some_and(|current| current.offer == ticket.offer)
             && self.sessions.meta(id).is_ok()
             && book.records.get(&ticket.offer.key).is_some_and(|record| {
-                let state = record.state;
+                let (state, _) = book.effective_state(&ticket.offer.key, record);
                 !state.is_stale()
                     && agent_gate::check(&state) == Err(Refusal::NeedsInput)
                     && ticket.revision == state.prompt_revision()
@@ -2624,7 +2637,7 @@ impl AgentSessions {
                 Ok(())
             };
         };
-        let state = book.records[&key].state;
+        let (state, _) = book.effective_state(&key, &book.records[&key]);
         let refused = |refusal, confirmation| {
             Box::new(InputRefused {
                 skip: GateSkip {
