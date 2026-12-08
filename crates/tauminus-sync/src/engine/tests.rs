@@ -17,8 +17,10 @@ use super::*;
 use crate::seal::Kdf;
 use crate::target::Folder;
 
+mod demo_m9;
+
 struct Device {
-    hosts: HostBook,
+    hosts: Arc<HostBook>,
     snippets: SnippetBook,
     trust: Trust,
     remote: Remote,
@@ -34,9 +36,11 @@ fn scratch(name: &str) -> PathBuf {
 async fn device(dir: &Path, target: &Arc<Folder>, key: SyncKey) -> Device {
     std::fs::create_dir_all(dir).unwrap();
     Device {
-        hosts: HostBook::open(Arc::new(JsonHostStore::new(dir.join("hosts.json"))))
-            .await
-            .unwrap(),
+        hosts: Arc::new(
+            HostBook::open(Arc::new(JsonHostStore::new(dir.join("hosts.json"))))
+                .await
+                .unwrap(),
+        ),
         snippets: SnippetBook::open(Arc::new(JsonSnippetStore::new(dir.join("snippets.json"))))
             .await
             .unwrap(),
@@ -53,11 +57,15 @@ async fn device(dir: &Path, target: &Arc<Folder>, key: SyncKey) -> Device {
 
 impl Device {
     async fn sync(&self) -> Merged {
+        self.sync_with_projects(None).await
+    }
+
+    async fn sync_with_projects(&self, projects: Option<&tauminus_app::Projects>) -> Merged {
         Syncer::default()
             .run(
                 &self.hosts,
                 &self.snippets,
-                None,
+                projects,
                 None,
                 &self.trust,
                 &self.remote,
@@ -477,6 +485,152 @@ async fn a_held_setting_waits_across_restart_and_accepts_only_the_value_reviewed
 }
 
 #[tokio::test]
+async fn a_bad_peer_cell_and_reported_held_clashes_leave_valid_settings_available() {
+    use tauminus_domain::settings::{SettingsDoc, Value as Setting};
+
+    let (a, b, root) = pair("peer-setting-cell").await;
+    let host = HostId::parse("work").unwrap();
+    let mut settings = SettingsDoc::default();
+    for values in [&mut settings.app, settings.hosts.entry(host).or_default()] {
+        values.insert("terminal.clipboard".into(), Setting::Text("write".into()));
+    }
+    settings
+        .app
+        .insert("files.wrap".into(), Setting::Bool(true));
+    let mut initial = SyncData {
+        settings: Some(settings),
+        ..Default::default()
+    };
+    let local = sync_projects(&b.remote, initial.clone()).await.data;
+    initial
+        .settings
+        .as_mut()
+        .unwrap()
+        .app
+        .insert("appearance.theme".into(), Setting::Text("light".into()));
+    sync_projects(&a.remote, initial).await;
+    let (receiver, _) = b.remote.inner.load().unwrap();
+    let (sender, _) = a.remote.inner.load().unwrap();
+    let target = Folder::new(root.join("target"));
+    let name = object_name(&sender.device, sender.seq);
+    let (_, mut peer) = objects(&target, &a.remote.inner.key)
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .unwrap();
+    let wire_doc = &mut peer["documents"]["settings"]["doc"];
+    let mut doc: Doc = serde_json::from_value(wire_doc.take()).unwrap();
+    let app = &mut doc.records.get_mut("setting:app").unwrap().fields;
+    let mut bad = app["files.wrap"].clone();
+    bad.value = serde_json::json!({"raw": "invalid JSON"});
+    app.insert("future.broken".into(), bad);
+    let mut clashes = Vec::new();
+    for record in ["setting:app", "setting:host/work"] {
+        let cell = &doc.records[record].fields["terminal.clipboard"];
+        clashes.push(serde_json::json!({
+            "record": record, "field": "terminal.clipboard", "kept": cell.value,
+            "lost": "both", "loser": receiver.device,
+            "winner": cell.at
+        }));
+    }
+    *wire_doc = serde_json::to_value(doc).unwrap();
+    peer["clashes"] = Value::Array(clashes);
+    let seq = sender.seq + 1;
+    peer["seq"] = seq.into();
+    let name = object_name(&sender.device, seq);
+    let bytes = pack(&serde_json::to_vec(&peer).unwrap()).unwrap();
+    target
+        .put_new(&name, &a.remote.inner.key.seal(&name, &bytes).unwrap())
+        .unwrap();
+    let merged = sync_projects(&b.remote, local).await;
+    assert!(
+        merged
+            .notices
+            .iter()
+            .any(|notice| notice.contains("invalid settings entries"))
+    );
+    for record in ["setting:app", "setting:host/work"] {
+        assert!(
+            merged
+                .clashes
+                .iter()
+                .any(|clash| clash.record == record && clash.field == "terminal.clipboard")
+        );
+    }
+    let app = &merged.data.settings.as_ref().unwrap().app;
+    assert_eq!(app["files.wrap"], Setting::Bool(true));
+    assert_eq!(app["appearance.theme"], Setting::Text("light".into()));
+    assert!(!app.contains_key("future.broken"));
+    assert!(b.remote.history().await.unwrap().conflicts.is_empty());
+}
+
+#[tokio::test]
+async fn an_oversized_held_batch_preserves_local_values_and_other_documents() {
+    use tauminus_domain::settings::{SettingsDoc, Value as Setting};
+    let (a, b, _) = pair("held-review-limit").await;
+    let mut settings = SettingsDoc::default();
+    for n in 0..=MAX_CLASHES {
+        let host = HostId::parse(&format!("host-{n}")).unwrap();
+        settings
+            .hosts
+            .entry(host)
+            .or_default()
+            .insert("terminal.clipboard".into(), Setting::Text("both".into()));
+    }
+    let mut from = project_data("source");
+    from.settings = Some(settings);
+    sync_projects(&a.remote, from).await;
+    let incoming = sync_projects(
+        &b.remote,
+        SyncData {
+            settings: Some(SettingsDoc::default()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        incoming
+            .notices
+            .iter()
+            .any(|n| n.contains("held settings need review"))
+    );
+    assert_eq!(incoming.data.settings, Some(SettingsDoc::default()));
+    assert_eq!(incoming.data.projects.synced().count(), 3);
+    assert!(b.remote.history().await.unwrap().conflicts.is_empty());
+}
+
+#[tokio::test]
+async fn local_history_compares_shared_edits_with_the_last_published_snapshot_after_restart() {
+    use tauminus_domain::settings::{SettingsDoc, Value as Setting};
+    let (a, _, root) = pair("pending-local-status").await;
+    let mut data = SyncData {
+        settings: Some(SettingsDoc::default()),
+        ..project_data("local")
+    };
+    data.preferences.hosts = false;
+    let mut data = sync_projects(&a.remote, data).await.data;
+    let a = restarted(a, &root, "a");
+    let history = |local: &SyncData| {
+        Remote::local_history(&a.remote.inner.state_path, &a.remote.inner.key, Some(local)).unwrap()
+    };
+    assert!(!history(&data).pending);
+    data.hosts
+        .put_host(new_host("private", "private", "private.internal"))
+        .unwrap();
+    assert!(
+        !history(&data).pending,
+        "excluded hosts stay on this device"
+    );
+    data.settings
+        .as_mut()
+        .unwrap()
+        .app
+        .insert("files.wrap".into(), Setting::Bool(false));
+    assert!(history(&data).pending);
+    let data = sync_projects(&a.remote, data).await.data;
+    assert!(!history(&data).pending);
+}
+
+#[tokio::test]
 async fn a_saved_ordinary_conflict_cannot_resolve_a_held_setting() {
     use serde_json::json;
     use tauminus_domain::settings::{SettingsDoc, Value as Setting};
@@ -607,9 +761,9 @@ async fn settings_saved_offline_are_sent_on_the_next_sync() {
 }
 
 #[tokio::test]
-async fn device_layout_seen_marks_and_agent_mode_stay_out_of_both_documents() {
+async fn device_layout_seen_marks_agent_mode_and_sessions_stay_out_of_sync() {
     use tauminus_app::settings::SettingsBook;
-    use tauminus_app::state::{DeviceClass, StateStore};
+    use tauminus_app::state::{DeviceClass, SessionRecord, StateStore};
     use tauminus_domain::settings::{Registry, Scope, Value as Setting};
     use tauminus_store::{JsonSettingsStore, state::SqliteStateStore};
 
@@ -635,6 +789,19 @@ async fn device_layout_seen_marks_and_agent_mode_stay_out_of_both_documents() {
         .put_mapping("mapping-session-canary".into(), "alpha".into())
         .await
         .unwrap();
+    let session = SessionRecord {
+        id: "fixture-228-local-session".into(),
+        host_id: "h1".into(),
+        kind: "tmux".into(),
+        status: Some("fixture-228-device-status".into()),
+        created_ms: 1,
+        updated_ms: 2,
+    };
+    state.put_session(session.clone()).await.unwrap();
+    assert_eq!(
+        state.session(session.id.clone()).await.unwrap(),
+        Some(session)
+    );
     let shared = Arc::new(JsonSettingsStore::new(directory.join("settings.json")));
     let book = SettingsBook::open(Registry::builtin(), shared, state)
         .await
@@ -658,6 +825,8 @@ async fn device_layout_seen_marks_and_agent_mode_stay_out_of_both_documents() {
         "agent-mode-canary",
         "mapping-session-canary",
         "device-project-canary",
+        "fixture-228-local-session",
+        "fixture-228-device-status",
     ] {
         assert!(!wire.contains(id), "{id} escaped this device");
     }

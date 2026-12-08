@@ -387,7 +387,9 @@ export async function agentsClient(): Promise<AgentsClient> {
 /** The guard client for this build; the `e2e` build keeps the guard in memory. */
 export async function guardClient(): Promise<GuardClient> {
   if (import.meta.env.MODE === "e2e") {
-    return (await import("./fake-guard.ts")).fakeGuard;
+    const { fakeGuard } = await import("./fake-guard.ts");
+    globalThis.tauminusFakeGuard = fakeGuard;
+    return fakeGuard;
   }
   return (await import("./guard.ts")).tauriGuard;
 }
@@ -502,7 +504,7 @@ export async function forwardsClient(
  * memory, reading a saved rule through `rules`.
  */
 export async function previewClient(
-  rules: (rule: string) => FakeRule | undefined,
+  rules: (rule: string, project: string) => FakeRule | undefined,
 ): Promise<PreviewClient> {
   if (import.meta.env.MODE === "e2e") {
     return (await import("./fake-preview.ts")).fakePreview(rules);
@@ -731,7 +733,7 @@ export async function inspectorClient(): Promise<InspectorClient> {
   if (import.meta.env.MODE !== "e2e") return (await import("./inspector.ts")).tauriInspector;
   const { FakeProjectFilesClient } = await import("./fake-project-files.ts");
   const { readSeed } = await import("./fake-seed.ts");
-  const files = new FakeProjectFilesClient(readSeed()?.files);
+  const files = new FakeProjectFilesClient(readSeed()?.files, globalThis.tauminusGitFixture?.saved);
   const branches = new Map<string, readonly string[]>();
   return {
     scanPorts: async () => [{ port: 3000, address: "127.0.0.1", process: "dev server" }],
