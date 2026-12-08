@@ -515,7 +515,14 @@ function AgentRow({
   );
   if (phone)
     return (
-      <PhoneAgentRow session={session} open={openItem} read={read} info={info} cancel={cancel}>
+      <PhoneAgentRow
+        session={session}
+        open={openItem}
+        read={read}
+        readSwipeLabel={row.unseen ? "Read" : "Unread"}
+        info={info}
+        cancel={cancel}
+      >
         {content}
       </PhoneAgentRow>
     );

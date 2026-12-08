@@ -20,13 +20,22 @@ interface PhoneAgentRowProps {
   session: string;
   open: MenuItem;
   read: MenuItem;
+  readSwipeLabel: "Read" | "Unread";
   info: MenuItem;
   cancel: MenuItem;
   children: ReactNode;
 }
 
 /** The phone list uses the same actions and disabled reasons as the desktop row. */
-export function PhoneAgentRow({ session, open, read, info, cancel, children }: PhoneAgentRowProps) {
+export function PhoneAgentRow({
+  session,
+  open,
+  read,
+  readSwipeLabel,
+  info,
+  cancel,
+  children,
+}: PhoneAgentRowProps) {
   const [sheet, setSheet] = useState(false);
   const [offset, setOffset] = useState(0);
   const press = useRef<Press | null>(null);
@@ -105,7 +114,7 @@ export function PhoneAgentRow({ session, open, read, info, cancel, children }: P
           aria-hidden="true"
           className={offset > 0 ? "tm-agent-swipe-read" : "tm-agent-swipe-cancel"}
         >
-          {offset > 0 ? read.label : cancel.label}
+          {offset > 0 ? readSwipeLabel : "Cancel"}
         </span>
       )}
       <div
@@ -158,25 +167,30 @@ export function PhoneAgentRow({ session, open, read, info, cancel, children }: P
           onClose={() => setSheet(false)}
         >
           <h2>{session}</h2>
-          {[open, read, info, cancel].map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              aria-disabled={!item.run || undefined}
-              onClick={() => {
-                if (item.run) {
-                  setSheet(false);
-                  item.run();
-                }
-              }}
-            >
-              {item.icon}
-              <span>
-                {item.label}
-                {item.reason && <small>{item.reason}</small>}
-              </span>
-            </button>
-          ))}
+          {([open, read, info, "sep", cancel] as const).map((item) =>
+            item === "sep" ? (
+              <hr key="sep" />
+            ) : (
+              <button
+                key={item.label}
+                type="button"
+                data-danger={item.danger || undefined}
+                aria-disabled={!item.run || undefined}
+                onClick={() => {
+                  if (item.run) {
+                    setSheet(false);
+                    item.run();
+                  }
+                }}
+              >
+                {item.icon}
+                <span>
+                  {item.label}
+                  {item.reason && <small>{item.reason}</small>}
+                </span>
+              </button>
+            ),
+          )}
         </Sheet>
       )}
     </li>

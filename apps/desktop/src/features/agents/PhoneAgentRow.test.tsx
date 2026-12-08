@@ -17,6 +17,7 @@ async function setup(allowCancel = true) {
         session="Build"
         open={{ label: "Open", run: open }}
         read={{ label: "Mark as read", run: read }}
+        readSwipeLabel="Read"
         info={{ label: "Session info", reason: "Open the session first" }}
         cancel={
           allowCancel
