@@ -85,8 +85,8 @@ test.each([true, false])(
           (n) => n !== undefined && n > 0,
         ),
       ).toBe(true);
-      if (receive) expect(result.cat?.frames).toBeGreaterThan(0);
-      else expect(result.cat).toBeUndefined();
+      expect(result.cat !== undefined).toBe(receive);
+      expect((result.cat?.frames ?? 0) > 0).toBe(receive);
       expect(result.typing?.frames).toBeGreaterThan(0);
     } finally {
       terminal.dispose();
