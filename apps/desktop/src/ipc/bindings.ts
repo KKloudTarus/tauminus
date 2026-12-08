@@ -1083,6 +1083,7 @@ export type AgentCapabilitiesView = {
 	id: string,
 	name: string,
 	launch: SupportView,
+	guardedLaunch: SupportView,
 	status: StatusSourceView,
 	/**  What limits the status source. */
 	statusNote: string | null,
