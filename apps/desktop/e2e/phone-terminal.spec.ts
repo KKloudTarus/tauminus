@@ -88,12 +88,21 @@ test("the phone pane sheet identifies and focuses the hidden pane asking for inp
   await enter(page, "integrate");
   const original = await ui.focusedPane.getAttribute("data-pane-id");
   expect(original).toBeTruthy();
+  await page.keyboard.press("Control+Shift+D");
+  await expect(ui.panes).toHaveCount(3);
+  await expect(ui.focusedScreen).toContainText("$");
+  const other = await ui.focusedPane.getAttribute("data-pane-id");
+  expect(other).toBeTruthy();
   await page.setViewportSize(phone);
   const count = page.getByRole("banner").getByRole("button", { name: "Show 1 tab" });
   await expect(count).toBeVisible();
   await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
-  await enter(page, "later pane-ready");
   const sheet = page.getByRole("dialog", { name: "Tabs in Home" });
+  await enter(page, "later other-pane-output");
+  await count.click();
+  await sheet.getByRole("button", { name: /^Pane 2/u }).click();
+  await expect(ui.focusedPane).toHaveAttribute("data-pane-id", original!);
+  await enter(page, "later pane-ready");
   await count.click();
   await sheet.getByRole("button", { name: /^Pane 1/u }).click();
   await expect(sheet).toHaveCount(0);
@@ -106,6 +115,8 @@ test("the phone pane sheet identifies and focuses the hidden pane asking for inp
   await expect(page.locator('[data-hidden-mark="waiting"]')).toHaveText("1 hidden pane needs you");
   const waiting = sheet.getByRole("button", { name: /^Pane 2, .*Asks for input/u });
   await expect(waiting).toBeVisible();
+  const unread = sheet.getByRole("button", { name: /^Pane 3, .*New output/u });
+  await expect(unread).toBeVisible();
   await expect(sheet.getByRole("button", { name: /Asks for input/u })).toHaveCount(1);
   await waiting.click();
   await expect(sheet).toHaveCount(0);
@@ -118,6 +129,11 @@ test("the phone pane sheet identifies and focuses the hidden pane asking for inp
     "true",
   );
   await expect(sheet.getByRole("button", { name: /Asks for input/u })).toHaveCount(0);
+  await expect(unread).toBeVisible();
+  await unread.click();
+  await expect(ui.focusedPane).toHaveAttribute("data-pane-id", other!);
+  await expect(ui.focusedScreen.getByText("other-pane-output", { exact: true })).toBeVisible();
+  await expect(ui.panes).toHaveCount(3);
 });
 
 test("an empty project keeps its path, branch and launcher target on the phone", async ({
