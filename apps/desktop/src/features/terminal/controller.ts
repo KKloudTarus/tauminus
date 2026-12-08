@@ -2268,7 +2268,8 @@ export class TerminalController {
     const fromPaste = options?.checkPaste === true;
     const explicitPaste = options?.explicitPaste === true;
     const pasteConfirmed = options?.pasteConfirmed === true;
-    const broadcast = options?.broadcast === true ? () => this.#onInput?.(data) : undefined;
+    const broadcast =
+      options?.accepted ?? (options?.broadcast === true ? () => this.#onInput?.(data) : undefined);
     if (
       options?.snippetAsk &&
       this.#guard &&
