@@ -21,13 +21,18 @@ export async function mixedLoad<T>(
   const home = await files?.localHome();
   if (!files || !home || !/\/tauminus-mixed-[\w-]+\/home$/.test(home))
     throw new Error("Mixed load requires the runner's private HOME");
-  const preview = await shell.hosts.sshConfigPreview();
-  const [endpoint] = preview.hosts;
-  if (preview.total !== 1 || endpoint?.address !== "127.0.0.1" || endpoint.alias !== "mixed-sftp")
-    throw new Error("Mixed load requires the scratch loopback SFTP endpoint");
-  const imported = await shell.hosts.importSshConfig(preview.previewId, [0]);
-  const host = imported.result.view.hosts.find((h) => h.label === endpoint.alias);
-  if (!host) throw new Error("Loopback host was not imported");
+  await shell.hosts.load();
+  const hosts = shell.hosts.getSnapshot().view.hosts;
+  const [host] = hosts;
+  if (
+    hosts.length !== 1 ||
+    host?.id !== "mixed-sftp" ||
+    host.address !== "127.0.0.1" ||
+    !host.target
+  )
+    throw new Error("The fixture's saved loopback host is missing or invalid");
+  if (shell.updates?.getSnapshot().auto !== false)
+    throw new Error("The fixture's offline update setting did not load");
   const original = panes.map((p) => p.sessionId);
   const originalTab = shell.workspace.activeTab?.id;
   const verifyPanes = () => {

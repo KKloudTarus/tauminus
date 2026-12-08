@@ -75,12 +75,24 @@ def check(report):
     return failures
 
 
+def configure_desktop(home, user, port, identity):
+    # OpenSSH resolves its default config from the account's passwd home.
+    # Install a saved host directly in this isolated product profile instead.
+    config = home / "config/io.github.kkloudtarus.tauminus"
+    config.mkdir(parents=True)
+    host = {"id": "mixed-sftp", "label": "Mixed SFTP", "address": "127.0.0.1",
+            "settings": {"user": user, "port": port, "methods": ["publicKey"],
+                         "identitiesOnly": True, "identityFiles": [str(identity)]}}
+    (config / "hosts.json").write_text(json.dumps({"version": 19, "hosts": [host]}))
+    (config / "settings.json").write_text(json.dumps({"version": 1, "app": {"updates.auto": False}}))
+
+
 def measure(binary, xtask, out, scratch, report):
     import pwd  # Linux fixture; the gate tests also run on Windows.
 
     user = pwd.getpwuid(os.getuid()).pw_name
     config, home = sshd_fixture(scratch, user)
-    port = (scratch / "port").read_text()
+    configure_desktop(home, user, int((scratch / "port").read_text()), scratch / "client")
     pv = shutil.which("pv")
     sftp = Path("/usr/lib/openssh/sftp-server")
     if not pv or not sftp.is_file():
@@ -92,13 +104,6 @@ def measure(binary, xtask, out, scratch, report):
     wrapper.chmod(0o700)
     with config.open("a") as stream:
         stream.write("Subsystem sftp internal-sftp\n")
-    (home / ".ssh/config").write_text(
-        f"Host mixed-sftp\n HostName 127.0.0.1\n User {user}\n Port {port}\n"
-        f" IdentityFile {scratch}/client\n IdentitiesOnly yes\n"
-    )
-    # Keep the app's default key lookup inside the same private scratch HOME.
-    shutil.copyfile(scratch / "client", home / ".ssh/id_ed25519")
-    (home / ".ssh/id_ed25519").chmod(0o600)
     source = home / "source"
     source.mkdir()
     received = home / "received"

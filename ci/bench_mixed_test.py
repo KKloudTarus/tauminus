@@ -2,9 +2,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import copy
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
-from bench_mixed import check
+from bench_mixed import check, configure_desktop
+
+
+class ScratchDesktopTest(unittest.TestCase):
+    def test_saved_host_and_offline_startup_match_the_issued_endpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / "home"
+            configure_desktop(home, "benchuser", 49173, Path(temp) / "client")
+            config = home / "config/io.github.kkloudtarus.tauminus"
+            host, = json.loads((config / "hosts.json").read_text())["hosts"]
+            self.assertEqual((host["id"], host["address"]), ("mixed-sftp", "127.0.0.1"))
+            self.assertEqual(host["settings"]["user"], "benchuser")
+            self.assertEqual(host["settings"]["port"], 49173)
+            self.assertEqual(host["settings"]["identityFiles"], [str(Path(temp) / "client")])
+            self.assertIs(json.loads((config / "settings.json").read_text())["app"]["updates.auto"], False)
 
 
 class MixedBudgetTest(unittest.TestCase):
