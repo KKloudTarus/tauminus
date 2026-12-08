@@ -16,6 +16,19 @@ writes its measurements and budget verdicts to `bench-out/editor.md`.
 
 ### Release measurements on the hosted runners
 
+All four jobs at `b131262d` built the release application and published seven terminal scenarios plus editor measurements. Each job used the standard hosted runner selected by the Bench workflow. [Native matrix 47991569395](https://github.com/hofang42/tauminus/actions/runs/47991569395)
+
+| Runner | Open 50k lines (ms) | Key p95 (ms) | Unified / split diff (ms) | Typing fps / dropped | 100 MiB fps / dropped |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linux, WebKitGTK | 98.0 | 5.0 | 117.0 / 182.0 | 111.75 / 0.00% | 65.81 / 0.00% |
+| Windows, WebView2 | 55.8 | 17.5 | 50.3 / 80.9 | 64.00 / 0.00% | 63.95 / 0.08% |
+| macOS, auto | 231.0 | 25.0 | 187.0 / 159.0 | 59.91 / 1.38% | 60.01 / 1.09% |
+| macOS, DOM | 305.0 | 25.0 | 211.0 / 252.0 | 59.88 / 1.06% | 58.64 / 7.14% |
+
+Linux passed every editor and terminal runtime gate. Windows missed the editor key p95 budget of under 16 ms. Both macOS renderers missed the editor open and key p95 budgets. The DOM renderer also dropped 7.14% of frames during the neighbouring 100 MiB flood, above the 5% limit, and missed separate terminal frame and latency budgets in the 500 MiB flood and simultaneous flood rounds. All four jobs failed the cold JavaScript gate. The previous run at `bf0a891c` also produced all four native reports. [Previous run 47988392655](https://github.com/hofang42/tauminus/actions/runs/47988392655)
+
+### Earlier release measurements on Linux, Windows and Intel macOS
+
 Linux and Windows ran commit `7352b919`. GitHub could not allocate either hosted macOS arm64 runner. The macOS 26 Intel build used the same application code at `23c9657d`, with a change to the runner matrix. [Linux and Windows run](https://github.com/hofang42/tauminus/actions/runs/47955106713) / [macOS Intel run](https://github.com/hofang42/tauminus/actions/runs/47958169429)
 
 | Runner | Open 50k lines (ms) | Key p95 (ms) | Unified / split diff (ms) | Typing fps / dropped | 100 MiB fps / dropped |
