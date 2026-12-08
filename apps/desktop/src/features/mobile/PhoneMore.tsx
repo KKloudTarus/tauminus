@@ -70,7 +70,7 @@ function Rows({
           <li key={label}>
             <button
               type="button"
-              disabled={label === "Session sharing"}
+              aria-disabled={label === "Session sharing" || undefined}
               aria-describedby={label === "Session sharing" ? "phone-sharing-reason" : undefined}
               onClick={() => open(label)}
             >

@@ -39,10 +39,27 @@ test("orders the two More groups and opens each destination from the keyboard", 
   await project.getByRole("button", { name: "Files", exact: true }).focus();
   const nextCell = async (name: string) => {
     await page.keyboard.press("Tab");
-    await expect(list.getByRole("button", { name, exact: true })).toBeFocused();
+    const cell = list.getByRole("button", { name, exact: true });
+    await expect(cell).toBeFocused();
+    if (name === "Session sharing") {
+      await expect(cell).toHaveCSS("height", "50px");
+      await expect(cell).toHaveAccessibleDescription(
+        "Sharing needs a relay, which this build does not have",
+      );
+      await page.keyboard.press("Enter");
+      await expect(list).toBeVisible();
+      await expect(cell).toBeFocused();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+    }
   };
-  for (const name of [...projectLabels.slice(1), "Host tools", "Settings", "Start"]) {
-    // oxlint-disable-next-line no-await-in-loop -- observe each successive Tab stop, skipping disabled sharing.
+  for (const name of [
+    ...projectLabels.slice(1),
+    "Host tools",
+    "Settings",
+    "Session sharing",
+    "Start",
+  ]) {
+    // oxlint-disable-next-line no-await-in-loop -- observe each successive Tab stop.
     await nextCell(name);
   }
   const visit = async (name: string) => {
@@ -62,6 +79,9 @@ test("orders the two More groups and opens each destination from the keyboard", 
     // oxlint-disable-next-line no-await-in-loop -- every visit returns through the same navigation.
     await visit(name);
   }
+  // More opens the workspace preview. Going back leaves the same preview selected in Terminal.
+  await nav(page).getByRole("button", { name: "Terminal", exact: true }).click();
+  await expect(page.getByRole("region", { name: "Web preview for Home" })).toBeVisible();
 });
 
 test("opens an editor from Files and a Terminal diff from Changes", async ({ page }) => {
@@ -123,23 +143,30 @@ test("shows a desktop transfer and opens its destination or a new transfer", asy
   await destination.getByRole("button", { name: "Connect to browse" }).click();
   await expect(destination.getByText("app.log", { exact: true })).toBeVisible();
   await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
-  await tools.getByRole("button", { name: "Copy selected to Destination" }).click();
+  const copy = tools.getByRole("button", { name: "Copy selected to Destination" });
+  await copy.click();
+  await source.getByRole("row").filter({ hasText: "photos" }).dblclick();
+  await source.getByRole("row").filter({ hasText: "cat.jpg" }).click();
+  await copy.click();
   await tools.getByRole("button", { name: /^Transfers /u }).click();
-  const row = tools
-    .getByRole("list", { name: "Transfers" })
-    .getByRole("listitem")
-    .filter({ hasText: "notes.txt" });
-  await expect(row.getByRole("button", { name: "Reveal notes.txt in destination" })).toBeVisible();
-  const route = await row.locator(".transfer-route").innerText();
+  const desktopQueue = tools.getByRole("list", { name: "Transfers" });
+  await expect(
+    desktopQueue.getByRole("button", { name: "Reveal notes.txt in destination" }),
+  ).toBeVisible();
+  await expect(
+    desktopQueue.getByRole("button", { name: "Reveal cat.jpg in destination" }),
+  ).toBeVisible();
+  const routes = desktopQueue.getByRole("listitem").locator(".transfer-route");
+  await expect(routes).toHaveCount(2);
+  const desktopOrder = await routes.allTextContents();
   await tools.getByRole("button", { name: "Close", exact: true }).click();
   const list = await more(page);
   await list.getByRole("button", { name: "Transfers", exact: true }).click();
-  const phoneRow = page
-    .getByRole("list", { name: "Transfers" })
-    .getByRole("listitem")
-    .filter({ hasText: "notes.txt" });
-  await expect(phoneRow).toContainText(route);
-  await phoneRow.getByRole("button", { name: "Reveal notes.txt in destination" }).click();
+  const phoneQueue = page.getByRole("list", { name: "Transfers" });
+  await expect(phoneQueue.getByRole("listitem").locator(".transfer-route")).toHaveText(
+    desktopOrder,
+  );
+  await phoneQueue.getByRole("button", { name: "Reveal notes.txt in destination" }).click();
   const dest = page.getByRole("region", { name: "Destination", exact: true });
   const connect = dest.getByRole("button", { name: "Connect to browse" });
   if (await connect.isVisible()) await connect.click();

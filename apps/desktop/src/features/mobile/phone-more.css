@@ -39,13 +39,13 @@
   font-size: 15px;
   border-radius: var(--tm-phone-radius-sm);
 }
-.phone-more-group button:active:enabled {
+.phone-more-group button:active:not([aria-disabled="true"]) {
   background: var(--tm-phone-pressed);
 }
 .phone-more-group button:focus-visible {
   outline-offset: -2px;
 }
-.phone-more-group button:disabled {
+.phone-more-group button[aria-disabled="true"] {
   color: var(--tm-muted);
 }
 .phone-more-group button > svg {
