@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { AgentMark, More, Server, TerminalMark } from "@/design/icons.tsx";
 
 const destinations = [
@@ -43,7 +43,7 @@ function PhoneContent({
         {header}
       </header>
       <main
-        className="tm-phone-main"
+        className={screen === "Terminal" ? "tm-phone-main tm-phone-terminal" : "tm-phone-main"}
         aria-label={screen}
         style={reserve ? { paddingTop: reserve } : undefined}
         onScroll={
@@ -76,12 +76,32 @@ export function PhoneFrame({
   needsInput,
   onNavigate,
 }: PhoneFrameProps) {
+  const footer = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const statusBar = footer.current;
+    if (!statusBar) return undefined;
+    // The toast stack is rendered outside the frame. Reserve each row of status actions.
+    const root = statusBar.ownerDocument.documentElement;
+    const measure = () => {
+      root.style.setProperty(
+        "--tm-phone-status-height",
+        `${statusBar.getBoundingClientRect().height}px`,
+      );
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(statusBar);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty("--tm-phone-status-height");
+    };
+  }, []);
   return (
     <div className="tm-phone-frame">
       <PhoneContent key={screen} screen={screen} header={header}>
         {children}
       </PhoneContent>
-      <footer className="tm-phone-status" aria-label="Status bar">
+      <footer ref={footer} className="tm-phone-status" aria-label="Status bar">
         {status}
       </footer>
       <nav aria-label="Workspace views" className="tm-phone-nav">

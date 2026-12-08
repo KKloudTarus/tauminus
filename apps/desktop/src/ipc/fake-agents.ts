@@ -9,6 +9,8 @@
 // once, and the list streams every row first, then one change per update.
 
 import {
+  type AgentAttentionView,
+  type AgentInputGateView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
@@ -35,6 +37,10 @@ function failure(code: ErrorCode, message: string): SessionCommandError {
   return new SessionCommandError({ code, message });
 }
 
+function skipUserSend(reason: string): AgentInputGateView {
+  return { kind: "skipped", reason, confirmation: null, busy: false };
+}
+
 export class FakeAgents implements AgentsClient {
   hookEntries(): ReturnType<AgentsClient["hookEntries"]> {
     return Promise.resolve([]);
@@ -47,6 +53,7 @@ export class FakeAgents implements AgentsClient {
     this.#createSession = createSession;
   }
   readonly #rows = new Map<string, AgentRowView>();
+  readonly #sessions = new Map<number, AgentKeyView>();
   readonly #listeners = new Set<(event: AgentListEventView) => void>();
   /** Hosts whose hooks report; `null` is this computer. */
   readonly #hooks = new Set<string | null>();
@@ -69,8 +76,35 @@ export class FakeAgents implements AgentsClient {
     return { kind: "allowed" } as const;
   }
 
+  /** Associates a fake terminal session id with its agent record for user-send checks. */
+  bindSession(session: number, key: AgentKeyView): void {
+    this.#sessions.set(session, key);
+  }
+
+  unbindSession(session: number): void {
+    this.#sessions.delete(session);
+  }
+
+  gateUserSend = (session: number): AgentInputGateView => {
+    const key = this.#sessions.get(session);
+    if (!key) return skipUserSend("the agent's status is unknown");
+    const row = this.#rows.get(agentKeyId(key));
+    if (!row) return skipUserSend("the terminal session is no longer open");
+
+    // The broker reservation takes priority, then agent_gate::check_user_send applies.
+    if (row.guardHeld || row.activity === "needsInput") {
+      return skipUserSend("the agent is waiting for your input");
+    }
+    if (row.stale) return skipUserSend("the agent's status may be out of date");
+    if (row.activity === "starting") return skipUserSend("the agent has not confirmed it is ready");
+    if (row.activity === "unknown") return skipUserSend("the agent's status is unknown");
+    if (row.source === "hook" || row.source === "osc7501") return { kind: "allowed" };
+    return skipUserSend("the agent's status is read from its screen only");
+  };
+
   reset(): void {
     this.#rows.clear();
+    this.#sessions.clear();
     this.#listeners.clear();
     this.#hooks.clear();
     this.#next = 0;
@@ -105,6 +139,12 @@ export class FakeAgents implements AgentsClient {
       if (hostId !== null && this.#guardedHosts.has(hostId)) {
         throw failure("not_allowed", "Guarded hosts can only run supervised.");
       }
+      if (hostId !== null) {
+        throw failure(
+          "not_allowed",
+          "This adapter cannot enforce guard changes on a running agent.",
+        );
+      }
       if (this.confirmFullAccess && !(await this.confirmFullAccess(hostId))) {
         throw failure("cancelled", "Full access confirmation was cancelled.");
       }
@@ -114,32 +154,17 @@ export class FakeAgents implements AgentsClient {
   }
 
   async setSessionMode(key: AgentKeyView, mode: LaunchModeView): Promise<LaunchModeView> {
-    const row = this.#row(key);
-    if (!row.attached) {
-      throw failure("not_allowed", "The mode is locked while the session is detached.");
-    }
-    if (mode === "fullAccess") {
-      if (key.hostId !== null && this.#guardedHosts.has(key.hostId)) {
-        throw failure("not_allowed", "Guarded hosts can only run supervised.");
-      }
-      if (this.confirmFullAccess && !(await this.confirmFullAccess(key.hostId))) {
-        throw failure("cancelled", "Full access confirmation was cancelled.");
-      }
-    }
-    this.#change(key, {
-      launchMode: mode,
-      ...(mode === "supervised" ? { guardedFullAccess: false } : {}),
-    });
-    return mode;
+    if (this.#row(key).launchMode === mode) return mode;
+    throw failure("not_allowed", "The running process's launch mode is fixed.");
   }
 
   capabilities(_family?: HostFamilyView): Promise<AgentCapabilitiesView[]> {
     return Promise.resolve(this.capabilityRows);
   }
 
-  start(request: AgentStartView): Promise<AgentKeyView> {
+  async start(request: AgentStartView): Promise<AgentKeyView> {
     this.starts.push(request);
-    return Promise.resolve(this.#add(request, null));
+    return this.#add(request, null);
   }
 
   openPlain(request: AgentStartView): AgentKeyView {
@@ -162,7 +187,7 @@ export class FakeAgents implements AgentsClient {
     return Promise.resolve();
   }
 
-  resume(key: AgentKeyView): Promise<AgentKeyView> {
+  async resume(key: AgentKeyView): Promise<AgentKeyView> {
     const row = this.#row(key);
     if (row.cli === null || row.conversation === null) {
       return Promise.reject(failure("not_allowed", "this session has no conversation to resume"));
@@ -176,7 +201,8 @@ export class FakeAgents implements AgentsClient {
       executable: null,
     };
     this.starts.push(request);
-    return Promise.resolve(this.#add(request, row.conversation));
+    const mode = row.guardedFullAccess ? "supervised" : (row.launchMode ?? "supervised");
+    return this.#add(request, row.conversation, false, mode);
   }
 
   seen(key: AgentKeyView, device: "desktop" | "phone" = "desktop", serial?: string): Promise<void> {
@@ -210,23 +236,28 @@ export class FakeAgents implements AgentsClient {
   }
 
   /** Evidence arrived for `key`: the fields it changed. */
-  report(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  report(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const old = this.#row(key);
     const ended =
       patch.result != null &&
       (patch.result !== old.result ||
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
-    this.#change(key, {
-      ...(ended ? { phoneUnseen: patch.result === "completed" || patch.result === "failed" } : {}),
-      resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
-      stale: false,
-      changedMs: this.now,
-      confirmedMs: this.now,
-      cancelReport:
-        this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
-      ...patch,
-    });
+    const unseen = patch.result === "completed" || patch.result === "failed";
+    this.#change(
+      key,
+      {
+        ...(ended || patch.result === null ? { unseen, phoneUnseen: unseen } : {}),
+        resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
+        stale: false,
+        changedMs: this.now,
+        confirmedMs: this.now,
+        cancelReport:
+          this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
+        ...patch,
+      },
+      attention,
+    );
   }
 
   /** The link to `hostId` was lost: its rows are stale, and none goes. */
@@ -280,7 +311,22 @@ export class FakeAgents implements AgentsClient {
     this.#emit({ kind: "row", row });
   }
 
-  #add(request: AgentStartView, conversation: string | null, plain = false): AgentKeyView {
+  #add(
+    request: AgentStartView,
+    conversation: string | null,
+    plain = false,
+    resumeMode?: LaunchModeView,
+  ): AgentKeyView {
+    const mode =
+      resumeMode ??
+      (request.hostId === null ? (this.#hostModes.get(null) ?? "supervised") : "supervised");
+    if (mode === "fullAccess" && request.hostId !== null) {
+      throw failure("not_allowed", "This adapter cannot enforce guard changes on a running agent.");
+    }
+    const hasApprovalMode = ["claude-code", "codex", "gemini-cli"].includes(request.cli);
+    if (mode === "fullAccess" && !hasApprovalMode) {
+      throw failure("not_allowed", "This CLI has no approval-mode arguments.");
+    }
     this.#next += 1;
     const made = plain
       ? {
@@ -301,12 +347,7 @@ export class FakeAgents implements AgentsClient {
       made.pane,
       plain,
     );
-    if (["claude-code", "codex", "gemini-cli"].includes(request.cli)) {
-      const guarded = request.hostId !== null && this.#guardedHosts.has(request.hostId);
-      row.launchMode = guarded
-        ? "supervised"
-        : (this.#hostModes.get(request.hostId) ?? "supervised");
-    }
+    if (hasApprovalMode) row.launchMode = mode;
     this.#rows.set(agentKeyId(made.key), row);
     this.#emit({ kind: "row", row });
     return made.key;
@@ -352,10 +393,10 @@ export class FakeAgents implements AgentsClient {
     return row;
   }
 
-  #change(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  #change(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const row = { ...this.#row(key), ...patch, key: this.#row(key).key };
     this.#rows.set(agentKeyId(key), row);
-    this.#emit({ kind: "row", row });
+    this.#emit({ kind: "row", row, ...(attention && { attention }) });
   }
 
   #emit(event: AgentListEventView): void {

@@ -11,6 +11,7 @@
 // O(n log n) on the events that regroup.
 
 import {
+  type AgentAttentionView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
@@ -54,7 +55,7 @@ export function reportedInputLabel(snapshot: AgentsSnapshot | undefined): string
 }
 
 /** The region's own chrome: the divider share and whether the region is collapsed. Memory only. */
-export interface AgentsChrome {
+interface AgentsChrome {
   readonly share: number;
   readonly collapsed: boolean;
 }
@@ -109,6 +110,7 @@ type UnreadMark = Pick<AgentRowView, "activity" | "result" | "resultSerial">;
 export class AgentsStore {
   readonly #client: AgentsClient;
   readonly #listeners = new Set<() => void>();
+  readonly #attention = new Set<(row: AgentRowView, edge: AgentAttentionView) => void>();
   readonly #chromeListeners = new Set<() => void>();
   #rows = new Map<string, AgentRowView>();
   #held = new Set<string>();
@@ -182,6 +184,11 @@ export class AgentsStore {
     };
   };
 
+  onAttention(listener: (row: AgentRowView, edge: AgentAttentionView) => void): () => void {
+    this.#attention.add(listener);
+    return () => this.#attention.delete(listener);
+  }
+
   readonly getSnapshot = (): AgentsSnapshot => this.#snapshot;
 
   /**
@@ -252,6 +259,14 @@ export class AgentsStore {
     if (this.#disposed) return;
     const before = this.#snapshot.rows;
     this.#rows = applyAgentEvent(this.#rows, event);
+    if (event.kind === "row" && event.attention) {
+      const { attention, row } = event;
+      const result = attention === "completed" || attention === "failed";
+      const unseen = this.#device === "phone" ? row.phoneUnseen : row.unseen;
+      if (!result || unseen) {
+        for (const listener of this.#attention) listener(row, attention);
+      }
+    }
     for (const [id, { row: previous }] of this.#cancels) {
       const next = this.#rows.get(id);
       if (

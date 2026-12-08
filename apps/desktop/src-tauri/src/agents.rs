@@ -187,7 +187,7 @@ impl<R: tauri::Runtime> FullAccessConsent for DialogFullAccessConsent<R> {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
                 app.dialog()
                     .message(format!(
-                        "Allow agents on \u{201c}{host_label}\u{201d} to run in full access without asking for approval?"
+                        "Allow agents on \u{201c}{host_label}\u{201d} to run in full access without asking for approval? Codex also disables its sandbox."
                     ))
                     .title("Allow full access")
                     .kind(MessageDialogKind::Warning)
@@ -1220,6 +1220,8 @@ impl AgentRuntime for GuardedHostGate {
         start: &'a AgentStart,
     ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
         Box::pin(async move {
+            tauminus_agents::launch::check_mode(&start.host, start.cli, start.mode)
+                .map_err(|error| AgentRuntimeError::Unavailable(error.to_string()))?;
             // This computer has no prod guard.
             let HostRef::Saved(id) = &start.host else {
                 return self.inner.start(start).await;
@@ -1330,9 +1332,7 @@ impl From<AgentError> for CommandError {
                 ErrorCode::NotFound
             }
             AgentError::Duplicate => ErrorCode::Internal,
-            AgentError::NoConversation | AgentError::Detached | AgentError::GuardedFullAccess => {
-                ErrorCode::NotAllowed
-            }
+            AgentError::NoConversation => ErrorCode::NotAllowed,
             AgentError::Runtime(AgentRuntimeError::Unavailable(_)) => ErrorCode::Unsupported,
             AgentError::Runtime(AgentRuntimeError::Failed(_)) => ErrorCode::LaunchFailed,
             AgentError::Runtime(AgentRuntimeError::MayExist(_) | AgentRuntimeError::Full(_)) => {
@@ -1587,14 +1587,43 @@ impl From<&AgentRow> for AgentRowView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AgentAttentionView {
+    NeedsInput,
+    Failed,
+    Interrupted,
+    Completed,
+}
+
+impl From<tauminus_domain::notify_gate::Notice> for AgentAttentionView {
+    fn from(value: tauminus_domain::notify_gate::Notice) -> Self {
+        use tauminus_domain::notify_gate::Notice;
+        match value {
+            Notice::NeedsInput => Self::NeedsInput,
+            Notice::Failed => Self::Failed,
+            Notice::Interrupted => Self::Interrupted,
+            Notice::Completed => Self::Completed,
+        }
+    }
+}
+
 /// What the list stream sends: every row first, and again after the view
 /// fell behind; then one change per update.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum AgentListEventView {
-    Rows { rows: Vec<AgentRowView> },
-    Row { row: AgentRowView },
-    Removed { key: AgentKeyView },
+    Rows {
+        rows: Vec<AgentRowView>,
+    },
+    Row {
+        row: AgentRowView,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attention: Option<AgentAttentionView>,
+    },
+    Removed {
+        key: AgentKeyView,
+    },
 }
 
 impl From<ListEvent> for AgentListEventView {
@@ -1603,7 +1632,8 @@ impl From<ListEvent> for AgentListEventView {
             ListEvent::Rows(rows) => Self::Rows {
                 rows: rows.iter().map(Into::into).collect(),
             },
-            ListEvent::Change(AgentChange::Row(row)) => Self::Row {
+            ListEvent::Change(AgentChange::Row(row, attention)) => Self::Row {
+                attention: attention.map(Into::into),
                 row: row.as_ref().into(),
             },
             ListEvent::Change(AgentChange::Removed(key)) => Self::Removed { key: (&key).into() },
@@ -1651,17 +1681,12 @@ impl TryFrom<AgentStartView> for StartRequest {
 /// closed to [`AgentMode::Supervised`] when `state.db` is unavailable, the
 /// host is guarded, or a saved host is unknown.
 pub(crate) async fn resolved_host_mode(
-    hosts: &crate::hosts::Hosts,
     store: Option<&Arc<dyn tauminus_app::state::StateStore>>,
     host: &HostRef,
 ) -> AgentMode {
-    if let HostRef::Saved(id) = host {
-        let Ok(book) = hosts.book() else {
-            return AgentMode::Supervised;
-        };
-        if book.guarded(id).await.unwrap_or(true) {
-            return AgentMode::Supervised;
-        }
+    if matches!(host, HostRef::Saved(_)) {
+        // Saved-host adapters currently lack per-tool revocation.
+        return AgentMode::Supervised;
     }
     let Some(store) = store else {
         return AgentMode::Supervised;
@@ -1688,19 +1713,22 @@ async fn full_access_host_label(
         HostRef::Saved(id) => {
             let book = hosts.book()?;
             let reading = book.reading().await;
-            let Some(entry) = reading.host(id) else {
+            if reading.host(id).is_none() {
                 return Err(CommandError::new(
                     ErrorCode::InvalidArgument,
                     "Unknown host.",
                 ));
-            };
+            }
             if reading.guarded(id).unwrap_or(true) {
                 return Err(CommandError::new(
                     ErrorCode::InvalidArgument,
                     "Full access is not allowed on guarded hosts.",
                 ));
             }
-            Ok(entry.label.as_str().to_owned())
+            Err(CommandError::new(
+                ErrorCode::NotAllowed,
+                tauminus_agents::launch::LaunchError::NoRevocableMode.to_string(),
+            ))
         }
     }
 }
@@ -1710,16 +1738,13 @@ async fn full_access_host_label(
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_host_mode(
-    hosts: State<'_, crate::hosts::Hosts>,
     state_db: State<'_, crate::settings::StateDb>,
     host_id: Option<String>,
 ) -> Result<LaunchModeView, CommandError> {
     let host = host_ref(host_id.as_deref())?;
-    Ok(
-        resolved_host_mode(&hosts, state_db.store.as_ref().ok(), &host)
-            .await
-            .into(),
-    )
+    Ok(resolved_host_mode(state_db.store.as_ref().ok(), &host)
+        .await
+        .into())
 }
 
 /// Sets the device-local default agent launch mode for a host. Enabling
@@ -1735,6 +1760,14 @@ pub(crate) async fn agent_set_host_mode(
     mode: LaunchModeView,
 ) -> Result<LaunchModeView, CommandError> {
     let host = host_ref(host_id.as_deref())?;
+    if let HostRef::Saved(id) = &host
+        && hosts.book()?.reading().await.host(id).is_none()
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "Unknown host.",
+        ));
+    }
     if mode == LaunchModeView::FullAccess {
         let host_label = full_access_host_label(&hosts, &host).await?;
         if !agents.consent.approve(host_label).await {
@@ -1751,50 +1784,34 @@ pub(crate) async fn agent_set_host_mode(
         .as_ref()
         .map_err(|reason| CommandError::new(ErrorCode::StoreFailed, reason.clone()))?;
     let key = AgentMode::host_setting_key(&host);
-    store
-        .put_setting(key, AgentMode::from(mode).id().to_owned())
-        .await
-        .map_err(|error| CommandError::new(ErrorCode::StoreFailed, error.to_string()))?;
+    let result = if mode == LaunchModeView::Supervised {
+        store.delete_setting(key).await.map(|_| ())
+    } else {
+        store
+            .put_setting(key, AgentMode::from(mode).id().to_owned())
+            .await
+    };
+    result.map_err(|error| CommandError::new(ErrorCode::StoreFailed, error.to_string()))?;
     Ok(mode)
 }
 
-/// Changes the launch mode of an attached agent session. Refuses detached
-/// sessions before opening any dialog, refuses `fullAccess` on guarded or
-/// unknown hosts, and requires native confirmation before enabling `fullAccess`.
+/// The current process's approval arguments are fixed at spawn.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_set_session_mode(
     agents: State<'_, AgentsState>,
-    hosts: State<'_, crate::hosts::Hosts>,
     key: AgentKeyView,
     mode: LaunchModeView,
 ) -> Result<LaunchModeView, CommandError> {
-    let session_key: SessionKey = key.try_into()?;
-    let row = agents
-        .sessions
-        .row(&session_key)
-        .ok_or_else(|| CommandError::from(AgentError::NotFound))?;
-    if row.attached.is_none() {
-        return Err(CommandError::new(
-            ErrorCode::NotAllowed,
-            "The mode is locked while the session is detached.",
-        ));
+    let key = key.try_into()?;
+    let row = agents.sessions.row(&key).ok_or(AgentError::NotFound)?;
+    if row.launch_mode == Some(mode.into()) {
+        return Ok(mode);
     }
-    if mode == LaunchModeView::FullAccess {
-        let host_label = full_access_host_label(&hosts, &session_key.host).await?;
-        if !agents.consent.approve(host_label).await {
-            return Err(CommandError::new(
-                ErrorCode::Cancelled,
-                "Full access was not confirmed.",
-            ));
-        }
-        // Re-check guard state after the dialog closes.
-        let _ = full_access_host_label(&hosts, &session_key.host).await?;
-    }
-    agents
-        .sessions
-        .set_session_mode(&session_key, mode.into())?;
-    Ok(mode)
+    Err(CommandError::new(
+        ErrorCode::NotAllowed,
+        "The running process's launch mode is fixed. Start a new session to change it.",
+    ))
 }
 
 /// Starts an agent in a new runtime session and answers with its key. The
@@ -1811,7 +1828,7 @@ pub(crate) async fn agent_start(
 ) -> Result<AgentKeyView, CommandError> {
     let mut request: StartRequest = request.try_into()?;
     let host = request.host.clone();
-    request.mode = resolved_host_mode(&hosts, state_db.store.as_ref().ok(), &host).await;
+    request.mode = resolved_host_mode(state_db.store.as_ref().ok(), &host).await;
     let link = launch_link(&hosts, &links, &host).await?;
 
     let sessions = Arc::clone(&agents.sessions);
@@ -1957,6 +1974,8 @@ pub(crate) struct AgentInputGuardView {
     seen: Option<f64>,
 }
 
+type AgentInputGuardSpec = AgentInputGuardView;
+
 impl TryFrom<AgentInputGuardView> for tauminus_app::agents::InputGuard {
     type Error = CommandError;
 
@@ -2039,6 +2058,40 @@ pub(crate) async fn agent_write_input(
         agents
             .sessions
             .write_input(session.into(), data, confirmed.as_ref(), guards)
+            .await?,
+    ))
+}
+
+/// Checks a live agent before a user-requested send.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_gate_user_send(
+    agents: State<'_, AgentsState>,
+    session: SessionHandle,
+) -> Result<AgentInputGateView, CommandError> {
+    Ok(input_verdict(
+        agents.sessions.gate_user_send(session.into()),
+    ))
+}
+
+/// Writes an explicit send only while the target and pane guards still hold.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_write_user_send(
+    agents: State<'_, AgentsState>,
+    session: SessionHandle,
+    data: String,
+    guards: Vec<AgentInputGuardSpec>,
+) -> Result<AgentInputGateView, CommandError> {
+    let guards = guards
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(input_verdict(
+        agents
+            .sessions
+            .write_user_send(session.into(), data, guards)
             .await?,
     ))
 }

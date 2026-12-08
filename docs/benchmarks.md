@@ -29,6 +29,22 @@ pnpm exec vite build --mode e2e --config e2e/list-bench.config.ts
 pnpm exec playwright test --workers=1
 ```
 
+### Hosted Chromium measurements
+
+Three consecutive GitHub-hosted Ubuntu 24.04 jobs ran all five Playwright cases on 8 December
+2026. Each job used one Chromium worker and zero retries. The source was `c2c7ba78`; the
+verification commit `03ff53b6` changed the workflow’s push branch filter to run the same job
+on three separate branches of the fork.
+
+| Run | Host search p95 (ms) | Tree scroll dropped (%) | Palette p95 (ms) | Agents regroup p95 (ms) | Files open (ms) | Changes open (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [1](https://github.com/hofang42/tauminus/actions/runs/48031577056) | 8.80 | 0.00 | 5.90 | 4.60 | 26.00 | 9.90 |
+| [2](https://github.com/hofang42/tauminus/actions/runs/48032074897) | 11.00 | 0.00 | 7.30 | 5.50 | 28.90 | 12.50 |
+| [3](https://github.com/hofang42/tauminus/actions/runs/48032387472) | 12.00 | 0.00 | 6.80 | 5.70 | 28.40 | 12.40 |
+
+The tree dropped no frames in these samples. The slowest palette p95 was 7.30 ms against
+the 16 ms limit. These runs support keeping the existing budgets and zero retries.
+
 ## Editor and diff budgets
 
 The native Bench workflow opens 50,000 generated lines through the editor store,
@@ -90,15 +106,21 @@ already loaded at startup and, for languages, by the editor.
 
 | First use | Uncached gzip bytes | Budget | Result |
 | --- | ---: | ---: | --- |
-| Editor | 114,218 | < 110,000 | Missed |
-| Markdown after editor startup | 85,254 | < 75,000 | Missed |
-| Largest other language (HTML) | 69,960 | < 75,000 | Passed |
+| Editor | 109,673 | < 110,000 | Passed |
+| Markdown with its automatic preview, after editor startup | 97,817 | < 75,000 | Missed |
+| Largest other language (HTML) | 69,991 | < 75,000 | Passed |
 
 Run `pnpm exec vitest run --project build src/features/editor/bundle.test.ts`
-from `apps/desktop` to reproduce the totals. The default suite reports the two
-known misses tracked in #224 and enforces every other language budget and
-the lazy-loading checks. The Bench workflow sets `TAUMINUS_BENCH_BUNDLE=1`
-to enforce every budget after collecting the native runtime measurements.
+from `apps/desktop` to reproduce the totals. Opening Find or selecting text
+loads the search extensions. The editor previously opened with 114,218 B.
+The Markdown preview loads automatically and accounts for 12,495 B. The full
+startup, editor and Markdown path used 962,826 B of JavaScript, counting each
+file once. [Production build and Chromium search tests](https://github.com/hofang42/tauminus/actions/runs/48041503447).
+
+The default suite enforces the editor and the eleven passing language budgets.
+It reports the remaining Markdown miss tracked in #224. The Bench workflow
+sets `TAUMINUS_BENCH_BUNDLE=1` to enforce every budget after collecting the
+native runtime measurements.
 
 ## 2026-10-21: local shell output through the full pipeline
 

@@ -25,7 +25,7 @@ fn launch_pane(id: u32) -> LaunchPane {
 /// A cancel as the runtime got it: the key, the agent and the pane.
 type Cancel = (SessionKey, Option<AgentCli>, Option<LaunchPane>);
 
-/// Starts sessions `$1`, `$2`, â€¦ on the host asked, with launch keys that
+/// Starts sessions `$1`, `$2`, ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ on the host asked, with launch keys that
 /// count up too, and records every start and cancel.
 
 #[derive(Default)]
@@ -67,6 +67,7 @@ impl AgentRuntime for FakeRuntime {
             self.starts.lock().unwrap().push(start.clone());
             let agent = self.same_agent.lock().unwrap().clone();
             Ok(crate::ports::AgentStarted {
+                mode: Some(start.mode),
                 key: key_on(&start.host, n),
                 agent: agent.unwrap_or_else(|| token(n)),
                 // As the real runtime: Claude Code's new conversation gets an id.
@@ -100,7 +101,10 @@ impl AgentRuntime for FakeRuntime {
     ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         self.located.lock().unwrap().push(key.clone());
         self.located_for.lock().unwrap().push(launch.cloned());
-        Box::pin(async { Ok(Some(launch_pane(77))) })
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            Ok(Some(launch_pane(77)))
+        })
     }
 
     fn reconcile_one<'a>(
@@ -399,6 +403,7 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
             folder: Some("/srv/db".into()),
             project: Some(project()),
             started: crate::ports::AgentStarted {
+                mode: None,
                 key: found.clone(),
                 agent: token(50),
                 conversation: None,
@@ -1145,6 +1150,276 @@ fn gate_stream_of(
         .sessions
         .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta);
     (id, keep, drain)
+}
+
+#[tokio::test]
+async fn project_notes_reach_a_fake_agent_in_one_paste_without_enter() {
+    use crate::diff_notes::{DiffNotes, SaveDiffNote};
+    use crate::ports::TerminalInput;
+    use crate::state::{DiffNoteSideRecord, MemoryStateStore};
+
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let notes = DiffNotes::new(Arc::new(MemoryStateStore::new()));
+    let draft = |path: &str, line, body: &str| SaveDiffNote {
+        id: None,
+        project_id: "project".into(),
+        path: path.into(),
+        side: DiffNoteSideRecord::New,
+        start_line: line,
+        end_line: line,
+        quoted: "quoted\x1b[201~\r\nsecond\u{009b}line".into(),
+        body: body.into(),
+    };
+    let first = notes
+        .save(draft("src/z.rs", 9, "Review this\r\n"))
+        .await
+        .unwrap();
+    let first_text = "src/z.rs:L9\n> quoted[201~\n> secondline\nReview this";
+    let second_text = "src/a.rs:L10\n> quoted[201~\n> secondline\nSecond";
+    let third_text = "src/a.rs:L2\n> quoted[201~\n> secondline\nThird";
+    for phase in 0..3 {
+        let expected = match phase {
+            0 => first_text.to_owned(),
+            1 => {
+                let second = notes.save(draft("src/a.rs", 10, "Second")).await.unwrap();
+                let third = notes.save(draft("src/a.rs", 2, "Third")).await.unwrap();
+                assert_ne!(first.id, second.id);
+                assert_ne!(second.id, third.id);
+                format!("{third_text}\n\n{second_text}\n\n{first_text}")
+            }
+            _ => {
+                assert!(
+                    notes
+                        .delete("project".into(), first.id.clone())
+                        .await
+                        .unwrap()
+                );
+                format!("{third_text}\n\n{second_text}")
+            }
+        };
+        let text = notes
+            .prepare_send("project")
+            .await
+            .unwrap()
+            .unwrap()
+            .payload;
+        let writing =
+            world
+                .agents
+                .write_user_send(id, format!("\x1b[200~{text}\x1b[201~"), Vec::new());
+        tokio::pin!(writing);
+        let message = tokio::select! {
+            biased;
+            result = &mut writing => panic!("returned before handoff: {result:?}"),
+            message = receiver.recv() => message.unwrap(),
+        };
+        let (message, delivery) = message.split_delivery();
+        let delivery = delivery.unwrap();
+        delivery.expect_writes(2);
+        assert_eq!(
+            delivery.poll_start(|| std::task::Poll::Ready(()), |()| true),
+            std::task::Poll::Ready(Some(()))
+        );
+        delivery.finished();
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(writing.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        delivery.finished();
+        assert_eq!(
+            message,
+            TerminalInput::Text(format!("\x1b[200~{expected}\x1b[201~"))
+        );
+        writing.await.unwrap().unwrap();
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn user_send_keeps_diff_notes_when_the_tail_fails() {
+    use crate::diff_notes::{DiffNotes, SaveDiffNote};
+    use crate::state::{DiffNoteSideRecord, MemoryStateStore};
+    use std::task::Poll;
+
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let notes = DiffNotes::new(Arc::new(MemoryStateStore::new()));
+    let saved = notes
+        .save(SaveDiffNote {
+            id: None,
+            project_id: "project".into(),
+            path: "src/lib.rs".into(),
+            side: DiffNoteSideRecord::New,
+            start_line: 1,
+            end_line: 1,
+            quoted: String::new(),
+            body: "Review this".into(),
+        })
+        .await
+        .unwrap();
+    let prepared = notes.prepare_send("project").await.unwrap().unwrap();
+    let send = async {
+        let result = world
+            .agents
+            .write_user_send(id, prepared.payload, Vec::new())
+            .await
+            .unwrap();
+        if result.is_ok() {
+            notes.consume_sent("project", prepared.notes).await.unwrap();
+        }
+        result
+    };
+    tokio::pin!(send);
+    let message = tokio::select! {
+        biased;
+        result = &mut send => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    let (_, delivery) = message.split_delivery();
+    let delivery = delivery.unwrap();
+    assert_eq!(
+        delivery.poll_start(|| Poll::Ready(1), |count| *count > 0),
+        Poll::Ready(Some(1))
+    );
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+
+    delivery.failed_tail();
+    let refused = send.await.unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::PartialWrite);
+    assert_eq!(notes.list("project".into()).await.unwrap(), [saved]);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn user_send_refuses_unknown_and_waiting_with_no_ticket_or_queued_bytes() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    for reason in [Refusal::Unknown, Refusal::NeedsInput] {
+        if reason == Refusal::NeedsInput {
+            idle_agent(&world, &web, id.get()).await;
+            world.agents.journal(
+                &web,
+                hook(1, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
+            );
+        }
+        let gated = world.agents.gate_user_send(id).unwrap_err();
+        let write = world
+            .agents
+            .write_user_send(id, "note".into(), Vec::new())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(gated.skip.refusal, reason);
+        assert_eq!(write, gated);
+        assert!(write.confirmation.is_none());
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_user_send_refuses_a_prompt_that_arrives_before_the_writer() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let writing = world.agents.write_user_send(id, "note".into(), Vec::new());
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    world.agents.journal(
+        &web,
+        hook(1, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("a user send reached the prompt"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    let refused = writing.await.unwrap().unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+    assert!(refused.confirmation.is_none());
+}
+
+#[tokio::test]
+async fn guard_permission_blocks_agent_sends_without_offering_confirmation() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, _receiver) = gate_stream_with_input(&world, true);
+    let key = idle_agent(&world, &web, id.get()).await;
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+
+    world
+        .agents
+        .set_guard_permissions([(host("other"), token(1))].into_iter().collect());
+    assert_eq!(world.agents.gate_user_send(id), Ok(()));
+
+    world
+        .agents
+        .set_guard_permissions([(web, token(1))].into_iter().collect());
+    assert!(row(&world.agents, &key).guard_held);
+    for refused in [
+        world.agents.gate_user_send(id).unwrap_err(),
+        world.agents.gate_input(id, None).unwrap_err(),
+    ] {
+        assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+        assert_eq!(refused.skip.key.as_ref(), Some(&key));
+        assert!(refused.confirmation.is_none());
+    }
+
+    world.agents.set_guard_permissions(HashSet::new());
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    assert_eq!(world.agents.gate_user_send(id), Ok(()));
+}
+
+#[tokio::test]
+async fn guard_permission_blocks_confirmed_input_at_transport_handoff() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    world.agents.journal(
+        &web,
+        hook(1, 2, HookReport::NeedsInput(Some(InputKind::Question))),
+    );
+    let offer = offered(&world, id);
+    let writing = world
+        .agents
+        .write_input(id, "answer".into(), Some(&offer), Vec::new());
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    world
+        .agents
+        .set_guard_permissions([(web, token(1))].into_iter().collect());
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("input reached a held permission"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    let refused = writing.await.unwrap().unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::Changed);
+    assert!(refused.confirmation.is_none());
 }
 
 #[tokio::test]
@@ -2024,13 +2299,107 @@ async fn cancel_publishes_the_first_new_confirmation_even_if_the_status_repeats(
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
     assert_eq!(row(&world.agents, &key).cancel_report, 0);
     world.agents.journal(&web, hook(1, 3, HookReport::Working));
-    let Some(ListEvent::Change(AgentChange::Row(confirmed))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(confirmed, _))) = list.next().await else {
         panic!("expected a fresh report after Cancel");
     };
     assert_eq!(confirmed.cancel_report, 1);
     assert_eq!(confirmed.state.activity(), Activity::Working);
     world.agents.journal(&web, hook(1, 4, HookReport::Working));
     assert_eq!(row(&world.agents, &key).cancel_report, 1);
+}
+
+#[tokio::test]
+async fn attention_edges_travel_with_the_published_row_and_never_replay_on_subscribe() {
+    use tauminus_domain::agent_status::Outcome;
+
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 1).await;
+    let mut stream = world.agents.subscribe();
+    assert!(matches!(stream.next().await, Some(ListEvent::Rows(_))));
+
+    async fn next_edge(stream: &mut AgentList) -> Option<Notice> {
+        let Some(ListEvent::Change(AgentChange::Row(_, edge))) = stream.next().await else {
+            panic!("expected a live row");
+        };
+        edge
+    }
+
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    assert_eq!(next_edge(&mut stream).await, None);
+    world
+        .agents
+        .journal(&web, hook(1, 3, HookReport::TurnEnded(Outcome::Failed)));
+    assert_eq!(next_edge(&mut stream).await, Some(Notice::Failed));
+    let mut late = world.agents.subscribe();
+    let Some(ListEvent::Rows(rows)) = late.next().await else {
+        panic!("expected baseline")
+    };
+    assert!(rows[0].unseen);
+
+    let mut failed = rows[0].clone();
+    let observation = AttentionObservation::from(&failed);
+    for (desktop, phone, expected) in [
+        (false, false, None),
+        (true, false, Some(Notice::Failed)),
+        (false, true, Some(Notice::Failed)),
+    ] {
+        failed.unseen = desktop;
+        failed.phone_unseen = phone;
+        assert_eq!(observation.edge(None, &failed), expected);
+    }
+
+    // A seen update and a working row can still carry the last failed result.
+    world.agents.seen(&key).unwrap();
+    assert_eq!(next_edge(&mut stream).await, None);
+    world.agents.journal(&web, hook(1, 4, HookReport::Working));
+    assert_eq!(next_edge(&mut stream).await, None);
+    world
+        .agents
+        .process(
+            &key,
+            Stamp {
+                seq: 1,
+                at: HostTime(5),
+            },
+            ProcessReport::Exited(ExitCause::Signal { signal: 15 }),
+        )
+        .unwrap();
+    assert_eq!(next_edge(&mut stream).await, Some(Notice::Interrupted));
+}
+
+#[tokio::test]
+async fn a_question_changed_at_the_same_host_time_has_a_new_attention_edge() {
+    use tauminus_domain::osc_status::StatusState;
+
+    let world = world();
+    let key = world.agents.start(request(&host("web"))).await.unwrap();
+    attach(&world.agents, &key, 1);
+    let mut list = world.agents.subscribe();
+    assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
+    for (seq, text) in [(1, "First?"), (2, "Second?")] {
+        world
+            .agents
+            .pane(
+                SessionId::new(1),
+                &PaneSignal::Question {
+                    evidence: Evidence::Osc7501(
+                        Stamp {
+                            seq,
+                            at: HostTime(100),
+                        },
+                        StatusState::Blocked(None),
+                    ),
+                    text: text.into(),
+                },
+            )
+            .unwrap();
+        let Some(ListEvent::Change(AgentChange::Row(row, edge))) = list.next().await else {
+            panic!("expected question change");
+        };
+        assert_eq!(row.question, Some((HostTime(100), text.to_owned())));
+        assert_eq!(edge, Some(Notice::NeedsInput));
+    }
 }
 
 /// A hook line that shows nothing new publishes nothing: a program that holds
@@ -2047,7 +2416,7 @@ async fn evidence_that_changes_nothing_the_list_shows_is_not_published() {
         panic!("rows first");
     };
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
-    let Some(ListEvent::Change(AgentChange::Row(row))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(row, _))) = list.next().await else {
         panic!("a change");
     };
     assert_eq!(row.state.activity(), Activity::Working);
@@ -2079,13 +2448,13 @@ async fn evidence_that_changes_nothing_the_list_shows_is_not_published() {
         },
     );
     // The first gap marks the row stale, which is a change; the second is not.
-    let Some(ListEvent::Change(AgentChange::Row(stale))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(stale, _))) = list.next().await else {
         panic!("the gap");
     };
     assert!(stale.state.is_stale());
     // A change that follows is the next event: nothing was queued before it.
     world.agents.journal(&web, hook(1, 41, HookReport::Idle));
-    let Some(ListEvent::Change(AgentChange::Row(idle))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(idle, _))) = list.next().await else {
         panic!("idle");
     };
     assert_eq!(idle.key, first);
@@ -2105,7 +2474,7 @@ async fn the_list_streams_every_row_then_one_change_per_update() {
     assert_eq!(rows.len(), 1);
 
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
-    let Some(ListEvent::Change(AgentChange::Row(row))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(row, _))) = list.next().await else {
         panic!("a change");
     };
     assert_eq!(row.key, first);
@@ -2318,7 +2687,7 @@ async fn two_starts_completed_in_reverse_order_sort_by_their_creation() {
         RuntimeId::parse("pty").unwrap(),
     );
     agents
-        .record_plain(request(&local), plain.clone(), plain_token, None)
+        .record_plain(request(&local), plain.clone(), plain_token, None, None)
         .unwrap();
     let second_start = tokio::spawn({
         let agents = Arc::clone(&agents);
@@ -2332,6 +2701,7 @@ async fn two_starts_completed_in_reverse_order_sort_by_their_creation() {
     // sessions were created in the same second.
     reply_younger
         .send(crate::ports::AgentStarted {
+            mode: None,
             key: key_on(&web, 2),
             agent: token(2),
             conversation: None,
@@ -2343,6 +2713,7 @@ async fn two_starts_completed_in_reverse_order_sort_by_their_creation() {
     let younger = second_start.await.unwrap().unwrap();
     reply_older
         .send(crate::ports::AgentStarted {
+            mode: None,
             key: key_on(&web, 1),
             agent: token(1),
             conversation: None,
@@ -2528,34 +2899,143 @@ async fn an_agent_whose_reference_is_not_known_at_launch_cannot_resume_until_one
 async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     let key = world.agents.start(request(&web)).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
     assert!(matches!(
         world.agents.cancel(&key_on(&web, 42)).await,
         Err(AgentError::NotFound)
     ));
-    // A session found without a launch of ours has no known agent.
+    // Even with a known CLI, a discovered session has no activity evidence yet.
     let found = key_on(&web, 50);
     world
         .agents
-        .discovered(found.clone(), None, None, None)
+        .discovered(
+            found.clone(),
+            Some(token(50)),
+            Some(AgentCli::ClaudeCode),
+            None,
+        )
         .unwrap();
-    world.agents.cancel(&found).await.unwrap();
+    assert!(matches!(
+        world.agents.cancel(&found).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
     assert!(world.runtime.located.lock().unwrap().is_empty());
-    assert_eq!(
-        *world.runtime.launches.lock().unwrap(),
-        [Some(token(1)), None],
-        "the launch key goes with each cancel"
-    );
+    assert_eq!(*world.runtime.launches.lock().unwrap(), [Some(token(1))]);
     assert_eq!(
         *world.runtime.cancels.lock().unwrap(),
-        [
-            (key, Some(AgentCli::ClaudeCode), Some(launch_pane(10))),
-            // A session found without a launch has no launch key, so no pane
-            // can be proven the agent's: none is asked for and none is sent to.
-            (found, None, None)
-        ]
+        [(key, Some(AgentCli::ClaudeCode), Some(launch_pane(10)))]
     );
+}
+
+#[tokio::test]
+async fn runtime_cancel_requires_a_current_active_task() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(
+        row(&world.agents, &key).state.activity(),
+        Activity::Starting
+    );
+    world.agents.cancel(&key).await.unwrap();
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    world.agents.cancel(&key).await.unwrap();
+    world
+        .agents
+        .journal(&web, hook(1, 2, HookReport::NeedsInput(None)));
+    world.agents.cancel(&key).await.unwrap();
+    world.agents.journal(&web, hook(1, 3, HookReport::Idle));
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    world.agents.journal(&web, hook(1, 4, HookReport::Working));
+    world.agents.link_lost(&web);
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert_eq!(world.runtime.cancels.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn runtime_cancel_uses_held_permission_after_a_hook_gap() {
+    let world = world();
+    let web = host("web");
+    let follower = world.agents.install_follower(&web);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    world.agents.journal_ended(&web, follower);
+
+    let waiting = row(&world.agents, &key);
+    assert!(waiting.guard_held);
+    assert!(!waiting.state.is_stale());
+    assert_eq!(waiting.state.input_kind(), Some(InputKind::Permission));
+    world.agents.cancel(&key).await.unwrap();
+
+    world.agents.set_guard_permissions(HashSet::new());
+    assert!(row(&world.agents, &key).state.is_stale());
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert_eq!(
+        *world.runtime.cancels.lock().unwrap(),
+        [(key, Some(AgentCli::ClaudeCode), Some(launch_pane(10)))]
+    );
+}
+
+#[tokio::test]
+async fn runtime_cancel_uses_held_permission_after_an_idle_report() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    world.agents.journal(&web, hook(1, 1, HookReport::Idle));
+
+    let waiting = row(&world.agents, &key);
+    assert!(waiting.guard_held);
+    assert_eq!(waiting.state.input_kind(), Some(InputKind::Permission));
+    world.agents.cancel(&key).await.unwrap();
+
+    world.agents.set_guard_permissions(HashSet::new());
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Idle);
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert_eq!(
+        *world.runtime.cancels.lock().unwrap(),
+        [(key, Some(AgentCli::ClaudeCode), Some(launch_pane(10)))]
+    );
+}
+
+#[tokio::test]
+async fn runtime_cancel_rechecks_after_looking_up_the_pane() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    world.runtime.no_pane.store(true, Ordering::Relaxed);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let (sent, ()) = tokio::join!(biased; world.agents.cancel(&key), async {
+        assert_eq!(world.runtime.located.lock().unwrap().as_slice(), std::slice::from_ref(&key));
+        world.agents.journal(&web, hook(1, 1, HookReport::Idle));
+    });
+    assert!(matches!(
+        sent,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert!(world.runtime.cancels.lock().unwrap().is_empty());
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    assert_eq!(row(&world.agents, &key).cancel_report, 0);
 }
 
 #[tokio::test]
@@ -2627,6 +3107,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
         let key = self.key.clone().unwrap();
         Box::pin(async move {
             Ok(crate::ports::AgentStarted {
+                mode: None,
                 key,
                 agent: token(n),
                 conversation: None,
@@ -2672,6 +3153,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
 async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     world.runtime.no_pane.store(true, Ordering::Relaxed);
     let key = world.agents.start(request(&web)).await.unwrap();
     assert_eq!(world.runtime.located.lock().unwrap().len(), 0);
@@ -2703,6 +3185,7 @@ async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
 async fn a_cancel_of_a_known_pane_asks_the_host_nothing() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     let key = world.agents.start(request(&web)).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
     assert_eq!(*world.runtime.located.lock().unwrap(), []);
@@ -2878,6 +3361,7 @@ mod streams {
                 key.clone(),
                 token,
                 Some(AgentRef::parse("known-thread").unwrap()),
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2907,7 +3391,7 @@ mod streams {
         let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
         world
             .agents
-            .record_plain(request(&host), key.clone(), token.clone(), None)
+            .record_plain(request(&host), key.clone(), token.clone(), None, None)
             .unwrap();
         let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
         let (_, _other_stream, mut other) = gate_stream_with_input(&world, true);
@@ -2947,7 +3431,7 @@ mod streams {
         let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
         world
             .agents
-            .record_plain(request(&host), key.clone(), token, None)
+            .record_plain(request(&host), key.clone(), token, None, None)
             .unwrap();
         let (session, _stream, mut original) = gate_stream_with_input(&world, true);
         let (replacement, _other, mut receiver) = gate_stream_with_input(&world, true);
@@ -2976,7 +3460,7 @@ mod streams {
         let (token, key, slot) = world.agents.reserve_plain(&web).unwrap();
         world
             .agents
-            .record_plain(request(&web), key.clone(), token, None)
+            .record_plain(request(&web), key.clone(), token, None, None)
             .unwrap();
         let session = open(&world);
         let (sink, id) = world.agents.sink(Quiet);
@@ -3016,7 +3500,7 @@ mod streams {
         let (token, ended, slot) = world.agents.reserve_plain(&web).unwrap();
         world
             .agents
-            .record_plain(request(&web), ended.clone(), token, None)
+            .record_plain(request(&web), ended.clone(), token, None, None)
             .unwrap();
         let session = open(&world);
         let (sink, id) = world.agents.sink(Quiet);
@@ -4983,49 +5467,7 @@ async fn start_records_full_access_mode_and_discovered_leaves_mode_unset() {
 }
 
 #[tokio::test]
-async fn set_session_mode_updates_attached_session_and_refuses_detached() {
-    let world = world();
-    let web = host("web");
-    let key = world.agents.start(request(&web)).await.unwrap();
-
-    assert!(matches!(
-        world
-            .agents
-            .set_session_mode(&key_on(&web, 77), AgentMode::FullAccess),
-        Err(AgentError::NotFound)
-    ));
-    assert!(matches!(
-        world.agents.set_session_mode(&key, AgentMode::FullAccess),
-        Err(AgentError::Detached)
-    ));
-    assert_eq!(
-        row(&world.agents, &key).launch_mode,
-        Some(AgentMode::Supervised)
-    );
-
-    attach(&world.agents, &key, 1);
-    let mut list = world.agents.subscribe();
-    let _ = list.next().await;
-
-    world
-        .agents
-        .set_session_mode(&key, AgentMode::FullAccess)
-        .unwrap();
-    assert_eq!(
-        row(&world.agents, &key).launch_mode,
-        Some(AgentMode::FullAccess)
-    );
-    match list.next().await {
-        Some(ListEvent::Change(AgentChange::Row(updated))) => {
-            assert_eq!(updated.key, key);
-            assert_eq!(updated.launch_mode, Some(AgentMode::FullAccess));
-        }
-        other => panic!("expected row update, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn host_became_guarded_marks_full_access_sessions_and_denies_shell_calls() {
+async fn host_became_guarded_marks_known_full_access_launches_for_attention() {
     let world = world();
     let web = host("web");
     let other = host("other");
@@ -5058,31 +5500,12 @@ async fn host_became_guarded_marks_full_access_sessions_and_denies_shell_calls()
     assert!(!row(&world.agents, &full_other).guarded_full_access);
 
     match list.next().await {
-        Some(ListEvent::Change(AgentChange::Row(updated))) => {
+        Some(ListEvent::Change(AgentChange::Row(updated, _))) => {
             assert_eq!(updated.key, full_web);
             assert!(updated.guarded_full_access);
         }
         other => panic!("expected row update, got {other:?}"),
     }
-
-    assert!(matches!(
-        world.agents.check_shell_call(&full_web),
-        Err(AgentError::GuardedFullAccess)
-    ));
-    assert!(world.agents.check_shell_call(&sup_web).is_ok());
-    assert!(world.agents.check_shell_call(&full_other).is_ok());
-
-    // Changing mode on the running session does not clear guarded_full_access;
-    // the session must be restarted supervised.
-    world
-        .agents
-        .set_session_mode(&full_web, AgentMode::Supervised)
-        .unwrap();
-    assert!(row(&world.agents, &full_web).guarded_full_access);
-    assert!(matches!(
-        world.agents.check_shell_call(&full_web),
-        Err(AgentError::GuardedFullAccess)
-    ));
 
     // A fresh supervised session on the same host is not guarded and allows shell calls.
     let fresh_sup = world.agents.start(request(&web)).await.unwrap();
@@ -5091,5 +5514,4 @@ async fn host_became_guarded_marks_full_access_sessions_and_denies_shell_calls()
         row(&world.agents, &fresh_sup).launch_mode,
         Some(AgentMode::Supervised)
     );
-    assert!(world.agents.check_shell_call(&fresh_sup).is_ok());
 }

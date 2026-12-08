@@ -135,15 +135,12 @@ describe("SessionInfoDialog", () => {
       await expect
         .element(supervised)
         .toHaveAccessibleDescription("Actions the agent holds for approval wait for you.");
-      await expect.element(full).toBeEnabled();
+      await expect.element(full).toBeDisabled();
       await expect
         .element(full)
-        .toHaveAccessibleDescription("Runs without asking for approval. Requires confirmation.");
-
-      // Clicking Full access switches the session mode via IPC.
-      await full.click();
-      await expect.element(full).toBeChecked();
-      await expect.element(supervised).not.toBeChecked();
+        .toHaveAccessibleDescription(
+          "This host adapter cannot enforce guard changes on a running full-access agent.",
+        );
 
       const spec = terminal.spec;
       if (spec.kind !== "plain-agent" || !spec.key) throw new Error("missing launch key");
@@ -161,11 +158,12 @@ describe("SessionInfoDialog", () => {
         .toHaveAccessibleDescription("web is guarded. Agents can only run supervised here.");
 
       // When a full-access session is running on a now-guarded host, show the restart warning.
-      fakeAgents.report(spec.key, { guardedFullAccess: true });
+      fakeAgents.report(spec.key, { launchMode: "fullAccess", guardedFullAccess: true });
+      await expect.element(full).toBeChecked();
       await expect
         .element(
           mode.getByText(
-            "This host is now guarded. Shell calls are denied until this session is restarted supervised.",
+            "The guard for this running process is unverified. End the process before continuing on this guarded host.",
           ),
         )
         .toBeVisible();

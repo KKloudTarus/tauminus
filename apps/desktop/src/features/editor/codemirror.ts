@@ -24,7 +24,6 @@ import {
   indentUnit,
   syntaxHighlighting,
 } from "@codemirror/language";
-import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import {
   Compartment,
   EditorState,
@@ -51,6 +50,7 @@ import {
 } from "@codemirror/view";
 
 import type { Indent, LanguageId } from "./languages.ts";
+import { documentSearch } from "./search.ts";
 import { editorTheme, highlightStyle } from "./theme.ts";
 
 /** Holds a document's language, which arrives after the document opens. */
@@ -115,7 +115,7 @@ const tab: Command = (view) => {
   return true;
 };
 
-export interface DocumentSetup {
+interface DocumentSetup {
   readonly text: string;
   /** The content's accessible name. */
   readonly label: string;
@@ -156,10 +156,8 @@ export function createDocument(setup: DocumentSetup): EditorState {
       rectangularSelection(),
       crosshairCursor(),
       highlightActiveLine(),
-      highlightSelectionMatches(),
-      search({ top: true }),
+      documentSearch(),
       keymap.of([
-        ...searchKeymap,
         ...historyKeymap,
         ...foldKeymap,
         ...defaultKeymap,

@@ -20,7 +20,7 @@ import {
 import type { SessionSpec } from "@/ipc/index.ts";
 
 import { cx } from "@/design/cx.ts";
-import { type Activity, mostUrgent } from "@/features/terminal/activity.ts";
+import { type PaneAttention, mostUrgent } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 
@@ -120,18 +120,18 @@ export function PaneTree({
 }
 
 /** What the hidden panes of a maximised tab ask for, by how urgent it is. */
-const HIDDEN_TONE: Record<Exclude<Activity, "idle">, string> = {
+const HIDDEN_TONE: Record<Exclude<PaneAttention, "idle">, string> = {
   unread: "border-line bg-surface-3 text-foreground",
   waiting: "border-warn-line bg-warn-bg text-foreground",
   error: "border-danger-line bg-danger-bg text-foreground",
 };
 
-function isActivity(value: string): value is Activity {
+function isActivity(value: string): value is PaneAttention {
   return value === "idle" || value === "unread" || value === "waiting" || value === "error";
 }
 
 /** "1 hidden pane needs you", or "New output in 2 hidden panes". */
-export function hiddenLabel(activity: Exclude<Activity, "idle">, count: number): string {
+export function hiddenLabel(activity: Exclude<PaneAttention, "idle">, count: number): string {
   const panes = `${String(count)} hidden pane${count === 1 ? "" : "s"}`;
   if (activity === "unread") return `New output in ${panes}`;
   return `${panes} ${count === 1 ? "needs" : "need"} you`;
@@ -176,19 +176,25 @@ function HiddenMark({
   const count = list.filter((activity) =>
     most === "unread" ? activity !== "idle" : activity === "waiting" || activity === "error",
   ).length;
-  return (
+  const badge = cx(
+    "absolute top-2 left-1/2 z-20 -translate-x-1/2 rounded-full border px-2 py-0.5 text-[length:var(--tm-fs-xs)] font-medium",
+    HIDDEN_TONE[most],
+  );
+  const label = hiddenLabel(most, count);
+  return onRestore ? (
     <button
       type="button"
       data-hidden-mark={most}
       data-tip="Restore panes"
-      className={cx(
-        "absolute top-2 left-1/2 z-20 -translate-x-1/2 rounded-full border px-2 py-0.5 text-[length:var(--tm-fs-xs)] font-medium",
-        HIDDEN_TONE[most],
-      )}
+      className={badge}
       onClick={onRestore}
     >
-      {hiddenLabel(most, count)}
+      {label}
     </button>
+  ) : (
+    <output data-hidden-mark={most} className={badge}>
+      {label}
+    </output>
   );
 }
 

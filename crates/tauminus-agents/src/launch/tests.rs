@@ -13,6 +13,7 @@ use tauminus_domain::agent_status::{
 use super::*;
 use crate::capability::{Support, matrix};
 
+mod codex;
 mod guarded_claude;
 
 const AGENT: &str = "0123456789abcdef0123456789abcdef";
@@ -78,7 +79,11 @@ fn each_agent_launches_with_its_supervised_flags_before_the_users_arguments() {
         let plan = plan(&executable, &request(cli, &["--model", "opus"])).unwrap();
         assert_eq!(argv(&plan), expected, "{cli}");
         assert_eq!(plan.cli, cli);
-        assert_eq!(plan.mode, AgentMode::Supervised);
+        assert_eq!(
+            plan.mode,
+            (!matches!(cli, AgentCli::OpenCode | AgentCli::Custom))
+                .then_some(AgentMode::Supervised)
+        );
     }
 }
 
@@ -168,12 +173,22 @@ fn full_access_args_and_plan_use_full_access_flags_for_every_cli() {
         }
 
         let supervised = plan(executable, &req).unwrap();
-        assert_eq!(supervised.mode, AgentMode::Supervised, "{cli}");
+        assert_eq!(
+            supervised.mode,
+            (!matches!(cli, AgentCli::OpenCode | AgentCli::Custom))
+                .then_some(AgentMode::Supervised),
+            "{cli}"
+        );
         assert_eq!(argv(&supervised), supervised_expected, "{cli} supervised");
 
         req.mode = AgentMode::FullAccess;
         let full = plan(executable, &req).unwrap();
-        assert_eq!(full.mode, AgentMode::FullAccess, "{cli}");
+        assert_eq!(
+            full.mode,
+            (!matches!(cli, AgentCli::OpenCode | AgentCli::Custom))
+                .then_some(AgentMode::FullAccess),
+            "{cli}"
+        );
         assert_eq!(argv(&full), full_access_expected, "{cli} full-access");
     }
 }
@@ -685,6 +700,17 @@ async fn a_launch_not_found_checks_that_agent_once_and_plans_again_with_what_it_
         .lock()
         .unwrap()
         .insert(AgentCli::ClaudeCode, Ok(Some(found("/usr/bin/claude"))));
+    let mut unavailable = request(AgentCli::ClaudeCode, &[]);
+    unavailable.mode = AgentMode::FullAccess;
+    assert!(matches!(
+        launcher
+            .recheck(&host(), "web-1", &unavailable, "/usr/bin/claude")
+            .await,
+        Recheck::Refused {
+            error: LaunchError::NoRevocableMode,
+            ..
+        }
+    ));
     let refused = request(AgentCli::ClaudeCode, &["--settings", "{}"]);
     assert!(matches!(
         launcher

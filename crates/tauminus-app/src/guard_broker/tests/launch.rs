@@ -84,6 +84,7 @@ fn agent(n: u8) -> String {
 
 fn started(n: u8) -> AgentStarted {
     AgentStarted {
+        mode: None,
         key: session(n),
         agent: LaunchToken::from_bytes([n; 16]),
         conversation: None,

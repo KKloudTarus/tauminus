@@ -100,6 +100,16 @@ pub enum LaunchError {
     NotPosixClaude,
     #[error("guarded shell hooks require Claude Code 2.1.332 or later on this host")]
     UnsupportedClaudeVersion,
+    #[error(
+        "The host check found Codex {0}, which does not accept the required supervised approval policy 'untrusted'. Choose another agent, or run the host check again if Codex has changed."
+    )]
+    UnsupportedCodexApproval(String),
+    #[error(
+        "Full access is unavailable because this adapter cannot enforce later host guard changes."
+    )]
+    NoRevocableMode,
+    #[error("this CLI has no approval-mode arguments")]
+    NoApprovalMode,
     #[error("the conversation id is not one this agent takes at launch")]
     BadConversation,
     #[error(transparent)]
@@ -191,8 +201,8 @@ pub fn is_conversation_uuid(text: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
     pub cli: AgentCli,
-    /// Approval mode this plan was built for.
-    pub mode: AgentMode,
+    /// Mode enforced by the arguments in this plan, when the CLI has such flags.
+    pub mode: Option<AgentMode>,
     /// The executable first.
     pub argv: Vec<String>,
     pub env: Vec<(&'static str, String)>,
@@ -228,6 +238,20 @@ pub fn full_access_args(cli: AgentCli) -> &'static [&'static str] {
         AgentCli::GeminiCli => &["--yolo"],
         AgentCli::OpenCode | AgentCli::Custom => &[],
     }
+}
+
+/// Checks whether the adapter can enforce the mode throughout the launch.
+pub fn check_mode(host: &HostRef, cli: AgentCli, mode: AgentMode) -> Result<(), LaunchError> {
+    if mode == AgentMode::FullAccess {
+        if matches!(host, HostRef::Saved(_)) {
+            // The saved-host adapters have no per-tool revocation for a running CLI.
+            return Err(LaunchError::NoRevocableMode);
+        }
+        if full_access_args(cli).is_empty() {
+            return Err(LaunchError::NoApprovalMode);
+        }
+    }
+    Ok(())
 }
 
 /// Builds the plan for an agent found at `executable`. Pure; O(n) in the
@@ -284,7 +308,7 @@ fn build_plan(
     }
     Ok(LaunchPlan {
         cli: request.cli,
-        mode: request.mode,
+        mode: (!mode_args.is_empty()).then_some(request.mode),
         argv,
         env,
         status,
@@ -484,6 +508,34 @@ pub enum Recheck {
     NotChecked,
 }
 
+// Stable releases published between 0.149.0 and 0.174.0 share the CLI parser
+// that removed this value (openai/codex#39630). Match only checked releases.
+const CODEX_WITHOUT_UNTRUSTED: &[&str] = &[
+    "0.149.0", "0.149.1", "0.150.0", "0.150.1", "0.151.0", "0.152.0", "0.152.1", "0.153.0",
+    "0.153.1", "0.153.2", "0.153.3", "0.153.4", "0.154.0", "0.155.0", "0.155.1", "0.156.0",
+    "0.156.1", "0.157.0", "0.157.1", "0.158.0", "0.159.0", "0.159.1", "0.159.2", "0.159.3",
+    "0.160.0", "0.160.1", "0.161.0", "0.162.0", "0.162.1", "0.163.0", "0.164.0", "0.165.0",
+    "0.166.0", "0.167.0", "0.167.1", "0.167.2", "0.168.0", "0.169.0", "0.169.1", "0.170.0",
+    "0.171.0", "0.172.0", "0.173.0", "0.174.0",
+];
+
+/// Check the host inventory against the actual policy at the front of the
+/// plan. A different launch mode can ask the same executable for other flags.
+fn plan_installed(found: &FoundAgent, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
+    let plan = plan(&found.executable, request)?;
+    if plan.cli == AgentCli::Codex
+        && plan
+            .argv
+            .get(1..3)
+            .is_some_and(|args| args == ["--ask-for-approval", "untrusted"])
+        && let Some(version) = found.version.as_deref()
+        && CODEX_WITHOUT_UNTRUSTED.contains(&version)
+    {
+        return Err(LaunchError::UnsupportedCodexApproval(version.to_owned()));
+    }
+    Ok(plan)
+}
+
 /// Plans launches from the host's inventory.
 #[derive(Clone)]
 pub struct Launcher {
@@ -515,6 +567,7 @@ impl Launcher {
         host_name: &str,
         request: &LaunchRequest,
     ) -> Result<LaunchPlan, LaunchError> {
+        check_mode(host, request.cli, request.mode)?;
         if request.cli == AgentCli::Custom {
             let executable = request.executable.as_deref().unwrap_or_default();
             if !executable.is_empty()
@@ -525,7 +578,7 @@ impl Launcher {
             return plan(executable, request);
         }
         match self.inventory.find(host, request.cli).await? {
-            Some(found) => plan(&found.executable, request),
+            Some(found) => plan_installed(&found, request),
             None => Err(not_installed(request.cli, host_name)),
         }
     }
@@ -545,7 +598,9 @@ impl Launcher {
             return Recheck::NotChecked;
         }
         match self.inventory.refresh(host, cli).await {
-            Ok(Some(agent)) => match plan(&agent.executable, request) {
+            Ok(Some(agent)) => match check_mode(host, cli, request.mode)
+                .and_then(|()| plan_installed(&agent, request))
+            {
                 Ok(plan) => Recheck::Ready {
                     moved: agent.executable != tried,
                     agent,

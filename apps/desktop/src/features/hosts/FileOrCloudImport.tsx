@@ -38,7 +38,7 @@ const PROVIDERS: readonly { value: Provider; label: string; cli: string; scope: 
 ];
 
 /** The other clients' files, in the order the mode lists them. */
-export const FILE_SOURCES: readonly { kind: ImportKind; label: string }[] = [
+const FILE_SOURCES: readonly { kind: ImportKind; label: string }[] = [
   { kind: "putty", label: "PuTTY on this computer" },
   { kind: "puttyExport", label: "A PuTTY .reg export…" },
   { kind: "mobaXterm", label: "MobaXterm (.ini, .mxtsessions)…" },
@@ -144,7 +144,7 @@ export function useFileOrCloudImport({
     store
       // Detached, as a file import is: Done, Close and Escape work while the
       // save runs, and its result reaches the notice (#130).
-      .cloudImport(preview.token, chosen.label, true)
+      .cloudImport(preview.previewId, chosen.label, true)
       .then(() => {
         if (!alive.current) return;
         // Its token is spent: a dialog kept open for a draft lists again.

@@ -2,22 +2,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { createPortal } from "react-dom";
-import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import { Button } from "@/design/Button.tsx";
 import { Sheet } from "@/design/Sheet.tsx";
+import { PhoneMore, type PhoneMoreContext } from "@/features/mobile/PhoneMore.tsx";
+import type { GitClient } from "@/ipc/git.ts";
 import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
+import { PhoneTerminalHeader, PhoneTerminalBody } from "@/features/mobile/PhoneTerminal.tsx";
+import { Launcher } from "@/features/workspace/Launcher.tsx";
 import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
 import { PhoneFrame, type PhoneTab } from "./PhoneFrame.tsx";
 import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
 import type { Workbench } from "./workbench.ts";
 
-interface ResponsiveFrameProps extends FrameProps {
+interface ResponsiveFrameProps extends FrameProps, PhoneMoreContext {
+  git?: GitClient | undefined;
+  phoneTab: PhoneTab;
+  setPhoneTab: (tab: PhoneTab) => void;
   shell: Workbench;
 }
 
-export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
+export function ResponsiveFrame({
+  shell,
+  git,
+  phoneTab,
+  setPhoneTab,
+  project,
+  store,
+  editor,
+  ...desktop
+}: ResponsiveFrameProps) {
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const [hostSlot] = useState(slotHost);
   const hostView = (
@@ -33,7 +48,18 @@ export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
   return (
     <>
       {phone ? (
-        <PhoneWorkspace shell={shell} hosts={hostView} hostSlot={hostSlot} frame={desktop} />
+        <PhoneWorkspace
+          tab={phoneTab}
+          setTab={setPhoneTab}
+          project={project}
+          store={store}
+          editor={editor}
+          git={git}
+          shell={shell}
+          hosts={hostView}
+          hostSlot={hostSlot}
+          frame={desktop}
+        />
       ) : (
         <Frame {...desktop} sidebar={hostView} />
       )}
@@ -54,20 +80,29 @@ export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
 }
 
 function PhoneWorkspace({
+  tab,
+  setTab,
+  project,
+  store,
+  editor,
   shell,
+  git,
   frame,
   hosts,
   hostSlot,
 }: {
   shell: Workbench;
+  git?: GitClient | undefined;
   frame: FrameProps;
   hosts: ReactNode;
   hostSlot: HTMLElement;
-}) {
-  const [tab, setTab] = useState<PhoneTab>("Terminal");
+  tab: PhoneTab;
+  setTab: (tab: PhoneTab) => void;
+} & PhoneMoreContext) {
   const active = frame.navSheet ? "Hosts" : tab === "Hosts" ? "Terminal" : tab;
   const go = (next: PhoneTab) => {
-    shell.agentActivity.setPhoneTerminalVisible(next === "Terminal");
+    if (shell.getState().tabLauncher) shell.tabs.closeTabLauncher(false);
+    if (next !== "Terminal") shell.agentActivity.setPhoneTerminalVisible(false);
     frame.onNavSheetChange(next === "Hosts");
     shell.savedWorkspaces.closeStart(false);
     setTab(next);
@@ -76,30 +111,41 @@ function PhoneWorkspace({
     const list = shell.agentSessions?.getSnapshot();
     return list?.loaded && !list.error ? list.needsInput : undefined;
   });
-  const activeTab = useSyncExternalStore(
-    shell.workspace.subscribe,
-    () => shell.workspace.activeTab?.id,
-  );
-  const title = useSyncExternalStore(shell.tabNames.subscribe, () =>
-    activeTab ? shell.tabNames.nameOf(activeTab) : "",
-  );
+  const launcher = useSyncExternalStore(shell.subscribe, () => shell.getState().tabLauncher);
+  const screen = frame.cover ? "Start" : active === "Terminal" && launcher ? "New tab" : active;
   useLayoutEffect(() => {
     shell.windowLayout.setFrameMode("narrow", "phone");
     if (hostSlot.querySelector("dialog[open]")) shell.windowLayout.setNavSheet(true);
     return () => {
       if (!phoneLayout()) {
+        if (shell.getState().tabLauncher) shell.tabs.closeTabLauncher(false);
         shell.windowLayout.selectDeviceLayout("desktop");
         shell.agentActivity.setPhoneTerminalVisible(true);
       }
     };
   }, [hostSlot, shell]);
   useLayoutEffect(() => {
-    shell.agentActivity.setPhoneTerminalVisible(active === "Terminal");
-  }, [active, shell]);
+    shell.agentActivity.setPhoneTerminalVisible(screen === "Terminal");
+  }, [screen, shell]);
+  const previousScreen = useRef(screen);
+  useLayoutEffect(() => {
+    if (screen === "More" && previousScreen.current === "Start")
+      document.getElementById("phone-more-start")?.focus();
+    previousScreen.current = screen;
+  }, [screen]);
   const dismiss = () => go("Terminal");
   const { open, opening, dialog } = useOpenRow(shell, dismiss);
+  const inspectorOverlay = frame.inspectorOverlay !== undefined && (
+    <Sheet side="right" label="Inspector" onClose={() => frame.onCloseInspectorOverlay?.()}>
+      <div className="flex h-full min-h-0 flex-col pt-10">{frame.inspectorOverlay}</div>
+    </Sheet>
+  );
   let body = frame.children;
   if (frame.cover) body = frame.cover;
+  else if (screen === "New tab" && launcher)
+    body = <Launcher shell={shell} launcher={launcher} screen />;
+  else if (screen === "Terminal")
+    body = <PhoneTerminalBody shell={shell}>{frame.children}</PhoneTerminalBody>;
   else if (active === "Hosts") body = hosts;
   else if (active === "Agents")
     body = shell.agentSessions ? (
@@ -117,46 +163,53 @@ function PhoneWorkspace({
       <p className="p-4">Agent sessions unavailable</p>
     );
   else if (active === "More")
-    body = (
-      <div className="flex flex-col items-start gap-2 p-4">
-        <Button
-          onClick={() =>
-            shell.hostActions.openHostTools(shell.hostActions.focusedHost()?.id ?? null)
-          }
-        >
-          Host tools
-        </Button>
-        <Button onClick={() => shell.commands.run("app.settings")}>Settings</Button>
-        <Button onClick={() => shell.commands.run("app.startScreen")}>Start</Button>
-        <Button onClick={frame.onSearch}>Search commands</Button>
-      </div>
+    return (
+      <FrameContext value={{ mode: "narrow", phone: true, dismiss, inspectorVisible: false }}>
+        <PhoneMore
+          shell={shell}
+          project={project}
+          store={store}
+          editor={editor}
+          status={frame.statusExtra}
+          needsInput={needsInput}
+          onNavigate={go}
+          onTerminal={dismiss}
+          banner={frame.banner}
+        />
+        {inspectorOverlay}
+      </FrameContext>
     );
   return (
     <FrameContext value={{ mode: "narrow", phone: true, dismiss, inspectorVisible: false }}>
       <PhoneFrame
         active={active}
-        screen={frame.cover ? "Start" : active}
+        screen={screen}
         status={frame.statusExtra}
         needsInput={needsInput}
         onNavigate={go}
         header={
-          <PhoneScreenHeader
-            screen={frame.cover ? "Start" : active}
-            shell={shell}
-            title={title}
-            onSearch={frame.onSearch}
-            onBack={go}
-          />
+          screen === "Terminal" ? (
+            <PhoneTerminalHeader shell={shell} git={git} onSearch={frame.onSearch} />
+          ) : (
+            <PhoneScreenHeader
+              screen={screen}
+              shell={shell}
+              onSearch={frame.onSearch}
+              onBack={(parent) => {
+                go(parent);
+                if (screen === "New tab")
+                  requestAnimationFrame(() =>
+                    document.getElementById("phone-terminal-new-tab")?.focus(),
+                  );
+              }}
+            />
+          )
         }
       >
         {frame.banner}
         {body}
       </PhoneFrame>
-      {frame.inspectorOverlay !== undefined && (
-        <Sheet side="right" label="Inspector" onClose={() => frame.onCloseInspectorOverlay?.()}>
-          <div className="flex h-full min-h-0 flex-col pt-10">{frame.inspectorOverlay}</div>
-        </Sheet>
-      )}
+      {inspectorOverlay}
     </FrameContext>
   );
 }

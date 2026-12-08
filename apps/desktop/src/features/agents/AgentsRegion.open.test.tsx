@@ -158,9 +158,9 @@ const AGENT_PANE = 7000;
  * A connected saved host whose agent session has `count` windows: the agent
  * runs in the last one, the others are shells the person added.
  */
-async function agentWithShells(count: number) {
+async function agentWithShells(count: number, client?: FakeAgents) {
   const links = new DrivenLinks();
-  const { app, agents, host } = await setup({ links });
+  const { app, agents, host } = await setup({ links, ...(client && { agents: client }) });
   links.emit(connectedLink());
   const instance = fakeRuntimeControls.instance(host.id);
   const id = "$5";
@@ -506,6 +506,34 @@ describe("Needs input", () => {
     await expect.element(queue.getByRole("button", { name: "Retry app.log" })).toBeVisible();
   });
 
+  it("uses a replayed failed row as a baseline without marking the hidden pane", async () => {
+    const client = new FakeAgents();
+    const list = client.list.bind(client);
+    let replay!: Parameters<FakeAgents["list"]>[0];
+    vi.spyOn(client, "list").mockImplementation((receive) => {
+      replay = receive;
+      return list(receive);
+    });
+    const { app, host, key, agentWindow } = await agentWithShells(2, client);
+    await show(app);
+    await rowButton(/^work/).click();
+    await allRunning(app, 2);
+    const pane = app.workspace.terminal(paneOfWindow(app, agentWindow)!)!;
+    expect(app.tabs.connectHost(host).ok).toBe(true);
+    const row = client.rows().find((item) => item.key.runtimeId === key.runtimeId)!;
+    const failed = {
+      ...row,
+      activity: "idle",
+      result: "failed",
+      resultSerial: "7",
+      unseen: true,
+    } as const;
+    replay({ kind: "rows", rows: [failed] });
+    expect(pane.getActivity()).toBe("idle");
+    replay({ kind: "row", row: { ...failed, resultSerial: "8" }, attention: "failed" });
+    await expect.poll(pane.getActivity).toBe("error");
+  });
+
   it("marks an offscreen agent pane for fresh input and failure, and clears its mark when shown", async () => {
     const { app, agents, host, key, agentWindow } = await agentWithShells(2);
     await show(app);
@@ -516,7 +544,7 @@ describe("Needs input", () => {
     const terminal = app.workspace.terminal(pane)!;
     expect(app.tabs.connectHost(host).ok).toBe(true);
     const other = app.workspace.activeTab!;
-    agents.report(key, { activity: "needsInput", inputKind: "question" });
+    agents.report(key, { activity: "needsInput", inputKind: "question" }, "needsInput");
     await expect.poll(terminal.getActivity).toBe("waiting");
     await expect.element(page.getByRole("img", { name: "Asks for input" })).toBeVisible();
     app.tabs.showTab(tab.id);
@@ -524,7 +552,7 @@ describe("Needs input", () => {
     app.tabs.showTab(other.id);
     agents.report(key, { activity: "needsInput", inputKind: "question" });
     expect(terminal.getActivity()).toBe("idle");
-    agents.report(key, { activity: "idle", result: "failed" });
+    agents.report(key, { activity: "idle", result: "failed", unseen: true }, "failed");
     await expect.element(page.getByRole("img", { name: "Error", exact: true })).toBeVisible();
     app.tabs.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
@@ -532,10 +560,18 @@ describe("Needs input", () => {
     agents.report(key, { activity: "working" });
     expect(agents.rows().find((row) => row.key.runtimeId === key.runtimeId)?.result).toBe("failed");
     expect(terminal.getActivity()).toBe("idle");
-    agents.report(key, { activity: "idle", result: "failed" });
+    agents.report(key, { activity: "idle", result: "failed", unseen: true }, "failed");
     await expect.element(page.getByRole("img", { name: "Error", exact: true })).toBeVisible();
     app.tabs.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
+    app.tabs.showTab(other.id);
+    agents.report(key, { activity: "idle", result: "interrupted" }, "interrupted");
+    await expect.poll(terminal.getActivity).toBe("error");
+    app.tabs.showTab(tab.id);
+    await expect.poll(terminal.getActivity).toBe("idle");
+    app.tabs.showTab(other.id);
+    agents.report(key, { activity: "idle", result: "completed", unseen: true }, "completed");
+    await expect.poll(terminal.getActivity).toBe("unread");
   });
 
   it("marks an offscreen session tab while the agent's tmux window is outside the pane tree", async () => {
@@ -549,7 +585,11 @@ describe("Needs input", () => {
     expect(paneOfWindow(app, agentWindow)).toBeUndefined();
     const shell = app.workspace.terminal(app.workspace.activeTab!.focused)!;
     expect(app.tabs.connectHost(host).ok).toBe(true);
-    agents.report(key, { activity: "needsInput", inputKind: "permission", source: "hook" });
+    agents.report(
+      key,
+      { activity: "needsInput", inputKind: "permission", source: "hook" },
+      "needsInput",
+    );
     const mark = page.getByRole("img", { name: "Asks for input" });
     await expect.element(mark).toBeVisible();
     expect(shell.getActivity()).not.toBe("waiting");
@@ -1192,6 +1232,70 @@ describe("the seen watcher", () => {
     expect(agents.seenCalls).toEqual([key]);
   });
 
+  it.each([0, 1])(
+    "matches the moved agent in control window %i for the tab, activity and Send notes",
+    async (agentWindow) => {
+      const links = new DrivenLinks();
+      const { app, agents, host, projects } = await setup({ links });
+      projects.setFolder({ host: host.id, path: "/srv/ops" });
+      const { added } = await app.projects.add({ host: host.id, path: "/srv/ops", name: "Ops" });
+      links.emit(connectedLink());
+      const session = { instance: fakeRuntimeControls.instance(host.id), runtimeId: "$5" };
+      const moved = { hostId: host.id, ...session, runtimeId: "$7" };
+      const fallback = { hostId: host.id, ...session };
+      fakeRuntimeControls.setSessions(host.id, [
+        {
+          id: session.runtimeId,
+          name: "work",
+          witness: 30,
+          windows: [0, 1].map((index) =>
+            index === agentWindow
+              ? { index, name: "agent", panes: 1, pane: AGENT_PANE }
+              : { index, name: "shell", panes: 1, pane: AGENT_PANE + 1 },
+          ),
+        },
+      ]);
+      agents.restore(fallback, "codex", null);
+      agents.report(fallback, { projectId: added.id, activity: "idle" });
+      agents.restore(moved, "codex", AGENT_PANE);
+      agents.report(moved, { projectId: added.id, activity: "working" });
+      await show(app);
+      app.tabs.attachRuntimeSession(host.id, session, 30, {
+        host: host.id,
+        project: added.id,
+        kind: "agent",
+      });
+      await allRunning(app, 2);
+      const tab = app.workspace.activeTab!;
+      const pane = paneIds(tab.root).find(
+        (id) => app.workspace.terminal(id)?.tmuxPane === AGENT_PANE,
+      )!;
+      expect(pane).toBeDefined();
+      app.workspace.focusPane(pane);
+      const terminal = app.workspace.terminal(pane)!;
+      expect(terminal.spec).toMatchObject({ kind: "runtime", key: session });
+      await waitFor(() => expect(tabMark(tab.id)?.getAttribute("aria-label")).toBe("Working"));
+      const targets = () => app.diffNotes.targets(added.id);
+      expect(targets().find((target) => target.paneId === pane)?.statusLabel).toBe("Working");
+      // The unbound session row can identify the primary pane, but cannot vouch for a secondary shell.
+      const expectedPanes = agentWindow === 0 ? [pane] : paneIds(tab.root);
+      expect(targets().map((target) => target.paneId)).toEqual(expectedPanes);
+
+      agents.report(moved, { activity: "idle", result: "completed", unseen: true }, "completed");
+      await waitFor(() => expect(agents.seenCalls).toEqual([moved]));
+      app.workspace.newTab(HOME_TERMINAL);
+      agents.report(moved, { activity: "needsInput", inputKind: "question" }, "needsInput");
+      await expect.poll(terminal.getActivity).toBe("waiting");
+
+      agents.report(moved, { projectId: null });
+      expect(targets().map((target) => target.paneId)).not.toContain(pane);
+      expect(await app.diffNotes.send(added.id, pane, "Review this line", [])).toEqual({
+        ok: false,
+        reason: "Target session is not an agent in this project",
+      });
+    },
+  );
+
   it("marks a moved agent pane seen only when its row reveals it in the other session", async () => {
     const { app, agents, host, key, agentWindow } = await agentWithShells(2);
     const destination = { instance: key.instance, runtimeId: "$6" };
@@ -1273,6 +1377,21 @@ describe("the seen watcher", () => {
     await expect.element(cancel).toHaveAttribute("aria-disabled", "true");
     expect(cancel.element().textContent).toContain("no longer attached");
     expect(agents.cancels).toEqual([key]);
+  });
+
+  it("keeps a result unseen in a hidden phone split until that pane receives focus", async () => {
+    const { app, agents, host, key } = await hostRow();
+    await show(app);
+    await rowButton(/^work/).click();
+    await waitFor(() => expect(app.runtimeTabs.openTab(host.id, key)).toBeDefined());
+    const pane = app.workspace.activeTab!.focused;
+    app.windowLayout.setFrameMode("narrow", "phone");
+    app.workspace.split("row", { kind: "local", project: "home" });
+    agents.report(key, { activity: "idle", result: "completed", unseen: true });
+    await settle();
+    expect(agents.seenCalls).toEqual([]);
+    app.workspace.focusPane(pane);
+    await waitFor(() => expect(agents.seenCalls).toEqual([key]));
   });
 
   it("keeps the result unread behind Start until its terminal is shown", async () => {

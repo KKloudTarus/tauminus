@@ -2,16 +2,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { AgentKeyView } from "@/ipc/index.ts";
-import { ACTIVITY_RANK } from "@/features/terminal/activity.ts";
+import { ACTIVITY_RANK, type PaneAttention } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { isLive } from "@/features/workspace/close-tab.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { rememberPaneConversation } from "@/app/agent-conversation.ts";
-import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
+import { agentKeyId, type AgentAttentionView, type AgentRowView } from "@/ipc/agents.ts";
 import type { WindowState } from "@/app/window-state.ts";
 import type { Workbench } from "@/app/workbench.ts";
+import { controlPaneAgent, paneAgent } from "./pane-agent.ts";
+
+const PANE_MARK = {
+  needsInput: "waiting",
+  failed: "error",
+  interrupted: "error",
+  completed: "unread",
+} satisfies Record<AgentAttentionView, Exclude<PaneAttention, "idle">>;
 
 /** Follows live agent sessions and marks the results shown in this window. */
 export class AgentActivityController {
@@ -39,9 +47,14 @@ export class AgentActivityController {
   /** The shown session key the watcher last saw, so the session becoming shown clears the override once. */
   shownAgent: string | undefined;
   #phoneTerminalVisible = true;
+  get phoneTerminalVisible(): boolean {
+    return this.#phoneTerminalVisible;
+  }
+
   setPhoneTerminalVisible(visible: boolean): void {
     if (this.#phoneTerminalVisible === visible) return;
     this.#phoneTerminalVisible = visible;
+    this.#app.tabs.syncWatched();
     this.#app.setState({ ...this.#state });
   }
 
@@ -74,7 +87,7 @@ export class AgentActivityController {
   }
 
   /** Route each report to its live pane, or to its session tab while another tmux window is shown. */
-  #markAgentActivity(row: AgentRowView, activity: "waiting" | "error"): void {
+  #markAgentActivity(row: AgentRowView, activity: Exclude<PaneAttention, "idle">): void {
     const plain = this.plainAgentPane(row.key);
     if (plain) {
       this.#app.workspace.terminal(plain.pane)?.markAgentActivity(activity);
@@ -87,12 +100,11 @@ export class AgentActivityController {
     if (!tab) return;
     const pane =
       row.pane === null || this.#app.runtimeTabs.runtimeInfo(tab.focused)?.path === "pty"
-        ? this.#app.workspace.terminal(tab.focused)
-        : paneIds(tab.root)
-            .map((id) => this.#app.workspace.terminal(id))
-            .find((terminal) => terminal?.tmuxPane === row.pane);
-    if (pane) {
-      pane.markAgentActivity(activity);
+        ? tab.focused
+        : paneIds(tab.root).find((id) => paneAgent(this.#app, id, "live", [row]));
+    const terminal = pane === undefined ? undefined : this.#app.workspace.terminal(pane);
+    if (terminal) {
+      terminal.markAgentActivity(activity);
       return;
     }
     if (this.#app.workspace.activeTab?.id === tab.id) return;
@@ -146,23 +158,18 @@ export class AgentActivityController {
         if (runtime?.attachState !== "Attached") return undefined;
         if (runtime.path !== "control") return { hostId: runtime.hostId, ...runtime.key };
         const tmuxPane = this.#app.workspace.terminal(pane)?.tmuxPane;
-        if (tmuxPane === undefined) return undefined;
-        // A pane can move between sessions on the same tmux server.
-        let sessionKey: AgentKeyView | undefined;
-        for (const row of agents.backendRows()) {
-          if (row.key.hostId !== runtime.hostId || row.key.instance !== runtime.key.instance)
-            continue;
-          if (row.pane === tmuxPane) return row.key;
-          if (row.pane === null && row.key.runtimeId === runtime.key.runtimeId)
-            sessionKey = row.key;
-        }
-        return sessionKey;
+        return controlPaneAgent(agents.backendRows(), runtime, tmuxPane)?.key;
       };
       // The focused pane first; a tab that shows several panes falls back to
       // the others when the focused one holds no session.
       const focused = tab.focused;
       const focusedKey = liveKey(focused);
-      if (focusedOnly || focusedKey !== undefined || this.#state.maximized === tab.id)
+      if (
+        focusedOnly ||
+        this.#app.windowLayout.isPhone ||
+        focusedKey !== undefined ||
+        this.#state.maximized === tab.id
+      )
         return focusedKey;
       for (const pane of paneIds(tab.root)) {
         if (pane === focused) continue;
@@ -269,25 +276,10 @@ export class AgentActivityController {
       check();
     };
     const unsubStart = this.#app.start.subscribe(check);
-    let previous = new Map(agents.backendRows().map((row) => [agentKeyId(row.key), row]));
-    const unsubStore = agents.subscribe(() => {
-      const current = new Map(agents.backendRows().map((row) => [agentKeyId(row.key), row]));
-      const before = previous;
-      previous = current;
-      for (const [id, row] of current) {
-        if (row.stale) continue;
-        const last = before.get(id);
-        const asked =
-          row.activity === "needsInput" &&
-          (last?.activity !== "needsInput" ||
-            last.inputKind !== row.inputKind ||
-            last.askedMs !== row.askedMs ||
-            last.question !== row.question);
-        const failed = row.result === "failed" && row.resultSerial !== last?.resultSerial;
-        if (asked || failed) this.#markAgentActivity(row, asked ? "waiting" : "error");
-      }
-      check();
+    const unsubAttention = agents.onAttention((row, edge) => {
+      this.#markAgentActivity(row, PANE_MARK[edge]);
     });
+    const unsubStore = agents.subscribe(check);
     const unsubWorkspace = this.#app.workspace.subscribe(check);
     const unsubShell = this.#app.subscribe(check);
     const unsubTabs = this.#app.runtimeTabs.subscribe(check);
@@ -297,6 +289,7 @@ export class AgentActivityController {
     }
     this.#stopSeenWatch = () => {
       unsubStart();
+      unsubAttention();
       unsubStore();
       unsubWorkspace();
       unsubShell();

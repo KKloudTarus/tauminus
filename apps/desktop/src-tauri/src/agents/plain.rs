@@ -163,7 +163,7 @@ pub(crate) async fn agent_open_plain(
         }
         return Err(AgentError::Runtime(guarded_start()).into());
     }
-    request.mode = super::resolved_host_mode(&hosts, agents.state_store.as_ref(), &host).await;
+    request.mode = super::resolved_host_mode(agents.state_store.as_ref(), &host).await;
     let (preflight_book, folders) = preflight
         .0
         .as_ref()
@@ -197,6 +197,7 @@ pub(crate) async fn agent_open_plain(
         .await
         .map_err(launch_error)?;
     // Every size limit is checked before a session slot is taken.
+    let launch_mode = plan.mode;
     let launch = start_of(plan, &host, family, request.folder.as_deref())?;
     let session_slot = sessions.reserve()?;
     if link
@@ -242,9 +243,10 @@ pub(crate) async fn agent_open_plain(
         key: (&key).into(),
         conversation: conversation.as_ref().map(|id| id.as_str().to_owned()),
     };
-    if let Err(error) = agents
-        .sessions
-        .record_plain(request, key.clone(), token, conversation)
+    if let Err(error) =
+        agents
+            .sessions
+            .record_plain(request, key.clone(), token, conversation, launch_mode)
     {
         let _ = sessions.close(session);
         return Err(error.into());
@@ -334,7 +336,7 @@ mod tests {
         let arg = "two words ' \" $(echo wrong) ; $x";
         let plan = LaunchPlan {
             cli: AgentCli::Custom,
-            mode: tauminus_domain::agent_launch::AgentMode::Supervised,
+            mode: None,
             argv: vec!["/usr/bin/printf".into(), "%s".into(), arg.into()],
             env: vec![],
             status: Source::Screen,

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { expect, test } from "@playwright/test";
+import { auditPhoneControls, findPhoneControlProblems } from "./phone-controls.ts";
 
 test("keeps the terminal command line across a frame switch and tab navigation", async ({
   page,
@@ -29,6 +30,9 @@ test("keeps the terminal command line across a frame switch and tab navigation",
   const visit = async (name: string) => {
     const button = nav.getByRole("button", { name, exact: true });
     await button.click();
+    await expect(page.getByRole("banner")).toHaveCount(1);
+    await expect(page.getByRole("main")).toHaveCount(1);
+    await expect(page.getByRole("main", { name, exact: true })).toBeVisible();
     await expect(button).toHaveAttribute("aria-current", "page");
     await expect(nav.locator("[aria-current=page]")).toHaveCount(1);
     expect(await button.evaluate((el) => getComputedStyle(el).fontWeight)).toBe("700");
@@ -101,6 +105,56 @@ test("returns to the host search draft after crossing the frame boundary", async
   await search.fill("phone draft");
   await page.setViewportSize({ width: 1200, height: 844 });
   await expect(search).toHaveValue("phone draft");
+});
+
+test.describe("phone touch targets", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test("detects actions revealed only by hover and restores their styles", async ({ page }) => {
+    await page.setContent(`
+      <style>
+        button { min-width: 44px; min-height: 44px }
+        .hidden { opacity: 0 }
+        .blocked { pointer-events: none }
+        @media (hover: hover) {
+          main:hover .hidden { opacity: 1 }
+          main:hover .blocked { pointer-events: auto }
+        }
+      </style>
+      <main><button class="hidden">Reveal</button><button class="blocked">Enable</button></main>
+    `);
+    expect(await findPhoneControlProblems(page.getByRole("main"))).toEqual({
+      tooSmall: [],
+      hoverOnly: ["Reveal", "Enable"],
+    });
+    await expect(page.getByRole("button", { name: "Reveal" })).toHaveCSS("opacity", "0");
+    await expect(page.getByRole("button", { name: "Enable" })).toHaveCSS("pointer-events", "none");
+  });
+
+  test("keeps controls on the four screens and tab sheet reachable without hover at 44 px or larger", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const nav = page.getByRole("navigation", { name: "Workspace views" });
+    async function checkScreen(screen: string) {
+      await nav.getByRole("button", { name: screen }).tap();
+      await expect(page.getByRole("main", { name: screen, exact: true })).toBeVisible();
+      await auditPhoneControls(page.locator(".tm-phone-frame"));
+    }
+
+    await checkScreen("Agents");
+    await checkScreen("Hosts");
+    await page.getByRole("button", { name: "Show tabs in Home" }).tap();
+    await expect(page.getByRole("button", { name: "Hide tabs in Home" })).toBeVisible();
+    await auditPhoneControls(page.getByRole("main", { name: "Hosts", exact: true }));
+    await checkScreen("More");
+    await checkScreen("Terminal");
+    await page
+      .getByRole("banner")
+      .getByRole("button", { name: /Show \d+ tabs?/u })
+      .tap();
+    await auditPhoneControls(page.getByRole("dialog", { name: /Tabs in/u }));
+  });
 });
 
 test.describe("landscape with a touch pointer", () => {

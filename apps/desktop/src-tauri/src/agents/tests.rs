@@ -3119,6 +3119,7 @@ mod runtime {
         let agent = LaunchToken::from_bytes([61; 16]);
         let sessions = Arc::new(AgentSessions::new(
             Arc::new(Fixed(AgentStarted {
+                mode: None,
                 key: key.clone(),
                 agent: agent.clone(),
                 conversation: None,
@@ -5451,298 +5452,95 @@ mod runtime {
     }
 
     #[test]
-    fn full_access_commands_always_ask_consent_and_declining_keeps_supervised() {
-        let (app, _scratch, _tmux, _events, consent) = app_with_consent("agent-mode-consent");
-
-        // Default mode is supervised.
-        let initial = call(&app, "agent_host_mode", json!({ "hostId": "web" })).unwrap();
-        assert_eq!(initial, json!("supervised"));
-
-        // Declining consent for host mode keeps it supervised and records the host label.
-        consent.allow.store(false, Ordering::SeqCst);
-        let declined = call(
-            &app,
-            "agent_set_host_mode",
-            json!({ "hostId": "web", "mode": "fullAccess" }),
-        )
-        .unwrap_err();
-        assert_eq!(declined["code"], "cancelled");
-        assert_eq!(*consent.asked.lock().unwrap(), vec!["web".to_owned()]);
-        assert_eq!(
-            call(&app, "agent_host_mode", json!({ "hostId": "web" })).unwrap(),
-            json!("supervised")
-        );
-
-        // Start and attach a session; declining session-mode consent leaves it supervised.
-        let key_json = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
-        let session_key: SessionKey = serde_json::from_value::<AgentKeyView>(key_json.clone())
+    fn saved_hosts_refuse_unrevocable_mode_and_a_running_process_keeps_its_launch_flags() {
+        let (app, _scratch, tmux, _events, consent) = app_with_consent("agent-mode-revocation");
+        consent.allow.store(true, Ordering::SeqCst);
+        for host in ["web", "prod", "missing"] {
+            let failed = call(
+                &app,
+                "agent_set_host_mode",
+                json!({"hostId":host,"mode":"fullAccess"}),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                failed["code"].as_str(),
+                Some("not_allowed" | "invalid_argument")
+            ));
+            assert_eq!(
+                call(&app, "agent_host_mode", json!({"hostId":host})).unwrap(),
+                json!("supervised")
+            );
+        }
+        assert!(consent.asked.lock().unwrap().is_empty());
+        let key = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let session_key: SessionKey = serde_json::from_value::<AgentKeyView>(key.clone())
             .unwrap()
             .try_into()
             .unwrap();
         let state = tauri::Manager::state::<AgentsState>(&app);
         let slot = state.sessions.reserve(&session_key).unwrap();
         state.sessions.attach(slot, SessionId::new(1)).unwrap();
-
-        let declined_session = call(
-            &app,
-            "agent_set_session_mode",
-            json!({ "key": key_json, "mode": "fullAccess" }),
-        )
-        .unwrap_err();
-        assert_eq!(declined_session["code"], "cancelled");
         assert_eq!(
-            *consent.asked.lock().unwrap(),
-            vec!["web".to_owned(), "web".to_owned()]
+            call(
+                &app,
+                "agent_set_session_mode",
+                json!({"key":key,"mode":"fullAccess"})
+            )
+            .unwrap_err()["code"],
+            "not_allowed"
         );
         assert_eq!(
             state.sessions.row(&session_key).unwrap().launch_mode,
             Some(AgentMode::Supervised)
         );
-
-        // Accepting consent updates the attached session to full access.
-        consent.allow.store(true, Ordering::SeqCst);
-        let updated = call(
-            &app,
-            "agent_set_session_mode",
-            json!({ "key": key_json, "mode": "fullAccess" }),
-        )
-        .unwrap();
-        assert_eq!(updated, json!("fullAccess"));
-        assert_eq!(consent.asked.lock().unwrap().len(), 3);
-        assert_eq!(
-            state.sessions.row(&session_key).unwrap().launch_mode,
-            Some(AgentMode::FullAccess)
-        );
-    }
-
-    #[test]
-    fn full_access_commands_refuse_guarded_and_unknown_hosts_without_asking_consent() {
-        let (app, _scratch, _tmux, _events, consent) = app_with_consent("agent-mode-guarded");
-        consent.allow.store(true, Ordering::SeqCst);
-
-        // Guarded (`prod`) and unknown (`nowhere`) hosts are refused without invoking consent.
-        for host in ["prod", "nowhere"] {
-            let err = call(
-                &app,
-                "agent_set_host_mode",
-                json!({ "hostId": host, "mode": "fullAccess" }),
-            )
-            .unwrap_err();
-            assert_eq!(err["code"], "invalid_argument", "{host}: {err}");
-            assert_eq!(
-                call(&app, "agent_host_mode", json!({ "hostId": host })).unwrap(),
-                json!("supervised")
-            );
-        }
-
-        // Even for a running attached session on a guarded host, `agent_set_session_mode`
-        // refuses fullAccess and never invokes the consent dialog.
-        let prod_key = SessionKey::new(
-            HostRef::Saved(HostId::parse("prod").unwrap()),
-            RuntimeInstance::tmux(4242, 1_700_000_000),
-            RuntimeId::parse("$9").unwrap(),
-        );
-        let state = tauri::Manager::state::<AgentsState>(&app);
-        state
-            .sessions
-            .discovered(prod_key.clone(), None, Some(AgentCli::ClaudeCode), None)
-            .unwrap();
-        let slot = state.sessions.reserve(&prod_key).unwrap();
-        state.sessions.attach(slot, SessionId::new(2)).unwrap();
-
-        let err = call(
-            &app,
-            "agent_set_session_mode",
-            json!({ "key": AgentKeyView::from(&prod_key), "mode": "fullAccess" }),
-        )
-        .unwrap_err();
-        assert_eq!(err["code"], "invalid_argument", "{err}");
-        assert!(
-            consent.asked.lock().unwrap().is_empty(),
-            "consent must never be invoked for guarded or unknown hosts"
-        );
-    }
-
-    #[test]
-    fn agent_set_session_mode_refuses_detached_session_without_asking_consent() {
-        let (app, _scratch, _tmux, _events, consent) = app_with_consent("agent-mode-detached");
-        consent.allow.store(true, Ordering::SeqCst);
-
-        let key_json = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
-        let err = call(
-            &app,
-            "agent_set_session_mode",
-            json!({ "key": key_json, "mode": "fullAccess" }),
-        )
-        .unwrap_err();
-        assert_eq!(err["code"], "not_allowed");
-        assert!(
-            err["message"].as_str().unwrap().contains("detached"),
-            "{err}"
-        );
-        assert!(
-            consent.asked.lock().unwrap().is_empty(),
-            "consent must not open for a detached session"
-        );
-    }
-
-    #[test]
-    fn host_default_full_access_launches_agent_with_full_access_flags_and_view_mode() {
-        let (app, _scratch, tmux, events, consent) = app_with_consent("agent-mode-launch");
-        consent.allow.store(true, Ordering::SeqCst);
-
-        let set = call(
-            &app,
-            "agent_set_host_mode",
-            json!({ "hostId": "web", "mode": "fullAccess" }),
-        )
-        .unwrap();
-        assert_eq!(set, json!("fullAccess"));
-        assert_eq!(*consent.asked.lock().unwrap(), vec!["web".to_owned()]);
-        assert_eq!(
-            call(&app, "agent_host_mode", json!({ "hostId": "web" })).unwrap(),
-            json!("fullAccess")
-        );
-
-        let key_json = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
         let starts = tmux.starts.lock().unwrap();
         assert_eq!(starts.len(), 1);
-        assert_eq!(
-            starts[0].1.argv[..3],
-            ["/usr/bin/claude", "--permission-mode", "bypassPermissions"]
-        );
-        drop(starts);
-
-        // Codex in full-access mode also receives its full-access flag.
-        let _ = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
-        let starts = tmux.starts.lock().unwrap();
-        assert_eq!(starts.len(), 2);
-        assert_eq!(
-            starts[1].1.argv[..2],
-            [
-                "/usr/bin/codex",
-                "--dangerously-bypass-approvals-and-sandbox"
-            ]
-        );
-        drop(starts);
-
-        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
-        let seen = wait_for(&events, |seen| !seen.is_empty());
-        let rows = seen[0]["rows"].as_array().unwrap();
-        let row = rows.iter().find(|r| r["key"] == key_json).unwrap();
-        assert_eq!(row["launchMode"], "fullAccess");
-        assert!(row.get("guardedFullAccess").is_none());
-
-        // Switching back to supervised requires no consent dialog and restores default flags.
-        let back = call(
-            &app,
-            "agent_set_host_mode",
-            json!({ "hostId": "web", "mode": "supervised" }),
-        )
-        .unwrap();
-        assert_eq!(back, json!("supervised"));
-        assert_eq!(consent.asked.lock().unwrap().len(), 1);
-
-        let _ = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
-        let starts = tmux.starts.lock().unwrap();
-        assert_eq!(starts.len(), 3);
-        assert_eq!(
-            starts[2].1.argv[..3],
-            ["/usr/bin/codex", "--ask-for-approval", "untrusted"]
-        );
+        assert_eq!(&starts[0].1.argv[1..3], ["--permission-mode", "default"]);
+        assert!(consent.asked.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn tagging_host_prod_marks_running_full_access_session_and_denies_shell_calls() {
-        let (app, _scratch, _tmux, _events, consent) = app_with_consent("agent-mode-becomes-prod");
-        consent.allow.store(true, Ordering::SeqCst);
-
-        call(
-            &app,
-            "agent_set_host_mode",
-            json!({ "hostId": "web", "mode": "fullAccess" }),
-        )
-        .unwrap();
-        let key_json = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
-        let session_key: SessionKey = serde_json::from_value::<AgentKeyView>(key_json)
-            .unwrap()
-            .try_into()
-            .unwrap();
-
-        let state = tauri::Manager::state::<AgentsState>(&app);
-        assert!(state.sessions.check_shell_call(&session_key).is_ok());
-
-        // Tag `web` as `prod` while the full-access session is running.
-        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
-        let book = hosts.book().unwrap();
-        let web = HostId::parse("web").unwrap();
-        tauri::async_runtime::block_on(async {
-            book.edit(|inventory| {
-                let mut host = inventory.host(&web).unwrap().clone();
-                host.set_tags(vec![Tag::parse("prod").unwrap()]).unwrap();
-                inventory.put_host(host)
-            })
-            .await
-            .unwrap();
-        });
-
-        // Wait for the HostBook::changes() watcher to mark the running session.
-        let mut marked = false;
-        for _ in 0..200 {
-            if state
-                .sessions
-                .row(&session_key)
-                .is_some_and(|row| row.guarded_full_access)
-            {
-                marked = true;
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(15));
-        }
-        assert!(marked, "watcher must mark running full-access session");
-
-        let row = state.sessions.row(&session_key).unwrap();
-        let view = serde_json::to_value(AgentRowView::from(&row)).unwrap();
-        assert_eq!(view["guardedFullAccess"], json!(true));
-        assert!(matches!(
-            state.sessions.check_shell_call(&session_key),
-            Err(AgentError::GuardedFullAccess)
-        ));
-        // Effective host mode also fails closed to supervised now.
+    fn local_default_requires_consent_and_reverts_to_supervised() {
+        let (app, _scratch, _tmux, _events, consent) = app_with_consent("agent-mode-local-consent");
+        let requested = json!({"hostId":null,"mode":"fullAccess"});
         assert_eq!(
-            call(&app, "agent_host_mode", json!({ "hostId": "web" })).unwrap(),
+            call(&app, "agent_set_host_mode", requested.clone()).unwrap_err()["code"],
+            "cancelled"
+        );
+        assert_eq!(
+            call(&app, "agent_host_mode", json!({"hostId":null})).unwrap(),
             json!("supervised")
         );
-
-        // Removing the `prod` tag and starting a fresh supervised session allows shell calls again.
-        tauri::async_runtime::block_on(async {
-            book.edit(|inventory| {
-                let mut host = inventory.host(&web).unwrap().clone();
-                host.set_tags(vec![]).unwrap();
-                inventory.put_host(host)
-            })
-            .await
-            .unwrap();
-        });
-        call(
-            &app,
-            "agent_set_host_mode",
-            json!({ "hostId": "web", "mode": "supervised" }),
-        )
-        .unwrap();
-        let restarted_json =
-            call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
-        let restarted_key: SessionKey = serde_json::from_value::<AgentKeyView>(restarted_json)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        assert!(state.sessions.check_shell_call(&restarted_key).is_ok());
-        assert!(
-            !state
-                .sessions
-                .row(&restarted_key)
-                .unwrap()
-                .guarded_full_access
+        consent.allow.store(true, Ordering::SeqCst);
+        assert_eq!(
+            call(&app, "agent_set_host_mode", requested).unwrap(),
+            json!("fullAccess")
+        );
+        assert_eq!(
+            call(&app, "agent_host_mode", json!({"hostId":null})).unwrap(),
+            json!("fullAccess")
+        );
+        assert_eq!(
+            call(
+                &app,
+                "agent_set_host_mode",
+                json!({"hostId":null,"mode":"supervised"})
+            )
+            .unwrap(),
+            json!("supervised")
+        );
+        assert_eq!(
+            consent.asked.lock().unwrap().as_slice(),
+            ["This computer", "This computer"]
+        );
+        assert_eq!(
+            call(
+                &app,
+                "agent_set_host_mode",
+                json!({"hostId":"missing","mode":"supervised"})
+            )
+            .unwrap_err()["code"],
+            "invalid_argument"
         );
     }
 }

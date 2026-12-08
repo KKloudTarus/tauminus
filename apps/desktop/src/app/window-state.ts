@@ -4,6 +4,7 @@
 import type {
   AgentKeyView,
   AgentsClient,
+  DiffNotesClient,
   GuardClient,
   AnswerSpec,
   FilesClient,
@@ -41,7 +42,7 @@ import type {
 } from "@/ipc/index.ts";
 import type { Keymap } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
-import type { Activity } from "@/features/terminal/activity.ts";
+import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { ZmodemClient } from "@/ipc/zmodem.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import type { CloseImpact } from "@/features/workspace/close-tab.ts";
@@ -61,7 +62,7 @@ export type PaletteScope = "all" | "projects";
 /** Explicit user answer to the close-tab / close-pane dialog. */
 export type CloseChoice = "cancel" | "detach" | "end" | "close";
 
-export interface ClosePrompt {
+interface ClosePrompt {
   readonly prompt: PromptKind;
   readonly answer: (answer: AnswerSpec) => void;
 }
@@ -102,7 +103,7 @@ export interface WindowState {
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   /** Offscreen session tabs whose agent window currently has no pane controller. */
-  unshownWindowActivity: ReadonlyMap<string, Activity>;
+  unshownWindowActivity: ReadonlyMap<string, PaneAttention>;
   needsInputOpen: boolean;
   notificationTarget?: AgentKeyView;
   paletteOpen: boolean;
@@ -218,6 +219,8 @@ export type NewTabTarget =
   | { kind: "local" };
 
 export interface WorkbenchOptions {
+  diffNotes?: DiffNotesClient | undefined;
+  gateUserSend?: AgentsClient["gateUserSend"];
   gateInput?: AgentsClient["gateInput"];
   agents?: () => Promise<AgentsClient>;
   guard?: () => Promise<GuardClient>;

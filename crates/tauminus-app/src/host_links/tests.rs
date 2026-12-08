@@ -1835,7 +1835,7 @@ fn connect_errors_map_to_the_eight_classes() {
     }
 }
 
-/// An agent runtime that makes the sessions `$1`, `$2`, … on the host asked
+/// An agent runtime that makes the sessions `$1`, `$2`, â€¦ on the host asked
 /// and counts the hosts it was told are removed.
 #[derive(Default)]
 struct Sessions {
@@ -1851,6 +1851,7 @@ impl crate::ports::AgentRuntime for Sessions {
         let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         Box::pin(async move {
             Ok(crate::ports::AgentStarted {
+                mode: None,
                 key: SessionKey::new(
                     start.host.clone(),
                     tauminus_domain::RuntimeInstance::tmux(4242, 1_700_000_000),
