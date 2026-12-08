@@ -66,12 +66,13 @@ fn the_matrix_serialises_to_the_ipc_type_the_launcher_and_settings_read() {
     );
     assert_eq!(claude["status"], "hook");
     assert!(claude["statusNote"].as_str().is_some());
-    assert_eq!(claude["preToolHook"]["state"], "unavailable");
-    assert!(
-        claude["preToolHook"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("managed settings")
+    assert_eq!(claude["preToolHook"]["state"], "available");
+    assert_eq!(
+        claude["guardedLaunch"],
+        serde_json::json!({
+            "state": "unavailable",
+            "reason": tauminus_app::guard_broker::launch::CLAUDE_GUARD_UNAVAILABLE
+        })
     );
 
     let codex = &rows[1];
@@ -111,12 +112,19 @@ fn the_matrix_follows_the_host_family_it_is_asked_for() {
     // The CLI cannot enforce the guard on any host family.
     let unknown = serde_json::to_value(agent_capabilities(None)).unwrap();
     let claude = &unknown[0];
-    assert_eq!(claude["preToolHook"]["state"], "unavailable");
+    assert_eq!(claude["preToolHook"]["state"], "limited");
     assert!(
         claude["preToolHook"]["reason"]
             .as_str()
             .unwrap()
-            .contains("managed settings")
+            .contains("POSIX")
+    );
+    assert_eq!(
+        claude["guardedLaunch"],
+        serde_json::json!({
+            "state": "unavailable",
+            "reason": tauminus_app::guard_broker::launch::CLAUDE_GUARD_UNAVAILABLE
+        })
     );
 
     let family: HostFamilyView = serde_json::from_str("\"windows\"").unwrap();

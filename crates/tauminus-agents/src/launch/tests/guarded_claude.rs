@@ -118,16 +118,24 @@ fn guarded_candidate_uses_only_a_supported_cli_and_absolute_host_paths() {
 
 #[test]
 fn the_guarded_candidate_refuses_arguments_that_disable_or_replace_its_hooks() {
-    for flag in [
-        "--bare",
-        "--safe-mode",
-        "--settings",
-        "--permission-mode",
-        "--allowed-tools",
-        "--dangerously-skip-permissions",
-        "--allow-dangerously-skip-permissions",
+    for (argument, flag) in [
+        ("--bare", "--bare"),
+        ("--bare=1", "--bare"),
+        ("--setting-sources", "--setting-sources"),
+        ("--safe-mode", "--safe-mode"),
+        ("--settings", "--settings"),
+        ("--permission-mode", "--permission-mode"),
+        ("--allowed-tools", "--allowed-tools"),
+        (
+            "--dangerously-skip-permissions",
+            "--dangerously-skip-permissions",
+        ),
+        (
+            "--allow-dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+        ),
     ] {
-        let request = request(AgentCli::ClaudeCode, &[flag]);
+        let request = request(AgentCli::ClaudeCode, &[argument]);
         assert_eq!(
             plan_guarded_claude(&claude(), &request, HELPER, SOCKET, SPOOL),
             Err(LaunchError::Reserved {

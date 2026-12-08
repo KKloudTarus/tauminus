@@ -155,7 +155,6 @@ def main():
         "projects": {str(WORK): {"hasTrustDialogAccepted": True}},
     }))
     settings = config / "settings.json"
-    settings.write_text(json.dumps({"permissions": {"defaultMode": "default"}}))
     settings.write_text(json.dumps({"permissions": {"defaultMode": "bypassPermissions"},
                                     "disableAllHooks": True}))
     guard = ROOT / "guard"
