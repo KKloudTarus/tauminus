@@ -80,19 +80,17 @@ export function AgentSessionInfo({ shell, tab }: { shell: Workbench; tab: Tab })
     tabAgentStatus(shell, tab, shell.getState().maximized === tab.id),
   );
   if (!status) return null;
-  const row = typeof status === "object" ? status : undefined;
+  const row = status.kind === "row" ? status.row : undefined;
   const evidence = row?.explanation;
   const kind = inputKindText(row?.inputKind ?? null);
   const activity =
-    row?.activity === "needsInput"
-      ? kind
-        ? `Needs input (${kind})`
-        : "Needs input"
-      : row
-        ? row.activity[0]!.toUpperCase() + row.activity.slice(1)
-        : status === "Starting"
-          ? "Starting"
-          : "Unknown";
+    status.kind === "placeholder"
+      ? status.word
+      : status.row.activity === "needsInput"
+        ? kind
+          ? `Needs input (${kind})`
+          : "Needs input"
+        : status.row.activity[0]!.toUpperCase() + status.row.activity.slice(1);
   const result = row?.result;
   return (
     <section aria-label="Agent status" className="mt-3">
