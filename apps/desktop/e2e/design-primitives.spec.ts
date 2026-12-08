@@ -562,12 +562,19 @@ test.describe("phone dialogs", () => {
       await back.click();
       await expect(dialog).toHaveCount(0);
     };
+    const views = page.getByRole("navigation", { name: "Workspace views" });
+    await expect(views.getByRole("button", { name: "Terminal" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
     await palette(page).run("Add host");
     await check("Add host");
-    await page
-      .getByRole("navigation", { name: "Workspace views" })
-      .getByRole("button", { name: "More", exact: true })
-      .click();
+    await expect(views.getByRole("button", { name: "Hosts" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(page.getByRole("main", { name: "Hosts" })).toBeVisible();
+    await views.getByRole("button", { name: "More", exact: true }).click();
     await page
       .getByRole("main", { name: "More", exact: true })
       .getByRole("button", { name: "Settings", exact: true })
