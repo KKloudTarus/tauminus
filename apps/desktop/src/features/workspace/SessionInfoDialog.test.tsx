@@ -109,7 +109,7 @@ describe("SessionInfoDialog", () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it("reports an observed launch and follows changes to the agent's guard and attachment", async () => {
+  it("reports an observed launch and follows changes to the agent's mode, guard, and attachment", async () => {
     const { shell, saved } = await setupShell();
     shell.agentSessions!.start();
     const request = {
@@ -132,25 +132,50 @@ describe("SessionInfoDialog", () => {
       const supervised = mode.getByRole("radio", { name: "Supervised", exact: true });
       const full = mode.getByRole("radio", { name: "Full access", exact: true });
       await expect.element(supervised).toBeChecked();
-      await expect.element(full).toBeDisabled();
-      await expect.element(full).toHaveAccessibleDescription(/unavailable for agent launches/u);
+      await expect
+        .element(supervised)
+        .toHaveAccessibleDescription("Actions the agent holds for approval wait for you.");
+      await expect.element(full).toBeEnabled();
+      await expect
+        .element(full)
+        .toHaveAccessibleDescription("Runs without asking for approval. Requires confirmation.");
 
+      // Clicking Full access switches the session mode via IPC.
+      await full.click();
+      await expect.element(full).toBeChecked();
+      await expect.element(supervised).not.toBeChecked();
+
+      const spec = terminal.spec;
+      if (spec.kind !== "plain-agent" || !spec.key) throw new Error("missing launch key");
+
+      // Tagging the host prod disables Full access and shows the guarded reason.
       await shell.hosts.saveHost({
         id: saved.id,
         label: "web",
         address: "web.test",
         tags: ["prod"],
       });
+      await expect.element(full).toBeDisabled();
       await expect
         .element(full)
         .toHaveAccessibleDescription("web is guarded. Agents can only run supervised here.");
-      const spec = terminal.spec;
-      if (spec.kind !== "plain-agent" || !spec.key) throw new Error("missing launch key");
+
+      // When a full-access session is running on a now-guarded host, show the restart warning.
+      fakeAgents.report(spec.key, { guardedFullAccess: true });
+      await expect
+        .element(
+          mode.getByText(
+            "This host is now guarded. Shell calls are denied until this session is restarted supervised.",
+          ),
+        )
+        .toBeVisible();
+
       fakeAgents.detach(spec.key);
       await expect
         .element(mode.getByText("The mode is locked while the session is detached."))
         .toBeVisible();
       await expect.element(supervised).toBeDisabled();
+      await expect.element(full).toBeDisabled();
 
       fakeAgents.remove(spec.key);
       fakeAgents.restore(spec.key, "codex");

@@ -1905,7 +1905,7 @@ impl crate::ports::AgentRuntime for Sessions {
 #[tokio::test(start_paused = true)]
 async fn a_monitored_link_that_drops_keeps_the_agent_rows_and_marks_them_stale() {
     use crate::agents::{AgentSessions, StartRequest};
-    use tauminus_domain::agent_launch::AgentCli;
+    use tauminus_domain::agent_launch::{AgentCli, AgentMode};
     use tauminus_domain::agent_status::HostTime;
 
     let mut rig = Rig::new(Snapshot::Fresh);
@@ -1921,6 +1921,7 @@ async fn a_monitored_link_that_drops_keeps_the_agent_rows_and_marks_them_stale()
         .start(StartRequest {
             host: host.clone(),
             cli: AgentCli::Codex,
+            mode: AgentMode::Supervised,
             args: Vec::new(),
             project: None,
             folder: None,

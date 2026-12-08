@@ -142,7 +142,7 @@ pub(crate) async fn agent_open_plain(
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
-    let request: StartRequest = request.try_into()?;
+    let mut request: StartRequest = request.try_into()?;
     let size = TerminalSize::try_from(size)?;
     let host = request.host.clone();
     let link = super::launch_link(&hosts, &links, &host).await?;
@@ -163,6 +163,7 @@ pub(crate) async fn agent_open_plain(
         }
         return Err(AgentError::Runtime(guarded_start()).into());
     }
+    request.mode = super::resolved_host_mode(&hosts, agents.state_store.as_ref(), &host).await;
     let (preflight_book, folders) = preflight
         .0
         .as_ref()
@@ -183,6 +184,7 @@ pub(crate) async fn agent_open_plain(
             },
             &LaunchRequest {
                 cli: request.cli,
+                mode: request.mode,
                 args: request.args.clone(),
                 agent: token.clone(),
                 session: None,
@@ -287,6 +289,7 @@ mod tests {
             "/bin/echo",
             &LaunchRequest {
                 cli,
+                mode: tauminus_domain::agent_launch::AgentMode::Supervised,
                 args,
                 agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
                 session: None,
@@ -331,6 +334,7 @@ mod tests {
         let arg = "two words ' \" $(echo wrong) ; $x";
         let plan = LaunchPlan {
             cli: AgentCli::Custom,
+            mode: tauminus_domain::agent_launch::AgentMode::Supervised,
             argv: vec!["/usr/bin/printf".into(), "%s".into(), arg.into()],
             env: vec![],
             status: Source::Screen,

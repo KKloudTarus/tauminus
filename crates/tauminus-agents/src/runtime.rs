@@ -651,6 +651,7 @@ impl TmuxAgentRuntime {
         args.extend(start.args.iter().cloned());
         let request = LaunchRequest {
             cli: start.cli,
+            mode: start.mode,
             args,
             agent: agent.clone(),
             session: Some(session.clone()),

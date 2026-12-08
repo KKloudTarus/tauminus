@@ -38,8 +38,9 @@ test("M6 Session info explains why a running agent cannot use full access on pro
   const supervised = info.getByRole("radio", { name: "Supervised", exact: true });
   const full = info.getByRole("radio", { name: "Full access", exact: true });
   await expect(supervised).toBeChecked();
+  await expect(full).toBeEnabled();
   await expect(full).toHaveAccessibleDescription(
-    "Full access is unavailable for agent launches in this version.",
+    "Runs without asking for approval. Requires confirmation.",
   );
   await page.keyboard.press("Escape");
   const edit = await ui.editHost(host.label);

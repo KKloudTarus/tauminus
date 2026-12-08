@@ -345,6 +345,23 @@ export const commands = {
 	 */
 	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
 	/**
+	 *  Returns the effective default agent launch mode for a host (device-local,
+	 *  fail-closed to `supervised` on guarded or unknown hosts).
+	 */
+	agentHostMode: (hostId: string | null) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_host_mode", { hostId })),
+	/**
+	 *  Sets the device-local default agent launch mode for a host. Enabling
+	 *  `fullAccess` is refused on guarded or unknown hosts and requires an explicit
+	 *  native confirmation dialog naming the host.
+	 */
+	agentSetHostMode: (hostId: string | null, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_host_mode", { hostId, mode })),
+	/**
+	 *  Changes the launch mode of an attached agent session. Refuses detached
+	 *  sessions before opening any dialog, refuses `fullAccess` on guarded or
+	 *  unknown hosts, and requires native confirmation before enabling `fullAccess`.
+	 */
+	agentSetSessionMode: (key: AgentKeyView, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_session_mode", { key, mode })),
+	/**
 	 *  Opens a foreground agent on its own PTY. Its process belongs to this
 	 *  stream; no detached terminal or persistent runtime identity is created.
 	 */
@@ -1158,6 +1175,7 @@ export type AgentRowView_Deserialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
+	guardedFullAccess?: boolean,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1209,6 +1227,7 @@ export type AgentRowView_Serialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
+	guardedFullAccess?: boolean,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -2687,7 +2706,7 @@ export type KnownHostView = {
 export type KnownView = "yes" | "no" | "unknown";
 
 /**  Mode requested by the native launch planner. */
-export type LaunchModeView = "supervised";
+export type LaunchModeView = "supervised" | "fullAccess";
 
 /**
  *  A connection typed in by hand that became an unavailable pane. The

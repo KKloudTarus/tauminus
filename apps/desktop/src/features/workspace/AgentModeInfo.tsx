@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useCallback, useId, useSyncExternalStore } from "react";
+import { useCallback, useId, useState, useSyncExternalStore } from "react";
 import type { Workbench } from "@/app/workbench.ts";
+import { messageOf } from "@/features/hosts/hosts-store.ts";
+import type { LaunchModeView } from "@/ipc/agents.ts";
 import { paneAgent } from "./AgentTabStatus.tsx";
 import type { PaneId } from "./layout.ts";
 
 export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: PaneId }) {
   const id = useId();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const terminal = shell.workspace.terminal(paneId);
   const subscribe = useCallback(
     (listener: () => void) => {
@@ -36,12 +40,35 @@ export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: Pan
   if (!row) return null;
   const hostId = row.key.hostId;
   const host = hosts.view.hosts.find((entry) => entry.id === hostId);
-  const supervised = row.launchMode === "supervised";
-  const reason = host?.guarded
+  const launchMode = row.launchMode ?? null;
+  const supervised = launchMode === "supervised";
+  const fullAccess = launchMode === "fullAccess";
+  const unknownMode = launchMode === null;
+  const hostGuarded = Boolean(host?.guarded);
+  const guardUnknown = hostId !== null && !host;
+  const supervisedDisabled = !row.attached || busy;
+  const fullAccessDisabled = !row.attached || busy || hostGuarded || guardUnknown;
+  const fullDescription = host?.guarded
     ? `${host.label} is guarded. Agents can only run supervised here.`
-    : hostId !== null && !host
+    : guardUnknown
       ? "The host's guard setting is unknown."
-      : "Full access is unavailable for agent launches in this version.";
+      : "Runs without asking for approval. Requires confirmation.";
+
+  const selectMode = async (nextMode: LaunchModeView) => {
+    if (busy || !row.attached || launchMode === nextMode) return;
+    if (nextMode === "fullAccess" && (hostGuarded || guardUnknown)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const client = shell.agentSessions?.client ?? (await shell.agents());
+      await client.setSessionMode(row.key, nextMode);
+    } catch (err: unknown) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <fieldset aria-label="Agent mode" className="mt-4 grid gap-2 text-[13px]">
       <legend className="mb-1.5 text-[12px] font-semibold tracking-wide text-muted uppercase">
@@ -51,8 +78,9 @@ export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: Pan
         <input
           type="radio"
           name={id}
-          disabled
+          disabled={supervisedDisabled}
           checked={supervised}
+          onChange={() => void selectMode("supervised")}
           aria-label="Supervised"
           aria-describedby={`${id}-supervised`}
         />
@@ -67,21 +95,33 @@ export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: Pan
         <input
           type="radio"
           name={id}
-          disabled
-          checked={false}
+          disabled={fullAccessDisabled}
+          checked={fullAccess}
+          onChange={() => void selectMode("fullAccess")}
           aria-label="Full access"
           aria-describedby={`${id}-full`}
         />
         <span>
           Full access
           <small className="block text-muted" id={`${id}-full`}>
-            {reason}
+            {fullDescription}
           </small>
         </span>
       </label>
-      {!supervised && <p className="text-muted">Launch mode unknown for this session.</p>}
+      {row.guardedFullAccess && (
+        <p role="alert" className="text-error">
+          This host is now guarded. Shell calls are denied until this session is restarted
+          supervised.
+        </p>
+      )}
+      {unknownMode && <p className="text-muted">Launch mode unknown for this session.</p>}
       {!row.attached && (
         <p className="text-muted">The mode is locked while the session is detached.</p>
+      )}
+      {error !== null && (
+        <p role="alert" className="text-error">
+          {error}
+        </p>
       )}
     </fieldset>
   );

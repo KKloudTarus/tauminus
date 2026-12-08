@@ -104,7 +104,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::{self, Refusal};
-use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_status::{
     AgentState, Evidence, ExitCause, HostTime, ProcessReport, Source, Stamp,
 };
@@ -157,6 +157,10 @@ pub enum AgentError {
     Duplicate,
     #[error("this session has no conversation to resume")]
     NoConversation,
+    #[error("a detached session's mode cannot be changed")]
+    Detached,
+    #[error("full-access session on a guarded host must be restarted supervised")]
+    GuardedFullAccess,
     #[error(transparent)]
     Runtime(#[from] AgentRuntimeError),
 }
@@ -283,6 +287,10 @@ pub enum Applied {
 
 /// One agent session as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent display and guard-state flags for the agent list row"
+)]
 pub struct AgentRow {
     pub key: SessionKey,
     /// The launch token the guard broker registered, if this session has one.
@@ -294,6 +302,12 @@ pub struct AgentRow {
     /// The CLI of a start this device observed, including an acknowledged retry.
     /// Rediscovery of a session on the host cannot establish its launch options.
     pub launch_cli: Option<AgentCli>,
+    /// The approval mode of a start this device observed, or updated while attached.
+    /// Rediscovery of a session on the host cannot establish its launch mode.
+    pub launch_mode: Option<AgentMode>,
+    /// The session was launched in full-access mode and its host has since become guarded.
+    /// Shell calls are refused until the session is restarted supervised.
+    pub guarded_full_access: bool,
     pub project: Option<ProjectId>,
     pub state: AgentState,
     /// The current request's text and first observation, held only in memory.
@@ -553,6 +567,7 @@ pub struct InputRefused {
 pub struct StartRequest {
     pub host: HostRef,
     pub cli: AgentCli,
+    pub mode: AgentMode,
     pub args: Vec<String>,
     pub project: Option<ProjectId>,
     pub folder: Option<String>,
@@ -567,6 +582,8 @@ struct Record {
     pane: Option<LaunchPane>,
     cli: Option<AgentCli>,
     launch_cli: Option<AgentCli>,
+    launch_mode: Option<AgentMode>,
+    guarded_full_access: bool,
     project: Option<ProjectId>,
     folder: Option<String>,
     state: AgentState,
@@ -885,6 +902,8 @@ impl Book {
             agent: record.agent.clone(),
             cli: record.cli,
             launch_cli: record.launch_cli,
+            launch_mode: record.launch_mode,
+            guarded_full_access: record.guarded_full_access,
             project: record.project.clone(),
             guard_held: permission.is_some(),
             state: permission.map_or(record.state, |since| record.state.awaiting_guard(*since)),
@@ -1042,6 +1061,7 @@ impl AgentSessions {
             host: request.host.clone(),
             link,
             cli: request.cli,
+            mode: request.mode,
             args: request.args,
             folder: request.folder.clone(),
             executable: request.executable,
@@ -1056,6 +1076,8 @@ impl AgentSessions {
                 pane: started.pane,
                 cli: Some(request.cli),
                 launch_cli: Some(request.cli),
+                launch_mode: Some(request.mode),
+                guarded_full_access: false,
                 project: request.project,
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
@@ -1095,6 +1117,8 @@ impl AgentSessions {
                             pane: found.started.pane,
                             cli: Some(found.cli),
                             launch_cli: Some(found.cli),
+                            launch_mode: None,
+                            guarded_full_access: false,
                             project: found.project,
                             folder: found.folder,
                             state: AgentState::launched(HostTime::default()),
@@ -1151,10 +1175,16 @@ impl AgentSessions {
             let (Some(cli), Some(conversation)) = (record.cli, record.conversation.clone()) else {
                 return Err(AgentError::NoConversation);
             };
+            let mode = if record.guarded_full_access {
+                AgentMode::Supervised
+            } else {
+                record.launch_mode.unwrap_or_default()
+            };
             let start = AgentStart {
                 host: key.host.clone(),
                 link,
                 cli,
+                mode,
                 args: Vec::new(),
                 folder: record.folder.clone(),
                 executable: None,
@@ -1171,6 +1201,8 @@ impl AgentSessions {
                 pane: started.pane,
                 cli: Some(start.cli),
                 launch_cli: Some(start.cli),
+                launch_mode: Some(start.mode),
+                guarded_full_access: false,
                 project,
                 folder: start.folder,
                 state: AgentState::launched(HostTime::default()),
@@ -1209,6 +1241,8 @@ impl AgentSessions {
                 pane: None,
                 cli,
                 launch_cli: None,
+                launch_mode: None,
+                guarded_full_access: false,
                 project,
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
@@ -1255,6 +1289,8 @@ impl AgentSessions {
                 pane: Some(pane),
                 cli,
                 launch_cli: None,
+                launch_mode: None,
+                guarded_full_access: false,
                 project: None,
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
@@ -1316,6 +1352,7 @@ impl AgentSessions {
             let cli_before = existing.cli;
             existing.cli = existing.cli.or(record.cli);
             existing.launch_cli = record.launch_cli;
+            existing.launch_mode = record.launch_mode;
             // A pane attached while its agent was unknown reads its screen
             // with the rules of "unknown": the model is told the CLI now, in
             // place. The stream, the attached state, the status and the
@@ -1366,6 +1403,7 @@ impl AgentSessions {
                 let cli_before = existing.cli;
                 existing.cli = existing.cli.or(record.cli);
                 existing.launch_cli = record.launch_cli;
+                existing.launch_mode = record.launch_mode;
                 // As above: a pane attached while the CLI was unknown is told.
                 if cli_before.is_none()
                     && let (Some(cli), Some(session)) = (existing.cli, existing.attached)
@@ -1471,6 +1509,69 @@ impl AgentSessions {
         conversation: AgentRef,
     ) -> Result<(), AgentError> {
         self.update(key, |record| record.conversation = Some(conversation))
+    }
+
+    /// Updates the launch mode of an attached session and notifies subscribers.
+    ///
+    /// Does not clear `guarded_full_access` because a process launched in
+    /// full-access mode on a host that became guarded must still be restarted
+    /// supervised.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`] if the session does not exist, or
+    /// [`AgentError::Detached`] if the session is not currently attached.
+    pub fn set_session_mode(&self, key: &SessionKey, mode: AgentMode) -> Result<(), AgentError> {
+        let mut book = self.book();
+        let record = book.records.get_mut(key).ok_or(AgentError::NotFound)?;
+        if record.attached.is_none() {
+            return Err(AgentError::Detached);
+        }
+        record.launch_mode = Some(mode);
+        self.publish(&book, key);
+        Ok(())
+    }
+
+    /// Marks every full-access session running on `host` as guarded and returns
+    /// their launch tokens so callers can unregister or deny them in the guard
+    /// broker.
+    pub fn host_became_guarded(&self, host: &HostRef) -> Vec<LaunchToken> {
+        let mut book = self.book();
+        let mut changed = Vec::new();
+        let mut tokens = Vec::new();
+        for (key, record) in &mut book.records {
+            if &key.host == host
+                && record.launch_mode == Some(AgentMode::FullAccess)
+                && !record.guarded_full_access
+            {
+                record.guarded_full_access = true;
+                changed.push(key.clone());
+                if let Some(token) = &record.agent {
+                    tokens.push(token.clone());
+                }
+            }
+        }
+        for key in &changed {
+            self.publish(&book, key);
+        }
+        tokens
+    }
+
+    /// Checks whether a shell call for `key` is permitted under the current host
+    /// guard state.
+    ///
+    /// # Errors
+    /// [`AgentError::GuardedFullAccess`] when the session was launched in
+    /// full-access mode and its host has since become guarded.
+    pub fn check_shell_call(&self, key: &SessionKey) -> Result<(), AgentError> {
+        if self
+            .book()
+            .records
+            .get(key)
+            .is_some_and(|record| record.guarded_full_access)
+        {
+            return Err(AgentError::GuardedFullAccess);
+        }
+        Ok(())
     }
 
     /// What reports status on `host` now. Records keep their state: a
@@ -2223,6 +2324,8 @@ impl AgentSessions {
                 pane: None,
                 cli: Some(request.cli),
                 launch_cli: Some(request.cli),
+                launch_mode: Some(request.mode),
+                guarded_full_access: false,
                 project: request.project,
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
@@ -2516,7 +2619,8 @@ impl AgentSessions {
             && self.sessions.meta(id).is_ok()
             && book.records.get(&ticket.offer.key).is_some_and(|record| {
                 let state = record.state;
-                agent_gate::check(&state) == Err(Refusal::NeedsInput)
+                !record.guarded_full_access
+                    && agent_gate::check(&state) == Err(Refusal::NeedsInput)
                     && ticket.revision == state.prompt_revision()
                     && ticket.changed_at == state.changed_at()
                     && ticket.kind == state.input_kind()
@@ -2554,7 +2658,9 @@ impl AgentSessions {
                 Ok(())
             };
         };
-        let state = book.records[&key].state;
+        let record = &book.records[&key];
+        let state = record.state;
+        let guarded = record.guarded_full_access;
         let refused = |refusal, confirmation| {
             Box::new(InputRefused {
                 skip: GateSkip {
@@ -2565,9 +2671,16 @@ impl AgentSessions {
                 confirmation,
             })
         };
-        let reason = agent_gate::check(&state).err();
+        let reason = if guarded {
+            Some(Refusal::Unknown)
+        } else {
+            agent_gate::check(&state).err()
+        };
         let prompt_source = state.source().filter(|_| {
-            !meta.tmux_client && !state.is_stale() && reason == Some(Refusal::NeedsInput)
+            !guarded
+                && !meta.tmux_client
+                && !state.is_stale()
+                && reason == Some(Refusal::NeedsInput)
         });
         let Some(source) = prompt_source else {
             book.prompt_tickets.remove(&id);

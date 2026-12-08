@@ -201,6 +201,7 @@ fn request(on: &HostRef) -> StartRequest {
     StartRequest {
         host: on.clone(),
         cli: AgentCli::ClaudeCode,
+        mode: AgentMode::Supervised,
         args: Vec::new(),
         project: Some(project()),
         folder: Some("/srv/web".into()),
@@ -4947,4 +4948,148 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
     ask(5, "Outranked?");
     assert_eq!(row(&world.agents, &key).question, None);
+}
+
+#[tokio::test]
+async fn start_records_full_access_mode_and_discovered_leaves_mode_unset() {
+    let world = world();
+    let web = host("web");
+    let mut full = request(&web);
+    full.mode = AgentMode::FullAccess;
+    let key = world.agents.start(full).await.unwrap();
+
+    let starts = world.runtime.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].mode, AgentMode::FullAccess);
+    drop(starts);
+
+    let shown = row(&world.agents, &key);
+    assert_eq!(shown.launch_mode, Some(AgentMode::FullAccess));
+    assert!(!shown.guarded_full_access);
+
+    let discovered_key = key_on(&web, 99);
+    world
+        .agents
+        .discovered(
+            discovered_key.clone(),
+            Some(token(99)),
+            Some(AgentCli::ClaudeCode),
+            None,
+        )
+        .unwrap();
+    let discovered = row(&world.agents, &discovered_key);
+    assert_eq!(discovered.launch_mode, None);
+    assert!(!discovered.guarded_full_access);
+}
+
+#[tokio::test]
+async fn set_session_mode_updates_attached_session_and_refuses_detached() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+
+    assert!(matches!(
+        world
+            .agents
+            .set_session_mode(&key_on(&web, 77), AgentMode::FullAccess),
+        Err(AgentError::NotFound)
+    ));
+    assert!(matches!(
+        world.agents.set_session_mode(&key, AgentMode::FullAccess),
+        Err(AgentError::Detached)
+    ));
+    assert_eq!(
+        row(&world.agents, &key).launch_mode,
+        Some(AgentMode::Supervised)
+    );
+
+    attach(&world.agents, &key, 1);
+    let mut list = world.agents.subscribe();
+    let _ = list.next().await;
+
+    world
+        .agents
+        .set_session_mode(&key, AgentMode::FullAccess)
+        .unwrap();
+    assert_eq!(
+        row(&world.agents, &key).launch_mode,
+        Some(AgentMode::FullAccess)
+    );
+    match list.next().await {
+        Some(ListEvent::Change(AgentChange::Row(updated))) => {
+            assert_eq!(updated.key, key);
+            assert_eq!(updated.launch_mode, Some(AgentMode::FullAccess));
+        }
+        other => panic!("expected row update, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn host_became_guarded_marks_full_access_sessions_and_denies_shell_calls() {
+    let world = world();
+    let web = host("web");
+    let other = host("other");
+
+    let mut full_web_req = request(&web);
+    full_web_req.mode = AgentMode::FullAccess;
+    let full_web = world.agents.start(full_web_req).await.unwrap();
+
+    let sup_web = world.agents.start(request(&web)).await.unwrap();
+
+    let mut full_other_req = request(&other);
+    full_other_req.mode = AgentMode::FullAccess;
+    let full_other = world.agents.start(full_other_req).await.unwrap();
+
+    attach(&world.agents, &full_web, 1);
+    let mut list = world.agents.subscribe();
+    let _ = list.next().await;
+
+    let marked = world.agents.host_became_guarded(&web);
+    assert_eq!(marked, vec![token(1)]);
+
+    // Calling again is idempotent and returns no additional tokens.
+    assert_eq!(
+        world.agents.host_became_guarded(&web),
+        Vec::<LaunchToken>::new()
+    );
+
+    assert!(row(&world.agents, &full_web).guarded_full_access);
+    assert!(!row(&world.agents, &sup_web).guarded_full_access);
+    assert!(!row(&world.agents, &full_other).guarded_full_access);
+
+    match list.next().await {
+        Some(ListEvent::Change(AgentChange::Row(updated))) => {
+            assert_eq!(updated.key, full_web);
+            assert!(updated.guarded_full_access);
+        }
+        other => panic!("expected row update, got {other:?}"),
+    }
+
+    assert!(matches!(
+        world.agents.check_shell_call(&full_web),
+        Err(AgentError::GuardedFullAccess)
+    ));
+    assert!(world.agents.check_shell_call(&sup_web).is_ok());
+    assert!(world.agents.check_shell_call(&full_other).is_ok());
+
+    // Changing mode on the running session does not clear guarded_full_access;
+    // the session must be restarted supervised.
+    world
+        .agents
+        .set_session_mode(&full_web, AgentMode::Supervised)
+        .unwrap();
+    assert!(row(&world.agents, &full_web).guarded_full_access);
+    assert!(matches!(
+        world.agents.check_shell_call(&full_web),
+        Err(AgentError::GuardedFullAccess)
+    ));
+
+    // A fresh supervised session on the same host is not guarded and allows shell calls.
+    let fresh_sup = world.agents.start(request(&web)).await.unwrap();
+    assert!(!row(&world.agents, &fresh_sup).guarded_full_access);
+    assert_eq!(
+        row(&world.agents, &fresh_sup).launch_mode,
+        Some(AgentMode::Supervised)
+    );
+    assert!(world.agents.check_shell_call(&fresh_sup).is_ok());
 }

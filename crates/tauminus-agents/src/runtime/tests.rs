@@ -231,6 +231,7 @@ fn start(cli: AgentCli, args: &[&str]) -> AgentStart {
         link: None,
         host: web(),
         cli,
+        mode: tauminus_domain::agent_launch::AgentMode::Supervised,
         args: args.iter().map(|&a| a.to_owned()).collect(),
         folder: Some("/srv/web".into()),
         executable: None,
@@ -1127,6 +1128,7 @@ async fn a_lost_reply_then_a_reconnect_and_a_retry_leave_one_session_and_one_row
     let request = StartRequest {
         host: web(),
         cli: AgentCli::Codex,
+        mode: tauminus_domain::agent_launch::AgentMode::Supervised,
         args: Vec::new(),
         project: None,
         folder: Some("/srv/web".into()),
@@ -1276,6 +1278,7 @@ fn request() -> tauminus_app::agents::StartRequest {
     tauminus_app::agents::StartRequest {
         host: web(),
         cli: AgentCli::Codex,
+        mode: tauminus_domain::agent_launch::AgentMode::Supervised,
         args: Vec::new(),
         project: None,
         folder: Some("/srv/web".into()),

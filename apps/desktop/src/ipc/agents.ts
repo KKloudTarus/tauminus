@@ -16,6 +16,7 @@ import {
   commands,
   type HookEntryView,
   type HostFamilyView,
+  type LaunchModeView,
 } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
@@ -28,6 +29,7 @@ export type {
   AgentListEventView,
   AgentRowView,
   AgentStartView,
+  LaunchModeView,
 };
 
 /**
@@ -68,6 +70,12 @@ export interface AgentsClient {
   seen(key: AgentKeyView, device?: "desktop" | "phone", serial?: string): Promise<void>;
   noticePane?(key: AgentKeyView | null): Promise<void>;
   muteNotices?(key: AgentKeyView, muted: boolean | null): Promise<boolean>;
+  /** Reads the saved launch mode for `hostId` (`null` is this computer). */
+  hostMode(hostId: string | null): Promise<LaunchModeView>;
+  /** Sets the saved launch mode for `hostId` (`null` is this computer). */
+  setHostMode(hostId: string | null, mode: LaunchModeView): Promise<LaunchModeView>;
+  /** Sets the launch mode for a running agent session. */
+  setSessionMode(key: AgentKeyView, mode: LaunchModeView): Promise<LaunchModeView>;
 }
 
 /** One string per key, to keep rows in a map: equal keys, equal strings. */
@@ -167,4 +175,7 @@ export const tauriAgents: AgentsClient = {
   seen: async (key, device, serial) => {
     await unwrap(commands.agentSeen(key, device ?? null, serial ?? null));
   },
+  hostMode: (hostId) => unwrap(commands.agentHostMode(hostId)),
+  setHostMode: (hostId, mode) => unwrap(commands.agentSetHostMode(hostId, mode)),
+  setSessionMode: (key, mode) => unwrap(commands.agentSetSessionMode(key, mode)),
 };

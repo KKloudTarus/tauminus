@@ -14,6 +14,7 @@ import {
   type AgentRowView,
   type AgentsClient,
   type AgentStartView,
+  type LaunchModeView,
   agentKeyId,
 } from "./agents.ts";
 import type { AgentCapabilitiesView, ErrorCode, HostFamilyView } from "./bindings.ts";
@@ -58,6 +59,10 @@ export class FakeAgents implements AgentsClient {
   /** Every key this device was told it showed, in order. */
   readonly seenCalls: AgentKeyView[] = [];
   capabilityRows: AgentCapabilitiesView[] = [];
+  readonly #hostModes = new Map<string | null, LaunchModeView>();
+  readonly #guardedHosts = new Set<string>();
+  /** Optional test hook for native full-access consent; defaults to approved. */
+  confirmFullAccess: ((hostId: string | null) => boolean | Promise<boolean>) | undefined;
 
   /** Fake terminal streams have no native agent attachment. */
   gateInput() {
@@ -73,6 +78,59 @@ export class FakeAgents implements AgentsClient {
     this.cancels.length = 0;
     this.#awaitingReport.clear();
     this.seenCalls.length = 0;
+    this.#hostModes.clear();
+    this.#guardedHosts.clear();
+    this.confirmFullAccess = undefined;
+  }
+
+  /** Marks `hostId` as guarded or unguarded for fake mode checks. */
+  setHostGuarded(hostId: string, guarded: boolean): void {
+    if (guarded) {
+      this.#guardedHosts.add(hostId);
+      this.#hostModes.set(hostId, "supervised");
+    } else {
+      this.#guardedHosts.delete(hostId);
+    }
+  }
+
+  hostMode(hostId: string | null): Promise<LaunchModeView> {
+    if (hostId !== null && this.#guardedHosts.has(hostId)) {
+      return Promise.resolve("supervised");
+    }
+    return Promise.resolve(this.#hostModes.get(hostId) ?? "supervised");
+  }
+
+  async setHostMode(hostId: string | null, mode: LaunchModeView): Promise<LaunchModeView> {
+    if (mode === "fullAccess") {
+      if (hostId !== null && this.#guardedHosts.has(hostId)) {
+        throw failure("not_allowed", "Guarded hosts can only run supervised.");
+      }
+      if (this.confirmFullAccess && !(await this.confirmFullAccess(hostId))) {
+        throw failure("cancelled", "Full access confirmation was cancelled.");
+      }
+    }
+    this.#hostModes.set(hostId, mode);
+    return mode;
+  }
+
+  async setSessionMode(key: AgentKeyView, mode: LaunchModeView): Promise<LaunchModeView> {
+    const row = this.#row(key);
+    if (!row.attached) {
+      throw failure("not_allowed", "The mode is locked while the session is detached.");
+    }
+    if (mode === "fullAccess") {
+      if (key.hostId !== null && this.#guardedHosts.has(key.hostId)) {
+        throw failure("not_allowed", "Guarded hosts can only run supervised.");
+      }
+      if (this.confirmFullAccess && !(await this.confirmFullAccess(key.hostId))) {
+        throw failure("cancelled", "Full access confirmation was cancelled.");
+      }
+    }
+    this.#change(key, {
+      launchMode: mode,
+      ...(mode === "supervised" ? { guardedFullAccess: false } : {}),
+    });
+    return mode;
   }
 
   capabilities(_family?: HostFamilyView): Promise<AgentCapabilitiesView[]> {
@@ -243,7 +301,12 @@ export class FakeAgents implements AgentsClient {
       made.pane,
       plain,
     );
-    if (["claude-code", "codex", "gemini-cli"].includes(request.cli)) row.launchMode = "supervised";
+    if (["claude-code", "codex", "gemini-cli"].includes(request.cli)) {
+      const guarded = request.hostId !== null && this.#guardedHosts.has(request.hostId);
+      row.launchMode = guarded
+        ? "supervised"
+        : (this.#hostModes.get(request.hostId) ?? "supervised");
+    }
     this.#rows.set(agentKeyId(made.key), row);
     this.#emit({ kind: "row", row });
     return made.key;

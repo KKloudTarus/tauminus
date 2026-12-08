@@ -651,6 +651,7 @@ impl Run {
                     .start(StartRequest {
                         host: web(),
                         cli: AgentCli::ClaudeCode,
+                        mode: AgentMode::Supervised,
                         args: Vec::new(),
                         project: None,
                         folder: None,
