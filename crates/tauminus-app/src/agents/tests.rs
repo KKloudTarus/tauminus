@@ -100,7 +100,10 @@ impl AgentRuntime for FakeRuntime {
     ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         self.located.lock().unwrap().push(key.clone());
         self.located_for.lock().unwrap().push(launch.cloned());
-        Box::pin(async { Ok(Some(launch_pane(77))) })
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            Ok(Some(launch_pane(77)))
+        })
     }
 
     fn reconcile_one<'a>(
@@ -1144,6 +1147,276 @@ fn gate_stream_of(
         .sessions
         .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta);
     (id, keep, drain)
+}
+
+#[tokio::test]
+async fn project_notes_reach_a_fake_agent_in_one_paste_without_enter() {
+    use crate::diff_notes::{DiffNotes, SaveDiffNote};
+    use crate::ports::TerminalInput;
+    use crate::state::{DiffNoteSideRecord, MemoryStateStore};
+
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let notes = DiffNotes::new(Arc::new(MemoryStateStore::new()));
+    let draft = |path: &str, line, body: &str| SaveDiffNote {
+        id: None,
+        project_id: "project".into(),
+        path: path.into(),
+        side: DiffNoteSideRecord::New,
+        start_line: line,
+        end_line: line,
+        quoted: "quoted\x1b[201~\r\nsecond\u{009b}line".into(),
+        body: body.into(),
+    };
+    let first = notes
+        .save(draft("src/z.rs", 9, "Review this\r\n"))
+        .await
+        .unwrap();
+    let first_text = "src/z.rs:L9\n> quoted[201~\n> secondline\nReview this";
+    let second_text = "src/a.rs:L10\n> quoted[201~\n> secondline\nSecond";
+    let third_text = "src/a.rs:L2\n> quoted[201~\n> secondline\nThird";
+    for phase in 0..3 {
+        let expected = match phase {
+            0 => first_text.to_owned(),
+            1 => {
+                let second = notes.save(draft("src/a.rs", 10, "Second")).await.unwrap();
+                let third = notes.save(draft("src/a.rs", 2, "Third")).await.unwrap();
+                assert_ne!(first.id, second.id);
+                assert_ne!(second.id, third.id);
+                format!("{third_text}\n\n{second_text}\n\n{first_text}")
+            }
+            _ => {
+                assert!(
+                    notes
+                        .delete("project".into(), first.id.clone())
+                        .await
+                        .unwrap()
+                );
+                format!("{third_text}\n\n{second_text}")
+            }
+        };
+        let text = notes
+            .prepare_send("project")
+            .await
+            .unwrap()
+            .unwrap()
+            .payload;
+        let writing =
+            world
+                .agents
+                .write_user_send(id, format!("\x1b[200~{text}\x1b[201~"), Vec::new());
+        tokio::pin!(writing);
+        let message = tokio::select! {
+            biased;
+            result = &mut writing => panic!("returned before handoff: {result:?}"),
+            message = receiver.recv() => message.unwrap(),
+        };
+        let (message, delivery) = message.split_delivery();
+        let delivery = delivery.unwrap();
+        delivery.expect_writes(2);
+        assert_eq!(
+            delivery.poll_start(|| std::task::Poll::Ready(()), |()| true),
+            std::task::Poll::Ready(Some(()))
+        );
+        delivery.finished();
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(writing.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        delivery.finished();
+        assert_eq!(
+            message,
+            TerminalInput::Text(format!("\x1b[200~{expected}\x1b[201~"))
+        );
+        writing.await.unwrap().unwrap();
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn user_send_keeps_diff_notes_when_the_tail_fails() {
+    use crate::diff_notes::{DiffNotes, SaveDiffNote};
+    use crate::state::{DiffNoteSideRecord, MemoryStateStore};
+    use std::task::Poll;
+
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let notes = DiffNotes::new(Arc::new(MemoryStateStore::new()));
+    let saved = notes
+        .save(SaveDiffNote {
+            id: None,
+            project_id: "project".into(),
+            path: "src/lib.rs".into(),
+            side: DiffNoteSideRecord::New,
+            start_line: 1,
+            end_line: 1,
+            quoted: String::new(),
+            body: "Review this".into(),
+        })
+        .await
+        .unwrap();
+    let prepared = notes.prepare_send("project").await.unwrap().unwrap();
+    let send = async {
+        let result = world
+            .agents
+            .write_user_send(id, prepared.payload, Vec::new())
+            .await
+            .unwrap();
+        if result.is_ok() {
+            notes.consume_sent("project", prepared.notes).await.unwrap();
+        }
+        result
+    };
+    tokio::pin!(send);
+    let message = tokio::select! {
+        biased;
+        result = &mut send => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    let (_, delivery) = message.split_delivery();
+    let delivery = delivery.unwrap();
+    assert_eq!(
+        delivery.poll_start(|| Poll::Ready(1), |count| *count > 0),
+        Poll::Ready(Some(1))
+    );
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+
+    delivery.failed_tail();
+    let refused = send.await.unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::PartialWrite);
+    assert_eq!(notes.list("project".into()).await.unwrap(), [saved]);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn user_send_refuses_unknown_and_waiting_with_no_ticket_or_queued_bytes() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    for reason in [Refusal::Unknown, Refusal::NeedsInput] {
+        if reason == Refusal::NeedsInput {
+            idle_agent(&world, &web, id.get()).await;
+            world.agents.journal(
+                &web,
+                hook(1, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
+            );
+        }
+        let gated = world.agents.gate_user_send(id).unwrap_err();
+        let write = world
+            .agents
+            .write_user_send(id, "note".into(), Vec::new())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(gated.skip.refusal, reason);
+        assert_eq!(write, gated);
+        assert!(write.confirmation.is_none());
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_user_send_refuses_a_prompt_that_arrives_before_the_writer() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let writing = world.agents.write_user_send(id, "note".into(), Vec::new());
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    world.agents.journal(
+        &web,
+        hook(1, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("a user send reached the prompt"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    let refused = writing.await.unwrap().unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+    assert!(refused.confirmation.is_none());
+}
+
+#[tokio::test]
+async fn guard_permission_blocks_agent_sends_without_offering_confirmation() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, _receiver) = gate_stream_with_input(&world, true);
+    let key = idle_agent(&world, &web, id.get()).await;
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+
+    world
+        .agents
+        .set_guard_permissions([(host("other"), token(1))].into_iter().collect());
+    assert_eq!(world.agents.gate_user_send(id), Ok(()));
+
+    world
+        .agents
+        .set_guard_permissions([(web, token(1))].into_iter().collect());
+    assert!(row(&world.agents, &key).guard_held);
+    for refused in [
+        world.agents.gate_user_send(id).unwrap_err(),
+        world.agents.gate_input(id, None).unwrap_err(),
+    ] {
+        assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+        assert_eq!(refused.skip.key.as_ref(), Some(&key));
+        assert!(refused.confirmation.is_none());
+    }
+
+    world.agents.set_guard_permissions(HashSet::new());
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    assert_eq!(world.agents.gate_user_send(id), Ok(()));
+}
+
+#[tokio::test]
+async fn guard_permission_blocks_confirmed_input_at_transport_handoff() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    world.agents.journal(
+        &web,
+        hook(1, 2, HookReport::NeedsInput(Some(InputKind::Question))),
+    );
+    let offer = offered(&world, id);
+    let writing = world
+        .agents
+        .write_input(id, "answer".into(), Some(&offer), Vec::new());
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    world
+        .agents
+        .set_guard_permissions([(web, token(1))].into_iter().collect());
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("input reached a held permission"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    let refused = writing.await.unwrap().unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::Changed);
+    assert!(refused.confirmation.is_none());
 }
 
 #[tokio::test]
@@ -2527,34 +2800,85 @@ async fn an_agent_whose_reference_is_not_known_at_launch_cannot_resume_until_one
 async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     let key = world.agents.start(request(&web)).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
     assert!(matches!(
         world.agents.cancel(&key_on(&web, 42)).await,
         Err(AgentError::NotFound)
     ));
-    // A session found without a launch of ours has no known agent.
+    // Even with a known CLI, a discovered session has no activity evidence yet.
     let found = key_on(&web, 50);
     world
         .agents
-        .discovered(found.clone(), None, None, None)
+        .discovered(
+            found.clone(),
+            Some(token(50)),
+            Some(AgentCli::ClaudeCode),
+            None,
+        )
         .unwrap();
-    world.agents.cancel(&found).await.unwrap();
+    assert!(matches!(
+        world.agents.cancel(&found).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
     assert!(world.runtime.located.lock().unwrap().is_empty());
-    assert_eq!(
-        *world.runtime.launches.lock().unwrap(),
-        [Some(token(1)), None],
-        "the launch key goes with each cancel"
-    );
+    assert_eq!(*world.runtime.launches.lock().unwrap(), [Some(token(1))]);
     assert_eq!(
         *world.runtime.cancels.lock().unwrap(),
-        [
-            (key, Some(AgentCli::ClaudeCode), Some(launch_pane(10))),
-            // A session found without a launch has no launch key, so no pane
-            // can be proven the agent's: none is asked for and none is sent to.
-            (found, None, None)
-        ]
+        [(key, Some(AgentCli::ClaudeCode), Some(launch_pane(10)))]
     );
+}
+
+#[tokio::test]
+async fn runtime_cancel_requires_a_current_active_task() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(
+        row(&world.agents, &key).state.activity(),
+        Activity::Starting
+    );
+    world.agents.cancel(&key).await.unwrap();
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    world.agents.cancel(&key).await.unwrap();
+    world
+        .agents
+        .journal(&web, hook(1, 2, HookReport::NeedsInput(None)));
+    world.agents.cancel(&key).await.unwrap();
+    world.agents.journal(&web, hook(1, 3, HookReport::Idle));
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    world.agents.journal(&web, hook(1, 4, HookReport::Working));
+    world.agents.link_lost(&web);
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert_eq!(world.runtime.cancels.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn runtime_cancel_rechecks_after_looking_up_the_pane() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    world.runtime.no_pane.store(true, Ordering::Relaxed);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let (sent, ()) = tokio::join!(biased; world.agents.cancel(&key), async {
+        assert_eq!(world.runtime.located.lock().unwrap().as_slice(), std::slice::from_ref(&key));
+        world.agents.journal(&web, hook(1, 1, HookReport::Idle));
+    });
+    assert!(matches!(
+        sent,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert!(world.runtime.cancels.lock().unwrap().is_empty());
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    assert_eq!(row(&world.agents, &key).cancel_report, 0);
 }
 
 #[tokio::test]
@@ -2671,6 +2995,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
 async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     world.runtime.no_pane.store(true, Ordering::Relaxed);
     let key = world.agents.start(request(&web)).await.unwrap();
     assert_eq!(world.runtime.located.lock().unwrap().len(), 0);
@@ -2702,6 +3027,7 @@ async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
 async fn a_cancel_of_a_known_pane_asks_the_host_nothing() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     let key = world.agents.start(request(&web)).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
     assert_eq!(*world.runtime.located.lock().unwrap(), []);

@@ -9,6 +9,7 @@
 // once, and the list streams every row first, then one change per update.
 
 import {
+  type AgentInputGateView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
@@ -34,6 +35,10 @@ function failure(code: ErrorCode, message: string): SessionCommandError {
   return new SessionCommandError({ code, message });
 }
 
+function skipUserSend(reason: string): AgentInputGateView {
+  return { kind: "skipped", reason, confirmation: null, busy: false };
+}
+
 export class FakeAgents implements AgentsClient {
   hookEntries(): ReturnType<AgentsClient["hookEntries"]> {
     return Promise.resolve([]);
@@ -46,6 +51,7 @@ export class FakeAgents implements AgentsClient {
     this.#createSession = createSession;
   }
   readonly #rows = new Map<string, AgentRowView>();
+  readonly #sessions = new Map<number, AgentKeyView>();
   readonly #listeners = new Set<(event: AgentListEventView) => void>();
   /** Hosts whose hooks report; `null` is this computer. */
   readonly #hooks = new Set<string | null>();
@@ -64,8 +70,35 @@ export class FakeAgents implements AgentsClient {
     return { kind: "allowed" } as const;
   }
 
+  /** Associates a fake terminal session id with its agent record for user-send checks. */
+  bindSession(session: number, key: AgentKeyView): void {
+    this.#sessions.set(session, key);
+  }
+
+  unbindSession(session: number): void {
+    this.#sessions.delete(session);
+  }
+
+  gateUserSend = (session: number): AgentInputGateView => {
+    const key = this.#sessions.get(session);
+    if (!key) return skipUserSend("the agent's status is unknown");
+    const row = this.#rows.get(agentKeyId(key));
+    if (!row) return skipUserSend("the terminal session is no longer open");
+
+    // The broker reservation takes priority, then agent_gate::check_user_send applies.
+    if (row.guardHeld || row.activity === "needsInput") {
+      return skipUserSend("the agent is waiting for your input");
+    }
+    if (row.stale) return skipUserSend("the agent's status may be out of date");
+    if (row.activity === "starting") return skipUserSend("the agent has not confirmed it is ready");
+    if (row.activity === "unknown") return skipUserSend("the agent's status is unknown");
+    if (row.source === "hook" || row.source === "osc7501") return { kind: "allowed" };
+    return skipUserSend("the agent's status is read from its screen only");
+  };
+
   reset(): void {
     this.#rows.clear();
+    this.#sessions.clear();
     this.#listeners.clear();
     this.#hooks.clear();
     this.#next = 0;
@@ -159,8 +192,9 @@ export class FakeAgents implements AgentsClient {
       (patch.result !== old.result ||
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
+    const unseen = patch.result === "completed" || patch.result === "failed";
     this.#change(key, {
-      ...(ended ? { phoneUnseen: patch.result === "completed" || patch.result === "failed" } : {}),
+      ...(ended || patch.result === null ? { unseen, phoneUnseen: unseen } : {}),
       resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
       stale: false,
       changedMs: this.now,

@@ -9,7 +9,6 @@ import {
   type DroppedFiles,
   type EntryView,
   type Listing,
-  type ResumeSpec,
   type SftpHandle,
   type SftpCopySpec,
   type TransferView,
@@ -17,7 +16,7 @@ import {
 } from "./bindings.ts";
 import { type PromptHandler, SessionCommandError, promptChannel } from "./sessions.ts";
 
-export type { ChangeSpec, DroppedFiles, EntryView, Listing, ResumeSpec, SftpHandle, TransferView };
+export type { ChangeSpec, DroppedFiles, EntryView, Listing, TransferView };
 
 /** A finished transfer the view handled, as the revision of it that was applied. */
 export interface TransferAck {
