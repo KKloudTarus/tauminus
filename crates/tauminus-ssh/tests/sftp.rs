@@ -6,6 +6,8 @@
 
 #![cfg(unix)]
 
+#[path = "sftp/demo_m8.rs"]
+mod demo_m8;
 mod support;
 
 use std::path::Path;
@@ -1076,10 +1078,11 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
 
     let Some(setup) = setup().await else { return };
     let (queue, login) = queue_over_sshd(&setup);
+    let mut notices = queue.notice_events();
     let temp = setup.remote("agent-temp");
     std::fs::create_dir(&temp).unwrap();
     let scope = ProjectScope {
-        host: HostRef::Saved(login.host),
+        host: HostRef::Saved(login.host.clone()),
         root: HostPath::parse(tauminus_domain::OsFamily::Posix, &temp).unwrap(),
     };
     let native_source = setup.scratch.path("private-picker-source");
@@ -1101,6 +1104,10 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
     std::fs::write(&old_path, b"existing file").unwrap();
     let failed = until_row(&queue, old_id, |r| r.status == TransferStatus::Failed).await;
     assert!(!failed.reselect_upload);
+    assert_eq!(
+        notices.try_recv().unwrap(),
+        (Some(login.host.clone()), TransferStatus::Failed)
+    );
     let (paused_id, paused_path) = queue
         .upload_for_agent(
             &old_project,
@@ -1150,6 +1157,10 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
         .await
         .unwrap();
     let row = until_row(&queue, new_id, |r| r.status == TransferStatus::Completed).await;
+    assert_eq!(
+        notices.try_recv().unwrap(),
+        (Some(login.host), TransferStatus::Completed)
+    );
     assert_eq!(row.destination, new_path);
     assert_eq!(row.source, "brief_.txt");
     assert_ne!(new_path, old_path);
@@ -1623,7 +1634,7 @@ mod host_to_host {
 
     use super::*;
 
-    fn job(a: &Setup, b: &Setup, from: &str, to: &str) -> HostCopy {
+    pub(super) fn job(a: &Setup, b: &Setup, from: &str, to: &str) -> HostCopy {
         HostCopy {
             from: a.remote(from),
             from_host: "a".into(),

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ProjectAgentTarget } from "@/app/shell.ts";
+import type { ProjectAgentTarget } from "@/features/agents/agent-context.ts";
 import { Button } from "@/design/Button.tsx";
 import { Field, Textarea } from "@/design/Field.tsx";
 import type { UserSendOutcome } from "@/features/terminal/auto-input.ts";

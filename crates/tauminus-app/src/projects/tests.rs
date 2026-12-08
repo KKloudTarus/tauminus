@@ -600,6 +600,8 @@ async fn remove_runs_nothing_on_the_host_and_deletes_only_the_entry() {
     let calls = r.exec.count();
     let probes = r.folders.probes.load(Ordering::Relaxed);
     r.projects.remove(&a.id).await.unwrap();
+    assert_eq!(r.projects.label(&a.id), None);
+    assert_eq!(r.projects.label(&b.id), Some(b.name.clone()));
     assert_eq!(r.exec.count(), calls, "no command ran on the host");
     assert_eq!(r.folders.probes.load(Ordering::Relaxed), probes);
     let list = r.projects.list().await;
@@ -720,7 +722,9 @@ async fn reorder_touches_only_the_projects_of_that_host() {
 async fn rename_validates_and_saves() {
     let r = rig().await;
     let a = add(&r, &r.web, "/srv/api").await.unwrap().project;
+    assert_eq!(r.projects.label(&a.id), Some(a.name.clone()));
     r.projects.rename(&a.id, "  Backend ").await.unwrap();
+    assert_eq!(r.projects.label(&a.id).unwrap().as_str(), "Backend");
     assert_eq!(r.projects.list().await[1].project.name.as_str(), "Backend");
     let err = r.projects.rename(&a.id, "  ").await.unwrap_err();
     assert_eq!(err.field(), Some("name"));
@@ -956,7 +960,7 @@ async fn a_reader_does_not_wait_for_a_save_in_flight() {
 }
 
 #[tokio::test]
-async fn a_twin_keeps_its_folder_and_cannot_take_anothers() {
+async fn a_twin_keeps_its_folder_and_cannot_take_another_projects_folder() {
     let r = rig().await;
     let a = add(&r, &r.web, "/srv/api").await.unwrap().project;
     // Two devices added the folder: the twin arrives through the store.

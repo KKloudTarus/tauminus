@@ -163,6 +163,10 @@ export class AgentsStore {
    */
   readonly backendRows = (): readonly AgentRowView[] => this.#rawRows;
 
+  backendRow(key: AgentKeyView): AgentRowView | undefined {
+    return this.#rows.get(agentKeyId(key));
+  }
+
   /** The chrome listeners: the divider share and the collapsed flag. */
   readonly subscribeChrome = (listener: () => void): (() => void) => {
     this.#chromeListeners.add(listener);
@@ -300,6 +304,21 @@ export class AgentsStore {
         };
       return unseen === row.unseen ? row : { ...row, unseen };
     });
+  }
+
+  readonly #muted = new Set<string>();
+
+  noticesMuted(key: AgentKeyView): boolean {
+    return this.#muted.has(agentKeyId(key));
+  }
+
+  async muteNotices(key: AgentKeyView, muted: boolean | null): Promise<boolean> {
+    const actual =
+      (await this.#client.muteNotices?.(key, muted)) ?? muted ?? this.noticesMuted(key);
+    const id = agentKeyId(key);
+    if (actual) this.#muted.add(id);
+    else this.#muted.delete(id);
+    return actual;
   }
 
   isCancelling(id: string): boolean {

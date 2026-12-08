@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useRef, useState } from "react";
-import type { AppShell, ProjectAgentTarget } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
+import type { ProjectAgentTarget } from "@/features/agents/agent-context.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { visibleText } from "@/features/terminal/visible-text.ts";
@@ -14,7 +15,7 @@ export function AgentUploadDialog({
   destination,
   target,
 }: {
-  shell: AppShell;
+  shell: Workbench;
   project: string;
   destination: { host: string | null; root: string };
   target: ProjectAgentTarget;
@@ -76,13 +77,13 @@ export function AgentUploadDialog({
     setError("");
     try {
       if (complete) {
-        const sent = await shell.sendAgentContext(project, target, path, confirmation);
+        const sent = await shell.agentContext.sendAgentContext(project, target, path, confirmation);
         if (!sent.ok) {
           setConfirmation(sent.confirmation);
           throw new Error(sent.reason);
         }
         shell.toast("Uploaded and pasted " + visibleText(path));
-        shell.closeAgentContext();
+        shell.agentContext.closeAgentContext();
       } else {
         setPath("");
         const current = shell.projects.getSnapshot().projects.find((p) => p.id === project);
@@ -110,11 +111,11 @@ export function AgentUploadDialog({
     <Dialog
       title="Upload file for agent"
       size="md"
-      onClose={() => shell.closeAgentContext()}
+      onClose={() => shell.agentContext.closeAgentContext()}
       dismissBlocked={busy ? "Waiting for the current action" : undefined}
       footer={
         <>
-          <Button onClick={() => shell.closeAgentContext()} disabled={busy}>
+          <Button onClick={() => shell.agentContext.closeAgentContext()} disabled={busy}>
             Close
           </Button>
           <Button
