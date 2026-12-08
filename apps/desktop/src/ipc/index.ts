@@ -731,7 +731,7 @@ export async function inspectorClient(): Promise<InspectorClient> {
   if (import.meta.env.MODE !== "e2e") return (await import("./inspector.ts")).tauriInspector;
   const { FakeProjectFilesClient } = await import("./fake-project-files.ts");
   const { readSeed } = await import("./fake-seed.ts");
-  const files = new FakeProjectFilesClient(readSeed()?.files);
+  const files = new FakeProjectFilesClient(readSeed()?.files, globalThis.tauminusGitFixture?.saved);
   const branches = new Map<string, readonly string[]>();
   return {
     scanPorts: async () => [{ port: 3000, address: "127.0.0.1", process: "dev server" }],
@@ -742,11 +742,8 @@ export async function inspectorClient(): Promise<InspectorClient> {
     readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
     // The fake keeps text as UTF-8 and ignores the encoding and line endings,
     // and it has no host policy: an automatic save runs as a manual one.
-    write: async (project, _scope, path, text, options) => {
-      const result = await files.save(project, path, text, options.expected);
-      if (result.kind === "saved") await globalThis.tauminusGitFixture?.saved(project, path, text);
-      return result;
-    },
+    write: (project, _scope, path, text, options) =>
+      files.save(project, path, text, options.expected),
     status: async (project) => {
       const { sharedFakeGit } = await import("./fake-git.ts");
       const snapshot = await sharedFakeGit().status(project, "manual");

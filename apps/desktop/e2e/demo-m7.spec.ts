@@ -42,11 +42,14 @@ test("M7 saves README on dev-box, stages its edited line, and commits it", async
   await contents.press("Control+End");
   await page.keyboard.insertText(added + "\n");
   await expect(editor.getByText("Saving", { exact: true })).toBeVisible();
+  await inspector.getByRole("tab", { name: "Changes" }).click();
+  await expect(inspector.getByText("Working tree clean")).toBeVisible();
+  await repository.observedPendingSave;
+  expect(await repository.contents()).toBe(original);
   repository.finishSave();
   await expect(editor.getByText(/^Saved \d\d:\d\d$/u)).toBeVisible();
   await expect.poll(repository.contents).toBe(original + added + "\n");
 
-  await inspector.getByRole("tab", { name: "Changes" }).click();
   await inspector.getByRole("checkbox", { name: "Stage README.md", exact: true }).click();
   const staged = inspector.getByRole("region", { name: "Staged", exact: true });
   await expect(staged.getByRole("checkbox", { name: "Unstage README.md" })).toBeChecked();

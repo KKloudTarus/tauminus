@@ -41,18 +41,26 @@ export async function demoRepository(page: Page, root: string, original: string)
       throw Error("Unexpected demo target");
   };
   let finishSave!: () => void;
+  let observe!: () => void;
+  const observedPendingSave = new Promise<void>((resolve) => {
+    observe = resolve;
+  });
+  let saving = false;
   const pending = new Promise<void>((resolve) => {
     finishSave = resolve;
   });
   const repo = {
     saved: async (project, file, text) => {
       verify(project, [file]);
+      saving = true;
       await pending;
       await writeFile(join(root, file), text);
+      saving = false;
     },
     status: async (project) => {
       verify(project);
       const state = await git("status", "--porcelain=v1", "--", path);
+      if (saving && !state) observe();
       const entries: GitStatusEntryView[] = [];
       for (const [column, staged] of [
         [0, true],
@@ -149,5 +157,5 @@ export async function demoRepository(page: Page, root: string, original: string)
       saved: (...args) => window.m7Saved(...args),
     };
   });
-  return { git, contents, finishSave };
+  return { git, contents, finishSave, observedPendingSave };
 }

@@ -265,7 +265,7 @@ export class FakeGitClient implements GitClient {
 const shared = new FakeGitClient();
 
 export interface FakeGitFixture extends GitClient {
-  saved(project: string, path: string, text: string): Promise<void>;
+  saved(this: void, project: string, path: string, text: string): Promise<void>;
 }
 
 declare global {
