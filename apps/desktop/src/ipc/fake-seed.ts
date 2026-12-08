@@ -7,7 +7,7 @@
 // empty start every spec had before.
 
 import type { HostInput, GroupInput } from "./hosts.ts";
-import type { SessionInventoryView } from "./bindings.ts";
+import type { AgentKeyView, AgentRowView, SessionInventoryView } from "./bindings.ts";
 import type { FakeProjects } from "./fake-projects.ts";
 
 export interface FakeWindow {
@@ -36,7 +36,18 @@ export interface SeedProject {
   name: string;
 }
 
+/** A question waiting on a specific fixture agent and tmux pane before the app opens. */
+export interface SeedAgentQuestion {
+  key: AgentKeyView;
+  cli: NonNullable<AgentRowView["cli"]>;
+  pane: number;
+  project: string;
+  text: string;
+  keys: [string, string][];
+}
+
 export interface Seed {
+  agentQuestions?: readonly SeedAgentQuestion[];
   /** External tmux servers present before the workspace opens. */
   runtimes?: Record<string, { instance: string; sessions: FakeSession[] }>;
   groups: readonly (GroupInput & { id: string })[];

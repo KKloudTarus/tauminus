@@ -19,6 +19,8 @@ import {
 import type { AgentCapabilitiesView, ErrorCode, HostFamilyView } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 import { createFakeAgentSession } from "./fake-runtime.ts";
+import { readSeed, type SeedAgentQuestion } from "./fake-seed.ts";
+import type { TerminalSession } from "./sessions.ts";
 
 /** Sessions attached at once, as the backend caps them. */
 export const MAX_ATTACHED = 64;
@@ -304,3 +306,46 @@ export function fakeStartOrder(sequence: number): string {
 }
 
 export const fakeAgents = new FakeAgents(createFakeAgentSession);
+
+for (const question of readSeed()?.agentQuestions ?? []) {
+  fakeAgents.restore(question.key, question.cli, question.pane);
+  fakeAgents.report(question.key, {
+    projectId: question.project,
+    activity: "needsInput",
+    inputKind: "question",
+    source: "hook",
+    question: question.text,
+  });
+}
+
+/** The fixture agent accepts its advertised single key only on its attached terminal. */
+export function connectFakeQuestion(
+  question: SeedAgentQuestion,
+  terminal: TerminalSession,
+  output: (bytes: Uint8Array) => void,
+): void {
+  const waiting = () =>
+    fakeAgents
+      .rows()
+      .some(
+        (row) => agentKeyId(row.key) === agentKeyId(question.key) && row.activity === "needsInput",
+      );
+  if (!waiting()) return;
+  fakeAgents.report(question.key, {
+    attached: true,
+    answers: { revision: "1", session: String(terminal.id), keys: question.keys },
+  });
+  const write = terminal.write.bind(terminal);
+  terminal.write = async (input) => {
+    await write(input);
+    const answer = question.keys.find(([key]) => key === input);
+    if (!answer || !waiting()) return;
+    fakeAgents.report(question.key, {
+      activity: "working",
+      inputKind: null,
+      question: null,
+      answers: null,
+    });
+    output(new TextEncoder().encode(`\r\nAnswer received: ${answer[1]}\r\n`));
+  };
+}
