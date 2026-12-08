@@ -88,7 +88,7 @@ test("the phone pane sheet identifies and focuses the hidden pane asking for inp
   await enter(page, "integrate");
   const original = await ui.focusedPane.getAttribute("data-pane-id");
   expect(original).toBeTruthy();
-  await page.keyboard.press("Control+Shift+D");
+  await palette(page).runFromHeader("Split pane down");
   await expect(ui.panes).toHaveCount(3);
   await expect(ui.focusedScreen).toContainText("$");
   const other = await ui.focusedPane.getAttribute("data-pane-id");
