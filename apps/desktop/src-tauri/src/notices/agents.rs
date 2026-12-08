@@ -536,9 +536,9 @@ mod tests {
             Some(Notice::Completed)
         );
         for (at, observed, expected) in [
-            (0, Some(serial - 1), Some(Notice::Completed)),
-            (10, Some(serial), None),
-            (20, None, None),
+            (10, Some(serial - 1), Some(Notice::Completed)),
+            (20, Some(serial), None),
+            (30, None, None),
         ] {
             let due = notices
                 .lock()
