@@ -1355,7 +1355,7 @@ async fn a_held_guard_call_refuses_context_paste_without_a_terminal_confirmation
     assert!(world.agents.gate_context_send(id).is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn context_paste_checks_the_confirmed_session_and_waits_for_the_receiver() {
     use crate::ports::TerminalInput;
     use std::task::Poll;
@@ -1383,6 +1383,25 @@ async fn context_paste_checks_the_confirmed_session_and_waits_for_the_receiver()
         .unwrap_err();
     assert_eq!(rejected.skip.refusal, Refusal::Changed);
     assert!(other_receiver.try_recv().is_err());
+
+    let (late, ()) = tokio::join!(
+        world
+            .agents
+            .write_confirmed_user_send(id, "file.txt".into(), &ticket, Vec::new()),
+        async {
+            let (_, delivery) = receiver.recv().await.unwrap().split_delivery();
+            tokio::time::advance(HANDOFF + Duration::from_millis(1)).await;
+            assert_eq!(
+                delivery.unwrap().poll_start::<()>(
+                    || panic!("an expired handoff wrote the selected path"),
+                    |()| true,
+                ),
+                Poll::Ready(None),
+            );
+        },
+    );
+    assert_eq!(late.unwrap().unwrap_err().skip.refusal, Refusal::Busy);
+
     let writing =
         world
             .agents
