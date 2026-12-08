@@ -5297,7 +5297,9 @@ mod runtime {
         };
 
         let (app, _scratch, tmux, _) = app("agent-cancel-counter");
-        let key = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
+        // A saved test host loses its link and drops pane observations.
+        let request = json!({ "request": { "hostId": null, "cli": "codex", "args": [] } });
+        let key = call(&app, "agent_start", request).unwrap();
         let state = tauri::Manager::state::<AgentsState>(&app);
         let session =
             SessionKey::try_from(serde_json::from_value::<AgentKeyView>(key.clone()).unwrap())

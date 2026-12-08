@@ -178,15 +178,20 @@ it("explains the agent in the open tab as reports arrive and the connection goes
     expect(section.element().querySelectorAll("time")[1]?.dateTime).toBe(
       new Date(at + 2000).toISOString(),
     );
-    fakeAgents.report(key, { explanation: { confirmed, disagreement: null, cause: null } });
+    fakeAgents.report(key, {
+      changedMs: at,
+      confirmedMs: at + 2500,
+      explanation: { confirmed, disagreement: null, cause: null },
+    });
     await vi.waitFor(() =>
       expect(section.element().textContent).not.toContain("Waiting for input"),
     );
     fakeAgents.loseLink(null);
     await vi.waitFor(() => expect(section.element().textContent).toContain("Cached"));
     expect(section.element().textContent).toContain(
-      "Last confirmed" + new Date(at + 2000).toISOString(),
+      "Last confirmed" + new Date(at + 2500).toISOString(),
     );
+    expect(section.element().textContent).toContain("Observed" + new Date(at + 2000).toISOString());
   } finally {
     shell.dispose();
   }
