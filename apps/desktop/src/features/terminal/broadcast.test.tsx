@@ -124,12 +124,12 @@ describe("Workbench broadcast", () => {
         if (spec.kind !== "telnet") return fakeSessions.open(spec, size, events);
         await ready;
         const session = await fakeSessions.open(spec, size, events);
-        return {
-          ...session,
-          write: async (data) => {
-            writes.push(data);
-          },
-        };
+        const write = session.write.bind(session);
+        vi.spyOn(session, "write").mockImplementation((data) => {
+          writes.push(data);
+          return write(data);
+        });
+        return session;
       },
     });
     app.workspace.newTab(HOME_TERMINAL);
