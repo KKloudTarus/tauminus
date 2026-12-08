@@ -38,11 +38,12 @@ import { Menu, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { TAB_ACTIVITY_LABEL, useTabActivity } from "./tab-activity.ts";
-import { type Activity } from "@/features/terminal/activity.ts";
+import { type PaneAttention } from "@/features/terminal/activity.ts";
 import type { Workbench } from "@/app/workbench.ts";
 
 import { Launcher } from "./Launcher.tsx";
-import { paneAgent, tabAgentStatus } from "./AgentTabStatus.tsx";
+import { paneAgent } from "@/features/agents/pane-agent.ts";
+import { tabAgentStatus } from "./AgentTabStatus.tsx";
 import { AgentStatusIcon } from "@/features/agents/AgentStatusIcon.tsx";
 import { paneIds } from "./layout.ts";
 import { LIFECYCLE_LABEL, type OriginKind, tabLifecycleOf, tabOriginOf } from "./origin.ts";
@@ -53,7 +54,7 @@ import type { Tab } from "./workspace.ts";
 
 /** Each mark has its own shape and name, so none is told apart by color alone (D29). */
 const MARKS: Record<
-  Exclude<Activity, "idle">,
+  Exclude<PaneAttention, "idle">,
   { label: string; icon: (id: string) => React.ReactNode }
 > = {
   unread: {
@@ -377,7 +378,7 @@ function TabItem({
     [shell, subscribeAgent],
   );
   const menuAgent = useSyncExternalStore(menu.at ? subscribeAgent : noSubscribe, () =>
-    menu.at ? paneAgent(shell, tab.focused, true) : undefined,
+    menu.at ? paneAgent(shell, tab.focused, "last-known") : undefined,
   );
   const cancelUnavailable = useSyncExternalStore(menu.at ? subscribeMenu : noSubscribe, () =>
     menu.at ? tabCancelReason(shell, tab, menuAgent) : undefined,
