@@ -820,6 +820,7 @@ pub(crate) struct LifecycleStatus {
 pub(crate) enum LifecycleEvent {
     /// Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit).
     QuitRequested,
+    /// The user clicked the native notification for this agent session.
     AgentNoticeOpened {
         key: crate::agents::AgentKeyView,
     },

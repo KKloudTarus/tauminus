@@ -403,7 +403,7 @@ impl Projects {
     }
 
     /// Every project of `host`, Home included, by folder. O(n), n ≤ 2 000.
-    fn by_path(&self, host: &HostRef) -> std::collections::HashMap<HostPath, ProjectMark> {
+    fn by_path(&self, host: &HostRef) -> HashMap<HostPath, ProjectMark> {
         let list = self.snapshot();
         self.home
             .iter()

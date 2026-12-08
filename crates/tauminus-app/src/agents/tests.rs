@@ -4853,6 +4853,17 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
         row(&world.agents, &key).question,
         Some((HostTime(101), "First?".into()))
     );
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    let held = row(&world.agents, &key);
+    assert!(held.guard_held);
+    assert_eq!(held.question, None);
+    world.agents.set_guard_permissions(HashSet::new());
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(101), "First?".into()))
+    );
     ask(3, "Second?");
     assert_ne!(row(&world.agents, &key).state.prompt_revision(), first);
     ask(1, "Old?");

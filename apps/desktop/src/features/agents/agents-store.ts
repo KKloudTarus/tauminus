@@ -272,9 +272,32 @@ export class AgentsStore {
     return rows.map((row) => {
       const id = agentKeyId(row.key);
       const unseen = row.unseen || this.#unread.has(id);
-      if (this.isCancelling(id)) return { ...row, unseen, cancelling: true };
+      const cancel = this.#cancels.get(id);
+      if (cancel) {
+        // A broker overlay does not confirm cancellation or replace the pending CLI question.
+        const prompt = row.guardHeld ? cancel.row : row;
+        return {
+          ...row,
+          activity: prompt.activity,
+          inputKind: prompt.inputKind,
+          question: prompt.question,
+          askedMs: prompt.askedMs,
+          changedMs: prompt.changedMs,
+          unseen,
+          cancelling: true,
+        };
+      }
       if (this.#held.has(heldAgentId(row.key.hostId, row.agent)))
-        return { ...row, activity: "needsInput", inputKind: "permission", stale: false, unseen };
+        return {
+          ...row,
+          activity: "needsInput",
+          inputKind: "permission",
+          question: null,
+          askedMs: null,
+          changedMs: row.guardHeld ? row.changedMs : null,
+          stale: false,
+          unseen,
+        };
       return unseen === row.unseen ? row : { ...row, unseen };
     });
   }

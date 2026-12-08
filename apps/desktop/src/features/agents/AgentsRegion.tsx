@@ -202,7 +202,7 @@ function linkWord(link: LinkView | undefined): string {
  * never changes and the row is not highlighted; on success the sheet
  * dismisses.
  */
-export function useOpenRow(shell: AppShell, dismiss: () => void) {
+export function useOpenRow(shell: AppShell, dismiss: () => void, dismissForApproval = dismiss) {
   const [opening, setOpening] = useState<string | null>(null);
   const busy = useRef(false);
   const mounted = useRef(true);
@@ -221,7 +221,7 @@ export function useOpenRow(shell: AppShell, dismiss: () => void) {
       .getSnapshot()
       .find((item) => item.hostId === row.key.hostId && item.agent === row.agent);
     if (call) {
-      dismiss();
+      dismissForApproval();
       shell.heldCalls.open(call);
       return;
     }

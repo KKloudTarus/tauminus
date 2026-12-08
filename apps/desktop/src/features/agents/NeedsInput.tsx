@@ -28,6 +28,7 @@ export function NeedsInputButton({ shell }: { shell: AppShell }) {
   );
   const notice = useOpenRow(shell, () => {
     const tab = shell.workspace.activeTab;
+    shell.closeStart(false);
     if (tab) shell.revealTab(tab.id);
     shell.focusShownPane();
   });
@@ -74,12 +75,24 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
     shell.setNeedsInputOpen(false);
     if (refocus) opener.focus();
   };
-  const { open, opening, dialog } = useOpenRow(shell, () => {
-    const tab = shell.workspace.activeTab;
-    if (tab) shell.revealTab(tab.id);
-    close(false);
-    shell.focusShownPane();
-  });
+  const showHosts = () => {
+    // Mount the docked tree or its narrow sheet before the reveal scrolls to the row.
+    flushSync(() => {
+      close(false);
+      shell.closeStart(false);
+      shell.showTree();
+    });
+  };
+  const { open, opening, dialog } = useOpenRow(
+    shell,
+    () => {
+      const tab = shell.workspace.activeTab;
+      showHosts();
+      if (tab) shell.revealTab(tab.id);
+      if (!shell.getState().navSheet) shell.focusShownPane();
+    },
+    () => close(false),
+  );
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
   );
@@ -216,7 +229,7 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
                   tab={tab}
                   shell={shell}
                   title={names.get(tab.id) || "Terminal"}
-                  onClose={() => close(false)}
+                  onShowHosts={showHosts}
                 />
               ))}
           </ul>
@@ -232,10 +245,7 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
                     className="tm-flyout-row text-left"
                     type="button"
                     onClick={() => {
-                      flushSync(() => {
-                        close(false);
-                        shell.showTree();
-                      });
+                      showHosts();
                       shell.tree.revealHost(host.id);
                     }}
                   >
@@ -251,7 +261,7 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
             client={shell.files}
             onOpen={() => {
               close(false);
-              shell.openHostTools(null, false, "SFTP");
+              shell.openTransferQueue();
             }}
           />
         )}
@@ -264,12 +274,12 @@ function MarkedTab({
   tab,
   shell,
   title,
-  onClose,
+  onShowHosts,
 }: {
   tab: Tab;
   shell: AppShell;
   title: string;
-  onClose: () => void;
+  onShowHosts: () => void;
 }) {
   const activity = useTabActivity(shell, tab);
   if (activity === "idle") return null;
@@ -280,7 +290,7 @@ function MarkedTab({
         data-flyout-row
         className="tm-flyout-row text-left"
         onClick={() => {
-          onClose();
+          onShowHosts();
           shell.showTabFromPalette(tab.id);
         }}
       >

@@ -141,6 +141,8 @@ export class FakeAgents implements AgentsClient {
       guardHeld: true,
       activity: "needsInput",
       inputKind: "permission",
+      question: null,
+      askedMs: null,
       source: "hook",
       changedMs: this.now,
       confirmedMs: this.now,

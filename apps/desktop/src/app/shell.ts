@@ -235,6 +235,7 @@ interface ShellState {
         terminalTab?: "History" | "Session logs";
         vaultTab?: "Identities" | "Known hosts";
         tunnelProject?: string;
+        queueExpanded?: boolean;
       }
     | undefined;
   /** The saved host whose delete question is open (spec 4.1-R6). */
@@ -637,6 +638,7 @@ export class AppShell {
           void this.hosts.load();
           void this.projects.load();
           void this.snippets?.load();
+          void this.settings.load();
         })
       : undefined;
     this.triggers = options.triggers
@@ -732,8 +734,8 @@ export class AppShell {
       this.#syncHostLinks();
     });
     this.legacy = new LegacyBridge(() => this.focusActivePane());
-    this.legacy.whenClosed("sync", () => {
-      this.#afterReview = undefined;
+    this.settings.controller.subscribe(() => {
+      if (this.settings.controller.request?.group !== "security") this.#afterReview = undefined;
     });
     // Under "system" the OS can switch light and dark at any time; the
     // terminals re-read their colors then, as they do for a chosen theme.
@@ -1341,7 +1343,7 @@ export class AppShell {
    * user accepts `host`, or any host when it is not known. */
   reviewSyncThen(retry: () => void, host?: string): void {
     this.#afterReview = { retry, host };
-    this.legacy.open("sync");
+    this.settings.open({ group: "security" });
   }
 
   /** The sync dialog accepted `hosts`: run what waited for one of them. */
@@ -1349,7 +1351,8 @@ export class AppShell {
     const after = this.#afterReview;
     if (!after || hosts.length === 0) return;
     if (after.host !== undefined && !hosts.includes(after.host)) return;
-    this.legacy.close("sync");
+    this.#afterReview = undefined;
+    this.settings.controller.close();
     after.retry();
   }
 
@@ -3982,6 +3985,14 @@ export class AppShell {
       addingHost: true,
       addHostMode: mode,
       navSheet: this.#state.frameMode === "narrow" || this.#state.navSheet,
+    });
+  }
+
+  openTransferQueue(): void {
+    this.settings.controller.close();
+    this.#set({
+      ...this.#state,
+      hostTools: { host: null, edit: false, section: "SFTP", queueExpanded: true },
     });
   }
 
