@@ -238,6 +238,20 @@ describe("SessionInfoDialog", () => {
     await expect.element(dialog.getByText("Attached")).toBeVisible();
     await expect.element(dialog.getByText("Window 0").first()).toBeVisible();
     await expect.element(dialog.getByText("editor (active)")).toBeVisible();
+
+    const pane = shell.workspace.terminal(tab.focused)!.tmuxPane;
+    if (pane === undefined) throw new Error("missing attached tmux pane");
+    shell.agentSessions!.start();
+    const rowKey = { ...key, hostId: saved.id };
+    fakeAgents.restore(rowKey, "codex", pane + 1);
+    fakeAgents.report(rowKey, { launchMode: "supervised", attached: true });
+    const mode = dialog.getByRole("group", { name: "Agent mode" });
+    expect(mode.elements()).toHaveLength(0);
+    fakeAgents.report(rowKey, { pane });
+    await expect.element(mode.getByRole("radio", { name: "Supervised" })).toBeChecked();
+    fakeAgents.report(rowKey, { pane: null });
+    await expect.element(mode).not.toBeInTheDocument();
+
     await expect.element(dialog.getByText("Window 1").first()).toBeVisible();
     await expect
       .element(dialog.getByText("Working directory: /srv/demo/src").first())
