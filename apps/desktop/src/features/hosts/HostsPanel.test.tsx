@@ -288,6 +288,15 @@ describe("HostsPanel", () => {
       expect(button.elements()).toHaveLength(1);
       expect(button.element().getAttribute("aria-disabled")).toBe(reason ? "true" : null);
     }
+    const order = [...app.hosts.getSnapshot().view.order];
+    const last = sheet.getByRole("button", { name: "Move down Already last" });
+    const disabledAction = last.element();
+    if (!(disabledAction instanceof HTMLButtonElement)) throw new Error("Expected a sheet action");
+    disabledAction.focus();
+    await expect.element(last).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(sheet).toBeVisible();
+    expect(app.hosts.getSnapshot().view.order).toEqual(order);
     const labels = sheet
       .getByRole("button")
       .elements()

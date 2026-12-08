@@ -294,7 +294,7 @@ export function Root({
                   className="hover:text-foreground"
                   onClick={() => focusedController.dismissClipboardNotice()}
                 >
-                  ×
+                  Ã—
                 </button>
               </span>
             ) : undefined}

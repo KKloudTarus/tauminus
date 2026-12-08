@@ -55,3 +55,23 @@ test("opens project screens and both Add host entry points from the phone frame"
     "page",
   );
 });
+
+test("keeps the Add host draft when Back is followed by Keep editing", async ({ page }) => {
+  await page.goto("/");
+  await page
+    .getByRole("navigation", { name: "Workspace views" })
+    .getByRole("button", { name: "Hosts" })
+    .click();
+  await page.getByRole("banner").getByRole("button", { name: "Add host" }).click();
+  const form = page.getByRole("dialog", { name: "Add host" });
+  const host = form.getByRole("textbox", { name: "Host name or IP" });
+  await host.fill("draft.example.test");
+  await form.getByRole("button", { name: "Back to Hosts" }).click();
+  await expect(page.getByRole("heading", { name: "Discard unsaved input?" })).toBeVisible();
+  await page.getByRole("button", { name: "Keep editing" }).click();
+  await expect(host).toHaveValue("draft.example.test");
+  await form.getByRole("button", { name: "Back to Hosts" }).click();
+  await page.getByRole("button", { name: "Discard", exact: true }).click();
+  await expect(page.getByRole("main", { name: "Hosts" })).toBeVisible();
+  await expect(form).toHaveCount(0);
+});
