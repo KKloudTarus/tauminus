@@ -27,11 +27,11 @@ export function KnownHosts({ store }: { store: VaultStore }) {
     };
   }, [store]);
   async function remove(row: KnownHostView) {
-    if (!row.token) return;
+    if (!row.lineDigest) return;
     setBusy(true);
     setError("");
     try {
-      await store.removeKnownHost(row.line, row.token);
+      await store.removeKnownHost(row.line, row.lineDigest);
     } catch (e) {
       setError(messageOf(e));
     } finally {
@@ -66,7 +66,7 @@ export function KnownHosts({ store }: { store: VaultStore }) {
                 <div>
                   <p>Remove the stored key for {row.host}?</p>
                   <button
-                    className="btn"
+                    className="tm-btn"
                     type="button"
                     disabled={busy}
                     onClick={() => setSelected(undefined)}
@@ -74,7 +74,7 @@ export function KnownHosts({ store }: { store: VaultStore }) {
                     Cancel
                   </button>
                   <button
-                    className="btn btn-danger"
+                    className="tm-btn tm-btn-danger"
                     type="button"
                     disabled={busy}
                     onClick={() => void remove(row)}
@@ -85,9 +85,9 @@ export function KnownHosts({ store }: { store: VaultStore }) {
               ) : (
                 <button
                   type="button"
-                  className="btn"
-                  disabled={!row.token || busy}
-                  title={!row.token ? "Managed by OpenSSH" : undefined}
+                  className="tm-btn"
+                  disabled={!row.lineDigest || busy}
+                  title={!row.lineDigest ? "Managed by OpenSSH" : undefined}
                   onClick={() => setSelected(row)}
                 >
                   Remove

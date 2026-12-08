@@ -23,10 +23,11 @@ import {
   TerminalMark,
 } from "@/design/icons.tsx";
 import { IconButton } from "@/design/Button.tsx";
-import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
+import { type MenuItem, Menu, useMenu } from "@/design/Menu.tsx";
+import { PhoneAgentRow } from "./PhoneAgentRow.tsx";
 import { useFrame } from "@/app/Frame.tsx";
 import { type AgentRowView, agentKeyId } from "@/ipc/agents.ts";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import type { HostsState } from "@/features/hosts/hosts-store.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import type { ProjectsSnapshot } from "@/features/hosts/projects-store.ts";
@@ -46,6 +47,7 @@ import {
   type ListedAgent,
   statusLabel,
   statusWord,
+  waitingForInput,
 } from "./agents-list.ts";
 import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
 import { cancelAgentAction, cancelReason } from "./cancel-action.tsx";
@@ -58,7 +60,7 @@ export const AGENTS_MIN = 20;
 /** Widest the Agents region shows, in percent of the sidebar height. */
 export const AGENTS_MAX = 75;
 /** How far one arrow key moves the divider, in percentage points. */
-export const AGENTS_STEP = 5;
+const AGENTS_STEP = 5;
 
 /** `share` rounded into [`AGENTS_MIN`, `AGENTS_MAX`]; a non-number takes the default. O(1). */
 export function clampShare(share: number): number {
@@ -92,7 +94,7 @@ export function dragShare(y: number, height: number): number {
 }
 
 /** A short relative form of `changedMs` against `now`, or `""` without one. O(1). */
-export function relativeTime(changedMs: number | null, now: number): string {
+function relativeTime(changedMs: number | null, now: number): string {
   if (changedMs === null) return "";
   const seconds = Math.max(0, Math.round((now - changedMs) / 1000));
   if (seconds < 60) return "now";
@@ -202,7 +204,7 @@ function linkWord(link: LinkView | undefined): string {
  * never changes and the row is not highlighted; on success the sheet
  * dismisses.
  */
-export function useOpenRow(shell: AppShell, dismiss: () => void, dismissForApproval = dismiss) {
+export function useOpenRow(shell: Workbench, dismiss: () => void, dismissForApproval = dismiss) {
   const [opening, setOpening] = useState<string | null>(null);
   const busy = useRef(false);
   const mounted = useRef(true);
@@ -231,13 +233,13 @@ export function useOpenRow(shell: AppShell, dismiss: () => void, dismissForAppro
     // pane takes the focus, not the pane of the tab that had it. A plain
     // agent has no runtime tab: its live pane carries the key instead, on
     // This computer as on a saved host.
-    if (hostId !== null && shell.showSessionPane(hostId, key, row.pane)) {
+    if (hostId !== null && shell.tabs.showSessionPane(hostId, key, row.pane)) {
       dismiss();
       return;
     }
-    const plain = shell.plainAgentPane(row.key);
+    const plain = shell.agentActivity.plainAgentPane(row.key);
     if (plain) {
-      shell.showTab(plain.tab.id);
+      shell.tabs.showTab(plain.tab.id);
       shell.workspace.focusPane(plain.pane);
       dismiss();
       return;
@@ -306,7 +308,7 @@ export function useOpenRow(shell: AppShell, dismiss: () => void, dismissForAppro
       }
       // The agent's pane takes the focus once the session attaches.
       shell.runtimeTabs.landOn(hostId, key, row.pane);
-      const result = shell.attachRuntimeSession(
+      const result = shell.tabs.attachRuntimeSession(
         hostId,
         key,
         ref.witness ?? 0,
@@ -332,7 +334,7 @@ export function useOpenRow(shell: AppShell, dismiss: () => void, dismissForAppro
       onClose={() => setHerdr(undefined)}
       onAttach={() => {
         setHerdr(undefined);
-        const result = shell.attachRuntimeSession(
+        const result = shell.tabs.attachRuntimeSession(
           herdr.session.host,
           { instance: herdr.session.instance, runtimeId: herdr.session.id },
           herdr.session.witness ?? 0,
@@ -364,41 +366,56 @@ function AgentRow({
   open,
   opening,
   menuId,
+  phone,
 }: {
   row: ListedAgent;
   labels: Labels;
   now: number;
-  shell: AppShell;
+  shell: Workbench;
   store: AgentsStore;
   open: (target: OpenRow) => void;
   opening: string | null;
   menuId?: string;
+  phone: boolean;
 }) {
   const menu = useMenu();
-  const [muted, setMuted] = useState(store.noticesMuted(row.key));
+  const [phoneMenu, setPhoneMenu] = useState<symbol | null>(null);
+  const activeMenu = menu.at ?? phoneMenu;
+  const [muteResult, setMuteResult] = useState<{
+    menu: NonNullable<typeof activeMenu>;
+    value: boolean | "unavailable";
+  }>();
+  const muted = muteResult && muteResult.menu === activeMenu ? muteResult.value : "loading";
+  const muteWrite = useRef<Promise<void> | undefined>(undefined);
   useEffect(() => {
-    if (!menu.at) return undefined;
+    if (!activeMenu) return undefined;
+    const currentMenu = activeMenu;
     let active = true;
-    void store.muteNotices(row.key, null).then(
-      (value) => {
-        if (active) setMuted(value);
-      },
-      (error: unknown) => {
-        if (active) shell.toast(messageOf(error));
-      },
-    );
+    async function readMute() {
+      try {
+        await muteWrite.current;
+        if (!active) return;
+        const value = await store.muteNotices(row.key, null);
+        if (active) setMuteResult({ menu: currentMenu, value });
+      } catch (error) {
+        if (active) {
+          setMuteResult({ menu: currentMenu, value: "unavailable" });
+          shell.toast(messageOf(error));
+        }
+      }
+    }
+    void readMute();
     return () => {
       active = false;
     };
-  }, [menu.at, row.key, shell, store]);
+  }, [activeMenu, row.key, shell, store]);
   const host = labels.host(row.key.hostId);
   const listed = labels.session(row);
   const project = labels.project(row, listed);
   const place = project === undefined ? host : `${project} on ${host}`;
   const when = relativeTime(row.confirmedMs, now);
   const cli = cliName(row.cli);
-  const kind =
-    !row.cancelling && row.activity === "needsInput" ? inputKindText(row.inputKind) : null;
+  const kind = !row.cancelling && waitingForInput(row) ? inputKindText(row.inputKind) : null;
   const id = agentKeyId(row.key);
   const isOpening = opening === id;
 
@@ -423,7 +440,7 @@ function AgentRow({
     subscribeTabs,
     () =>
       (hostId === null ? undefined : shell.runtimeTabs.openTab(hostId, key)?.id) ??
-      shell.plainAgentPane(row.key)?.tab.id,
+      shell.agentActivity.plainAgentPane(row.key)?.tab.id,
   );
   const tabName = useSyncExternalStore(
     shell.tabNames.subscribe,
@@ -438,95 +455,133 @@ function AgentRow({
 
   const finished = row.result === "completed" || row.result === "failed";
   const unavailable = useSyncExternalStore(subscribeTabs, () => cancelReason(shell, row));
-  const entries: MenuEntry[] = [
-    { label: "Open", icon: <TerminalMark />, run: activate },
-    {
-      label: muted ? "Unmute session notifications" : "Mute session notifications",
-      icon: <Info />,
-      run: () => {
-        void store.muteNotices(row.key, !muted).then(
-          (actual) => setMuted(actual),
-          (error: unknown) => shell.toast(messageOf(error)),
-        );
-      },
-    },
-    finished
-      ? {
-          label: row.unseen ? "Mark as read" : "Mark as unread",
-          icon: row.unseen ? <Check /> : <Minus />,
-          run: () =>
-            row.unseen
-              ? store.markRead(row.key, (message) => shell.toast(message))
-              : store.markUnread(row.key),
-        }
-      : { label: "Mark as unread", icon: <Minus />, reason: "Only finished results can be unread" },
+  const read: MenuItem = finished
+    ? {
+        label: row.unseen ? "Mark as read" : "Mark as unread",
+        icon: row.unseen ? <Check /> : <Minus />,
+        run: () =>
+          row.unseen
+            ? store.markRead(row.key, (message) => shell.toast(message))
+            : store.markUnread(row.key),
+      }
+    : { label: "Mark as unread", icon: <Minus />, reason: "Only finished results can be unread" };
+  const info: MenuItem =
     tabId !== undefined
       ? {
           label: "Session info",
           icon: <Info />,
-          run: () => shell.showSessionInfo(tabId),
+          run: () => shell.tabs.showSessionInfo(tabId),
         }
-      : { label: "Session info", icon: <Info />, reason: "Open the session first" },
-    "sep",
-    cancelAgentAction(shell, row, "Cancel task", session, unavailable),
-  ];
+      : { label: "Session info", icon: <Info />, reason: "Open the session first" };
+  const cancel = cancelAgentAction(shell, row, "Cancel task", session, unavailable);
+  const openItem: MenuItem = {
+    label: "Open",
+    icon: <TerminalMark />,
+    ...(phone && opening !== null
+      ? { reason: isOpening ? "Opening this session" : "Wait for the current session to open" }
+      : { run: activate }),
+  };
 
+  const notifications: MenuItem =
+    typeof muted === "boolean"
+      ? {
+          label: muted ? "Unmute session notifications" : "Mute session notifications",
+          icon: <Info />,
+          run: () => {
+            muteWrite.current = store.muteNotices(row.key, !muted).then(
+              () => {},
+              (error: unknown) => shell.toast(messageOf(error)),
+            );
+          },
+        }
+      : {
+          label: "Session notifications",
+          icon: <Info />,
+          reason:
+            muted === "loading"
+              ? "Checking notification setting?"
+              : "Notification setting unavailable",
+        };
+  const entries = [openItem, notifications, read, info, "sep", cancel] as const;
+
+  const content = (
+    <button
+      type="button"
+      data-flyout-row
+      onClick={openItem.run}
+      aria-disabled={(phone && opening !== null) || undefined}
+      aria-label={accessible}
+      aria-haspopup={phone ? undefined : menu.triggerProps["aria-haspopup"]}
+      onContextMenu={
+        phone
+          ? undefined
+          : (event) => {
+              event.currentTarget.focus();
+              menu.triggerProps.onContextMenu(event);
+            }
+      }
+      onKeyDown={phone ? undefined : menu.triggerProps.onKeyDown}
+      className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border"
+    >
+      <span
+        // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
+        role="img"
+        aria-label={cli}
+        data-tip={cli}
+        className="inline-flex shrink-0 text-muted"
+      >
+        <AgentMark className="size-4" aria-hidden />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="flex items-center gap-1.5">
+          <span className="truncate font-medium">{session}</span>
+          {row.unseen && (
+            <span
+              // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
+              role="img"
+              aria-label="Unseen"
+              data-tip="Unseen"
+              className="inline-flex shrink-0"
+            >
+              <Dot weight="fill" size={8} className="text-status-attention" aria-hidden />
+            </span>
+          )}
+        </span>
+        <span className="truncate text-muted">
+          {isOpening ? (
+            "Attaching\u2026"
+          ) : (
+            <>
+              {place}
+              {when && `, ${when}`}
+            </>
+          )}
+        </span>
+        {kind !== null && <span className="text-status-attention">{kind}</span>}
+      </span>
+      {row.stale && (
+        <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>
+      )}
+      <AgentStatusIcon status={{ kind: "row", row }} />
+    </button>
+  );
+  if (phone)
+    return (
+      <PhoneAgentRow
+        session={session}
+        items={entries}
+        sheetOpen={phoneMenu !== null}
+        onSheetChange={(shown) => setPhoneMenu(shown ? Symbol() : null)}
+        read={read}
+        readSwipeLabel={row.unseen ? "Read" : "Unread"}
+        cancel={cancel}
+      >
+        {content}
+      </PhoneAgentRow>
+    );
   return (
     <li className="group relative flex items-center gap-2 px-3.5 py-1.5 hover:bg-hover">
-      <button
-        type="button"
-        data-flyout-row
-        onClick={activate}
-        aria-label={accessible}
-        aria-haspopup={menu.triggerProps["aria-haspopup"]}
-        onContextMenu={(event) => {
-          event.currentTarget.focus();
-          menu.triggerProps.onContextMenu(event);
-        }}
-        onKeyDown={(event) => menu.triggerProps.onKeyDown(event)}
-        className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border"
-      >
-        <span
-          // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
-          role="img"
-          aria-label={cli}
-          data-tip={cli}
-          className="inline-flex shrink-0 text-muted"
-        >
-          <AgentMark className="size-4" aria-hidden />
-        </span>
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex items-center gap-1.5">
-            <span className="truncate font-medium">{session}</span>
-            {row.unseen && (
-              <span
-                // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
-                role="img"
-                aria-label="Unseen"
-                data-tip="Unseen"
-                className="inline-flex shrink-0"
-              >
-                <Dot weight="fill" size={8} className="text-status-attention" aria-hidden />
-              </span>
-            )}
-          </span>
-          <span className="truncate text-muted">
-            {isOpening ? (
-              "Attaching\u2026"
-            ) : (
-              <>
-                {place}
-                {when && `, ${when}`}
-              </>
-            )}
-          </span>
-          {kind !== null && <span className="text-status-attention">{kind}</span>}
-        </span>
-        {row.stale && (
-          <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>
-        )}
-        <AgentStatusIcon status={row} />
-      </button>
+      {content}
       <RowActions>
         <IconButton
           size="sm"
@@ -553,9 +608,10 @@ function AgentRow({
   );
 }
 
-export interface AgentsListProps {
+interface AgentsListProps {
+  phone?: boolean;
   store: AgentsStore;
-  shell: AppShell;
+  shell: Workbench;
   open: (target: OpenRow) => void;
   opening: string | null;
   /** The flyout's menu id, so a row menu's portal does not read as outside it. */
@@ -568,7 +624,14 @@ export interface AgentsListProps {
  * rows through this. It reads the store, the names around a row and a live
  * clock, so the relative times advance once a minute.
  */
-export function AgentsList({ store, shell, open, opening, menuId }: AgentsListProps) {
+export function AgentsList({
+  store,
+  shell,
+  open,
+  opening,
+  menuId,
+  phone = false,
+}: AgentsListProps) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   // Re-read the names around a row whenever the hosts, projects or inventory change.
   const hosts = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
@@ -607,7 +670,7 @@ export function AgentsList({ store, shell, open, opening, menuId }: AgentsListPr
           >
             {group.heading} ({group.rows.length})
           </h3>
-          <ul className="m-0 list-none p-0">
+          <ul className={phone ? "tm-phone-agent-group" : "m-0 list-none p-0"}>
             {group.rows.map((row) => (
               <AgentRow
                 key={agentKeyId(row.key)}
@@ -618,6 +681,7 @@ export function AgentsList({ store, shell, open, opening, menuId }: AgentsListPr
                 store={store}
                 open={open}
                 opening={opening}
+                phone={phone}
                 {...(menuId ? { menuId } : {})}
               />
             ))}
@@ -632,7 +696,7 @@ export function AgentsList({ store, shell, open, opening, menuId }: AgentsListPr
  * The Agents region: a heading and the non-empty groups of sessions. Empty,
  * it says so on a muted line. It shows no search and no filter (9.2).
  */
-export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: AppShell }) {
+export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Workbench }) {
   const chrome = useSyncExternalStore(store.subscribeChrome, store.getChrome);
   const waiting = useSyncExternalStore(store.subscribe, () => store.getSnapshot().needsInput);
   // The sheet's dismiss, so a successful open puts an open sheet away.

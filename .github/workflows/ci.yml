@@ -201,6 +201,10 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Test the benchmark build
+        env:
+          VITE_TAUMINUS_BENCH: "1"
+        run: pnpm test src/bench
       - run: pnpm e2e
       - run: pnpm exec vite build
 
@@ -256,6 +260,12 @@ jobs:
 
       - name: Spelling
         uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
+
+      - name: Check retired desktop and backend APIs
+        if: success() || failure()
+        run: |
+          python ci/check_retired_test.py
+          python ci/check_retired.py
 
   workflows:
     name: Workflow security

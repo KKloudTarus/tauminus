@@ -94,7 +94,7 @@ export function fakeHostAddress(id: string): string | undefined {
   return addresses.get(id);
 }
 
-const ORDER_KEY = "tauminus.e2e.hostOrder";
+const ORDER_KEY = "e2e.tauminus.hostOrder";
 
 /** Both levels' patterns, sorted and each once, as `GuardSettings::inherit` keeps them. */
 function mergedPatterns(mine: readonly string[], theirs: readonly string[]): string[] {
@@ -256,7 +256,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
     return same ? { kind: "added", label: same.label } : { kind: "new" };
   };
   const configPreview = (token: number): SshConfigPreview => ({
-    token,
+    previewId: token,
     total: CONFIG.length,
     // As ssh -G resolves them: the local user and OpenSSH's default keys
     // when the config names none.
@@ -543,7 +543,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       ].filter((p) => !hosts.some((h) => h.label === p.label));
       cloudToken += 1;
       return {
-        token: cloudToken,
+        previewId: cloudToken,
         program: "/usr/local/bin/doctl",
         account: "b6fc48a1",
         add: listed,

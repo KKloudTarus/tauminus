@@ -4,7 +4,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal, flushSync } from "react-dom";
 
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { AgentMark, AsksInput } from "@/design/icons.tsx";
 import { connectionDetail, connectionOf } from "@/features/hosts/host-status.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
@@ -15,11 +15,18 @@ import type { Tab } from "@/features/workspace/workspace.ts";
 import { useTabActivity, TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
 import { reportedInputLabel } from "./agents-store.ts";
 import { labelsOf, useOpenRow } from "./AgentsRegion.tsx";
-import { cliName, inputRows, questionTime, statusLabel, type ListedAgent } from "./agents-list.ts";
+import {
+  cliName,
+  inputRows,
+  isInProgress,
+  questionTime,
+  statusLabel,
+  type ListedAgent,
+} from "./agents-list.ts";
 
 const noSubscribe = () => () => {};
 
-export function NeedsInputButton({ shell }: { shell: AppShell }) {
+export function NeedsInputButton({ shell }: { shell: Workbench }) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const target = useSyncExternalStore(shell.subscribe, () => shell.getState().notificationTarget);
   const loaded = useSyncExternalStore(
@@ -28,8 +35,8 @@ export function NeedsInputButton({ shell }: { shell: AppShell }) {
   );
   const notice = useOpenRow(shell, () => {
     const tab = shell.workspace.activeTab;
-    shell.closeStart(false);
-    if (tab) shell.revealTab(tab.id);
+    shell.savedWorkspaces.closeStart(false);
+    if (tab) shell.tabs.revealTab(tab.id);
     shell.focusShownPane();
   });
   useEffect(() => {
@@ -40,9 +47,10 @@ export function NeedsInputButton({ shell }: { shell: AppShell }) {
     if (row)
       void notice.open(
         { row, session: row.key.runtimeId, place: row.key.hostId ?? "This computer" },
-        () => shell.takeNotificationTarget(target),
+        () => shell.agentActivity.takeNotificationTarget(target),
       );
-    else if (shell.takeNotificationTarget(target)) shell.toast("This agent session has ended");
+    else if (shell.agentActivity.takeNotificationTarget(target))
+      shell.toast("This agent session has ended");
   }, [loaded, notice, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
@@ -56,7 +64,7 @@ export function NeedsInputButton({ shell }: { shell: AppShell }) {
         aria-haspopup="dialog"
         aria-expanded={open}
         className="inline-flex items-center gap-1 whitespace-nowrap hover:text-foreground"
-        onClick={() => shell.setNeedsInputOpen(!open)}
+        onClick={() => shell.agentActivity.setNeedsInputOpen(!open)}
       >
         <AsksInput
           aria-hidden
@@ -70,17 +78,17 @@ export function NeedsInputButton({ shell }: { shell: AppShell }) {
   );
 }
 
-function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLElement }) {
+function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLElement }) {
   const close = (refocus: boolean) => {
-    shell.setNeedsInputOpen(false);
+    shell.agentActivity.setNeedsInputOpen(false);
     if (refocus) opener.focus();
   };
   const showHosts = () => {
     // Mount the docked tree or its narrow sheet before the reveal scrolls to the row.
     flushSync(() => {
       close(false);
-      shell.closeStart(false);
-      shell.showTree();
+      shell.savedWorkspaces.closeStart(false);
+      shell.windowLayout.showTree();
     });
   };
   const { open, opening, dialog } = useOpenRow(
@@ -88,7 +96,7 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
     () => {
       const tab = shell.workspace.activeTab;
       showHosts();
-      if (tab) shell.revealTab(tab.id);
+      if (tab) shell.tabs.revealTab(tab.id);
       if (!shell.getState().navSheet) shell.focusShownPane();
     },
     () => close(false),
@@ -109,12 +117,10 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
     shell.workspace.subscribe,
     shell.workspace.getSnapshot,
   );
-  const running = (snapshot?.rows ?? []).filter(
-    (row) => !row.cancelling && (row.activity === "working" || row.activity === "starting"),
-  );
+  const running = (snapshot?.rows ?? []).filter((row) => !row.cancelling && isInProgress(row));
   const describe = (row: ListedAgent) => {
     const listed = labels.session(row);
-    const plain = shell.plainAgentPane(row.key);
+    const plain = shell.agentActivity.plainAgentPane(row.key);
     const session = listed?.name ?? (plain && names.get(plain.tab.id)) ?? row.key.runtimeId;
     const host = labels.host(row.key.hostId);
     const project = labels.project(row, listed);
@@ -261,7 +267,7 @@ function NeedsInputPopover({ shell, opener }: { shell: AppShell; opener: HTMLEle
             client={shell.files}
             onOpen={() => {
               close(false);
-              shell.openTransferQueue();
+              shell.hostActions.openTransferQueue();
             }}
           />
         )}
@@ -277,7 +283,7 @@ function MarkedTab({
   onShowHosts,
 }: {
   tab: Tab;
-  shell: AppShell;
+  shell: Workbench;
   title: string;
   onShowHosts: () => void;
 }) {
@@ -291,10 +297,10 @@ function MarkedTab({
         className="tm-flyout-row text-left"
         onClick={() => {
           onShowHosts();
-          shell.showTabFromPalette(tab.id);
+          shell.tabs.showTabFromPalette(tab.id);
         }}
       >
-        {title} · {TAB_ACTIVITY_LABEL[activity]} · {shell.placeLabel(tab)}
+        {title} · {TAB_ACTIVITY_LABEL[activity]} · {shell.tabs.placeLabel(tab)}
       </button>
     </li>
   );

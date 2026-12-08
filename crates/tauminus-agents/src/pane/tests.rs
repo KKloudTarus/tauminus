@@ -117,6 +117,38 @@ fn a_repeated_outcome_is_reported_once() {
 }
 
 #[test]
+fn a_codex_counter_tick_keeps_the_first_working_report() {
+    let rules = crate::rules::RuleBook::built_in()
+        .rules_for(&tauminus_domain::HostRef::Local, "codex")
+        .unwrap();
+    let mut pane = PaneScreen::new(size(80, 8), "codex", Arc::new(Sequence::new(1)));
+    feed(&mut pane, b"* Working (0s, esc to interrupt)");
+    let Some(PaneSignal::Evidence {
+        rule: Some(first), ..
+    }) = pane.evaluate(Instant::now(), AT, Some(&rules))
+    else {
+        panic!("missing initial working report")
+    };
+    assert_eq!(first.rule, "working");
+    assert_eq!(first.evidence, "* Working (0s, esc to interrupt)");
+    feed(&mut pane, b"\r* Working (1s, esc to interrupt)");
+    assert!(pane.evaluate(Instant::now(), AT, Some(&rules)).is_none());
+    feed(&mut pane, b"\r\x1b[K? for shortcuts");
+    assert_eq!(
+        evaluate(&mut pane, &rules),
+        Some(("shortcuts-hint".into(), ScreenReport::Idle))
+    );
+    feed(&mut pane, b"\r\x1b[K* Working (2s, esc to interrupt)");
+    let Some(PaneSignal::Evidence {
+        rule: Some(next), ..
+    }) = pane.evaluate(Instant::now(), AT, Some(&rules))
+    else {
+        panic!("missing new working report")
+    };
+    assert_eq!(next.evidence, "* Working (2s, esc to interrupt)");
+}
+
+#[test]
 fn a_screen_with_no_match_reports_nothing_and_forgets_the_last_outcome() {
     let mut pane = pane();
     let rules = rules();
@@ -469,6 +501,7 @@ fn the_rule_ref_names_the_set_and_whether_it_is_an_override() {
             agent: "demo".into(),
             version: 7,
             rule: "ready".into(),
+            evidence: ">".into(),
             overridden: true
         }
     );
@@ -495,9 +528,11 @@ fn a_root_question_from_the_panes_own_agent_reaches_the_list() {
     let mut pane = pane();
     let out = feed(
         &mut pane,
-        b"\x1b]7501;app=demo:state=blocked:msg=Q29udGludWU/\x07",
+        b"\x1b]7501;app=demo:state=blocked:kind=question:msg=Q29udGludWU/:tauminuskeys=y.WWVz,n.Tm8\x07",
     );
-    assert!(matches!(out.as_slice(), [PaneSignal::Question { text, .. }] if text == "Continue?"));
+    assert!(
+        matches!(out.as_slice(), [PaneSignal::Question { question, .. }] if question.text == "Continue?" && question.keys == [('y', "Yes".into()), ('n', "No".into())])
+    );
     let other = feed(
         &mut pane,
         b"\x1b]7501;app=other:state=blocked:msg=Q29udGludWU/\x07",

@@ -43,6 +43,23 @@ fn start() -> AgentState {
     AgentState::discovered(HostTime(0))
 }
 
+#[test]
+fn activity_predicates_cover_each_state_and_freshness() {
+    for (activity, cancellable, working, waiting) in [
+        (Activity::Starting, true, false, false),
+        (Activity::Working, true, true, false),
+        (Activity::NeedsInput, true, false, true),
+        (Activity::Idle, false, false, false),
+        (Activity::Unknown, false, false, false),
+    ] {
+        let state = AgentState::new(activity, HostTime(0));
+        assert_eq!(activity.is_working(), working, "{activity:?}");
+        assert_eq!(activity.needs_input(), waiting, "{activity:?}");
+        assert_eq!(state.can_cancel(), cancellable, "{activity:?}");
+        assert!(!state.mark_stale().can_cancel(), "{activity:?}");
+    }
+}
+
 /// The attack on the hook source: a line numbered near `u64::MAX` is dropped
 /// and never stored, so the next real line is still the next number. The
 /// bounds are the last number and 1024 more, and a launch's first line is 1024
@@ -1331,4 +1348,21 @@ fn a_late_turn_end_while_stale_is_a_new_result() {
     // Fresh, a repeat after the exit is a confirmation.
     let again = apply(late, hook(5, HookReport::TurnEnded(Outcome::Completed)));
     assert_eq!(again.result_serial(), late.result_serial());
+}
+
+#[test]
+fn explain_status_retains_the_confirmation_and_the_later_lower_report_separately() {
+    let first = hook(1, HookReport::Working);
+    let repeat = hook(2, HookReport::Working);
+    let waiting = screen(3, ScreenReport::NeedsInput(Some(InputKind::Permission)));
+    let state = run(start(), &[first, repeat, waiting]).mark_stale();
+    assert_eq!(state.activity(), Activity::Working);
+    assert_eq!(state.confirmed_evidence(), Some(repeat));
+    assert_eq!(state.outranked(), Some(waiting));
+    assert_eq!(state.changed_at(), first.stamp().at);
+    assert_eq!(state.confirmed_at(), repeat.stamp().at);
+    assert!(state.is_stale());
+    let refreshed = apply(state, hook(4, HookReport::Working));
+    assert!(refreshed.outranked().is_none());
+    assert!(!refreshed.is_stale());
 }

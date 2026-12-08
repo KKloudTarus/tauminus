@@ -53,6 +53,8 @@ export PATH="$tools:$PATH"
 if [ "$(uname)" = Darwin ]; then
   # The throwaway runner only: no App Nap for any app, as for a frontmost one.
   defaults write NSGlobalDomain NSAppSleepDisabled -bool YES
+  # Record the mode and power policy before timing the app. Some virtual displays omit the refresh rate.
+  { system_profiler SPDisplaysDataType; pmset -g; } > "$out/display-power.txt" 2>&1 || true
 fi
 export TAUMINUS_BENCH_OUT="$out/report.json"
 export TAUMINUS_LOG="${TAUMINUS_LOG:-debug,russh=info}"
@@ -107,4 +109,4 @@ if [ ! -s "$out/report.json" ]; then
   tail -50 "$out/app.log" >&2
   exit 1
 fi
-python3 "$(dirname "$0")/bench_summary.py" "$out"
+python3 "$(dirname "$0")/bench_summary.py" "$out" --require-animated-spinner

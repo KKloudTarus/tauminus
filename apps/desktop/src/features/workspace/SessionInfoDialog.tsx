@@ -10,7 +10,7 @@ import { Fragment, useCallback, useSyncExternalStore } from "react";
 import "./workspace-dialogs.css";
 
 import type { RuntimeBars } from "@/app/runtime-tabs.ts";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { RemoveSessionMapping } from "@/features/hosts/AssignSessionDialog.tsx";
@@ -28,13 +28,14 @@ import {
   buildSessionInfo,
 } from "./session-info.ts";
 import type { Tab } from "./workspace.ts";
+import { AgentSessionInfo } from "./AgentSessionInfo.tsx";
 
 const noop = () => {};
 const NO_INVENTORY: InventorySnapshot = new Map();
 const noSubscribe = () => noop;
 const noSnapshot = () => NO_INVENTORY;
 
-function paneSnapshotKey(workspace: AppShell["workspace"], ids: readonly PaneId[]): string {
+function paneSnapshotKey(workspace: Workbench["workspace"], ids: readonly PaneId[]): string {
   return ids
     .map((id) => {
       const terminal = workspace.terminal(id);
@@ -52,7 +53,7 @@ function paneSnapshotKey(workspace: AppShell["workspace"], ids: readonly PaneId[
 }
 
 function readPanes(
-  workspace: AppShell["workspace"],
+  workspace: Workbench["workspace"],
   ids: readonly PaneId[],
   snapshotKey: string,
 ): SessionPaneInput[] {
@@ -69,7 +70,7 @@ function readPanes(
 }
 
 function readRuntime(
-  runtimeTabs: AppShell["runtimeTabs"],
+  runtimeTabs: Workbench["runtimeTabs"],
   ids: readonly PaneId[],
   snapshotKey: string,
   bars: RuntimeBars,
@@ -83,8 +84,8 @@ function readRuntime(
   return undefined;
 }
 
-export interface SessionInfoDialogProps {
-  shell: AppShell;
+interface SessionInfoDialogProps {
+  shell: Workbench;
   tab: Tab;
   /** Optional runtime snapshot override for standalone testing. */
   runtime?: RuntimeSessionState | undefined;
@@ -120,7 +121,7 @@ export function SessionInfoDialog({ shell, tab, runtime, onClose }: SessionInfoD
   const paneKey = useSyncExternalStore(subscribePanes, () => paneSnapshotKey(shell.workspace, ids));
   const panes = readPanes(shell.workspace, ids, paneKey);
 
-  const place = shell.tabPlace(tab);
+  const place = shell.tabs.tabPlace(tab);
   const hostLabel =
     place.host === null
       ? "This computer"
@@ -146,7 +147,7 @@ export function SessionInfoDialog({ shell, tab, runtime, onClose }: SessionInfoD
     inventory: place.host === null ? undefined : inventorySnapshot.get(place.host)?.view,
   });
 
-  const handleClose = onClose ?? (() => shell.showSessionInfo(undefined));
+  const handleClose = onClose ?? (() => shell.tabs.showSessionInfo(undefined));
 
   return (
     <Dialog
@@ -211,6 +212,8 @@ export function SessionInfoDialog({ shell, tab, runtime, onClose }: SessionInfoD
           </>
         )}
       </dl>
+
+      <AgentSessionInfo shell={shell} tab={tab} />
 
       {info.isPersistent && (
         <>
@@ -300,7 +303,7 @@ function TabMapping({
   tabId,
   inventory,
 }: {
-  shell: AppShell;
+  shell: Workbench;
   tabId: string;
   inventory: InventoryStore;
 }) {

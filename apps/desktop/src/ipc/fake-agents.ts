@@ -9,6 +9,8 @@
 // once, and the list streams every row first, then one change per update.
 
 import {
+  type AgentAttentionView,
+  type AgentInputGateView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
@@ -32,12 +34,12 @@ export const HOOKS_TRACKED = "Hook events report status on this host";
 
 const INSTANCE = "tmux:4242:1700000000";
 
-type FixtureAgentRow = AgentRowView & {
-  answers?: { revision: string; session: string; keys: SeedAgentQuestion["keys"] } | null;
-};
-
 function failure(code: ErrorCode, message: string): SessionCommandError {
   return new SessionCommandError({ code, message });
+}
+
+function skipUserSend(reason: string): AgentInputGateView {
+  return { kind: "skipped", reason, confirmation: null, busy: false };
 }
 
 export class FakeAgents implements AgentsClient {
@@ -51,7 +53,8 @@ export class FakeAgents implements AgentsClient {
   constructor(createSession?: typeof createFakeAgentSession) {
     this.#createSession = createSession;
   }
-  readonly #rows = new Map<string, FixtureAgentRow>();
+  readonly #rows = new Map<string, AgentRowView>();
+  readonly #sessions = new Map<number, AgentKeyView>();
   readonly #listeners = new Set<(event: AgentListEventView) => void>();
   /** Hosts whose hooks report; `null` is this computer. */
   readonly #hooks = new Set<string | null>();
@@ -70,8 +73,35 @@ export class FakeAgents implements AgentsClient {
     return { kind: "allowed" } as const;
   }
 
+  /** Associates a fake terminal session id with its agent record for user-send checks. */
+  bindSession(session: number, key: AgentKeyView): void {
+    this.#sessions.set(session, key);
+  }
+
+  unbindSession(session: number): void {
+    this.#sessions.delete(session);
+  }
+
+  gateUserSend = (session: number): AgentInputGateView => {
+    const key = this.#sessions.get(session);
+    if (!key) return skipUserSend("the agent's status is unknown");
+    const row = this.#rows.get(agentKeyId(key));
+    if (!row) return skipUserSend("the terminal session is no longer open");
+
+    // The broker reservation takes priority, then agent_gate::check_user_send applies.
+    if (row.guardHeld || row.activity === "needsInput") {
+      return skipUserSend("the agent is waiting for your input");
+    }
+    if (row.stale) return skipUserSend("the agent's status may be out of date");
+    if (row.activity === "starting") return skipUserSend("the agent has not confirmed it is ready");
+    if (row.activity === "unknown") return skipUserSend("the agent's status is unknown");
+    if (row.source === "hook" || row.source === "osc7501") return { kind: "allowed" };
+    return skipUserSend("the agent's status is read from its screen only");
+  };
+
   reset(): void {
     this.#rows.clear();
+    this.#sessions.clear();
     this.#listeners.clear();
     this.#hooks.clear();
     this.#next = 0;
@@ -127,9 +157,10 @@ export class FakeAgents implements AgentsClient {
     return Promise.resolve(this.#add(request, row.conversation));
   }
 
-  seen(key: AgentKeyView): Promise<void> {
+  seen(key: AgentKeyView, device: "desktop" | "phone" = "desktop", serial?: string): Promise<void> {
     this.seenCalls.push(key);
-    this.#change(key, { unseen: false });
+    if (serial === undefined || this.#row(key).resultSerial === serial)
+      this.#change(key, device === "phone" ? { phoneUnseen: false } : { unseen: false });
     return Promise.resolve();
   }
 
@@ -157,22 +188,28 @@ export class FakeAgents implements AgentsClient {
   }
 
   /** Evidence arrived for `key`: the fields it changed. */
-  report(key: AgentKeyView, patch: Partial<FixtureAgentRow>): void {
+  report(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const old = this.#row(key);
     const ended =
       patch.result != null &&
       (patch.result !== old.result ||
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
-    this.#change(key, {
-      resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
-      stale: false,
-      changedMs: this.now,
-      confirmedMs: this.now,
-      cancelReport:
-        this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
-      ...patch,
-    });
+    const unseen = patch.result === "completed" || patch.result === "failed";
+    this.#change(
+      key,
+      {
+        ...(ended || patch.result === null ? { unseen, phoneUnseen: unseen } : {}),
+        resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
+        stale: false,
+        changedMs: this.now,
+        confirmedMs: this.now,
+        cancelReport:
+          this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
+        ...patch,
+      },
+      attention,
+    );
   }
 
   /** The link to `hostId` was lost: its rows are stale, and none goes. */
@@ -209,7 +246,7 @@ export class FakeAgents implements AgentsClient {
     this.#emit({ kind: "removed", key });
   }
 
-  rows(): FixtureAgentRow[] {
+  rows(): AgentRowView[] {
     return [...this.#rows.values()];
   }
 
@@ -293,10 +330,10 @@ export class FakeAgents implements AgentsClient {
     return row;
   }
 
-  #change(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  #change(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const row = { ...this.#row(key), ...patch, key: this.#row(key).key };
     this.#rows.set(agentKeyId(key), row);
-    this.#emit({ kind: "row", row });
+    this.#emit({ kind: "row", row, ...(attention && { attention }) });
   }
 
   #emit(event: AgentListEventView): void {

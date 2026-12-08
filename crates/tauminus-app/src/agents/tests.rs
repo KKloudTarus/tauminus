@@ -100,7 +100,10 @@ impl AgentRuntime for FakeRuntime {
     ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         self.located.lock().unwrap().push(key.clone());
         self.located_for.lock().unwrap().push(launch.cloned());
-        Box::pin(async { Ok(Some(launch_pane(77))) })
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            Ok(Some(launch_pane(77)))
+        })
     }
 
     fn reconcile_one<'a>(
@@ -223,12 +226,16 @@ struct World {
 }
 
 fn world() -> World {
+    world_with_clock(|| HostTime(7))
+}
+
+fn world_with_clock(clock: impl Fn() -> HostTime + Send + Sync + 'static) -> World {
     let runtime = Arc::new(FakeRuntime::default());
     let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
     let agents = Arc::new(AgentSessions::new(
         Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
         Arc::clone(&sessions),
-        || HostTime(7),
+        clock,
     ));
     World {
         agents,
@@ -682,6 +689,48 @@ async fn eventually(until: impl Fn() -> bool) {
 
 const EVERY: Duration = Duration::from_millis(5);
 
+#[tokio::test(start_paused = true)]
+async fn ten_quiet_minutes_of_running_process_checks_preserve_the_working_row() {
+    let started = Instant::now();
+    let world = world_with_clock(move || {
+        HostTime(7 + u64::try_from(started.elapsed().as_millis()).unwrap())
+    });
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    let before = row(&world.agents, &key).state;
+    assert_eq!(
+        (before.activity(), before.result()),
+        (Activity::Working, None)
+    );
+
+    let check = Arc::new(FakeCheck::default());
+    let minute = Duration::from_secs(60);
+    let follower = world
+        .agents
+        .follow_processes(web, Arc::clone(&check) as _, minute);
+    tokio::task::yield_now().await;
+    for _ in 0..10 {
+        tokio::time::advance(minute).await;
+        tokio::task::yield_now().await;
+    }
+    let asks = check.asks.lock().unwrap();
+    assert_eq!(asks.len(), 11, "one initial check and ten minute ticks");
+    assert!(
+        asks.iter()
+            .all(|targets| targets.len() == 1 && targets[0].key == key)
+    );
+    let shown = row(&world.agents, &key);
+    assert!(shown.tracking.process);
+    assert_eq!(
+        (shown.state.activity(), shown.state.result()),
+        (Activity::Working, None)
+    );
+    assert_eq!(shown.state.changed_at(), before.changed_at());
+    follower.abort();
+}
+
 /// A detached agent's process that ends reaches its row from the check itself:
 /// the poller asks the host for the pane the record holds, with its pid, and a
 /// found end is evidence. The host kept no status, so none is made up, and a
@@ -1098,6 +1147,276 @@ fn gate_stream_of(
         .sessions
         .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta);
     (id, keep, drain)
+}
+
+#[tokio::test]
+async fn project_notes_reach_a_fake_agent_in_one_paste_without_enter() {
+    use crate::diff_notes::{DiffNotes, SaveDiffNote};
+    use crate::ports::TerminalInput;
+    use crate::state::{DiffNoteSideRecord, MemoryStateStore};
+
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let notes = DiffNotes::new(Arc::new(MemoryStateStore::new()));
+    let draft = |path: &str, line, body: &str| SaveDiffNote {
+        id: None,
+        project_id: "project".into(),
+        path: path.into(),
+        side: DiffNoteSideRecord::New,
+        start_line: line,
+        end_line: line,
+        quoted: "quoted\x1b[201~\r\nsecond\u{009b}line".into(),
+        body: body.into(),
+    };
+    let first = notes
+        .save(draft("src/z.rs", 9, "Review this\r\n"))
+        .await
+        .unwrap();
+    let first_text = "src/z.rs:L9\n> quoted[201~\n> secondline\nReview this";
+    let second_text = "src/a.rs:L10\n> quoted[201~\n> secondline\nSecond";
+    let third_text = "src/a.rs:L2\n> quoted[201~\n> secondline\nThird";
+    for phase in 0..3 {
+        let expected = match phase {
+            0 => first_text.to_owned(),
+            1 => {
+                let second = notes.save(draft("src/a.rs", 10, "Second")).await.unwrap();
+                let third = notes.save(draft("src/a.rs", 2, "Third")).await.unwrap();
+                assert_ne!(first.id, second.id);
+                assert_ne!(second.id, third.id);
+                format!("{third_text}\n\n{second_text}\n\n{first_text}")
+            }
+            _ => {
+                assert!(
+                    notes
+                        .delete("project".into(), first.id.clone())
+                        .await
+                        .unwrap()
+                );
+                format!("{third_text}\n\n{second_text}")
+            }
+        };
+        let text = notes
+            .prepare_send("project")
+            .await
+            .unwrap()
+            .unwrap()
+            .payload;
+        let writing =
+            world
+                .agents
+                .write_user_send(id, format!("\x1b[200~{text}\x1b[201~"), Vec::new());
+        tokio::pin!(writing);
+        let message = tokio::select! {
+            biased;
+            result = &mut writing => panic!("returned before handoff: {result:?}"),
+            message = receiver.recv() => message.unwrap(),
+        };
+        let (message, delivery) = message.split_delivery();
+        let delivery = delivery.unwrap();
+        delivery.expect_writes(2);
+        assert_eq!(
+            delivery.poll_start(|| std::task::Poll::Ready(()), |()| true),
+            std::task::Poll::Ready(Some(()))
+        );
+        delivery.finished();
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(writing.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        delivery.finished();
+        assert_eq!(
+            message,
+            TerminalInput::Text(format!("\x1b[200~{expected}\x1b[201~"))
+        );
+        writing.await.unwrap().unwrap();
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn user_send_keeps_diff_notes_when_the_tail_fails() {
+    use crate::diff_notes::{DiffNotes, SaveDiffNote};
+    use crate::state::{DiffNoteSideRecord, MemoryStateStore};
+    use std::task::Poll;
+
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let notes = DiffNotes::new(Arc::new(MemoryStateStore::new()));
+    let saved = notes
+        .save(SaveDiffNote {
+            id: None,
+            project_id: "project".into(),
+            path: "src/lib.rs".into(),
+            side: DiffNoteSideRecord::New,
+            start_line: 1,
+            end_line: 1,
+            quoted: String::new(),
+            body: "Review this".into(),
+        })
+        .await
+        .unwrap();
+    let prepared = notes.prepare_send("project").await.unwrap().unwrap();
+    let send = async {
+        let result = world
+            .agents
+            .write_user_send(id, prepared.payload, Vec::new())
+            .await
+            .unwrap();
+        if result.is_ok() {
+            notes.consume_sent("project", prepared.notes).await.unwrap();
+        }
+        result
+    };
+    tokio::pin!(send);
+    let message = tokio::select! {
+        biased;
+        result = &mut send => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    let (_, delivery) = message.split_delivery();
+    let delivery = delivery.unwrap();
+    assert_eq!(
+        delivery.poll_start(|| Poll::Ready(1), |count| *count > 0),
+        Poll::Ready(Some(1))
+    );
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+
+    delivery.failed_tail();
+    let refused = send.await.unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::PartialWrite);
+    assert_eq!(notes.list("project".into()).await.unwrap(), [saved]);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn user_send_refuses_unknown_and_waiting_with_no_ticket_or_queued_bytes() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    for reason in [Refusal::Unknown, Refusal::NeedsInput] {
+        if reason == Refusal::NeedsInput {
+            idle_agent(&world, &web, id.get()).await;
+            world.agents.journal(
+                &web,
+                hook(1, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
+            );
+        }
+        let gated = world.agents.gate_user_send(id).unwrap_err();
+        let write = world
+            .agents
+            .write_user_send(id, "note".into(), Vec::new())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(gated.skip.refusal, reason);
+        assert_eq!(write, gated);
+        assert!(write.confirmation.is_none());
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_user_send_refuses_a_prompt_that_arrives_before_the_writer() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    let writing = world.agents.write_user_send(id, "note".into(), Vec::new());
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    world.agents.journal(
+        &web,
+        hook(1, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("a user send reached the prompt"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    let refused = writing.await.unwrap().unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+    assert!(refused.confirmation.is_none());
+}
+
+#[tokio::test]
+async fn guard_permission_blocks_agent_sends_without_offering_confirmation() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, _receiver) = gate_stream_with_input(&world, true);
+    let key = idle_agent(&world, &web, id.get()).await;
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+
+    world
+        .agents
+        .set_guard_permissions([(host("other"), token(1))].into_iter().collect());
+    assert_eq!(world.agents.gate_user_send(id), Ok(()));
+
+    world
+        .agents
+        .set_guard_permissions([(web, token(1))].into_iter().collect());
+    assert!(row(&world.agents, &key).guard_held);
+    for refused in [
+        world.agents.gate_user_send(id).unwrap_err(),
+        world.agents.gate_input(id, None).unwrap_err(),
+    ] {
+        assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+        assert_eq!(refused.skip.key.as_ref(), Some(&key));
+        assert!(refused.confirmation.is_none());
+    }
+
+    world.agents.set_guard_permissions(HashSet::new());
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    assert_eq!(world.agents.gate_user_send(id), Ok(()));
+}
+
+#[tokio::test]
+async fn guard_permission_blocks_confirmed_input_at_transport_handoff() {
+    let world = world();
+    let web = host("web");
+    let (id, _stream, mut receiver) = gate_stream_with_input(&world, true);
+    idle_agent(&world, &web, id.get()).await;
+    world.agents.journal(
+        &web,
+        hook(1, 2, HookReport::NeedsInput(Some(InputKind::Question))),
+    );
+    let offer = offered(&world, id);
+    let writing = world
+        .agents
+        .write_input(id, "answer".into(), Some(&offer), Vec::new());
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    world
+        .agents
+        .set_guard_permissions([(web, token(1))].into_iter().collect());
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("input reached a held permission"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    let refused = writing.await.unwrap().unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::Changed);
+    assert!(refused.confirmation.is_none());
 }
 
 #[tokio::test]
@@ -1842,7 +2161,7 @@ fn refusal_with(world: &World, id: SessionId, offer: &InputConfirmation) -> Refu
         .refusal
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     let world = world();
     let web = host("web");
@@ -1977,13 +2296,115 @@ async fn cancel_publishes_the_first_new_confirmation_even_if_the_status_repeats(
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
     assert_eq!(row(&world.agents, &key).cancel_report, 0);
     world.agents.journal(&web, hook(1, 3, HookReport::Working));
-    let Some(ListEvent::Change(AgentChange::Row(confirmed))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(confirmed, _))) = list.next().await else {
         panic!("expected a fresh report after Cancel");
     };
     assert_eq!(confirmed.cancel_report, 1);
     assert_eq!(confirmed.state.activity(), Activity::Working);
     world.agents.journal(&web, hook(1, 4, HookReport::Working));
     assert_eq!(row(&world.agents, &key).cancel_report, 1);
+}
+
+#[tokio::test]
+async fn attention_edges_travel_with_the_published_row_and_never_replay_on_subscribe() {
+    use tauminus_domain::agent_status::Outcome;
+
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 1).await;
+    let mut stream = world.agents.subscribe();
+    assert!(matches!(stream.next().await, Some(ListEvent::Rows(_))));
+
+    async fn next_edge(stream: &mut AgentList) -> Option<Notice> {
+        let Some(ListEvent::Change(AgentChange::Row(_, edge))) = stream.next().await else {
+            panic!("expected a live row");
+        };
+        edge
+    }
+
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    assert_eq!(next_edge(&mut stream).await, None);
+    world
+        .agents
+        .journal(&web, hook(1, 3, HookReport::TurnEnded(Outcome::Failed)));
+    assert_eq!(next_edge(&mut stream).await, Some(Notice::Failed));
+    let mut late = world.agents.subscribe();
+    let Some(ListEvent::Rows(rows)) = late.next().await else {
+        panic!("expected baseline")
+    };
+    assert!(rows[0].unseen);
+
+    let mut failed = rows[0].clone();
+    let observation = AttentionObservation::from(&failed);
+    for (desktop, phone, expected) in [
+        (false, false, None),
+        (true, false, Some(Notice::Failed)),
+        (false, true, Some(Notice::Failed)),
+    ] {
+        failed.unseen = desktop;
+        failed.phone_unseen = phone;
+        assert_eq!(observation.edge(None, &failed), expected);
+    }
+
+    // A seen update and a working row can still carry the last failed result.
+    world.agents.seen(&key).unwrap();
+    assert_eq!(next_edge(&mut stream).await, None);
+    world.agents.journal(&web, hook(1, 4, HookReport::Working));
+    assert_eq!(next_edge(&mut stream).await, None);
+    world
+        .agents
+        .process(
+            &key,
+            Stamp {
+                seq: 1,
+                at: HostTime(5),
+            },
+            ProcessReport::Exited(ExitCause::Signal { signal: 15 }),
+        )
+        .unwrap();
+    assert_eq!(next_edge(&mut stream).await, Some(Notice::Interrupted));
+}
+
+#[tokio::test]
+async fn a_question_changed_at_the_same_host_time_has_a_new_attention_edge() {
+    use tauminus_domain::osc_status::StatusState;
+
+    let world = world();
+    let key = world.agents.start(request(&host("web"))).await.unwrap();
+    attach(&world.agents, &key, 1);
+    let mut list = world.agents.subscribe();
+    assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
+    for (seq, text, keys) in [
+        (1, "First?", vec![]),
+        (2, "Second?", vec![]),
+        (3, "Second?", vec![('y', "Yes".into())]),
+    ] {
+        let question = tauminus_domain::osc_status::AgentQuestion {
+            text: text.into(),
+            keys,
+        };
+        world
+            .agents
+            .pane(
+                SessionId::new(1),
+                &PaneSignal::Question {
+                    evidence: Evidence::Osc7501(
+                        Stamp {
+                            seq,
+                            at: HostTime(100),
+                        },
+                        StatusState::Blocked(Some(InputKind::Question)),
+                    ),
+                    question: question.clone(),
+                },
+            )
+            .unwrap();
+        let Some(ListEvent::Change(AgentChange::Row(row, edge))) = list.next().await else {
+            panic!("expected question change");
+        };
+        assert_eq!(row.question, Some((HostTime(100), question)));
+        assert_eq!(edge, Some(Notice::NeedsInput));
+    }
 }
 
 /// A hook line that shows nothing new publishes nothing: a program that holds
@@ -2000,7 +2421,7 @@ async fn evidence_that_changes_nothing_the_list_shows_is_not_published() {
         panic!("rows first");
     };
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
-    let Some(ListEvent::Change(AgentChange::Row(row))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(row, _))) = list.next().await else {
         panic!("a change");
     };
     assert_eq!(row.state.activity(), Activity::Working);
@@ -2032,13 +2453,13 @@ async fn evidence_that_changes_nothing_the_list_shows_is_not_published() {
         },
     );
     // The first gap marks the row stale, which is a change; the second is not.
-    let Some(ListEvent::Change(AgentChange::Row(stale))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(stale, _))) = list.next().await else {
         panic!("the gap");
     };
     assert!(stale.state.is_stale());
     // A change that follows is the next event: nothing was queued before it.
     world.agents.journal(&web, hook(1, 41, HookReport::Idle));
-    let Some(ListEvent::Change(AgentChange::Row(idle))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(idle, _))) = list.next().await else {
         panic!("idle");
     };
     assert_eq!(idle.key, first);
@@ -2058,7 +2479,7 @@ async fn the_list_streams_every_row_then_one_change_per_update() {
     assert_eq!(rows.len(), 1);
 
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
-    let Some(ListEvent::Change(AgentChange::Row(row))) = list.next().await else {
+    let Some(ListEvent::Change(AgentChange::Row(row, _))) = list.next().await else {
         panic!("a change");
     };
     assert_eq!(row.key, first);
@@ -2096,6 +2517,22 @@ async fn a_finished_turn_is_unseen_until_this_device_shows_it() {
             HookReport::TurnEnded(tauminus_domain::agent_status::Outcome::Completed),
         ),
     );
+    assert!(row(&world.agents, &key).unseen);
+    let serial = row(&world.agents, &key).state.result_serial();
+    assert!(
+        !world
+            .agents
+            .seen_on(&key, crate::state::DeviceClass::Phone, Some(serial - 1))
+            .unwrap()
+    );
+    assert!(row(&world.agents, &key).phone_unseen);
+    assert!(
+        world
+            .agents
+            .seen_on(&key, crate::state::DeviceClass::Phone, Some(serial))
+            .unwrap()
+    );
+    assert!(!row(&world.agents, &key).phone_unseen);
     assert!(row(&world.agents, &key).unseen);
     world.agents.seen(&key).unwrap();
     assert!(!row(&world.agents, &key).unseen);
@@ -2465,34 +2902,143 @@ async fn an_agent_whose_reference_is_not_known_at_launch_cannot_resume_until_one
 async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     let key = world.agents.start(request(&web)).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
     assert!(matches!(
         world.agents.cancel(&key_on(&web, 42)).await,
         Err(AgentError::NotFound)
     ));
-    // A session found without a launch of ours has no known agent.
+    // Even with a known CLI, a discovered session has no activity evidence yet.
     let found = key_on(&web, 50);
     world
         .agents
-        .discovered(found.clone(), None, None, None)
+        .discovered(
+            found.clone(),
+            Some(token(50)),
+            Some(AgentCli::ClaudeCode),
+            None,
+        )
         .unwrap();
-    world.agents.cancel(&found).await.unwrap();
+    assert!(matches!(
+        world.agents.cancel(&found).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
     assert!(world.runtime.located.lock().unwrap().is_empty());
-    assert_eq!(
-        *world.runtime.launches.lock().unwrap(),
-        [Some(token(1)), None],
-        "the launch key goes with each cancel"
-    );
+    assert_eq!(*world.runtime.launches.lock().unwrap(), [Some(token(1))]);
     assert_eq!(
         *world.runtime.cancels.lock().unwrap(),
-        [
-            (key, Some(AgentCli::ClaudeCode), Some(launch_pane(10))),
-            // A session found without a launch has no launch key, so no pane
-            // can be proven the agent's: none is asked for and none is sent to.
-            (found, None, None)
-        ]
+        [(key, Some(AgentCli::ClaudeCode), Some(launch_pane(10)))]
     );
+}
+
+#[tokio::test]
+async fn runtime_cancel_requires_a_current_active_task() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(
+        row(&world.agents, &key).state.activity(),
+        Activity::Starting
+    );
+    world.agents.cancel(&key).await.unwrap();
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    world.agents.cancel(&key).await.unwrap();
+    world
+        .agents
+        .journal(&web, hook(1, 2, HookReport::NeedsInput(None)));
+    world.agents.cancel(&key).await.unwrap();
+    world.agents.journal(&web, hook(1, 3, HookReport::Idle));
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    world.agents.journal(&web, hook(1, 4, HookReport::Working));
+    world.agents.link_lost(&web);
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert_eq!(world.runtime.cancels.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn runtime_cancel_uses_held_permission_after_a_hook_gap() {
+    let world = world();
+    let web = host("web");
+    let follower = world.agents.install_follower(&web);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    world.agents.journal_ended(&web, follower);
+
+    let waiting = row(&world.agents, &key);
+    assert!(waiting.guard_held);
+    assert!(!waiting.state.is_stale());
+    assert_eq!(waiting.state.input_kind(), Some(InputKind::Permission));
+    world.agents.cancel(&key).await.unwrap();
+
+    world.agents.set_guard_permissions(HashSet::new());
+    assert!(row(&world.agents, &key).state.is_stale());
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert_eq!(
+        *world.runtime.cancels.lock().unwrap(),
+        [(key, Some(AgentCli::ClaudeCode), Some(launch_pane(10)))]
+    );
+}
+
+#[tokio::test]
+async fn runtime_cancel_uses_held_permission_after_an_idle_report() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    world.agents.journal(&web, hook(1, 1, HookReport::Idle));
+
+    let waiting = row(&world.agents, &key);
+    assert!(waiting.guard_held);
+    assert_eq!(waiting.state.input_kind(), Some(InputKind::Permission));
+    world.agents.cancel(&key).await.unwrap();
+
+    world.agents.set_guard_permissions(HashSet::new());
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Idle);
+    assert!(matches!(
+        world.agents.cancel(&key).await,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert_eq!(
+        *world.runtime.cancels.lock().unwrap(),
+        [(key, Some(AgentCli::ClaudeCode), Some(launch_pane(10)))]
+    );
+}
+
+#[tokio::test]
+async fn runtime_cancel_rechecks_after_looking_up_the_pane() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    world.runtime.no_pane.store(true, Ordering::Relaxed);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let (sent, ()) = tokio::join!(biased; world.agents.cancel(&key), async {
+        assert_eq!(world.runtime.located.lock().unwrap().as_slice(), std::slice::from_ref(&key));
+        world.agents.journal(&web, hook(1, 1, HookReport::Idle));
+    });
+    assert!(matches!(
+        sent,
+        Err(AgentError::Runtime(AgentRuntimeError::Unavailable(_)))
+    ));
+    assert!(world.runtime.cancels.lock().unwrap().is_empty());
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    assert_eq!(row(&world.agents, &key).cancel_report, 0);
 }
 
 #[tokio::test]
@@ -2609,6 +3155,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
 async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     world.runtime.no_pane.store(true, Ordering::Relaxed);
     let key = world.agents.start(request(&web)).await.unwrap();
     assert_eq!(world.runtime.located.lock().unwrap().len(), 0);
@@ -2640,6 +3187,7 @@ async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
 async fn a_cancel_of_a_known_pane_asks_the_host_nothing() {
     let world = world();
     let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
     let key = world.agents.start(request(&web)).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
     assert_eq!(*world.runtime.located.lock().unwrap(), []);
@@ -2875,6 +3423,184 @@ mod streams {
             Some(TurnResult::Cancelled)
         );
         assert_eq!(row(&world.agents, &key).cancel_report, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_answer_rechecks_the_question_at_the_receiving_writer_and_spends_it_once() {
+        use tauminus_domain::osc_status::{AgentQuestion, StatusState};
+        let world = world();
+        let host = HostRef::Local;
+        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token.clone(), None)
+            .unwrap();
+        let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
+        world.agents.attach(slot, session).unwrap();
+        let ask = |seq, label: &str| {
+            world
+                .agents
+                .pane(
+                    session,
+                    &PaneSignal::Question {
+                        evidence: Evidence::Osc7501(
+                            Stamp {
+                                seq,
+                                at: HostTime(seq),
+                            },
+                            StatusState::Blocked(Some(InputKind::Question)),
+                        ),
+                        question: AgentQuestion {
+                            text: "Choose".into(),
+                            keys: vec![('y', label.to_owned())],
+                        },
+                    },
+                )
+                .unwrap();
+            row(&world.agents, &key).state.prompt_revision()
+        };
+        let first = ask(1, "First");
+        let initial = row(&world.agents, &key).state;
+        let stamp = Stamp {
+            seq: 2,
+            at: HostTime(2),
+        };
+        let permission = initial.apply(Evidence::Osc7501(
+            stamp,
+            StatusState::Blocked(Some(InputKind::Permission)),
+        ));
+        let hooked = initial.apply(Evidence::Hook(
+            Stamp {
+                seq: 1,
+                at: HostTime(2),
+            },
+            HookReport::NeedsInput(Some(InputKind::Question)),
+        ));
+        assert_eq!(permission.input_kind(), Some(InputKind::Permission));
+        assert_eq!(hooked.source(), Some(Source::Hook));
+        // Keep the cached offered key in place to exercise each independent writer check.
+        for (reason, state, revision, observed) in [
+            ("cached revision", initial, first, first + 1),
+            ("live revision", initial.question_changed(), first, first),
+            (
+                "stale",
+                initial.mark_stale(),
+                initial.mark_stale().prompt_revision(),
+                initial.mark_stale().prompt_revision(),
+            ),
+            (
+                "input kind",
+                permission,
+                permission.prompt_revision(),
+                permission.prompt_revision(),
+            ),
+            (
+                "source",
+                hooked,
+                hooked.prompt_revision(),
+                hooked.prompt_revision(),
+            ),
+        ] {
+            {
+                let mut book = world.agents.book();
+                let record = book.records.get_mut(&key).unwrap();
+                record.state = state;
+                record.question.as_mut().unwrap().0 = observed;
+            }
+            let (answer, bytes) = tokio::join!(
+                world
+                    .agents
+                    .answer_question(key.clone(), session, revision, 'y'),
+                async { receiver.recv().await.unwrap().at_writer() },
+            );
+            assert!(answer.is_err() && bytes.is_none(), "{reason}");
+        }
+        {
+            let mut book = world.agents.book();
+            let record = book.records.get_mut(&key).unwrap();
+            record.state = initial;
+            record.question.as_mut().unwrap().0 = first;
+        }
+        let (other, _other_stream, mut other_writer) = gate_stream_with_input(&world, true);
+        let (wrong_stream, bytes) = tokio::join!(
+            world.agents.answer_question(key.clone(), other, first, 'y'),
+            async { other_writer.recv().await.unwrap().at_writer() },
+        );
+        assert!(wrong_stream.is_err() && bytes.is_none());
+        assert!(receiver.try_recv().is_err());
+        let (late, bytes) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, first, 'y'),
+            async {
+                let pending = receiver.recv().await.unwrap();
+                tokio::time::advance(HANDOFF + Duration::from_millis(1)).await;
+                pending.at_writer()
+            },
+        );
+        assert!(late.is_err() && bytes.is_none());
+        {
+            let mut expect_refused = async |hotkey| {
+                let (answer, input) = tokio::join!(
+                    world
+                        .agents
+                        .answer_question(key.clone(), session, first, hotkey),
+                    async { receiver.recv().await.unwrap().at_writer() },
+                );
+                assert!(answer.is_err());
+                assert!(input.is_none());
+            };
+            expect_refused('z').await;
+            world
+                .agents
+                .set_guard_permissions([(host.clone(), token.clone())].into_iter().collect());
+            expect_refused('y').await;
+            world.agents.set_guard_permissions(HashSet::new());
+        }
+        let (old, next) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, first, 'y'),
+            async {
+                let pending = receiver.recv().await.unwrap();
+                let next = ask(2, "Second");
+                assert!(pending.at_writer().is_none());
+                next
+            }
+        );
+        assert!(old.is_err());
+        let (sent, data) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, next, 'y'),
+            async { receiver.recv().await.unwrap().at_writer().unwrap().0 }
+        );
+        sent.unwrap();
+        assert_eq!(data, crate::ports::TerminalInput::Text("y".into()));
+        let (duplicate, ()) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, next, 'y'),
+            async {
+                assert!(receiver.recv().await.unwrap().at_writer().is_none());
+            }
+        );
+        assert!(duplicate.is_err());
+        let mut hooked = hook(1, 3, HookReport::NeedsInput(Some(InputKind::Question)));
+        if let JournalItem::Evidence { agent, .. } = &mut hooked {
+            *agent = token;
+        }
+        world.agents.journal(&host, hooked);
+        let state = row(&world.agents, &key).state;
+        assert_eq!(state.source(), Some(Source::Hook));
+        let (answer, input) = tokio::join!(
+            world
+                .agents
+                .answer_question(key, session, state.prompt_revision(), 'y'),
+            async { receiver.recv().await.unwrap().at_writer() },
+        );
+        assert!(answer.is_err());
+        assert!(input.is_none());
     }
 
     #[tokio::test]
@@ -4769,7 +5495,7 @@ mod follower_identity {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_first_write_that_fails_or_takes_nothing_is_reported_as_failed() {
     for first in [Err(()), Ok(0_usize)] {
         let world = world();
@@ -4796,7 +5522,7 @@ async fn a_first_write_that_fails_or_takes_nothing_is_reported_as_failed() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports_sent() {
     for fails in [true, false] {
         let world = world();
@@ -4822,6 +5548,188 @@ async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports
 }
 
 #[tokio::test]
+async fn session_info_keeps_the_rule_on_the_report_that_matched() {
+    use crate::ports::RuleRef;
+    use tauminus_domain::agent_status::ScreenReport;
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 42).await;
+    world.agents.journal(&web, hook(1, 100, HookReport::Idle));
+    let signal = PaneSignal::Evidence {
+        evidence: Evidence::Screen(
+            Stamp {
+                seq: 5,
+                at: HostTime(10),
+            },
+            ScreenReport::Working,
+        ),
+        rule: Some(RuleRef {
+            agent: "demo".into(),
+            version: 7,
+            rule: "busy".into(),
+            evidence: "reading file".into(),
+            overridden: false,
+        }),
+    };
+    world.agents.pane(SessionId::new(42), &signal).unwrap();
+    let observed = row(&world.agents, &key);
+    assert_eq!(observed.state.source(), Some(Source::Hook));
+    let conflict = observed.state.disagreement().unwrap();
+    assert!(conflict.stamp().at < observed.state.confirmed_at());
+    assert!(observed.confirmed_rule.is_none());
+    assert_eq!(observed.outranked_rule.unwrap().rule, "busy");
+    world.agents.journal(&web, hook(1, 101, HookReport::Idle));
+    let confirmed = row(&world.agents, &key);
+    assert!(confirmed.outranked_rule.is_none());
+    assert!(confirmed.state.outranked().is_none());
+    assert!(confirmed.state.disagreement().is_none());
+}
+
+#[tokio::test]
+async fn session_info_receives_the_last_repeat_even_when_the_journal_stops() {
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 42).await;
+    let mut list = world.agents.subscribe();
+    assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
+    world
+        .agents
+        .journal(&web, hook(1, 100, HookReport::Working));
+    assert!(matches!(list.next().await, Some(ListEvent::Change(_))));
+    for seq in 101..=900 {
+        world
+            .agents
+            .journal(&web, hook(1, seq, HookReport::Working));
+    }
+    let event = tokio::time::timeout(Duration::from_secs(4), list.next())
+        .await
+        .unwrap();
+    let Some(ListEvent::Change(AgentChange::Row(row, edge))) = event else {
+        panic!("missing confirmation")
+    };
+    assert_eq!(row.key, key);
+    assert_eq!(row.state.changed_at(), HostTime(100));
+    assert_eq!(row.state.confirmed_at(), HostTime(900));
+    assert_eq!(edge, None);
+
+    world.agents.journal(
+        &web,
+        hook(
+            1,
+            901,
+            HookReport::TurnEnded(tauminus_domain::agent_status::Outcome::Failed),
+        ),
+    );
+    let Some(ListEvent::Change(AgentChange::Row(failed, edge))) = list.next().await else {
+        panic!("missing failed turn")
+    };
+    assert_eq!(failed.key, key);
+    assert_eq!(edge, Some(Notice::Failed));
+}
+
+#[tokio::test]
+async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
+    use crate::ports::RuleRef;
+    use tauminus_domain::agent_status::{InputKind, ScreenReport};
+    use tauminus_domain::osc_status::StatusState;
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let stream = SessionId::new(42);
+    attach(&world.agents, &key, 42);
+    let working = Evidence::Osc7501(
+        Stamp {
+            seq: 1,
+            at: HostTime(50),
+        },
+        StatusState::Working,
+    );
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: working,
+                rule: None,
+            },
+        )
+        .unwrap();
+    let prompt = Evidence::Screen(
+        Stamp {
+            seq: 1,
+            at: HostTime(100),
+        },
+        ScreenReport::NeedsInput(Some(InputKind::Permission)),
+    );
+    let rule = RuleRef {
+        agent: "demo".into(),
+        version: 7,
+        rule: "permission".into(),
+        evidence: "Allow edit?".into(),
+        overridden: false,
+    };
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: prompt,
+                rule: Some(rule.clone()),
+            },
+        )
+        .unwrap();
+    let idle = Evidence::Osc7501(
+        Stamp {
+            seq: 2,
+            at: HostTime(200),
+        },
+        StatusState::Idle,
+    );
+    let appeared = row(&world.agents, &key);
+    assert_eq!(appeared.state.activity(), Activity::NeedsInput);
+    assert_eq!(appeared.state.changed_at(), HostTime(100));
+    assert_eq!(appeared.state.confirmed_evidence(), Some(prompt));
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: idle,
+                rule: None,
+            },
+        )
+        .unwrap();
+    let visible = row(&world.agents, &key);
+    assert_eq!(visible.state.activity(), Activity::NeedsInput);
+    // OSC Idle also ends the underlying working turn, changing Last result.
+    assert_ne!(visible.state.result(), appeared.state.result());
+    assert_eq!(visible.state.changed_at(), HostTime(200));
+    assert_eq!(visible.state.confirmed_evidence(), Some(prompt));
+    assert_eq!(visible.confirmed_rule, Some(rule));
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: Evidence::Screen(
+                    Stamp {
+                        seq: 2,
+                        at: HostTime(300),
+                    },
+                    ScreenReport::Idle,
+                ),
+                rule: None,
+            },
+        )
+        .unwrap();
+    let cleared = row(&world.agents, &key);
+    assert_eq!(cleared.state.activity(), Activity::Idle);
+    assert_eq!(cleared.state.changed_at(), HostTime(300));
+    assert_eq!(cleared.state.confirmed_evidence(), Some(idle));
+    assert!(cleared.confirmed_rule.is_none());
+}
+
+#[tokio::test]
 async fn current_question_text_and_time_follow_the_accepted_request() {
     use tauminus_domain::osc_status::StatusState;
     let world = world();
@@ -4829,7 +5737,11 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     let key = world.agents.start(request(&web)).await.unwrap();
     attach(&world.agents, &key, 1);
     let stream = SessionId::new(1);
-    let ask = |seq, text: &str| {
+    let prompt = |text: &str| tauminus_domain::osc_status::AgentQuestion {
+        text: text.into(),
+        keys: vec![],
+    };
+    let ask_with = |seq, question| {
         world
             .agents
             .pane(
@@ -4842,18 +5754,19 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
                         },
                         StatusState::Blocked(None),
                     ),
-                    text: text.into(),
+                    question,
                 },
             )
             .unwrap();
     };
+    let ask = |seq, text| ask_with(seq, prompt(text));
     ask(1, "First?");
     let first = row(&world.agents, &key).state.prompt_revision();
     ask(2, "First?");
     assert_eq!(row(&world.agents, &key).state.prompt_revision(), first);
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(101), "First?".into()))
+        Some((HostTime(101), prompt("First?")))
     );
     world
         .agents
@@ -4864,14 +5777,14 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     world.agents.set_guard_permissions(HashSet::new());
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(101), "First?".into()))
+        Some((HostTime(101), prompt("First?")))
     );
     ask(3, "Second?");
     assert_ne!(row(&world.agents, &key).state.prompt_revision(), first);
     ask(1, "Old?");
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(103), "Second?".into()))
+        Some((HostTime(103), prompt("Second?")))
     );
     world.agents.pane(stream, &PaneSignal::Gap).unwrap();
     assert_eq!(row(&world.agents, &key).question, None);
@@ -4880,9 +5793,40 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     ask(4, "Second?");
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(104), "Second?".into()))
+        Some((HostTime(104), prompt("Second?")))
     );
+    let revision = row(&world.agents, &key).state.prompt_revision();
+    ask_with(
+        5,
+        tauminus_domain::osc_status::AgentQuestion {
+            text: "Second?".into(),
+            keys: vec![('a', "Accept".into())],
+        },
+    );
+    let updated = row(&world.agents, &key);
+    assert_ne!(updated.state.prompt_revision(), revision);
+    assert_eq!(
+        updated.question.unwrap().1.keys,
+        vec![('a', "Accept".into())]
+    );
+    attach(&world.agents, &key, 2);
+    assert!(row(&world.agents, &key).question.is_none());
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
-    ask(5, "Outranked?");
+    world
+        .agents
+        .pane(
+            SessionId::new(2),
+            &PaneSignal::Question {
+                evidence: Evidence::Osc7501(
+                    Stamp {
+                        seq: 6,
+                        at: HostTime(106),
+                    },
+                    StatusState::Blocked(None),
+                ),
+                question: prompt("Outranked?"),
+            },
+        )
+        .unwrap();
     assert_eq!(row(&world.agents, &key).question, None);
 }

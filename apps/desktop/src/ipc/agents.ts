@@ -4,6 +4,7 @@
 import { Channel } from "@tauri-apps/api/core";
 
 import {
+  type AgentAttentionView,
   type AgentCapabilitiesView,
   type AgentInputConfirmationView,
   type AgentInputGateView,
@@ -20,6 +21,7 @@ import {
 import { SessionCommandError } from "./sessions.ts";
 
 export type {
+  AgentAttentionView,
   AgentCapabilitiesView,
   AgentInputConfirmationView,
   AgentInputGateView,
@@ -60,12 +62,14 @@ export interface AgentsClient {
     session: number,
     confirmed: AgentInputConfirmationView | null,
   ): AgentInputGateView | Promise<AgentInputGateView>;
+  /** Checks an explicit user send into the agent attached to `session`. */
+  gateUserSend(this: void, session: number): AgentInputGateView | Promise<AgentInputGateView>;
   /** Sends the agent CLI's cancel key: the user asked to stop the turn. */
   cancel(key: AgentKeyView): Promise<void>;
   /** Starts the conversation again in a new session; the old row stays. */
   resume(key: AgentKeyView): Promise<AgentKeyView>;
   /** This device showed the session's result. */
-  seen(key: AgentKeyView): Promise<void>;
+  seen(key: AgentKeyView, device?: "desktop" | "phone", serial?: string): Promise<void>;
   noticePane?(key: AgentKeyView | null): Promise<void>;
   muteNotices?(key: AgentKeyView, muted: boolean | null): Promise<boolean>;
 }
@@ -156,6 +160,7 @@ export const tauriAgents: AgentsClient = {
     };
   },
   gateInput: (session, confirmed) => unwrap(commands.agentGateInput(session, confirmed)),
+  gateUserSend: (session) => unwrap(commands.agentGateUserSend(session)),
   cancel: async (key) => {
     await unwrap(commands.agentCancel(key));
   },
@@ -164,7 +169,7 @@ export const tauriAgents: AgentsClient = {
     await unwrap(commands.agentNoticePane(key));
   },
   muteNotices: (key, muted) => unwrap(commands.agentNoticeMute(key, muted)),
-  seen: async (key) => {
-    await unwrap(commands.agentSeen(key));
+  seen: async (key, device, serial) => {
+    await unwrap(commands.agentSeen(key, device ?? null, serial ?? null));
   },
 };

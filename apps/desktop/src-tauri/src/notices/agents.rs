@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use tauminus_app::agents::{AgentChange, AgentRow, ListEvent};
-use tauminus_domain::agent_status::{Activity, TurnResult};
+use tauminus_domain::agent_status::Activity;
 use tauminus_domain::notify_gate::{Notice, NotifyGate};
 use tauminus_domain::settings::Value;
 use tauminus_domain::{HostRef, SessionKey};
@@ -53,8 +53,12 @@ impl AgentNotices {
     pub(crate) fn cancel(&self, key: &SessionKey) {
         self.lock().gate.cancel(key);
     }
-    pub(crate) fn seen(&self, key: &SessionKey) {
-        self.lock().gate.seen(key);
+    pub(crate) fn seen_if(&self, key: &SessionKey, still_current: impl FnOnce() -> bool) {
+        let mut device = self.lock();
+        // A delayed acknowledgement cannot discard a newer pending notification.
+        if still_current() {
+            device.gate.seen(key);
+        }
     }
 }
 
@@ -93,12 +97,13 @@ pub(crate) fn agent_notice_mute(
     Ok(state.gate.is_muted(&key))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Observation {
     activity: Activity,
     serial: u64,
     input: Option<tauminus_domain::agent_status::InputKind>,
-    asked: Option<tauminus_domain::agent_status::HostTime>,
+    /// Identifies the question and offered keys observed by the pending delivery.
+    question: Option<(tauminus_domain::agent_status::HostTime, u64)>,
     stale: bool,
 }
 
@@ -108,7 +113,10 @@ impl From<&AgentRow> for Observation {
             activity: row.state.activity(),
             serial: row.state.result_serial(),
             input: row.state.input_kind(),
-            asked: row.question.as_ref().map(|(at, _)| *at),
+            question: row
+                .question
+                .as_ref()
+                .map(|(at, _)| (*at, row.state.prompt_revision())),
             stale: row.state.is_stale(),
         }
     }
@@ -164,36 +172,21 @@ impl Watcher {
                 }
                 notices.lock().gate.remove(&key);
             }
-            ListEvent::Change(AgentChange::Row(row)) => {
+            ListEvent::Change(AgentChange::Row(row, kind)) => {
+                let kind = kind.filter(|notice| {
+                    !matches!(notice, Notice::Completed | Notice::Failed) || row.unseen
+                });
                 let current = Observation::from(row.as_ref());
-                let last = self.known.insert(row.key.clone(), current);
-                let input = current.activity == Activity::NeedsInput
-                    && last.is_none_or(|l| {
-                        l.activity != Activity::NeedsInput
-                            || l.input != current.input
-                            || l.asked != current.asked
-                    });
-                let finished = last.map_or(current.serial != 0, |l| l.serial != current.serial);
-                let kind = if input {
-                    Some(Notice::NeedsInput)
-                } else if finished && current.activity != Activity::Working {
-                    match row.state.result() {
-                        Some(TurnResult::Failed) if row.unseen => Some(Notice::Failed),
-                        Some(TurnResult::Completed) if row.unseen => Some(Notice::Completed),
-                        Some(TurnResult::Interrupted) => Some(Notice::Interrupted),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let last = self.known.insert(row.key.clone(), current.clone());
+                let finished = last
+                    .as_ref()
+                    .map_or(current.serial != 0, |l| l.serial != current.serial);
                 let mut s = notices.lock();
                 if current.stale || (finished && kind.is_none()) {
                     s.gate.seen(&row.key);
                     return;
                 }
-                if current.activity == Activity::Working
-                    && last.is_none_or(|l| l.activity != Activity::Working)
-                {
+                if current.activity.is_working() && last.is_none_or(|l| !l.activity.is_working()) {
                     s.gate.working(&row.key);
                 }
                 let Some(kind) = kind else {
@@ -357,6 +350,77 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_notice_cannot_consume_a_replacement_questions_delivery() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tauminus_app::ports::PaneSignal;
+        use tauminus_domain::agent_status::{Evidence, HostTime, InputKind, Stamp};
+        use tauminus_domain::osc_status::{AgentQuestion, StatusState};
+        use tauminus_domain::{RuntimeId, RuntimeInstance, SessionId};
+
+        let (app, _scratch) = crate::ipc_tests::app("agent-notice-question-revision");
+        let agents = app.state::<AgentsState>();
+        let key = SessionKey::new(
+            HostRef::Local,
+            RuntimeInstance::tmux(42, 1000),
+            RuntimeId::parse("$1").unwrap(),
+        );
+        agents
+            .sessions
+            .discovered(key.clone(), None, None, None)
+            .unwrap();
+        let stream = SessionId::new(1);
+        let slot = agents.sessions.reserve(&key).unwrap();
+        agents.sessions.attach(slot, stream).unwrap();
+        let report = |seq, choice| {
+            agents
+                .sessions
+                .pane(
+                    stream,
+                    &PaneSignal::Question {
+                        evidence: Evidence::Osc7501(
+                            Stamp {
+                                seq,
+                                at: HostTime(100),
+                            },
+                            StatusState::Blocked(Some(InputKind::Question)),
+                        ),
+                        question: AgentQuestion {
+                            text: "Choose".into(),
+                            keys: vec![(choice, "Select".into())],
+                        },
+                    },
+                )
+                .unwrap();
+            Observation::from(&agents.sessions.row(&key).unwrap())
+        };
+        let first = report(1, 'y');
+        let current = report(2, 'n');
+        let notices = app.state::<AgentNotices>();
+        let due = notices
+            .lock()
+            .gate
+            .report(Duration::ZERO, &key, Notice::NeedsInput)
+            .unwrap();
+        std::thread::sleep(due.saturating_sub(notices.started.elapsed()));
+        let (shown, displays) = mpsc::channel();
+        for (witness, expected) in [(first, None), (current, Some(Notice::NeedsInput))] {
+            let shown = shown.clone();
+            tauri::async_runtime::block_on(deliver(
+                app.handle().clone(),
+                key.clone(),
+                None,
+                witness,
+                move |_, notice| {
+                    shown.send(notice.kind).unwrap();
+                },
+            ));
+            assert_eq!(displays.try_recv().ok(), expected);
+        }
+    }
+
     #[test]
     fn quiet_mode_keeps_the_needs_input_mark_and_only_suppresses_native_display() {
         use std::sync::{Arc, mpsc};
@@ -454,7 +518,9 @@ mod tests {
                     .unwrap()
             });
 
-            let row = marks.recv_timeout(timeout).unwrap()["row"].clone();
+            let update = marks.recv_timeout(timeout).unwrap();
+            assert_eq!(update["attention"], "needsInput");
+            let row = &update["row"];
             let view = AgentKeyView::from(&key);
             assert_eq!(row["key"], serde_json::to_value(&view).unwrap());
             assert_eq!(row["activity"], "needsInput");
@@ -466,6 +532,104 @@ mod tests {
             } else {
                 assert_eq!(displayed.as_slice(), [(view, Notice::NeedsInput)]);
             }
+        }
+    }
+
+    #[test]
+    fn only_the_acknowledged_result_cancels_the_pending_notice() {
+        use std::time::Duration;
+        use tauminus_app::ports::JournalItem;
+        use tauminus_domain::agent_journal::Position;
+        use tauminus_domain::agent_launch::LaunchToken;
+        use tauminus_domain::agent_status::{Evidence, HookReport, HostTime, Outcome, Stamp};
+        use tauminus_domain::{RuntimeId, RuntimeInstance};
+
+        let (app, _scratch) = crate::ipc_tests::app("agent-notice-observed-result");
+        let key = SessionKey::new(
+            HostRef::Local,
+            RuntimeInstance::tmux(42, 1000),
+            RuntimeId::parse("$1").unwrap(),
+        );
+        let agents = app.state::<AgentsState>();
+        let token = LaunchToken::from_bytes([1; 16]);
+        agents
+            .sessions
+            .discovered(key.clone(), Some(token.clone()), None, None)
+            .unwrap();
+        for (seq, report) in [
+            (1, HookReport::Working),
+            (2, HookReport::TurnEnded(Outcome::Completed)),
+        ] {
+            agents.sessions.journal(
+                &HostRef::Local,
+                JournalItem::Evidence {
+                    agent: token.clone(),
+                    evidence: Evidence::Hook(
+                        Stamp {
+                            seq,
+                            at: HostTime(seq),
+                        },
+                        report,
+                    ),
+                    position: Position {
+                        generation: 1,
+                        offset: seq,
+                    },
+                    restart: 0,
+                },
+            );
+        }
+        let serial = agents.sessions.row(&key).unwrap().state.result_serial();
+        assert!(serial > 0);
+        let notices = app.state::<AgentNotices>();
+        let other = SessionKey::new(
+            HostRef::Local,
+            RuntimeInstance::tmux(42, 1000),
+            RuntimeId::parse("$2").unwrap(),
+        );
+        agents
+            .sessions
+            .discovered(other.clone(), None, None, None)
+            .unwrap();
+        let due = notices
+            .lock()
+            .gate
+            .report(Duration::ZERO, &key, Notice::Completed)
+            .unwrap();
+        crate::agents::agent_seen(
+            app.state(),
+            app.state(),
+            AgentKeyView::from(&other),
+            Some(crate::layout::PaneLayoutClass::Desktop),
+            Some("0".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            notices.lock().gate.take(due, &key, None, |_| true),
+            Some(Notice::Completed)
+        );
+        for (at, observed, expected) in [
+            (10, Some(serial - 1), Some(Notice::Completed)),
+            (20, Some(serial), None),
+            (30, None, None),
+        ] {
+            let due = notices
+                .lock()
+                .gate
+                .report(Duration::from_secs(at), &key, Notice::Completed)
+                .unwrap();
+            crate::agents::agent_seen(
+                app.state(),
+                app.state(),
+                AgentKeyView::from(&key),
+                Some(crate::layout::PaneLayoutClass::Phone),
+                observed.map(|value| value.to_string()),
+            )
+            .unwrap();
+            assert_eq!(
+                notices.lock().gate.take(due, &key, None, |_| true),
+                expected
+            );
         }
     }
 

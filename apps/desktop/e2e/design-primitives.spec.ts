@@ -6,7 +6,8 @@
 // the real media query, which a Vitest component test cannot switch.
 
 import { type Locator, type Page, expect, test } from "@playwright/test";
-import { dialogs } from "./pages/index.ts";
+import { dialogs, palette } from "./pages/index.ts";
+import { auditPhoneControls } from "./phone-controls.ts";
 
 const GALLERY = "/design-gallery.html";
 
@@ -451,7 +452,7 @@ for (const [name, viewport] of [
   ["a phone in portrait", { width: 390, height: 844 }],
   ["a short landscape window", { width: 900, height: 500 }],
 ] as const) {
-  test(`a Dialog is full screen on ${name}, with Close at the top`, async ({ page }) => {
+  test(`a Dialog is full screen on ${name}, with Back at the top`, async ({ page }) => {
     await page.setViewportSize(viewport);
     await page.goto(GALLERY);
     await page.getByRole("button", { name: "Open md" }).click();
@@ -462,11 +463,138 @@ for (const [name, viewport] of [
     expect(box).toEqual({ x: 0, y: 0, width: viewport.width, height: viewport.height });
     const radius = await dialog.evaluate((el) => getComputedStyle(el).borderTopLeftRadius);
     expect(radius).toBe("0px");
-    const close = await dialog.getByRole("button", { name: "Close" }).boundingBox();
-    expect(close?.y ?? 99).toBeLessThan(60);
-    expect((close?.x ?? 0) + (close?.width ?? 0)).toBeLessThanOrEqual(viewport.width);
+    const back = await dialog.getByRole("button", { name: "Back" }).boundingBox();
+    expect(back?.y ?? 99).toBeLessThan(60);
+    expect(back?.width).toBeGreaterThanOrEqual(44);
+    expect(back?.height).toBeGreaterThanOrEqual(44);
   });
 }
+
+test.describe("phone dialogs", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test.beforeEach(async ({ page }) => {
+    await page.goto("/");
+    await expect(page.getByRole("navigation", { name: "Workspace views" })).toBeVisible();
+  });
+
+  const hostSections = ["Hosts", "SFTP", "Keys & vaults", "Tunnels", "Terminal tools"];
+  test("Add host, Settings and Host tools fill the phone screen with a reachable Back action", async ({
+    page,
+  }) => {
+    const check = async (title: string, pageBack = false) => {
+      const dialog = dialogs(page).named(title);
+      await expect(dialog).toBeVisible();
+      await settled(dialog);
+      expect(await dialog.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 844 });
+      const back = dialog.getByRole("button", {
+        name: title === "Add host" ? "Back to Hosts" : "Back",
+        exact: true,
+      });
+      const box = await back.boundingBox();
+      expect(box?.width).toBeGreaterThanOrEqual(44);
+      expect(box?.height).toBeGreaterThanOrEqual(44);
+      await auditPhoneControls(dialog);
+      if (title === "Settings") {
+        await dialog
+          .getByRole("navigation", { name: "Settings groups" })
+          .getByRole("button", { name: "Appearance" })
+          .click();
+        await auditPhoneControls(dialog);
+        await back.click();
+      }
+      if (pageBack) {
+        await back.click();
+        const sections = dialog.getByRole("navigation", { name: "Host tools sections" });
+        await expect(sections.getByRole("button")).toHaveText(hostSections);
+      }
+      if (pageBack) await auditPhoneControls(dialog);
+      await back.click();
+      await expect(dialog).toHaveCount(0);
+    };
+    const views = page.getByRole("navigation", { name: "Workspace views" });
+    await expect(views.getByRole("button", { name: "Terminal" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await palette(page).run("Add host");
+    await check("Add host");
+    await expect(views.getByRole("button", { name: "Hosts" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(page.getByRole("main", { name: "Hosts" })).toBeVisible();
+    await views.getByRole("button", { name: "More", exact: true }).click();
+    await page
+      .getByRole("main", { name: "More", exact: true })
+      .getByRole("button", { name: "Settings", exact: true })
+      .click();
+    await check("Settings");
+    await palette(page).run("Port forwarding");
+    await check("Host tools", true);
+  });
+  for (const section of hostSections) {
+    test(`audits the phone controls in ${section}`, async ({ page }) => {
+      await palette(page).run("Port forwarding");
+      const tools = dialogs(page).named("Host tools");
+      const back = tools.getByRole("button", { name: "Back", exact: true });
+      await back.click();
+      const nav = tools.getByRole("navigation", { name: "Host tools sections" });
+      await nav.getByRole("button", { name: section, exact: true }).click();
+      await expect(tools.getByRole("region", { name: section, exact: true })).toBeVisible();
+      await expect(
+        tools.getByRole("heading", { name: section, exact: true }).first(),
+      ).toBeVisible();
+      await auditPhoneControls(tools);
+      if (section === "SFTP") {
+        const step = (name: string) =>
+          expect(tools.locator('[aria-current="step"]')).toHaveText(name);
+        await step("Source");
+        await expect(tools.getByRole("row").filter({ hasText: "notes.txt" })).toBeVisible();
+        await auditPhoneControls(tools);
+        await tools.getByRole("button", { name: "Next: destination" }).click();
+        await step("Destination");
+        await tools.getByRole("row").filter({ hasText: "photos" }).click();
+        await auditPhoneControls(tools);
+        await tools.getByRole("button", { name: "New folder" }).click();
+        const folder = dialogs(page).named("New folder");
+        await settled(folder);
+        await auditPhoneControls(folder);
+        await folder.getByRole("button", { name: "Back", exact: true }).click();
+        await tools.getByRole("button", { name: "Next: files" }).click();
+        await step("Files");
+        await tools.getByRole("row").filter({ hasText: "notes.txt" }).click();
+        await auditPhoneControls(tools);
+        await tools.getByRole("button", { name: "Next: review" }).click();
+        await step("Review");
+        await auditPhoneControls(tools);
+        await back.click();
+        await back.click();
+        await back.click();
+      }
+      if (section === "Keys & vaults") {
+        await tools.getByLabel("Master password").fill("phone audit fixture");
+        await tools.getByLabel("Repeat it").fill("phone audit fixture");
+        await tools.getByRole("button", { name: "Create vault" }).click();
+        await tools.getByRole("button", { name: "Generate key" }).click();
+        const identity = dialogs(page).named("New identity");
+        await settled(identity);
+        await auditPhoneControls(identity);
+        await identity.getByRole("button", { name: "Back", exact: true }).click();
+        await auditPhoneControls(tools);
+      }
+      await back.click();
+      await expect(nav).toBeVisible();
+    });
+  }
+
+  test("audits the Serial form on a phone", async ({ page }) => {
+    await palette(page).run("Open a serial port");
+    const serial = dialogs(page).named("Open a serial port");
+    await settled(serial);
+    await auditPhoneControls(serial);
+  });
+});
 
 test("a Dialog stays a centred box on a roomy window", async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 760 });

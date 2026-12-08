@@ -34,9 +34,12 @@ use tauri::ipc::Channel;
 
 use crate::ipc::{CommandError, ErrorCode, SessionHandle};
 
+mod explanation;
 #[cfg(test)]
 mod model_tests;
 pub(crate) mod plain;
+#[cfg(all(target_os = "linux", feature = "bench-session-load"))]
+pub(crate) mod session_load;
 #[cfg(test)]
 mod tests;
 
@@ -163,6 +166,7 @@ pub(crate) fn agent_capabilities(family: Option<HostFamilyView>) -> Vec<AgentCap
 
 /// The agent sessions of every host, and the subscriptions to their list.
 pub(crate) struct AgentsState {
+    launch_guard: Option<Arc<LaunchGuard>>,
     pub(crate) sessions: Arc<AgentSessions>,
     /// The screen model of agent panes: what a pane shows becomes status.
     screens: Arc<dyn ScreenModel>,
@@ -383,8 +387,10 @@ impl AgentsState {
         sessions: Arc<AgentSessions>,
         screens: Arc<dyn ScreenModel>,
         sources: Sources,
+        launch_guard: Option<Arc<LaunchGuard>>,
     ) -> Self {
         Self {
+            launch_guard,
             sessions,
             screens,
             streams: Mutex::default(),
@@ -1121,10 +1127,8 @@ impl HostGuards for HostBook {
 /// [`AgentRuntime::start`]; a cancel stops a turn the user already runs and
 /// passes.
 ///
-/// [`LaunchGuard`] admits nothing until the launch plan carries the pre-tool
-/// hook (M6-06 for Claude Code, M6-07 for Codex and the others): then the plan
-/// decides per agent, and a custom command stays refused on a guarded host.
-/// Remove this wrapper's refusal for a missing broker when that lands.
+/// A live broker still refuses Claude Code under ADR 0045, and the other CLIs
+/// until their launch can enforce the guard.
 pub(crate) struct GuardedHostGate {
     inner: Arc<dyn AgentRuntime>,
     guards: Arc<dyn HostGuards>,
@@ -1167,12 +1171,9 @@ impl AgentRuntime for GuardedHostGate {
                 Ok(true) => match &self.launch {
                     Some(launch) => {
                         launch
-                            .start_guarded(
-                                id,
-                                start.project.as_ref(),
-                                start.cli.name(),
-                                self.inner.start(start),
-                            )
+                            .start_guarded(id, start.project.as_ref(), start.cli, || {
+                                self.inner.start(start)
+                            })
                             .await
                     }
                     None => Err(guarded_start()),
@@ -1386,6 +1387,15 @@ pub(crate) enum LaunchModeView {
     Supervised,
 }
 
+/// Answer keys belong to one live input stream and one prompt revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentAnswersView {
+    session: String,
+    revision: String,
+    keys: Vec<(char, String)>,
+}
+
 /// One agent session of the Agents list.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -1404,12 +1414,17 @@ pub(crate) struct AgentRowView {
     pub(crate) input_kind: Option<InputKindView>,
     /// Display text supplied by the current request, when available.
     pub(crate) question: Option<String>,
+    /// Single-key answers explicitly supplied by this question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answers: Option<AgentAnswersView>,
     /// When this question text first appeared, on the host's clock.
     pub(crate) asked_ms: Option<f64>,
     pub(crate) result: Option<TurnResultView>,
     /// The exact turn-end serial, encoded as decimal for JavaScript.
     pub(crate) result_serial: String,
     pub(crate) source: Option<EvidenceSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) explanation: Option<explanation::AgentExplanationView>,
     /// Evidence may have been missed: a lost link, a detach or a journal
     /// gap. The status may be cached.
     pub(crate) stale: bool,
@@ -1420,6 +1435,9 @@ pub(crate) struct AgentRowView {
     pub(crate) attached: bool,
     /// A Completed or Failed result this device has not shown.
     pub(crate) unseen: bool,
+    /// Present for a result the phone has not shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) phone_unseen: Option<bool>,
     /// Changes on fresh status evidence after a local cancel request.
     pub(crate) cancel_report: u32,
     /// The agent CLI's conversation id, to resume it; never the identity.
@@ -1463,7 +1481,15 @@ impl From<&AgentRow> for AgentRowView {
                 Activity::Idle => ActivityView::Idle,
                 Activity::Unknown => ActivityView::Unknown,
             },
-            question: row.question.as_ref().map(|(_, text)| text.clone()),
+            question: row.question.as_ref().map(|(_, q)| q.text.clone()),
+            answers: row.question.as_ref().and_then(|(_, q)| {
+                let session = row.attached?;
+                (!q.keys.is_empty()).then(|| AgentAnswersView {
+                    session: session.get().to_string(),
+                    revision: state.prompt_revision().to_string(),
+                    keys: q.keys.clone(),
+                })
+            }),
             asked_ms,
             input_kind: state.input_kind().map(|kind| match kind {
                 InputKind::Permission => InputKindView::Permission,
@@ -1478,18 +1504,14 @@ impl From<&AgentRow> for AgentRowView {
                 TurnResult::Interrupted => TurnResultView::Interrupted,
                 TurnResult::Unconfirmed => TurnResultView::Unconfirmed,
             }),
-            source: state.source().map(|source| match source {
-                Source::Hook => EvidenceSourceView::Hook,
-                Source::Osc7501 => EvidenceSourceView::Osc7501,
-                Source::Screen => EvidenceSourceView::Screen,
-                Source::Weak => EvidenceSourceView::Weak,
-                Source::Process => EvidenceSourceView::Process,
-            }),
+            source: state.source().map(Into::into),
+            explanation: explanation::AgentExplanationView::for_row(row, confirmed_ms),
             stale: state.is_stale(),
             changed_ms,
             confirmed_ms,
             attached: row.attached.is_some(),
             unseen: row.unseen,
+            phone_unseen: row.phone_unseen.then_some(true),
             cancel_report: row.cancel_report,
             conversation: row.conversation.as_ref().map(|c| c.as_str().to_owned()),
             tracked: row.tracking.describe(),
@@ -1499,14 +1521,43 @@ impl From<&AgentRow> for AgentRowView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AgentAttentionView {
+    NeedsInput,
+    Failed,
+    Interrupted,
+    Completed,
+}
+
+impl From<tauminus_domain::notify_gate::Notice> for AgentAttentionView {
+    fn from(value: tauminus_domain::notify_gate::Notice) -> Self {
+        use tauminus_domain::notify_gate::Notice;
+        match value {
+            Notice::NeedsInput => Self::NeedsInput,
+            Notice::Failed => Self::Failed,
+            Notice::Interrupted => Self::Interrupted,
+            Notice::Completed => Self::Completed,
+        }
+    }
+}
+
 /// What the list stream sends: every row first, and again after the view
 /// fell behind; then one change per update.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum AgentListEventView {
-    Rows { rows: Vec<AgentRowView> },
-    Row { row: AgentRowView },
-    Removed { key: AgentKeyView },
+    Rows {
+        rows: Vec<AgentRowView>,
+    },
+    Row {
+        row: AgentRowView,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attention: Option<AgentAttentionView>,
+    },
+    Removed {
+        key: AgentKeyView,
+    },
 }
 
 impl From<ListEvent> for AgentListEventView {
@@ -1515,7 +1566,8 @@ impl From<ListEvent> for AgentListEventView {
             ListEvent::Rows(rows) => Self::Rows {
                 rows: rows.iter().map(Into::into).collect(),
             },
-            ListEvent::Change(AgentChange::Row(row)) => Self::Row {
+            ListEvent::Change(AgentChange::Row(row, attention)) => Self::Row {
+                attention: attention.map(Into::into),
                 row: row.as_ref().into(),
             },
             ListEvent::Change(AgentChange::Removed(key)) => Self::Removed { key: (&key).into() },
@@ -1673,6 +1725,28 @@ pub(crate) async fn agent_cancel(
     Ok(agents.sessions.cancel(&key).await?)
 }
 
+/// Delivers one answer key to its exact live question.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_answer(
+    agents: State<'_, AgentsState>,
+    key: AgentKeyView,
+    session: SessionHandle,
+    revision: String,
+    hotkey: char,
+) -> Result<(), CommandError> {
+    let revision = revision.parse().map_err(|_| {
+        CommandError::new(
+            ErrorCode::InvalidArgument,
+            "Invalid question revision".to_owned(),
+        )
+    })?;
+    Ok(agents
+        .sessions
+        .answer_question(key.try_into()?, session.into(), revision, hotkey)
+        .await?)
+}
+
 /// Starts the session's conversation again in a new session; the old row
 /// stays.
 #[tauri::command]
@@ -1715,6 +1789,8 @@ pub(crate) struct AgentInputGuardView {
     /// Bytes of output parsed; a count below 2^53.
     seen: Option<f64>,
 }
+
+type AgentInputGuardSpec = AgentInputGuardView;
 
 impl TryFrom<AgentInputGuardView> for tauminus_app::agents::InputGuard {
     type Error = CommandError;
@@ -1802,6 +1878,40 @@ pub(crate) async fn agent_write_input(
     ))
 }
 
+/// Checks a live agent before a user-requested send.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_gate_user_send(
+    agents: State<'_, AgentsState>,
+    session: SessionHandle,
+) -> Result<AgentInputGateView, CommandError> {
+    Ok(input_verdict(
+        agents.sessions.gate_user_send(session.into()),
+    ))
+}
+
+/// Writes an explicit send only while the target and pane guards still hold.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_write_user_send(
+    agents: State<'_, AgentsState>,
+    session: SessionHandle,
+    data: String,
+    guards: Vec<AgentInputGuardSpec>,
+) -> Result<AgentInputGateView, CommandError> {
+    let guards = guards
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(input_verdict(
+        agents
+            .sessions
+            .write_user_send(session.into(), data, guards)
+            .await?,
+    ))
+}
+
 /// The pane of `session` left or joined a broadcast, or its sign-in state
 /// changed: an automatic write the view decided before `epoch` is refused
 /// where its transport takes it.
@@ -1857,10 +1967,38 @@ pub(crate) fn agent_seen(
     notices: State<'_, crate::notices::agents::AgentNotices>,
     agents: State<'_, AgentsState>,
     key: AgentKeyView,
+    device: Option<crate::layout::PaneLayoutClass>,
+    serial: Option<String>,
 ) -> Result<(), CommandError> {
+    let serial = serial
+        .map(|text| {
+            text.parse::<u64>().map_err(|_| {
+                CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "invalid agent result serial".to_owned(),
+                )
+            })
+        })
+        .transpose()?;
     let key = key.try_into()?;
-    notices.seen(&key);
-    Ok(agents.sessions.seen(&key)?)
+    if !agents.sessions.seen_on(
+        &key,
+        device
+            .unwrap_or(crate::layout::PaneLayoutClass::Desktop)
+            .into(),
+        serial,
+    )? {
+        return Ok(());
+    }
+    notices.seen_if(&key, || {
+        serial.is_none_or(|observed| {
+            agents
+                .sessions
+                .row(&key)
+                .is_some_and(|row| row.state.result_serial() == observed)
+        })
+    });
+    Ok(())
 }
 
 /// This computer's time, for when a record starts. It never decides a

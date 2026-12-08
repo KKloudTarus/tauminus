@@ -32,16 +32,18 @@ import {
   SplitPane,
   TerminalMark,
   Warning,
+  WebPage,
 } from "@/design/icons.tsx";
 import { Menu, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { TAB_ACTIVITY_LABEL, useTabActivity } from "./tab-activity.ts";
-import { type Activity } from "@/features/terminal/activity.ts";
-import type { AppShell } from "@/app/shell.ts";
+import { type PaneAttention } from "@/features/terminal/activity.ts";
+import type { Workbench } from "@/app/workbench.ts";
 
 import { Launcher } from "./Launcher.tsx";
-import { paneAgent, tabAgentStatus } from "./AgentTabStatus.tsx";
+import { paneAgent } from "@/features/agents/pane-agent.ts";
+import { tabAgentStatus } from "./AgentTabStatus.tsx";
 import { AgentStatusIcon } from "@/features/agents/AgentStatusIcon.tsx";
 import { paneIds } from "./layout.ts";
 import { LIFECYCLE_LABEL, type OriginKind, tabLifecycleOf, tabOriginOf } from "./origin.ts";
@@ -52,7 +54,7 @@ import type { Tab } from "./workspace.ts";
 
 /** Each mark has its own shape and name, so none is told apart by color alone (D29). */
 const MARKS: Record<
-  Exclude<Activity, "idle">,
+  Exclude<PaneAttention, "idle">,
   { label: string; icon: (id: string) => React.ReactNode }
 > = {
   unread: {
@@ -108,7 +110,7 @@ function named(id: string, label: string) {
 }
 
 interface TabStripProps {
-  shell: AppShell;
+  shell: Workbench;
 }
 
 const noSubscribe = () => () => {};
@@ -174,9 +176,9 @@ export function TabStrip({ shell }: TabStripProps) {
   };
 
   const newTabHint = keymap.chords("tab.new")[0];
-  const splitReason = active?.diff
-    ? "A diff tab cannot be split."
-    : shell.commands.unavailableReason("pane.splitRight");
+  const splitReason = useSyncExternalStore(workspace.subscribe, () =>
+    shell.commands.unavailableReason("pane.splitRight"),
+  );
   const splitChord = keymap.chords("pane.splitRight")[0];
   return (
     <div className="flex h-10 min-w-0 shrink-0 items-stretch border-b border-line bg-background pr-1.5 pl-1.5 text-[13px] select-none">
@@ -233,7 +235,7 @@ export function TabStrip({ shell }: TabStripProps) {
             : {})}
           aria-haspopup="menu"
           aria-expanded={tabLauncher?.fromStrip ?? false}
-          onClick={(event) => shell.openTabLauncher(event.currentTarget)}
+          onClick={(event) => shell.tabs.openTabLauncher(event.currentTarget)}
         />
         {tabLauncher ? <Launcher shell={shell} launcher={tabLauncher} /> : null}
         <IconButton
@@ -250,7 +252,7 @@ export function TabStrip({ shell }: TabStripProps) {
 }
 
 interface TabItemProps {
-  shell: AppShell;
+  shell: Workbench;
   tab: Tab;
   name: string;
   selected: boolean;
@@ -335,7 +337,7 @@ function TabItem({
     },
     [workspace, tab.root],
   );
-  const placeHost = shell.tabPlace(tab).host;
+  const placeHost = shell.tabs.tabPlace(tab).host;
   const originNow = () =>
     tabOriginOf(
       paneIds(tab.root).map((id) => workspace.terminal(id)?.spec),
@@ -376,7 +378,7 @@ function TabItem({
     [shell, subscribeAgent],
   );
   const menuAgent = useSyncExternalStore(menu.at ? subscribeAgent : noSubscribe, () =>
-    menu.at ? paneAgent(shell, tab.focused, true) : undefined,
+    menu.at ? paneAgent(shell, tab.focused, "last-known") : undefined,
   );
   const cancelUnavailable = useSyncExternalStore(menu.at ? subscribeMenu : noSubscribe, () =>
     menu.at ? tabCancelReason(shell, tab, menuAgent) : undefined,
@@ -411,7 +413,7 @@ function TabItem({
       className={cx(
         "group relative flex h-full max-w-[220px] min-w-0 shrink-0 items-center rounded-t-lg transition-colors",
         selected
-          ? "bg-terminal text-foreground shadow-[inset_0_1px_0_var(--line-strong),inset_1px_0_0_var(--line),inset_-1px_0_0_var(--line)]"
+          ? "bg-terminal text-foreground shadow-[inset_0_1px_0_var(--tm-line-strong),inset_1px_0_0_var(--tm-line),inset_-1px_0_0_var(--tm-line)]"
           : "text-muted hover:bg-hover hover:text-foreground",
       )}
       onDragStart={(event) => {
@@ -475,7 +477,7 @@ function TabItem({
           onAuxClick={(event) => {
             if (event.button === 1) {
               event.preventDefault();
-              shell.requestCloseTab(tab.id);
+              shell.tabs.requestCloseTab(tab.id);
             }
           }}
           onKeyDown={(event) => {
@@ -493,9 +495,13 @@ function TabItem({
             }
           }}
         >
-          <TerminalMark
-            className={cx("size-3.5 shrink-0", selected ? "text-accent" : "text-faint")}
-          />
+          {tab.kind === "preview" ? (
+            <WebPage className="size-3.5 shrink-0" />
+          ) : (
+            <TerminalMark
+              className={cx("size-3.5 shrink-0", selected ? "text-accent" : "text-faint")}
+            />
+          )}
           <span className="min-w-0 flex-1 truncate">{name}</span>
           {recording && (
             <span id={recordingId} className="text-xs text-error">
@@ -552,7 +558,7 @@ function TabItem({
           label={`Close ${name}`}
           icon={<Close />}
           {...(closeChord ? { kbd: closeChord } : {})}
-          onClick={() => shell.requestCloseTab(tab.id)}
+          onClick={() => shell.tabs.requestCloseTab(tab.id)}
         />
       </span>
       {menu.at && (

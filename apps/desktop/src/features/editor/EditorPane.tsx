@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { Button, IconButton } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
@@ -30,7 +30,7 @@ import { savePill } from "./save-state.ts";
 import "./editor.css";
 
 /** The header's save state (spec 11-R14), or none before there is text. */
-export function saveState(doc: EditorDoc): { tone: PillTone; text: string } | undefined {
+function saveState(doc: EditorDoc): { tone: PillTone; text: string } | undefined {
   if (doc.body.kind !== "text") return undefined;
   return savePill({
     readOnly: doc.body.readOnly !== undefined,
@@ -44,6 +44,11 @@ export function saveState(doc: EditorDoc): { tone: PillTone; text: string } | un
 /** Control and format characters, such as bidi overrides, never reach the header. */
 function plain(text: string): string {
   return text.replace(/[\p{Cc}\p{Cf}]/gu, "");
+}
+
+/** The same safe basename for the document and its enclosing phone screen. */
+export function editorFileName(path: string): string {
+  return plain(path.slice(path.lastIndexOf("/") + 1));
 }
 
 function lineEndingLabel(body: Extract<EditorDoc["body"], { kind: "text" }>): string | undefined {
@@ -60,11 +65,13 @@ export function EditorPane({
   projectId,
   shell,
   suspended = false,
+  phoneFiles = false,
 }: {
   store: EditorStore;
   suspended?: boolean;
+  phoneFiles?: boolean;
   projectId: string | undefined;
-  shell: AppShell;
+  shell: Workbench;
 }) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const doc = projectId === undefined ? undefined : snapshot.docs.get(projectId);
@@ -78,6 +85,7 @@ export function EditorPane({
     <div hidden={suspended} inert={suspended}>
       <DocumentView
         key={doc.generation}
+        phoneFiles={phoneFiles}
         doc={doc}
         store={store}
         shell={shell}
@@ -89,15 +97,17 @@ export function EditorPane({
 }
 
 function DocumentView({
+  phoneFiles,
   doc,
   store,
   shell,
   asking,
   navigator,
 }: {
+  phoneFiles: boolean;
   doc: EditorDoc;
   store: EditorStore;
-  shell: AppShell;
+  shell: Workbench;
   asking: EditorSnapshot["asking"];
   navigator: Navigator | undefined;
 }) {
@@ -129,7 +139,9 @@ function DocumentView({
   }, [store, projectId, comparing, compareRound]);
 
   // Closing returns to the session the user was in.
-  const leave = () => shell.focusActivePane();
+  const leave = () => {
+    if (!phoneFiles) shell.focusActivePane();
+  };
   const close = () => {
     void store.close(projectId).then((closed) => {
       if (closed) leave();
@@ -142,7 +154,7 @@ function DocumentView({
       else if (result === "kept") requestAnimationFrame(() => store.focus(projectId));
     });
   };
-  const name = plain(path.slice(path.lastIndexOf("/") + 1));
+  const name = editorFileName(path);
   const crumbs = plain(path).split("/");
   const state = saveState(doc);
   const text = doc.body.kind === "text" ? doc.body : undefined;
@@ -180,13 +192,15 @@ function DocumentView({
   return (
     <section className="tm-editor" aria-label={`Editor: ${plain(path)}`}>
       <header className="tm-editor-head">
-        <IconButton
-          size="sm"
-          label="Back to terminal"
-          data-tip="Back to terminal"
-          icon={<ArrowLeft />}
-          onClick={close}
-        />
+        {!phoneFiles && (
+          <IconButton
+            size="sm"
+            label="Back to terminal"
+            data-tip="Back to terminal"
+            icon={<ArrowLeft />}
+            onClick={close}
+          />
+        )}
         <nav className="tm-editor-crumbs" aria-label="File location">
           <span>{plain(doc.host)}</span>
           <ChevronRight />

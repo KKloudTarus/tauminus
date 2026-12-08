@@ -21,8 +21,11 @@ fn separate_failed_turns_reach_the_view_with_distinct_result_serials() {
         project: None,
         state: AgentState::launched(HostTime(1)),
         question: None,
+        confirmed_rule: None,
+        outranked_rule: None,
         attached: None,
         unseen: false,
+        phone_unseen: false,
         cancel_report: 0,
         conversation: None,
         tracking: Default::default(),
@@ -67,6 +70,13 @@ fn the_matrix_serialises_to_the_ipc_type_the_launcher_and_settings_read() {
     assert_eq!(claude["status"], "hook");
     assert!(claude["statusNote"].as_str().is_some());
     assert_eq!(claude["preToolHook"]["state"], "available");
+    assert_eq!(
+        claude["guardedLaunch"],
+        serde_json::json!({
+            "state": "unavailable",
+            "reason": tauminus_app::guard_broker::launch::CLAUDE_GUARD_UNAVAILABLE
+        })
+    );
 
     let codex = &rows[1];
     assert_eq!(codex["guardedLaunch"]["state"], "unavailable");
@@ -95,9 +105,14 @@ fn the_matrix_follows_the_host_family_it_is_asked_for() {
     let claude = &windows[0];
     assert_eq!(claude["status"], "osc7501");
     assert_eq!(claude["preToolHook"]["state"], "unavailable");
-    assert_ne!(claude["preToolHook"]["reason"].as_str().unwrap(), "");
+    assert!(
+        claude["preToolHook"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Windows")
+    );
 
-    // Before the host's OS is known, the hook is limited to POSIX hosts.
+    // The CLI cannot enforce the guard on any host family.
     let unknown = serde_json::to_value(agent_capabilities(None)).unwrap();
     let claude = &unknown[0];
     assert_eq!(claude["preToolHook"]["state"], "limited");
@@ -106,6 +121,13 @@ fn the_matrix_follows_the_host_family_it_is_asked_for() {
             .as_str()
             .unwrap()
             .contains("POSIX")
+    );
+    assert_eq!(
+        claude["guardedLaunch"],
+        serde_json::json!({
+            "state": "unavailable",
+            "reason": tauminus_app::guard_broker::launch::CLAUDE_GUARD_UNAVAILABLE
+        })
     );
 
     let family: HostFamilyView = serde_json::from_str("\"windows\"").unwrap();
@@ -206,13 +228,24 @@ mod sessions {
             serde_json::json!({
                 "kind": "rows",
                 "rows": [{
+                    "agent": LaunchToken::from_bytes([1; 16]).as_str(),
                     "key": { "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$1" },
                     "cli": "claude-code",
                     "projectId": null,
                     "activity": "needsInput",
                     "inputKind": "permission",
+                    "question": null,
+                    "askedMs": null,
                     "result": null,
+                    "resultSerial": "0",
                     "source": "hook",
+                    "explanation": {
+                        "confirmed": {
+                            "source": "hook", "observedMs": 1_700_000_000_500.0,
+                            "text": "Needs input (permission)", "rule": null, "version": null
+                        },
+                        "disagreement": null, "cause": null
+                    },
                     "stale": true,
                     "changedMs": 1_700_000_000_500.0,
                     "confirmedMs": 1_700_000_000_500.0,
@@ -224,6 +257,134 @@ mod sessions {
                     "pane": null,
                     "startOrder": "000000006553f100000l0000000000000001",
                 }]
+            })
+        );
+    }
+
+    #[test]
+    fn session_info_serialises_the_visible_change_and_its_confirming_report() {
+        use tauminus_app::ports::{PaneSignal, RuleRef};
+        use tauminus_domain::agent_status::ScreenReport;
+        use tauminus_domain::osc_status::StatusState;
+
+        let agents = agents();
+        let session = SessionKey::try_from(key(None, "$1")).unwrap();
+        agents
+            .discovered(session.clone(), None, Some(AgentCli::Codex), None)
+            .unwrap();
+        let stream = SessionId::new(42);
+        agents
+            .attach(agents.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let observe = |evidence, rule| {
+            agents
+                .pane(stream, &PaneSignal::Evidence { evidence, rule })
+                .unwrap();
+            let rows = agents.rows();
+            serde_json::to_value(AgentRowView::from(&rows[0])).unwrap()
+        };
+        let stamp = |seq, elapsed_ms: u64| Stamp {
+            seq,
+            at: HostTime(1_700_000_000_000 + elapsed_ms),
+        };
+
+        let working = observe(Evidence::Osc7501(stamp(1, 50), StatusState::Working), None);
+        assert_eq!(working["activity"], "working");
+        assert_eq!(working["changedMs"], 1_700_000_000_050.0);
+
+        let prompt = observe(
+            Evidence::Screen(
+                stamp(1, 100),
+                ScreenReport::NeedsInput(Some(InputKind::Permission)),
+            ),
+            Some(RuleRef {
+                agent: "demo".into(),
+                version: 7,
+                rule: "permission".into(),
+                evidence: "Allow edit?".into(),
+                overridden: false,
+            }),
+        );
+        assert_eq!(prompt["activity"], "needsInput");
+        assert_eq!(prompt["inputKind"], "permission");
+        assert_eq!(prompt["changedMs"], 1_700_000_000_100.0);
+        assert_eq!(
+            prompt["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "screen", "observedMs": 1_700_000_000_100.0,
+                "text": "Allow edit?", "rule": "permission", "version": 7
+            })
+        );
+
+        let cleared = observe(Evidence::Screen(stamp(2, 300), ScreenReport::Idle), None);
+        assert_eq!(cleared["activity"], "working");
+        assert_eq!(cleared["changedMs"], 1_700_000_000_300.0);
+        assert_eq!(
+            cleared["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "osc7501", "observedMs": 1_700_000_000_050.0,
+                "text": "Working", "rule": null, "version": null
+            })
+        );
+    }
+
+    #[test]
+    fn session_info_explains_a_held_permission_until_the_broker_releases_it() {
+        use tauminus_app::ports::PaneSignal;
+        use tauminus_domain::osc_status::StatusState;
+
+        let agents = agents();
+        let session = SessionKey::try_from(key(None, "$1")).unwrap();
+        let token = LaunchToken::from_bytes([1; 16]);
+        agents
+            .discovered(
+                session.clone(),
+                Some(token.clone()),
+                Some(AgentCli::Codex),
+                None,
+            )
+            .unwrap();
+        let stream = SessionId::new(42);
+        agents
+            .attach(agents.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let ipc_row = || serde_json::to_value(AgentRowView::from(&agents.rows()[0])).unwrap();
+        agents.set_guard_permissions([(session.host.clone(), token)].into_iter().collect());
+        let held = ipc_row();
+        assert_eq!(held["activity"], "needsInput");
+        assert_eq!(held["inputKind"], "permission");
+        assert_eq!(
+            held["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "hook", "observedMs": 1_700_000_000_000.0,
+                "text": "Agent hook is waiting for permission", "rule": null, "version": null
+            })
+        );
+        let stamp = Stamp {
+            seq: 1,
+            at: HostTime(1_700_000_000_050),
+        };
+        agents
+            .pane(
+                stream,
+                &PaneSignal::Evidence {
+                    evidence: Evidence::Osc7501(stamp, StatusState::Working),
+                    rule: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ipc_row()["explanation"]["confirmed"],
+            held["explanation"]["confirmed"]
+        );
+        agents.set_guard_permissions(Default::default());
+        let released = ipc_row();
+        assert_eq!(released["activity"], "working");
+        assert_eq!(
+            released["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "osc7501", "observedMs": 1_700_000_000_050.0,
+                "text": "Working", "rule": null, "version": null
             })
         );
     }
@@ -780,7 +941,7 @@ mod runtime {
         assert!(!watching.contains(&HostId::parse("prod").unwrap()));
     }
 
-    /// A guarded Windows host, through `agent_start` as the app composes it:
+    /// A guarded Windows host, through all three Claude launch commands:
     /// the host gate, the launch guard, the broker and the helper installer,
     /// over the production saved hosts on a connection whose SFTP home is a
     /// drive path. The refusal says the helper has no Windows build, the host
@@ -795,7 +956,7 @@ mod runtime {
         let _inside = tauri::async_runtime::handle().inner().enter();
         let mut request = start_request("claude-code", "web-app");
         request["request"]["hostId"] = json!("prod");
-        let error = call(&app, "agent_start", request).unwrap_err();
+        let error = call(&app, "agent_start", request.clone()).unwrap_err();
         assert_eq!(error["code"], "unsupported");
         assert_eq!(
             error["message"],
@@ -804,6 +965,34 @@ mod runtime {
                 Unavailable::WindowsHost.message()
             )
         );
+        request["size"] = json!({"cols": 80, "rows": 24});
+        request["onOutput"] = json!("__CHANNEL__:2");
+        request["onExit"] = json!("__CHANNEL__:3");
+        let plain_error = call(&app, "agent_open_plain", request).unwrap_err();
+        assert_eq!(plain_error, error);
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        assert!(state.sessions.rows().is_empty());
+        // A conversation already on this host reaches the same gate on resume.
+        let key = SessionKey::new(
+            HostRef::Saved(hosts.id.clone()),
+            RuntimeInstance::tmux(1, 1_700_000_000),
+            RuntimeId::parse("$9").unwrap(),
+        );
+        state
+            .sessions
+            .discovered(key.clone(), None, Some(AgentCli::ClaudeCode), None)
+            .unwrap();
+        state
+            .sessions
+            .set_conversation(&key, tauminus_domain::AgentRef::parse("abc").unwrap())
+            .unwrap();
+        let resume_error = call(
+            &app,
+            "agent_resume",
+            json!({ "key": AgentKeyView::from(&key) }),
+        )
+        .unwrap_err();
+        assert_eq!(resume_error, error);
         assert!(
             hosts
                 .host
@@ -812,8 +1001,9 @@ mod runtime {
             hosts.host.record(|host| host.execs.clone())
         );
         assert!(tmux.starts.lock().unwrap().is_empty());
-        let state = tauri::Manager::state::<AgentsState>(&app);
-        assert_eq!(state.sessions.rows(), []);
+        let rows = state.sessions.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, key);
         assert!(!state.watching.contains(&hosts.id));
         let guard = tauri::Manager::state::<crate::guard::GuardState>(&app);
         let broker = &guard.0.as_ref().expect("the guard is composed").broker;
@@ -1678,7 +1868,7 @@ mod runtime {
     #[derive(Default)]
     struct Scripted {
         scripts: Mutex<Vec<Vec<Act>>>,
-        froms: Mutex<Vec<Option<tauminus_domain::agent_journal::Position>>>,
+        start_positions: Mutex<Vec<Option<tauminus_domain::agent_journal::Position>>>,
     }
 
     struct ScriptedStream(Vec<Act>);
@@ -1710,7 +1900,7 @@ mod runtime {
             from: Option<tauminus_domain::agent_journal::Position>,
         ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>>
         {
-            self.froms.lock().unwrap().push(from);
+            self.start_positions.lock().unwrap().push(from);
             let mut scripts = self.scripts.lock().unwrap();
             let script = (!scripts.is_empty()).then(|| scripts.remove(0));
             Box::pin(async move {
@@ -1815,12 +2005,12 @@ mod runtime {
         // Both lines were applied: the prompt shows, stale for the stream that
         // ended, which marks a gap that the next line ends.
         assert_eq!(shown(&sessions), (Activity::NeedsInput, true, false));
-        assert_eq!(source.froms.lock().unwrap().len(), 1);
+        assert_eq!(source.start_positions.lock().unwrap().len(), 1);
         pass(std::time::Duration::from_secs(6)).await;
         // The second stream was asked for the position after the applied lines,
         // and its line applies.
         assert_eq!(
-            source.froms.lock().unwrap()[1],
+            source.start_positions.lock().unwrap()[1],
             Some(Position {
                 generation: 1,
                 offset: after
@@ -1853,7 +2043,10 @@ mod runtime {
         assert!(stale && !hooks);
         pass(std::time::Duration::from_secs(6)).await;
 
-        assert_eq!(source.froms.lock().unwrap().as_slice(), [None, None]);
+        assert_eq!(
+            source.start_positions.lock().unwrap().as_slice(),
+            [None, None]
+        );
         assert_eq!(shown(&sessions), (Activity::Working, false, true));
         task.abort();
     }
@@ -3539,6 +3732,7 @@ mod runtime {
                 journal_retry: JOURNAL_RETRY,
                 watched: watched.clone(),
             },
+            None,
         );
         let web = HostRef::Saved(HostId::parse("web").unwrap());
         let key = SessionKey::new(
@@ -3663,6 +3857,7 @@ mod runtime {
                 journal_retry: JOURNAL_RETRY,
                 watched: Watched::default(),
             },
+            None,
         );
         (state, helper)
     }
@@ -3877,7 +4072,7 @@ mod runtime {
         )
         .await;
         settle_tasks().await;
-        assert_eq!(source.froms.lock().unwrap().len(), 1);
+        assert_eq!(source.start_positions.lock().unwrap().len(), 1);
         let running = |state: &AgentsState| {
             state.feeds.lock().unwrap()[&id]
                 .journal
@@ -3915,7 +4110,7 @@ mod runtime {
         )
         .await;
         settle_tasks().await;
-        assert_eq!(source.froms.lock().unwrap().len(), 2);
+        assert_eq!(source.start_positions.lock().unwrap().len(), 2);
         assert!(running(&state));
         // The same link again: the reader stays and is nudged, not started again.
         start_feeds(
@@ -3927,7 +4122,7 @@ mod runtime {
         )
         .await;
         settle_tasks().await;
-        assert_eq!(source.froms.lock().unwrap().len(), 2);
+        assert_eq!(source.start_positions.lock().unwrap().len(), 2);
     }
 
     /// A caller that read the link before the host was removed and restored
@@ -4090,7 +4285,7 @@ mod runtime {
         .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(helper.probes.load(Ordering::SeqCst), 1);
-        assert_eq!(source.froms.lock().unwrap().len(), 0);
+        assert_eq!(source.start_positions.lock().unwrap().len(), 0);
 
         // The shared link connects: the helper is found and the journal read.
         helper.up.store(true, Ordering::SeqCst);
@@ -4106,7 +4301,7 @@ mod runtime {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert_eq!(helper.probes.load(Ordering::SeqCst), 2);
-        assert_eq!(source.froms.lock().unwrap().len(), 1);
+        assert_eq!(source.start_positions.lock().unwrap().len(), 1);
         assert_eq!(sessions.rows()[0].state.activity(), Activity::NeedsInput);
         relink.abort();
     }
@@ -4990,6 +5185,7 @@ mod runtime {
                 journal_retry: JOURNAL_RETRY,
                 watched: Watched::default(),
             },
+            None,
         );
         (manager, state)
     }
@@ -5146,6 +5342,60 @@ mod runtime {
             seen.iter()
                 .any(|e| row(e) && e["row"]["attached"] == false && e["row"]["stale"] == true)
         });
+    }
+
+    #[test]
+    fn a_screen_only_cancel_waits_through_codex_counter_ticks() {
+        use tauminus_agents::{
+            pane::{PaneScreen, Sequence},
+            rules::RuleBook,
+        };
+
+        let (app, _scratch, tmux, _) = app("agent-cancel-counter");
+        // A saved test host loses its link and drops pane observations.
+        let request = json!({ "request": { "hostId": null, "cli": "codex", "args": [] } });
+        let key = call(&app, "agent_start", request).unwrap();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let session =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(key.clone()).unwrap())
+                .unwrap();
+        let stream = SessionId::new(42);
+        state
+            .sessions
+            .attach(state.sessions.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let mut pane = PaneScreen::new(
+            TerminalSize::new(80, 8).unwrap(),
+            "codex",
+            Arc::new(Sequence::new(1)),
+        );
+        let rules = RuleBook::built_in()
+            .rules_for(&session.host, "codex")
+            .unwrap();
+        let mut redraw = |bytes: &[u8], at| {
+            let at = HostTime(at);
+            let mut signals = Vec::new();
+            pane.feed(bytes, at, &mut signals);
+            signals.extend(pane.evaluate(tokio::time::Instant::now(), at, Some(&rules)));
+            for signal in signals {
+                state.sessions.pane(stream, &signal).unwrap();
+            }
+            serde_json::to_value(AgentRowView::from(&state.sessions.rows()[0])).unwrap()
+        };
+        let first = redraw(b"* Working (4s, esc to interrupt)", 4_000);
+        assert_eq!(first["activity"], "working");
+        assert_eq!(first["source"], "screen");
+        call(&app, "agent_cancel", json!({ "key": key })).unwrap();
+        assert_eq!(tmux.keys.lock().unwrap().len(), 1);
+        let ticking = redraw(b"\r* Working (5s, esc to interrupt)", 5_000);
+        assert_eq!(ticking["cancelReport"], 0);
+        assert_eq!(
+            ticking["explanation"]["confirmed"],
+            first["explanation"]["confirmed"]
+        );
+        let response = redraw(b"\r\x1b[K? for shortcuts", 6_000);
+        assert_eq!(response["activity"], "idle");
+        assert_eq!(response["cancelReport"], 1);
     }
 
     #[test]

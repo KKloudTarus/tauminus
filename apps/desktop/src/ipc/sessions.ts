@@ -22,7 +22,6 @@ import {
   type PaneLaunchSpec,
   type PromptKind,
   type PromptRequest,
-  type RouteSpec,
   type SessionExit,
   type SshTargetSpec,
   type SerialSpec,
@@ -41,9 +40,7 @@ export type {
   GridSize,
   LocalShellView,
   PromptKind,
-  RouteSpec,
   SessionKeyView,
-  SshTargetSpec,
   TabWindowView,
   TopologyView,
 };
@@ -62,6 +59,9 @@ export type SessionSpec =
       hostId: string | null;
       /** The host's name, This computer for a local agent. */
       hostLabel: string;
+      project?: string;
+      folder?: string;
+      hasRequest?: () => boolean;
       takeRequest?: () => AgentStartView | undefined;
       key?: AgentKeyView;
       conversation?: ConversationSpec;
@@ -154,7 +154,7 @@ export type SessionSpec =
   | { kind: "unavailable"; label: string; message: string; saved: PaneLaunchSpec };
 
 /** One page of a session's windows. */
-export interface WindowPage {
+interface WindowPage {
   /** Every window the session has. */
   total: number;
   /** How many match the query. */
@@ -296,6 +296,8 @@ export interface TerminalSession {
   readonly tmuxPane?: number;
   readonly id: number;
   write(data: string): Promise<void>;
+  /** Validates the reported agent question again at the receiving writer. */
+  answerQuestion?(key: AgentKeyView, revision: string, hotkey: string): Promise<void>;
   /**
    * Checks the current prompt and admits automatic input in one native
    * operation. It is sent only if its transport takes it at once and each
@@ -307,6 +309,12 @@ export interface TerminalSession {
     confirmed: AgentInputConfirmationView | null,
     guards: readonly AgentInputGuardView[],
   ): Promise<AgentInputGateView>;
+  /**
+   * Checks the current agent status for an explicit user send and admits the
+   * write in one native operation if its transport takes it at once and each
+   * of `guards` still holds there.
+   */
+  writeUserSend?(data: string, guards: readonly AgentInputGuardView[]): Promise<AgentInputGateView>;
   /**
    * The pane's input epoch is now `epoch`: a write decided at an older one
    * is refused where its transport takes it.
@@ -508,8 +516,11 @@ export const tauriSessions: SessionClient = {
     return {
       ...session,
       write: (data) => done(commands.sessionWrite(id, data)),
+      answerQuestion: (key, revision, hotkey) =>
+        done(commands.agentAnswer(key, id, revision, hotkey)),
       writeAutomatic: (data, confirmed, guards) =>
         unwrap(commands.agentWriteInput(id, data, confirmed, [...guards])),
+      writeUserSend: (data, guards) => unwrap(commands.agentWriteUserSend(id, data, [...guards])),
       inputChanged: (epoch) => commands.agentInputChanged(id, epoch),
       writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
       resize: (next) => done(commands.sessionResize(id, next)),

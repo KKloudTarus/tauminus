@@ -36,8 +36,8 @@ crates/
 apps/desktop/
   src-tauri/               Tauri shell: composition root, IPC commands, wire types
   src/
-    app/                   AppShell, App, CommandPalette, theme, global styles
-    design/                tokens.css and its rules test
+    app/                   Workbench, Root, Frame, CommandPalette, theme and global styles
+    design/                shared controls, tokens, component styles and design rules tests
     features/              one folder per feature, listed in "The view side"
     ipc/                   the only code that imports @tauri-apps; bindings.ts is generated; fake-*.ts for tests
   e2e/                     Playwright specs against the fakes
@@ -601,6 +601,80 @@ Bounds, with F = 64 KiB the flush size and C = 64 KiB the largest PTY read:
   reader holds (C), the reader's buffer (C), the batcher (F), and bytes in
   flight (H + F + C). That is 832 KiB, or 52 MiB for 64 sessions.
 
+### Native session load
+
+The Linux Bench job opens 64 local PTY tabs in the release desktop. Each has
+an agent screen tap and an xterm.js instance. A private loopback OpenSSH
+server accepts 20 host links and an exec channel per link for the journal.
+The fixture supplies hook lines and restores 500 additional detached
+records, 25 per host. The normal Agents list renders all 564 records.
+
+After terminal output stops, the sampler reads Linux process counters for
+60 elapsed seconds. It reports peak resident memory for the backend and
+the sum of its WebKit children separately. Idle CPU combines their user
+and kernel ticks as a percentage of one core. The SSH server, shells and
+sampler run outside those totals. The test times 40 distinct hook lines
+through the journal reader, list subscription and React row. The clock
+stops when the native webview reports the expected row label after layout,
+so it includes the return trip to Rust. The 38th sorted value is p95.
+
+The report is `bench-out/session-load.json`. The production PTY and
+flow-control constants give 832 KiB per stream and 52 MiB across 64 streams.
+The Linux release screen test at 200 columns by 50 rows measured 81,800 B
+peak heap and 1,736 B inline per model, below its 200 KiB limit. It
+exercised the alternate grid, 10,000 scrolling lines and a long OSC title.
+The agent tap can queue another 256 KiB of output per attached screen.
+
+On 2026-12-08, the release desktop ran on Ubuntu 24.04.5 under WSL2
+(Linux 6.18.58.1, Intel i5-14600KF), with WebKitGTK 2.52.6 on Xvfb.
+The one-tab and full-load samples came from the same process at
+`0f4dc909`. Each idle window exceeded 60 seconds with zero PTY output.
+
+| Measurement | One local tab | 64 tabs, 500 detached records | Full-load budget |
+| --- | ---: | ---: | ---: |
+| Backend peak RSS | 181.79 MiB | 202.09 MiB | <128 MiB, missed |
+| WebKit peak RSS | 269.68 MiB | 459.06 MiB | Report only |
+| Backend idle CPU | 0.47% | 0.60% | |
+| WebKit idle CPU | 0.57% | 1.48% | |
+| Combined idle CPU, one core | 1.03% | 2.08% | <1%, missed |
+| Status event to Agents row, p95 | — | 19.86 ms | <100 ms, passed |
+
+Backend RSS read 194.47 MiB after all 64 tabs opened and 198.55 MiB
+after the 20 links and journal channels connected. File-backed pages alone
+accounted for 147.34 MiB at the end of the one-tab sample. WebKit accounted
+for 0.92 percentage points of the 1.05-point increase in combined idle CPU.
+Two earlier full-load runs reproduced both misses at 202.16–204.30 MiB
+backend RSS and 2.05–2.17% combined CPU. Both met the latency budget
+(20.65 and 22.74 ms p95).
+
+A standalone GTK3 process on the same Xvfb host used 124.43 MiB RSS with
+one WebKitGTK webview displaying a single paragraph. The sample came from
+`/proc/<pid>/status` three seconds after `WEBKIT_LOAD_FINISHED`, at a
+1,100 × 720 window size with `WEBKIT_DISABLE_DMABUF_RENDERER=1`. The LLVM
+mapping alone occupied 44.30 MiB. This measures the native host process,
+before adding the desktop shell, PTYs or agent records.
+
+A same-host comparison used two runs of each release. Before the runtime
+pane lookup change (`f86727c0`), event-to-list p95 was 25.36 and 40.13 ms.
+With the change (`90b4b11c`), it was 18.22 and 18.79 ms. Both versions
+retained all 64 streams. The candidate used 202.73 and 202.94 MiB backend
+RSS. Combined idle CPU was higher in the candidate samples (4.58% and
+4.60%) than in the controls (2.27% and 2.97%). All four samples exceeded
+both resource budgets.
+
+A GitHub-hosted Ubuntu 22.04 run of the earlier PR code at `282cb792`
+retained all 64 streams and met the latency limit at 41.09 ms p95. Full-load
+backend RSS was 193.99 MiB, WebKit RSS was 633.01 MiB and combined idle
+CPU was 1.87% of one core. The same job measured 174.62 MiB of backend
+RSS with a single quiet PTY. [Linux report and raw artifact](https://github.com/hofang42/tauminus/actions/runs/48033323749)
+
+**Keep the cap at 64 attached streams.** Even one tab exceeded both
+budgets on this runner. Lowering the cap would restrict sessions while
+leaving the measured baseline over budget. On all three runs the 65th
+agent attachment and PTY open returned their cap reasons, all original
+stream IDs survived, and all 500 detached records stayed in the list.
+The workflow continues to fail on either resource-budget miss.
+
 ### Ending a session
 
 `close` signals the pump, which calls the stream's `Terminator` directly
@@ -628,7 +702,7 @@ every session.
 `tauminus-agents` reads an agent pane's output for screen rules and OSC
 reports ([ADR 0037](adr/0037-agent-status-from-events.md)). It plugs into the
 pump as a second tap next to the recording tap (`TapKind::Agent`), behind the
-`ScreenModel` port, and nothing is wired to the desktop yet.
+`ScreenModel` port. The desktop installs it when an agent stream is attached.
 
 ```
 Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)─► worker task
@@ -644,6 +718,14 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
   turn end (`done` or `error`) and the last report after it go out, in
   output order, so a turn end followed by `idle` keeps both. OSC 9, OSC 777
   and BEL in one chunk go out as one weak report.
+- A named root OSC 7501 `blocked` report with `kind=question` and display
+  text may include the optional Tauminus extension `tauminuskeys`. Its
+  comma-separated entries pair one ASCII letter or digit with a base64 UTF-8
+  label, separated by a dot (for example, `y.WWVz,n.Tm8` for Yes and No).
+  The phone sends the specified key once. It offers no keys for an omitted,
+  malformed or duplicate choice, or for more than nine choices. These choices
+  carry the same trust as the program writing OSC 7501 reports into the pane.
+  A label containing a Unicode format character invalidates the choices.
 - Rules read the title and the last 24 rows that hold text. A screen no rule
   matches, or two rules of the same priority with different reports, yields
   nothing. Evidence goes out only when the outcome changes.
@@ -911,23 +993,24 @@ fails closed. A guard check that fails or times out denies.
 
 ### The view side
 
-The frontend is React 19 with no router and no state library. One `AppShell`
-class (`app/shell.ts`) holds the workspace, the stores and the palette state,
-and stores are classes read through `useSyncExternalStore`. Every action runs
-through the command registry in `app/commands.ts`: a command has an id, a
-label, keywords, an availability check that returns a reason, and a handler,
-and a command with a reason never runs. `Frame.tsx` is the window frame
-(header, sidebar, work area, Inspector slot, status bar); `Root.tsx` fills it.
-The old dialogs open through `app/legacy-bridge.ts` until M9-12 deletes it.
-`design/tokens.css` is the one stylesheet that writes a colour.
-`app/styles.css` still holds the old classes until M1 and M2 replace them.
+Each desktop window has one `Workbench` (`app/workbench.ts`). It wires the
+workspace, stores and feature controllers together and owns the shared
+`WindowState`. React 19 views subscribe through `useSyncExternalStore`.
+Keyboard shortcuts and palette actions use the command registry in
+`app/commands.ts`, which checks availability before calling a handler.
+`Root.tsx` fills the header, sidebar, work area, Inspector and status bar in
+`Frame.tsx` and mounts feature dialogs when their controllers open them.
+`design/primitives.css` styles the shared controls with colours from
+`design/tokens.css`.
 
 `features/` holds one folder per feature:
 
 | Folder | Holds |
 |---|---|
-| `terminal` | `TerminalController`, `TerminalView`, input queue, ack batching, output scheduler, WebGL budget, command guard, zmodem and trigger watchers |
-| `workspace` | tabs, split-pane layout tree, `PaneTree`, `TabBar`, broadcast, saved workspaces |
+| `terminal` | `TerminalController`, `TerminalView`, broadcast input, input queue, ack batching, output scheduler, WebGL budget, command guard, zmodem and trigger watchers |
+| `workspace` | `TabController`, split-pane layout tree, `PaneTree`, tab strip and saved workspaces |
+| `agents`, `lifecycle` | Agent sessions and activity, notification targets and window lifecycle events |
+| `sidebar`, `inspector`, `editor` | Window layout, file browsing and project editing |
 | `hosts` | saved hosts sidebar, search, Add host, host and group editors, cloud and file import menus |
 | `ssh` | destination parsing, host key and secret prompts |
 | `keymap` | shortcut parsing, defaults per platform, user overrides |
@@ -939,12 +1022,15 @@ session. `TerminalView` attaches it to a DOM node on mount and detaches it on
 unmount; moving a pane remounts the view without touching the session. Terminal
 bytes never enter React state.
 
-The plan splits `AppShell`: commands move to `app/commands.ts`, each feature
-owns its controller, and new folders (`sidebar`, `projects`, `agents`,
-`inspector`, `editor`, `git`, `transfer`, `preview`, `settings`, `start`,
-`mobile`, `hosttools`) arrive with their milestones
-([plan/epic.md section 3.10](plan/epic.md#310-frontend-structure)). Legacy
-dialogs stay reachable from the palette until their replacements land.
+To measure the uncompressed JavaScript entry loaded by `index.html`, run the
+desktop production build with Vite's manifest and read the file it names.
+This reports the path and byte count for the entry alone.
+
+```sh
+cd apps/desktop
+pnpm run build --manifest
+node -e "const file = 'dist/' + require('./dist/.vite/manifest.json')['index.html'].file; console.log(file, require('node:fs').statSync(file).size, 'bytes')"
+```
 
 Every pane parses its output on the one main thread. xterm.js parses for up
 to 12 ms before it yields, so three panes flooding at once ran back to back,

@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { createPortal } from "react-dom";
+import { Button } from "@/design/Button.tsx";
+import { useDialogBack, type DialogBackRef } from "@/design/dialog-back.ts";
 import { useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
@@ -27,16 +30,17 @@ import type { TransferView } from "@/ipc/index.ts";
 import "./sftp.css";
 
 export type PaneName = "Source" | "Destination";
+const steps = ["Source", "Destination", "Files", "Review"] as const;
 function useLocation(
   client: FilesClient,
-  shell: Pick<AppShell, "unlockVaultThen">,
+  shell: { hostActions: Pick<Workbench["hostActions"], "unlockVaultThen"> },
   host: string,
   link: LinkView | undefined,
   queue: FilesStore,
   initialFolder?: string,
 ) {
   const store = useMemo(
-    () => new FilesStore(client, host, (retry) => shell.unlockVaultThen(retry)),
+    () => new FilesStore(client, host, (retry) => shell.hostActions.unlockVaultThen(retry)),
     [client, host, shell],
   );
   useEffect(() => store.followQueue(queue, host ? "remote" : "local"), [store, queue, host]);
@@ -91,29 +95,49 @@ function useReplaceConfirmation() {
   return { target, request, answer };
 }
 
+function destinationOf(row: TransferView) {
+  const { host, path } = transferDestination(row);
+  const windows = /^[A-Za-z]:[\\/]|^\\\\/u.test(path);
+  const at = windows
+    ? Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"))
+    : path.lastIndexOf("/");
+  if (at < 0 || at === path.length - 1) return undefined;
+  const folder = path.slice(0, at === 0 || (windows && at === 2) ? at + 1 : at);
+  return { host, folder, name: path.slice(at + 1) };
+}
+
 export function SftpPage({
+  initialReveal,
   client,
   shell,
   target,
   hosts,
   links,
   compact,
+  backRef,
   initialQueueOpen = false,
+  footer,
 }: {
   client: FilesClient;
-  shell: Pick<AppShell, "unlockVaultThen"> & Partial<Pick<AppShell, "settings">>;
+  shell: { hostActions: Pick<Workbench["hostActions"], "unlockVaultThen"> } & Partial<
+    Pick<Workbench, "settings">
+  >;
   target: string;
   hosts: readonly Pick<HostView, "id" | "label" | "protocol">[];
   links: ReadonlyMap<string, LinkView>;
   compact: boolean;
+  backRef?: DialogBackRef;
   initialQueueOpen?: boolean;
+  footer?: HTMLDivElement | null;
+  initialReveal?: TransferView | undefined;
 }) {
   const queue = useMemo(
-    () => sharedQueue(client, (retry) => shell.unlockVaultThen(retry)),
+    () => sharedQueue(client, (retry) => shell.hostActions.unlockVaultThen(retry)),
     [client, shell],
   );
   const [sourceHost, setSourceHost] = useState("");
-  const [destinationHost, setDestinationHost] = useState(target);
+  const [requested] = useState(() => initialReveal && destinationOf(initialReveal));
+  const [destinationHost, setDestinationHost] = useState(requested?.host ?? target);
   const source = useLocation(
     client,
     shell,
@@ -130,12 +154,19 @@ export function SftpPage({
     queue,
     shell.settings?.fileSettings.destination,
   );
-  const [step, setStep] = useState<PaneName>("Source");
+  const [step, setStep] = useState<(typeof steps)[number]>(requested ? "Destination" : "Source");
   const {
     target: confirmTarget,
     request: askReplace,
     answer: answerReplace,
   } = useReplaceConfirmation();
+  const previous = steps[steps.indexOf(step) - 1];
+  const back = confirmTarget
+    ? () => answerReplace(false)
+    : previous
+      ? () => setStep(previous)
+      : undefined;
+  useDialogBack(backRef, compact ? back : undefined);
   const [replace, setReplace] = useState(false);
   const registry = copyRegistry(client);
   const { groups, errors, working } = useSyncExternalStore(
@@ -159,18 +190,14 @@ export function SftpPage({
   }, [queue]);
   useEffect(() => (expanded ? queue.watchQueue(true) : undefined), [queue, expanded]);
   const hostNames = useMemo(() => new Map(hosts.map((host) => [host.id, host.label])), [hosts]);
-  const [reveal, setReveal] = useState<{ host: string; folder: string; name: string }>();
+  const [reveal, setReveal] = useState(requested);
   const showDestination = (row: TransferView) => {
-    const { host, path } = transferDestination(row);
-    const windows = /^[A-Za-z]:[\\/]|^\\\\/u.test(path);
-    const at = windows
-      ? Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"))
-      : path.lastIndexOf("/");
-    if (at < 0 || at === path.length - 1) return;
-    const folder = path.slice(0, at === 0 || (windows && at === 2) ? at + 1 : at);
+    const place = destinationOf(row);
+    if (!place) return;
+    const { host } = place;
     setDestinationHost(host);
     setStep("Destination");
-    setReveal({ host, folder, name: path.slice(at + 1) });
+    setReveal(place);
   };
   useEffect(() => {
     if (reveal && reveal.host === destination.host && destination.ready) {
@@ -192,7 +219,7 @@ export function SftpPage({
     mayReplace = false,
   ) => {
     const to = name === "Source" ? source : destination;
-    if (!to.ready || !registry.begin(name)) return;
+    if (!to.ready || !registry.begin(name)) return false;
     const current = to.store.currentFolder(to.which);
     const ids: number[] = [];
     let created = false;
@@ -205,13 +232,15 @@ export function SftpPage({
       if (mayReplace && replace && shell.settings?.fileSettings.confirmDuplicate !== false) {
         const label = hosts.find((host) => host.id === to.host)?.label ?? "This computer";
         const allowed = await askReplace(label + " · " + to.side.path);
-        if (!allowed || !current()) return;
+        if (!allowed || !current()) return false;
       }
       await run(to.location, ids, () => {
         created = true;
       });
+      return true;
     } catch (error) {
       registry.report(name, { host: to.host, path: to.side.path, message: messageOf(error) });
+      return false;
     } finally {
       for (const release of releases) release();
       // A detached queue store stops reading. Prune group history only from a live backend read.
@@ -234,10 +263,10 @@ export function SftpPage({
   };
   const copy = (name: PaneName, names?: readonly string[]) => {
     const from = name === "Destination" ? source : destination;
-    if (!from.ready) return;
+    if (!from.ready) return Promise.resolve(false);
     const selected = names ? new Set(names) : from.side.selected;
     const entries = from.side.entries.filter((entry) => selected.has(entry.name));
-    void perform(
+    return perform(
       name,
       (to, ids, created) =>
         copySelection(client, from.location, to, entries, replace, ids, created),
@@ -284,6 +313,7 @@ export function SftpPage({
   };
   const drop = useEffectEvent(
     async (name: PaneName, paths: readonly string[], error?: string | null) => {
+      if (compact) return;
       const model = name === "Source" ? source : destination;
       await upload(name, paths);
       if (error) registry.report(name, { host: model.host, path: model.side.path, message: error });
@@ -316,6 +346,8 @@ export function SftpPage({
         key={JSON.stringify([name, model.host, model.location.session])}
         name={name}
         model={model}
+        compact={compact}
+        choosingFiles={compact && step === "Files"}
         hosts={hosts}
         links={links}
         setHost={setHost}
@@ -328,7 +360,7 @@ export function SftpPage({
         ]
           .filter(Boolean)
           .join(" ")}
-        onCopy={(names) => copy(name, names)}
+        onCopy={(names) => void copy(name, names)}
         onPick={async (folder) => {
           try {
             const current = model.store.currentFolder(model.which);
@@ -341,70 +373,154 @@ export function SftpPage({
       />
     );
   };
+  const sourceReason = source.ready ? undefined : "Connect the source to continue";
+  const destinationReason =
+    sourceReason ??
+    (!destination.ready
+      ? "Connect the destination to continue"
+      : source.host === destination.host && source.side.path === destination.side.path
+        ? "Choose a destination other than the source folder"
+        : undefined);
+  const selected = source.side.entries.filter((entry) => source.side.selected.has(entry.name));
+  const transferReason = working
+    ? "A transfer is starting"
+    : (destinationReason ?? (selected.length ? undefined : "Select files to transfer"));
+  const setDestination = (id: string) => {
+    setReveal(undefined);
+    setDestinationHost(id);
+  };
+  const locationText = (model: PaneModel) =>
+    (model.host ? (hostNames.get(model.host) ?? model.host) : "This computer") +
+    ":" +
+    model.side.path;
+  const startTransfer = async () => {
+    const current = source.store.currentFolder(source.which);
+    if ((await copy("Destination")) && current()) {
+      source.store.setSelection(source.which, new Set());
+      setStep("Source");
+    }
+  };
+  const continueButton =
+    step === "Review" ? (
+      <Button
+        variant="primary"
+        disabled={Boolean(transferReason)}
+        {...(transferReason && { reason: transferReason })}
+        onClick={() => void startTransfer()}
+      >
+        Start transfer
+      </Button>
+    ) : step === "Files" ? (
+      <Button
+        variant="primary"
+        disabled={Boolean(transferReason)}
+        {...(transferReason && { reason: transferReason })}
+        onClick={() => setStep("Review")}
+      >
+        Next: review
+      </Button>
+    ) : step === "Destination" ? (
+      <Button
+        variant="primary"
+        disabled={Boolean(destinationReason)}
+        {...(destinationReason && { reason: destinationReason })}
+        onClick={() => setStep("Files")}
+      >
+        Next: files
+      </Button>
+    ) : (
+      <Button
+        variant="primary"
+        disabled={Boolean(sourceReason)}
+        {...(sourceReason && { reason: sourceReason })}
+        onClick={() => setStep("Destination")}
+      >
+        Next: destination
+      </Button>
+    );
+  const replacement = (
+    <label>
+      <input
+        type="checkbox"
+        checked={replace}
+        disabled={!sourceHost && !destinationHost}
+        onChange={(event) => setReplace(event.target.checked)}
+      />{" "}
+      Replace files of the same name
+    </label>
+  );
   return (
     <div className="sftp-page">
-      {compact && (
-        <div className="sftp-actions">
-          <button type="button" className="btn" onClick={() => setStep("Source")}>
-            Choose source
-          </button>
-          <button type="button" className="btn" onClick={() => setStep("Destination")}>
-            Choose destination
-          </button>
-        </div>
-      )}
-      <div className="sftp-panes">
-        {(!compact || step === "Source") && pane("Source", source, setSourceHost)}
-        {(!compact || step === "Destination") && (
-          <div className="sftp-arrows">
-            <button
-              className="btn"
-              type="button"
-              aria-label="Copy selected to Destination"
-              disabled={
-                !source.ready || !destination.ready || !source.side.selected.size || working
-              }
-              onClick={() => copy("Destination")}
-            >
-              {compact ? "Send" : "→"}
-            </button>
-            {!compact && (
+      {compact ? (
+        <>
+          <ol className="sftp-steps" aria-label="Transfer steps">
+            {steps.map((item) => (
+              <li key={item} aria-current={item === step ? "step" : undefined}>
+                {item}
+              </li>
+            ))}
+          </ol>
+          {(step === "Source" || step === "Files") && pane("Source", source, setSourceHost)}
+          {step === "Destination" && pane("Destination", destination, setDestination)}
+          {step === "Review" && (
+            <>
+              <dl>
+                <dt>From</dt>
+                <dd>{locationText(source)}</dd>
+                <dt>To</dt>
+                <dd>{locationText(destination)}</dd>
+                <dt>Files</dt>
+                <dd>{selected.map((entry) => entry.name).join(", ")}</dd>
+              </dl>
+              {replacement}
+              {errors.Destination?.host === destination.host &&
+                errors.Destination.path === destination.side.path && (
+                  <p role="alert">{errors.Destination.message}</p>
+                )}
+            </>
+          )}
+          {footer ? createPortal(continueButton, footer) : continueButton}
+        </>
+      ) : (
+        <>
+          <div className="sftp-panes">
+            {pane("Source", source, setSourceHost)}
+            <div className="sftp-arrows">
               <button
-                className="btn"
+                className="tm-btn"
+                type="button"
+                aria-label="Copy selected to Destination"
+                disabled={
+                  !source.ready || !destination.ready || !source.side.selected.size || working
+                }
+                onClick={() => void copy("Destination")}
+              >
+                →
+              </button>
+              <button
+                className="tm-btn"
                 type="button"
                 aria-label="Copy selected to Source"
                 disabled={
                   !source.ready || !destination.ready || !destination.side.selected.size || working
                 }
-                onClick={() => copy("Source")}
+                onClick={() => void copy("Source")}
               >
                 ←
               </button>
-            )}
+            </div>
+            {pane("Destination", destination, setDestination)}
           </div>
-        )}
-        {(!compact || step === "Destination") &&
-          pane("Destination", destination, (id) => {
-            setReveal(undefined);
-            setDestinationHost(id);
-          })}
-      </div>
-      <label>
-        <input
-          type="checkbox"
-          checked={replace}
-          disabled={!sourceHost && !destinationHost}
-          onChange={(event) => setReplace(event.target.checked)}
-        />{" "}
-        Replace files of the same name
-      </label>
+          {replacement}
+        </>
+      )}
       {confirmTarget && (
         <fieldset aria-label="Confirm file replacement">
           <legend>Allow this transfer to replace files of the same name in {confirmTarget}?</legend>
-          <button type="button" className="btn" onClick={() => answerReplace(false)}>
+          <button type="button" className="tm-btn" onClick={() => answerReplace(false)}>
             Cancel
           </button>
-          <button type="button" className="btn" onClick={() => answerReplace(true)}>
+          <button type="button" className="tm-btn" onClick={() => answerReplace(true)}>
             Allow replacement
           </button>
         </fieldset>
@@ -429,7 +545,7 @@ export function SftpPage({
                 ) && (
                   <button
                     type="button"
-                    className="btn"
+                    className="tm-btn"
                     disabled={working}
                     onClick={() => {
                       setRestart(group);
@@ -440,7 +556,7 @@ export function SftpPage({
                   </button>
                 )}
               <button
-                className="btn"
+                className="tm-btn"
                 type="button"
                 onClick={() => void queue.cancelGroup(group.ids)}
               >
@@ -493,7 +609,7 @@ export function SftpPage({
           <label>
             New folder name
             <input
-              className="field"
+              className="tm-input"
               value={newFolder}
               onChange={(e) => setNewFolder(e.target.value)}
               required
@@ -510,7 +626,7 @@ export function SftpPage({
           <div>
             <button
               type="button"
-              className="btn"
+              className="tm-btn"
               disabled={working}
               onClick={() => setRestart(undefined)}
             >
@@ -518,7 +634,7 @@ export function SftpPage({
             </button>
             <button
               type="submit"
-              className="btn"
+              className="tm-btn"
               disabled={
                 working ||
                 !newFolder.trim() ||

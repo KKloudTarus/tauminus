@@ -359,6 +359,8 @@ export const commands = {
 	 *  the turn.
 	 */
 	agentCancel: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_cancel", { key })),
+	/**  Delivers one answer key to its exact live question. */
+	agentAnswer: (key: AgentKeyView, session: SessionHandle, revision: string, hotkey: string) => typedError<null, CommandError>(__TAURI_INVOKE("agent_answer", { key, session, revision, hotkey })),
 	/**
 	 *  Starts the session's conversation again in a new session; the old row
 	 *  stays.
@@ -379,6 +381,10 @@ export const commands = {
 	key: AgentKeyView,
 	stamp: string,
 } | null, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed, guards })),
+	/**  Checks a live agent before a user-requested send. */
+	agentGateUserSend: (session: SessionHandle) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session })),
+	/**  Writes an explicit send only while the target and pane guards still hold. */
+	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards })),
 	/**
 	 *  The pane of `session` left or joined a broadcast, or its sign-in state
 	 *  changed: an automatic write the view decided before `epoch` is refused
@@ -386,7 +392,7 @@ export const commands = {
 	 */
 	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
-	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
+	agentSeen: (key: AgentKeyView, device: "desktop" | "phone" | null, serial: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key, device, serial })),
 	/**  The live agent pane currently selected on this device, if any. */
 	agentNoticePane: (key: {
 	/**  The saved host; `null` for this computer. */
@@ -459,12 +465,12 @@ export const commands = {
 	 *  The open branches of the sidebar tree on this device. Hosts open and
 	 *  tab lists closed when nothing was saved or the save cannot be read.
 	 */
-	layoutOpenBranches: () => typedError<OpenBranchesSpec, CommandError>(__TAURI_INVOKE("layout_open_branches")),
+	layoutOpenBranches: (device: "desktop" | "phone" | null) => typedError<OpenBranchesSpec, CommandError>(__TAURI_INVOKE("layout_open_branches", { device })),
 	/**
 	 *  Saves the open branches of the sidebar tree on this device. At most 512
 	 *  nodes in `flipped`, none twice.
 	 */
-	layoutSaveOpenBranches: (branches: OpenBranchesSpec) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_open_branches", { branches })),
+	layoutSaveOpenBranches: (branches: OpenBranchesSpec, device: "desktop" | "phone" | null) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_open_branches", { branches, device })),
 	/**
 	 *  The sidebar saved on this device, clamped to its bounds, or `null` when
 	 *  none was saved or the save cannot be read.
@@ -1020,6 +1026,14 @@ export const commands = {
 	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
 	gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec, withCounts: boolean | null) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("git_status", { projectId, trigger, withCounts })),
 	gitDiff: (projectId: string, path: string, scope: "head" | "tabHead" | "staged" | "unstaged" | null) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
+	gitDiffNotesList: (projectId: string) => typedError<DiffNoteView[], CommandError>(__TAURI_INVOKE("git_diff_notes_list", { projectId })),
+	gitDiffNotesSave: (note: SaveDiffNoteSpec) => typedError<DiffNoteView, CommandError>(__TAURI_INVOKE("git_diff_notes_save", { note })),
+	gitDiffNotesDelete: (projectId: string, id: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("git_diff_notes_delete", { projectId, id })),
+	gitDiffNotesPrepareSend: (projectId: string) => typedError<{
+	payload: string,
+	notes: DiffNoteVersionSpec[],
+} | null, CommandError>(__TAURI_INVOKE("git_diff_notes_prepare_send", { projectId })),
+	gitDiffNotesConsume: (projectId: string, notes: DiffNoteVersionSpec[]) => typedError<number, CommandError>(__TAURI_INVOKE("git_diff_notes_consume", { projectId, notes })),
 	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
 	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
 	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
@@ -1082,6 +1096,15 @@ export type AddedProjectView = {
 	git: GitView | null,
 };
 
+/**  Answer keys belong to one live input stream and one prompt revision. */
+export type AgentAnswersView = {
+	session: string,
+	revision: string,
+	keys: ([string, string])[],
+};
+
+export type AgentAttentionView = "needsInput" | "failed" | "interrupted" | "completed";
+
 /**  One agent CLI's row of the matrix. */
 export type AgentCapabilitiesView = {
 	/**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
@@ -1095,6 +1118,20 @@ export type AgentCapabilitiesView = {
 	structured: SupportView,
 	resume: SupportView,
 	preToolHook: SupportView,
+};
+
+export type AgentEvidenceView = {
+	source: EvidenceSourceView,
+	observedMs: number | null,
+	text: string,
+	rule: string | null,
+	version: number | null,
+};
+
+export type AgentExplanationView = {
+	confirmed: AgentEvidenceView,
+	disagreement: AgentEvidenceView | null,
+	cause: string | null,
 };
 
 export type AgentInputConfirmationView = {
@@ -1142,13 +1179,13 @@ export type AgentListEventView = AgentListEventView_Serialize | AgentListEventVi
  *  What the list stream sends: every row first, and again after the view
  *  fell behind; then one change per update.
  */
-export type AgentListEventView_Deserialize = ({ kind: "rows"; rows: AgentRowView_Deserialize[] }) & { key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Deserialize }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { row?: never; rows?: never };
+export type AgentListEventView_Deserialize = ({ kind: "rows"; rows: AgentRowView_Deserialize[] }) & { attention?: never; key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Deserialize; attention?: AgentAttentionView | null }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { attention?: never; row?: never; rows?: never };
 
 /**
  *  What the list stream sends: every row first, and again after the view
  *  fell behind; then one change per update.
  */
-export type AgentListEventView_Serialize = ({ kind: "rows"; rows: AgentRowView_Serialize[] }) & { key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Serialize }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { row?: never; rows?: never };
+export type AgentListEventView_Serialize = ({ kind: "rows"; rows: AgentRowView_Serialize[] }) & { attention?: never; key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Serialize; attention?: AgentAttentionView | null }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { attention?: never; row?: never; rows?: never };
 
 /**  One agent session of the Agents list. */
 export type AgentRowView = AgentRowView_Serialize | AgentRowView_Deserialize;
@@ -1166,12 +1203,15 @@ export type AgentRowView_Deserialize = {
 	inputKind: InputKindView | null,
 	/**  Display text supplied by the current request, when available. */
 	question: string | null,
+	/**  Single-key answers explicitly supplied by this question. */
+	answers?: AgentAnswersView | null,
 	/**  When this question text first appeared, on the host's clock. */
 	askedMs: number | null,
 	result: TurnResultView | null,
 	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
 	resultSerial: string,
 	source: EvidenceSourceView | null,
+	explanation: AgentExplanationView | null,
 	/**
 	 *  Evidence may have been missed: a lost link, a detach or a journal
 	 *  gap. The status may be cached.
@@ -1184,6 +1224,8 @@ export type AgentRowView_Deserialize = {
 	attached: boolean,
 	/**  A Completed or Failed result this device has not shown. */
 	unseen: boolean,
+	/**  Present for a result the phone has not shown. */
+	phoneUnseen?: boolean | null,
 	/**  Changes on fresh status evidence after a local cancel request. */
 	cancelReport: number,
 	/**  The agent CLI's conversation id, to resume it; never the identity. */
@@ -1215,12 +1257,15 @@ export type AgentRowView_Serialize = {
 	inputKind: InputKindView | null,
 	/**  Display text supplied by the current request, when available. */
 	question: string | null,
+	/**  Single-key answers explicitly supplied by this question. */
+	answers?: AgentAnswersView | null,
 	/**  When this question text first appeared, on the host's clock. */
 	askedMs: number | null,
 	result: TurnResultView | null,
 	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
 	resultSerial: string,
 	source: EvidenceSourceView | null,
+	explanation?: AgentExplanationView | null,
 	/**
 	 *  Evidence may have been missed: a lost link, a detach or a journal
 	 *  gap. The status may be cached.
@@ -1233,6 +1278,8 @@ export type AgentRowView_Serialize = {
 	attached: boolean,
 	/**  A Completed or Failed result this device has not shown. */
 	unseen: boolean,
+	/**  Present for a result the phone has not shown. */
+	phoneUnseen?: boolean | null,
 	/**  Changes on fresh status evidence after a local cancel request. */
 	cancelReport: number,
 	/**  The agent CLI's conversation id, to resume it; never the identity. */
@@ -1448,7 +1495,7 @@ export type CloudPlanned = {
 
 /**  What an import would do, for the user to accept by `token`. */
 export type CloudPreview = {
-	token: number,
+	previewId: number,
 	/**  The program that ran, so the user sees which. */
 	program: string,
 	account: string,
@@ -1525,6 +1572,26 @@ export type CrumbView = {
 export type DependencyActionView = "install" | "update";
 
 export type DependencyStatusView = "notInstalled" | "upToDate" | "updateAvailable" | "unsupported" | "unknown" | "checkFailed";
+
+export type DiffNoteSideSpec = "old" | "new";
+
+export type DiffNoteVersionSpec = {
+	id: string,
+	revision: number,
+};
+
+export type DiffNoteView = {
+	id: string,
+	projectId: string,
+	path: string,
+	side: DiffNoteSideSpec,
+	startLine: number,
+	endLine: number,
+	quoted: string,
+	body: string,
+	createdMs: number,
+	revision: number,
+};
 
 /**  Which way an offer's files go. */
 export type Direction = 
@@ -2457,7 +2524,7 @@ export type IdentityView = {
 	/**  This device shares it through sync. */
 	sync: boolean,
 	/**  Where a password manager holds a secret: names only. */
-	references: SecretRefsSpec,
+	references: SecretRefsView,
 };
 
 /**  Where the hosts come from. */
@@ -2677,7 +2744,7 @@ export type KnownHostView = {
 	source: string,
 	status: string,
 	line: number,
-	token: string | null,
+	lineDigest: string | null,
 };
 
 export type KnownView = "yes" | "no" | "unknown";
@@ -2937,31 +3004,31 @@ export type PaneLaunchSpec = PaneLaunchSpec_Serialize | PaneLaunchSpec_Deseriali
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec_Deserialize = ({ kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; witness?: never } | 
+export type PaneLaunchSpec_Deserialize = ({ kind: "preview"; rule: string | null }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; rule?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; witness?: never } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.
  */
 ({ kind: "session"; hostId: string; instance: string; runtimeId: string; witness: number | null; 
 /**  The person detached the tab: a restore shows it detached. */
-detached?: boolean; conversation?: ConversationSpec_Deserialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
+detached?: boolean; conversation?: ConversationSpec_Deserialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
 /**  Shown in an error state; opens nothing. */
-({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation?: ConversationSpec_Deserialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
+({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation?: ConversationSpec_Deserialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
 
 /**
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec_Serialize = ({ kind: "diff"; path: string; root: string; scope: string | null; opener: string | null; editorPath: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; witness?: never } | 
+export type PaneLaunchSpec_Serialize = ({ kind: "preview"; rule: string | null }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "diff"; path: string; root: string; scope: string | null; opener: string | null; editorPath: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; rule?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; witness?: never } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.
  */
 ({ kind: "session"; hostId: string; instance: string; runtimeId: string; witness: number | null; 
 /**  The person detached the tab: a restore shows it detached. */
-detached: boolean; conversation: ConversationSpec_Serialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
+detached: boolean; conversation: ConversationSpec_Serialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
 /**  Shown in an error state; opens nothing. */
-({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation: ConversationSpec_Serialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
+({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation: ConversationSpec_Serialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
 
 export type PaneLayoutClass = "desktop" | "phone";
 
@@ -3024,6 +3091,11 @@ export type PlainAgentOpened = {
 
 export type PlanReply = { kind: "offered"; plan: InstallPlanView } | { kind: "refused"; refusal: RefusalView };
 
+export type PreparedDiffNotesView = {
+	payload: string,
+	notes: DiffNoteVersionSpec[],
+};
+
 export type PreparedView = {
 	handle: number,
 	/**
@@ -3062,6 +3134,8 @@ export type PreviewBounds = {
 
 /**  What the tab hears from the view. */
 export type PreviewEventSpec = 
+/**  A load on the checked loopback origin. Only a finished address within the path limit is sent. */
+{ kind: "page"; address: string | null; loading: boolean } | 
 /**
  *  A navigation, popup or download the view refused. `url` is cleaned,
  *  has no query, fragment or user part, and is cut to 200 bytes.
@@ -3437,6 +3511,17 @@ export type S3Input = {
 	secret: string,
 };
 
+export type SaveDiffNoteSpec = {
+	id: string | null,
+	projectId: string,
+	path: string,
+	side: DiffNoteSideSpec,
+	startLine: number,
+	endLine: number,
+	quoted: string,
+	body: string,
+};
+
 export type SavedTabSpec = SavedTabSpec_Serialize | SavedTabSpec_Deserialize;
 
 export type SavedTabSpec_Deserialize = {
@@ -3498,6 +3583,13 @@ export type SecretRefsSpec = {
 	password?: SecretRefSpec | null,
 	privateKey?: SecretRefSpec | null,
 	passphrase?: SecretRefSpec | null,
+};
+
+/**  The locations returned by identities_list. Write requests keep their existing slot names. */
+export type SecretRefsView = {
+	passwordRef: SecretRefSpec | null,
+	privateKeyRef: SecretRefSpec | null,
+	passphraseRef: SecretRefSpec | null,
 };
 
 /**  A host as the user saw it. */
@@ -3862,7 +3954,7 @@ export type SshConfigImported = {
 
 /**  The config as read, for the user to choose from by `token`. */
 export type SshConfigPreview = {
-	token: number,
+	previewId: number,
 	/**  The first 10 000 aliases, in the config's order. */
 	hosts: SshConfigHost[],
 	/**  How many aliases the config names in all. */

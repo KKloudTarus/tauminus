@@ -1,23 +1,24 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { Power } from "@/design/icons.tsx";
-import type { MenuEntry } from "@/design/Menu.tsx";
+import type { MenuItem } from "@/design/Menu.tsx";
 import { linkIsUp } from "@/features/hosts/inventory-store.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
-import { statusWord, type ListedAgent } from "./agents-list.ts";
+import { cancelRefusal, statusWord, type ListedAgent } from "./agents-list.ts";
 
-export function cancelReason(shell: AppShell, row: ListedAgent | undefined): string | undefined {
-  if (!row || row.activity === "unknown") return "Agent status is unknown";
+export function cancelReason(shell: Workbench, row: ListedAgent | undefined): string | undefined {
+  const refusal = row && cancelRefusal(row);
+  if (!row || refusal === "unknown") return "Agent status is unknown";
   if (row.cancelling) return "Waiting for confirmation from the agent";
-  if (row.activity === "idle") return `Nothing to cancel: ${statusWord(row)}`;
+  if (refusal === "idle") return `Nothing to cancel: ${statusWord(row)}`;
   if (row.cli === "custom" || row.cli === null) return "This agent has no known cancel key";
   if (row.key.runtimeId === "pty") {
-    const pane = shell.plainAgentPane(row.key)?.pane;
+    const pane = shell.agentActivity.plainAgentPane(row.key)?.pane;
     if (
       !row.attached ||
-      row.stale ||
+      refusal === "stale" ||
       pane === undefined ||
       shell.workspace.terminal(pane)?.getStatus().kind !== "running"
     )
@@ -25,7 +26,10 @@ export function cancelReason(shell: AppShell, row: ListedAgent | undefined): str
     return undefined;
   }
   const hostId = row.key.hostId;
-  if (row.stale || (hostId !== null && !linkIsUp(shell.getState().hostLinks.get(hostId)))) {
+  if (
+    refusal === "stale" ||
+    (hostId !== null && !linkIsUp(shell.getState().hostLinks.get(hostId)))
+  ) {
     const host =
       shell.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId)?.label ??
       hostId ??
@@ -37,13 +41,13 @@ export function cancelReason(shell: AppShell, row: ListedAgent | undefined): str
 
 /** Both menus send the same request against the selected agent record. */
 export function cancelAgentAction(
-  shell: AppShell,
+  shell: Workbench,
   row: ListedAgent | undefined,
   label: string,
   session: string,
   reason = cancelReason(shell, row),
   current?: () => ListedAgent | undefined,
-): MenuEntry {
+): MenuItem {
   const action = { label, icon: <Power />, danger: true };
   if (reason || !row) return { ...action, reason: reason ?? "Agent status is unknown" };
   return {

@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useCallback, useId, useSyncExternalStore } from "react";
-import type { AppShell } from "@/app/shell.ts";
-import { paneAgent } from "./AgentTabStatus.tsx";
+import type { Workbench } from "@/app/workbench.ts";
+import { paneAgent } from "@/features/agents/pane-agent.ts";
 import type { PaneId } from "./layout.ts";
 
-export function AgentModeInfo({ shell, paneId }: { shell: AppShell; paneId: PaneId }) {
+export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: PaneId }) {
   const id = useId();
   const terminal = shell.workspace.terminal(paneId);
   const subscribe = useCallback(
@@ -24,7 +24,7 @@ export function AgentModeInfo({ shell, paneId }: { shell: AppShell; paneId: Pane
     [shell, terminal],
   );
   const row = useSyncExternalStore(subscribe, () => {
-    const candidate = paneAgent(shell, paneId, true);
+    const candidate = paneAgent(shell, paneId, "last-known");
     if (!candidate || terminal?.spec.kind === "plain-agent") return candidate;
     // A PTY can show any window in its session. Only a bound control pane
     // identifies which process the launch settings belong to.

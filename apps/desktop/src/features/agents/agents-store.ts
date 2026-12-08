@@ -11,6 +11,7 @@
 // O(n log n) on the events that regroup.
 
 import {
+  type AgentAttentionView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
@@ -54,7 +55,7 @@ export function reportedInputLabel(snapshot: AgentsSnapshot | undefined): string
 }
 
 /** The region's own chrome: the divider share and whether the region is collapsed. Memory only. */
-export interface AgentsChrome {
+interface AgentsChrome {
   readonly share: number;
   readonly collapsed: boolean;
 }
@@ -99,6 +100,8 @@ function reuseGroups(
   }));
 }
 
+type UnreadMark = Pick<AgentRowView, "activity" | "result" | "resultSerial">;
+
 /**
  * The Agents list of every host. `start` opens the one stream and `dispose`
  * closes it; between them every event makes a new snapshot. The order of a row
@@ -107,6 +110,7 @@ function reuseGroups(
 export class AgentsStore {
   readonly #client: AgentsClient;
   readonly #listeners = new Set<() => void>();
+  readonly #attention = new Set<(row: AgentRowView, edge: AgentAttentionView) => void>();
   readonly #chromeListeners = new Set<() => void>();
   #rows = new Map<string, AgentRowView>();
   #held = new Set<string>();
@@ -125,6 +129,11 @@ export class AgentsStore {
     string,
     { row: AgentRowView; timer: ReturnType<typeof setTimeout> }
   >();
+  #device: "desktop" | "phone";
+  get device() {
+    return this.#device;
+  }
+
   /**
    * Rows the user marked unread on this device. The backend has no unread
    * call (a seen mark never decreases), so this is a memory-only override:
@@ -133,12 +142,33 @@ export class AgentsStore {
    * whose activity or result changed since it was marked drops the override,
    * so a new result is judged on its own. Keyed by {@link agentKeyId}.
    */
-  readonly #unread = new Map<
-    string,
-    { activity: AgentRowView["activity"]; result: AgentRowView["result"] }
-  >();
+  readonly #unreadByDevice = {
+    desktop: new Map<string, UnreadMark>(),
+    phone: new Map<string, UnreadMark>(),
+  };
+  get #unread() {
+    return this.#unreadByDevice[this.device];
+  }
 
-  constructor(client: AgentsClient) {
+  setDevice(device: "desktop" | "phone"): void {
+    if (device === this.device) return;
+    this.#device = device;
+    this.#projectRows();
+    this.#rebuild();
+  }
+
+  #projectRows(): void {
+    this.#rawRows = Array.from(this.#rows.values(), (row) =>
+      this.device === "desktop" ? row : { ...row, unseen: row.phoneUnseen === true },
+    );
+  }
+
+  markShown(key: AgentKeyView, serial: string): Promise<void> {
+    return this.#client.seen(key, this.device, serial);
+  }
+
+  constructor(client: AgentsClient, device: "desktop" | "phone" = "desktop") {
+    this.#device = device;
     this.#client = client;
   }
 
@@ -153,6 +183,11 @@ export class AgentsStore {
       this.#listeners.delete(listener);
     };
   };
+
+  onAttention(listener: (row: AgentRowView, edge: AgentAttentionView) => void): () => void {
+    this.#attention.add(listener);
+    return () => this.#attention.delete(listener);
+  }
 
   readonly getSnapshot = (): AgentsSnapshot => this.#snapshot;
 
@@ -224,6 +259,14 @@ export class AgentsStore {
     if (this.#disposed) return;
     const before = this.#snapshot.rows;
     this.#rows = applyAgentEvent(this.#rows, event);
+    if (event.kind === "row" && event.attention) {
+      const { attention, row } = event;
+      const result = attention === "completed" || attention === "failed";
+      const unseen = this.#device === "phone" ? row.phoneUnseen : row.unseen;
+      if (!result || unseen) {
+        for (const listener of this.#attention) listener(row, attention);
+      }
+    }
     for (const [id, { row: previous }] of this.#cancels) {
       const next = this.#rows.get(id);
       if (
@@ -243,13 +286,19 @@ export class AgentsStore {
     }
     // A row whose activity or result changed since it was marked unread drops
     // the override; a row that only reported again keeps it.
-    for (const [id, mark] of this.#unread) {
-      const row = this.#rows.get(id);
-      if (!row || row.activity !== mark.activity || row.result !== mark.result) {
-        this.#unread.delete(id);
+    for (const unread of Object.values(this.#unreadByDevice)) {
+      for (const [id, mark] of unread) {
+        const row = this.#rows.get(id);
+        if (
+          !row ||
+          row.resultSerial !== mark.resultSerial ||
+          row.activity !== mark.activity ||
+          row.result !== mark.result
+        )
+          unread.delete(id);
       }
     }
-    this.#rawRows = [...this.#rows.values()];
+    this.#projectRows();
     const rows = this.#viewRows(this.#rawRows);
     const groups = needsRegroup(before, rows)
       ? groupRows(rows)
@@ -356,8 +405,10 @@ export class AgentsStore {
    */
   markRead(key: AgentKeyView, onError: (message: string) => void): void {
     const id = agentKeyId(key);
+    const row = this.#rows.get(id);
+    if (!row) return;
     this.#unread.delete(id);
-    void this.#client.seen(key).catch((error: unknown) => onError(messageOf(error)));
+    void this.markShown(key, row.resultSerial).catch((error: unknown) => onError(messageOf(error)));
     this.#rebuild();
   }
 
@@ -370,7 +421,11 @@ export class AgentsStore {
   markUnread(key: AgentKeyView): void {
     const row = this.#rows.get(agentKeyId(key));
     if (!row || (row.result !== "completed" && row.result !== "failed")) return;
-    this.#unread.set(agentKeyId(key), { activity: row.activity, result: row.result });
+    this.#unread.set(agentKeyId(key), {
+      activity: row.activity,
+      result: row.result,
+      resultSerial: row.resultSerial,
+    });
     this.#rebuild();
   }
 

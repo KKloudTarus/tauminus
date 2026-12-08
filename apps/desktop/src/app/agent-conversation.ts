@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { AppShell } from "./shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { visibleText } from "@/features/terminal/visible-text.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { paneIds, type PaneId } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
-import { paneAgent } from "@/features/workspace/AgentTabStatus.tsx";
+import { paneAgent } from "@/features/agents/pane-agent.ts";
 import type { AgentStartView } from "@/ipc/agents.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
@@ -43,6 +43,9 @@ export function plainAgentSpec(
     hostId: request.hostId,
     label,
     hostLabel,
+    project: request.projectId ?? HOME_PROJECT,
+    ...(request.folder ? { folder: request.folder } : {}),
+    hasRequest: () => pending !== undefined,
     ...(conversation ? { conversation } : {}),
     takeRequest() {
       const first = pending;
@@ -54,7 +57,7 @@ export function plainAgentSpec(
 
 /** Keep identity beside the pane before a native removal drops the list row. */
 export function rememberPaneConversation(
-  shell: AppShell,
+  shell: Workbench,
   pane: PaneId,
   terminal: TerminalController,
 ): void {
@@ -109,7 +112,7 @@ function rejectedReference(
 }
 
 /** Replace only the lost pane. Split siblings, tab placement and focus survive the resume. */
-export function resumeLostPane(shell: AppShell, pane: PaneId): void {
+export function resumeLostPane(shell: Workbench, pane: PaneId): void {
   const original = shell.workspace.terminal(pane);
   const ref = original?.lostConversation;
   const tab = shell.workspace.getSnapshot().tabs.find((item) => paneIds(item.root).includes(pane));

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
@@ -20,17 +20,17 @@ import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import { AGENTS_MAX, AGENTS_MIN, AgentsRegion, clampShare, keyShare } from "./AgentsRegion.tsx";
 import { AgentsStore } from "./agents-store.ts";
 
-const shells: AppShell[] = [];
+const shells: Workbench[] = [];
 afterEach(() => {
   for (const made of shells.splice(0)) made.dispose();
 });
 
-async function setup(): Promise<{ app: AppShell; agents: FakeAgents }> {
+async function setup(): Promise<{ app: Workbench; agents: FakeAgents }> {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
   const projects = fakeProjects({ home: "/home/me", folders: [{ host: null, path: "/home/me" }] });
   const agents = new FakeAgents();
-  const app = new AppShell({
+  const app = new Workbench({
     sessions: fakeSessionsOver(projects),
     projects,
     hosts,
@@ -44,12 +44,12 @@ async function setup(): Promise<{ app: AppShell; agents: FakeAgents }> {
   });
   shells.push(app);
   await app.hosts.load();
-  await app.restoreWorkspace(fakeWorkspace());
+  await app.savedWorkspaces.restoreWorkspace(fakeWorkspace());
   await Promise.all([app.projects.load(), app.tree.load()]);
   return { app, agents };
 }
 
-async function show(app: AppShell) {
+async function show(app: Workbench) {
   return render(
     <div style={{ width: 280, height: 640, display: "flex", flexDirection: "column" }}>
       <AgentsRegion store={app.agentSessions!} shell={app} />
@@ -65,6 +65,16 @@ const bottomBar = () =>
 /** Whether `b` follows `a` in document order. */
 const follows = (a: Element, b: Element) =>
   (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+
+function visibleGroups(list: Element) {
+  return Array.from(list.querySelectorAll("h3"), (heading) => ({
+    heading: heading.textContent,
+    rows: Array.from(
+      heading.closest("section")!.querySelectorAll("li button[data-flyout-row]"),
+      (row) => row.getAttribute("aria-label")?.split(". ")[0],
+    ),
+  }));
+}
 
 /** A client whose `list` rejects, so the region shows its load error. */
 class RejectingAgents extends FakeAgents {
@@ -112,11 +122,117 @@ describe("AgentsRegion", () => {
     expect(groups).toEqual(["Need attention (1)", "In progress (1)"]);
   });
 
+  it("keeps the desktop group and row order on the phone and shows the status word for both pointers", async () => {
+    const { app, agents } = await setup();
+    agents.trackHooks(null);
+    const request = {
+      hostId: null,
+      cli: "codex",
+      args: [],
+      projectId: null,
+      folder: null,
+      executable: null,
+    };
+    const working = await agents.start(request);
+    const completed = await agents.start(request);
+    const waiting = await agents.start(request);
+    const starting = await agents.start(request);
+    agents.report(working, { activity: "working" });
+    agents.report(completed, { activity: "idle", result: "completed", unseen: true });
+    agents.report(waiting, { activity: "needsInput", inputKind: "permission" });
+
+    const original = { width: window.innerWidth, height: window.innerHeight };
+    const browser = cdp();
+    try {
+      await page.viewport(1200, 760);
+      await render(<Root shell={app} />);
+      await expect.element(region().getByRole("heading", { name: "Completed (1)" })).toBeVisible();
+      const desktop = visibleGroups(region().element());
+      expect(desktop.map((group) => group.heading)).toEqual([
+        "Need attention (1)",
+        "In progress (2)",
+        "Completed (1)",
+      ]);
+      expect(desktop[0]?.rows).toEqual([waiting.runtimeId]);
+      expect(desktop[1]?.rows).toEqual(
+        expect.arrayContaining([working.runtimeId, starting.runtimeId]),
+      );
+      expect(desktop[2]?.rows).toEqual([completed.runtimeId]);
+
+      await page.viewport(390, 844);
+      await page
+        .getByRole("navigation", { name: "Workspace views" })
+        .getByRole("button", { name: /^Agents/u })
+        .click();
+      const phone = page.getByRole("main", { name: "Agents" });
+      await expect.element(phone.getByRole("heading", { name: "Completed (1)" })).toBeVisible();
+      expect(visibleGroups(phone.element())).toEqual(desktop);
+      const word = phone
+        .getByRole("button", { name: /Working/u })
+        .getByText("Working", { exact: true });
+      expect(window.matchMedia("(pointer: fine)").matches).toBe(true);
+      await expect.element(word).toBeVisible();
+      await browser.send("Emulation.setTouchEmulationEnabled", {
+        enabled: true,
+        maxTouchPoints: 1,
+      });
+      expect(window.matchMedia("(pointer: coarse)").matches).toBe(true);
+      await expect.element(word).toBeVisible();
+    } finally {
+      await browser.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await page.viewport(original.width, original.height);
+    }
+  });
+
   it("shows no search field and no filter", async () => {
     const { app } = await setup();
     await show(app);
     expect(region().getByRole("searchbox").elements()).toHaveLength(0);
     expect(region().getByRole("textbox").elements()).toHaveLength(0);
+  });
+
+  it("keeps the phone header chips in step with the visible agent groups", async () => {
+    const { app, agents } = await setup();
+    agents.trackHooks(null);
+    const session = {
+      hostId: null,
+      cli: "codex",
+      args: [],
+      projectId: null,
+      folder: null,
+      executable: null,
+    };
+    const waiting = await agents.start(session);
+    await agents.start(session);
+    agents.report(waiting, { activity: "needsInput", inputKind: "permission" });
+    try {
+      await page.viewport(390, 844);
+      await render(<Root shell={app} />);
+      await page
+        .getByRole("navigation", { name: "Workspace views" })
+        .getByRole("button", { name: /^Agents/u })
+        .click();
+      const header = page.getByRole("banner");
+      const list = page.getByRole("main", { name: "Agents" });
+      await expect.element(list.getByRole("heading", { name: "Need attention (1)" })).toBeVisible();
+      await expect.element(header.getByText("1 need attention")).toBeVisible();
+      await expect.element(list.getByRole("heading", { name: "In progress (1)" })).toBeVisible();
+      await expect.element(header.getByText("1 running")).toBeVisible();
+      const attention = getComputedStyle(
+        header.getByText("1 need attention").element(),
+      ).backgroundColor;
+      const running = getComputedStyle(header.getByText("1 running").element()).backgroundColor;
+      const neutral = getComputedStyle(header.getByText("all hosts").element()).backgroundColor;
+      expect(attention).not.toBe(running);
+      expect(attention).not.toBe(neutral);
+      expect(running).not.toBe(neutral);
+      agents.report(waiting, { activity: "working", inputKind: null });
+      await expect.element(list.getByRole("heading", { name: "In progress (2)" })).toBeVisible();
+      await expect.element(header.getByText("2 running")).toBeVisible();
+      expect(header.getByText("1 need attention").elements()).toHaveLength(0);
+    } finally {
+      await page.viewport(1280, 900);
+    }
   });
 
   it("shows the exact status beside its icon on touch, without focusing or hovering the row", async () => {
@@ -172,7 +288,7 @@ describe("AgentsRegion", () => {
   it("moves the divider by keyboard and stays between 20 and 75", async () => {
     const { app, agents } = await setup();
     agents.trackHooks(null);
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -393,7 +509,7 @@ describe("AgentsRegion", () => {
 
   it("collapses to just the heading and hides the divider", async () => {
     const { app } = await setup();
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -411,7 +527,7 @@ describe("AgentsRegion", () => {
 
   it("puts the bottom bar after the Agents region, in the document and on screen", async () => {
     const { app } = await setup();
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -432,7 +548,7 @@ describe("AgentsRegion", () => {
 
   it("keeps the bottom bar inside the Hosts landmark", async () => {
     const { app } = await setup();
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -445,7 +561,7 @@ describe("AgentsRegion", () => {
 
   it("dragging the divider sets the share from the area above the bar and stays within 20 and 75", async () => {
     const { app } = await setup();
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -480,5 +596,23 @@ describe("AgentsRegion", () => {
     pointer("pointermove", 0.9);
     await vi.waitFor(() => expect(divider.getAttribute("aria-valuenow")).toBe("20"));
     pointer("pointerup", 0.9);
+  });
+
+  it("renders hostile session names and evidence labels as plain text", async () => {
+    const { app, agents } = await setup();
+    agents.trackHooks(null);
+    const hostileSession = '$(touch /tmp/pwn)<img src=x onerror="window.agXssProbe=1"> ; rm -rf /';
+    const key = { hostId: null, instance: "tmux:1:1", runtimeId: hostileSession };
+    agents.restore(key, "claude");
+    agents.report(key, {
+      activity: "needsInput",
+      inputKind: "question",
+      question: "<script>window.agXssProbe=2</script> $(id)",
+    });
+    await show(app);
+    const reg = region().element();
+    expect(reg.querySelectorAll("script, img, iframe")).toHaveLength(0);
+    expect(reg.textContent).toContain(hostileSession);
+    expect(Reflect.get(window, "agXssProbe")).toBeUndefined();
   });
 });

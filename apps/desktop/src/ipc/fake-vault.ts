@@ -28,7 +28,7 @@ let shared: FakeVault | undefined;
 
 export function sharedFakeVault(): FakeVault {
   shared ??= fakeVault(() => {
-    const raw = globalThis.localStorage?.getItem("tauminus.e2e.settings");
+    const raw = globalThis.localStorage?.getItem("e2e.tauminus.settings");
     const value: unknown = raw && JSON.parse(raw).app?.["vault.idleMinutes"];
     return typeof value === "number" ? value : 15;
   });
@@ -54,7 +54,7 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
       source: "Tauminus known_hosts:1",
       status: "Trusted",
       line: 1,
-      token: "fixture",
+      lineDigest: "fixture",
     },
     {
       host: "old.test",
@@ -63,7 +63,7 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
       source: "OpenSSH known_hosts:1",
       status: "Revoked",
       line: 1,
-      token: null,
+      lineDigest: null,
     },
   ];
   const installed: string[] = [];
@@ -143,9 +143,9 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
       return [...records];
     },
     async removeKnownHost(line, token) {
-      if (!records.some((r) => r.line === line && r.token === token))
+      if (!records.some((r) => r.line === line && r.lineDigest === token))
         fail("not_found", "Known host changed");
-      records = records.filter((r) => r.line !== line || r.token !== token);
+      records = records.filter((r) => r.line !== line || r.lineDigest !== token);
     },
     async identities() {
       open();
