@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use tauminus_app::Projects;
 use tauminus_app::ports::{
-    BoxFuture, ExecError, ExecOutput, ExecRequest, FolderProblem, FolderScan, HostExec,
-    HostFolders, ProjectStore,
+    BoxFuture, ExecError, ExecOutput, ExecRequest, FolderProblem, FolderScan, HostExec, HostFolders,
 };
 use tauminus_domain::{HostId, HostPath, HostRef, OsFamily, ProjectOrigin};
 use tauminus_store::JsonProjectStore;
@@ -70,6 +69,8 @@ async fn projects(config: &Path, device: &Device) -> Projects {
 
 #[tokio::test]
 async fn m9_project_added_on_a_reaches_b_through_the_folder_target() {
+    use tauminus_app::ports::ProjectStore;
+
     let (a, b, root) = pair("m9-project").await;
     let a_projects = projects(&root.join("a"), &a).await;
     let b_projects = projects(&root.join("b"), &b).await;
@@ -99,4 +100,5 @@ async fn m9_project_added_on_a_reaches_b_through_the_folder_target() {
     assert_eq!(received.name.as_str(), "Demo");
     assert_eq!(received.path.as_str(), "/work/demo");
     assert_eq!(received.host, target);
+    std::fs::remove_dir_all(root).unwrap();
 }
