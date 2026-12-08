@@ -1256,117 +1256,48 @@ impl Analysis<'_> {
     }
 
     fn awk_interpreter(&mut self, command: &Command, args: &[Word], depth: usize) {
-        let mut saw_file = false;
-        let mut file_reads_stdin = false;
-        let mut sources = Vec::new();
-        let mut operand = None;
+        let mut scan = AwkScan::default();
         let mut at = 0;
 
         while let Some(word) = args.get(at) {
             let text = word.text.as_str();
             if text == "--" {
-                operand = args.get(at + 1);
+                scan.operand = args.get(at + 1);
                 break;
             }
             if !text.starts_with('-') || text.len() < 2 {
-                operand = Some(word);
+                scan.operand = Some(word);
                 break;
             }
             if text.starts_with("--") {
-                let (opt, inline_val) = match text.split_once('=') {
-                    Some((opt, val)) => (
-                        opt,
-                        Some(Word {
-                            text: val.to_owned(),
-                            ..word.clone()
-                        }),
-                    ),
-                    None => (text, None),
-                };
-                let (val, step) = match inline_val {
-                    Some(v) => (Some(v), 1),
-                    None => (args.get(at + 1).cloned(), 2),
-                };
-                if long_option(opt, "--file") {
-                    saw_file = true;
-                    file_reads_stdin |= val.as_ref().is_some_and(is_stdin_source);
-                    at += step;
-                } else if long_option(opt, "--exec") {
-                    saw_file = true;
-                    file_reads_stdin |= val.as_ref().is_some_and(is_stdin_source);
+                let (stop, step) = scan.consume_long(word, args.get(at + 1));
+                if stop {
                     break;
-                } else if long_option(opt, "--source") {
-                    if let Some(code) = val {
-                        sources.push(code);
-                    }
-                    at += step;
-                } else if long_option(opt, "--field-separator")
-                    || long_option(opt, "--assign")
-                    || long_option(opt, "--include")
-                    || long_option(opt, "--load")
-                {
-                    at += step;
-                } else {
-                    at += 1;
                 }
+                at += step;
                 continue;
             }
-
-            let mut step = 1;
-            let mut stop_options = false;
-            for (byte_idx, ch) in text[1..].char_indices() {
-                if !matches!(ch, 'f' | 'e' | 'E' | 'F' | 'v' | 'i' | 'l' | 'W') {
-                    continue;
-                }
-                let rest = &text[1 + byte_idx + ch.len_utf8()..];
-                let val = if rest.is_empty() {
-                    step = 2;
-                    args.get(at + 1).cloned()
-                } else {
-                    Some(Word {
-                        text: rest.to_owned(),
-                        ..word.clone()
-                    })
-                };
-                match ch {
-                    'f' => {
-                        saw_file = true;
-                        file_reads_stdin |= val.as_ref().is_some_and(is_stdin_source);
-                    }
-                    'E' => {
-                        saw_file = true;
-                        file_reads_stdin |= val.as_ref().is_some_and(is_stdin_source);
-                        stop_options = true;
-                    }
-                    'e' => {
-                        if let Some(code) = val {
-                            sources.push(code);
-                        }
-                    }
-                    _ => {}
-                }
-                break;
-            }
-            if stop_options {
+            let (stop, step) = scan.consume_short(word, args, at);
+            if stop {
                 break;
             }
             at += step;
         }
 
-        if file_reads_stdin {
+        if scan.file_reads_stdin {
             self.scan_stdin_program(command, &join(args), depth);
         }
-        let has_sources = !sources.is_empty();
-        for code in sources {
+        let has_sources = !scan.sources.is_empty();
+        for code in scan.sources {
             if code.opaque() {
                 self.flag(Rule::Opaque, &code.text);
             } else {
                 self.foreign(&code.text, depth);
             }
         }
-        if !saw_file
+        if !scan.saw_file
             && !has_sources
-            && let Some(program) = operand
+            && let Some(program) = scan.operand
         {
             self.foreign(&program.text, depth);
         }
@@ -2253,9 +2184,144 @@ fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
 }
 
 fn is_stdin_source(word: &Word) -> bool {
-    word.process
-        || matches!(word.text.as_str(), "-" | "/dev/stdin")
-        || word.text.starts_with("/dev/fd/")
+    if word.process || word.text == "-" {
+        return true;
+    }
+    if !word.text.contains('/') {
+        return false;
+    }
+    let normalized = normalize_path(&word.text);
+    normalized == "/dev/stdin"
+        || normalized.starts_with("/dev/fd/")
+        || normalized.starts_with("/proc/self/fd/")
+}
+
+#[derive(Default)]
+struct AwkScan<'a> {
+    saw_file: bool,
+    file_reads_stdin: bool,
+    sources: Vec<Word>,
+    operand: Option<&'a Word>,
+}
+
+impl<'a> AwkScan<'a> {
+    fn record_named_option(&mut self, opt: &str, val: Option<&Word>) -> (bool, bool) {
+        if long_option(opt, "--file") {
+            self.saw_file = true;
+            self.file_reads_stdin |= val.is_some_and(is_stdin_source);
+            return (true, false);
+        }
+        if long_option(opt, "--exec") {
+            self.saw_file = true;
+            self.file_reads_stdin |= val.is_some_and(is_stdin_source);
+            return (true, true);
+        }
+        if long_option(opt, "--source") {
+            if let Some(code) = val {
+                self.sources.push(code.clone());
+            }
+            return (true, false);
+        }
+        (false, false)
+    }
+
+    fn consume_long(&mut self, word: &Word, next: Option<&Word>) -> (bool, usize) {
+        let (opt, inline_val) = match word.text.split_once('=') {
+            Some((opt, val)) => (
+                opt,
+                Some(Word {
+                    text: val.to_owned(),
+                    ..word.clone()
+                }),
+            ),
+            None => (word.text.as_str(), None),
+        };
+        let (val, step) = match inline_val {
+            Some(v) => (Some(v), 1),
+            None => (next.cloned(), 2),
+        };
+        let (matched, stop) = self.record_named_option(opt, val.as_ref());
+        if matched {
+            return (stop, step);
+        }
+        if long_option(opt, "--field-separator")
+            || long_option(opt, "--assign")
+            || long_option(opt, "--include")
+            || long_option(opt, "--load")
+        {
+            return (false, step);
+        }
+        (false, 1)
+    }
+
+    fn consume_short(&mut self, word: &Word, args: &[Word], at: usize) -> (bool, usize) {
+        let text = word.text.as_str();
+        for (byte_idx, ch) in text[1..].char_indices() {
+            let rest = &text[1 + byte_idx + ch.len_utf8()..];
+            match ch {
+                // Optional-argument gawk flags (`d::`, `D::`, `L::`, `o::`, `p::`)
+                // attach their value only within this word.
+                'p' | 'o' | 'd' | 'D' | 'L' => return (false, 1),
+                'F' | 'v' | 'i' | 'l' | 'Z' => return (false, if rest.is_empty() { 2 } else { 1 }),
+                'f' | 'E' | 'e' => {
+                    let (val, step) = if rest.is_empty() {
+                        (args.get(at + 1).cloned(), 2)
+                    } else {
+                        (
+                            Some(Word {
+                                text: rest.to_owned(),
+                                ..word.clone()
+                            }),
+                            1,
+                        )
+                    };
+                    let flag = match ch {
+                        'f' => "--file",
+                        'E' => "--exec",
+                        _ => "--source",
+                    };
+                    let (_, stop) = self.record_named_option(flag, val.as_ref());
+                    return (stop, step);
+                }
+                'W' => return self.consume_w_option(word, rest, args, at),
+                _ => {}
+            }
+        }
+        (false, 1)
+    }
+
+    fn consume_w_option(
+        &mut self,
+        word: &Word,
+        rest: &str,
+        args: &[Word],
+        at: usize,
+    ) -> (bool, usize) {
+        let val_at = if rest.is_empty() { at + 1 } else { at };
+        let payload = if rest.is_empty() {
+            args.get(val_at).map(|w| w.text.as_str())
+        } else {
+            Some(rest)
+        };
+        let Some(payload) = payload else {
+            return (false, 1);
+        };
+        if let Some((sub_opt, sub_val)) = payload.split_once('=') {
+            let sub_word = Word {
+                text: sub_val.to_owned(),
+                ..args.get(val_at).unwrap_or(word).clone()
+            };
+            let long_flag = format!("--{sub_opt}");
+            let (_, stop) = self.record_named_option(&long_flag, Some(&sub_word));
+            return (stop, (val_at - at) + 1);
+        }
+        if matches!(payload, "file" | "exec" | "source") {
+            let long_flag = format!("--{payload}");
+            let (_, stop) = self.record_named_option(&long_flag, args.get(val_at + 1));
+            return (stop, (val_at - at) + 2);
+        }
+        (false, (val_at - at) + 1)
+    }
 }
 
 fn reads_pipe_or_process(command: &Command) -> bool {

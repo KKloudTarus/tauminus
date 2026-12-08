@@ -227,3 +227,9 @@ crontab -u "$USER" -l
 python3 "$SCRIPT_DIR/run.py"
 make -f "$MAKEFILE"
 awk -f "$dir/p.awk"
+awk -v x=1 '{print x}'
+awk -- '{print}' file
+gawk --version
+awk -f lib.awk -f main.awk file
+awk -F: -f prog.awk file
+gawk -pprof.out '{print}' file

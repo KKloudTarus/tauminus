@@ -51,8 +51,8 @@ jobs:
 
       - name: Install nightly Rust and cargo-fuzz
         run: |
-          rustup toolchain install "${{ env.NIGHTLY_TOOLCHAIN }}" --profile minimal --component llvm-tools-preview
-          cargo +"${{ env.NIGHTLY_TOOLCHAIN }}" install cargo-fuzz --version 0.12.0 --locked
+          rustup toolchain install "$NIGHTLY_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+          cargo +"$NIGHTLY_TOOLCHAIN" install cargo-fuzz --version 0.12.0 --locked
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -69,13 +69,13 @@ jobs:
       - name: Run cargo-fuzz target
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo +"${{ env.NIGHTLY_TOOLCHAIN }}" fuzz run --fuzz-dir fuzz "$TARGET" -- -max_total_time=600 -print_final_stats=1
+        run: cargo +"$NIGHTLY_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$TARGET" -- -max_total_time=600 -print_final_stats=1
 
       - name: Minimize and save fuzz corpus
-        if: always()
+        if: success()
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo +"${{ env.NIGHTLY_TOOLCHAIN }}" fuzz cmin --fuzz-dir fuzz "$TARGET" || true
+        run: cargo +"$NIGHTLY_TOOLCHAIN" fuzz cmin --fuzz-dir fuzz "$TARGET"
 
       - name: Save fuzz corpus cache
         if: always()

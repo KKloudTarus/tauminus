@@ -1512,6 +1512,40 @@ fn stdin_interpreters_git_config_editor_escapes_and_crontab_ask() {
             "gawk -e 'BEGIN{}' -e 'BEGIN { system(\"rm -rf /data\") }'",
             Rule::RecursiveDelete,
         ),
+        (
+            "gawk -pprof.out 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "gawk -Lfatal 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "gawk -Lno-ext 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "gawk -dvars.txt 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "gawk -p 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "gawk -Wsource='BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "gawk -W source='BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        ("mawk -W exec /dev/stdin", Rule::PipeToShell),
+        ("mawk -Wexec /dev/stdin", Rule::PipeToShell),
+        ("python3 /dev//stdin <<X", Rule::PipeToShell),
+        ("python3 /dev/./stdin <<X", Rule::PipeToShell),
+        ("awk -f /proc/self/fd/0", Rule::PipeToShell),
+        ("make -f /proc/self/fd/0", Rule::PipeToShell),
         ("make -f /dev/stdin", Rule::PipeToShell),
         ("make -f Makefile -f /dev/stdin", Rule::PipeToShell),
         ("make --makefile=-", Rule::PipeToShell),

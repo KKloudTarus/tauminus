@@ -431,3 +431,8 @@ recursive-delete	awk 'BEGIN { system("rm -rf /data") }' --file=x
 recursive-delete	awk -F -f 'BEGIN { system("rm -rf /data") }'
 recursive-delete	awk -Fxf 'BEGIN { system("rm -rf /data") }'
 recursive-delete	gawk -e 'BEGIN{}' -e 'BEGIN { system("rm -rf /data") }'
+recursive-delete	gawk -pprof.out 'BEGIN { system("rm -rf /data") }'
+recursive-delete	gawk -Lfatal 'BEGIN { system("rm -rf /data") }'
+recursive-delete	gawk -Lno-ext 'BEGIN { system("rm -rf /data") }'
+recursive-delete	gawk -Wsource='BEGIN { system("rm -rf /data") }'
+pipe-to-shell	python3 /dev//stdin <<X
