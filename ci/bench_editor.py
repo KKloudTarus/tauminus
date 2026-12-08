@@ -70,7 +70,9 @@ def main(directory):
     if summary := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as stream:
             stream.write(report)
-    print(report)
+    # Windows pipes may use a legacy code page. The two Markdown files keep UTF-8.
+    encoding = sys.stdout.encoding or "utf-8"
+    print(report.encode(encoding, errors="backslashreplace").decode(encoding))
     return 0 if passed else 1
 
 
