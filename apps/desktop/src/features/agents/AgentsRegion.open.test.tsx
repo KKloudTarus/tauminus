@@ -19,7 +19,6 @@ import { fakeFiles } from "@/ipc/fake-files.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { type FilesClient } from "@/ipc/files.ts";
 import { hostKey, projectKey } from "@/features/hosts/tree-state.ts";
-import type { AgentKeyView } from "@/ipc/agents.ts";
 import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
@@ -1561,6 +1560,13 @@ describe("the row menu", () => {
         if (value !== null) muted = value;
         return Promise.resolve(muted);
       });
+      let releaseRead!: (value: boolean) => void;
+      change.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseRead = resolve;
+          }),
+      );
       const agents = Object.assign(new FakeAgents(), { muteNotices: change });
       const { app } = await setup({ agents });
       const key = await agents.start(startRequest);
@@ -1579,6 +1585,12 @@ describe("the row menu", () => {
         ).getByRole("button", { name: "Actions for " + key.runtimeId });
         const role = device === "phone" ? "button" : "menuitem";
         await actions.click();
+        const pending = page.getByRole(role, { name: /^Session notifications/u });
+        await expect.element(pending).toHaveAttribute("aria-disabled", "true");
+        // A DOM click still reaches an aria-disabled button.
+        pending.element().click();
+        expect(change.mock.calls).toEqual([[key, null]]);
+        releaseRead(muted);
         await page.getByRole(role, { name: "Unmute session notifications" }).click();
         expect(change).toHaveBeenCalledWith(key, null);
         expect(change).toHaveBeenCalledWith(key, false);

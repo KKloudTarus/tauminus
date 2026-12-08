@@ -379,18 +379,26 @@ function AgentRow({
 }) {
   const menu = useMenu();
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [muted, setMuted] = useState(store.noticesMuted(row.key));
+  const [muted, setMuted] = useState<boolean | "loading" | "unavailable">("loading");
+  const muteWrite = useRef<Promise<void> | undefined>(undefined);
   useEffect(() => {
+    setMuted("loading");
     if (!menu.at && !sheetOpen) return undefined;
     let active = true;
-    void store.muteNotices(row.key, null).then(
-      (value) => {
+    async function readMute() {
+      try {
+        await muteWrite.current;
+        if (!active) return;
+        const value = await store.muteNotices(row.key, null);
         if (active) setMuted(value);
-      },
-      (error: unknown) => {
-        if (active) shell.toast(messageOf(error));
-      },
-    );
+      } catch (error) {
+        if (active) {
+          setMuted("unavailable");
+          shell.toast(messageOf(error));
+        }
+      }
+    }
+    void readMute();
     return () => {
       active = false;
     };
@@ -469,16 +477,26 @@ function AgentRow({
       : { run: activate }),
   };
 
-  const notifications: MenuItem = {
-    label: muted ? "Unmute session notifications" : "Mute session notifications",
-    icon: <Info />,
-    run: () => {
-      void store.muteNotices(row.key, !muted).then(
-        (actual) => setMuted(actual),
-        (error: unknown) => shell.toast(messageOf(error)),
-      );
-    },
-  };
+  const notifications: MenuItem =
+    typeof muted === "boolean"
+      ? {
+          label: muted ? "Unmute session notifications" : "Mute session notifications",
+          icon: <Info />,
+          run: () => {
+            muteWrite.current = store.muteNotices(row.key, !muted).then(
+              () => {},
+              (error: unknown) => shell.toast(messageOf(error)),
+            );
+          },
+        }
+      : {
+          label: "Session notifications",
+          icon: <Info />,
+          reason:
+            muted === "loading"
+              ? "Checking notification setting?"
+              : "Notification setting unavailable",
+        };
   const entries = [openItem, notifications, read, info, "sep", cancel] as const;
 
   const content = (
