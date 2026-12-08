@@ -79,7 +79,14 @@
 .tm-phone-link[data-connected="true"] {
   background: var(--tm-green);
 }
+.tm-phone-tab-place {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .tm-phone-tab-branch {
+  flex: none;
+  max-width: 40%;
   overflow: hidden;
   text-overflow: ellipsis;
   font-family: var(--font-mono);

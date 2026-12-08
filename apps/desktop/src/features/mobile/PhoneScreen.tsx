@@ -60,7 +60,7 @@ export function PhoneScreen({
 }) {
   if (screen === "Terminal")
     return (
-      <PhoneTerminal shell={shell} git={git}>
+      <PhoneTerminal shell={shell} git={git} onSearch={onSearch}>
         {children}
       </PhoneTerminal>
     );

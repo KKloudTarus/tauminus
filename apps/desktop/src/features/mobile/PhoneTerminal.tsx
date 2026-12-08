@@ -4,6 +4,8 @@
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { GitClient } from "@/ipc/git.ts";
 import { sessionHost, type AppShell } from "@/app/shell.ts";
+import { IconButton } from "@/design/Button.tsx";
+import { Search } from "@/design/icons.tsx";
 import { Sheet } from "@/design/Sheet.tsx";
 import {
   AgentMark,
@@ -47,10 +49,12 @@ function PaneName({
 export function PhoneTerminal({
   shell,
   git,
+  onSearch,
   children,
 }: {
   shell: AppShell;
   git?: GitClient | undefined;
+  onSearch: () => void;
   children: ReactNode;
 }) {
   const { workspace } = shell;
@@ -195,13 +199,16 @@ export function PhoneTerminal({
                       data-connected={state === "Connected"}
                     />
                     <span className="sr-only">{state}. </span>
-                    {project ? project.name + " on " : ""}
-                    {host}
+                    <span className="tm-phone-tab-place">
+                      {project ? project.name + " on " : ""}
+                      {host}
+                    </span>
                     {branch && <span className="tm-phone-tab-branch">{branch}</span>}
                   </small>
                 </span>
               </button>
             </h1>
+            <IconButton label="Search commands" icon={<Search />} onClick={onSearch} />
             <button
               className="tm-phone-tab-count"
               type="button"
