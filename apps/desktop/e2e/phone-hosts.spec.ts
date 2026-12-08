@@ -65,11 +65,15 @@ test("keeps the Add host draft when Back is followed by Keep editing", async ({ 
   await page.getByRole("banner").getByRole("button", { name: "Add host" }).click();
   const form = page.getByRole("dialog", { name: "Add host" });
   const host = form.getByRole("textbox", { name: "Host name or IP" });
-  await host.fill("draft.example.test");
+  await form.getByRole("textbox", { name: "Quick connect" }).fill("alice@prompt.test");
+  await form.getByRole("button", { name: "Connect & check environment" }).click();
+  await expect(form.getByTestId("host-key-fingerprint")).toBeVisible();
+  await form.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(host).toHaveValue("prompt.test");
   await form.getByRole("button", { name: "Back to Hosts" }).click();
   await expect(page.getByRole("heading", { name: "Discard unsaved input?" })).toBeVisible();
   await page.getByRole("button", { name: "Keep editing" }).click();
-  await expect(host).toHaveValue("draft.example.test");
+  await expect(host).toHaveValue("prompt.test");
   await form.getByRole("button", { name: "Back to Hosts" }).click();
   await page.getByRole("button", { name: "Discard", exact: true }).click();
   await expect(page.getByRole("main", { name: "Hosts" })).toBeVisible();

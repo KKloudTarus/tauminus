@@ -594,14 +594,13 @@ export function AddHostDialog({
   const [stepNow, stepFailed]: [Step, boolean] = environment
     ? [environment.step, environment.failed]
     : [step, failure !== undefined && step === "connection"];
-  const goBack = environment?.back ?? (step === "verify" ? back : undefined);
   const stepsShown = environment !== undefined || step !== "connection" || failure !== undefined;
 
   return (
     <Dialog
       {...(phone && {
         className: "tm-phone-host-page",
-        ...(!goBack && { backLabel: "Back to Hosts" }),
+        ...(stepNow === "connection" && { backLabel: "Back to Hosts" }),
       })}
       size={inHostTools ? "lg" : "md"}
       {...(inHostTools ? { className: "tm-host-tools", label: "Host tools" } : {})}
@@ -615,7 +614,7 @@ export function AddHostDialog({
       dismissBlocked={savingImport ? "Waiting for the import result" : undefined}
       leaveRef={leave}
       onClose={close}
-      onBack={goBack}
+      onBack={environment?.back ?? (step === "verify" ? back : undefined)}
       backBlocked={
         environment?.backBlocked ??
         (step === "verify" && !verify
