@@ -46,7 +46,7 @@ use crate::ports::{
 };
 
 mod conflicts;
-pub use conflicts::{ConflictChoice, FileVersion, move_local_exclusive, publish_local_replacement};
+pub use conflicts::{ConflictChoice, FileVersion};
 
 /// Most SFTP sessions open at once.
 pub const MAX_SESSIONS: usize = 16;
@@ -359,7 +359,6 @@ struct ProjectDownload {
     scope: crate::ProjectScope,
     path: String,
     destination: PathBuf,
-    overwrite: bool,
     conflicts: bool,
     approval: Option<FileVersion>,
 }
@@ -733,7 +732,6 @@ impl Files {
                 scope,
                 path: path.to_owned(),
                 destination,
-                overwrite: choice.is_some_and(|(_, approval)| approval.is_some()),
                 conflicts: choice.is_some(),
                 approval: choice.and_then(|(_, approval)| approval),
             }),
@@ -771,6 +769,27 @@ impl Files {
         mode: u32,
         modified: Option<u64>,
     ) -> Result<(u64, String), FilesError> {
+        self.stage_remote_directory_for_copy(
+            session,
+            source_sessions,
+            name,
+            path,
+            (mode, modified),
+            false,
+        )
+        .await
+    }
+
+    /// Stages a directory using the publication rule of the originating file copy.
+    pub async fn stage_remote_directory_for_copy(
+        &self,
+        session: u64,
+        source_sessions: &[u64],
+        name: &str,
+        path: &str,
+        (mode, modified): (u32, Option<u64>),
+        interactive: bool,
+    ) -> Result<(u64, String), FilesError> {
         let (side, sftp, admission) = {
             let state = self.inner.lock();
             let destination = state.sessions.get(&session).ok_or(FilesError::NoSession)?;
@@ -793,10 +812,10 @@ impl Files {
                 DirectoryAdmission(gates),
             )
         };
-        let directory = admission
+        let mut directory = admission
             .while_current(&self.inner, async {
                 match sftp.copy_directory(path, mode, modified).await {
-                    Err(SftpError::Exists(_)) => {
+                    Err(SftpError::Exists(_)) if interactive => {
                         // Stage privately under an unused sibling. A guarded
                         // publication still targets the originally chosen name.
                         let parent = tauminus_domain::remote_parent(path).unwrap_or(".");
@@ -812,6 +831,7 @@ impl Files {
                 }
             })
             .await?;
+        directory.interactive = interactive;
         let work_path = directory.work_path.clone();
         let job = DirectoryPublication {
             queue: Arc::downgrade(&self.inner),
@@ -2351,7 +2371,7 @@ fn start_project_download(
                 &project.scope,
                 &project.path,
                 &project.destination,
-                (project.overwrite, project.approval),
+                project.approval,
                 &progress,
                 &mut cancel,
             )
@@ -2792,13 +2812,18 @@ async fn copy_job(
     } else {
         return Ok(Err(SftpError::Closed));
     };
-    Ok(crate::copy::copy_with_approval(
+    let publication = if run.target.conflicts {
+        crate::ports::CopyPublication::Interactive(run.target.approval)
+    } else {
+        crate::ports::CopyPublication::Standard
+    };
+    Ok(crate::copy::copy_with_publication(
         &*from,
         session,
         job,
         run.progress.clone(),
         run.cancel.clone(),
-        run.target.approval,
+        publication,
     )
     .await)
 }

@@ -14,6 +14,8 @@ import {
   sizeText,
   queueSummary,
   transferDestination,
+  transferHostNames,
+  transferHostName,
   statusText,
 } from "./transfer-text.ts";
 
@@ -178,4 +180,16 @@ describe("text helpers", () => {
     expect(durationText(7440)).toBe("2 h 4 min");
     expect(sizeText(1500)).toBe("1.5 kB");
   });
+});
+
+it("keeps a unique host label short and identifies a host named like the local machine", () => {
+  const names = transferHostNames([
+    { id: "ci", label: "Build" },
+    { id: "release", label: "Deploy [nightly]" },
+    { id: "local-label", label: "This computer" },
+  ]);
+  expect(transferHostName(names, "ci")).toBe("Build");
+  expect(transferHostName(names, "release")).toBe("Deploy [nightly]");
+  expect(transferHostName(names, "local-label")).toBe("This computer [local-label]");
+  expect(transferHostName(names, "")).toBe("This computer");
 });

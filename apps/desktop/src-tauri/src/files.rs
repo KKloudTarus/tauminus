@@ -367,6 +367,8 @@ pub(crate) enum ChangeSpec {
         path: String,
     },
     TransferMkdir {
+        #[serde(default)]
+        interactive: bool,
         parent: String,
         name: String,
         local_source: bool,
@@ -416,6 +418,7 @@ pub(crate) async fn sftp_change(
     let result = match &change {
         ChangeSpec::Mkdir { path } => sftp()?.mkdir(checked(path)?).await,
         ChangeSpec::TransferMkdir {
+            interactive,
             parent,
             name,
             source_sessions,
@@ -431,13 +434,13 @@ pub(crate) async fn sftp_change(
             let path = checked(&path)?;
             let sources: Vec<_> = source_sessions.iter().copied().map(u64::from).collect();
             let (row, work_path) = files
-                .stage_remote_directory(
+                .stage_remote_directory_for_copy(
                     u64::from(id),
                     &sources,
                     name,
                     path,
-                    mode.unwrap_or(0o700),
-                    modified.map(u64::from),
+                    (mode.unwrap_or(0o700), modified.map(u64::from)),
+                    *interactive,
                 )
                 .await?;
             return Ok(Some(DirectoryWork {

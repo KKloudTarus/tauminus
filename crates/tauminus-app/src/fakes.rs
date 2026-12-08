@@ -669,6 +669,7 @@ impl crate::ports::SftpPort for FakeSftp {
             }
             let stage = self.staged_directories.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(crate::ports::RemoteCopyDirectory {
+                interactive: false,
                 work_path: format!("/private-stage-{stage}{path}"),
                 destination: path.into(),
                 mode,

@@ -241,6 +241,25 @@ def run():
             work, receipt = args
             return discard_empty(stack, work, receipt.decode("ascii"))
         target = open_directory(stack, parent)
+        if action == b"move-file":
+            source, marker, nonce = args
+            if any(item in (b"", b".", b"..") or b"/" in item for item in (source, marker)):
+                return "CHANGED"
+            if len(nonce) != 32:
+                return "CHANGED"
+            fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=target)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.read(fd, len(nonce) + 1) != nonce:
+                return "CHANGED"
+            rename, flags = native
+            if rename(target, source, target, name, flags):
+                code = ctypes.get_errno()
+                if code in (errno.EEXIST, errno.ENOTEMPTY):
+                    return "EXISTS"
+                if code == errno.ENOENT:
+                    return "CHANGED"
+                raise OSError(code, "unable to move file exclusively")
+            return "OK"
         if action == b"prepare":
             return prepare(parent, name, target)
         work, receipt, mode, modified = args

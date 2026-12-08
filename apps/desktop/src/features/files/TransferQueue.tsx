@@ -160,7 +160,7 @@ const TransferRow = memo(function TransferRow({
         CONFLICT_ACTIONS.map(([choice, label]) => (
           <button
             key={choice}
-            className="btn"
+            className="tm-btn"
             type="button"
             disabled={
               row.cleaning ||

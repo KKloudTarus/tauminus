@@ -2237,11 +2237,20 @@ pub enum SftpDirectoryPhase {
 
 #[derive(Clone, Debug)]
 pub struct RemoteCopyDirectory {
+    /// The conflict chooser requires exclusive publication even at an empty name.
+    pub interactive: bool,
     pub destination: String,
     pub work_path: String,
     pub identity: DirectoryIdentity,
     pub mode: u32,
     pub modified: Option<u64>,
+}
+
+/// The publication rule selected by the caller of a host-to-host copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyPublication {
+    Standard,
+    Interactive(Option<crate::FileVersion>),
 }
 
 /// Files on one server, over the SFTP subsystem of a connection.
@@ -2402,12 +2411,13 @@ pub trait SftpPort: Send + Sync + 'static {
         job: &'a HostCopy,
         source: &'a RemoteEntry,
     ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>>;
-    /// Open a relay copy that may replace only the destination version reviewed by the user.
+    /// Open a conflict-aware copy. An empty name requires exclusive publication.
+    /// Replacing a file requires the version the user reviewed.
     fn open_write_interactive<'a>(
         &'a self,
         job: &'a HostCopy,
         source: &'a RemoteEntry,
-        _approval: crate::FileVersion,
+        _approval: Option<crate::FileVersion>,
     ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>> {
         self.open_write(job, source)
     }

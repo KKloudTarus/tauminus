@@ -2371,6 +2371,204 @@ async fn connect_sftp(peer: Peer) -> Sftp {
     Sftp::from_stream(client, None).await.unwrap()
 }
 
+enum UploadResult {
+    Published,
+    Conflict,
+    Unsupported,
+}
+
+async fn upload_pair(peer: Peer, outcome: UploadResult) -> (usize, usize) {
+    use tauminus_app::ports::{TransferProgress, Upload};
+    let links = Arc::clone(&peer.link_calls);
+    let renames = Arc::clone(&peer.rename_calls);
+    let session = connect_sftp(peer).await;
+    let scratch =
+        std::env::temp_dir().join(format!("tauminus-probe-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&scratch).unwrap();
+    let source = scratch.join("input");
+    std::fs::write(&source, b"incoming").unwrap();
+    let (progress, _) = tokio::sync::watch::channel(TransferProgress::default());
+    let (_active, cancel) = tokio::sync::watch::channel(());
+    for (owner, basename) in [(1, "first"), (2, "second")] {
+        let job = Upload {
+            local: source.clone(),
+            remote: format!("/project/{basename}"),
+            host: "dst".into(),
+            destination_login: Some("dst-login".into()),
+            overwrite: false,
+            state: scratch.clone(),
+            resume: false,
+            owner,
+        };
+        let result = session
+            .upload_interactive(&job, progress.clone(), cancel.clone(), None)
+            .await;
+        let expected = match outcome {
+            UploadResult::Conflict => {
+                assert!(matches!(result, Err(SftpError::Exists(ref path)) if path == &job.remote));
+                b"existing destination".as_slice()
+            }
+            UploadResult::Published => {
+                result.unwrap();
+                b"incoming".as_slice()
+            }
+            UploadResult::Unsupported => {
+                assert!(
+                    matches!(result, Err(SftpError::Server(ref reason)) if reason.contains("exclusive"))
+                );
+                assert!(
+                    matches!(session.raw.lstat(job.remote.as_str()).await, Err(russh_sftp::client::error::Error::Status(reply)) if reply.status_code == StatusCode::NoSuchFile)
+                );
+                continue;
+            }
+        };
+        let received = session.open_read(&job.remote).await.unwrap();
+        assert_eq!(
+            received.entry().size,
+            u64::try_from(expected.len()).unwrap()
+        );
+        assert_eq!(
+            received
+                .read(0, u32::try_from(expected.len()).unwrap())
+                .await
+                .unwrap(),
+            expected
+        );
+        received.close().await;
+    }
+    std::fs::remove_dir_all(scratch).unwrap();
+    (links.load(Ordering::SeqCst), renames.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn two_interactive_uploads_use_advertised_exclusive_links_without_rename_probes() {
+    let mut peer = Peer::new(false, false);
+    peer.extensions.hardlink = true;
+    assert_eq!(upload_pair(peer, UploadResult::Published).await, (2, 0));
+}
+
+#[tokio::test]
+async fn interactive_uploads_report_missing_exclusive_publication_without_renaming() {
+    assert_eq!(
+        upload_pair(Peer::new(false, false), UploadResult::Unsupported).await,
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn interactive_uploads_stop_when_the_volume_rejects_the_link_and_has_no_native_move() {
+    let mut peer = Peer::new(false, false);
+    peer.extensions.hardlink = true;
+    peer.failure = Some(PeerFailure::LinkUnsupported);
+    assert_eq!(upload_pair(peer, UploadResult::Unsupported).await, (2, 0));
+}
+
+#[tokio::test]
+async fn interactive_uploads_keep_a_late_file_at_the_link_destination() {
+    let mut peer = Peer::new(false, false);
+    peer.extensions.hardlink = true;
+    peer.failure = Some(PeerFailure::DestinationAppears);
+    assert_eq!(upload_pair(peer, UploadResult::Conflict).await, (2, 0));
+}
+
+#[tokio::test]
+async fn a_standard_relay_publishes_a_new_name_on_an_overwriting_server() {
+    use tauminus_app::ports::{HostCopy, TransferProgress};
+    let mut peer = Peer::new(false, false);
+    peer.rename_overwrites = true;
+    let renames = Arc::clone(&peer.rename_calls);
+    let source = peer.files.get_mut("/outside").unwrap();
+    source.data = b"published".to_vec();
+    let session = connect_sftp(peer).await;
+    let state = std::env::temp_dir().join(format!("tauminus-relay-{:016x}", rand::random::<u64>()));
+    let job = HostCopy {
+        from: "/outside".into(),
+        from_host: "origin".into(),
+        from_login: "origin-login".into(),
+        to: "/project/new".into(),
+        to_host: "dst".into(),
+        to_login: "dst-login".into(),
+        state: state.clone(),
+        overwrite: false,
+        resume: false,
+        owner: 1,
+    };
+    let (progress, _) = tokio::sync::watch::channel(TransferProgress::default());
+    let (_active, cancel) = tokio::sync::watch::channel(());
+    tauminus_app::copy::copy(&session, &session, &job, progress, cancel)
+        .await
+        .unwrap();
+    let received = session.open_read(&job.to).await.unwrap();
+    assert_eq!(received.read(0, 9).await.unwrap(), b"published");
+    received.close().await;
+    assert_eq!(renames.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[tokio::test]
+async fn discard_preserves_exclusive_and_legacy_swap_receipts_without_a_safe_move() {
+    use sha2::{Digest as _, Sha256};
+    use tauminus_app::ports::{HostCopy, TransferJob};
+    let target = "/project/recovered";
+    let aside = "/project/recovered.tauminus-old-1234";
+    for (version, recovered) in [
+        ("tauminus-swap 5", false),
+        ("tauminus-exclusive-swap 6", false),
+        ("tauminus-swap 6", true),
+    ] {
+        let mut peer = Peer::new(false, false);
+        let mut original = Node::new(0o100_600);
+        original.data = b"original".to_vec();
+        peer.files.insert(aside.into(), original);
+        let renames = Arc::clone(&peer.rename_calls);
+        let session = connect_sftp(peer).await;
+        let state =
+            std::env::temp_dir().join(format!("tauminus-receipt-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&state).unwrap();
+        let job = TransferJob::Copy(HostCopy {
+            from: "/outside".into(),
+            from_host: "origin".into(),
+            from_login: "origin-login".into(),
+            to: target.into(),
+            to_host: "dst".into(),
+            to_login: "dst-login".into(),
+            state: state.clone(),
+            overwrite: true,
+            resume: true,
+            owner: 1,
+        });
+        let key = Sha256::digest([b"copy\0dst\0".as_slice(), target.as_bytes()].concat());
+        let record = state.join(format!(
+            "{}.copy.swap",
+            data_encoding::HEXLOWER.encode(&key)
+        ));
+        let hex = |s: &str| data_encoding::HEXLOWER.encode(s.as_bytes());
+        let receipt = format!(
+            "{version}\nmoved\n-\n{}\n{}\n{}\n",
+            hex("dst-login"),
+            hex(target),
+            hex(aside)
+        );
+        std::fs::write(&record, &receipt).unwrap();
+        let result = session.discard(&job).await;
+        let read_from = if recovered {
+            result.unwrap();
+            assert!(!record.exists());
+            assert_eq!(renames.load(Ordering::SeqCst), 2);
+            target
+        } else {
+            assert!(matches!(result, Err(SftpError::Server(ref reason)) if reason.contains(aside)));
+            assert_eq!(std::fs::read_to_string(&record).unwrap(), receipt);
+            assert_eq!(renames.load(Ordering::SeqCst), 0);
+            aside
+        };
+        let file = session.open_read(read_from).await.unwrap();
+        assert_eq!(file.read(0, 8).await.unwrap(), b"original");
+        file.close().await;
+        std::fs::remove_dir_all(state).unwrap();
+    }
+}
+
 #[derive(Clone)]
 struct Node {
     attrs: FileAttributes,
@@ -2409,6 +2607,7 @@ enum OpenHandle {
 
 #[derive(PartialEq, Eq)]
 enum PeerFailure {
+    LinkUnsupported,
     Write,
     Rename,
     RenameWithReplacement,
@@ -2461,6 +2660,8 @@ struct Peer {
     pause_rename: Option<(Arc<Notify>, Arc<Notify>)>,
     missing_stage_checked: Option<Arc<Notify>>,
     rename_calls: Arc<AtomicUsize>,
+    rename_overwrites: bool,
+    link_calls: Arc<AtomicUsize>,
     removed: Arc<Notify>,
     remove_calls: Arc<AtomicUsize>,
     deny_remove: bool,
@@ -2505,6 +2706,8 @@ impl Peer {
             pause_rename: None,
             missing_stage_checked: None,
             rename_calls: Arc::default(),
+            rename_overwrites: false,
+            link_calls: Arc::default(),
             removed: Arc::default(),
             remove_calls: Arc::default(),
             deny_remove: false,
@@ -3145,7 +3348,7 @@ impl Handler for Peer {
             destination.data = b"existing destination".to_vec();
             self.files.insert(to.clone(), destination);
         }
-        if self.files.contains_key(&to) {
+        if !self.rename_overwrites && self.files.contains_key(&to) {
             return Err(StatusCode::Failure.into());
         }
         self.move_node(&from, to)?;
@@ -3188,6 +3391,10 @@ impl Handler for Peer {
                 }
             }
             russh_sftp::extensions::HARDLINK if self.extensions.hardlink => {
+                self.link_calls.fetch_add(1, Ordering::SeqCst);
+                if self.failure == Some(PeerFailure::LinkUnsupported) {
+                    return Err(StatusCode::OpUnsupported.into());
+                }
                 let from = take_string(&mut data);
                 let to = take_string(&mut data);
                 if self.failure == Some(PeerFailure::DestinationAppears) {

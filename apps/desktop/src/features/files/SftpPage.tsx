@@ -27,7 +27,7 @@ import {
 import { Transfers } from "./TransferQueue.tsx";
 import { TransferConflicts } from "./TransferConflicts.tsx";
 import { sharedQueue } from "./shared-queue.ts";
-import { transferDestination, transferHostName } from "./transfer-text.ts";
+import { transferDestination, transferHostName, transferHostNames } from "./transfer-text.ts";
 import type { TransferView } from "@/ipc/index.ts";
 import "./sftp.css";
 
@@ -133,7 +133,7 @@ export function SftpPage({
     resolve: (choices?: ReadonlyMap<number, ConflictChoice>) => void;
   }>();
   const [notice, setNotice] = useState("");
-  const hostNames = useMemo(() => new Map(hosts.map(({ id, label }) => [id, label])), [hosts]);
+  const hostNames = useMemo(() => transferHostNames(hosts), [hosts]);
   useEffect(() => () => pending?.resolve(), [pending]);
   const finishConflicts = (choices?: ReadonlyMap<number, ConflictChoice>) => {
     pending?.resolve(choices);
@@ -252,6 +252,7 @@ export function SftpPage({
     const current = to.store.currentFolder(to.which);
     const targetIsCurrent = to.store.transferFolder(to.which);
     let recorded = roots;
+    let decisionsApplied = false;
     const ids: number[] = [];
     let created = false;
     setNotice("");
@@ -271,9 +272,12 @@ export function SftpPage({
         to.store.subscribe,
         (selected) => {
           recorded = selected;
+          decisionsApplied = true;
         },
       );
-      return ids.length > 0 || created;
+      if (decisionsApplied && !ids.length && !created)
+        setNotice("All selected files were skipped.");
+      return decisionsApplied || ids.length > 0 || created;
     } catch (error) {
       registry.report(name, { host: to.host, path: to.side.path, message: messageOf(error) });
       return false;
@@ -430,9 +434,7 @@ export function SftpPage({
     setDestinationHost(id);
   };
   const locationText = (model: PaneModel) =>
-    transferHostName(hostNames, model.host) +
-    ":" +
-    model.side.path;
+    transferHostName(hostNames, model.host) + ":" + model.side.path;
   const startTransfer = async () => {
     const current = source.store.currentFolder(source.which);
     if ((await copy("Destination")) && current()) {

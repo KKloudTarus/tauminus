@@ -5545,7 +5545,6 @@ name = "tauminus-app"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
- "futures-util",
  "rand",
  "serde",
  "serde_json",
@@ -5557,7 +5556,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "windows-sys 0.61.2",
  "zeroize",
  "zmodem2",
 ]
@@ -5739,8 +5737,10 @@ dependencies = [
  "portable-pty",
  "tauminus-app",
  "tauminus-domain",
+ "tempfile",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "xattr",
 ]
 
@@ -5804,7 +5804,6 @@ dependencies = [
  "tauminus-runtime",
  "tauminus-ssh",
  "tauminus-store",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

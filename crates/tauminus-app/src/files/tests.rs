@@ -1672,7 +1672,7 @@ mod host_to_host {
         let dst = side(&connector, 1);
         *dst.sftp.store.write_delay.lock().unwrap() = Duration::from_millis(100);
         let (folder, stage) = files
-            .stage_remote_directory(to, &[], "folder", "/out/folder", 0o755, None)
+            .stage_remote_directory_for_copy(to, &[], "folder", "/out/folder", (0o755, None), true)
             .await
             .unwrap();
         let original = format!("{stage}/a.bin");

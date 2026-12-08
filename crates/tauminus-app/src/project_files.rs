@@ -280,11 +280,21 @@ pub enum CreateKind {
     Dir,
 }
 
+/// Local filesystem adapter that publishes an approved replacement from a
+/// staging path. Its implementation verifies and restores the captured original.
+pub type PublishLocalReplacement = fn(
+    (&mut tempfile::TempPath, &std::fs::Metadata),
+    &std::path::Path,
+    crate::FileVersion,
+    &std::fs::Metadata,
+) -> Result<(), crate::ports::SftpError>;
+
 /// Unified project file use case for local and remote hosts.
 pub struct ProjectFiles {
     hosts: Arc<dyn HostFs>,
     codec: Arc<dyn FileCodec>,
     nonce: AtomicU64,
+    publish_replacement: Option<PublishLocalReplacement>,
 }
 
 impl std::fmt::Debug for ProjectFiles {
@@ -308,16 +318,26 @@ impl ProjectFiles {
             hosts,
             codec,
             nonce: AtomicU64::new(0),
+            publish_replacement: None,
         }
+    }
+
+    /// Enables approved replacements for downloads into the desktop filesystem.
+    #[must_use]
+    pub fn with_local_replacement(mut self, publish: PublishLocalReplacement) -> Self {
+        self.publish_replacement = Some(publish);
+        self
     }
 
     /// Passive Inspector reads cannot authenticate or create a saved-host connection.
     #[must_use]
     pub fn live_only(&self) -> Self {
-        Self::new(
-            Arc::new(LiveFiles(Arc::clone(&self.hosts))),
-            Arc::clone(&self.codec),
-        )
+        Self {
+            hosts: Arc::new(LiveFiles(Arc::clone(&self.hosts))),
+            codec: Arc::clone(&self.codec),
+            nonce: AtomicU64::new(0),
+            publish_replacement: self.publish_replacement,
+        }
     }
 
     /// A local Reveal selects the entry itself (including a symlink), after
@@ -728,7 +748,7 @@ impl ProjectFiles {
         progress: &tokio::sync::watch::Sender<crate::ports::TransferProgress>,
         cancel: &mut tokio::sync::watch::Receiver<()>,
     ) -> Result<(), String> {
-        self.download_to_with_options(scope, path, destination, (false, None), progress, cancel)
+        self.download_to_with_options(scope, path, destination, None, progress, cancel)
             .await
             .map_err(|error| error.to_string())
     }
@@ -738,7 +758,7 @@ impl ProjectFiles {
         scope: &ProjectScope,
         path: &str,
         destination: &std::path::Path,
-        (overwrite, approval): (bool, Option<crate::FileVersion>),
+        approval: Option<crate::FileVersion>,
         progress: &tokio::sync::watch::Sender<crate::ports::TransferProgress>,
         cancel: &mut tokio::sync::watch::Receiver<()>,
     ) -> Result<(), DownloadError> {
@@ -754,7 +774,7 @@ impl ProjectFiles {
         {
             return Err(ProjectFilesError::PrivateKey.to_string().into());
         }
-        let existing = if overwrite {
+        let existing = if approval.is_some() {
             match tokio::fs::symlink_metadata(destination).await {
                 Ok(metadata) if metadata.is_file() => Some(metadata),
                 Ok(_) => return Err(DownloadError::Exists),
@@ -771,7 +791,7 @@ impl ProjectFiles {
         {
             return Err(DownloadError::Exists);
         }
-        if overwrite
+        if approval.is_some()
             && scope.host == HostRef::Local
             && tokio::fs::canonicalize(destination)
                 .await
@@ -871,6 +891,7 @@ impl ProjectFiles {
         let closed = handle.close().await;
         let (mut stage, staged) = result?;
         closed.map_err(|e| e.to_string())?;
+        let publish_replacement = self.publish_replacement;
         let destination = destination.to_owned();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
@@ -878,34 +899,14 @@ impl ProjectFiles {
                 return Err("Transfer stopped".to_owned().into());
             }
             if let (Some(approval), Some(existing)) = (approval, existing.as_ref()) {
-                crate::publish_local_replacement(
-                    (&mut stage, &staged),
-                    &destination,
-                    approval,
-                    existing,
-                )
-                .map_err(|error| match error {
-                    crate::ports::SftpError::Exists(_) => DownloadError::Exists,
-                    error => error.to_string().into(),
-                })?;
-            } else if let Some(existing) = existing {
-                let current =
-                    std::fs::symlink_metadata(&destination).map_err(|_| DownloadError::Exists)?;
-                if !current.is_file()
-                    || current.len() != existing.len()
-                    || current.modified().ok() != existing.modified().ok()
-                    || current.permissions() != existing.permissions()
-                {
-                    return Err(DownloadError::Exists);
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    if current.ino() != existing.ino() || current.dev() != existing.dev() {
-                        return Err(DownloadError::Exists);
-                    }
-                }
-                stage.persist(&destination).map_err(|e| e.to_string())?;
+                let publish =
+                    publish_replacement.ok_or("Local replacement is unavailable".to_owned())?;
+                publish((&mut stage, &staged), &destination, approval, existing).map_err(
+                    |error| match error {
+                        crate::ports::SftpError::Exists(_) => DownloadError::Exists,
+                        error => error.to_string().into(),
+                    },
+                )?;
             } else {
                 stage.persist_noclobber(&destination).map_err(|error| {
                     if error.error.kind() == std::io::ErrorKind::AlreadyExists {

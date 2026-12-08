@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use sha2::{Digest, Sha256};
 use tauminus_app::ports::{
-    BoxFuture, CopyMeta, EntryKind, HostCopy, RemoteEntry, RemoteMetadata, RemoteRead, RemoteWrite,
-    SftpError,
+    BoxFuture, CopyMeta, CopyPublication, EntryKind, HostCopy, RemoteEntry, RemoteMetadata,
+    RemoteRead, RemoteWrite, SftpError,
 };
 use tauminus_domain::{Source, Start, copy_mode, plan, remote_join, remote_parent};
 
@@ -184,6 +184,7 @@ struct Slot {
 }
 
 struct Writer {
+    interactive: bool,
     sftp: Sftp,
     job: HostCopy,
     approval: Option<tauminus_app::FileVersion>,
@@ -212,6 +213,7 @@ pub(super) async fn finish_upload(
 ) -> Result<(), SftpError> {
     let size = now.size;
     let writer = Writer {
+        interactive: true,
         sftp: sftp.clone(),
         job,
         approval,
@@ -242,12 +244,16 @@ pub(in crate::sftp) async fn open_write(
     sftp: Sftp,
     job: &HostCopy,
     source: &RemoteEntry,
-    approval: Option<tauminus_app::FileVersion>,
+    publication: CopyPublication,
 ) -> Result<Arc<dyn RemoteWrite>, SftpError> {
+    let (interactive, approval) = match publication {
+        CopyPublication::Standard => (false, None),
+        CopyPublication::Interactive(version) => (true, version),
+    };
     tokio::fs::create_dir_all(&job.state).await?;
     // A swap an earlier try left half done is settled before the target is
     // looked at: its path may be empty only because the file is aside.
-    reconcile_swap(&sftp, job).await?;
+    reconcile_swap(&sftp, job, interactive).await?;
     // `lstat`: a link at the target is replaced by the file, never written
     // through. Only a confirmed absence is an absent target.
     let existing = target_state(
@@ -256,6 +262,9 @@ pub(in crate::sftp) async fn open_write(
     )?;
     if (!job.overwrite && existing.is_some()) || !approval_matches(approval, existing.as_ref()) {
         return Err(SftpError::Exists(job.to.clone()));
+    }
+    if interactive && (job.overwrite || !sftp.hardlink) {
+        sftp.require_exclusive_move().await?;
     }
     let now = Source {
         host: copy_hosts(job),
@@ -301,6 +310,7 @@ pub(in crate::sftp) async fn open_write(
     };
     guard.disarm();
     Ok(Arc::new(Writer {
+        interactive,
         sftp,
         job: job.clone(),
         approval,
@@ -448,6 +458,7 @@ impl Writer {
         let written = write_swap(
             &self.swap_path(),
             &Swap {
+                exclusive: self.interactive,
                 state: SwapState::Published,
                 proof: None,
                 login: self.job.to_login.clone(),
@@ -522,7 +533,7 @@ impl Writer {
     /// something is at the target. Returns `error`, or one that names the
     /// file when it could not be put back.
     async fn restore(&self, old: &str, error: SftpError) -> SftpError {
-        match self.sftp.raw.rename(old, self.job.to.as_str()).await {
+        match self.move_file(old, &self.job.to).await {
             Ok(_) => {
                 self.clear_swap().await;
                 error
@@ -536,6 +547,17 @@ impl Writer {
                      ({back}) and is kept as {old}"
                 ))
             }
+        }
+    }
+
+    async fn move_file(&self, from: &str, to: &str) -> Result<(), SftpError> {
+        if self.interactive {
+            return self.sftp.move_exclusive(from, to).await;
+        }
+        match self.sftp.raw.rename(from, to).await {
+            Ok(_) => Ok(()),
+            Err(error) if is_absent(&error) => Err(SftpError::Changed),
+            Err(error) => Err(server_error(error)),
         }
     }
 
@@ -569,6 +591,7 @@ impl Writer {
         let recorded = write_swap(
             &self.swap_path(),
             &Swap {
+                exclusive: self.interactive,
                 state: SwapState::Moved,
                 proof,
                 login: self.job.to_login.clone(),
@@ -617,6 +640,14 @@ impl Writer {
     /// fails if anything is there: [`SftpError::Exists`] then.
     async fn place(&self, part: &str, handle: &str) -> Result<(), SftpError> {
         self.sftp.raw.close(handle).await.map_err(server_error)?;
+        if self.interactive && !self.job.overwrite && self.sftp.hardlink {
+            // No abort or retry may re-create a writable receipt for this path.
+            self.ended.store(true, Ordering::Relaxed);
+            return super::publish_link(&self.sftp, part, &self.job.to, &self.part_record).await;
+        }
+        if self.interactive {
+            return self.sftp.move_exclusive(part, &self.job.to).await;
+        }
         if let Err(error) = self.sftp.raw.rename(part, self.job.to.as_str()).await {
             // The target is in the way only when it can be seen there. Any
             // other failure (a lost connection, a refusal) keeps the part
@@ -764,9 +795,11 @@ impl RemoteWrite for Writer {
             // under its `.tauminus-old-` name.
             let mut aside = None;
             let mut judged_by = None;
-            self.sftp
-                .require_exclusive_publication(&self.job.to, EntryKind::File)
-                .await?;
+            if !self.interactive && self.job.overwrite && current.is_some() {
+                self.sftp
+                    .require_exclusive_publication(&self.job.to, EntryKind::File)
+                    .await?;
+            }
             if self.job.overwrite && current.is_some() {
                 if current.as_ref().is_some_and(FileAttributes::is_dir) {
                     return Err(SftpError::Server(format!(
@@ -781,6 +814,7 @@ impl RemoteWrite for Writer {
                 write_swap(
                     &self.swap_path(),
                     &Swap {
+                        exclusive: self.interactive,
                         state: SwapState::Moved,
                         // Written again with the proof once the part file
                         // has its final mode and time.
@@ -791,26 +825,21 @@ impl RemoteWrite for Writer {
                     },
                 )
                 .await?;
-                match self
-                    .sftp
-                    .raw
-                    .rename(self.job.to.as_str(), name.as_str())
-                    .await
-                {
+                match self.move_file(&self.job.to, &name).await {
                     Ok(_) => {
                         judged_by = self.judge_aside(&name).await?;
                         aside = Some(name);
                     }
                     // Gone meanwhile: nothing was moved.
-                    Err(error) if is_absent(&error) => {
+                    Err(SftpError::Changed) => {
                         self.clear_swap().await;
-                        if self.approval.is_some() {
+                        if self.interactive || self.approval.is_some() {
                             return self.conflict(&part, &handle).await;
                         }
                     }
                     // Maybe done, maybe not: the record stays for the next
                     // try to settle.
-                    Err(error) => return Err(server_error(error)),
+                    Err(error) => return Err(error),
                 }
             }
             let mode = copy_mode(meta.mode, judged_by);
@@ -902,6 +931,7 @@ enum SwapState {
 /// connection cut short is settled on the next try, and the original is
 /// never taken for an absent file.
 struct Swap {
+    exclusive: bool,
     state: SwapState,
     /// The finished part file's digest and attributes, written after its
     /// mode and time are set and before the rename that publishes it, so a
@@ -917,6 +947,8 @@ struct Swap {
 }
 
 const SWAP_VERSION: &str = "tauminus-swap 5";
+const STANDARD_SWAP: &str = "tauminus-swap 6";
+const EXCLUSIVE_SWAP: &str = "tauminus-exclusive-swap 6";
 
 /// The file a swap publishes: its bytes (SHA-256) and the attributes the
 /// server reported for the finished part file. A target is taken for it
@@ -994,7 +1026,12 @@ impl Proof {
 async fn write_swap(path: &Path, swap: &Swap) -> Result<(), SftpError> {
     let hex = |text: &str| data_encoding::HEXLOWER.encode(text.as_bytes());
     let text = format!(
-        "{SWAP_VERSION}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        if swap.exclusive {
+            EXCLUSIVE_SWAP
+        } else {
+            STANDARD_SWAP
+        },
         match swap.state {
             SwapState::Moved => "moved",
             SwapState::Published => "published",
@@ -1047,9 +1084,13 @@ async fn read_swap(path: &Path) -> Result<Option<Swap>, SftpError> {
         .await
         .map_err(|e| bad_swap(path, &format!("cannot be read ({e})")))?;
     let mut lines = text.lines();
-    if lines.next() != Some(SWAP_VERSION) {
-        return Err(bad_swap(path, "is of an unknown version or damaged"));
-    }
+    // Previous records did not distinguish interactive swaps. Recovery must
+    // protect a late arrival when settling one, including through Discard.
+    let exclusive = match lines.next() {
+        Some(EXCLUSIVE_SWAP | SWAP_VERSION) => true,
+        Some(STANDARD_SWAP) => false,
+        _ => return Err(bad_swap(path, "is of an unknown version or damaged")),
+    };
     let state = match lines.next() {
         Some("moved") => SwapState::Moved,
         Some("published") => SwapState::Published,
@@ -1078,6 +1119,7 @@ async fn read_swap(path: &Path) -> Result<Option<Swap>, SftpError> {
         return Err(bad_swap(path, "has unexpected fields"));
     }
     Ok(Some(Swap {
+        exclusive,
         state,
         proof,
         login,
@@ -1102,7 +1144,11 @@ fn swap_record(job: &HostCopy) -> PathBuf {
 /// cannot be read or understood stops the copy before the destination is
 /// touched and is kept. Lookups that fail keep the record (and a lost link
 /// is [`SftpError::Closed`], so the queue tries again).
-pub(super) async fn reconcile_swap(sftp: &Sftp, job: &HostCopy) -> Result<(), SftpError> {
+pub(super) async fn reconcile_swap(
+    sftp: &Sftp,
+    job: &HostCopy,
+    interactive: bool,
+) -> Result<(), SftpError> {
     let path = swap_record(job);
     let Some(swap) = read_swap(&path).await? else {
         return Ok(());
@@ -1124,6 +1170,18 @@ pub(super) async fn reconcile_swap(sftp: &Sftp, job: &HostCopy) -> Result<(), Sf
         // The original is aside and the target is empty: put it back, in
         // whatever state the swap was cut.
         (false, true) => {
+            if interactive || swap.exclusive {
+                sftp.move_exclusive(&swap.aside, &swap.target)
+                    .await
+                    .map_err(|error| {
+                        SftpError::Server(format!(
+                            "{error}. The original is kept as {}. Check {} before restoring it.",
+                            swap.aside, swap.target
+                        ))
+                    })?;
+                done().await;
+                return Ok(());
+            }
             // The target was empty at the look, and only a rename that
             // fails on an existing file keeps it from replacing one that
             // appeared since. The swap was made on a server whose rename
@@ -1303,7 +1361,7 @@ fn tag() -> u64 {
     rand::rng().random()
 }
 
-fn is_absent(error: &russh_sftp::client::error::Error) -> bool {
+pub(super) fn is_absent(error: &russh_sftp::client::error::Error) -> bool {
     use russh_sftp::client::error::Error as RawError;
     matches!(error, RawError::Status(s) if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile)
 }
@@ -1315,12 +1373,13 @@ impl Sftp {
         target: &str,
         kind: EntryKind,
     ) -> Result<(), SftpError> {
-        if !rename_refuses_existing(self, target, kind).await? {
-            return Err(SftpError::Server(
+        if rename_refuses_existing(self, target, kind).await? {
+            Ok(())
+        } else {
+            Err(SftpError::Server(
                 "The server does not support exclusive rename for this transfer.".into(),
-            ));
+            ))
         }
-        Ok(())
     }
 }
 
@@ -1390,8 +1449,15 @@ async fn rename_refuses_existing(
             Err(russh_sftp::client::error::Error::Status(status))
                 if status.status_code == russh_sftp::protocol::StatusCode::Failure =>
             {
-                Ok(sftp.raw.lstat(a.as_str()).await.is_ok()
-                    && sftp.raw.lstat(b.as_str()).await.is_ok())
+                match sftp.raw.lstat(a.as_str()).await {
+                    Ok(_) => sftp
+                        .raw
+                        .lstat(b.as_str())
+                        .await
+                        .map(|_| true)
+                        .map_err(server_error),
+                    Err(error) => Err(server_error(error)),
+                }
             }
             Err(error) => Err(server_error(error)),
         };

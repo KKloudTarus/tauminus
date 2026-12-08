@@ -584,10 +584,13 @@ fn manage_projects_unavailable<R: tauri::Runtime>(app: &tauri::App<R>, reason: &
     app.manage(projects::ProjectsState::Unavailable(format!(
         "the saved hosts could not be read: {reason}"
     )));
-    app.manage(Arc::new(tauminus_app::ProjectFiles::new(
-        Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
-        Arc::new(fs::CharsetFileCodec),
-    )));
+    app.manage(Arc::new(
+        tauminus_app::ProjectFiles::new(
+            Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
+            Arc::new(fs::CharsetFileCodec),
+        )
+        .with_local_replacement(tauminus_pty::publish_local_replacement),
+    ));
     app.manage(Arc::new(tauminus_app::GitChanges::new(Arc::new(
         LocalHost::new(),
     ))));
@@ -637,10 +640,13 @@ fn manage_projects<R: tauri::Runtime>(
         Arc::clone(&connections),
     ));
     app.manage(Arc::clone(&host_fs));
-    app.manage(Arc::new(tauminus_app::ProjectFiles::new(
-        Arc::clone(&host_fs) as Arc<dyn tauminus_app::ports::HostFs>,
-        Arc::new(fs::CharsetFileCodec),
-    )));
+    app.manage(Arc::new(
+        tauminus_app::ProjectFiles::new(
+            Arc::clone(&host_fs) as Arc<dyn tauminus_app::ports::HostFs>,
+            Arc::new(fs::CharsetFileCodec),
+        )
+        .with_local_replacement(tauminus_pty::publish_local_replacement),
+    ));
     let saved = Arc::new(tauminus_app::SshHosts::new(logins, connections));
     app.manage(Arc::clone(&saved));
     app.manage(projects::ProjectLogins(Some(Arc::clone(&saved))));

@@ -4,9 +4,6 @@
 use super::*;
 use tauminus_domain::remote_parent;
 
-#[cfg(windows)]
-mod windows;
-
 /// What to do with the destination of a waiting file transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -40,7 +37,7 @@ impl FileVersion {
             Err(error) => return Err(error.into()),
         };
         let mut file = std::fs::File::open(path)?;
-        if !same_local_file(&file.metadata()?, &inspected) {
+        if !Self::same_local_file(&file.metadata()?, &inspected) {
             return Ok(None);
         }
         let mut hash = Sha256::new();
@@ -52,8 +49,8 @@ impl FileVersion {
             }
             hash.update(&buf[..count]);
         }
-        if !same_local_file(&file.metadata()?, &inspected)
-            || !same_local_file(&std::fs::symlink_metadata(path)?, &inspected)
+        if !Self::same_local_file(&file.metadata()?, &inspected)
+            || !Self::same_local_file(&std::fs::symlink_metadata(path)?, &inspected)
         {
             return Ok(None);
         }
@@ -65,7 +62,6 @@ impl FileVersion {
     /// # Errors
     /// The server could not read the file's contents or metadata.
     pub async fn remote(session: &dyn SftpPort, path: &str) -> Result<Option<Self>, SftpError> {
-        use futures_util::{StreamExt as _, stream};
         use sha2::{Digest as _, Sha256};
         let Some(attrs) = session.snapshot_metadata(path).await? else {
             return Ok(None);
@@ -83,23 +79,31 @@ impl FileVersion {
             }
             let mut hash = Sha256::new();
             let chunk = file.chunk().clamp(1, 256 * 1024);
-            // Keep at most 2 MiB of reads in flight. buffered yields them in
-            // offset order even when the server answers a later request first.
-            let reads = stream::iter(0..size.div_ceil(u64::from(chunk)))
-                .map(|index| {
-                    let offset = index * u64::from(chunk);
+            // Each batch holds at most eight reads (2 MiB). The digest consumes
+            // bytes in offset order even when a later response arrives first.
+            let mut offset = 0;
+            while offset < size {
+                let mut reads = tokio::task::JoinSet::new();
+                let mut batch = Vec::with_capacity(8);
+                while reads.len() < 8 && offset < size {
                     let len = u32::try_from((size - offset).min(u64::from(chunk))).unwrap_or(chunk);
-                    let read = file.read(offset, len);
-                    async move { (len, read.await) }
-                })
-                .buffered(8);
-            futures_util::pin_mut!(reads);
-            while let Some((len, result)) = reads.next().await {
-                let bytes = result?;
-                if bytes.len() != len as usize {
-                    return Ok(None);
+                    let start = offset;
+                    let file = Arc::clone(&file);
+                    reads.spawn(async move { (start, len, file.read(start, len).await) });
+                    offset += u64::from(len);
                 }
-                hash.update(bytes);
+                while let Some(read) = reads.join_next().await {
+                    let (start, len, bytes) = read.map_err(std::io::Error::other)?;
+                    let bytes = bytes?;
+                    if bytes.len() != len as usize {
+                        return Ok(None);
+                    }
+                    batch.push((start, bytes));
+                }
+                batch.sort_unstable_by_key(|(start, _)| *start);
+                for (_, bytes) in batch {
+                    hash.update(bytes);
+                }
             }
             if file.snapshot_metadata().await? != attrs
                 || session.snapshot_metadata(path).await? != Some(attrs)
@@ -147,226 +151,28 @@ impl FileVersion {
             mode,
         })
     }
-}
 
-/// Publishes a name without overwriting an existing entry, leaving the source
-/// available on failure. The platform adapter uses exclusive rename when available.
-///
-/// # Errors
-/// The destination is occupied or the filesystem refused publication.
-pub fn move_local_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt as _;
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-        let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
-            let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-            if units.contains(&0) {
-                return Err(std::io::ErrorKind::InvalidInput.into());
+    /// Compare the identity and metadata of two local file observations.
+    #[must_use]
+    pub fn same_local_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (a.dev(), a.ino(), a.uid(), a.gid()) != (b.dev(), b.ino(), b.uid(), b.gid()) {
+                return false;
             }
-            units.push(0);
-            Ok(units)
-        };
-        let from = wide(from)?;
-        let to = wide(to)?;
-        // TempPath::persist_noclobber normalizes Windows attributes even
-        // when the move fails. A captured original must retain its attributes.
-        #[allow(
-            unsafe_code,
-            reason = "Win32 exclusive rename preserves the source attributes"
-        )]
-        // SAFETY: both buffers are live, NUL-terminated Windows paths.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let mut source = tempfile::TempPath::try_from_path(from)?;
-        source.disable_cleanup(true);
-        source.persist_noclobber(to).map_err(|error| error.error)
-    }
-}
-
-/// Publishes a staged local file after checking the object actually moved
-/// out of the destination. Both publication and restoration preserve an entry
-/// that appears at the destination while the original is held for verification.
-///
-/// # Errors
-/// The approved file changed, or the filesystem refused the swap. If the
-/// original could not be restored, the error names its recovery path.
-pub fn publish_local_replacement(
-    stage: (&mut tempfile::TempPath, &std::fs::Metadata),
-    destination: &Path,
-    approval: FileVersion,
-    baseline: &std::fs::Metadata,
-) -> Result<(), SftpError> {
-    publish_local_replacement_with(stage, destination, approval, baseline, || {})
-}
-
-fn publish_local_replacement_with(
-    (stage, staged): (&mut tempfile::TempPath, &std::fs::Metadata),
-    destination: &Path,
-    approval: FileVersion,
-    baseline: &std::fs::Metadata,
-    after_capture: impl FnOnce(),
-) -> Result<(), SftpError> {
-    use std::{fs, io::ErrorKind};
-
-    let exists = || SftpError::Exists(destination.display().to_string());
-    let lookup = |path| {
-        fs::symlink_metadata(path).map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                exists()
-            } else {
-                error.into()
-            }
-        })
-    };
-    let approved = |metadata: &fs::Metadata| {
-        approval.matches_local_metadata(metadata) && same_local_file(metadata, baseline)
-    };
-    if !approved(&lookup(destination)?) {
-        return Err(exists());
-    }
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".tauminus-replace-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let name = destination
-        .file_name()
-        .ok_or_else(|| std::io::Error::from(ErrorKind::InvalidInput))?;
-    let workspace = builder.tempdir_in(parent)?;
-    let backup = workspace.path().join("original");
-    fs::create_dir(&backup)?;
-    let workspace = workspace.keep();
-    // Keep the original basename in the backup even if the process stops
-    // before it can report where the file was moved.
-    let original = backup.join(name);
-    let replacement = workspace.join("replacement");
-    let mut captured = false;
-    let publish = || -> Result<(), SftpError> {
-        move_local_exclusive(stage, &replacement)?;
-        captured = true;
-        let staged_link = lookup(&replacement)?;
-        if !staged_link.is_file() || !same_local_file(&staged_link, staged) {
-            return Err(SftpError::Changed);
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt as _;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
-            if staged_link.file_attributes() & FILE_ATTRIBUTE_TEMPORARY != 0 {
-                let mut path = tempfile::TempPath::try_from_path(&replacement)?;
-                path.disable_cleanup(true);
-                path.keep().map_err(|error| error.error)?;
+            if a.creation_time() != b.creation_time() {
+                return false;
             }
         }
-        fs::rename(destination, &original).map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                exists()
-            } else {
-                error.into()
-            }
-        })?;
-        after_capture();
-        let result = (|| {
-            let moved = lookup(&original)?;
-            if !approved(&moved) || FileVersion::read_local(&original)? != Some(approval) {
-                return Err(exists());
-            }
-            #[cfg(windows)]
-            windows::preserve_dacl(&original, &replacement)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-                if staged_link.uid() != moved.uid() {
-                    return Err(
-                        std::io::Error::other("The staged file has a different owner").into(),
-                    );
-                }
-                let mode = staged_link.mode() & moved.mode() & 0o777;
-                let mode = if staged_link.gid() == moved.gid() {
-                    mode
-                } else {
-                    mode & !0o070
-                };
-                fs::set_permissions(&replacement, fs::Permissions::from_mode(mode))?;
-            }
-            move_local_exclusive(&replacement, destination).map_err(|error| {
-                if error.kind() == ErrorKind::AlreadyExists {
-                    exists()
-                } else {
-                    error.into()
-                }
-            })
-        })();
-        if let Err(error) = result {
-            move_local_exclusive(&original, destination).map_err(|restore| {
-                SftpError::Local(std::io::Error::other(format!(
-                    "{error}; could not restore the original ({restore}), kept at {}",
-                    original.display()
-                )))
-            })?;
-            let _ = fs::remove_file(&original);
-            return Err(error);
-        }
-        let _ = fs::remove_file(&original);
-        Ok(())
-    };
-    let result = publish();
-    // A retry may reuse the partial file. Restore it exclusively on failure.
-    // If its former name was taken, its old cleanup guard no longer owns it.
-    let result = match (captured, result) {
-        (true, Err(error)) => match move_local_exclusive(&replacement, stage) {
-            Ok(()) => Err(error),
-            Err(restore) => {
-                stage.disable_cleanup(true);
-                Err(std::io::Error::other(format!(
-                    "{error}; could not restore the staged file ({restore}), kept at {}",
-                    replacement.display()
-                ))
-                .into())
-            }
-        },
-        (true, Ok(())) => {
-            stage.disable_cleanup(true);
-            Ok(())
-        }
-        (false, result) => result,
-    };
-    let _ = fs::remove_dir(&backup);
-    let _ = fs::remove_dir(&workspace);
-    result
-}
-
-fn same_local_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if (a.dev(), a.ino(), a.uid(), a.gid()) != (b.dev(), b.ino(), b.uid(), b.gid()) {
-            return false;
-        }
+        a.len() == b.len()
+            && a.modified().ok() == b.modified().ok()
+            && a.permissions() == b.permissions()
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if a.creation_time() != b.creation_time() {
-            return false;
-        }
-    }
-    a.len() == b.len()
-        && a.modified().ok() == b.modified().ok()
-        && a.permissions() == b.permissions()
 }
 
 pub(super) async fn local_version(path: &Path) -> Result<Option<FileVersion>, SftpError> {
@@ -526,7 +332,6 @@ fn apply_conflict_choice(
             if let Some(name) = &name {
                 project.destination.set_file_name(name);
             }
-            project.overwrite = overwrite;
             project.approval = approval;
             let label = project.destination.display().to_string();
             (label.clone(), target_key(&label))
@@ -828,152 +633,4 @@ async fn remote_names(
         .map(|entry| entry.name)
         .collect();
     Ok((names, sftp))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn stage_in(folder: &Path) -> tempfile::TempPath {
-        tempfile::NamedTempFile::new_in(folder)
-            .unwrap()
-            .into_temp_path()
-    }
-
-    #[test]
-    fn successful_replacement_leaves_a_reused_staging_name_alone() {
-        let folder = tempfile::tempdir().unwrap();
-        let destination = folder.path().join("report.txt");
-        let mut stage = stage_in(folder.path());
-        let old_path = stage.to_path_buf();
-        fs::write(&destination, b"old").unwrap();
-        fs::write(&stage, b"new").unwrap();
-        let approval = FileVersion::read_local(&destination).unwrap().unwrap();
-        let baseline = fs::metadata(&destination).unwrap();
-        let staged = fs::metadata(&stage).unwrap();
-        publish_local_replacement_with(
-            (&mut stage, &staged),
-            &destination,
-            approval,
-            &baseline,
-            || {
-                fs::write(&old_path, b"next transfer").unwrap();
-            },
-        )
-        .unwrap();
-        drop(stage);
-        assert_eq!(fs::read(destination).unwrap(), b"new");
-        assert_eq!(fs::read(old_path).unwrap(), b"next transfer");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn exclusive_move_preserves_attributes_when_the_destination_is_occupied() {
-        use std::os::windows::fs::MetadataExt as _;
-        let folder = tempfile::tempdir().unwrap();
-        let source = folder.path().join("old");
-        let target = folder.path().join("target");
-        fs::write(&source, b"original").unwrap();
-        fs::write(&target, b"new arrival").unwrap();
-        let writable = fs::metadata(&source).unwrap().permissions();
-        let mut readonly = writable.clone();
-        readonly.set_readonly(true);
-        fs::set_permissions(&source, readonly).unwrap();
-        let attrs = fs::metadata(&source).unwrap().file_attributes();
-        assert!(move_local_exclusive(&source, &target).is_err());
-        assert_eq!(fs::read(&target).unwrap(), b"new arrival");
-        assert_eq!(fs::metadata(&source).unwrap().file_attributes(), attrs);
-        fs::remove_file(&target).unwrap();
-        move_local_exclusive(&source, &target).unwrap();
-        assert_eq!(fs::metadata(&target).unwrap().file_attributes(), attrs);
-        fs::set_permissions(target, writable).unwrap();
-    }
-
-    #[test]
-    fn a_late_entry_is_kept_and_the_original_can_be_recovered() {
-        let folder = tempfile::tempdir().unwrap();
-        let destination = folder.path().join("report.txt");
-        let mut stage = stage_in(folder.path());
-        fs::write(&destination, "original").unwrap();
-        fs::write(&stage, "replacement").unwrap();
-        let baseline = fs::symlink_metadata(&destination).unwrap();
-        let staged = fs::symlink_metadata(&stage).unwrap();
-        let approval = FileVersion::read_local(&destination).unwrap().unwrap();
-
-        let error = publish_local_replacement_with(
-            (&mut stage, &staged),
-            &destination,
-            approval,
-            &baseline,
-            || fs::write(&destination, "another copy").unwrap(),
-        )
-        .unwrap_err();
-
-        assert_eq!(fs::read(&destination).unwrap(), b"another copy");
-        let backup = fs::read_dir(folder.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|entry| entry.is_dir())
-            .unwrap()
-            .join("original")
-            .join("report.txt");
-        assert_eq!(fs::read(&backup).unwrap(), b"original");
-        assert!(error.to_string().contains(&backup.display().to_string()));
-    }
-
-    #[test]
-    fn replacement_preserves_changed_bytes_with_the_same_size_time_and_mode() {
-        let folder = tempfile::tempdir().unwrap();
-        let destination = folder.path().join("notes");
-        let mut stage = stage_in(folder.path());
-        fs::write(&destination, b"first").unwrap();
-        fs::write(&stage, b"incoming").unwrap();
-        let approval = FileVersion::read_local(&destination).unwrap().unwrap();
-        let modified = fs::metadata(&destination).unwrap().modified().unwrap();
-        fs::write(&destination, b"later").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&destination)
-            .unwrap()
-            .set_modified(modified)
-            .unwrap();
-        let baseline = fs::metadata(&destination).unwrap();
-        let staged = fs::metadata(&stage).unwrap();
-        assert!(matches!(
-            publish_local_replacement((&mut stage, &staged), &destination, approval, &baseline),
-            Err(SftpError::Exists(_))
-        ));
-        assert_eq!(fs::read(&destination).unwrap(), b"later");
-    }
-
-    #[test]
-    fn replacement_accepts_only_the_approved_destination_and_written_stage() {
-        let folder = tempfile::tempdir().unwrap();
-        let destination = folder.path().join("report.txt");
-        let mut stage = stage_in(folder.path());
-        fs::write(&destination, "original").unwrap();
-        fs::write(&stage, "replacement").unwrap();
-        let baseline = fs::symlink_metadata(&destination).unwrap();
-        let staged = fs::symlink_metadata(&stage).unwrap();
-        let approval = FileVersion::read_local(&destination).unwrap().unwrap();
-        fs::write(&stage, "different stage").unwrap();
-        assert!(matches!(
-            publish_local_replacement((&mut stage, &staged), &destination, approval, &baseline),
-            Err(SftpError::Changed),
-        ));
-        assert_eq!(fs::read(&destination).unwrap(), b"original");
-        let staged = fs::symlink_metadata(&stage).unwrap();
-        fs::write(&destination, "changed original").unwrap();
-        assert!(matches!(
-            publish_local_replacement((&mut stage, &staged), &destination, approval, &baseline),
-            Err(SftpError::Exists(_)),
-        ));
-        let baseline = fs::symlink_metadata(&destination).unwrap();
-        let approval = FileVersion::read_local(&destination).unwrap().unwrap();
-        publish_local_replacement((&mut stage, &staged), &destination, approval, &baseline)
-            .unwrap();
-        assert_eq!(fs::read(&destination).unwrap(), b"different stage");
-        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
-    }
 }

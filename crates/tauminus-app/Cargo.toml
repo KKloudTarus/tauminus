@@ -13,7 +13,6 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.23"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 rand = "0.10"
 serde.workspace = true
 serde_json.workspace = true
@@ -28,9 +27,6 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync",
 tempfile = "3"
 tracing.workspace = true
 zeroize.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 [features]
 # The in-memory state store and the contract suite, for adapter tests.

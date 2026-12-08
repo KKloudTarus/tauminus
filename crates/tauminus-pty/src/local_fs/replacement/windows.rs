@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn replacing_a_file_preserves_its_protected_dacl() {
-        use crate::FileVersion;
+        use tauminus_app::FileVersion;
         let folder = tempfile::tempdir().unwrap();
         let destination = folder.path().join("report");
         std::fs::write(&destination, b"old").unwrap();

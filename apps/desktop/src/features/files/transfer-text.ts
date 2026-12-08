@@ -3,9 +3,40 @@
 
 import type { TransferView } from "@/ipc/index.ts";
 
+export function transferHostNames(hosts: readonly { id: string; label: string }[]) {
+  const byLabel = new Map<string, string[]>();
+  const names = new Map<string, string>();
+  for (const { id, label } of hosts) {
+    const group = byLabel.get(label);
+    if (group) group.push(id);
+    else byLabel.set(label, [id]);
+    names.set(id, label);
+  }
+  // A user's literal label may also equal a disambiguated label. Follow
+  // those collisions until each displayed destination has its own name.
+  const pending: string[] = [];
+  for (const [label, ids] of byLabel) {
+    if (ids.length > 1 || label === "This computer" || label.startsWith("Saved host [")) {
+      pending.push(label);
+    }
+  }
+  while (pending.length) {
+    const label = pending.pop()!;
+    const ids = byLabel.get(label);
+    if (!ids) continue;
+    byLabel.delete(label);
+    for (const id of ids) {
+      const display = label + " [" + encodeURIComponent(id) + "]";
+      names.set(id, display);
+      if (byLabel.has(display)) pending.push(display);
+    }
+  }
+  return names;
+}
+
 export function transferHostName(hosts: ReadonlyMap<string, string>, id: string): string {
   if (!id) return "This computer";
-  return (hosts.get(id) ?? "Saved host") + " [" + encodeURIComponent(id) + "]";
+  return hosts.get(id) ?? "Saved host [" + encodeURIComponent(id) + "]";
 }
 
 /** `1.2 MB`, in powers of 1000 as file managers show them. */

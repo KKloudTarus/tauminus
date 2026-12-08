@@ -359,6 +359,7 @@ async function queuePlan(
       }
       const mkdir = {
         kind: "transferMkdir" as const,
+        ...(choices && { interactive: true }),
         parent: into,
         name,
         local_source: !source.host,
@@ -562,6 +563,7 @@ export async function restartGroup(
   }
   const mkdir = {
     kind: "transferMkdir" as const,
+    interactive: true,
     parent: group.path,
     name: folder,
     local_source: false,

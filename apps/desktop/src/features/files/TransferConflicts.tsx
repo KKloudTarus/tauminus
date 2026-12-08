@@ -25,7 +25,7 @@ function details(entry: Picked, newer: boolean) {
     newer ? "newer" : undefined,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
 }
 
 export function TransferConflicts({
@@ -78,7 +78,7 @@ export function TransferConflicts({
   return (
     <Dialog
       title="Resolve name conflicts"
-      description={`Destination: ${host} · ${path}`}
+      description={`Destination: ${host}, ${path}`}
       size="lg"
       destructive
       onClose={() => finish()}

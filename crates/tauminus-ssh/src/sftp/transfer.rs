@@ -160,10 +160,9 @@ pub(super) async fn download(
             if cancel.has_changed().unwrap_or(true) {
                 return Err(SftpError::Cancelled);
             }
-            let mut stage = tempfile::TempPath::try_from_path(stage)?;
-            stage.disable_cleanup(true);
-            tauminus_app::publish_local_replacement(
-                (&mut stage, &staged),
+            tauminus_pty::publish_download_replacement(
+                &stage,
+                &staged,
                 &destination,
                 approval,
                 &baseline,
@@ -296,7 +295,7 @@ pub(super) async fn discard(sftp: &Sftp, job: &TransferJob) -> Result<(), SftpEr
         }
         TransferJob::Upload(job) => {
             if let Some(swap) = upload_swap(job) {
-                relay::reconcile_swap(sftp, &swap).await?;
+                relay::reconcile_swap(sftp, &swap, false).await?;
             }
             discard_remote(
                 sftp,
@@ -310,7 +309,7 @@ pub(super) async fn discard(sftp: &Sftp, job: &TransferJob) -> Result<(), SftpEr
         TransferJob::Copy(job) => {
             // A swap cut short leaves the original under another name:
             // it is put back first, or its loss is reported.
-            relay::reconcile_swap(sftp, job).await?;
+            relay::reconcile_swap(sftp, job, false).await?;
             discard_remote(
                 sftp,
                 state_record(&job.state, copy_record_name(&job.to_host, &job.to)),
@@ -478,7 +477,7 @@ async fn commit(
     if interactive && !overwrite {
         let from = part.to_owned();
         let to = local.to_owned();
-        return tokio::task::spawn_blocking(move || tauminus_app::move_local_exclusive(&from, &to))
+        return tokio::task::spawn_blocking(move || tauminus_pty::move_local_exclusive(&from, &to))
             .await
             .map_err(std::io::Error::other)?
             .map(|()| true)
@@ -732,7 +731,7 @@ pub(super) async fn upload(
 ) -> Result<u64, SftpError> {
     let swap = upload_swap(job);
     if let Some(swap) = &swap {
-        relay::reconcile_swap(sftp, swap).await?;
+        relay::reconcile_swap(sftp, swap, interactive).await?;
     } else if interactive && approval.is_some() {
         return Err(SftpError::Server(
             "The interactive upload is missing its destination login".into(),
@@ -762,6 +761,9 @@ pub(super) async fn upload(
         if !job.overwrite || (interactive && (approval.is_none() || !attrs.is_regular())) {
             return Err(SftpError::Exists(job.remote.clone()));
         }
+    }
+    if interactive && (job.overwrite || !sftp.hardlink) {
+        sftp.require_exclusive_move().await?;
     }
     let now = Source {
         host: job.host.clone(),
@@ -849,10 +851,12 @@ pub(super) async fn upload(
     }
     finish_upload(sftp, &handle, existing.as_ref(), &local).await?;
     if interactive {
-        sftp.require_exclusive_publication(&job.remote, EntryKind::File)
-            .await?;
-    }
-    if !interactive && job.overwrite {
+        if !job.overwrite && sftp.hardlink {
+            publish_link(sftp, &part, &job.remote, &part_record).await?;
+        } else {
+            sftp.move_exclusive(&part, &job.remote).await?;
+        }
+    } else if job.overwrite {
         sftp.rename_over(&part, &job.remote).await?;
     } else if let Err(error) = sftp.raw.rename(part.as_str(), job.remote.as_str()).await {
         if sftp.raw.lstat(job.remote.as_str()).await.is_ok() {
@@ -864,6 +868,61 @@ pub(super) async fn upload(
     let _ = tokio::fs::remove_file(&part_record).await;
     let _ = tokio::fs::remove_file(owner_path(&record)).await;
     Ok(copied)
+}
+
+/// Publish a closed partial file using the advertised no-clobber link operation.
+/// Retire its writable resume receipt before sending the request: a lost reply
+/// may leave the partial and the public name referring to the same file.
+async fn publish_link(
+    sftp: &Sftp,
+    part: &str,
+    target: &str,
+    part_record: &Path,
+) -> Result<(), SftpError> {
+    remove_if_file(part_record).await?;
+    match sftp.hardlink(part, target).await {
+        Ok(()) => {
+            if let Err(error) = sftp.raw.remove(part).await
+                && !relay::is_absent(&error)
+            {
+                return Err(SftpError::Server(format!(
+                    "The file was published at {target}. Its staging name {part} could not be removed: {error}"
+                )));
+            }
+            Ok(())
+        }
+        Err(error @ RawError::Status(_)) => {
+            // A volume can reject hard links even when the server advertises
+            // the extension. Only try a native no-replace move at an absent target.
+            match sftp.raw.lstat(target).await {
+                Ok(_) => {
+                    remove_part(sftp, part).await?;
+                    return Err(SftpError::Exists(target.to_owned()));
+                }
+                Err(missing) if relay::is_absent(&missing) => {}
+                Err(lookup) => {
+                    remove_part(sftp, part).await?;
+                    return Err(server_error(lookup));
+                }
+            }
+            match sftp.move_exclusive(part, target).await {
+                Ok(()) => Ok(()),
+                Err(failure @ SftpError::Exists(_)) => {
+                    remove_part(sftp, part).await?;
+                    Err(failure)
+                }
+                Err(failure) => {
+                    remove_part(sftp, part).await?;
+                    Err(SftpError::Server(format!(
+                        "Could not publish {target} by link ({error}) or exclusive move ({failure})"
+                    )))
+                }
+            }
+        }
+        Err(error) => Err(SftpError::Server(format!(
+            "The server did not confirm whether {target} was published ({error}). Check it before removing the staging name {part}."
+        ))),
+    }
 }
 
 fn upload_swap(job: &Upload) -> Option<HostCopy> {

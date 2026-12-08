@@ -870,6 +870,33 @@ async function transferForm(compact: boolean) {
   return { button, selectFile, upload, view, jobs, client };
 }
 
+it("keeps the compact review on Cancel and completes it after Skip all", async () => {
+  const phone = await transferForm(true);
+  const remote = await phone.client.open("db", async () => ({ kind: "cancel" }));
+  await phone.client.change(remote.id, {
+    kind: "rename",
+    from: "/home/ops/app.log",
+    to: "/home/ops/notes.txt",
+  });
+  const copy = vi.spyOn(phone.client, "copyFile");
+  await phone.button("Next: destination").click();
+  await phone.button("Connect to browse").click();
+  await phone.button("Next: files").click();
+  await phone.selectFile();
+  await phone.button("Next: review").click();
+  await phone.button("Start transfer").click();
+  const dialog = phone.view.getByRole("dialog", { name: "Resolve name conflicts" });
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect.element(phone.button("Start transfer")).toBeEnabled();
+  expect(copy).not.toHaveBeenCalled();
+  await phone.button("Start transfer").click();
+  await dialog.getByRole("button", { name: "Skip all" }).click();
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await expect.element(phone.button("Next: destination")).toBeVisible();
+  await expect.element(phone.view.getByText("All selected files were skipped.")).toBeVisible();
+  expect(copy).not.toHaveBeenCalled();
+});
+
 it("enqueues the same reviewed files and destination through compact steps and desktop panes", async () => {
   const phone = await transferForm(true);
   await phone.view.getByRole("combobox", { name: "Source host" }).selectOptions("idle");

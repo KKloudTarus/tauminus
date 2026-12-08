@@ -930,20 +930,25 @@ impl SftpPort for Sftp {
         job: &'a HostCopy,
         source: &'a RemoteEntry,
     ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>> {
-        Box::pin(transfer::open_write(self.clone(), job, source, None))
+        Box::pin(transfer::open_write(
+            self.clone(),
+            job,
+            source,
+            tauminus_app::ports::CopyPublication::Standard,
+        ))
     }
 
     fn open_write_interactive<'a>(
         &'a self,
         job: &'a HostCopy,
         source: &'a RemoteEntry,
-        approval: tauminus_app::FileVersion,
+        approval: Option<tauminus_app::FileVersion>,
     ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>> {
         Box::pin(transfer::open_write(
             self.clone(),
             job,
             source,
-            Some(approval),
+            tauminus_app::ports::CopyPublication::Interactive(approval),
         ))
     }
 
