@@ -8,7 +8,8 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
-import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
+import { PhoneFrame } from "@/app/PhoneFrame.tsx";
+import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import { SyncStore } from "@/features/sync/sync-store.ts";
 import { FAKE_FINGERPRINT, fakeSessionsOver } from "@/ipc/fake.ts";
@@ -263,9 +264,22 @@ describe("HostsPanel", () => {
     const links = new DrivenLinks();
     const { app } = await setup({ links });
     await render(
-      <PhoneScreen screen="Hosts" shell={app} title="" onBack={() => {}} onSearch={() => {}}>
+      <PhoneFrame
+        active="Hosts"
+        onNavigate={() => {}}
+        needsInput={undefined}
+        header={
+          <PhoneScreenHeader
+            screen="Hosts"
+            shell={app}
+            title=""
+            onBack={() => {}}
+            onSearch={() => {}}
+          />
+        }
+      >
         <HostsPanel shell={app} onConnect={() => {}} />
-      </PhoneScreen>,
+      </PhoneFrame>,
     );
     const banner = page.getByRole("banner");
     await expect.element(item("This computer")).toBeVisible();

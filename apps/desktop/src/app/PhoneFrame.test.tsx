@@ -17,7 +17,7 @@ it("announces the Needs input count and keeps a toast above the navigation", asy
   const pick = vi.fn<(tab: PhoneTab) => void>();
   const frame = (count: number | undefined) => (
     <ToastProvider>
-      <PhoneFrame active="Terminal" needsInput={count} onNavigate={pick}>
+      <PhoneFrame active="Terminal" header="Terminal" needsInput={count} onNavigate={pick}>
         <Notice />
       </PhoneFrame>
     </ToastProvider>
