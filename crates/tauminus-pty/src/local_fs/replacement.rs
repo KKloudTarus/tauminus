@@ -393,16 +393,16 @@ fn finish_published(
         )
     };
     let with_original = |action, error| {
-        let mut note = warning(action, error);
-        match fs::symlink_metadata(original) {
-            Ok(_) => note.push_str(&format!(" Saved original: {}", original.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => note.push_str(&format!(
-                " Check {} for the saved original.",
+        let note = warning(action, error);
+        if matches!(fs::symlink_metadata(original), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            note
+        } else {
+            format!(
+                "{note} Check {} for the saved original.",
                 original.display()
-            )),
+            )
         }
-        note
     };
     if let Some(journal) = &mut journal {
         sync_directory(parent).map_err(|e| {
@@ -428,7 +428,7 @@ fn finish_published(
             })?;
         journal
             .clear()
-            .map_err(|e| warning("Could not finish clearing the recovery journal", e))?;
+            .map_err(|e| warning("Could not finish clearing the recovery journal. Its removal after a crash is uncertain", e))?;
     }
     for dir in [backup, workspace] {
         fs::remove_dir(dir)
@@ -441,6 +441,40 @@ fn finish_published(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cleanup_does_not_identify_an_occupied_recovery_path_as_the_original() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("report");
+        let workspace = root.path().join(".tauminus-replace-123456");
+        let backup = workspace.join("original");
+        fs::create_dir_all(&backup).unwrap();
+        let original = backup.join("report");
+        fs::write(&original, b"original").unwrap();
+        fs::write(&destination, b"incoming").unwrap();
+        let recovered = root.path().join("recovered");
+        fs::rename(&original, &recovered).unwrap();
+        fs::create_dir(&original).unwrap();
+        let note = finish_published(
+            &destination,
+            root.path(),
+            &original,
+            &backup,
+            &workspace,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            note.contains(&format!(
+                "Check {} for the saved original",
+                original.display()
+            )),
+            "{note}"
+        );
+        assert!(original.is_dir());
+        assert_eq!(fs::read(recovered).unwrap(), b"original");
+        assert_eq!(fs::read(destination).unwrap(), b"incoming");
+    }
 
     #[cfg(unix)]
     #[test]

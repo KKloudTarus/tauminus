@@ -195,12 +195,36 @@ pub(super) async fn download(
     }
     #[cfg(not(unix))]
     let _ = fresh;
-    let _ = tokio::fs::remove_file(&record).await;
-    let _ = tokio::fs::remove_file(owner_path(&record)).await;
+    remove_download_records(&record, approval.map(|_| job.local.as_path()), &mut warning).await;
     Ok(DownloadReceipt {
         bytes: copied,
         warning,
     })
+}
+
+/// A replacement has already reached its destination. Attempt both removals
+/// and keep any earlier recovery warning when a resume record remains.
+async fn remove_download_records(
+    record: &Path,
+    replacement: Option<&Path>,
+    warning: &mut Option<String>,
+) {
+    use std::fmt::Write as _;
+    let owner = owner_path(record);
+    for path in [record, &owner] {
+        if let Err(error) = tokio::fs::remove_file(path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+            && let Some(destination) = replacement
+        {
+            let note = warning
+                .get_or_insert_with(|| format!("Replacement reached {}.", destination.display()));
+            let _ = write!(
+                note,
+                " Could not remove download record {} ({error}).",
+                path.display()
+            );
+        }
+    }
 }
 
 /// What [`download`] or [`upload`] would do for `job` now, without moving
@@ -1751,6 +1775,35 @@ async fn remove_if_file(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn published_download_attempts_both_record_removals_and_preserves_earlier_warnings() {
+        let root = std::env::temp_dir().join(format!(
+            "tauminus-replacement-records-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let destination = root.join("report");
+        std::fs::write(&destination, b"incoming").unwrap();
+        let record = root.join("report.tauminus-part.info");
+        let owner = owner_path(&record);
+        std::fs::create_dir(&record).unwrap();
+        std::fs::write(&owner, b"previous owner").unwrap();
+        let mut warning = Some("Earlier journal warning.".to_owned());
+        remove_download_records(&record, Some(&destination), &mut warning).await;
+        let note = warning.as_deref().unwrap();
+        assert!(note.starts_with("Earlier journal warning."), "{note}");
+        assert!(note.contains(&record.display().to_string()), "{note}");
+        assert!(record.is_dir());
+        assert!(!owner.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"incoming");
+        std::fs::remove_dir(&record).unwrap();
+        let mut warning = None;
+        remove_download_records(&record, Some(&destination), &mut warning).await;
+        assert!(warning.is_none());
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn a_record_of_another_source_is_not_this_jobs() {
