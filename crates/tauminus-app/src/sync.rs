@@ -75,7 +75,7 @@ impl Syncer {
         snippets: &SnippetBook,
         projects: Option<&Projects>,
         credentials: Option<&Vault>,
-        preferences: crate::ports::SyncPreferences,
+        preferences: SyncPreferences,
     ) -> Result<(SyncData, Option<String>), crate::vault::VaultError> {
         let mut notice = None;
         let settings = match self.settings.as_ref().filter(|_| preferences.settings) {
