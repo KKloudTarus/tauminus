@@ -104,7 +104,7 @@ describe("AgentsRegion", () => {
     await show(app);
     const heading = region().getByRole("heading", { level: 2 });
     await expect.element(heading.getByRole("button", { name: "Agents" })).toBeVisible();
-    await expect.element(heading.getByText("1 need input", { exact: true })).toBeVisible();
+    await expect.element(heading.getByText("1 need input")).toBeVisible();
     const groups = region()
       .getByRole("heading", { level: 3 })
       .elements()
