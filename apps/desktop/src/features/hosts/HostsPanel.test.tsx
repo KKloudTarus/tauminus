@@ -503,7 +503,9 @@ describe("HostsPanel", () => {
     const reopened = await open("Files");
     const file = reopened.getByRole("treeitem").filter({ hasText: "phone-only.txt" });
     await expect.element(file).toBeVisible();
-    (file.element() as HTMLElement).focus();
+    const fileRow = file.element();
+    if (!(fileRow instanceof HTMLElement)) throw new Error("Expected a focusable file row");
+    fileRow.focus();
     await userEvent.keyboard("{Enter}");
     await expect.poll(() => editor.getSnapshot().docs.get(api.id)?.path).toBe("phone-only.txt");
     expect(app.getState().pickedProject).toBe(api.id);

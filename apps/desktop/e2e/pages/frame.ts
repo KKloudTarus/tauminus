@@ -150,7 +150,11 @@ export class FramePage {
   }
   /** The menu of a host's row, opened from its More actions button. */
   async openHostMenu(name: string): Promise<Locator> {
-    await this.sidebar
+    const cardHeader = this.sidebar
+      .getByRole("region", { name, exact: true })
+      .locator(".tm-phone-host-heading");
+    await this.host(name)
+      .or(cardHeader)
       .getByRole("button", { name: `More actions for ${name}`, exact: true })
       .click();
     const actionList = { name: `Actions for ${name}`, exact: true };
