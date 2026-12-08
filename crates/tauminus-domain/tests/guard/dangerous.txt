@@ -484,3 +484,9 @@ pipe-to-shell	vi -Esc 'r!true' file.txt
 pipe-to-shell	vi -nc'1,$!true' file.txt
 pipe-to-shell	vim -w20nc 'r!true' file.txt
 pipe-to-shell	vim -c 'ter true'
+pipe-to-shell	git clone -b -- -u git-upload-pack example.invalid
+pipe-to-shell	git clone --branch -- -c core.sshCommand=ssh example.invalid
+pipe-to-shell	git push -o -- --receive-pack=git-receive-pack origin
+pipe-to-shell	vim --startuptime -u -c '1,$!true' file.txt
+pipe-to-shell	vim --startuptime -- -c '1,$!true' file.txt
+pipe-to-shell	nvim --listen -u -c '1,$!true' file.txt

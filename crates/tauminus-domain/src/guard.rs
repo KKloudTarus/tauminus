@@ -1052,11 +1052,19 @@ impl Analysis<'_> {
     fn git_subcommand_exec(&mut self, subcommand: &str, args: &[Word], depth: usize) {
         const CLONE_FLAGS: &str = "vqnls46";
         let cluster_flags = (subcommand == "clone").then_some(CLONE_FLAGS);
+        let value_options = git_subcommand_value_options(subcommand);
         if subcommand == "clone" {
-            any_option_value(args, &["-c", "--config"], "-c", cluster_flags, |entry| {
-                self.git_config_entry(entry, &entry.text, depth);
-                false
-            });
+            any_option_value(
+                args,
+                &["-c", "--config"],
+                "-c",
+                cluster_flags,
+                value_options,
+                |entry| {
+                    self.git_config_entry(entry, &entry.text, depth);
+                    false
+                },
+            );
         }
         let (options, joined): (&[&str], &str) = match subcommand {
             "clone" => (&["-u", "--upload-pack"], "-u"),
@@ -1099,10 +1107,17 @@ impl Analysis<'_> {
             }
             _ => return,
         };
-        any_option_value(args, options, joined, cluster_flags, |value| {
-            self.git_command_value(value, depth);
-            false
-        });
+        any_option_value(
+            args,
+            options,
+            joined,
+            cluster_flags,
+            value_options,
+            |value| {
+                self.git_command_value(value, depth);
+                false
+            },
+        );
     }
 
     fn git_command_value(&mut self, word: &Word, depth: usize) {
@@ -1197,6 +1212,18 @@ impl Analysis<'_> {
     /// Inspects editor command flags (`-c`, `--cmd`, `+cmd`) for shell
     /// escapes such as `vim -c '!...'` or `nvim +'term ...'`.
     fn editor(&mut self, name: &str, args: &[Word], depth: usize) {
+        const LONG_VALUES: &[&str] = &[
+            "--startuptime",
+            "--log",
+            "--servername",
+            "--socketid",
+            "--windowid",
+            "--gui-dialog-file",
+            "--listen",
+            "--server",
+            "--remote-send",
+            "--remote-expr",
+        ];
         let mut ex_mode = name == "ex";
         let mut at = 0;
         while let Some(word) = args.get(at) {
@@ -1204,16 +1231,27 @@ impl Analysis<'_> {
             if text == "--" {
                 break;
             }
-            if text == "--cmd" {
+            let (option, value) = text
+                .split_once('=')
+                .map_or((text, None), |(option, value)| (option, Some(value)));
+            if option.eq_ignore_ascii_case("--cmd") {
+                if let Some(value) = value {
+                    self.editor_command(word, value, depth);
+                    at += 1;
+                    continue;
+                }
                 if let Some(cmd_word) = args.get(at + 1) {
                     self.editor_command(cmd_word, &cmd_word.text, depth);
                 }
                 at += 2;
                 continue;
             }
-            if let Some(val) = text.strip_prefix("--cmd=") {
-                self.editor_command(word, val, depth);
-                at += 1;
+            if value.is_none()
+                && LONG_VALUES
+                    .iter()
+                    .any(|name| option.eq_ignore_ascii_case(name))
+            {
+                at += 2;
                 continue;
             }
             if let Some(val) = text.strip_prefix('+')
@@ -1342,9 +1380,14 @@ impl Analysis<'_> {
     }
 
     fn make_stdin(&mut self, command: &Command, args: &[Word], attached_stdin: bool, depth: usize) {
-        if any_option_value(args, &["-f", "--file", "--makefile"], "-f", None, |word| {
-            is_stdin_program_source(word, attached_stdin)
-        }) {
+        if any_option_value(
+            args,
+            &["-f", "--file", "--makefile"],
+            "-f",
+            None,
+            &[],
+            |word| is_stdin_program_source(word, attached_stdin),
+        ) {
             self.scan_stdin_program(command, &join(args), depth);
         }
     }
@@ -2332,6 +2375,81 @@ fn subcommand<'a>(args: &'a [Word], values: &[&str]) -> Option<&'a Word> {
     args.get(skip_options(args, values))
 }
 
+fn git_subcommand_value_options(name: &str) -> &'static [&'static str] {
+    match name {
+        "clone" => &[
+            "-b",
+            "-c",
+            "-j",
+            "-o",
+            "-u",
+            "--branch",
+            "--bundle-uri",
+            "--config",
+            "--depth",
+            "--filter",
+            "--jobs",
+            "--origin",
+            "--ref-format",
+            "--reference",
+            "--reference-if-able",
+            "--revision",
+            "--separate-git-dir",
+            "--server-option",
+            "--shallow-exclude",
+            "--shallow-since",
+            "--template",
+            "--upload-pack",
+        ],
+        "fetch" | "pull" => &[
+            "-j",
+            "-o",
+            "-s",
+            "-X",
+            "--cleanup",
+            "--deepen",
+            "--depth",
+            "--filter",
+            "--jobs",
+            "--negotiation-include",
+            "--negotiation-restrict",
+            "--negotiation-tip",
+            "--refmap",
+            "--server-option",
+            "--shallow-exclude",
+            "--shallow-since",
+            "--strategy",
+            "--strategy-option",
+        ],
+        "ls-remote" => &["-o", "--server-option", "--sort"],
+        "fetch-pack" => &["--depth", "--shallow-since", "--shallow-exclude"],
+        "archive" => &[
+            "-o",
+            "--add-file",
+            "--add-virtual-file",
+            "--format",
+            "--mtime",
+            "--output",
+            "--prefix",
+            "--remote",
+        ],
+        "push" => &["-o", "--push-option", "--repo"],
+        "send-pack" => &["--push-option", "--remote"],
+        "upload-pack" => &["--timeout"],
+        "rebase" => &[
+            "-s",
+            "-X",
+            "--onto",
+            "--strategy",
+            "--strategy-option",
+            "--trailer",
+            "--whitespace",
+        ],
+        "difftool" => &["-t", "--tool"],
+        _ => &[],
+    }
+}
+
 /// Whether any occurrence of an option (`-f value`, `--file value`,
 /// `--file=value`, or joined `-fvalue`) satisfies `pred`.
 fn any_option_value(
@@ -2339,6 +2457,7 @@ fn any_option_value(
     names: &[&str],
     joined: &str,
     cluster_flags: Option<&str>,
+    value_options: &[&str],
     mut pred: impl FnMut(&Word) -> bool,
 ) -> bool {
     let mut skip_next = false;
@@ -2399,6 +2518,15 @@ fn any_option_value(
             if args.get(at + 1).is_some_and(&mut pred) {
                 return true;
             }
+        } else if !value_options.is_empty()
+            && (value_options.contains(&word.text.as_str())
+                || long_option_before_value(&word.text, value_options)
+                || (word.text.starts_with('-')
+                    && !word.text.starts_with("--")
+                    && short_option_takes_next(&word.text, value_options)))
+        {
+            // An option's value can be the literal word "--".
+            skip_next = true;
         }
     }
     false
@@ -2423,7 +2551,7 @@ fn option_suffix<'a>(text: &'a str, joined: &str, cluster_flags: Option<&str>) -
 /// `--command=value`, with the long name abbreviated or not (`--comm`).
 fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
     let mut found = None;
-    any_option_value(args, names, joined, None, |val| {
+    any_option_value(args, names, joined, None, &[], |val| {
         found = Some(val.clone());
         true
     });
