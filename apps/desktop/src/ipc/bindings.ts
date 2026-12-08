@@ -355,11 +355,7 @@ export const commands = {
 	 *  native confirmation dialog naming the host.
 	 */
 	agentSetHostMode: (hostId: string | null, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_host_mode", { hostId, mode })),
-	/**
-	 *  Changes the launch mode of an attached agent session. Refuses detached
-	 *  sessions before opening any dialog, refuses `fullAccess` on guarded or
-	 *  unknown hosts, and requires native confirmation before enabling `fullAccess`.
-	 */
+	/**  The current process's approval arguments are fixed at spawn. */
 	agentSetSessionMode: (key: AgentKeyView, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_session_mode", { key, mode })),
 	/**
 	 *  Opens a foreground agent on its own PTY. Its process belongs to this
@@ -1204,6 +1200,8 @@ export type AgentRowView_Deserialize = {
 	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
 	guardedFullAccess?: boolean,
+	/**  The helper acknowledged this exact launch on its original broker run. */
+	guardRegistrationConfirmed?: boolean | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1257,6 +1255,8 @@ export type AgentRowView_Serialize = {
 	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
 	guardedFullAccess?: boolean,
+	/**  The helper acknowledged this exact launch on its original broker run. */
+	guardRegistrationConfirmed?: boolean | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,

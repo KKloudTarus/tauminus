@@ -231,6 +231,10 @@ fn world() -> World {
     world_with_clock(|| HostTime(7))
 }
 
+pub(crate) fn test_sessions() -> Arc<AgentSessions> {
+    world().agents
+}
+
 fn world_with_clock(clock: impl Fn() -> HostTime + Send + Sync + 'static) -> World {
     let runtime = Arc::new(FakeRuntime::default());
     let sessions = Arc::new(SessionManager::new(SessionConfig::default()));

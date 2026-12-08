@@ -223,8 +223,11 @@ mod sessions {
         );
         agents.link_lost(&web);
 
-        let json =
-            serde_json::to_value(AgentListEventView::from(ListEvent::Rows(agents.rows()))).unwrap();
+        let json = serde_json::to_value(AgentListEventView::for_list(
+            ListEvent::Rows(agents.rows()),
+            None,
+        ))
+        .unwrap();
         assert_eq!(
             json,
             serde_json::json!({

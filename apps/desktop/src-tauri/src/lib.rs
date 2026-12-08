@@ -1007,7 +1007,9 @@ fn manage_agents<R: tauri::Runtime>(
     }
     // The broker of a host stops with the last session that used it.
     if let Some(launch) = &launch {
-        tauri::async_runtime::spawn(Arc::clone(launch).follow(agent_sessions.subscribe()));
+        tauri::async_runtime::spawn(
+            Arc::clone(launch).follow(agent_sessions.subscribe(), Arc::downgrade(&agent_sessions)),
+        );
     }
     // Watch host edits so tagging a host guarded (e.g. `prod`) while a
     // full-access session runs immediately marks it and unregisters its guard

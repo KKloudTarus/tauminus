@@ -156,6 +156,9 @@ describe("SessionInfoDialog", () => {
       await expect
         .element(full)
         .toHaveAccessibleDescription("web is guarded. Agents can only run supervised here.");
+      // This process was already running when the host was tagged; it has no
+      // registration acknowledgement. Only an acknowledgement removes the alert.
+      await expect.element(mode.getByRole("alert")).toBeVisible();
 
       // When a full-access session is running on a now-guarded host, show the restart warning.
       fakeAgents.report(spec.key, { launchMode: "fullAccess", guardedFullAccess: true });
@@ -266,12 +269,23 @@ describe("SessionInfoDialog", () => {
     if (pane === undefined) throw new Error("missing attached tmux pane");
     shell.agentSessions!.start();
     const rowKey = { ...key, hostId: saved.id };
+    await shell.hosts.saveHost({ id: saved.id, label: "web", address: "web.test", tags: ["prod"] });
     fakeAgents.restore(rowKey, "codex", pane + 1);
-    fakeAgents.report(rowKey, { launchMode: "supervised", attached: true });
+    fakeAgents.report(rowKey, {
+      launchMode: "supervised",
+      attached: true,
+      guardRegistrationConfirmed: true,
+    });
     const mode = dialog.getByRole("group", { name: "Agent mode" });
     expect(mode.elements()).toHaveLength(0);
     fakeAgents.report(rowKey, { pane });
     await expect.element(mode.getByRole("radio", { name: "Supervised" })).toBeChecked();
+    await expect
+      .element(mode.getByText("The guard acknowledged this process at launch."))
+      .toBeVisible();
+    await expect.element(mode.getByRole("alert")).not.toBeInTheDocument();
+    fakeAgents.report(rowKey, { guardRegistrationConfirmed: false });
+    await expect.element(mode.getByRole("alert")).toBeVisible();
     fakeAgents.report(rowKey, { pane: null });
     await expect.element(mode).not.toBeInTheDocument();
 

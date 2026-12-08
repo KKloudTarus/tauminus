@@ -38,6 +38,7 @@ export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: Pan
   const host = hosts.view.hosts.find((entry) => entry.id === hostId);
   const supervised = row.launchMode === "supervised";
   const fullAccess = row.launchMode === "fullAccess";
+  const confirmed = supervised && row.guardRegistrationConfirmed && !row.stale;
   const reason = host?.guarded
     ? `${host.label} is guarded. Agents can only run supervised here.`
     : hostId !== null && !host
@@ -82,7 +83,10 @@ export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: Pan
           </small>
         </span>
       </label>
-      {(row.guardedFullAccess || host?.guarded) && (
+      {host?.guarded && confirmed && !row.guardedFullAccess && (
+        <p className="text-muted">The guard acknowledged this process at launch.</p>
+      )}
+      {(row.guardedFullAccess || (host?.guarded && !confirmed)) && (
         <p role="alert" className="text-error">
           The guard for this running process is unverified. End the process before continuing on
           this guarded host.

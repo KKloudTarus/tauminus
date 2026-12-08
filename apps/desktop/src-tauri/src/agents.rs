@@ -1485,6 +1485,9 @@ pub(crate) struct AgentRowView {
     launch_mode: Option<LaunchModeView>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) guarded_full_access: bool,
+    /// The helper acknowledged this exact launch on its original broker run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_registration_confirmed: Option<bool>,
     pub(crate) key: AgentKeyView,
     /// The agent CLI's id; `null` for a session found without a launch.
     pub(crate) cli: Option<String>,
@@ -1544,6 +1547,7 @@ impl From<&AgentRow> for AgentRowView {
             guard_held: row.guard_held.then_some(true),
             launch_mode: row.launch_mode.map(Into::into),
             guarded_full_access: row.guarded_full_access,
+            guard_registration_confirmed: None,
             agent: row.agent.as_ref().map(|token| token.as_str().to_owned()),
             key: (&row.key).into(),
             cli: row.cli.map(|cli| cli.id().to_owned()),
@@ -1626,15 +1630,24 @@ pub(crate) enum AgentListEventView {
     },
 }
 
-impl From<ListEvent> for AgentListEventView {
-    fn from(event: ListEvent) -> Self {
+impl AgentListEventView {
+    fn for_list(event: ListEvent, guard: Option<&LaunchGuard>) -> Self {
+        let view = |row: &AgentRow| {
+            let mut view = AgentRowView::from(row);
+            view.guard_registration_confirmed = row.agent.as_ref().and_then(|agent| {
+                guard
+                    .filter(|g| g.registration_confirmed(&row.key, agent.as_str()))
+                    .map(|_| true)
+            });
+            view
+        };
         match event {
             ListEvent::Rows(rows) => Self::Rows {
-                rows: rows.iter().map(Into::into).collect(),
+                rows: rows.iter().map(view).collect(),
             },
             ListEvent::Change(AgentChange::Row(row, attention)) => Self::Row {
                 attention: attention.map(Into::into),
-                row: row.as_ref().into(),
+                row: view(&row),
             },
             ListEvent::Change(AgentChange::Removed(key)) => Self::Removed { key: (&key).into() },
         }
@@ -1905,9 +1918,13 @@ pub(crate) fn agent_list(
         ));
     }
     let mut list = agents.sessions.subscribe();
+    let guard = agents.launch_guard.clone();
     streams.push(tauri::async_runtime::spawn(async move {
         while let Some(event) = list.next().await {
-            if on_event.send(event.into()).is_err() {
+            if on_event
+                .send(AgentListEventView::for_list(event, guard.as_deref()))
+                .is_err()
+            {
                 break;
             }
         }

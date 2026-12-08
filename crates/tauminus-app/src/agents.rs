@@ -97,6 +97,8 @@
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::test_sessions;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher as _;
@@ -1120,6 +1122,15 @@ impl AgentSessions {
     /// with the book locked, so changes go out in the order they happened.
     fn publish(&self, book: &mut Book, key: &SessionKey) {
         book.publish_row(key, &self.changes);
+    }
+
+    /// Refresh guard evidence on the existing ordered list stream. A run
+    /// change must not replace subscriptions and lose pending attention edges.
+    pub(crate) fn guard_registrations_changed(&self, keys: &[SessionKey]) {
+        let mut book = self.book();
+        for key in keys {
+            self.publish(&mut book, key);
+        }
     }
 
     /// Publish changes immediately. Coalesce repeat confirmations across all rows
