@@ -9,6 +9,7 @@
 // once, and the list streams every row first, then one change per update.
 
 import {
+  type AgentAttentionView,
   type AgentInputGateView,
   type AgentKeyView,
   type AgentListEventView,
@@ -219,23 +220,29 @@ export class FakeAgents implements AgentsClient {
   }
 
   /** Evidence arrived for `key`: the fields it changed. */
-  report(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  report(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const old = this.#row(key);
     const ended =
       patch.result != null &&
       (patch.result !== old.result ||
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
-    this.#change(key, {
-      ...(ended ? { phoneUnseen: patch.result === "completed" || patch.result === "failed" } : {}),
-      resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
-      stale: false,
-      changedMs: this.now,
-      confirmedMs: this.now,
-      cancelReport:
-        this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
-      ...patch,
-    });
+    this.#change(
+      key,
+      {
+        ...(ended
+          ? { phoneUnseen: patch.result === "completed" || patch.result === "failed" }
+          : {}),
+        resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
+        stale: false,
+        changedMs: this.now,
+        confirmedMs: this.now,
+        cancelReport:
+          this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
+        ...patch,
+      },
+      attention,
+    );
   }
 
   /** The link to `hostId` was lost: its rows are stale, and none goes. */
@@ -356,10 +363,10 @@ export class FakeAgents implements AgentsClient {
     return row;
   }
 
-  #change(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  #change(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const row = { ...this.#row(key), ...patch, key: this.#row(key).key };
     this.#rows.set(agentKeyId(key), row);
-    this.#emit({ kind: "row", row });
+    this.#emit({ kind: "row", row, ...(attention && { attention }) });
   }
 
   #emit(event: AgentListEventView): void {

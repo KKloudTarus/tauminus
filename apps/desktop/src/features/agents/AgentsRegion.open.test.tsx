@@ -516,7 +516,7 @@ describe("Needs input", () => {
     const terminal = app.workspace.terminal(pane)!;
     expect(app.tabs.connectHost(host).ok).toBe(true);
     const other = app.workspace.activeTab!;
-    agents.report(key, { activity: "needsInput", inputKind: "question" });
+    agents.report(key, { activity: "needsInput", inputKind: "question" }, "needsInput");
     await expect.poll(terminal.getActivity).toBe("waiting");
     await expect.element(page.getByRole("img", { name: "Asks for input" })).toBeVisible();
     app.tabs.showTab(tab.id);
@@ -524,7 +524,7 @@ describe("Needs input", () => {
     app.tabs.showTab(other.id);
     agents.report(key, { activity: "needsInput", inputKind: "question" });
     expect(terminal.getActivity()).toBe("idle");
-    agents.report(key, { activity: "idle", result: "failed" });
+    agents.report(key, { activity: "idle", result: "failed", unseen: true }, "failed");
     await expect.element(page.getByRole("img", { name: "Error", exact: true })).toBeVisible();
     app.tabs.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
@@ -532,10 +532,18 @@ describe("Needs input", () => {
     agents.report(key, { activity: "working" });
     expect(agents.rows().find((row) => row.key.runtimeId === key.runtimeId)?.result).toBe("failed");
     expect(terminal.getActivity()).toBe("idle");
-    agents.report(key, { activity: "idle", result: "failed" });
+    agents.report(key, { activity: "idle", result: "failed", unseen: true }, "failed");
     await expect.element(page.getByRole("img", { name: "Error", exact: true })).toBeVisible();
     app.tabs.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
+    app.tabs.showTab(other.id);
+    agents.report(key, { activity: "idle", result: "interrupted" }, "interrupted");
+    await expect.poll(terminal.getActivity).toBe("error");
+    app.tabs.showTab(tab.id);
+    await expect.poll(terminal.getActivity).toBe("idle");
+    app.tabs.showTab(other.id);
+    agents.report(key, { activity: "idle", result: "completed", unseen: true }, "completed");
+    await expect.poll(terminal.getActivity).toBe("unread");
   });
 
   it("marks an offscreen session tab while the agent's tmux window is outside the pane tree", async () => {
@@ -549,7 +557,11 @@ describe("Needs input", () => {
     expect(paneOfWindow(app, agentWindow)).toBeUndefined();
     const shell = app.workspace.terminal(app.workspace.activeTab!.focused)!;
     expect(app.tabs.connectHost(host).ok).toBe(true);
-    agents.report(key, { activity: "needsInput", inputKind: "permission", source: "hook" });
+    agents.report(
+      key,
+      { activity: "needsInput", inputKind: "permission", source: "hook" },
+      "needsInput",
+    );
     const mark = page.getByRole("img", { name: "Asks for input" });
     await expect.element(mark).toBeVisible();
     expect(shell.getActivity()).not.toBe("waiting");

@@ -71,6 +71,28 @@ function session(runtimeId: string, startOrder: number): AgentRowView {
   };
 }
 
+it("treats snapshots as baselines and emits only the attention attached to a row change", () => {
+  const client = new EmittingAgents();
+  const store = new AgentsStore(client);
+  const marks: string[] = [];
+  store.onAttention((row, edge) => marks.push(row.key.runtimeId + ":" + edge));
+  store.start();
+  const failed = {
+    ...session("$1", 1),
+    activity: "idle",
+    result: "failed",
+    resultSerial: "8",
+    unseen: true,
+  } as const;
+  client.emit({ kind: "rows", rows: [failed] });
+  client.emit({ kind: "row", row: { ...failed, unseen: false } });
+  expect(marks).toEqual([]);
+  client.emit({ kind: "row", row: { ...failed, resultSerial: "9" }, attention: "failed" });
+  client.emit({ kind: "rows", rows: [failed] });
+  expect(marks).toEqual(["$1:failed"]);
+  store.dispose();
+});
+
 describe("AgentsStore", () => {
   it("marks only the result shown in the selected device class", async () => {
     const client = new FakeAgents();
