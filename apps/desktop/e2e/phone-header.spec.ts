@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { expect, test } from "@playwright/test";
+import { TEN_HOSTS } from "./fixtures/data.ts";
+
+test.use({ viewport: { width: 390, height: 420 }, reducedMotion: "reduce" });
+
+test("uses the host list's scroll position and opens Add host from its compact heading", async ({
+  page,
+}) => {
+  await page.addInitScript((seed) => {
+    window.tauminusSeed = seed;
+  }, TEN_HOSTS);
+  await page.goto("/");
+  const tabs = page.getByRole("navigation", { name: "Workspace views" });
+  await tabs.getByRole("button", { name: "Hosts" }).click();
+  const banner = page.getByRole("banner");
+  const title = banner.getByRole("heading", { name: "Hosts" });
+  await expect(title).toHaveCSS("font-size", "28px");
+  await expect(banner.getByText("10 hosts, 1 connected")).toBeVisible();
+
+  const list = page.locator(".tm-phone-list-screen");
+  await list.evaluate((el) => {
+    el.scrollTop = 41;
+  });
+  await expect(title).toHaveCSS("font-size", "16px");
+  await expect(title).toHaveCSS("transition-duration", "0s");
+  await expect(banner).toHaveCSS("height", "52px");
+  await banner.getByRole("button", { name: "Add host" }).click();
+  await expect(page.getByRole("dialog", { name: "Add host" })).toBeVisible();
+});
+
+test("returns to More through Start's named back button", async ({ page }) => {
+  await page.goto("/");
+  const tabs = page.getByRole("navigation", { name: "Workspace views" });
+  await tabs.getByRole("button", { name: "More" }).click();
+  await page.getByRole("main", { name: "More" }).getByRole("button", { name: "Start" }).click();
+  const banner = page.getByRole("banner");
+  await expect(banner.getByRole("heading", { name: "Start" })).toBeVisible();
+  await banner.getByRole("button", { name: "Back to More" }).click();
+  await expect(banner.getByRole("heading", { name: "More" })).toBeVisible();
+  await expect(page.getByRole("main", { name: "Start" })).toHaveCount(0);
+  await expect(tabs.getByRole("button", { name: "More" })).toHaveAttribute("aria-current", "page");
+});
