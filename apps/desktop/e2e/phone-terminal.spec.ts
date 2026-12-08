@@ -37,6 +37,38 @@ test("composition candidates leave Ctrl armed until a direct keystroke", async (
   await expect(command).toHaveValue("");
 });
 
+test.describe("focused phone arrow touch targets", () => {
+  test.use({ hasTouch: true });
+  for (const width of [320, 348]) {
+    test(`a touch on Left sends one arrow at ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 640 });
+      await page.goto("/");
+      const left = page.getByRole("button", { name: "Left", exact: true });
+      await expect(left).toBeEnabled();
+      await page.getByRole("button", { name: "Down", exact: true }).focus();
+      await page.keyboard.press("Tab");
+      await expect(left).toBeFocused();
+      const point = await left.evaluate((button) => {
+        const rect = button.getBoundingClientRect();
+        const y = rect.top + rect.height / 2;
+        let reachable = 0;
+        for (let i = 0; i < rect.width; i++) {
+          if (button.contains(document.elementFromPoint(rect.left + i + 0.5, y))) reachable++;
+        }
+        return { x: rect.left + rect.width / 2, y, reachable };
+      });
+      expect(point.reachable).toBeGreaterThanOrEqual(44);
+      const before = await page.evaluate(() => window.tauminusSentToHost?.length ?? 0);
+      await page.touchscreen.tap(point.x, point.y);
+      await expect
+        .poll(() => page.evaluate((n) => window.tauminusSentToHost?.slice(n), before))
+        .toEqual(["\u001b[D"]);
+      await expect(page.getByRole("button", { name: "Expand input" })).toBeInViewport();
+      await expect(page.locator("#phone-compose-text")).toHaveCount(0);
+    });
+  }
+});
+
 test("a focused arrow scrolls into its own touch target beside Expand", async ({ page }) => {
   await page.setViewportSize({ width: 348, height: 700 });
   await page.goto("/");
