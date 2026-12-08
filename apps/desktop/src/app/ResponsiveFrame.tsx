@@ -130,6 +130,7 @@ function PhoneWorkspace({
       <PhoneFrame
         active={active}
         screen={frame.cover ? "Start" : active}
+        status={frame.statusExtra}
         needsInput={needsInput}
         onNavigate={go}
         header={
