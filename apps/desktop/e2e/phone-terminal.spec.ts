@@ -75,6 +75,51 @@ test("the phone tab sheet selects a pane, keeps hidden output, and a 50 px drag 
   await expect(page.getByRole("separator", { name: "Resize panes side by side" })).toBeVisible();
 });
 
+test("the phone pane sheet identifies and focuses the hidden pane asking for input", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.goto("/");
+  const ui = frame(page);
+  await expect(ui.focusedScreen).toContainText("$");
+  await page.keyboard.press("Control+Shift+D");
+  await expect(ui.panes).toHaveCount(2);
+  await expect(ui.focusedScreen).toContainText("$");
+  await enter(page, "integrate");
+  const original = await ui.focusedPane.getAttribute("data-pane-id");
+  expect(original).toBeTruthy();
+  await page.setViewportSize(phone);
+  const count = page.getByRole("banner").getByRole("button", { name: "Show 1 tab" });
+  await expect(count).toBeVisible();
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
+  await enter(page, "later pane-ready");
+  const sheet = page.getByRole("dialog", { name: "Tabs in Home" });
+  await count.click();
+  await sheet.getByRole("button", { name: /^Pane 1/u }).click();
+  await expect(sheet).toHaveCount(0);
+  await count.click();
+  await expect(sheet.getByRole("button", { name: /Asks for input/u })).toHaveCount(0);
+
+  // The hidden shell returns to its marked prompt while the sheet is open.
+  await page.clock.runFor(1200);
+  await page.clock.resume();
+  await expect(page.locator('[data-hidden-mark="waiting"]')).toHaveText("1 hidden pane needs you");
+  const waiting = sheet.getByRole("button", { name: /^Pane 2, .*Asks for input/u });
+  await expect(waiting).toBeVisible();
+  await expect(sheet.getByRole("button", { name: /Asks for input/u })).toHaveCount(1);
+  await waiting.click();
+  await expect(sheet).toHaveCount(0);
+  await expect(ui.focusedPane).toHaveAttribute("data-pane-id", original!);
+  await expect(ui.focusedScreen.getByText("pane-ready", { exact: true })).toBeVisible();
+  await expect(ui.inputOf(ui.focusedPane)).toBeFocused();
+  await count.click();
+  await expect(sheet.getByRole("button", { name: /^Pane 2/u })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+  await expect(sheet.getByRole("button", { name: /Asks for input/u })).toHaveCount(0);
+});
+
 test("an empty project keeps its path, branch and launcher target on the phone", async ({
   page,
 }) => {
