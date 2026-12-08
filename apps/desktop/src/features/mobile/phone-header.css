@@ -10,13 +10,16 @@
   overflow-anchor: none;
   overscroll-behavior: contain;
 }
+.tm-phone-list-banner,
+.tm-phone-screen-banner {
+  padding-top: env(safe-area-inset-top);
+  background: var(--tm-phone-surface);
+  box-shadow: 0 1px var(--tm-phone-hairline);
+}
 .tm-phone-list-banner {
   position: sticky;
   top: 0;
   z-index: 1;
-  padding-top: env(safe-area-inset-top);
-  background: var(--tm-phone-surface);
-  box-shadow: 0 1px var(--tm-phone-hairline);
 }
 .tm-screen-head {
   box-sizing: border-box;

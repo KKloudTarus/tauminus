@@ -6,7 +6,8 @@ import { render } from "vitest-browser-react";
 
 import { groupRows, type ListedAgent } from "@/features/agents/agents-list.ts";
 import { fakeStartOrder } from "@/ipc/fake-agents.ts";
-import { PhoneHeader, PhoneListScreen, type MainScreen, type SubScreen } from "./PhoneHeader.tsx";
+import { PhoneHeader, PhoneListScreen } from "./PhoneHeader.tsx";
+import type { MainScreen, SubScreen } from "./phone-routes.ts";
 
 function agent(
   id: string,

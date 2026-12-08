@@ -4,10 +4,10 @@
 import { type ReactNode, useRef, useState } from "react";
 import { ArrowLeft, Plus } from "@/design/icons.tsx";
 import type { AgentGroupRows } from "@/features/agents/agents-list.ts";
+import type { MainScreen, SubScreen } from "./phone-routes.ts";
 import "./phone-header.css";
 
-export type MainScreen = "Terminal" | "Agents" | "Hosts" | "More";
-export const parentOf = {
+const parentOf = {
   "New tab": "Terminal",
   Tabs: "Terminal",
   Compose: "Terminal",
@@ -22,8 +22,7 @@ export const parentOf = {
   Settings: "More",
   "Session sharing": "More",
   Start: "More",
-} as const satisfies Record<string, MainScreen>;
-export type SubScreen = keyof typeof parentOf;
+} as const satisfies Record<SubScreen, MainScreen>;
 
 export type ListHeaderProps =
   | { screen: "Agents"; groups: readonly AgentGroupRows[] | undefined }
@@ -34,9 +33,7 @@ type HeaderProps =
   | {
       screen: "Terminal";
       title: string;
-      context?: ReactNode;
       trailing?: ReactNode;
-      onTabs?: () => void;
     }
   | (ListHeaderProps & { collapsed: boolean })
   | {
@@ -98,18 +95,7 @@ export function PhoneHeader(props: HeaderProps) {
     return (
       <div className="tm-screen-head terminal">
         <div className="tm-screen-context">
-          {props.onTabs ? (
-            <button
-              type="button"
-              aria-label={`Show tabs and panes for ${props.title}`}
-              onClick={props.onTabs}
-            >
-              {props.title}
-            </button>
-          ) : (
-            <h1>{props.title}</h1>
-          )}
-          {props.context}
+          <h1>{props.title}</h1>
         </div>
         {props.trailing}
       </div>
