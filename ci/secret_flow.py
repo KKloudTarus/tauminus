@@ -15,6 +15,7 @@ NATIVE = (
     "tests::a_guard_panic_keeps_its_payload_out_of_the_process_output",
     "the_helper_never_writes_the_command_outside_the_desktop_link",
     "ipc_tests::imported_identity_exposes_only_public_metadata_over_ipc",
+    "ipc_tests::project_vault::saved_project_and_ipc_replies_exclude_vault_credentials",
     "ipc_tests::history_ipc_hides_a_token_in_search_output_and_recent_commands",
     "ipc_tests::sync_status_hides_the_token_of_a_saved_git_remote",
     "git::tests::a_token_in_the_address_is_hidden_in_errors",
