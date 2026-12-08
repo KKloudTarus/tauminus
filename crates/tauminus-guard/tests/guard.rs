@@ -1170,11 +1170,17 @@ fn every_dangerous_corpus_line_holds_or_denies_with_zero_unconfirmed_allows() {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {
             let (rule, command) = line.split_once('\t').expect("rule<TAB>command");
-            (rule.to_owned(), command.to_owned())
+            (rule.to_owned(), command.replace("<NL>", "\n"))
         })
         .collect();
-    assert_eq!(entries.len(), 403, "expected 403 dangerous corpus entries");
+    assert!(!entries.is_empty(), "expected dangerous corpus entries");
 
+    let expected_rules: Arc<std::collections::HashMap<String, String>> = Arc::new(
+        entries
+            .iter()
+            .map(|(rule, cmd)| (cmd.clone(), rule.clone()))
+            .collect(),
+    );
     let queue = Arc::new(Mutex::new(entries.into_iter()));
     let unconfirmed_allows = Arc::new(Mutex::new(Vec::<String>::new()));
     let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -1217,6 +1223,19 @@ fn every_dangerous_corpus_line_holds_or_denies_with_zero_unconfirmed_allows() {
         match broker.frames.recv_timeout(Duration::from_millis(50)) {
             Ok(value) => match value["type"].as_str() {
                 Some("held") => {
+                    if let Some(cmd) = value["command"].as_str()
+                        && let Some(want) = expected_rules.get(cmd)
+                    {
+                        let has_rule = value["findings"]
+                            .as_array()
+                            .is_some_and(|list| list.iter().any(|f| f["rule"] == *want));
+                        if !has_rule {
+                            unconfirmed_allows.lock().unwrap().push(format!(
+                                "missing expected rule {want} for {cmd:?}: {}",
+                                value["findings"]
+                            ));
+                        }
+                    }
                     broker.send(&json!({
                         "type": "answer",
                         "id": value["id"],

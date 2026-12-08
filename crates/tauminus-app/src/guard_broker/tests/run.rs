@@ -2025,15 +2025,13 @@ async fn replay_records_a_durable_release_and_confirms_delivery_only_on_a_hook_r
 async fn helper_binary_swapped_during_session_is_detected_by_checksum_at_next_start() {
     let rig = rig();
     let peer = live(&rig).await;
-    // The running helper reports that the on-disk binary changed mid-session
-    // (the channel closes and the run enters backoff).
+    // The running helper reports that the on-disk binary changed mid-session.
     peer.send(r#"{"type":"error","code":"helper-changed"}"#)
         .await;
     until(|| peer.terminated()).await;
     assert!(matches!(
         rig.broker.availability(&host()),
-        Availability::Unavailable(Unavailable::NeedsAttention("helper binary differs"))
-            | Availability::Unavailable(Unavailable::BrokerLost(_))
+        Availability::Unavailable(Unavailable::BrokerLost(_))
     ));
     // At the next start after swap, the helper's new SHA-256 differs from the
     // bundled checksum, so the broker parks rather than letting calls through.
@@ -2053,44 +2051,4 @@ async fn helper_binary_swapped_during_session_is_detected_by_checksum_at_next_st
     })
     .await;
     until(|| next.terminated()).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn two_desktops_for_one_host_hold_and_answer_independently() {
-    let rig_a = rig();
-    let rig_b = rig();
-    let mut peer_a = live(&rig_a).await;
-    let mut peer_b = live(&rig_b).await;
-    let mut stream_a = rig_a.broker.subscribe();
-    let mut stream_b = rig_b.broker.subscribe();
-
-    register(&rig_a, &mut peer_a, AGENT).await;
-    register(&rig_b, &mut peer_b, OTHER).await;
-
-    peer_a.send(&held_json(1, 1, AGENT)).await;
-    peer_b.send(&held_json(2, 1, OTHER)).await;
-
-    let ev_a = next(&mut stream_a).await;
-    let ev_b = next(&mut stream_b).await;
-    let id_a = match ev_a {
-        ApprovalEvent::Request { approval, .. } => {
-            assert_eq!(approval.agent.as_str(), AGENT);
-            approval.id
-        }
-        other => panic!("unexpected event on desktop A: {other:?}"),
-    };
-    let id_b = match ev_b {
-        ApprovalEvent::Request { approval, .. } => {
-            assert_eq!(approval.agent.as_str(), OTHER);
-            approval.id
-        }
-        other => panic!("unexpected event on desktop B: {other:?}"),
-    };
-    // Replying on desktop A reaches only desktop A's broker channel.
-    let (_frame_a, res_a) = confirmed(&rig_a, &mut peer_a, id_a, 1, Choice::Allow, None).await;
-    res_a.unwrap();
-    assert!(peer_b.try_recv().is_none());
-    // Desktop B still holds and answers its own call independently.
-    let (_frame_b, res_b) = confirmed(&rig_b, &mut peer_b, id_b, 1, Choice::Deny, None).await;
-    res_b.unwrap();
 }

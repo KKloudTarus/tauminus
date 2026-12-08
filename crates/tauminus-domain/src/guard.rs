@@ -1048,7 +1048,17 @@ impl Analysis<'_> {
             return;
         };
         let key_lower = key.to_ascii_lowercase();
-        let exec_key = val.starts_with('!')
+        let alias_bang = key_lower.starts_with("alias.") && val.starts_with('!');
+        let is_fsmonitor = key_lower == "core.fsmonitor";
+        if is_fsmonitor
+            && matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "" | "false" | "true"
+            )
+        {
+            return;
+        }
+        let exec_key = alias_bang
             || matches!(
                 key_lower.as_str(),
                 "core.pager"
@@ -1056,12 +1066,17 @@ impl Analysis<'_> {
                     | "sequence.editor"
                     | "core.sshcommand"
                     | "core.fsmonitor"
+                    | "core.hookspath"
                     | "core.askpass"
                     | "diff.external"
                     | "credential.helper"
+                    | "gpg.program"
+                    | "include.path"
                     | "uploadpack.packobjectshook"
             )
             || key_lower.starts_with("pager.")
+            || key_lower.starts_with("filter.")
+            || (key_lower.starts_with("diff.") && key_lower.ends_with(".textconv"))
             || (key_lower.starts_with("merge.") && key_lower.ends_with(".driver"));
         if !exec_key {
             return;
@@ -1073,14 +1088,19 @@ impl Analysis<'_> {
             return;
         }
         let first_cmd = cmd.split_whitespace().next().map_or("", basename);
-        let always_exec = val.starts_with('!')
+        let always_exec = alias_bang
+            || is_fsmonitor
             || matches!(
                 key_lower.as_str(),
-                "core.fsmonitor"
-                    | "core.sshcommand"
+                "core.sshcommand"
+                    | "core.hookspath"
                     | "diff.external"
+                    | "gpg.program"
+                    | "include.path"
                     | "uploadpack.packobjectshook"
             )
+            || key_lower.starts_with("filter.")
+            || (key_lower.starts_with("diff.") && key_lower.ends_with(".textconv"))
             || SHELLS.contains(&first_cmd)
             || RUNNERS.contains(&first_cmd);
         if always_exec {
@@ -1137,7 +1157,22 @@ impl Analysis<'_> {
             self.flag(Rule::Opaque, &word.text);
             return;
         }
-        let trimmed = raw_cmd.trim_start_matches([':', '%', ' ', '\t']);
+        let mut trimmed = raw_cmd.trim_start_matches([':', '%', ' ', '\t']);
+        for prefix in ["silent!", "silent ", "sil!", "sil "] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                trimmed = rest.trim_start_matches([' ', '\t']);
+                break;
+            }
+        }
+        for prefix in ["read ", "r ", "write ", "w "] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let candidate = rest.trim_start_matches([' ', '\t']);
+                if candidate.starts_with('!') {
+                    trimmed = candidate;
+                    break;
+                }
+            }
+        }
         if let Some(shell_cmd) = trimmed.strip_prefix('!') {
             let before = self.findings.len();
             self.script(shell_cmd.trim(), depth + 1);
@@ -1156,13 +1191,15 @@ impl Analysis<'_> {
                 return;
             }
         }
+        if trimmed.to_ascii_lowercase().contains("system(") {
+            self.flag(Rule::PipeToShell, raw_cmd);
+            return;
+        }
         self.foreign(raw_cmd, depth);
     }
 
     fn make_stdin(&mut self, command: &Command, args: &[Word], depth: usize) {
-        if let Some(target) = option_value(args, &["-f", "--file", "--makefile"], "-f")
-            && is_stdin_source(&target)
-        {
+        if any_option_value(args, &["-f", "--file", "--makefile"], "-f", is_stdin_source) {
             self.scan_stdin_program(command, &join(args), depth);
         }
     }
@@ -1191,9 +1228,9 @@ impl Analysis<'_> {
 
     fn interpreter(&mut self, command: &Command, name: &str, args: &[Word], depth: usize) {
         if matches!(name, "awk" | "gawk" | "mawk" | "nawk")
-            && let Some(target) = option_value(args, &["-f", "--file"], "-f")
+            && any_option_value(args, &["-f", "--file"], "-f", |_| true)
         {
-            if is_stdin_source(&target) {
+            if any_option_value(args, &["-f", "--file"], "-f", is_stdin_source) {
                 self.scan_stdin_program(command, &join(args), depth);
             }
             return;
@@ -1209,7 +1246,7 @@ impl Analysis<'_> {
         {
             return;
         }
-        let operand = subcommand(args, &["-m", "-W", "-X", "-Q", "-I"]);
+        let operand = subcommand(args, &["-m", "-W", "-X"]);
         let reads_stdin = operand.is_some_and(is_stdin_source)
             || (operand.is_none() && (command.input.is_some() || reads_pipe_or_process(command)));
         if reads_stdin {
@@ -1998,31 +2035,59 @@ fn subcommand<'a>(args: &'a [Word], values: &[&str]) -> Option<&'a Word> {
     args.get(skip_options(args, values))
 }
 
-/// The value of an option given as `-c value`, `--command value`, or
-/// `--command=value`, with the long name abbreviated or not (`--comm`).
-fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
+/// Whether any occurrence of an option (`-f value`, `--file value`,
+/// `--file=value`, or joined `-fvalue`) satisfies `pred`.
+fn any_option_value(
+    args: &[Word],
+    names: &[&str],
+    joined: &str,
+    mut pred: impl FnMut(&Word) -> bool,
+) -> bool {
+    let mut skip_next = false;
     for (at, word) in args.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if word.text == "--" {
+            break;
+        }
         let long = word.text.starts_with("--")
             && names
                 .iter()
                 .any(|n| n.starts_with("--") && long_option(&word.text, n));
         if long {
-            return match word.text.split_once('=') {
+            let val = match word.text.split_once('=') {
                 Some((_, value)) => Some(Word {
                     text: value.to_owned(),
                     ..word.clone()
                 }),
-                None => args.get(at + 1).cloned(),
+                None => {
+                    skip_next = true;
+                    args.get(at + 1).cloned()
+                }
             };
+            if val.as_ref().is_some_and(&mut pred) {
+                return true;
+            }
+            continue;
         }
         if names.contains(&word.text.as_str()) {
-            return args.get(at + 1).cloned();
+            skip_next = true;
+            if args.get(at + 1).is_some_and(&mut pred) {
+                return true;
+            }
+            continue;
         }
         if let Some(value) = word.text.strip_prefix(joined) {
-            return Some(Word {
+            let val = Word {
                 text: value.to_owned(),
                 ..word.clone()
-            });
+            };
+            if pred(&val) {
+                return true;
+            }
+            continue;
         }
         // A cluster such as `-lc` ends in the option that takes the value.
         if names.first().is_some_and(|short| {
@@ -2032,10 +2097,24 @@ fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
                 && !word.text.starts_with("--")
                 && word.text.ends_with(&short[1..])
         }) {
-            return args.get(at + 1).cloned();
+            skip_next = true;
+            if args.get(at + 1).is_some_and(&mut pred) {
+                return true;
+            }
         }
     }
-    None
+    false
+}
+
+/// The value of an option given as `-c value`, `--command value`, or
+/// `--command=value`, with the long name abbreviated or not (`--comm`).
+fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
+    let mut found = None;
+    any_option_value(args, names, joined, |val| {
+        found = Some(val.clone());
+        true
+    });
+    found
 }
 
 fn is_stdin_source(word: &Word) -> bool {

@@ -395,13 +395,22 @@ pipe-to-shell	python3 - <<X
 recursive-delete	python3 - <<X<NL>import os; os.system('rm -rf /data')<NL>X
 pipe-to-shell	echo "import os" | python3 -
 pipe-to-shell	awk -f /dev/stdin
+pipe-to-shell	awk -f prog.awk -f /dev/stdin
 pipe-to-shell	make -f /dev/stdin
+pipe-to-shell	make -f Makefile -f /dev/stdin
 recursive-delete	git -c core.pager='sh -c "rm -rf /data"' log
 pipe-to-shell	git -c core.pager='sh -c "id"' log
 recursive-delete	git -c alias.x='!rm -rf /data' x
 pipe-to-shell	git -c alias.x='!id' x
+pipe-to-shell	git -c core.hooksPath=/tmp/hooks status
+pipe-to-shell	git -c include.path=/tmp/inc status
+pipe-to-shell	git -c gpg.program=sh commit
 recursive-delete	vim -c '!rm -rf /data'
 pipe-to-shell	vim -c '!id'
+recursive-delete	vim -es -c 'silent !rm -rf /data'
+pipe-to-shell	vim -c 'r !id'
+pipe-to-shell	vim -c 'w !sh'
+pipe-to-shell	vim -c 'call system("id")'
 pipe-to-shell	echo '* * * * * id' | crontab -
 pipe-to-shell	crontab -
 recursive-delete	crontab <<X<NL>* * * * * rm -rf /data<NL>X

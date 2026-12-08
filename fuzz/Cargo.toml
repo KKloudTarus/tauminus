@@ -16,11 +16,13 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
-libfuzzer-sys = "0.4"
+# `libfuzzer-sys` is dual/NCSA-licensed fuzzing harness glue only; `fuzz/` stays
+# isolated from the root workspace and never ships in Tauminus binaries.
+libfuzzer-sys = "=0.4.13"
 tauminus-agents = { path = "../crates/tauminus-agents" }
 tauminus-app = { path = "../crates/tauminus-app" }
 tauminus-domain = { path = "../crates/tauminus-domain" }
-tauminus-guard = { path = "../crates/tauminus-guard" }
+tauminus-guard = { path = "../crates/tauminus-guard", features = ["fuzzing"] }
 tauminus-runtime = { path = "../crates/tauminus-runtime" }
 
 [[bin]]

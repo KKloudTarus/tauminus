@@ -22,7 +22,7 @@
 mod broker;
 #[cfg(unix)]
 mod check;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "fuzzing"))]
 pub mod fuzz;
 #[cfg(unix)]
 mod journal;
