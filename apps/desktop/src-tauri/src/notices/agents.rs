@@ -50,8 +50,11 @@ impl AgentNotices {
         let shown = s.pane.clone().filter(|_| focused);
         s.gate.shown(shown);
     }
-    pub(crate) fn cancel(&self, key: &SessionKey) {
-        self.lock().gate.cancel(key);
+    pub(crate) fn cancel_if(&self, key: &SessionKey, still_current: impl FnOnce() -> bool) {
+        let mut device = self.lock();
+        if still_current() {
+            device.gate.cancel(key);
+        }
     }
     pub(crate) fn seen_if(&self, key: &SessionKey, still_current: impl FnOnce() -> bool) {
         let mut device = self.lock();
@@ -102,7 +105,8 @@ struct Observation {
     activity: Activity,
     serial: u64,
     input: Option<tauminus_domain::agent_status::InputKind>,
-    question: Option<(tauminus_domain::agent_status::HostTime, String)>,
+    /// Identifies the question and offered keys observed by the pending delivery.
+    question: Option<(tauminus_domain::agent_status::HostTime, u64)>,
     stale: bool,
 }
 
@@ -112,7 +116,10 @@ impl From<&AgentRow> for Observation {
             activity: row.state.activity(),
             serial: row.state.result_serial(),
             input: row.state.input_kind(),
-            question: row.question.clone(),
+            question: row
+                .question
+                .as_ref()
+                .map(|(at, _)| (*at, row.state.prompt_revision())),
             stale: row.state.is_stale(),
         }
     }
@@ -344,8 +351,108 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_notice_cannot_consume_a_replacement_questions_delivery() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tauminus_app::ports::PaneSignal;
+        use tauminus_domain::agent_status::{Evidence, HostTime, InputKind, Stamp};
+        use tauminus_domain::osc_status::{AgentQuestion, StatusState};
+        use tauminus_domain::{RuntimeId, RuntimeInstance, SessionId};
+
+        let (app, _scratch) = crate::ipc_tests::app("agent-notice-question-revision");
+        let agents = app.state::<AgentsState>();
+        let key = SessionKey::new(
+            HostRef::Local,
+            RuntimeInstance::tmux(42, 1000),
+            RuntimeId::parse("$1").unwrap(),
+        );
+        agents
+            .sessions
+            .discovered(key.clone(), None, None, None)
+            .unwrap();
+        let stream = SessionId::new(1);
+        let slot = agents.sessions.reserve(&key).unwrap();
+        agents.sessions.attach(slot, stream).unwrap();
+        let report = |seq, choice| {
+            agents
+                .sessions
+                .pane(
+                    stream,
+                    &PaneSignal::Question {
+                        evidence: Evidence::Osc7501(
+                            Stamp {
+                                seq,
+                                at: HostTime(100),
+                            },
+                            StatusState::Blocked(Some(InputKind::Question)),
+                        ),
+                        question: AgentQuestion {
+                            text: "Choose".into(),
+                            keys: vec![(choice, "Select".into())],
+                        },
+                    },
+                )
+                .unwrap();
+            Observation::from(&agents.sessions.row(&key).unwrap())
+        };
+        let first = report(1, 'y');
+        let current = report(2, 'n');
+        let notices = app.state::<AgentNotices>();
+        let due = notices
+            .lock()
+            .gate
+            .report(Duration::ZERO, &key, Notice::NeedsInput)
+            .unwrap();
+        std::thread::sleep(due.saturating_sub(notices.started.elapsed()));
+        let (shown, displays) = mpsc::channel();
+        for (witness, expected) in [(first, None), (current, Some(Notice::NeedsInput))] {
+            let shown = shown.clone();
+            tauri::async_runtime::block_on(deliver(
+                app.handle().clone(),
+                key.clone(),
+                None,
+                witness,
+                move |_, notice| {
+                    shown.send(notice.kind).unwrap();
+                },
+            ));
+            assert_eq!(displays.try_recv().ok(), expected);
+        }
+    }
+
+    /// Schedule a candidate, then let the test run the real delivery check after Stop.
+    pub(crate) fn pending_notice(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        key: SessionKey,
+    ) -> impl FnOnce() -> Option<Notice> {
+        let row = app.state::<AgentsState>().sessions.row(&key).unwrap();
+        let witness = Observation::from(&row);
+        let notices = app.state::<AgentNotices>();
+        let now = notices.started.elapsed();
+        assert_eq!(
+            notices.lock().gate.report(now, &key, Notice::NeedsInput),
+            Some(now)
+        );
+        let app = app.handle().clone();
+        move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tauri::async_runtime::block_on(deliver(
+                app,
+                key,
+                row.project,
+                witness,
+                move |_, notice| {
+                    tx.send(notice.kind).unwrap();
+                },
+            ));
+            rx.try_recv().ok()
+        }
+    }
+
     #[test]
     fn quiet_mode_keeps_the_needs_input_mark_and_only_suppresses_native_display() {
         use std::sync::{Arc, mpsc};

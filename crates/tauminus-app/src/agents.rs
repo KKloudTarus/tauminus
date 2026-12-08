@@ -312,7 +312,7 @@ pub struct AgentRow {
     pub confirmed_rule: Option<crate::ports::RuleRef>,
     pub outranked_rule: Option<crate::ports::RuleRef>,
     /// The current request's text and first observation, held only in memory.
-    pub question: Option<(HostTime, String)>,
+    pub question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
     /// The result is Completed or Failed and this device has not shown it.
@@ -343,7 +343,7 @@ struct AttentionObservation {
     activity: tauminus_domain::agent_status::Activity,
     serial: u64,
     input: Option<tauminus_domain::agent_status::InputKind>,
-    question: Option<(HostTime, String)>,
+    question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
 }
 
 impl From<&AgentRow> for AttentionObservation {
@@ -615,6 +615,8 @@ pub struct InputRefused {
 enum GateMode<'a> {
     Automatic(Option<&'a InputConfirmation>),
     UserSend,
+    ContextSend,
+    ConfirmedUserSend(&'a InputConfirmation),
 }
 
 /// What to start: an agent CLI on a host, for a project.
@@ -648,7 +650,8 @@ struct Record {
     seen_serial: [u64; 2],
     // Bind display text to the exact observed prompt; gaps, detach and status
     // transitions invalidate it even when another question has the same kind.
-    question: Option<(u64, HostTime, String)>,
+    question: Option<(u64, HostTime, tauminus_domain::osc_status::AgentQuestion)>,
+    answered_revision: Option<u64>,
     report_after_cancel: bool,
     cancel_report: u32,
     /// The creation second the host's runtime reported for the session, `0`
@@ -1114,6 +1117,11 @@ impl AgentSessions {
             })
             .collect();
         for key in changed {
+            // A second permission can arrive within the same clock tick. Its
+            // matching timestamp cannot extend consent for the previous one.
+            if let Some(id) = book.records.get(&key).and_then(|record| record.attached) {
+                book.prompt_tickets.remove(&id);
+            }
             self.publish(&mut book, &key);
         }
     }
@@ -1222,6 +1230,7 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
@@ -1265,6 +1274,7 @@ impl AgentSessions {
                             attached: None,
                             seen_serial: [0; 2],
                             question: None,
+                            answered_revision: None,
                             report_after_cancel: false,
                             cancel_report: 0,
                             witness: found.started.witness,
@@ -1351,6 +1361,7 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
@@ -1393,6 +1404,7 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
@@ -1443,6 +1455,7 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness,
@@ -2306,22 +2319,22 @@ impl AgentSessions {
             if state.confirmation_revision() != record.state.confirmation_revision()
                 && state.source() == Some(Source::Osc7501)
             {
-                let text = match signal {
-                    PaneSignal::Question { text, .. }
+                let question = match signal {
+                    PaneSignal::Question { question, .. }
                         if state.activity()
                             == tauminus_domain::agent_status::Activity::NeedsInput =>
                     {
-                        Some(text)
+                        Some(question)
                     }
                     _ => None,
                 };
-                let previous = record.question.as_ref().map(|(_, _, text)| text);
-                if previous != text {
+                let previous = record.question.as_ref().map(|(_, _, question)| question);
+                if previous != question {
                     if state.prompt_revision() == record.state.prompt_revision() {
                         state = state.question_changed();
                     }
-                    record.question = text
-                        .map(|text| (state.prompt_revision(), state.confirmed_at(), text.clone()));
+                    record.question = question
+                        .map(|q| (state.prompt_revision(), state.confirmed_at(), q.clone()));
                 }
             }
             record.accept_evidence(state);
@@ -2446,6 +2459,7 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
@@ -2509,6 +2523,9 @@ impl AgentSessions {
         }
         let record = book.records.get_mut(&key).ok_or(AgentError::NotFound)?;
         let before = record.attached.replace(id);
+        if before != Some(id) {
+            record.question = None;
+        }
         if let Some(before) = before {
             book.prompt_tickets.remove(&before);
             book.by_stream.remove(&before);
@@ -2564,6 +2581,13 @@ impl AgentSessions {
     /// The current refusal, without a confirmation offer.
     pub fn gate_user_send(&self, id: SessionId) -> Result<(), Box<InputRefused>> {
         self.check_locked(&mut self.book(), id, GateMode::UserSend)
+    }
+
+    /// Check an explicit context paste and offer the original prompt's ticket on refusal.
+    /// # Errors
+    /// The refusal and, for an identified current prompt, its one-use confirmation.
+    pub fn gate_context_send(&self, id: SessionId) -> Result<(), Box<InputRefused>> {
+        self.check_locked(&mut self.book(), id, GateMode::ContextSend)
     }
 
     /// The view's input epoch of `id` is now `epoch`: a write it decided at
@@ -2631,6 +2655,33 @@ impl AgentSessions {
         self.write_gated(id, text, GateMode::UserSend, guards).await
     }
 
+    /// Write explicit context, or return the offer for the prompt that refused the write.
+    /// # Errors
+    /// A session error, or the current gate refusal.
+    pub async fn write_context_send(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        self.write_gated(id, text, GateMode::ContextSend, guards)
+            .await
+    }
+
+    /// Send context after the user confirms this exact Needs input prompt.
+    /// Admission rechecks its ticket at the transport, and success waits for
+    /// the receiving transport to acknowledge the whole paste.
+    pub async fn write_confirmed_user_send(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        confirmed: &InputConfirmation,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        self.write_gated(id, text, GateMode::ConfirmedUserSend(confirmed), guards)
+            .await
+    }
+
     async fn write_gated(
         self: &Arc<Self>,
         id: SessionId,
@@ -2650,7 +2701,7 @@ impl AgentSessions {
         let nonblocking = text.contains(char::from(3));
         let admitted = Instant::now();
         let (reply, written) = tokio::sync::oneshot::channel();
-        let (complete, completed) = if matches!(mode, GateMode::UserSend) {
+        let (complete, completed) = if !matches!(mode, GateMode::Automatic(_)) {
             let (reply, completed) = tokio::sync::oneshot::channel();
             let complete: crate::ports::ReportComplete = Box::new(move |sent| {
                 let _ = reply.send(sent);
@@ -2694,6 +2745,11 @@ impl AgentSessions {
                     GateMode::Automatic(None),
                 ),
                 GateMode::UserSend => (None, GateMode::UserSend),
+                GateMode::ContextSend => (None, GateMode::ContextSend),
+                GateMode::ConfirmedUserSend(_) => (
+                    book.prompt_tickets.get(&id).cloned(),
+                    GateMode::Automatic(None),
+                ),
             };
             let agents = Arc::downgrade(self);
             let decide = answer.clone();
@@ -2794,6 +2850,7 @@ impl AgentSessions {
                     && book
                         .guard_permission_since(&ticket.offer.key, record)
                         .is_none()
+                    && !state.is_stale()
                     && agent_gate::check(&state) == Err(Refusal::NeedsInput)
                     && ticket.revision == state.prompt_revision()
                     && ticket.changed_at == state.changed_at()
@@ -2824,13 +2881,17 @@ impl AgentSessions {
         }
         let confirmed = match mode {
             GateMode::Automatic(confirmed) => confirmed,
-            GateMode::UserSend => None,
+            GateMode::UserSend | GateMode::ContextSend => None,
+            GateMode::ConfirmedUserSend(confirmed) => Some(confirmed),
         };
         let key = book.current_stream_key(id);
         let Some(key) = key else {
             return if confirmed.is_some() {
                 Err(hard(Refusal::Changed))
-            } else if matches!(mode, GateMode::UserSend) || meta.agent || meta.tmux_client {
+            } else if matches!(mode, GateMode::UserSend | GateMode::ContextSend)
+                || meta.agent
+                || meta.tmux_client
+            {
                 Err(hard(Refusal::Unknown))
             } else {
                 Ok(())
@@ -2872,7 +2933,12 @@ impl AgentSessions {
         if matches!(mode, GateMode::UserSend) {
             return agent_gate::check_user_send(&state).map_err(|reason| refused(reason, None));
         }
-        let reason = agent_gate::check(&state).err();
+        let reason = if matches!(mode, GateMode::ContextSend) {
+            agent_gate::check_user_send(&state)
+        } else {
+            agent_gate::check(&state)
+        }
+        .err();
         let prompt_source = state.source().filter(|_| {
             !meta.tmux_client && !state.is_stale() && reason == Some(Refusal::NeedsInput)
         });
@@ -2948,11 +3014,11 @@ impl AgentSessions {
         gated
     }
 
-    /// Sends the agent's cancel key to `key`: the user asked to stop.
+    /// Sends the agent's cancel key and returns the launch that accepted it.
     ///
     /// # Errors
     /// [`AgentError::NotFound`] and the runtime's.
-    pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
+    pub async fn cancel(&self, key: &SessionKey) -> Result<Option<LaunchToken>, AgentError> {
         if key.kind() == tauminus_domain::RuntimeKind::Plain {
             return self.cancel_plain(key).await;
         }
@@ -2988,32 +3054,25 @@ impl AgentSessions {
             record.report_after_cancel = true;
             record.cli
         };
-        Ok(self.runtime.cancel(key, cli, pane, launch.as_ref()).await?)
+        self.runtime.cancel(key, cli, pane, launch.as_ref()).await?;
+        Ok(launch)
     }
 
     /// The foreground PTY belongs to the launch. Check that it still belongs
     /// to this row when the writer takes the key, including after a disconnect.
-    async fn cancel_plain(&self, key: &SessionKey) -> Result<(), AgentError> {
+    async fn cancel_plain(&self, key: &SessionKey) -> Result<Option<LaunchToken>, AgentError> {
         let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
-        let (id, interrupt) = {
+        let (id, interrupt, launch) = {
             let book = self.book();
             let record = book.records.get(key).ok_or(AgentError::NotFound)?;
             let id = record
                 .attached
                 .ok_or_else(|| unavailable("the agent's terminal is no longer attached"))?;
-            (id, cancel_key(record.cli)?)
+            (id, cancel_key(record.cli)?, record.agent.clone())
         };
-        let busy = || unavailable("the agent's terminal is busy or has changed");
-        let failed = |error: crate::session::SessionError| unavailable(&error.to_string());
-        let permit = self
-            .sessions
-            .try_reserve_input(id)
-            .map_err(failed)?
-            .ok_or_else(busy)?;
         let key = key.clone();
         let book = Arc::clone(&self.book);
         let admitted = Instant::now();
-        let (report, written) = tokio::sync::oneshot::channel();
         let check: crate::ports::BeginWrite = Box::new(move |write| {
             let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
             let Ok(record) = book.cancellable_record(&key) else {
@@ -3028,13 +3087,86 @@ impl AgentSessions {
             }
             false
         });
-        let report = Box::new(move |sent| {
-            let _ = report.send(sent);
-        });
         let byte = match interrupt {
             CancelKey::Escape => '\u{1b}',
             CancelKey::CtrlC => '\u{3}',
         };
+        self.write_agent_key(id, byte, check).await?;
+        Ok(launch)
+    }
+
+    /// Writes a source-supplied answer only while that exact question is current.
+    ///
+    /// # Errors
+    /// Returns an error if the receiver, question or selected key changed before dispatch.
+    pub async fn answer_question(
+        &self,
+        key: SessionKey,
+        id: SessionId,
+        revision: u64,
+        hotkey: char,
+    ) -> Result<(), AgentError> {
+        let book = Arc::clone(&self.book);
+        let admitted = Instant::now();
+        let check: crate::ports::BeginWrite = Box::new(move |write| {
+            let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
+            if book.current_stream_key(id).as_ref() != Some(&key) {
+                return false;
+            }
+            if book
+                .records
+                .get(&key)
+                .and_then(|record| book.guard_permission_since(&key, record))
+                .is_some()
+            {
+                return false;
+            }
+            let Some(record) = book.records.get_mut(&key) else {
+                return false;
+            };
+            let Some((observed, _, question)) = &record.question else {
+                return false;
+            };
+            if record.answered_revision == Some(revision)
+                || *observed != revision
+                || record.state.prompt_revision() != revision
+                || record.state.is_stale()
+                || record.state.input_kind()
+                    != Some(tauminus_domain::agent_status::InputKind::Question)
+                || record.state.source() != Some(Source::Osc7501)
+                || !question.keys.iter().any(|(choice, _)| *choice == hotkey)
+                || admitted.elapsed() > HANDOFF
+            {
+                return false;
+            }
+            if write() != std::task::Poll::Ready(true) {
+                return false;
+            }
+            // No second reader or delayed device may spend the same choice.
+            record.answered_revision = Some(revision);
+            true
+        });
+        self.write_agent_key(id, hotkey, check).await
+    }
+
+    async fn write_agent_key(
+        &self,
+        id: SessionId,
+        byte: char,
+        check: crate::ports::BeginWrite,
+    ) -> Result<(), AgentError> {
+        let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
+        let busy = || unavailable("the agent's terminal is busy or has changed");
+        let failed = |error: crate::session::SessionError| unavailable(&error.to_string());
+        let permit = self
+            .sessions
+            .try_reserve_input(id)
+            .map_err(failed)?
+            .ok_or_else(busy)?;
+        let (report, written) = tokio::sync::oneshot::channel();
+        let report = Box::new(move |sent| {
+            let _ = report.send(sent);
+        });
         if !self
             .sessions
             .admit_text(id, permit, byte.to_string(), true, (check, report), None)

@@ -74,6 +74,14 @@ it("never holds the text in a store snapshot or in React state", async () => {
   expect(held.filter((s) => s.includes(typed) || s.includes("if (b)"))).toEqual([]);
 });
 
+it("offers the project-relative editor path to the chosen agent", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("src/app.ts"));
+  await page.getByRole("button", { name: "Send path to agent" }).click();
+  expect(f.shell.getState().agentContext?.payload).toBe("src/app.ts");
+});
+
 it("Enter keeps the indent and adds a level after an opener, by the file's language", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);
@@ -481,6 +489,30 @@ it("a read-only file shows the Read-only pill and its reason, and takes no edit"
   await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
   expect(view.state.doc.toString()).toBe("fixed\n");
   expect(f.client.write).not.toHaveBeenCalled();
+});
+
+it("loads the nested script grammar after editing Markdown and keeps the preview visible", async () => {
+  const f = await fixture();
+  const initial = "# Report\n\n<style>.note { color: red }</style>\n";
+  await f.files.write("p", "note.md", initial);
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("note.md"));
+  const view = await viewOf("note.md");
+  const heading = page.getByRole("heading", { name: "Report" });
+  await expect.element(heading).toBeVisible();
+  const nodeAt = (text: string) => {
+    const pos = view.state.doc.toString().indexOf(text) + 1;
+    return syntaxTree(view.state).resolveInner(pos).name;
+  };
+  await expect.poll(() => nodeAt("color")).toBe("PropertyName");
+  const script =
+    '\n<script>const example = 42</script>\n\n<button onclick="return example">OK</button>';
+  view.dispatch({ changes: { from: view.state.doc.length, insert: script } });
+  await expect.poll(() => nodeAt("const")).toBe("const");
+  await expect.poll(() => nodeAt("return")).toBe("return");
+  const pos = view.state.doc.toString().indexOf("example");
+  expect(view.state.languageDataAt("autocomplete", pos + 1)).toHaveLength(2);
+  await expect.element(heading).toBeVisible();
 });
 
 it("renders table cells as safe inline Markdown", async () => {

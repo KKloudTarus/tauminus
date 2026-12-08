@@ -3,6 +3,42 @@
 
 import type { TransferView } from "@/ipc/index.ts";
 
+export function transferHostNames(hosts: readonly { id: string; label: string }[]) {
+  const byLabel = new Map<string, string[]>();
+  const names = new Map<string, string>();
+  for (const { id, label } of hosts) {
+    const group = byLabel.get(label);
+    if (group) group.push(id);
+    else byLabel.set(label, [id]);
+    names.set(id, label);
+  }
+  // A user's literal label may also equal a disambiguated label. Follow
+  // those collisions until each displayed destination has its own name.
+  const pending: string[] = [];
+  for (const [label, ids] of byLabel) {
+    if (ids.length > 1 || label === "This computer" || label.startsWith("Saved host [")) {
+      pending.push(label);
+    }
+  }
+  while (pending.length) {
+    const label = pending.pop()!;
+    const ids = byLabel.get(label);
+    if (!ids) continue;
+    byLabel.delete(label);
+    for (const id of ids) {
+      const display = label + " [" + encodeURIComponent(id) + "]";
+      names.set(id, display);
+      if (byLabel.has(display)) pending.push(display);
+    }
+  }
+  return names;
+}
+
+export function transferHostName(hosts: ReadonlyMap<string, string>, id: string): string {
+  if (!id) return "This computer";
+  return hosts.get(id) ?? "Saved host [" + encodeURIComponent(id) + "]";
+}
+
 /** `1.2 MB`, in powers of 1000 as file managers show them. */
 export function sizeText(bytes: number): string {
   if (bytes < 1000) return `${bytes} B`;
@@ -39,20 +75,25 @@ export function isActive(kind: TransferKind): boolean {
 }
 
 export function isFinished(kind: TransferKind): boolean {
-  return kind === "completed" || kind === "failed" || kind === "cancelled";
+  return kind === "completed" || kind === "failed" || kind === "cancelled" || kind === "skipped";
 }
 
 export type TransferAction = "pause" | "resume" | "retry" | "cancel";
 
 /** What the user may do to an item in each state (spec 13.2-R2, 13.2-R3). */
-export function actionsFor(view: Pick<TransferView, "status" | "stopping">): TransferAction[] {
+export function actionsFor(
+  view: Pick<TransferView, "status" | "stopping" | "resume">,
+): TransferAction[] {
   if (view.stopping) return [];
+  if (view.resume?.kind === "chooseFile") return ["cancel"];
   switch (view.status.kind) {
     case "queued":
     case "transferring":
       return ["pause", "cancel"];
     case "paused":
       return ["resume", "cancel"];
+    case "conflict":
+      return ["cancel"];
     case "failed":
       return ["retry", "cancel"];
     default:
@@ -62,7 +103,10 @@ export function actionsFor(view: Pick<TransferView, "status" | "stopping">): Tra
 
 /** Active, queued and paused jobs contribute their actual bytes to the summary. */
 export function queueSummary(rows: readonly TransferView[]) {
-  const pending = rows.filter((row) => isActive(row.status.kind) || row.status.kind === "paused");
+  const pending = rows.filter(
+    (row) =>
+      isActive(row.status.kind) || row.status.kind === "paused" || row.status.kind === "conflict",
+  );
   const failed = rows.filter((row) => row.status.kind === "failed").length;
   if (!pending.length) return { count: 0, failed, text: "No running transfers" };
   const active = pending.filter((row) => row.status.kind === "transferring");
@@ -84,7 +128,8 @@ export function queueSummary(rows: readonly TransferView[]) {
 }
 
 export function transferDestination(row: TransferView) {
-  const host = row.direction === "download" || row.session === 0 ? "" : (row.hosts[0] ?? "");
+  const local = row.direction === "download" || (row.direction === "copy" && row.session === 0);
+  const host = local ? "" : (row.hosts[0] ?? "");
   const prefix = host + ":";
   const path =
     host && row.direction === "copy" && row.destination.startsWith(prefix)
@@ -96,6 +141,7 @@ export function transferDestination(row: TransferView) {
 function resumeText(view: Pick<TransferView, "resume">): string {
   const resume = view.resume;
   if (resume === null) return "";
+  if (resume.kind === "chooseFile") return "choose the file again in Upload file for agent";
   if (resume.kind === "again") return "will transfer again";
   return `resumes from ${sizeText(resume.offset ?? 0)}`;
 }
@@ -133,6 +179,10 @@ function stateText(view: TransferView): string {
     }
     case "completed":
       return "Completed";
+    case "conflict":
+      return `Waiting for a choice: ${view.status.reason}`;
+    case "skipped":
+      return "Skipped";
     default:
       return "Cancelled";
   }

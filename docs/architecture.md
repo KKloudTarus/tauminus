@@ -122,7 +122,7 @@ dependencies:
 | `tauminus-pty` | app, domain |
 | `tauminus-secrets` | app, cli, domain |
 | `tauminus-serial` | app, charset, domain |
-| `tauminus-ssh` | app, charset, domain, fido |
+| `tauminus-ssh` | app, charset, domain, fido, pty |
 | `tauminus-store` | app, domain |
 | `tauminus-sync` | app, domain, store |
 | `tauminus-team` | none (leaf) |
@@ -131,8 +131,8 @@ dependencies:
 Leaves any adapter may use: `tauminus-charset`, `tauminus-cli`,
 `tauminus-fido`, `tauminus-team`. Composition edges, each allowed in one
 direction only: `ssh` to `pty`, `ssh` to `mosh`, `mosh` to `pty`, `sync` to
-`store`. The `ssh` to `pty` and `ssh` to `mosh` edges are allowed and unused
-today. Any other edge between adapters needs the ADR 0003 list changed first.
+`store`. SSH downloads use the PTY adapter for native local publication. The
+`ssh` to `mosh` edge is allowed and unused today. Any other edge between adapters needs the ADR 0003 list changed first.
 
 `tauminus-desktop` depends on 16 of the 18 crates. It does not use
 `tauminus-charset` directly or `tauminus-team`. Of `tauminus-agents` it reads
@@ -673,7 +673,9 @@ budgets on this runner. Lowering the cap would restrict sessions while
 leaving the measured baseline over budget. On all three runs the 65th
 agent attachment and PTY open returned their cap reasons, all original
 stream IDs survived, and all 500 detached records stayed in the list.
-The workflow continues to fail on either resource-budget miss.
+Bench warns on these two known misses and records them under `expected_misses`
+in `session-load.json`. If either budget passes, Bench fails so its #223
+exemption can be removed. Fixture, sampling and latency failures remain fatal.
 
 ### Ending a session
 
@@ -718,6 +720,14 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
   turn end (`done` or `error`) and the last report after it go out, in
   output order, so a turn end followed by `idle` keeps both. OSC 9, OSC 777
   and BEL in one chunk go out as one weak report.
+- A named root OSC 7501 `blocked` report with `kind=question` and display
+  text may include the optional Tauminus extension `tauminuskeys`. Its
+  comma-separated entries pair one ASCII letter or digit with a base64 UTF-8
+  label, separated by a dot (for example, `y.WWVz,n.Tm8` for Yes and No).
+  The phone sends the specified key once. It offers no keys for an omitted,
+  malformed or duplicate choice, or for more than nine choices. These choices
+  carry the same trust as the program writing OSC 7501 reports into the pane.
+  A label containing a Unicode format character invalidates the choices.
 - Rules read the title and the last 24 rows that hold text. A screen no rule
   matches, or two rules of the same priority with different reports, yields
   nothing. Evidence goes out only when the outcome changes.

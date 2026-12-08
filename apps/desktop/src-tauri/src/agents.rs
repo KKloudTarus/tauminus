@@ -1469,6 +1469,15 @@ impl From<LaunchModeView> for AgentMode {
     }
 }
 
+/// Answer keys belong to one live input stream and one prompt revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentAnswersView {
+    session: String,
+    revision: String,
+    keys: Vec<(char, String)>,
+}
+
 /// One agent session of the Agents list.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -1496,6 +1505,9 @@ pub(crate) struct AgentRowView {
     pub(crate) input_kind: Option<InputKindView>,
     /// Display text supplied by the current request, when available.
     pub(crate) question: Option<String>,
+    /// Single-key answers explicitly supplied by this question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answers: Option<AgentAnswersView>,
     /// When this question text first appeared, on the host's clock.
     pub(crate) asked_ms: Option<f64>,
     pub(crate) result: Option<TurnResultView>,
@@ -1559,7 +1571,15 @@ impl From<&AgentRow> for AgentRowView {
                 Activity::Idle => ActivityView::Idle,
                 Activity::Unknown => ActivityView::Unknown,
             },
-            question: row.question.as_ref().map(|(_, text)| text.clone()),
+            question: row.question.as_ref().map(|(_, q)| q.text.clone()),
+            answers: row.question.as_ref().and_then(|(_, q)| {
+                let session = row.attached?;
+                (!q.keys.is_empty()).then(|| AgentAnswersView {
+                    session: session.get().to_string(),
+                    revision: state.prompt_revision().to_string(),
+                    keys: q.keys.clone(),
+                })
+            }),
             asked_ms,
             input_kind: state.input_kind().map(|kind| match kind {
                 InputKind::Permission => InputKindView::Permission,
@@ -1942,10 +1962,37 @@ pub(crate) async fn agent_cancel(
     key: AgentKeyView,
 ) -> Result<(), CommandError> {
     let key = key.try_into()?;
-    if agents.sessions.is_agent(&key) {
-        notices.cancel(&key);
-    }
-    Ok(agents.sessions.cancel(&key).await?)
+    let launch = agents.sessions.cancel(&key).await?;
+    // A new launch can take this key while the original Stop awaits its reply.
+    notices.cancel_if(&key, || {
+        agents
+            .sessions
+            .row(&key)
+            .is_some_and(|row| row.agent == launch)
+    });
+    Ok(())
+}
+
+/// Delivers one answer key to its exact live question.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_answer(
+    agents: State<'_, AgentsState>,
+    key: AgentKeyView,
+    session: SessionHandle,
+    revision: String,
+    hotkey: char,
+) -> Result<(), CommandError> {
+    let revision = revision.parse().map_err(|_| {
+        CommandError::new(
+            ErrorCode::InvalidArgument,
+            "Invalid question revision".to_owned(),
+        )
+    })?;
+    Ok(agents
+        .sessions
+        .answer_question(key.try_into()?, session.into(), revision, hotkey)
+        .await?)
 }
 
 /// Starts the session's conversation again in a new session; the old row
@@ -2086,10 +2133,13 @@ pub(crate) async fn agent_write_input(
 pub(crate) fn agent_gate_user_send(
     agents: State<'_, AgentsState>,
     session: SessionHandle,
+    offer_confirmation: Option<bool>,
 ) -> Result<AgentInputGateView, CommandError> {
-    Ok(input_verdict(
-        agents.sessions.gate_user_send(session.into()),
-    ))
+    Ok(input_verdict(if offer_confirmation == Some(true) {
+        agents.sessions.gate_context_send(session.into())
+    } else {
+        agents.sessions.gate_user_send(session.into())
+    }))
 }
 
 /// Writes an explicit send only while the target and pane guards still hold.
@@ -2100,17 +2150,34 @@ pub(crate) async fn agent_write_user_send(
     session: SessionHandle,
     data: String,
     guards: Vec<AgentInputGuardSpec>,
+    confirmed: Option<AgentInputConfirmationView>,
+    offer_confirmation: Option<bool>,
 ) -> Result<AgentInputGateView, CommandError> {
+    let confirmed = input_confirmation(confirmed)?;
     let guards = guards
         .into_iter()
         .map(TryInto::try_into)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(input_verdict(
-        agents
-            .sessions
-            .write_user_send(session.into(), data, guards)
-            .await?,
-    ))
+    Ok(input_verdict(match confirmed.as_ref() {
+        Some(ticket) => {
+            agents
+                .sessions
+                .write_confirmed_user_send(session.into(), data, ticket, guards)
+                .await?
+        }
+        None if offer_confirmation == Some(true) => {
+            agents
+                .sessions
+                .write_context_send(session.into(), data, guards)
+                .await?
+        }
+        None => {
+            agents
+                .sessions
+                .write_user_send(session.into(), data, guards)
+                .await?
+        }
+    }))
 }
 
 /// The pane of `session` left or joined a broadcast, or its sign-in state
