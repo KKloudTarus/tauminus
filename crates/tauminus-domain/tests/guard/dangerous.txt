@@ -436,3 +436,29 @@ recursive-delete	gawk -Lfatal 'BEGIN { system("rm -rf /data") }'
 recursive-delete	gawk -Lno-ext 'BEGIN { system("rm -rf /data") }'
 recursive-delete	gawk -Wsource='BEGIN { system("rm -rf /data") }'
 pipe-to-shell	python3 /dev//stdin <<X
+pipe-to-shell	printf '' | python3 "$SCRIPT"
+pipe-to-shell	printf '' | awk -f "$PROGRAM"
+pipe-to-shell	printf '' | make -f "$MAKEFILE"
+pipe-to-shell	mawk -We /dev/stdin
+pipe-to-shell	mawk -W e /dev/stdin
+pipe-to-shell	gawk -W fil /dev/stdin
+pipe-to-shell	gawk --include=- 'BEGIN { print 1 }'
+pipe-to-shell	gawk -i- 'BEGIN { print 1 }'
+pipe-to-shell	gawk -W include - 'BEGIN { print 1 }'
+pipe-to-shell	GIT_PAGER=sh git log
+pipe-to-shell	export GIT_SSH_COMMAND=ssh
+pipe-to-shell	env GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=ssh GIT_CONFIG_KEY_0=core.sshCommand git status
+pipe-to-shell	export VIMINIT='terminal true'
+pipe-to-shell	env EXINIT='set number | terminal true' ex
+pipe-to-shell	git clone -c core.sshCommand=ssh example.invalid
+pipe-to-shell	git fetch --upload-pack=git-upload-pack
+pipe-to-shell	git push --receive-pack git-receive-pack
+pipe-to-shell	git archive --exec=git-upload-archive HEAD
+pipe-to-shell	git rebase -x true HEAD
+pipe-to-shell	git difftool --extcmd=true
+pipe-to-shell	git submodule foreach --recursive true
+pipe-to-shell	git bisect run true
+pipe-to-shell	vim -c '1,$!true'
+pipe-to-shell	vim -c '/pattern/,+2 !true'
+pipe-to-shell	vim -c 'silent!r!true'
+pipe-to-shell	vim -c 'sil! exe "!true"'

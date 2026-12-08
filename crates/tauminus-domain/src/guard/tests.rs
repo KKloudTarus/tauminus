@@ -1468,6 +1468,79 @@ fn a_guard_tamper_finding_asks_and_is_high_impact_on_prod() {
 }
 
 #[test]
+fn attached_stdin_program_paths_require_confirmation() {
+    assert_guard_confirmation(&[
+        r#"printf '' | python3 "$SCRIPT""#,
+        "python3 \"$SCRIPT\" <<X\nprint(1)\nX",
+        r#"printf '' | awk -f "$PROGRAM""#,
+        r#"printf '' | make -f "$MAKEFILE""#,
+        r#"printf '' | make --file="$MAKEFILE""#,
+        "mawk -We /dev/stdin",
+        "mawk -W e /dev/stdin",
+        "gawk -W fil /dev/stdin",
+        "gawk --include=- 'BEGIN { print 1 }'",
+        "gawk -i- 'BEGIN { print 1 }'",
+        "gawk -W include - 'BEGIN { print 1 }'",
+        "gawk -W assign x=1 -i /dev/stdin 'BEGIN { print x }'",
+    ]);
+}
+
+#[test]
+fn environment_hooks_require_confirmation() {
+    assert_guard_confirmation(&[
+        "GIT_PAGER=sh git log",
+        "env 'GIT_PAGER=sh' git log",
+        "GIT_PAGER='less | cat' git log",
+        "export GIT_SSH_COMMAND=ssh",
+        "env GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=ssh GIT_CONFIG_KEY_0=core.sshCommand git status",
+        "export VIMINIT='terminal true'",
+        "env EXINIT='set number | terminal true' ex",
+    ]);
+}
+
+#[test]
+fn git_subcommand_execution_options_require_confirmation() {
+    assert_guard_confirmation(&[
+        "git clone -c core.sshCommand=ssh example.invalid",
+        "git clone --config=core.sshCommand=ssh example.invalid",
+        "git fetch --upload-pack=git-upload-pack",
+        "git push --receive-pack git-receive-pack",
+        "git archive --exec=git-upload-archive HEAD",
+        "git rebase -x true HEAD",
+        "git difftool --extcmd=true",
+        "git submodule foreach --recursive true",
+        "git bisect run true",
+    ]);
+}
+
+#[test]
+fn editor_command_forms_require_confirmation() {
+    assert_guard_confirmation(&[
+        "vim -c '1,$!true'",
+        "vim -c '.,$ read!true'",
+        r"vim -c $'\x27<,\x27> !true'",
+        "vim -c '/pattern/,+2 !true'",
+        "vim -c '% !true'",
+        "vim -c 'silent!r!true'",
+        "vim -c 'write!true'",
+        r#"vim -c 'sil! exe "!true"'"#,
+        r"vim -c $'execute \x27!true\x27'",
+    ]);
+}
+
+fn assert_guard_confirmation(lines: &[&str]) {
+    let misses: Vec<_> = lines
+        .iter()
+        .filter_map(|line| {
+            let verdict = on().check(line);
+            (!verdict.findings.iter().any(|f| f.rule == Rule::PipeToShell))
+                .then_some((line, verdict))
+        })
+        .collect();
+    assert!(misses.is_empty(), "{misses:?}");
+}
+
+#[test]
 fn stdin_interpreters_git_config_editor_escapes_and_crontab_ask() {
     let flagged = [
         ("python3 - <<X", Rule::PipeToShell),
@@ -1633,6 +1706,32 @@ fn stdin_interpreters_git_config_editor_escapes_and_crontab_ask() {
         "vim /etc/nginx/nginx.conf",
         "vim +42 file.txt",
         "crontab -l",
+    ];
+    for line in safe {
+        let verdict = on().check(line);
+        assert_eq!(verdict.class, VerdictClass::Clean, "{line:?}: {verdict:?}");
+    }
+}
+
+#[test]
+fn ordinary_guard_arguments_stay_clean() {
+    let safe = [
+        "git commit -c HEAD",
+        "git grep -c pattern",
+        "git bisect start",
+        "git bisect good HEAD",
+        "git bisect bad HEAD",
+        "git bisect reset",
+        "GIT_PAGER=less git log",
+        "GIT_PAGER='less -FRX' git log",
+        "GIT_PAGER=cat git log",
+        "GIT_PAGER='' git log",
+        "GIT_CONFIG_COUNT=0 GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0=ssh git status",
+        "git commit -m VIMINIT='terminal true'",
+        "vim -c 'write! file.txt'",
+        "vim -c 'set number | set relativenumber'",
+        r#"printf '' | python3 "$SCRIPT_DIR/run.py""#,
+        "gawk -W assign x=1 'BEGIN { print x }'",
     ];
     for line in safe {
         let verdict = on().check(line);

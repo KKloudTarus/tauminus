@@ -173,10 +173,10 @@ arguments only. The guard never logs a line it checks.
 
 `crates/tauminus-domain/tests/guard/` holds the corpus that CI runs:
 
-- 434 dangerous lines, each with the rule it must trigger. None may be
+- 460 dangerous lines, each with the rule it must trigger. None may be
   missed, and none may get a Clean verdict.
-- 231 ordinary lines. One asks (`echo "DROP TABLE is dangerous"`), a false
-  positive rate of 0.5%. The test fails above 3%.
+- 246 ordinary lines. One asks (`echo "DROP TABLE is dangerous"`), a false
+  positive rate of about 0.4%. The test fails above 3%.
 
 Unit tests cover the lexer, every rule, patterns, incomplete input, random
 input over shell metacharacters, and adversarial 64 KiB lines with 100 allow
