@@ -2849,11 +2849,8 @@ impl AgentSessions {
             if book
                 .records
                 .get(&key)
-                .and_then(|r| r.agent.as_ref())
-                .is_some_and(|agent| {
-                    book.guard_permissions
-                        .contains_key(&(key.host.clone(), agent.clone()))
-                })
+                .and_then(|record| book.guard_permission_since(&key, record))
+                .is_some()
             {
                 return false;
             }

@@ -352,10 +352,14 @@ it("keeps Send above a shortened visual viewport and hides inputs on document ta
 it("checks a guarded command and sends masked input as keys without a check or dialog", async () => {
   const { view, command, received, check, terminal } = await phone(undefined, true);
   expect(terminal.guarded).toBe(true);
+  const commandBounds = command.element().getBoundingClientRect();
+  expect(Math.min(commandBounds.width, commandBounds.height)).toBeGreaterThanOrEqual(44);
   await command.fill("sudo demo");
   await userEvent.keyboard("{Enter}");
   const password = view.getByLabelText("Password", { exact: true });
   await expect.element(password).toHaveAttribute("type", "password");
+  const passwordBounds = password.element().getBoundingClientRect();
+  expect(Math.min(passwordBounds.width, passwordBounds.height)).toBeGreaterThanOrEqual(44);
   expect(check).toHaveBeenCalled();
   expect(received).toEqual(["sudo demo", "\r"]);
   check.mockClear();

@@ -231,6 +231,7 @@
 .tm-phone-command input {
   flex: 1;
   min-width: 0;
+  min-height: var(--tm-touch-target);
   padding: 8px;
   font-size: 16px;
 }
