@@ -38,6 +38,8 @@ mod platform;
 mod replacement;
 pub mod transfer_recovery;
 pub use platform::LocalCopyStage;
+#[cfg(target_os = "macos")]
+pub(crate) use platform::has_macos_extended_acl;
 use platform::{Located, Root};
 pub use replacement::{
     local_replacement_supported, move_local_exclusive, publish_download_replacement,

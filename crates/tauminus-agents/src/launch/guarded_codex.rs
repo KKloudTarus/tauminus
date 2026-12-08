@@ -4,7 +4,9 @@
 use super::{AgentCli, FoundAgent, LaunchError, LaunchPlan, LaunchRequest, OsFamily, build_plan};
 use tauminus_domain::{
     HostPath,
-    agent_launch::{AgentMode, first_disallowed_guarded_codex_arg, is_plain_path},
+    agent_launch::{
+        AgentMode, SUPERVISED_CODEX_VERSIONS, first_disallowed_guarded_codex_arg, is_plain_path,
+    },
 };
 
 /// Plans the app-server proxy for the measured Codex CLI release.
@@ -33,7 +35,21 @@ pub fn plan_guarded_codex(
     if ![helper, socket, spool].into_iter().all(plain) {
         return Err(LaunchError::BadGuardPaths);
     }
-    let mut plan = build_plan(&found.executable, request, None)?;
+    let plan = build_plan(
+        helper,
+        request,
+        &[
+            "codex",
+            "--socket",
+            socket,
+            "--spool",
+            spool,
+            "--codex",
+            &found.executable,
+            "--",
+        ],
+        None,
+    )?;
     if let Some(flag) = first_disallowed_guarded_codex_arg(request.args.iter().map(String::as_str))
     {
         return Err(LaunchError::Reserved {
@@ -41,22 +57,69 @@ pub fn plan_guarded_codex(
             flag: flag.to_owned(),
         });
     }
-    plan.argv = [
-        helper,
-        "codex",
-        "--socket",
-        socket,
-        "--spool",
-        spool,
-        "--codex",
-        &found.executable,
-        "--",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .chain(request.args.iter().cloned())
-    .collect();
     Ok(plan)
+}
+
+/// Plans an unguarded supervised TUI for a measured Codex release. The caller
+/// obtains `helper` from the host's verified helper locator.
+///
+/// # Errors
+/// Refuses other releases, platforms, modes, noninteractive arguments and
+/// paths that cannot be invoked by their absolute name.
+pub fn plan_supervised_codex(
+    found: &FoundAgent,
+    request: &LaunchRequest,
+    helper: &str,
+) -> Result<LaunchPlan, LaunchError> {
+    check_supervised(found, request)?;
+    supervised_with_helper(found, request, helper, false)
+}
+
+pub(super) fn supervised_with_helper(
+    found: &FoundAgent,
+    request: &LaunchRequest,
+    helper: &str,
+    local: bool,
+) -> Result<LaunchPlan, LaunchError> {
+    // The local PTY execs the absolute path directly. Installed macOS
+    // application bundles may live in a path with spaces. SSH uses plain paths.
+    let valid = if local {
+        HostPath::parse(OsFamily::Posix, helper).is_ok_and(|path| path.file_name().is_some())
+    } else {
+        plain(helper)
+    };
+    if !valid {
+        return Err(LaunchError::SupervisedCodexHelper);
+    }
+    if first_disallowed_guarded_codex_arg(request.args.iter().map(String::as_str)).is_some() {
+        return Err(LaunchError::UnsupportedCodexArguments);
+    }
+    build_plan(
+        helper,
+        request,
+        &["codex-supervised", "--codex", &found.executable, "--"],
+        None,
+    )
+}
+
+pub(super) fn check_supervised(
+    found: &FoundAgent,
+    request: &LaunchRequest,
+) -> Result<(), LaunchError> {
+    let version = found.version.as_deref().unwrap_or("unknown");
+    if !SUPERVISED_CODEX_VERSIONS.contains(&version) {
+        return Err(LaunchError::UnsupportedCodexApproval(version.to_owned()));
+    }
+    if request.cli != AgentCli::Codex || request.family != OsFamily::Posix {
+        return Err(LaunchError::NotPosixSupervisedCodex);
+    }
+    if request.mode != AgentMode::Supervised {
+        return Err(LaunchError::NoRevocableMode);
+    }
+    if !plain(&found.executable) {
+        return Err(LaunchError::BadCodexExecutable);
+    }
+    Ok(())
 }
 
 fn plain(path: &str) -> bool {
