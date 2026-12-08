@@ -883,32 +883,29 @@ impl Book {
         self.tracking.get(host).copied().unwrap_or_default()
     }
 
-    /// Status shown to the user and checked under the same lock at input handoff.
-    fn effective_state(&self, key: &SessionKey, record: &Record) -> (AgentState, bool) {
-        match record.agent.as_ref().and_then(|token| {
+    fn guard_permission_since(&self, key: &SessionKey, record: &Record) -> Option<HostTime> {
+        record.agent.as_ref().and_then(|token| {
             self.guard_permissions
                 .get(&(key.host.clone(), token.clone()))
-        }) {
-            Some(since) => (record.state.awaiting_guard(*since), true),
-            None => (record.state, false),
-        }
+                .copied()
+        })
     }
 
     fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
-        let (state, guard_held) = self.effective_state(key, record);
+        let permission = self.guard_permission_since(key, record);
         AgentRow {
             key: key.clone(),
             agent: record.agent.clone(),
             cli: record.cli,
             launch_cli: record.launch_cli,
             project: record.project.clone(),
-            guard_held,
-            state,
+            guard_held: permission.is_some(),
+            state: permission.map_or(record.state, |since| record.state.awaiting_guard(since)),
             question: record
                 .question
                 .as_ref()
                 .and_then(|(revision, asked, text)| {
-                    (!guard_held
+                    (permission.is_none()
                         && record.state.prompt_revision() == *revision
                         && !record.state.is_stale())
                     .then(|| (*asked, text.clone()))
@@ -2630,8 +2627,10 @@ impl AgentSessions {
                 .is_some_and(|current| current.offer == ticket.offer)
             && self.sessions.meta(id).is_ok()
             && book.records.get(&ticket.offer.key).is_some_and(|record| {
-                let (state, _) = book.effective_state(&ticket.offer.key, record);
-                !state.is_stale()
+                let state = record.state;
+                book.guard_permission_since(&ticket.offer.key, record)
+                    .is_none()
+                    && !state.is_stale()
                     && agent_gate::check(&state) == Err(Refusal::NeedsInput)
                     && ticket.revision == state.prompt_revision()
                     && ticket.changed_at == state.changed_at()
@@ -2678,7 +2677,8 @@ impl AgentSessions {
                 Ok(())
             };
         };
-        let (state, _) = book.effective_state(&key, &book.records[&key]);
+        let record = &book.records[&key];
+        let state = record.state;
         let refused = |refusal, confirmation| {
             Box::new(InputRefused {
                 skip: GateSkip {
@@ -2689,6 +2689,17 @@ impl AgentSessions {
                 confirmation,
             })
         };
+        // A broker permission is resolved through the guard UI. It cannot
+        // use a terminal prompt confirmation, even if one was already offered.
+        if book.guard_permission_since(&key, record).is_some() {
+            book.prompt_tickets.remove(&id);
+            let reason = if confirmed.is_some() {
+                Refusal::Changed
+            } else {
+                Refusal::NeedsInput
+            };
+            return Err(refused(reason, None));
+        }
         if matches!(mode, GateMode::UserSend) {
             return agent_gate::check_user_send(&state).map_err(|reason| refused(reason, None));
         }

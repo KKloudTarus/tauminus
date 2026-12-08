@@ -117,6 +117,15 @@ export class FakeAgents implements AgentsClient {
         busy: false,
       };
     }
+    if (row.guardHeld) {
+      this.#offers.delete(session);
+      return {
+        kind: "skipped",
+        reason: "the agent is waiting for your input",
+        confirmation: null,
+        busy: false,
+      };
+    }
     if (row.activity === "needsInput") {
       let confirmation: AgentInputConfirmationView | null = null;
       if (offerConfirmation && !row.stale && row.source && key.instance.startsWith("plain:")) {
