@@ -9,6 +9,7 @@
 // once, and the list streams every row first, then one change per update.
 
 import {
+  type AgentAttentionView,
   type AgentInputGateView,
   type AgentInputConfirmationView,
   type AgentKeyView,
@@ -230,7 +231,7 @@ export class FakeAgents implements AgentsClient {
   }
 
   /** Evidence arrived for `key`: the fields it changed. */
-  report(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  report(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const old = this.#row(key);
     const ended =
       patch.result != null &&
@@ -238,16 +239,20 @@ export class FakeAgents implements AgentsClient {
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
     const unseen = patch.result === "completed" || patch.result === "failed";
-    this.#change(key, {
-      ...(ended || patch.result === null ? { unseen, phoneUnseen: unseen } : {}),
-      resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
-      stale: false,
-      changedMs: this.now,
-      confirmedMs: this.now,
-      cancelReport:
-        this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
-      ...patch,
-    });
+    this.#change(
+      key,
+      {
+        ...(ended || patch.result === null ? { unseen, phoneUnseen: unseen } : {}),
+        resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
+        stale: false,
+        changedMs: this.now,
+        confirmedMs: this.now,
+        cancelReport:
+          this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
+        ...patch,
+      },
+      attention,
+    );
   }
 
   /** The link to `hostId` was lost: its rows are stale, and none goes. */
@@ -368,7 +373,7 @@ export class FakeAgents implements AgentsClient {
     return row;
   }
 
-  #change(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  #change(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     if (patch.changedMs !== undefined || patch.stale) {
       for (const [session, offer] of this.#offers) {
         if (agentKeyId(offer.key) === agentKeyId(key)) this.#offers.delete(session);
@@ -376,7 +381,7 @@ export class FakeAgents implements AgentsClient {
     }
     const row = { ...this.#row(key), ...patch, key: this.#row(key).key };
     this.#rows.set(agentKeyId(key), row);
-    this.#emit({ kind: "row", row });
+    this.#emit({ kind: "row", row, ...(attention && { attention }) });
   }
 
   #emit(event: AgentListEventView): void {
