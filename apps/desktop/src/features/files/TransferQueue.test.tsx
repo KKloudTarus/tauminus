@@ -51,6 +51,18 @@ function renderQueue(rows: TransferView[]) {
   );
 }
 
+it("shows a mark past 4,000 characters in the route and its tooltip", async () => {
+  const prefix = ("/" + "a".repeat(199)).repeat(20);
+  const source = prefix + "/a\u0007b/report";
+  const destination = prefix + "/a^Gb/report";
+  const route = `web$(uname): ${prefix}/a^Gb/report → This computer: ${prefix}/a<U+005E>Gb/report`;
+  const view = await renderQueue([downloadRow({ source, destination })]);
+  const label = page.getByText(route, { exact: true });
+  await expect.element(label).toBeVisible();
+  await expect.element(label).toHaveAttribute("title", route);
+  await view.unmount();
+});
+
 it("shows the recovery path after publication and offers retry only for the failed replacement", async () => {
   const backup = "/out/.tauminus-replace-123/original/report";
   const note = `Replacement reached /out/report. Saved original: ${backup}`;
@@ -86,7 +98,9 @@ it("renders hostile file names and transfer routes as plain text without HTML in
 
   const section = page.getByRole("region", { name: "Transfer queue" }).element();
   expect(section.querySelectorAll("script, img, iframe, b")).toHaveLength(0);
-  expect(section.querySelector("ul strong")?.textContent).toBe(hostileName);
+  expect(section.querySelector("ul strong")?.textContent).toBe(
+    hostileName.replace("\u202e", "<U+202E>"),
+  );
   expect(section.querySelector(".transfer-route")?.textContent).toContain(hostilePath);
   expect(section.querySelector("ul .transfer-failed")?.textContent).toContain(
     "<b>Permission denied</b> $(rm -rf /)",
