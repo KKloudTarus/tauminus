@@ -113,8 +113,9 @@ it("explains the agent in the open tab as reports arrive and the connection goes
     expect(section.element().textContent).toContain("Matched rulepermission");
     expect(section.element().textContent).toContain("Changed" + new Date(at + 200).toISOString());
     expect(section.element().textContent).toContain(
-      "Last confirmed" + new Date(at + 200).toISOString(),
+      "Last confirmed" + new Date(at + 250).toISOString(),
     );
+    expect(section.element().textContent).toContain("Observed" + new Date(at + 200).toISOString());
     expect(section.element().querySelector("pre")?.textContent).toBe("Allow edit?");
     fakeAgents.report(key, {
       source: "osc7501",
@@ -137,8 +138,9 @@ it("explains the agent in the open tab as reports arrive and the connection goes
     await vi.waitFor(() => expect(section.element().textContent).toContain("ActivityIdle"));
     expect(section.element().textContent).toContain("Changed" + new Date(at + 300).toISOString());
     expect(section.element().textContent).toContain(
-      "Last confirmed" + new Date(at + 250).toISOString(),
+      "Last confirmed" + new Date(at + 300).toISOString(),
     );
+    expect(section.element().textContent).toContain("Observed" + new Date(at + 250).toISOString());
     expect(section.element().textContent).not.toContain("Allow edit?");
     await report("hook", "Agent hook");
     const confirmed = {

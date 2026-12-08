@@ -5290,6 +5290,58 @@ mod runtime {
     }
 
     #[test]
+    fn a_screen_only_cancel_waits_through_codex_counter_ticks() {
+        use tauminus_agents::{
+            pane::{PaneScreen, Sequence},
+            rules::RuleBook,
+        };
+
+        let (app, _scratch, tmux, _) = app("agent-cancel-counter");
+        let key = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let session =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(key.clone()).unwrap())
+                .unwrap();
+        let stream = SessionId::new(42);
+        state
+            .sessions
+            .attach(state.sessions.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let mut pane = PaneScreen::new(
+            TerminalSize::new(80, 8).unwrap(),
+            "codex",
+            Arc::new(Sequence::new(1)),
+        );
+        let rules = RuleBook::built_in()
+            .rules_for(&session.host, "codex")
+            .unwrap();
+        let mut redraw = |bytes: &[u8], at| {
+            let at = HostTime(at);
+            let mut signals = Vec::new();
+            pane.feed(bytes, at, &mut signals);
+            signals.extend(pane.evaluate(tokio::time::Instant::now(), at, Some(&rules)));
+            for signal in signals {
+                state.sessions.pane(stream, &signal).unwrap();
+            }
+            serde_json::to_value(AgentRowView::from(&state.sessions.rows()[0])).unwrap()
+        };
+        let first = redraw(b"* Working (4s, esc to interrupt)", 4_000);
+        assert_eq!(first["activity"], "working");
+        assert_eq!(first["source"], "screen");
+        call(&app, "agent_cancel", json!({ "key": key })).unwrap();
+        assert_eq!(tmux.keys.lock().unwrap().len(), 1);
+        let ticking = redraw(b"\r* Working (5s, esc to interrupt)", 5_000);
+        assert_eq!(ticking["cancelReport"], 0);
+        assert_eq!(
+            ticking["explanation"]["confirmed"],
+            first["explanation"]["confirmed"]
+        );
+        let response = redraw(b"\r\x1b[K? for shortcuts", 6_000);
+        assert_eq!(response["activity"], "idle");
+        assert_eq!(response["cancelReport"], 1);
+    }
+
+    #[test]
     fn a_cancel_by_key_sends_the_agents_cancel_key_to_that_session_s_pane_only() {
         let (app, _scratch, tmux, events) = app("agent-cancel");
         let claude = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();

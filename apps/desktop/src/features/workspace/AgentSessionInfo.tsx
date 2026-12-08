@@ -106,10 +106,7 @@ export function AgentSessionInfo({ shell, tab }: { shell: AppShell; tab: Tab }) 
         )}
         {evidence?.cause && fields("Cause", evidence.cause)}
         {fields("Changed", time(row?.changedMs))}
-        {fields(
-          "Last confirmed",
-          time(evidence?.confirmed.observedMs ?? (row?.source ? row.confirmedMs : null)),
-        )}
+        {fields("Last confirmed", time(row?.source ? row.confirmedMs : null))}
         {row?.stale && fields("Freshness", "Cached")}
       </dl>
       <h3 className="mt-4 mb-1.5 text-[12px] font-semibold tracking-wide text-muted uppercase">

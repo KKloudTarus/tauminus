@@ -1026,12 +1026,12 @@ impl AgentSessions {
         let Some(record) = book.records.get_mut(key) else {
             return;
         };
-        let repeated = state.confirmation_revision() != record.state.confirmation_revision();
+        let fresh = state.confirmation_revision() != record.state.confirmation_revision();
         if record.accept_evidence(state) {
             self.publish(book, key);
             return;
         }
-        if !repeated || self.changes.receiver_count() == 0 {
+        if !fresh || self.changes.receiver_count() == 0 {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
