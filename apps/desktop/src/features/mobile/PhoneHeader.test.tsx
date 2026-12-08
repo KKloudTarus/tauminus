@@ -9,7 +9,7 @@ import { fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { PhoneFrame } from "@/app/PhoneFrame.tsx";
 import "@/app/styles.css";
 import { PhoneHeader } from "./PhoneHeader.tsx";
-import type { MainScreen, SubScreen } from "./phone-routes.ts";
+import { SUB_SCREENS, type MainScreen, type SubScreen } from "./phone-routes.ts";
 
 function agent(
   id: string,
@@ -138,26 +138,24 @@ describe("Phone screen headers", () => {
     expect(add).toHaveBeenCalledTimes(1);
   });
 
-  it.each(
-    Object.entries({
-      Terminal: ["New tab", "Tabs", "Compose"],
-      Agents: ["Needs input"],
-      Hosts: ["Host settings"],
-      More: [
-        "Files",
-        "Changes",
-        "Ports",
-        "Transfers",
-        "Preview",
-        "Host tools",
-        "Settings",
-        "Session sharing",
-        "Start",
-      ],
-    } satisfies Record<MainScreen, SubScreen[]>).flatMap(([parent, screens]) =>
-      screens.map((screen) => ({ screen, parent })),
-    ),
-  )("returns from $screen via a named, touch-sized back action", async ({ screen, parent }) => {
+  const expectedParent = {
+    "New tab": "Terminal",
+    Tabs: "Terminal",
+    Compose: "Terminal",
+    "Needs input": "Agents",
+    "Host settings": "Hosts",
+    Files: "More",
+    Changes: "More",
+    Ports: "More",
+    Transfers: "More",
+    Preview: "More",
+    "Host tools": "More",
+    Settings: "More",
+    "Session sharing": "More",
+    Start: "More",
+  } satisfies Record<SubScreen, MainScreen>;
+  it.each(SUB_SCREENS)("returns from %s via a named, touch-sized back action", async (screen) => {
+    const parent = expectedParent[screen];
     const back = vi.fn<(parent: MainScreen) => void>();
     const view = await render(<PhoneHeader screen={screen} onBack={back} />);
     const button = view.getByRole("button", { name: `Back to ${parent}` });

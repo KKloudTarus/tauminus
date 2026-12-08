@@ -21,10 +21,12 @@ function HostsHeader({ shell }: { shell: AppShell }) {
   const unlisted = unlistedHosts(new Set(saved.map((host) => host.id)), tabRefs);
   // This computer is the first row. A deleted host with open tabs still has a row.
   const hosts = state.status === "ready" ? 1 + saved.length + unlisted.length : undefined;
-  const connections = saved.map((host) => connectionOf(links.get(host.id)));
+  const savedConnections = saved.map((host) => connectionOf(links.get(host.id)));
   const connected =
-    hosts !== undefined && !unlisted.length && connections.every(Boolean)
-      ? 1 + connections.filter((connection) => connection?.kind === "connected").length
+    hosts !== undefined && savedConnections.every(Boolean)
+      ? 1 +
+        savedConnections.filter((connection) => connection?.kind === "connected").length +
+        unlisted.filter((id) => connectionOf(links.get(id))?.kind === "connected").length
       : undefined;
   return (
     <PhoneHeader screen="Hosts" hosts={hosts} connected={connected} onAdd={() => shell.addHost()} />
