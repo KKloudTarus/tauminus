@@ -4,9 +4,9 @@
 import { createPortal } from "react-dom";
 import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
 
-import { Button, IconButton } from "@/design/Button.tsx";
+import { Button } from "@/design/Button.tsx";
 import { Sheet } from "@/design/Sheet.tsx";
-import { Search } from "@/design/icons.tsx";
+import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
 import { PhoneFrame, type PhoneTab } from "./PhoneFrame.tsx";
@@ -20,7 +20,12 @@ interface ResponsiveFrameProps extends FrameProps {
 export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const [hostSlot] = useState(slotHost);
-  const hostView = <Mount host={hostSlot} className="flex h-full min-h-0 w-full flex-1 flex-col" />;
+  const hostView = (
+    <Mount
+      host={hostSlot}
+      className={phone ? "flex w-full flex-col" : "flex h-full min-h-0 w-full flex-1 flex-col"}
+    />
+  );
   const dismissHosts = () => {
     desktop.onNavSheetChange(false);
     desktop.onDismiss?.();
@@ -122,22 +127,25 @@ function PhoneWorkspace({
         </Button>
         <Button onClick={() => shell.commands.run("app.settings")}>Settings</Button>
         <Button onClick={() => shell.commands.run("app.startScreen")}>Start</Button>
+        <Button onClick={frame.onSearch}>Search commands</Button>
       </div>
     );
   return (
-    <FrameContext value={{ mode: "narrow", dismiss, inspectorVisible: false }}>
+    <FrameContext value={{ mode: "narrow", phone: true, dismiss, inspectorVisible: false }}>
       <PhoneFrame
         active={active}
+        screen={frame.cover ? "Start" : active}
         status={frame.statusExtra}
         needsInput={needsInput}
         onNavigate={go}
         header={
-          <>
-            <span className="truncate">
-              {frame.cover ? "Start" : active === "Terminal" ? title || "Terminal" : active}
-            </span>
-            <IconButton label="Search commands" icon={<Search />} onClick={frame.onSearch} />
-          </>
+          <PhoneScreenHeader
+            screen={frame.cover ? "Start" : active}
+            shell={shell}
+            title={title}
+            onSearch={frame.onSearch}
+            onBack={go}
+          />
         }
       >
         {frame.banner}

@@ -365,8 +365,13 @@ describe("OSC 52 clipboard policy", () => {
       await expect.poll(() => controller.status.kind).toBe("running");
       backend.registerSession(controller.sessionId!, "h-1");
       await writeOut(controller, new TextDecoder().decode(clipboardSequence("first")));
-      const notice = page.getByTestId("clipboard-blocked");
+      const footer = page.getByRole("contentinfo", { name: "Status bar" });
+      const notice = footer.getByTestId("clipboard-blocked");
       await expect.element(notice).toBeVisible();
+      const nav = page.getByRole("navigation", { name: "Workspace views" });
+      expect(footer.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(
+        nav.element().getBoundingClientRect().top + 1,
+      );
       expect(backend.systemClipboard).toBe("initial-clipboard");
       await notice.getByRole("button", { name: "Allow for this session" }).click();
       await expect.element(notice).not.toBeInTheDocument();

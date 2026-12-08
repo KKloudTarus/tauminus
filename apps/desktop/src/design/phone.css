@@ -14,18 +14,13 @@
 }
 
 .tm-phone-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--tm-space-2);
-  min-height: calc(48px + env(safe-area-inset-top));
-  padding: env(safe-area-inset-top) var(--tm-space-4) 0;
-  border-bottom: 1px solid var(--tm-phone-hairline);
+  padding-top: env(safe-area-inset-top);
   background: var(--tm-phone-surface);
-  font-weight: 600;
+  box-shadow: 0 1px var(--tm-phone-hairline);
 }
 
 .tm-phone-main {
+  overflow-anchor: none;
   min-width: 0;
   min-height: 0;
   overflow: auto;
