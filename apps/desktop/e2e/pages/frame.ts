@@ -150,17 +150,21 @@ export class FramePage {
   }
   /** The menu of a host's row, opened from its More actions button. */
   async openHostMenu(name: string): Promise<Locator> {
-    await this.host(name)
-      .getByRole("button", { name: `More actions for ${name}` })
+    await this.sidebar
+      .getByRole("button", { name: `More actions for ${name}`, exact: true })
       .click();
-    const menu = this.page.getByRole("menu", { name: `Actions for ${name}` });
+    const actionList = { name: `Actions for ${name}`, exact: true };
+    const menu = this.page
+      .getByRole("menu", actionList)
+      .or(this.page.getByRole("dialog", actionList));
     await expect(menu).toBeVisible();
     return menu;
   }
   /** Runs an entry of a host's menu: Connect, Files, Check environment…, Edit host, Edit group. */
   async hostAction(name: string, action: string): Promise<void> {
     const menu = await this.openHostMenu(name);
-    await menu.getByRole("menuitem", { name: action, exact: true }).click();
+    const entry = { name: action, exact: true };
+    await menu.getByRole("menuitem", entry).or(menu.getByRole("button", entry)).click();
   }
   /** Connects to a saved host from its menu. */
   async connectHost(name: string): Promise<void> {
