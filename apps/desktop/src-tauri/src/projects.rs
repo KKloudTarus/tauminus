@@ -529,7 +529,7 @@ pub(crate) async fn project_remove(
     let projects = state.projects()?;
     let id = project_id(&id)?;
     projects
-        .remove_with_diff_notes(&id, &crate::diff_notes::service(&db)?)
+        .remove(&id, &crate::diff_notes::service(&db)?)
         .await?;
     Ok(views(projects).await)
 }

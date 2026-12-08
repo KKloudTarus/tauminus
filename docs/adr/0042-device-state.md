@@ -39,9 +39,12 @@ needed them. That no longer holds:
 that belong to the device, session records, the last known status of each agent
 session, seen marks, confirmed session-to-project mappings, the inventory cache
 and recents. The device-only `diff_notes` table stores quoted source lines and
-review text by project. Removing a project clears its notes after the project
-list is saved. A late save for the removed project is refused. Retrying removal
-also clears notes left if the database was unavailable after the list was saved.
+review text by project. Removing a project from the local UI clears its notes
+after the project list is saved. A note save holds the project file's writer
+lock and checks the saved membership, so another open window cannot recreate
+the removed notes. Retrying removal also clears notes left if the database
+was unavailable after the list was saved.
+A project removed by a cloud merge can leave device-local notes in the database.
 
 The backend is the only writer of all four. The webview never opens a file and,
 once the move is done, keeps nothing under `tauminus.*` in its own storage.

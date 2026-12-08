@@ -2542,6 +2542,14 @@ pub enum TransferEvent {
 /// A file with a newer version, or one that does not parse, is
 /// [`StoreError::Corrupt`] and is never overwritten.
 pub trait ProjectStore: Send + Sync + 'static {
+    /// Read membership from the saved list and exclude its writers until the
+    /// guard drops. This read must leave any pending list-edit baseline intact.
+    fn hold_membership<'a>(
+        &'a self,
+        _id: &'a tauminus_domain::ProjectId,
+    ) -> BoxFuture<'a, Result<(StoreLock, bool), StoreError>> {
+        Box::pin(async { unsupported_store_lock().await.map(|guard| (guard, false)) })
+    }
     /// An empty list when nothing was saved yet.
     fn load(&self) -> BoxFuture<'_, Result<tauminus_domain::ProjectList, StoreError>>;
     fn save<'a>(

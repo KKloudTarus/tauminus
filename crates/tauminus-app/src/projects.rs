@@ -627,13 +627,6 @@ impl Projects {
             .ok_or_else(|| ProjectError::NoSuch(id.clone()).into())
     }
 
-    /// Takes a project out of the list. Nothing runs on the host and
-    /// nothing is deleted there.
-    pub async fn remove(&self, id: &ProjectId) -> Result<(), ProjectsError> {
-        self.edit(|list| list.remove(id).map(drop)).await?;
-        Ok(())
-    }
-
     /// Checks the owning project under the same writer lock as removal. A note
     /// already being saved finishes before removal, and a late save is refused.
     pub async fn save_diff_note(
@@ -642,36 +635,41 @@ impl Projects {
         note: SaveDiffNote,
     ) -> Result<DiffNoteRecord, ProjectsError> {
         let id = ProjectId::parse(&note.project_id)?;
-        let _writer = self.list.lock().await;
         self.find(&id)?;
+        // Home is built in and cannot be removed. For other projects, a
+        // second window's in-memory snapshot can outlive the saved project.
+        if id.is_home() {
+            return Ok(notes.save(note).await?);
+        }
+        let (_writers, present) = self.store.hold_membership(&id).await?;
+        if !present {
+            return Err(ProjectError::NoSuch(id).into());
+        }
         Ok(notes.save(note).await?)
     }
 
     /// Clears local quoted text only after the project list was saved. If a
     /// previous removal committed the list but cleanup failed, a retry clears
     /// its remaining notes. An unknown ID with no notes stays a missing project.
-    pub async fn remove_with_diff_notes(
-        &self,
-        id: &ProjectId,
-        notes: &DiffNotes,
-    ) -> Result<(), ProjectsError> {
+    pub async fn remove(&self, id: &ProjectId, notes: &DiffNotes) -> Result<(), ProjectsError> {
         let mut current = self.list.lock().await;
         let mut next = current.clone();
-        match next.remove(id) {
+        let removed = match next.remove(id) {
             Ok(_) => {
                 self.save(&mut current, &next).await?;
-                notes.clear(id.as_str().to_owned()).await?;
-                Ok(())
+                true
             }
-            Err(error @ ProjectError::NoSuch(_)) => {
-                if notes.clear(id.as_str().to_owned()).await? == 0 {
-                    Err(error.into())
-                } else {
-                    Ok(())
-                }
-            }
-            Err(error) => Err(error.into()),
+            Err(ProjectError::NoSuch(_)) => false,
+            Err(error) => return Err(error.into()),
+        };
+        let (_writers, present) = self.store.hold_membership(id).await?;
+        if present {
+            return Err(StoreError::Conflict.into());
         }
+        if notes.clear(id.as_str().to_owned()).await? == 0 && !removed {
+            return Err(ProjectError::NoSuch(id.clone()).into());
+        }
+        Ok(())
     }
 
     /// Moves a project to `position` among its host's projects.
