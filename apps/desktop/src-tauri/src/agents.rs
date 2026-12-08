@@ -163,6 +163,7 @@ pub(crate) fn agent_capabilities(family: Option<HostFamilyView>) -> Vec<AgentCap
 
 /// The agent sessions of every host, and the subscriptions to their list.
 pub(crate) struct AgentsState {
+    launch_guard: Option<Arc<LaunchGuard>>,
     pub(crate) sessions: Arc<AgentSessions>,
     /// The screen model of agent panes: what a pane shows becomes status.
     screens: Arc<dyn ScreenModel>,
@@ -383,8 +384,10 @@ impl AgentsState {
         sessions: Arc<AgentSessions>,
         screens: Arc<dyn ScreenModel>,
         sources: Sources,
+        launch_guard: Option<Arc<LaunchGuard>>,
     ) -> Self {
         Self {
+            launch_guard,
             sessions,
             screens,
             streams: Mutex::default(),

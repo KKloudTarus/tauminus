@@ -996,9 +996,12 @@ fn manage_agents<R: tauri::Runtime>(
     if let Some(launch) = &launch {
         tauri::async_runtime::spawn(Arc::clone(launch).follow(agent_sessions.subscribe()));
     }
-    // Foreground launches must report the same helper or Claude Code refusal.
-    app.manage(launch);
-    app.manage(agents::AgentsState::new(agent_sessions, screens, sources));
+    app.manage(agents::AgentsState::new(
+        agent_sessions,
+        screens,
+        sources,
+        launch,
+    ));
 }
 
 /// What a launch on a guarded host asks of the guard broker. `None` for a build

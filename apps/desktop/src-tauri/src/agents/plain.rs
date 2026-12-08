@@ -8,7 +8,6 @@ use serde::Serialize;
 use specta::Type;
 use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
-use tauminus_app::guard_broker::LaunchGuard;
 use tauminus_app::ports::AgentRuntimeError;
 use tauminus_app::{LocalShells, PlainStaging, SessionManager};
 use tauminus_domain::agent_launch::AgentCli;
@@ -138,7 +137,6 @@ pub(crate) async fn agent_open_plain(
     preflight: State<'_, crate::preflight::PreflightState>,
     hosts: State<'_, crate::hosts::Hosts>,
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
-    launch_guard: State<'_, Option<Arc<LaunchGuard>>>,
     request: AgentStartView,
     size: GridSize,
     on_output: Channel<OutputChunk>,
@@ -156,7 +154,7 @@ pub(crate) async fn agent_open_plain(
             .map_err(|_| AgentError::Runtime(guarded_start()))?
     {
         if request.cli == AgentCli::ClaudeCode
-            && let Some(guard) = launch_guard.inner()
+            && let Some(guard) = &agents.launch_guard
         {
             guard
                 .admit(id, request.cli)

@@ -3579,6 +3579,7 @@ mod runtime {
                 journal_retry: JOURNAL_RETRY,
                 watched: watched.clone(),
             },
+            None,
         );
         let web = HostRef::Saved(HostId::parse("web").unwrap());
         let key = SessionKey::new(
@@ -3703,6 +3704,7 @@ mod runtime {
                 journal_retry: JOURNAL_RETRY,
                 watched: Watched::default(),
             },
+            None,
         );
         (state, helper)
     }
@@ -5030,6 +5032,7 @@ mod runtime {
                 journal_retry: JOURNAL_RETRY,
                 watched: Watched::default(),
             },
+            None,
         );
         (manager, state)
     }
