@@ -4894,6 +4894,23 @@ async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
     let key = world.agents.start(request(&web)).await.unwrap();
     let stream = SessionId::new(42);
     attach(&world.agents, &key, 42);
+    let working = Evidence::Osc7501(
+        Stamp {
+            seq: 1,
+            at: HostTime(50),
+        },
+        StatusState::Working,
+    );
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: working,
+                rule: None,
+            },
+        )
+        .unwrap();
     let prompt = Evidence::Screen(
         Stamp {
             seq: 1,
@@ -4920,11 +4937,15 @@ async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
         .unwrap();
     let idle = Evidence::Osc7501(
         Stamp {
-            seq: 1,
+            seq: 2,
             at: HostTime(200),
         },
         StatusState::Idle,
     );
+    let appeared = row(&world.agents, &key);
+    assert_eq!(appeared.state.activity(), Activity::NeedsInput);
+    assert_eq!(appeared.state.changed_at(), HostTime(100));
+    assert_eq!(appeared.state.confirmed_evidence(), Some(prompt));
     world
         .agents
         .pane(
@@ -4937,6 +4958,9 @@ async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
         .unwrap();
     let visible = row(&world.agents, &key);
     assert_eq!(visible.state.activity(), Activity::NeedsInput);
+    // OSC Idle also ends the underlying working turn, changing Last result.
+    assert_ne!(visible.state.result(), appeared.state.result());
+    assert_eq!(visible.state.changed_at(), HostTime(200));
     assert_eq!(visible.state.confirmed_evidence(), Some(prompt));
     assert_eq!(visible.confirmed_rule, Some(rule));
     world
@@ -4957,6 +4981,7 @@ async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
         .unwrap();
     let cleared = row(&world.agents, &key);
     assert_eq!(cleared.state.activity(), Activity::Idle);
+    assert_eq!(cleared.state.changed_at(), HostTime(300));
     assert_eq!(cleared.state.confirmed_evidence(), Some(idle));
     assert!(cleared.confirmed_rule.is_none());
 }

@@ -789,10 +789,15 @@ impl AgentState {
         // sees the state stale.
         let gap_ends = self.stale == Some(Stale::Gap(source));
         let before = (self.activity(), self.input_kind(), self.source());
+        let visible_before = (self.activity(), self.input_kind(), self.result());
         let revision = self.confirmation_revision;
         self.take(evidence);
         if self.confirmation_revision != revision {
             self.confirmed_evidence = Some(evidence);
+        }
+        if visible_before != (self.activity(), self.input_kind(), self.result()) {
+            self.changed_at = self.changed_at.max(stamp.at);
+            self.confirmed_at = self.confirmed_at.max(self.changed_at);
         }
         if before != (self.activity(), self.input_kind(), self.source()) {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
@@ -960,9 +965,8 @@ impl AgentState {
         }
     }
 
-    /// Records an accepted report. A change moves `changed_at`; every accepted
-    /// report moves `confirmed_at`. Times never go back, which keeps
-    /// `changed_at <= confirmed_at`.
+    /// Records the source's report. After precedence and any screen prompt
+    /// override have been applied, `apply` compares the visible status layers.
     ///
     /// A turn end that repeats the shown result is a confirmation and keeps
     /// the serial, unless the state is stale: then the reports of a new turn
@@ -972,10 +976,7 @@ impl AgentState {
         if ended_turn && (changed || self.stale.is_some()) {
             self.result_serial += 1;
         }
-        if changed {
-            self.view = view;
-            self.changed_at = self.changed_at.max(at);
-        }
+        self.view = view;
         self.confirmed_at = self.confirmed_at.max(at);
         self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
         self.source = Some(source);

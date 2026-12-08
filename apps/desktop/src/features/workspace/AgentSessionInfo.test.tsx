@@ -95,7 +95,7 @@ it("explains the agent in the open tab as reports arrive and the connection goes
     const prompt = {
       source: "screen" as const,
       text: "Allow edit?",
-      observedMs: at,
+      observedMs: at + 200,
       rule: "permission",
       version: 7,
     };
@@ -103,16 +103,42 @@ it("explains the agent in the open tab as reports arrive and the connection goes
       source: "osc7501",
       activity: "needsInput",
       inputKind: "permission",
-      confirmedMs: at + 100,
+      changedMs: at + 200,
+      confirmedMs: at + 250,
       explanation: { confirmed: prompt, cause: null, disagreement: null },
     });
     await vi.waitFor(() =>
       expect(section.element().textContent).toContain("ActivityNeeds input (permission)"),
     );
     expect(section.element().textContent).toContain("Matched rulepermission");
-    expect(section.element().textContent).toContain("Last confirmed" + new Date(at).toISOString());
+    expect(section.element().textContent).toContain("Changed" + new Date(at + 200).toISOString());
+    expect(section.element().textContent).toContain(
+      "Last confirmed" + new Date(at + 200).toISOString(),
+    );
     expect(section.element().querySelector("pre")?.textContent).toBe("Allow edit?");
-    await report("osc7501", "OSC 7501");
+    fakeAgents.report(key, {
+      source: "osc7501",
+      activity: "idle",
+      inputKind: null,
+      changedMs: at + 300,
+      confirmedMs: at + 300,
+      explanation: {
+        confirmed: {
+          source: "osc7501",
+          text: "Idle",
+          observedMs: at + 250,
+          rule: null,
+          version: null,
+        },
+        disagreement: null,
+        cause: null,
+      },
+    });
+    await vi.waitFor(() => expect(section.element().textContent).toContain("ActivityIdle"));
+    expect(section.element().textContent).toContain("Changed" + new Date(at + 300).toISOString());
+    expect(section.element().textContent).toContain(
+      "Last confirmed" + new Date(at + 250).toISOString(),
+    );
     expect(section.element().textContent).not.toContain("Allow edit?");
     await report("hook", "Agent hook");
     const confirmed = {
