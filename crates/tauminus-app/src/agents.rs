@@ -297,8 +297,10 @@ pub struct AgentRow {
     pub launch_cli: Option<AgentCli>,
     pub project: Option<ProjectId>,
     pub state: AgentState,
+    pub confirmed_rule: Option<crate::ports::RuleRef>,
+    pub outranked_rule: Option<crate::ports::RuleRef>,
     /// The current request's text and first observation, held only in memory.
-    pub question: Option<(HostTime, String)>,
+    pub question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
     /// The result is Completed or Failed and this device has not shown it.
@@ -329,7 +331,7 @@ struct AttentionObservation {
     activity: tauminus_domain::agent_status::Activity,
     serial: u64,
     input: Option<tauminus_domain::agent_status::InputKind>,
-    question: Option<(HostTime, String)>,
+    question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
 }
 
 impl From<&AgentRow> for AttentionObservation {
@@ -627,11 +629,14 @@ struct Record {
     project: Option<ProjectId>,
     folder: Option<String>,
     state: AgentState,
+    confirmed_rule: Option<(Evidence, crate::ports::RuleRef)>,
+    outranked_rule: Option<(Evidence, crate::ports::RuleRef)>,
     attached: Option<SessionId>,
     seen_serial: [u64; 2],
     // Bind display text to the exact observed prompt; gaps, detach and status
     // transitions invalidate it even when another question has the same kind.
-    question: Option<(u64, HostTime, String)>,
+    question: Option<(u64, HostTime, tauminus_domain::osc_status::AgentQuestion)>,
+    answered_revision: Option<u64>,
     report_after_cancel: bool,
     cancel_report: u32,
     /// The creation second the host's runtime reported for the session, `0`
@@ -656,7 +661,7 @@ impl Record {
     }
 
     /// Publish one fresh confirmation to the requester even when it repeats the
-    /// current status. Ordinary repeated reports stay off the list stream.
+    /// current status. Other repeated confirmations can wait for the next flush.
     fn accept_evidence(&mut self, state: AgentState) -> bool {
         let confirmed = self.report_after_cancel
             && state.confirmation_revision() != self.state.confirmation_revision();
@@ -664,10 +669,7 @@ impl Record {
             self.report_after_cancel = false;
             self.cancel_report = self.cancel_report.wrapping_add(1);
         }
-        // The list shows relative time. At most one repeated-status update per host second.
-        let changed = confirmed
-            || state.confirmed_at().0 / 1000 != self.state.confirmed_at().0 / 1000
-            || state.shows_differently(&self.state);
+        let changed = confirmed || state.shows_differently(&self.state);
         self.state = state;
         changed
     }
@@ -767,6 +769,8 @@ impl HeldHost {
 
 #[derive(Debug, Default)]
 struct Book {
+    /// Rows with a fresh confirmation but no visible activity change.
+    pending_confirmations: HashSet<SessionKey>,
     /// Journal items for launches that have no record yet, by host. See
     /// [`AgentSessions::journal`].
     held: HashMap<HostRef, HeldHost>,
@@ -957,6 +961,17 @@ impl Book {
         })
     }
 
+    /// Derive attention from the last published row while the book is locked.
+    fn publish_row(&mut self, key: &SessionKey, changes: &broadcast::Sender<AgentChange>) {
+        if let Some(record) = self.records.get(key) {
+            let row = self.row(key, record);
+            let current = AttentionObservation::from(&row);
+            let edge = current.edge(self.attention.get(key), &row);
+            self.attention.insert(key.clone(), current);
+            let _ = changes.send(AgentChange::Row(Box::new(row), edge));
+        }
+    }
+
     fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
         let permission = self.guard_permission_since(key, record);
         AgentRow {
@@ -967,6 +982,16 @@ impl Book {
             project: record.project.clone(),
             guard_held: permission.is_some(),
             state: record.state_with_guard(permission),
+            confirmed_rule: record
+                .confirmed_rule
+                .as_ref()
+                .filter(|(report, _)| Some(*report) == record.state.confirmed_evidence())
+                .map(|(_, rule)| rule.clone()),
+            outranked_rule: record
+                .outranked_rule
+                .as_ref()
+                .filter(|(report, _)| Some(*report) == record.state.outranked())
+                .map(|(_, rule)| rule.clone()),
             question: record
                 .question
                 .as_ref()
@@ -1087,12 +1112,40 @@ impl AgentSessions {
     /// Sends the row of `key` to subscribers, if it has a record. Called
     /// with the book locked, so changes go out in the order they happened.
     fn publish(&self, book: &mut Book, key: &SessionKey) {
-        if let Some(record) = book.records.get(key) {
-            let row = book.row(key, record);
-            let current = AttentionObservation::from(&row);
-            let edge = current.edge(book.attention.get(key), &row);
-            book.attention.insert(key.clone(), current);
-            let _ = self.changes.send(AgentChange::Row(Box::new(row), edge));
+        book.publish_row(key, &self.changes);
+    }
+
+    /// Publish changes immediately. Coalesce repeat confirmations across all rows
+    /// for up to one device second, then deliver the latest row even if input stops.
+    fn publish_evidence(&self, book: &mut Book, key: &SessionKey, state: AgentState) {
+        let Some(record) = book.records.get_mut(key) else {
+            return;
+        };
+        let fresh = state.confirmation_revision() != record.state.confirmation_revision();
+        if record.accept_evidence(state) {
+            self.publish(book, key);
+            return;
+        }
+        if !fresh || self.changes.receiver_count() == 0 {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.publish(book, key);
+            return;
+        };
+        let schedule = book.pending_confirmations.is_empty();
+        book.pending_confirmations.insert(key.clone());
+        if schedule {
+            let book = Arc::downgrade(&self.book);
+            let changes = self.changes.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(book) = book.upgrade() else { return };
+                let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
+                for key in std::mem::take(&mut book.pending_confirmations) {
+                    book.publish_row(&key, &changes);
+                }
+            });
         }
     }
 
@@ -1148,11 +1201,14 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
                 created_millis: started.created_millis,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: started.conversation,
             },
@@ -1187,11 +1243,14 @@ impl AgentSessions {
                             attached: None,
                             seen_serial: [0; 2],
                             question: None,
+                            answered_revision: None,
                             report_after_cancel: false,
                             cancel_report: 0,
                             witness: found.started.witness,
                             created_millis: 0,
                             order: String::new(),
+                            confirmed_rule: None,
+                            outranked_rule: None,
                             applied_restart: 0,
                             conversation: found.started.conversation,
                         },
@@ -1263,11 +1322,14 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
                 created_millis: started.created_millis,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: started.conversation.or(start.resume),
             },
@@ -1301,11 +1363,14 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: None,
             },
@@ -1347,11 +1412,14 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: None,
             },
@@ -1653,11 +1721,8 @@ impl AgentSessions {
                     book.hold(host, agent, Held::Evidence(evidence, restart));
                     return;
                 };
-                // A line that changes nothing (a repeated report, one the rules
-                // keep out, a lower source's) publishes nothing: a program that
-                // holds the launch key can write lines as fast as it likes, and
-                // each would otherwise reach every subscriber of the list.
-                let mut changed = false;
+                // Visible changes publish immediately. Repeat confirmations share
+                // a timer so high-volume input cannot flood list subscribers.
                 if let Some(record) = book.records.get_mut(&key) {
                     // A line decoded before a restart the row is past is from before
                     // that break (a late item of a reader that was replaced): the row
@@ -1671,10 +1736,7 @@ impl AgentSessions {
                     if lost {
                         state = state.mark_stale();
                     }
-                    changed = record.accept_evidence(state);
-                }
-                if changed {
-                    self.publish(&mut book, &key);
+                    self.publish_evidence(&mut book, &key, state);
                 }
             }
             JournalItem::Gap { agent, .. } => {
@@ -1782,9 +1844,7 @@ impl AgentSessions {
         if lost {
             state = state.mark_stale();
         }
-        if record.accept_evidence(state) {
-            self.publish(&mut book, &key);
-        }
+        self.publish_evidence(&mut book, &key, state);
     }
 
     /// Items the pending store could not keep since the start: dropped over
@@ -1942,13 +2002,9 @@ impl AgentSessions {
         if book.lost.contains(&key.host) {
             return Ok(Applied::Dropped);
         }
-        let mut changed = false;
-        if let Some(record) = book.records.get_mut(key) {
+        if let Some(record) = book.records.get(key) {
             let state = record.state.apply(Evidence::Process(stamp, report));
-            changed = record.accept_evidence(state);
-        }
-        if changed {
-            self.publish(&mut book, key);
+            self.publish_evidence(&mut book, key, state);
         }
         Ok(Applied::Taken)
     }
@@ -2164,9 +2220,23 @@ impl AgentSessions {
         }
         if let Some(record) = book.records.get_mut(&key) {
             let mut state = match signal {
-                PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
-                    record.state.apply(*evidence)
+                PaneSignal::Evidence { evidence, rule } => {
+                    let state = record.state.apply(*evidence);
+                    if state != record.state && matches!(evidence, Evidence::Screen(..)) {
+                        if state.confirmed_evidence() == Some(*evidence)
+                            || state.screen_prompt_evidence() == Some(*evidence)
+                        {
+                            record.confirmed_rule = rule.clone().map(|rule| (*evidence, rule));
+                        }
+                        if state.outranked() != record.state.outranked()
+                            && state.outranked() == Some(*evidence)
+                        {
+                            record.outranked_rule = rule.clone().map(|rule| (*evidence, rule));
+                        }
+                    }
+                    state
                 }
+                PaneSignal::Question { evidence, .. } => record.state.apply(*evidence),
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
             };
             if record
@@ -2179,22 +2249,22 @@ impl AgentSessions {
             if state.confirmation_revision() != record.state.confirmation_revision()
                 && state.source() == Some(Source::Osc7501)
             {
-                let text = match signal {
-                    PaneSignal::Question { text, .. }
+                let question = match signal {
+                    PaneSignal::Question { question, .. }
                         if state.activity()
                             == tauminus_domain::agent_status::Activity::NeedsInput =>
                     {
-                        Some(text)
+                        Some(question)
                     }
                     _ => None,
                 };
-                let previous = record.question.as_ref().map(|(_, _, text)| text);
-                if previous != text {
+                let previous = record.question.as_ref().map(|(_, _, question)| question);
+                if previous != question {
                     if state.prompt_revision() == record.state.prompt_revision() {
                         state = state.question_changed();
                     }
-                    record.question = text
-                        .map(|text| (state.prompt_revision(), state.confirmed_at(), text.clone()));
+                    record.question = question
+                        .map(|q| (state.prompt_revision(), state.confirmed_at(), q.clone()));
                 }
             }
             record.accept_evidence(state);
@@ -2316,11 +2386,14 @@ impl AgentSessions {
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation,
             },
@@ -2377,6 +2450,9 @@ impl AgentSessions {
         }
         let record = book.records.get_mut(&key).ok_or(AgentError::NotFound)?;
         let before = record.attached.replace(id);
+        if before != Some(id) {
+            record.question = None;
+        }
         if let Some(before) = before {
             book.prompt_tickets.remove(&before);
             book.by_stream.remove(&before);
@@ -2908,17 +2984,9 @@ impl AgentSessions {
                 .ok_or_else(|| unavailable("the agent's terminal is no longer attached"))?;
             (id, cancel_key(record.cli)?)
         };
-        let busy = || unavailable("the agent's terminal is busy or has changed");
-        let failed = |error: crate::session::SessionError| unavailable(&error.to_string());
-        let permit = self
-            .sessions
-            .try_reserve_input(id)
-            .map_err(failed)?
-            .ok_or_else(busy)?;
         let key = key.clone();
         let book = Arc::clone(&self.book);
         let admitted = Instant::now();
-        let (report, written) = tokio::sync::oneshot::channel();
         let check: crate::ports::BeginWrite = Box::new(move |write| {
             let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
             let Ok(record) = book.cancellable_record(&key) else {
@@ -2933,13 +3001,85 @@ impl AgentSessions {
             }
             false
         });
-        let report = Box::new(move |sent| {
-            let _ = report.send(sent);
-        });
         let byte = match interrupt {
             CancelKey::Escape => '\u{1b}',
             CancelKey::CtrlC => '\u{3}',
         };
+        self.write_agent_key(id, byte, check).await
+    }
+
+    /// Writes a source-supplied answer only while that exact question is current.
+    ///
+    /// # Errors
+    /// Returns an error if the receiver, question or selected key changed before dispatch.
+    pub async fn answer_question(
+        &self,
+        key: SessionKey,
+        id: SessionId,
+        revision: u64,
+        hotkey: char,
+    ) -> Result<(), AgentError> {
+        let book = Arc::clone(&self.book);
+        let admitted = Instant::now();
+        let check: crate::ports::BeginWrite = Box::new(move |write| {
+            let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
+            if book.current_stream_key(id).as_ref() != Some(&key) {
+                return false;
+            }
+            if book
+                .records
+                .get(&key)
+                .and_then(|record| book.guard_permission_since(&key, record))
+                .is_some()
+            {
+                return false;
+            }
+            let Some(record) = book.records.get_mut(&key) else {
+                return false;
+            };
+            let Some((observed, _, question)) = &record.question else {
+                return false;
+            };
+            if record.answered_revision == Some(revision)
+                || *observed != revision
+                || record.state.prompt_revision() != revision
+                || record.state.is_stale()
+                || record.state.input_kind()
+                    != Some(tauminus_domain::agent_status::InputKind::Question)
+                || record.state.source() != Some(Source::Osc7501)
+                || !question.keys.iter().any(|(choice, _)| *choice == hotkey)
+                || admitted.elapsed() > HANDOFF
+            {
+                return false;
+            }
+            if write() != std::task::Poll::Ready(true) {
+                return false;
+            }
+            // No second reader or delayed device may spend the same choice.
+            record.answered_revision = Some(revision);
+            true
+        });
+        self.write_agent_key(id, hotkey, check).await
+    }
+
+    async fn write_agent_key(
+        &self,
+        id: SessionId,
+        byte: char,
+        check: crate::ports::BeginWrite,
+    ) -> Result<(), AgentError> {
+        let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
+        let busy = || unavailable("the agent's terminal is busy or has changed");
+        let failed = |error: crate::session::SessionError| unavailable(&error.to_string());
+        let permit = self
+            .sessions
+            .try_reserve_input(id)
+            .map_err(failed)?
+            .ok_or_else(busy)?;
+        let (report, written) = tokio::sync::oneshot::channel();
+        let report = Box::new(move |sent| {
+            let _ = report.send(sent);
+        });
         if !self
             .sessions
             .admit_text(id, permit, byte.to_string(), true, (check, report), None)

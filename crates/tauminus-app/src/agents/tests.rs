@@ -2260,7 +2260,7 @@ fn refusal_with(world: &World, id: SessionId, offer: &InputConfirmation) -> Refu
         .refusal
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     let world = world();
     let web = host("web");
@@ -2473,7 +2473,15 @@ async fn a_question_changed_at_the_same_host_time_has_a_new_attention_edge() {
     attach(&world.agents, &key, 1);
     let mut list = world.agents.subscribe();
     assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
-    for (seq, text) in [(1, "First?"), (2, "Second?")] {
+    for (seq, text, keys) in [
+        (1, "First?", vec![]),
+        (2, "Second?", vec![]),
+        (3, "Second?", vec![('y', "Yes".into())]),
+    ] {
+        let question = tauminus_domain::osc_status::AgentQuestion {
+            text: text.into(),
+            keys,
+        };
         world
             .agents
             .pane(
@@ -2484,16 +2492,16 @@ async fn a_question_changed_at_the_same_host_time_has_a_new_attention_edge() {
                             seq,
                             at: HostTime(100),
                         },
-                        StatusState::Blocked(None),
+                        StatusState::Blocked(Some(InputKind::Question)),
                     ),
-                    text: text.into(),
+                    question: question.clone(),
                 },
             )
             .unwrap();
         let Some(ListEvent::Change(AgentChange::Row(row, edge))) = list.next().await else {
             panic!("expected question change");
         };
-        assert_eq!(row.question, Some((HostTime(100), text.to_owned())));
+        assert_eq!(row.question, Some((HostTime(100), question)));
         assert_eq!(edge, Some(Notice::NeedsInput));
     }
 }
@@ -3514,6 +3522,184 @@ mod streams {
             Some(TurnResult::Cancelled)
         );
         assert_eq!(row(&world.agents, &key).cancel_report, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_answer_rechecks_the_question_at_the_receiving_writer_and_spends_it_once() {
+        use tauminus_domain::osc_status::{AgentQuestion, StatusState};
+        let world = world();
+        let host = HostRef::Local;
+        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token.clone(), None)
+            .unwrap();
+        let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
+        world.agents.attach(slot, session).unwrap();
+        let ask = |seq, label: &str| {
+            world
+                .agents
+                .pane(
+                    session,
+                    &PaneSignal::Question {
+                        evidence: Evidence::Osc7501(
+                            Stamp {
+                                seq,
+                                at: HostTime(seq),
+                            },
+                            StatusState::Blocked(Some(InputKind::Question)),
+                        ),
+                        question: AgentQuestion {
+                            text: "Choose".into(),
+                            keys: vec![('y', label.to_owned())],
+                        },
+                    },
+                )
+                .unwrap();
+            row(&world.agents, &key).state.prompt_revision()
+        };
+        let first = ask(1, "First");
+        let initial = row(&world.agents, &key).state;
+        let stamp = Stamp {
+            seq: 2,
+            at: HostTime(2),
+        };
+        let permission = initial.apply(Evidence::Osc7501(
+            stamp,
+            StatusState::Blocked(Some(InputKind::Permission)),
+        ));
+        let hooked = initial.apply(Evidence::Hook(
+            Stamp {
+                seq: 1,
+                at: HostTime(2),
+            },
+            HookReport::NeedsInput(Some(InputKind::Question)),
+        ));
+        assert_eq!(permission.input_kind(), Some(InputKind::Permission));
+        assert_eq!(hooked.source(), Some(Source::Hook));
+        // Keep the cached offered key in place to exercise each independent writer check.
+        for (reason, state, revision, observed) in [
+            ("cached revision", initial, first, first + 1),
+            ("live revision", initial.question_changed(), first, first),
+            (
+                "stale",
+                initial.mark_stale(),
+                initial.mark_stale().prompt_revision(),
+                initial.mark_stale().prompt_revision(),
+            ),
+            (
+                "input kind",
+                permission,
+                permission.prompt_revision(),
+                permission.prompt_revision(),
+            ),
+            (
+                "source",
+                hooked,
+                hooked.prompt_revision(),
+                hooked.prompt_revision(),
+            ),
+        ] {
+            {
+                let mut book = world.agents.book();
+                let record = book.records.get_mut(&key).unwrap();
+                record.state = state;
+                record.question.as_mut().unwrap().0 = observed;
+            }
+            let (answer, bytes) = tokio::join!(
+                world
+                    .agents
+                    .answer_question(key.clone(), session, revision, 'y'),
+                async { receiver.recv().await.unwrap().at_writer() },
+            );
+            assert!(answer.is_err() && bytes.is_none(), "{reason}");
+        }
+        {
+            let mut book = world.agents.book();
+            let record = book.records.get_mut(&key).unwrap();
+            record.state = initial;
+            record.question.as_mut().unwrap().0 = first;
+        }
+        let (other, _other_stream, mut other_writer) = gate_stream_with_input(&world, true);
+        let (wrong_stream, bytes) = tokio::join!(
+            world.agents.answer_question(key.clone(), other, first, 'y'),
+            async { other_writer.recv().await.unwrap().at_writer() },
+        );
+        assert!(wrong_stream.is_err() && bytes.is_none());
+        assert!(receiver.try_recv().is_err());
+        let (late, bytes) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, first, 'y'),
+            async {
+                let pending = receiver.recv().await.unwrap();
+                tokio::time::advance(HANDOFF + Duration::from_millis(1)).await;
+                pending.at_writer()
+            },
+        );
+        assert!(late.is_err() && bytes.is_none());
+        {
+            let mut expect_refused = async |hotkey| {
+                let (answer, input) = tokio::join!(
+                    world
+                        .agents
+                        .answer_question(key.clone(), session, first, hotkey),
+                    async { receiver.recv().await.unwrap().at_writer() },
+                );
+                assert!(answer.is_err());
+                assert!(input.is_none());
+            };
+            expect_refused('z').await;
+            world
+                .agents
+                .set_guard_permissions([(host.clone(), token.clone())].into_iter().collect());
+            expect_refused('y').await;
+            world.agents.set_guard_permissions(HashSet::new());
+        }
+        let (old, next) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, first, 'y'),
+            async {
+                let pending = receiver.recv().await.unwrap();
+                let next = ask(2, "Second");
+                assert!(pending.at_writer().is_none());
+                next
+            }
+        );
+        assert!(old.is_err());
+        let (sent, data) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, next, 'y'),
+            async { receiver.recv().await.unwrap().at_writer().unwrap().0 }
+        );
+        sent.unwrap();
+        assert_eq!(data, crate::ports::TerminalInput::Text("y".into()));
+        let (duplicate, ()) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, next, 'y'),
+            async {
+                assert!(receiver.recv().await.unwrap().at_writer().is_none());
+            }
+        );
+        assert!(duplicate.is_err());
+        let mut hooked = hook(1, 3, HookReport::NeedsInput(Some(InputKind::Question)));
+        if let JournalItem::Evidence { agent, .. } = &mut hooked {
+            *agent = token;
+        }
+        world.agents.journal(&host, hooked);
+        let state = row(&world.agents, &key).state;
+        assert_eq!(state.source(), Some(Source::Hook));
+        let (answer, input) = tokio::join!(
+            world
+                .agents
+                .answer_question(key, session, state.prompt_revision(), 'y'),
+            async { receiver.recv().await.unwrap().at_writer() },
+        );
+        assert!(answer.is_err());
+        assert!(input.is_none());
     }
 
     #[tokio::test]
@@ -5408,7 +5594,7 @@ mod follower_identity {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_first_write_that_fails_or_takes_nothing_is_reported_as_failed() {
     for first in [Err(()), Ok(0_usize)] {
         let world = world();
@@ -5435,7 +5621,7 @@ async fn a_first_write_that_fails_or_takes_nothing_is_reported_as_failed() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports_sent() {
     for fails in [true, false] {
         let world = world();
@@ -5461,6 +5647,188 @@ async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports
 }
 
 #[tokio::test]
+async fn session_info_keeps_the_rule_on_the_report_that_matched() {
+    use crate::ports::RuleRef;
+    use tauminus_domain::agent_status::ScreenReport;
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 42).await;
+    world.agents.journal(&web, hook(1, 100, HookReport::Idle));
+    let signal = PaneSignal::Evidence {
+        evidence: Evidence::Screen(
+            Stamp {
+                seq: 5,
+                at: HostTime(10),
+            },
+            ScreenReport::Working,
+        ),
+        rule: Some(RuleRef {
+            agent: "demo".into(),
+            version: 7,
+            rule: "busy".into(),
+            evidence: "reading file".into(),
+            overridden: false,
+        }),
+    };
+    world.agents.pane(SessionId::new(42), &signal).unwrap();
+    let observed = row(&world.agents, &key);
+    assert_eq!(observed.state.source(), Some(Source::Hook));
+    let conflict = observed.state.disagreement().unwrap();
+    assert!(conflict.stamp().at < observed.state.confirmed_at());
+    assert!(observed.confirmed_rule.is_none());
+    assert_eq!(observed.outranked_rule.unwrap().rule, "busy");
+    world.agents.journal(&web, hook(1, 101, HookReport::Idle));
+    let confirmed = row(&world.agents, &key);
+    assert!(confirmed.outranked_rule.is_none());
+    assert!(confirmed.state.outranked().is_none());
+    assert!(confirmed.state.disagreement().is_none());
+}
+
+#[tokio::test]
+async fn session_info_receives_the_last_repeat_even_when_the_journal_stops() {
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 42).await;
+    let mut list = world.agents.subscribe();
+    assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
+    world
+        .agents
+        .journal(&web, hook(1, 100, HookReport::Working));
+    assert!(matches!(list.next().await, Some(ListEvent::Change(_))));
+    for seq in 101..=900 {
+        world
+            .agents
+            .journal(&web, hook(1, seq, HookReport::Working));
+    }
+    let event = tokio::time::timeout(Duration::from_secs(4), list.next())
+        .await
+        .unwrap();
+    let Some(ListEvent::Change(AgentChange::Row(row, edge))) = event else {
+        panic!("missing confirmation")
+    };
+    assert_eq!(row.key, key);
+    assert_eq!(row.state.changed_at(), HostTime(100));
+    assert_eq!(row.state.confirmed_at(), HostTime(900));
+    assert_eq!(edge, None);
+
+    world.agents.journal(
+        &web,
+        hook(
+            1,
+            901,
+            HookReport::TurnEnded(tauminus_domain::agent_status::Outcome::Failed),
+        ),
+    );
+    let Some(ListEvent::Change(AgentChange::Row(failed, edge))) = list.next().await else {
+        panic!("missing failed turn")
+    };
+    assert_eq!(failed.key, key);
+    assert_eq!(edge, Some(Notice::Failed));
+}
+
+#[tokio::test]
+async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
+    use crate::ports::RuleRef;
+    use tauminus_domain::agent_status::{InputKind, ScreenReport};
+    use tauminus_domain::osc_status::StatusState;
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let stream = SessionId::new(42);
+    attach(&world.agents, &key, 42);
+    let working = Evidence::Osc7501(
+        Stamp {
+            seq: 1,
+            at: HostTime(50),
+        },
+        StatusState::Working,
+    );
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: working,
+                rule: None,
+            },
+        )
+        .unwrap();
+    let prompt = Evidence::Screen(
+        Stamp {
+            seq: 1,
+            at: HostTime(100),
+        },
+        ScreenReport::NeedsInput(Some(InputKind::Permission)),
+    );
+    let rule = RuleRef {
+        agent: "demo".into(),
+        version: 7,
+        rule: "permission".into(),
+        evidence: "Allow edit?".into(),
+        overridden: false,
+    };
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: prompt,
+                rule: Some(rule.clone()),
+            },
+        )
+        .unwrap();
+    let idle = Evidence::Osc7501(
+        Stamp {
+            seq: 2,
+            at: HostTime(200),
+        },
+        StatusState::Idle,
+    );
+    let appeared = row(&world.agents, &key);
+    assert_eq!(appeared.state.activity(), Activity::NeedsInput);
+    assert_eq!(appeared.state.changed_at(), HostTime(100));
+    assert_eq!(appeared.state.confirmed_evidence(), Some(prompt));
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: idle,
+                rule: None,
+            },
+        )
+        .unwrap();
+    let visible = row(&world.agents, &key);
+    assert_eq!(visible.state.activity(), Activity::NeedsInput);
+    // OSC Idle also ends the underlying working turn, changing Last result.
+    assert_ne!(visible.state.result(), appeared.state.result());
+    assert_eq!(visible.state.changed_at(), HostTime(200));
+    assert_eq!(visible.state.confirmed_evidence(), Some(prompt));
+    assert_eq!(visible.confirmed_rule, Some(rule));
+    world
+        .agents
+        .pane(
+            stream,
+            &PaneSignal::Evidence {
+                evidence: Evidence::Screen(
+                    Stamp {
+                        seq: 2,
+                        at: HostTime(300),
+                    },
+                    ScreenReport::Idle,
+                ),
+                rule: None,
+            },
+        )
+        .unwrap();
+    let cleared = row(&world.agents, &key);
+    assert_eq!(cleared.state.activity(), Activity::Idle);
+    assert_eq!(cleared.state.changed_at(), HostTime(300));
+    assert_eq!(cleared.state.confirmed_evidence(), Some(idle));
+    assert!(cleared.confirmed_rule.is_none());
+}
+
+#[tokio::test]
 async fn current_question_text_and_time_follow_the_accepted_request() {
     use tauminus_domain::osc_status::StatusState;
     let world = world();
@@ -5468,7 +5836,11 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     let key = world.agents.start(request(&web)).await.unwrap();
     attach(&world.agents, &key, 1);
     let stream = SessionId::new(1);
-    let ask = |seq, text: &str| {
+    let prompt = |text: &str| tauminus_domain::osc_status::AgentQuestion {
+        text: text.into(),
+        keys: vec![],
+    };
+    let ask_with = |seq, question| {
         world
             .agents
             .pane(
@@ -5481,18 +5853,19 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
                         },
                         StatusState::Blocked(None),
                     ),
-                    text: text.into(),
+                    question,
                 },
             )
             .unwrap();
     };
+    let ask = |seq, text| ask_with(seq, prompt(text));
     ask(1, "First?");
     let first = row(&world.agents, &key).state.prompt_revision();
     ask(2, "First?");
     assert_eq!(row(&world.agents, &key).state.prompt_revision(), first);
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(101), "First?".into()))
+        Some((HostTime(101), prompt("First?")))
     );
     world
         .agents
@@ -5503,14 +5876,14 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     world.agents.set_guard_permissions(HashSet::new());
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(101), "First?".into()))
+        Some((HostTime(101), prompt("First?")))
     );
     ask(3, "Second?");
     assert_ne!(row(&world.agents, &key).state.prompt_revision(), first);
     ask(1, "Old?");
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(103), "Second?".into()))
+        Some((HostTime(103), prompt("Second?")))
     );
     world.agents.pane(stream, &PaneSignal::Gap).unwrap();
     assert_eq!(row(&world.agents, &key).question, None);
@@ -5519,9 +5892,40 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     ask(4, "Second?");
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(104), "Second?".into()))
+        Some((HostTime(104), prompt("Second?")))
     );
+    let revision = row(&world.agents, &key).state.prompt_revision();
+    ask_with(
+        5,
+        tauminus_domain::osc_status::AgentQuestion {
+            text: "Second?".into(),
+            keys: vec![('a', "Accept".into())],
+        },
+    );
+    let updated = row(&world.agents, &key);
+    assert_ne!(updated.state.prompt_revision(), revision);
+    assert_eq!(
+        updated.question.unwrap().1.keys,
+        vec![('a', "Accept".into())]
+    );
+    attach(&world.agents, &key, 2);
+    assert!(row(&world.agents, &key).question.is_none());
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
-    ask(5, "Outranked?");
+    world
+        .agents
+        .pane(
+            SessionId::new(2),
+            &PaneSignal::Question {
+                evidence: Evidence::Osc7501(
+                    Stamp {
+                        seq: 6,
+                        at: HostTime(106),
+                    },
+                    StatusState::Blocked(None),
+                ),
+                question: prompt("Outranked?"),
+            },
+        )
+        .unwrap();
     assert_eq!(row(&world.agents, &key).question, None);
 }

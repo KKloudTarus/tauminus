@@ -1428,7 +1428,10 @@ pub enum PaneSignal {
     },
     /// A blocked OSC 7501 report accompanied by the user's question. Its
     /// evidence is applied with the same precedence as a report without text.
-    Question { evidence: Evidence, text: String },
+    Question {
+        evidence: Evidence,
+        question: tauminus_domain::osc_status::AgentQuestion,
+    },
     /// Output was dropped before the model read it. Screen evidence stops
     /// until the program redraws its whole screen; the state should be
     /// marked with a gap in the screen source.
@@ -1441,6 +1444,8 @@ pub struct RuleRef {
     pub agent: String,
     pub version: u32,
     pub rule: String,
+    /// Only the matched text, with controls removed and at most 512 characters.
+    pub evidence: String,
     /// The set is the host's override, not the built-in or updated one.
     pub overridden: bool,
 }
