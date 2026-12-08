@@ -29,7 +29,8 @@ test("M7 saves README on dev-box, stages its edited line, and commits it", async
   }, seed);
   await page.goto("/");
   const ui = frame(page);
-  await ui.ready();
+  // Cold Vite startup can still be loading the shell fixtures after navigation.
+  await expect(ui.focusedScreen).toContainText("$", { timeout: 30_000 });
   const host = ui.host("dev-box");
   if ((await host.getAttribute("aria-expanded")) === "false") await host.press("ArrowRight");
   await ui.project("demo").click();
