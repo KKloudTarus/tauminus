@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { Pill } from "@/design/Pill.tsx";
 import { IconButton } from "@/design/Button.tsx";
@@ -122,6 +122,7 @@ function PhoneHostCard({
   moveDown: boolean;
 }) {
   const { shell } = actions;
+  const descriptionId = useId();
   const open = useSyncExternalStore(shell.tree.subscribe, shell.tree.getSnapshot);
   const expanded = open.isOpen(hostKey(host.id));
   const projects = projectsOf(index, host.id);
@@ -164,6 +165,11 @@ function PhoneHostCard({
           type="button"
           className="tm-phone-host-toggle"
           aria-label={`${expanded ? "Hide" : "Show"} projects on ${host.label}`}
+          aria-describedby={
+            host.guarded
+              ? `${descriptionId}-prod ${descriptionId}-address`
+              : `${descriptionId}-address`
+          }
           aria-expanded={expanded}
           onPointerDown={(event) => {
             if (event.button !== 0 || !event.isPrimary || !canEdit) return;
@@ -204,9 +210,13 @@ function PhoneHostCard({
           <span className="tm-phone-host-title">
             <strong>
               {host.label}
-              {host.guarded && <Pill tone="prod">prod</Pill>}
+              {host.guarded && (
+                <Pill tone="prod">
+                  <span id={`${descriptionId}-prod`}>prod</span>
+                </Pill>
+              )}
             </strong>
-            <small>{address}</small>
+            <small id={`${descriptionId}-address`}>{address}</small>
           </span>
           <ChevronRight size={16} className={expanded ? "rotate-90" : ""} />
         </button>

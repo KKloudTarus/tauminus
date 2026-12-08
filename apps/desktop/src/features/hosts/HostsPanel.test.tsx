@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
+import { EditorStore } from "@/features/editor/editor-store.ts";
 import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
@@ -351,7 +352,7 @@ describe("HostsPanel", () => {
 
   it("shows touch-sized host, project and tab rows, connection actions and the full-screen Add host form", async () => {
     const links = new DrivenLinks();
-    const { app, web, api } = await setup({ alpha: true, links });
+    const { app, web, api } = await setup({ alpha: true, links, prod: true });
     const done = vi.fn<() => void>();
     await render(
       <PhoneFrame
@@ -372,6 +373,10 @@ describe("HostsPanel", () => {
       </PhoneFrame>,
     );
     const webToggle = page.getByRole("button", { name: "Hide projects on web" });
+    await expect.element(webToggle).toHaveAccessibleDescription(/prod .*web\.test$/u);
+    await expect
+      .element(page.getByRole("button", { name: "Hide projects on alpha" }))
+      .toHaveAccessibleDescription(/alpha\.test$/u);
     expect(webToggle.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(60);
     const pick = page.getByRole("button", { name: "api", exact: true });
     expect(pick.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(48);
@@ -436,6 +441,11 @@ describe("HostsPanel", () => {
 
   it("opens the selected project's Files and Changes and gives its ID to each data source", async () => {
     const { app, api } = await setup();
+    const initialTab = app.workspace.activeTab?.id;
+    expect(initialTab).toBeDefined();
+    const initialProject = app.getState().pickedProject;
+    const editor = new EditorStore();
+    const done = vi.fn<() => void>();
     const files = new FakeProjectFilesClient();
     await files.create(api.id, "phone-only.txt", "file");
     const client: InspectorClient = {
@@ -464,6 +474,8 @@ describe("HostsPanel", () => {
         phone
         shell={app}
         inspector={new InspectorStore(client, git)}
+        editor={editor}
+        onDone={done}
         onConnect={() => {}}
       />,
     );
@@ -483,6 +495,20 @@ describe("HostsPanel", () => {
     const changes = await open("Changes");
     await expect.element(changes.getByRole("tabpanel", { name: "Changes" })).toBeVisible();
     await expect.poll(() => status.mock.calls.some(([id]) => id === api.id)).toBe(true);
+    await changes.getByRole("button", { name: "Back to Hosts" }).click();
+    expect(app.workspace.activeTab?.id).toBe(initialTab);
+    expect(app.getState().pickedProject).toBe(initialProject);
+    expect(done).not.toHaveBeenCalled();
+
+    const reopened = await open("Files");
+    const file = reopened.getByRole("treeitem").filter({ hasText: "phone-only.txt" });
+    await expect.element(file).toBeVisible();
+    (file.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => editor.getSnapshot().docs.get(api.id)?.path).toBe("phone-only.txt");
+    expect(app.getState().pickedProject).toBe(api.id);
+    expect(done).toHaveBeenCalledOnce();
+    await expect.element(reopened).not.toBeInTheDocument();
   });
 
   it("updates the phone summary when a saved host's connection changes", async () => {

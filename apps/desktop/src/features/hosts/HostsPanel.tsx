@@ -947,7 +947,7 @@ export function HostsPanel({
           {state.status === "failed" && (
             <p role="alert">Saved hosts are unavailable: {state.error}</p>
           )}
-          {state.status === "loading" && <p>Loading hosts...</p>}
+          {state.status === "loading" && <p>Loading hosts…</p>}
           {projects.status === "failed" && (
             <p role="alert">
               Projects are unavailable: {projects.error}{" "}
@@ -971,7 +971,6 @@ export function HostsPanel({
             onAttention={(host, status) => setFixing({ host, status })}
             onReconnect={(host) => void reconnectHost(host)}
             openProjectScreen={(project, screen) => {
-              shell.selectProject(project);
               setPhoneView({ id: project.id, host: project.host, screen });
             }}
           />
@@ -996,6 +995,7 @@ export function HostsPanel({
               {...(editor && { editor })}
               screenTab={phoneView.screen === "Files" ? "files" : "changes"}
               onOpenFile={() => {
+                shell.selectProject(phoneProject);
                 setPhoneView(undefined);
                 onDone();
               }}
