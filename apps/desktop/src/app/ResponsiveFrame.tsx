@@ -4,6 +4,7 @@
 import { createPortal } from "react-dom";
 import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
 
+import { Sheet } from "@/design/Sheet.tsx";
 import { Button } from "@/design/Button.tsx";
 import type { GitClient } from "@/ipc/git.ts";
 import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
@@ -172,6 +173,11 @@ function PhoneWorkspace({
         {frame.banner}
         {body}
       </PhoneFrame>
+      {frame.inspectorOverlay !== undefined && (
+        <Sheet side="right" label="Inspector" onClose={() => frame.onCloseInspectorOverlay?.()}>
+          <div className="flex h-full min-h-0 flex-col pt-10">{frame.inspectorOverlay}</div>
+        </Sheet>
+      )}
     </FrameContext>
   );
 }
