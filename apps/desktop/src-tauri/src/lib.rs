@@ -5,6 +5,8 @@
 //! exposes the use cases to the webview as IPC commands.
 
 mod agents;
+#[cfg(feature = "bench-terminal-trace")]
+mod bench_echo;
 mod clipboard;
 mod cloud;
 mod commands;
@@ -26,6 +28,7 @@ mod import;
 mod inspector;
 mod inventory;
 mod ipc;
+mod ipc_bounds;
 mod layout;
 mod lifecycle;
 mod links;
@@ -374,6 +377,24 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         lifecycle::app_quit_request::<tauri::Wry>,
         lifecycle::app_quit_confirm::<tauri::Wry>,
     ])
+}
+
+/// Wraps a Tauri/Specta invoke handler with universal pre-dispatch payload
+/// bounds so every IPC call is checked before command argument deserialization.
+pub(crate) fn bounded_invoke_handler<R: tauri::Runtime>(
+    inner: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if let Err(error) =
+            ipc_bounds::check_invoke_body(invoke.message.command(), invoke.message.payload())
+        {
+            invoke.resolver.reject(error);
+            return true;
+        }
+        #[cfg(feature = "bench-terminal-trace")]
+        bench_echo::calibrate(&invoke.message);
+        inner(invoke)
+    }
 }
 
 /// Where the app keeps its files and finds the user's.
@@ -1117,7 +1138,7 @@ fn launch_guard<R: tauri::Runtime>(
     Some(tauminus_app::guard_broker::LaunchGuard::new(
         broker,
         links,
-        guard::HOOK_IN_PLAN,
+        guard::hook_in_plan,
     ))
 }
 
@@ -1437,6 +1458,8 @@ pub fn run() -> anyhow::Result<()> {
 
     let builder = specta_builder();
     let app = tauri::Builder::default();
+    #[cfg(feature = "bench-terminal-trace")]
+    let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]
     let app = agents::session_load::configure(app);
     app
@@ -1446,7 +1469,7 @@ pub fn run() -> anyhow::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(update::Updates::default())
-        .invoke_handler(builder.invoke_handler())
+        .invoke_handler(bounded_invoke_handler(builder.invoke_handler()))
         .setup(|app| {
             let paths = Paths {
                 config_dir: app.path().app_config_dir()?,
@@ -1578,8 +1601,8 @@ mod tests {
         // REUSE-IgnoreEnd
     }
 
-    /// The command list in `command_names.rs`, the commands registered with
-    /// specta, and the main window's capability must name the same commands.
+    /// Specta must register the app manifest's commands. The shipped desktop
+    /// bundle test verifies which of them the main webview needs.
     #[test]
     fn command_lists_agree() {
         let expected: BTreeSet<String> = COMMANDS.iter().map(ToString::to_string).collect();
@@ -1609,21 +1632,15 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&capability).expect("capability JSON");
         let permissions = parsed["permissions"].as_array().expect("a permission list");
         for permission in permissions {
-            let name = permission.as_str().expect("permissions by name");
+            let permission = permission.as_str().expect("permissions by name");
+            let name = permission
+                .strip_prefix("allow-")
+                .expect("main permissions must name app commands")
+                .replace('-', "_");
             assert!(
-                name.starts_with("allow-"),
-                "capabilities/main.json grants {name}, which is no app command"
+                registered.contains(&name),
+                "capabilities/main.json grants unregistered command {name}"
             );
         }
-        let granted: BTreeSet<String> = capability
-            .split("\"allow-")
-            .skip(1)
-            .filter_map(|rest| rest.split('"').next())
-            .map(|name| name.replace('-', "_"))
-            .collect();
-        assert_eq!(
-            granted, expected,
-            "capabilities/main.json vs command_names.rs"
-        );
     }
 }

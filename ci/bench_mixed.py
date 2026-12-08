@@ -48,18 +48,24 @@ def check(report):
     # Rounding each gap separately can hide a sustained deficit (e.g. 50 Hz).
     # Keep both witnesses: fast frames can also compensate for a long stall
     # in the elapsed count even though the user observed the stall.
-    slots = max(1, math.floor((end - start) * 60 / 1000 + 0.5))
+    slots = max(1, math.floor((end - start) * 60 / 1000))
     missing = max(0, slots - shown)
+    empty = coverage["emptyRefreshSlots"]
     stalled = lost / slots
-    effective = max(missing / slots, stalled, frames or 0)
+    effective = max(empty / slots, missing / slots, stalled, frames or 0)
     report["frameBudget"] = {"expectedAt60Hz": slots, "observed": shown,
                              "elapsedMissing": missing, "gapDroppedShare": frames,
+                             "emptyRefreshSlots": empty, "emptySlotShare": empty / slots,
                              "stalledShareAt60Hz": stalled,
                              "droppedShare": effective}
     if missing / slots >= .05:
         failures.append(f"missing {missing}/{slots} elapsed 60 Hz frames, budget <5%")
     if stalled >= .05:
         failures.append(f"stalls lost {lost}/{slots} fixed 60 Hz frames, budget <5%")
+    if not isinstance(empty, int) or not missing <= empty <= slots:
+        failures.append("inconsistent empty 60 Hz refresh intervals")
+    elif empty / slots >= .05:
+        failures.append(f"no callback in {empty}/{slots} complete 60 Hz intervals, budget <5%")
     # Each refresh gap rounds to the nearest 60 Hz period in FrameCounter.
     # The final partial gap has no delivered frame and counts full missed deadlines.
     tail = coverage["frameTailMs"]

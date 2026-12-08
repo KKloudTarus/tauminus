@@ -132,7 +132,14 @@ export async function mixedLoad<T>(
     }
     if (!working()) throw new Error("The fixture agent did not report Working through its PTY");
     sftp = (await files.open(host.id, async () => ({ kind: "cancel" }))).id;
-    transfer = await files.download(sftp, `${home}/source/payload.bin`, `${home}/received`, false);
+    transfer = await files.copyFile({
+      from: sftp,
+      path: `${home}/source/payload.bin`,
+      to: null,
+      into: `${home}/received`,
+      name: "payload.bin",
+      replace: null,
+    });
     const status = async () =>
       (await files.transfers()).find((r) => r.id === transfer && r.session === sftp);
     const startBy = now() + 15_000;

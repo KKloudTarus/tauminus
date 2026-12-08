@@ -28,7 +28,7 @@ crates/
   tauminus-mosh/           adapter: the upstream mosh-client on a PTY
   tauminus-presence/       adapter: Touch ID, Windows Hello, polkit before the keychain unlocks
   tauminus-pty/            adapter: local shells over portable-pty
-  tauminus-runtime/        adapter: tmux and Herdr session discovery and operations
+  tauminus-runtime/        adapter: the tmux inventory scan and its listing parser
   tauminus-secrets/        adapter: secrets from 1Password, Bitwarden and HashiCorp Vault CLIs
   tauminus-serial/         adapter: serial ports over serialport
   tauminus-ssh/            adapter: SSH over russh, known_hosts, auth, proxies, SFTP, forwards, ssh_config import
@@ -141,7 +141,8 @@ direction only: `ssh` to `pty`, `ssh` to `mosh`, `mosh` to `pty`, `sync` to
 `store`. SSH downloads use the PTY adapter for native local publication. The
 `ssh` to `mosh` edge is allowed and unused today. Any other edge between adapters needs the ADR 0003 list changed first.
 
-`tauminus-desktop` composes the adapters and registers the Tauri commands.
+`tauminus-desktop` composes the adapters and registers the Tauri commands. It is the only workspace crate that depends on
+Tauri or Specta.
 The host runs `tauminus-guard` as a separate executable. Its broker handles
 approval requests from agent hooks. [ADR 0045](adr/0045-guard-helper.md)
 
@@ -628,6 +629,21 @@ for 0.92 percentage points of the 1.05-point increase in combined idle CPU.
 Two earlier full-load runs reproduced both misses at 202.16–204.30 MiB
 backend RSS and 2.05–2.17% combined CPU. Both met the latency budget
 (20.65 and 22.74 ms p95).
+
+The sampler also groups WebKit CPU ticks by Linux process name in
+`webview_cpu_pct_by_comm`. In a repeat on the same host with the release
+from `00f6b7a2`, web content used 0.68% of one core with one tab and 2.03%
+with the full fixture. The WebKit network process accumulated zero ticks in
+both 60-second windows. The loaded backend used 0.72%, bringing the total
+to 2.75%. Backend peak RSS was 200.95 MiB and status p95 was 24.28 ms.
+Linux truncates process names, and entries with the same name are summed.
+
+In two paired Linux release trials, the forwarding status watcher waited for
+the first rule in an empty table. Full-load CPU was 2.33% and 1.98% with the
+wait, against 2.42% and 2.25% with one-second polling. The second pair ran
+in reverse order. All four retained 64 streams, rejected the 65th, and
+delivered the status event in 12.91–22.63 ms p95. The two CPU comparisons
+favored the wait, but all four runs exceeded both resource budgets.
 
 A standalone GTK3 process on the same Xvfb host used 124.43 MiB RSS with
 one WebKitGTK webview displaying a single paragraph. The sample came from

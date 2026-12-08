@@ -9,15 +9,18 @@ The opt-in Linux `Mixed-load bench` workflow builds the release desktop with
 `VITE_TAUMINUS_BENCH=1 pnpm exec vite build --mode bench-mixed`. Three panes run
 `xtask flood yes 60` while the fourth measures input-to-paint latency. One local
 fixture process reports Working through its agent PTY once a second. The Files
-queue downloads 32 MiB through a read-only loopback SFTP server paced at 256 KiB/s.
+queue copies a selected remote file into an empty local folder using the Files
+page's copy command. The read-only loopback SFTP server paces the 32 MiB download at 256 KiB/s.
 The measured desktop has only the loopback network interface.
 
 The runner samples the backend and its WebKit descendants about once per second.
 The RSS budget applies to the sum of WebKit RSS. Every in-flood sample must be
 within 50,000,000 bytes of the four-pane idle median taken before starting the
 agent and download. The process identities must match throughout both windows.
-Dropped frames must stay below 5% using both the per-gap drops and the deficit
-against 60 Hz across the full elapsed window. Input p99 must stay below 50 ms. At least 100 probes
+Dropped frames must stay below 5% using per-gap drops, lost frames relative to
+60 Hz, and the fraction of complete 60 Hz intervals with no callback. The
+window ends when the last of the three panes parses its flood completion marker.
+An input already in flight contributes its observed latency. Input p99 must stay below 50 ms. At least 100 probes
 must span the timed flood, with gaps no longer than three seconds. Adjacent readings
 must show fresh parsed writes and render events in every visible flooding pane and simultaneous progress on
 the agent PTY and download with no interior gaps. The continuous interval must
@@ -563,6 +566,24 @@ write moved it there. A missing stage is null. `finishedAt` is the matching
 row render when `rendered` is true, or the timeout callback otherwise. Both
 outcomes count toward p99.
 The completion timestamp is when the benchmark observes the flood marker.
+
+In a native terminal benchmark, `echoMessageIndex` identifies the ordered output
+message that wrote the matching cell. A split write retains its parent message
+index. Missing metadata and ambiguous echoes leave it null. Match that index
+and the quiet channel in `clockStart` and `clockEnd` to `bench echo dispatch` in
+`app.log`. Tauri records the sample before dispatching the original raw payload.
+
+The native clock counts milliseconds from a Rust `Instant`. Each calibration
+in the timing note brackets its matching native sample by webview times
+`before` and `after`. For a calibration at native time C and a dispatch at D,
+the dispatch falls between `before + D - C` and `after + D - C` in webview
+time, subject to clock drift and the resolution of the webview timer. Compare
+both calibrations around the scenario. A round trip reported as zero still has
+uncertainty of a timer tick.
+Subtract these bounds from `echoOutputAt` to bound dispatch-to-receipt latency.
+A missing or nonunique channel/index match, a channel change, or incompatible
+clock bounds leaves the split unknown. The input-to-render budget uses the
+original webview clock throughout.
 
 Probes alternate two ASCII letters and erase each with a backspace. A
 delayed echo of one letter cannot satisfy a probe for the other. If both

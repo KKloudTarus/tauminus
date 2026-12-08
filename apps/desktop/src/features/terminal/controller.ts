@@ -319,10 +319,15 @@ export class TerminalController {
   readonly terminal: Terminal;
   /** Set only on the quiet pane while the terminal benchmark measures a probe. */
   benchmarkOutput:
-    | { received: (data: Uint8Array) => void; parsed: (chunk: Uint8Array) => void }
+    | {
+        received: (data: Uint8Array, messageIndex?: number) => void;
+        parsed: (chunk: Uint8Array) => void;
+      }
     | undefined;
   #phoneInput: { paste: boolean; accepted: (() => void) | undefined } | undefined;
-  #answeredQuestion: { session: number; agent: string; revision: string } | undefined;
+  #answeredQuestion:
+    | { session: number; agent: string; revision: string; status: "pending" | "accepted" }
+    | undefined;
 
   /** Phone controls name a single recipient, including when broadcast is active. */
   inputToPane(data: string, paste = false, accepted?: () => void): void {
@@ -335,14 +340,14 @@ export class TerminalController {
       this.#phoneInput = undefined;
     }
   }
-  hasAnsweredQuestion(key: AgentKeyView, revision: string): boolean {
+  questionAnswerStatus(key: AgentKeyView, revision: string): "pending" | "accepted" | undefined {
     const answered = this.#answeredQuestion;
-    return (
-      !!answered &&
+    return answered &&
       answered.session === this.sessionId &&
       answered.revision === revision &&
       answered.agent === agentKeyId(key)
-    );
+      ? answered.status
+      : undefined;
   }
 
   /** Remember pending and accepted answers across phone navigation. A refusal permits retry. */
@@ -352,10 +357,15 @@ export class TerminalController {
       !session?.answerQuestion ||
       this.#status.kind !== "running" ||
       this.inputLocked ||
-      this.hasAnsweredQuestion(key, revision)
+      this.questionAnswerStatus(key, revision)
     )
       return Promise.resolve(false);
-    const question = { session: session.id, agent: agentKeyId(key), revision };
+    const question = {
+      session: session.id,
+      agent: agentKeyId(key),
+      revision,
+      status: "pending" as const,
+    };
     this.#answeredQuestion = question;
     this.#notify();
     return new Promise((resolve) =>
@@ -368,8 +378,8 @@ export class TerminalController {
           return true;
         },
         finish: (sent) => {
-          if (!sent && this.#answeredQuestion === question) {
-            this.#answeredQuestion = undefined;
+          if (this.#answeredQuestion === question) {
+            this.#answeredQuestion = sent ? { ...question, status: "accepted" } : undefined;
             this.#notify();
           }
           resolve(sent);
@@ -2546,6 +2556,11 @@ export class TerminalController {
     return this.#link;
   }
 
+  /** The current session's native output channel in a benchmark build. */
+  get benchmarkChannel(): number | undefined {
+    return this.#session?.benchmarkChannel;
+  }
+
   /** The backend's id for the session running now, if one is. */
   get sessionId(): number | undefined {
     return this.#session?.id;
@@ -3286,10 +3301,10 @@ export class TerminalController {
         signal: abort.signal,
         onPrompt: (prompt, withdrawn) =>
           current() ? this.#ask(prompt, withdrawn) : Promise.resolve(CANCEL),
-        onOutput: (data) => {
+        onOutput: (data, messageIndex) => {
           if (current()) {
             if (import.meta.env.VITE_TAUMINUS_BENCH === "1" && data.byteLength)
-              this.benchmarkOutput?.received(data);
+              this.benchmarkOutput?.received(data, messageIndex);
             this.#write(data);
           }
         },

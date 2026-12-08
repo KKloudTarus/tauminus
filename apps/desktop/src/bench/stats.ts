@@ -13,9 +13,20 @@ export class FrameCounter {
   frames = 0;
   dropped = 0;
   maxGapMs = 0;
+  emptyRefreshSlots = 0;
+  #origin: number | undefined;
+  #lastSlot = 0;
   #last: number | undefined;
 
   tick(at: number): void {
+    this.#origin ??= at;
+    // Each interval (start + (i-1)/60, start + i/60] can show one refresh.
+    // Extra callbacks in the same slot cannot fill an earlier empty interval.
+    const slot = Math.ceil(((at - this.#origin) * 60) / 1000);
+    if (slot > this.#lastSlot) {
+      this.emptyRefreshSlots += slot - this.#lastSlot - 1;
+      this.#lastSlot = slot;
+    }
     if (this.#last !== undefined) {
       const gap = at - this.#last;
       this.frames += 1;
@@ -27,8 +38,10 @@ export class FrameCounter {
 
   /** Count refresh deadlines missed before work stopped, without inventing a paint. */
   finish(at: number): void {
-    if (this.#last === undefined) return;
+    if (this.#last === undefined || this.#origin === undefined) return;
     const gap = at - this.#last;
+    const fullSlots = Math.floor(((at - this.#origin) * 60) / 1000);
+    this.emptyRefreshSlots += Math.max(0, fullSlots - this.#lastSlot);
     this.dropped += Math.floor((gap * 60) / 1000);
     this.maxGapMs = Math.max(this.maxGapMs, gap);
   }

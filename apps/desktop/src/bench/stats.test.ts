@@ -6,6 +6,16 @@ import { describe, expect, it } from "vitest";
 import { FRAME_MS, FrameCounter, summarize, summarizeProbes, toHex } from "./stats.ts";
 
 describe("FrameCounter", () => {
+  it("retains empty refresh slots when 50 Hz is followed by 65 Hz", () => {
+    const counter = new FrameCounter();
+    counter.tick(0);
+    for (let i = 1; i <= 1000; i++) counter.tick(i * 20);
+    for (let i = 1; i <= 2600; i++) counter.tick(20_000 + (i * 40_000) / 2600);
+    counter.finish(60_000);
+    expect(counter.frames).toBe(3600);
+    expect(counter.dropped).toBe(0);
+    expect(counter.emptyRefreshSlots).toBe(200);
+  });
   it("counts the frames a long gap stands for as dropped", () => {
     const counter = new FrameCounter();
     counter.tick(0);

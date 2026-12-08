@@ -30,7 +30,7 @@ class MixedBudgetTest(unittest.TestCase):
             "baseline": [0, 6000],
             "scenario": {"startedAt": 8000, "endedAt": 68000, "completed": True,
                          "frames": 3421, "droppedShare": 179 / 3600, "maxGapMs": 50,
-                         "coverage": {"droppedFrames": 179, "frameTailMs": 0,
+                         "coverage": {"droppedFrames": 179, "frameTailMs": 0, "emptyRefreshSlots": 179,
                                       "firstInputAt": 8050, "lastInputAt": 67900,
                                       "maxInputGapMs": 310, "observedInputs": 210},
                          "latencyMs": {"n": 210, "p99": 49.99}},
@@ -42,6 +42,18 @@ class MixedBudgetTest(unittest.TestCase):
 
     def test_observed_load_within_all_budgets(self):
         self.assertEqual(check(self.report), [])
+
+    def test_faster_callbacks_cannot_replace_earlier_empty_slots(self):
+        s = self.report["scenario"]
+        s.update(frames=3600, droppedShare=0, maxGapMs=20)
+        s["coverage"].update(droppedFrames=0, emptyRefreshSlots=200)
+        self.assertIn("no callback in 200/3600 complete 60 Hz intervals, budget <5%", check(self.report))
+
+    def test_nine_ms_does_not_add_a_complete_refresh_deadline(self):
+        s = self.report["scenario"]
+        s.update(endedAt=68009, frames=3600, droppedShare=180 / 3780)
+        s["coverage"].update(droppedFrames=180, emptyRefreshSlots=180)
+        self.assertIn("stalls lost 180/3600 fixed 60 Hz frames, budget <5%", check(self.report))
 
     def test_faults_are_independent(self):
         changes = {

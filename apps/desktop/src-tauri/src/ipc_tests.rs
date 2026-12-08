@@ -16,6 +16,8 @@ use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 use crate::{Paths, install, specta_builder};
 
 mod identity_delete;
+mod oversized_inputs;
+mod path_confinement;
 mod status_subscriptions;
 mod transfer_recovery;
 
@@ -50,7 +52,9 @@ pub(crate) fn app_with_builder(
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     seed(&dir.join("config"));
     let app = builder
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(crate::bounded_invoke_handler(
+            specta_builder().invoke_handler(),
+        ))
         .build(mock_context(noop_assets()))
         .unwrap();
     // In place of the system's dialog, which the mock runtime has not.
@@ -68,6 +72,118 @@ pub(crate) fn app_with_builder(
         },
     );
     (app, Scratch(dir))
+}
+
+#[test]
+fn history_ipc_hides_a_token_in_search_output_and_recent_commands() {
+    const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let (app, _dir) = app("history-token");
+    call(
+        &app,
+        "vault_create",
+        json!({"password": "fixture vault password"}),
+    )
+    .unwrap();
+    let stored = call(
+        &app,
+        "history_record",
+        json!({"entry": {
+            "label": "Local", "command": format!("fixture status {TOKEN}"),
+            "output": format!("matched response {TOKEN}")
+        }}),
+    )
+    .unwrap();
+    assert_eq!(stored, "stored");
+    let hits = call(
+        &app,
+        "history_search",
+        json!({"query": {"text": "matched", "limit": 2}}),
+    )
+    .unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert!(
+        hits[0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("fixture status")
+    );
+    assert!(hits[0]["snippet"].as_str().unwrap().contains("matched"));
+    let output = call(&app, "history_output", json!({"id": hits[0]["id"]})).unwrap();
+    assert!(output.as_str().unwrap().starts_with("matched response"));
+    let recent = call(&app, "history_recent_commands", json!({"host": ""})).unwrap();
+    assert_eq!(recent, json!([hits[0]["command"]]));
+    for reply in [hits, output, recent] {
+        assert!(!reply.to_string().contains(TOKEN));
+    }
+}
+
+#[test]
+fn sync_status_hides_the_token_of_a_saved_git_remote() {
+    use tauminus_app::ports::{Secret, SyncTarget};
+    use tauminus_app::vault::{SyncSetup, Vault};
+
+    const TOKEN: &str = "fixture-228-saved-git-token";
+    let (app, dir) = app("sync-status-token");
+    call(
+        &app,
+        "vault_create",
+        json!({"password": "fixture vault password"}),
+    )
+    .unwrap();
+    let mut prefs = call(&app, "sync_status", json!({})).unwrap()["preferences"].clone();
+    prefs["automatic"] = false.into();
+    call(&app, "sync_preferences", json!({"preferences": prefs})).unwrap();
+
+    // An unfinished private checkout makes Git print the marker before it can fetch.
+    let checkout = dir.0.join("config/sync/git-snippets-v2");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(checkout.join(".git"), format!("gitdir: {TOKEN}\n")).unwrap();
+
+    let vault = app.state::<Arc<Vault>>();
+    let setup = SyncSetup {
+        target: SyncTarget::Git(Secret::new(format!(
+            "https://127.0.0.1/team.git?private_token={TOKEN}"
+        ))),
+        key: zeroize::Zeroizing::new([7; 32]),
+    };
+    tauri::async_runtime::block_on(vault.save_sync_setup(Some(setup))).unwrap();
+    let status = call(&app, "sync_status", json!({})).unwrap();
+    assert_eq!(
+        status["setup"],
+        json!({"kind":"on","through":"git","shown":"https://127.0.0.1/team.git"})
+    );
+    assert!(!status.to_string().contains(TOKEN));
+    let file = std::fs::read_to_string(dir.0.join("config/vault.json")).unwrap();
+    assert!(!file.contains(TOKEN));
+
+    let raw = tauri::async_runtime::block_on(async {
+        tokio::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(["--git-dir=.git", "--work-tree=.", "init", "--quiet"])
+            .output()
+            .await
+    });
+    let raw = match raw {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(std::env::var_os("CI").is_none(), "CI needs git");
+            return;
+        }
+        result => result.unwrap(),
+    };
+    assert!(!raw.status.success());
+    assert!(String::from_utf8_lossy(&raw.stderr).contains(TOKEN));
+
+    let error = call(&app, "sync_now", json!({})).unwrap_err();
+    assert_eq!(error["code"], "connect_failed");
+    let after = call(&app, "sync_status", json!({})).unwrap();
+    let shown = status["setup"]["shown"].as_str().unwrap();
+    for message in [&error["message"], &after["last"]["error"]] {
+        let message = message.as_str().unwrap();
+        assert!(message.contains("git init"));
+        assert!(message.contains(shown));
+    }
+    assert!(!error.to_string().contains(TOKEN));
+    assert!(!after.to_string().contains(TOKEN));
 }
 
 #[test]
@@ -5074,7 +5190,7 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     const PUBLIC: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDTxw/dPXDs9FLA1tJRe1h9U9nE2bND4rytNwO50DyHQ";
     const PASSPHRASE: &str = "fixture-228-import-passphrase";
-    let (app, _dir) = app("imported-identity-metadata");
+    let (app, dir) = app("imported-identity-metadata");
     call(
         &app,
         "vault_create",
@@ -5091,10 +5207,8 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
             }}),
         )
     };
-    assert_eq!(
-        save("wrong-fixture-phrase").unwrap_err()["code"],
-        "invalid_argument"
-    );
+    let rejected = save("wrong-fixture-phrase").unwrap_err();
+    assert_eq!(rejected["code"], "invalid_argument");
     let id = save(PASSPHRASE).unwrap();
     assert!(id.is_string());
     let rows = call(&app, "identities_list", json!({})).unwrap();
@@ -5106,12 +5220,63 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
             "references":{"passwordRef":null,"privateKeyRef":null,"passphraseRef":null}
         }])
     );
-    let wire = rows.to_string();
-    for secret in [
-        "fixture-228-password",
-        PASSPHRASE,
-        "BEGIN ENCRYPTED PRIVATE KEY",
-    ] {
-        assert!(!wire.contains(secret));
+    // Save the public reference and a device preference while the populated vault is open.
+    call(
+        &app,
+        "settings_set",
+        json!({"id":"connections.identity","value":{"text":id}}),
+    )
+    .unwrap();
+    let sidebar = json!({"form":"rail","width":333});
+    call(&app, "layout_save_sidebar", json!({"sidebar":sidebar})).unwrap();
+    assert_eq!(call(&app, "layout_sidebar", json!({})).unwrap(), sidebar);
+    let config = dir.0.join("config");
+    let mut files = std::collections::BTreeMap::new();
+    let mut directories = vec![config.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+
+    let document: Value = serde_json::from_slice(&files[&config.join("settings.json")]).unwrap();
+    assert_eq!(document["app"]["connections.identity"], id);
+    assert!(!files[&config.join("vault.json")].is_empty());
+    assert!(files[&config.join("state.db")].starts_with(b"SQLite format 3\0"));
+    let contains =
+        |bytes: &[u8], marker: &str| bytes.windows(marker.len()).any(|w| w == marker.as_bytes());
+    // A committed layout can still live in the WAL.
+    let stored_sidebar = format!(r#""sidebar":{sidebar}"#);
+    assert!(
+        ["state.db", "state.db-wal"]
+            .iter()
+            .filter_map(|name| files.get(&config.join(name)))
+            .any(|bytes| contains(bytes, &stored_sidebar)),
+        "saved sidebar missing from SQLite bytes"
+    );
+    let replies = [
+        ("identities_list".into(), rows.to_string().into_bytes()),
+        (
+            "identity_save error".into(),
+            rejected.to_string().into_bytes(),
+        ),
+    ];
+    for (place, bytes) in files.into_iter().chain(replies) {
+        for marker in [
+            "fixture-228-master",
+            "fixture-228-password",
+            "wrong-fixture-phrase",
+            PASSPHRASE,
+            "BEGIN ENCRYPTED PRIVATE KEY",
+            PRIVATE.lines().nth(1).unwrap(),
+        ] {
+            assert!(!contains(&bytes, marker), "secret in {}", place.display());
+        }
     }
 }

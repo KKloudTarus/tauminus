@@ -29,6 +29,7 @@ import { Spinner } from "@/design/Button.tsx";
 import type { Workbench } from "@/app/workbench.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
+import { calibrateBenchmarkEcho } from "@/ipc/sessions.ts";
 
 import { FrameCounter, type Summary, summarizeProbes, toHex } from "./stats.ts";
 import "./spinner.css";
@@ -44,6 +45,7 @@ interface ScenarioResult {
   completed: boolean;
   coverage?: {
     droppedFrames: number;
+    emptyRefreshSlots: number;
     frameTailMs: number;
     observedInputs: number;
     firstInputAt: number | null;
@@ -58,6 +60,7 @@ interface ProbeTiming {
   inputAt: number;
   firstOutputAt: number | null;
   echoOutputAt: number | null;
+  echoMessageIndex: number | null;
   echoParsedAt: number | null;
   finishedAt: number;
   rendered: boolean;
@@ -147,23 +150,26 @@ export async function probe(
   return new Promise((resolve) => {
     // Each native IPC message has its own ArrayBuffer. The scheduler may
     // split it into subarrays, preserving that buffer through the write callback.
-    const arrivals = new WeakMap<ArrayBufferLike, number>();
+    const arrivals = new WeakMap<
+      ArrayBufferLike,
+      { outputAt: number; messageIndex: number | null }
+    >();
     let firstOutputAt: number | null = null;
     let hadKey = matchingCell();
-    let cellEcho: { outputAt: number; parsedAt: number } | undefined;
+    let cellEcho: { outputAt: number; messageIndex: number | null; parsedAt: number } | undefined;
     let matchedEcho: typeof cellEcho;
     pane.benchmarkOutput = {
-      received(data) {
-        const at = epoch();
-        firstOutputAt ??= at;
-        arrivals.set(data.buffer, at);
+      received(data, messageIndex) {
+        const outputAt = epoch();
+        firstOutputAt ??= outputAt;
+        arrivals.set(data.buffer, { outputAt, messageIndex: messageIndex ?? null });
       },
       parsed(chunk) {
         const hasKey = matchingCell();
         if (!hasKey) cellEcho = undefined;
         else if (!hadKey && chunk.includes(byte)) {
-          const outputAt = arrivals.get(chunk.buffer);
-          if (outputAt !== undefined) cellEcho = { outputAt, parsedAt: epoch() };
+          const arrival = arrivals.get(chunk.buffer);
+          if (arrival) cellEcho = { ...arrival, parsedAt: epoch() };
         }
         hadKey = hasKey;
         if (cellEcho && matchingCursor()) {
@@ -186,6 +192,7 @@ export async function probe(
         inputAt: performance.timeOrigin + started,
         firstOutputAt,
         echoOutputAt: matchedEcho?.outputAt ?? null,
+        echoMessageIndex: matchedEcho?.messageIndex ?? null,
         echoParsedAt: matchedEcho?.parsedAt ?? null,
         finishedAt: performance.timeOrigin + finished,
         rendered: painted,
@@ -222,15 +229,28 @@ export function note(controller: Pick<TerminalController, "terminal">, text: str
   type(controller, `xtask flood note ${toHex(`${new Date().toISOString()} ${text}`)} ${marker}`);
 }
 
+let calibrationId = 0;
+
+type QuietPane = Pick<TerminalController, "terminal" | "benchmarkOutput"> &
+  Partial<Pick<TerminalController, "benchmarkChannel" | "sessionId">>;
+
+async function calibrate(quiet: QuietPane | undefined) {
+  const channel = quiet?.benchmarkChannel;
+  const id = quiet?.sessionId;
+  if (channel === undefined || id === undefined) return null;
+  return calibrateBenchmarkEcho(id, channel, ++calibrationId);
+}
+
 export async function scenario(
   name: string,
-  quiet: Pick<TerminalController, "terminal" | "benchmarkOutput"> | undefined,
+  quiet: QuietPane | undefined,
   watched: TerminalController | undefined,
   start: () => void,
-  done: () => boolean,
+  done: (() => boolean) | readonly Pick<TerminalController, "terminal">[],
   timeoutMs: number,
   captureCoverage = false,
 ): Promise<ScenarioResult> {
+  const clockStart = await calibrate(quiet);
   const counter = new FrameCounter();
   let workFinished = Number.POSITIVE_INFINITY;
   // Mixed workload evidence is timestamped on delivery with performance.now().
@@ -254,11 +274,26 @@ export async function scenario(
   const probes: (ProbeTiming & { index: number })[] = [];
   let completed = false;
   let end: number;
+  const stop = () => {
+    if (workFinished !== Number.POSITIVE_INFINITY) return;
+    workFinished = performance.now();
+    if (captureCoverage) {
+      cancelAnimationFrame(pendingFrame);
+      counter.finish(workFinished);
+    }
+  };
+  const complete = () => {
+    completed = true;
+    stop();
+  };
+  const stopObserving =
+    typeof done === "function" ? undefined : observeMixedCompletion(done, complete);
   try {
     start();
     const until = performance.now() + timeoutMs;
     let nextNote = performance.now() + 60_000;
     while (performance.now() < until) {
+      if (completed) break;
       if (quiet && watched && performance.now() > nextNote) {
         nextNote += 60_000;
         const last = tail(watched, 1).slice(0, 60);
@@ -269,31 +304,28 @@ export async function scenario(
       }
       // oxlint-disable-next-line no-await-in-loop -- one probe at a time, 250 ms apart
       if (quiet) probes.push({ index: probes.length, ...(await probe(quiet)) });
-      if (done()) {
-        completed = true;
-        break;
-      }
+      if (typeof done === "function" && done()) complete();
+      if (completed) break;
       // oxlint-disable-next-line no-await-in-loop -- paces the probes
       await sleep(250);
     }
-    workFinished = performance.now();
+    stop();
     end = workFinished;
-    if (captureCoverage) {
-      // The last flood marker ends the mixed workload. A callback delivered later
-      // belongs to the quiet period, even if the display is still catching up.
-      counter.finish(end);
-    } else {
+    if (!captureCoverage) {
       end = await new Promise<number>((resolve) => {
         finishAfterPaint = resolve;
       });
     }
   } finally {
     cancelAnimationFrame(pendingFrame);
+    stopObserving?.();
   }
   const { latencyMs, p99Probe, lastProbe } = summarizeProbes(probes);
   const endedAt = performance.timeOrigin + end;
   if (quiet && probes.length) {
     const timing = {
+      clockStart,
+      clockEnd: await calibrate(quiet),
       completionObservedAt: completed ? performance.timeOrigin + workFinished : null,
       lastFrameAt: performance.timeOrigin + lastDelivered,
       endedAt,
@@ -314,6 +346,7 @@ export async function scenario(
     ...(captureCoverage && {
       coverage: {
         droppedFrames: counter.dropped,
+        emptyRefreshSlots: counter.emptyRefreshSlots,
         frameTailMs: end - lastDelivered,
         observedInputs: probes.length,
         firstInputAt: probes[0]?.inputAt ?? null,
@@ -438,6 +471,25 @@ function floodFinished(pane: Pick<TerminalController, "terminal">, marker: strin
     .some((line) => line.trim().startsWith(`flood-done ${marker} `));
 }
 
+/** The final parsed marker ends the workload, including during a probe or its pacing timer. */
+function observeMixedCompletion(
+  floods: readonly Pick<TerminalController, "terminal">[],
+  complete: () => void,
+) {
+  const waiting = new Set(floods);
+  const observers = floods.map((pane) =>
+    pane.terminal.onWriteParsed(() => {
+      if (waiting.has(pane) && floodFinished(pane, "mixed")) {
+        waiting.delete(pane);
+        if (waiting.size === 0) complete();
+      }
+    }),
+  );
+  return () => {
+    for (const observer of observers) observer.dispose();
+  };
+}
+
 export function mixedFlooding(floods: readonly Pick<TerminalController, "terminal">[]): boolean {
   return (
     floods.length === 3 &&
@@ -547,7 +599,7 @@ async function measure(
           () => {
             for (const p of floods) type(p, "xtask flood yes 60 mixed");
           },
-          () => floods.every((p) => floodFinished(p, "mixed")),
+          floods,
           120_000,
           true,
         ),

@@ -122,10 +122,10 @@ afterEach(() => {
   }
 });
 
-function output(pane: ProbePane, text: string) {
+function output(pane: ProbePane, text: string, messageIndex?: number) {
   const data = new TextEncoder().encode(text);
   const trace = pane.benchmarkOutput;
-  trace?.received(data);
+  trace?.received(data, messageIndex);
   pane.terminal.write(data, () => trace?.parsed(data));
 }
 
@@ -149,6 +149,7 @@ it.each(["echo", "wrong", "silent", "overwritten"] as const)(
     expect(timing.firstOutputAt !== null).toBe(reply !== "silent");
     expect(timing.echoOutputAt !== null).toBe(matched);
     expect(timing.echoParsedAt !== null).toBe(matched);
+    expect(timing.echoMessageIndex).toBeNull();
     const stages = [
       timing.inputAt,
       timing.firstOutputAt,
@@ -172,12 +173,12 @@ it("attributes the echo to its IPC message even when an earlier message and a la
   // The scheduler can split a single IPC message and parse it after another arrives.
   const bytes = new TextEncoder().encode("\x07X\x1b[D");
   const beforeEcho = performance.timeOrigin + performance.now();
-  trace.received(bytes);
+  trace.received(bytes, 7);
   const afterEcho = performance.timeOrigin + performance.now();
   await new Promise<void>((done) => setTimeout(done, 10));
   // A later IPC message positions the cursor after the already-written key.
   const move = new TextEncoder().encode("\x1b[C");
-  trace.received(move);
+  trace.received(move, 8);
   const bell = bytes.subarray(0, 1);
   const echo = bytes.subarray(1);
   pane.terminal.write(bell, () => trace.parsed(bell));
@@ -192,6 +193,7 @@ it("attributes the echo to its IPC message even when an earlier message and a la
   pane.terminal.write(move, () => trace.parsed(move));
   const sample = await timing;
   expect(sample.rendered).toBe(true);
+  expect(sample.echoMessageIndex).toBe(7);
   expect(sample.firstOutputAt).toBeLessThan(beforeEcho);
   expect(sample.echoOutputAt).toBeGreaterThanOrEqual(beforeEcho);
   expect(sample.echoOutputAt).toBeLessThanOrEqual(afterEcho);
@@ -215,13 +217,15 @@ it("ignores a title containing the key when that letter was already in the cell"
 it("recognises the new echo when the preceding backspace arrives in the same output", async () => {
   const pane = await readyPane();
   let erase = "";
+  let index = 0;
   pane.terminal.onData((input) => {
     if (input === "\u007f") erase = "\b \b";
-    else output(pane, erase + input);
+    else output(pane, erase + input, index++);
   });
   expect((await probe(pane)).rendered).toBe(true);
   const next = await probe(pane);
   expect(next.rendered).toBe(true);
+  expect(next.echoMessageIndex).toBe(1);
   expect(pane.terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
     "ready> " + next.key,
   );
@@ -236,7 +240,7 @@ it("does not count a timed-out input's late echo as the next probe", async () =>
       return;
     }
     inputs.push(input);
-    if (inputs.length >= 2) output(pane, inputs.length === 2 ? inputs[0]! : input);
+    if (inputs.length >= 2) output(pane, inputs.length === 2 ? inputs[0]! : input, inputs.length);
   });
   expect(await probe(pane)).toMatchObject({ ambiguous: false, rendered: false });
   const second = await probe(pane);
@@ -250,6 +254,7 @@ it("does not count a timed-out input's late echo as the next probe", async () =>
   expect(repeated.ambiguous).toBe(true);
   expect(repeated.rendered).toBe(false);
   expect(repeated.echoOutputAt).toBeNull();
+  expect(repeated.echoMessageIndex).toBeNull();
   expect(await probe(pane)).toMatchObject({ ambiguous: false, rendered: true });
 }, 10_000);
 
@@ -376,6 +381,62 @@ it("records when the quiet pane receives each input throughout a mixed scenario"
   );
 });
 
+it.each(["pause", "outstanding probe"])(
+  "ends at the last parsed flood marker during a %s",
+  async (when) => {
+    const [quiet, ...floods] = await Promise.all([
+      readyPane(),
+      readyPane(),
+      readyPane(),
+      readyPane(),
+    ]);
+    let inputs = 0;
+    let markerAt = 0;
+    let sent = false;
+    async function writeMarkers(key: string) {
+      if (sent) return;
+      sent = true;
+      await Promise.all(
+        floods.map(
+          (pane) =>
+            new Promise<void>((resolve) => {
+              const parsed = pane.terminal.onWriteParsed(() => {
+                parsed.dispose();
+                markerAt = performance.timeOrigin + performance.now();
+                resolve();
+              });
+              pane.terminal.write("\r\nflood-done mixed 60.000\r\n");
+            }),
+        ),
+      );
+      if (when === "outstanding probe") window.setTimeout(() => output(quiet, key), 120);
+    }
+    quiet.terminal.onData((key) => {
+      if (key === "X" || key === "Y") {
+        inputs++;
+        if (when === "pause") output(quiet, key);
+        else void writeMarkers(key);
+      } else if (key === "\u007f" && when === "pause") {
+        window.setTimeout(() => void writeMarkers(""), 20);
+      }
+    });
+    const measured = await scenario(
+      "parsed markers",
+      quiet,
+      undefined,
+      () => {},
+      floods,
+      3000,
+      true,
+    );
+    expect(measured.completed).toBe(true);
+    expect(inputs).toBe(1);
+    expect(measured.latencyMs.n).toBe(1);
+    expect(Math.abs(measured.endedAt - markerAt)).toBeLessThan(15);
+    expect(measured.latencyMs.p99).toBeGreaterThanOrEqual(when === "outstanding probe" ? 100 : 0);
+  },
+);
+
 it("bounds the mixed frame window by delivered callbacks when the display clock lags", async () => {
   const nativeFrame = window.requestAnimationFrame.bind(window);
   const frames = vi
@@ -458,6 +519,7 @@ it.each(["start", "probe"])("releases the frame observer when %s fails", async (
       2000,
       true,
     );
+    await Promise.resolve();
     vi.advanceTimersToNextFrame();
     await expect(result).rejects.toThrow(failure + " failed");
     expect(vi.getTimerCount()).toBe(0);
