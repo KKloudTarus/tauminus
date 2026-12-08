@@ -65,7 +65,7 @@ export interface AgentsClient {
   /** Starts the conversation again in a new session; the old row stays. */
   resume(key: AgentKeyView): Promise<AgentKeyView>;
   /** This device showed the session's result. */
-  seen(key: AgentKeyView): Promise<void>;
+  seen(key: AgentKeyView, device?: "desktop" | "phone", serial?: string): Promise<void>;
 }
 
 /** One string per key, to keep rows in a map: equal keys, equal strings. */
@@ -158,7 +158,7 @@ export const tauriAgents: AgentsClient = {
     await unwrap(commands.agentCancel(key));
   },
   resume: (key) => unwrap(commands.agentResume(key)),
-  seen: async (key) => {
-    await unwrap(commands.agentSeen(key));
+  seen: async (key, device, serial) => {
+    await unwrap(commands.agentSeen(key, device ?? null, serial ?? null));
   },
 };

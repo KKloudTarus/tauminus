@@ -10,6 +10,7 @@ import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { inspectorClient, gitClient } from "@/ipc/index.ts";
 
 import { Root } from "@/app/Root.tsx";
+import { phoneLayout, watchPhoneLayout } from "@/app/phone-layout.ts";
 import { openSettingsStorage } from "@/app/settings-storage.ts";
 import { importLegacyWorkspaces } from "@/features/workspace/persist.ts";
 import { AppShell } from "@/app/shell.ts";
@@ -86,6 +87,7 @@ const shell = new AppShell({
   history: await historyClient(),
   projects: await projectsClient(),
   layout: await layoutClient(),
+  initialLayoutClass: phoneLayout() ? "phone" : "desktop",
   lifecycle: await lifecycleClient(),
   recents: await recentsClient(),
   forwards: await forwardsClient((host, rule) => ruleLabel(host, rule), {
@@ -119,6 +121,19 @@ const shell = new AppShell({
 // auto save setting and each host's policy when a save would start, and
 // watches both.
 const editor = new EditorStore(undefined, editorPolicy(shell));
+let desktopPanels: Promise<unknown> | undefined;
+function selectDeviceLayout() {
+  const phone = phoneLayout();
+  shell.selectDeviceLayout(phone ? "phone" : "desktop");
+  if (!phone) desktopPanels ??= Promise.all([shell.loadSidebar(), shell.loadInspector()]);
+  return desktopPanels;
+}
+// Choose the class before restoring split tabs. A phone first reads desktop
+// panel widths only if its window later grows into the desktop frame.
+watchPhoneLayout(() => {
+  void selectDeviceLayout();
+});
+await selectDeviceLayout();
 // The theme and the other appearance settings apply before the first paint.
 await shell.settings.load();
 // The old saved workspaces move into `state.db` once. Then the tabs the
@@ -131,12 +146,7 @@ void importLegacyWorkspaces(safeLocalStorage(), workspaces).then((notice) => {
 });
 await shell.restoreWorkspace(workspaces, shell.settings.launchMode === "restore");
 // The sidebar, its tree and the Inspector open as they were left, with the projects in.
-await Promise.all([
-  shell.projects.load(),
-  shell.tree.load(),
-  shell.loadSidebar(),
-  shell.loadInspector(),
-]);
+await Promise.all([shell.projects.load(), shell.loadDeviceTree()]);
 void shell.snippets?.load();
 void shell.sync?.listen().catch((error: unknown) => console.warn("sync listen failed", error));
 void shell.triggers?.load();

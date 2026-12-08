@@ -1,0 +1,144 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { createPortal } from "react-dom";
+import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
+
+import { Button, IconButton } from "@/design/Button.tsx";
+import { Search } from "@/design/icons.tsx";
+import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
+import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
+import { PhoneFrame, type PhoneTab } from "./PhoneFrame.tsx";
+import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
+import type { AppShell } from "./shell.ts";
+
+interface ResponsiveFrameProps extends FrameProps {
+  shell: AppShell;
+}
+
+export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
+  const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
+  const [hostSlot] = useState(slotHost);
+  const hostView = <Mount host={hostSlot} className="flex h-full min-h-0 w-full flex-1 flex-col" />;
+  const dismissHosts = () => {
+    desktop.onNavSheetChange(false);
+    desktop.onDismiss?.();
+  };
+  return (
+    <>
+      {phone ? (
+        <PhoneWorkspace shell={shell} hosts={hostView} hostSlot={hostSlot} frame={desktop} />
+      ) : (
+        <Frame {...desktop} sidebar={hostView} />
+      )}
+      {createPortal(
+        <FrameContext
+          value={{
+            mode: phone ? "narrow" : shell.getState().frameMode,
+            phone,
+            dismiss: dismissHosts,
+          }}
+        >
+          {desktop.sidebar}
+        </FrameContext>,
+        hostSlot,
+      )}
+    </>
+  );
+}
+
+function PhoneWorkspace({
+  shell,
+  frame,
+  hosts,
+  hostSlot,
+}: {
+  shell: AppShell;
+  frame: FrameProps;
+  hosts: ReactNode;
+  hostSlot: HTMLElement;
+}) {
+  const [tab, setTab] = useState<PhoneTab>("Terminal");
+  const active = frame.navSheet ? "Hosts" : tab === "Hosts" ? "Terminal" : tab;
+  const go = (next: PhoneTab) => {
+    shell.setPhoneTerminalVisible(next === "Terminal");
+    frame.onNavSheetChange(next === "Hosts");
+    shell.closeStart(false);
+    setTab(next);
+  };
+  const needsInput = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () => {
+    const list = shell.agentSessions?.getSnapshot();
+    return list?.loaded && !list.error ? list.needsInput : undefined;
+  });
+  const activeTab = useSyncExternalStore(
+    shell.workspace.subscribe,
+    () => shell.workspace.activeTab?.id,
+  );
+  const title = useSyncExternalStore(shell.tabNames.subscribe, () =>
+    activeTab ? shell.tabNames.nameOf(activeTab) : "",
+  );
+  useLayoutEffect(() => {
+    shell.setFrameMode("narrow", "phone");
+    if (hostSlot.querySelector("dialog[open]")) shell.setNavSheet(true);
+    return () => {
+      if (!phoneLayout()) {
+        shell.selectDeviceLayout("desktop");
+        shell.setPhoneTerminalVisible(true);
+      }
+    };
+  }, [hostSlot, shell]);
+  useLayoutEffect(() => {
+    shell.setPhoneTerminalVisible(active === "Terminal");
+  }, [active, shell]);
+  const dismiss = () => go("Terminal");
+  const { open, opening, dialog } = useOpenRow(shell, dismiss);
+  let body = frame.children;
+  if (frame.cover) body = frame.cover;
+  else if (active === "Hosts") body = hosts;
+  else if (active === "Agents")
+    body = shell.agentSessions ? (
+      <>
+        <AgentsList
+          store={shell.agentSessions}
+          shell={shell}
+          open={(row) => void open(row)}
+          opening={opening}
+        />
+        {dialog}
+      </>
+    ) : (
+      <p className="p-4">Agent sessions unavailable</p>
+    );
+  else if (active === "More")
+    body = (
+      <div className="flex flex-col items-start gap-2 p-4">
+        <Button onClick={() => shell.openHostTools(shell.focusedHost()?.id ?? null)}>
+          Host tools
+        </Button>
+        <Button onClick={() => shell.commands.run("app.settings")}>Settings</Button>
+        <Button onClick={() => shell.commands.run("app.startScreen")}>Start</Button>
+      </div>
+    );
+  return (
+    <FrameContext value={{ mode: "narrow", dismiss, inspectorVisible: false }}>
+      <PhoneFrame
+        active={active}
+        needsInput={needsInput}
+        onNavigate={go}
+        header={
+          <>
+            <span className="truncate">
+              {frame.cover ? "Start" : active === "Terminal" ? title || "Terminal" : active}
+            </span>
+            <IconButton label="Search commands" icon={<Search />} onClick={frame.onSearch} />
+          </>
+        }
+      >
+        {frame.banner}
+        {body}
+      </PhoneFrame>
+    </FrameContext>
+  );
+}
+
+const noSubscribe = () => () => {};

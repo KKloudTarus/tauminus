@@ -394,7 +394,11 @@ export class AppShell {
   /** Each project row's forge mark and GitHub owner avatar. */
   readonly avatars: AvatarStore;
   /** Which branches of the host tree are open on this device. */
-  readonly tree: TreeState;
+  readonly #trees: Record<"desktop" | "phone", TreeState>;
+  #layoutClass: "desktop" | "phone" = "desktop";
+  get tree(): TreeState {
+    return this.#trees[this.#layoutClass];
+  }
   readonly localOs: LocalOs;
   /** The tab each project showed last, keyed by host and project. */
   readonly #lastTab = new Map<string, string>();
@@ -536,6 +540,7 @@ export class AppShell {
     projects?: ProjectsClient;
     /** The device layout; without it the host tree's open branches are not kept. */
     layout?: LayoutClient;
+    initialLayoutClass?: "desktop" | "phone";
     /** Window lifecycle and system tray; without it Close/Quit run in-page only. */
     lifecycle?: LifecycleClient;
     forwards?: ForwardsClient;
@@ -562,6 +567,7 @@ export class AppShell {
     this.automaticInput = new AutomaticInput(options.gateInput ?? tauriAgents.gateInput);
     this.platform = detectPlatform(options.userAgent);
     this.#layout = options.layout;
+    this.#layoutClass = options.initialLayoutClass ?? "desktop";
     this.#clipboard = options.clipboard;
     this.#history = options.history;
     this.#projects = options.projects;
@@ -580,7 +586,9 @@ export class AppShell {
           this.hosts.notify(message),
         )
       : undefined;
-    this.agentSessions = options.agentSessions ? new AgentsStore(options.agentSessions) : undefined;
+    this.agentSessions = options.agentSessions
+      ? new AgentsStore(options.agentSessions, this.#layoutClass)
+      : undefined;
     this.heldCalls = new HeldCalls(
       this.guard,
       (reason) => this.toast(reason),
@@ -613,7 +621,11 @@ export class AppShell {
       const { status, projects } = this.projects.getSnapshot();
       if (status === "ready") this.avatars.retain(projects);
     });
-    this.tree = new TreeState(options.layout, (message) => this.hosts.notify(message));
+    const treeError = (message: string) => this.hosts.notify(message);
+    this.#trees = {
+      desktop: new TreeState(options.layout, treeError),
+      phone: new TreeState(options.layout, treeError, "phone"),
+    };
     this.localOs = localOsOf(options.userAgent);
     this.vault = new VaultStore(
       options.vault,
@@ -956,8 +968,10 @@ export class AppShell {
       (tab) => groupKey(this.tabPlace(tab)),
     );
     if (options.layout)
-      this.workspace.usePaneRatios(options.layout, (why) =>
-        this.hosts.notify(`Pane sizes could not be stored or read: ${why}`),
+      this.workspace.usePaneRatios(
+        options.layout,
+        (why) => this.hosts.notify(`Pane sizes could not be stored or read: ${why}`),
+        this.#layoutClass,
       );
     this.runtimeTabs = new RuntimeTabs({
       workspace: this.workspace,
@@ -1289,6 +1303,13 @@ export class AppShell {
   readonly #seenBlocked = new Map<string, string>();
   /** The shown session key the watcher last saw, so the session becoming shown clears the override once. */
   #watchShownKey: string | undefined;
+  #phoneTerminalVisible = true;
+
+  setPhoneTerminalVisible(visible: boolean): void {
+    if (this.#phoneTerminalVisible === visible) return;
+    this.#phoneTerminalVisible = visible;
+    this.#set({ ...this.#state });
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener);
@@ -3899,6 +3920,16 @@ export class AppShell {
    * describe sizes the panels no longer have. O(n) in the panes of all tabs.
    */
   async resetLayout(): Promise<void> {
+    if (this.#layoutClass === "phone") {
+      this.#set({ ...this.#state, maximized: undefined });
+      try {
+        await this.workspace.balanceAll();
+        this.#toast("Phone layout reset. Your tabs stay open.");
+      } catch {
+        this.#toast("Phone layout reset for now, but the pane sizes could not be saved.");
+      }
+      return;
+    }
     this.#sidebarTouched = true;
     this.#inspectorTouched = true;
     this.#set({
@@ -3932,10 +3963,32 @@ export class AppShell {
     );
   }
 
+  readonly #loadedTrees = new Map<TreeState, Promise<void>>();
+  loadDeviceTree(): Promise<void> {
+    const tree = this.tree;
+    const existing = this.#loadedTrees.get(tree);
+    if (existing) return existing;
+    const load = tree.load();
+    this.#loadedTrees.set(tree, load);
+    return load;
+  }
+
+  selectDeviceLayout(device: "desktop" | "phone"): void {
+    if (this.#layoutClass === device) return;
+    this.#layoutClass = device;
+    this.workspace.setLayoutClass(device);
+    this.agentSessions?.setDevice(device);
+    void this.loadDeviceTree();
+    this.#set({ ...this.#state });
+  }
+
   /** The frame's layout changed. A sheet that no longer applies closes. */
-  setFrameMode(mode: FrameMode): void {
+  setFrameMode(
+    mode: FrameMode,
+    device: "phone" | "desktop" = mode === "narrow" ? "phone" : "desktop",
+  ): void {
+    this.selectDeviceLayout(device);
     if (this.#state.frameMode === mode) return;
-    this.workspace.setLayoutClass(mode === "narrow" ? "phone" : "desktop");
     this.#set({
       ...this.#state,
       frameMode: mode,
@@ -4511,7 +4564,9 @@ export class AppShell {
       try {
         followTerminals();
         const visible =
-          !this.start.getSnapshot().open && !(typeof document !== "undefined" && document.hidden);
+          this.#phoneTerminalVisible &&
+          !this.start.getSnapshot().open &&
+          !(typeof document !== "undefined" && document.hidden);
         const text = visible ? shownKey() : undefined;
         // A different session became the shown one: retry blocked results, and
         // drop the memory-only unread override for the session now shown.
@@ -4528,21 +4583,22 @@ export class AppShell {
           if (!row.unseen || (row.result !== "completed" && row.result !== "failed")) continue;
           const id = agentKeyId(row.key);
           if (id !== text) continue;
+          const mark = JSON.stringify([agents.device, id]);
           if (
-            this.#seenPending.has(id) ||
-            (this.#seenBlocked.has(id) && this.#seenBlocked.get(id) === row.resultSerial)
+            this.#seenPending.has(mark) ||
+            (this.#seenBlocked.has(mark) && this.#seenBlocked.get(mark) === row.resultSerial)
           )
             continue;
           const sent = row.resultSerial;
-          this.#seenPending.add(id);
-          void agents.client
-            .seen(row.key)
+          this.#seenPending.add(mark);
+          void agents
+            .markShown(row.key, sent)
             .catch((error: unknown) => {
-              this.#seenBlocked.set(id, sent);
+              this.#seenBlocked.set(mark, sent);
               this.hosts.notify(`Could not mark the result seen: ${messageOf(error)}`);
             })
             .finally(() => {
-              this.#seenPending.delete(id);
+              this.#seenPending.delete(mark);
               // A new result that arrived while this `seen` was in flight was
               // skipped above, so check again. Only check when the row's
               // result serial moved on from the one sent, so it does not loop

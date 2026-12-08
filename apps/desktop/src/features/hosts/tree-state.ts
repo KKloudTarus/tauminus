@@ -75,7 +75,13 @@ export class TreeState {
   /** The changes made while a load runs, to apply on top of what it read. */
   #journal: Change[] | undefined;
 
-  constructor(client?: LayoutClient, onError: (message: string) => void = () => {}) {
+  readonly #device: "desktop" | "phone";
+  constructor(
+    client?: LayoutClient,
+    onError: (message: string) => void = () => {},
+    device: "desktop" | "phone" = "desktop",
+  ) {
+    this.#device = device;
     this.#client = client;
     this.#onError = onError;
   }
@@ -116,7 +122,7 @@ export class TreeState {
     this.#journal = journal;
     let saved: OpenBranchesSpec;
     try {
-      saved = await this.#client.openBranches();
+      saved = await this.#client.openBranches(this.#device);
     } catch (error) {
       this.#onError(`The open hosts and projects could not be read: ${messageOf(error)}`);
       if (this.#journal !== journal) return;
@@ -246,7 +252,7 @@ export class TreeState {
       flipped: [...this.#flipped].filter(kept).map(toSpec),
     };
     this.#saving = this.#saving
-      .then(() => client.saveOpenBranches(spec))
+      .then(() => client.saveOpenBranches(spec, this.#device))
       .then(
         () => {
           this.#saveFailed = false;

@@ -976,6 +976,32 @@ describe("opening a plain agent's row", () => {
 });
 
 describe("the seen watcher", () => {
+  it("records a result behind the phone Agents screen only on the desktop where it becomes visible", async () => {
+    const { app, agents, host, key } = await hostRow();
+    const sent = vi.spyOn(agents, "seen");
+    await show(app);
+    await rowButton(/^work/).click();
+    await waitFor(() => expect(app.runtimeTabs.openTab(host.id, key)).toBeDefined());
+    try {
+      await page.viewport(390, 844);
+      const nav = page.getByRole("navigation", { name: "Workspace views" });
+      await nav.getByRole("button", { name: "Agents", exact: true }).click();
+      agents.report(key, { activity: "idle", result: "completed", unseen: true });
+      const serial = app
+        .agentSessions!.backendRows()
+        .find((row) => row.key.runtimeId === key.runtimeId)!.resultSerial;
+      expect(sent.mock.calls).toEqual([]);
+      await page.viewport(1200, 760);
+      await waitFor(() => expect(sent.mock.calls).toEqual([[key, "desktop", serial]]));
+      expect(
+        app.agentSessions!.backendRows().find((row) => row.key.runtimeId === key.runtimeId)
+          ?.phoneUnseen,
+      ).toBe(true);
+    } finally {
+      await page.viewport(1200, 760);
+    }
+  });
+
   it("keeps a result unread behind a maximized shell until the agent's row shows its pane", async () => {
     const { app, agents, key, agentWindow } = await agentWithShells(2);
     await show(app);

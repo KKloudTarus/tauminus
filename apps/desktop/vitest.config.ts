@@ -43,6 +43,7 @@ export default mergeConfig(
             browser: {
               enabled: true,
               headless: true,
+              viewport: { width: 1200, height: 760 },
               provider: playwright(),
               instances: [{ browser: "chromium" }],
             },

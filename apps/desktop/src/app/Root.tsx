@@ -53,7 +53,8 @@ import type { HostView, ProjectView } from "@/ipc/index.ts";
 import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
 import { useKeymap } from "./use-keymap.ts";
-import { Frame, useFrame } from "./Frame.tsx";
+import { useFrame } from "./Frame.tsx";
+import { ResponsiveFrame } from "./ResponsiveFrame.tsx";
 import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
 import { LegacyDialogs } from "./LegacyDialogs.tsx";
@@ -236,7 +237,8 @@ export function Root({
 
   return (
     <ToastProvider>
-      <Frame
+      <ResponsiveFrame
+        shell={shell}
         status={statusHostOf(focusedSpec)}
         statusExtra={
           <>
@@ -305,7 +307,7 @@ export function Root({
         treeHeld={addingHost}
         navSheet={navSheet}
         onNavSheetChange={(open) => shell.setNavSheet(open)}
-        onModeChange={(mode) => shell.setFrameMode(mode)}
+        onModeChange={(mode) => shell.setFrameMode(mode, "desktop")}
         menu={menu}
         onSearch={() => shell.commands.run("palette.open")}
         onDismiss={() => shell.focusActivePane()}
@@ -504,7 +506,7 @@ export function Root({
             )}
           </div>
         </div>
-      </Frame>
+      </ResponsiveFrame>
       {shell.settings.client ? (
         <SettingsMount
           controller={shell.settings.controller}
@@ -593,7 +595,7 @@ const noSubscribe = (): (() => void) => () => {};
 
 /** The saved hosts, in the frame's sidebar slot. */
 function HostSidebar({ shell }: { shell: AppShell }) {
-  const { dismiss } = useFrame();
+  const { dismiss, phone } = useFrame();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const reason = shell.commands.unavailableReason("app.settings");
   const keymap = useKeymap(shell);
@@ -694,7 +696,7 @@ function HostSidebar({ shell }: { shell: AppShell }) {
           </Button>
         </>
       }
-      {...(agents
+      {...(agents && !phone
         ? {
             below,
             hostsFlex: collapsed ? "1 1 0%" : `${100 - share} 1 0%`,

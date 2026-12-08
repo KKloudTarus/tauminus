@@ -65,6 +65,27 @@ function shell(
 }
 
 describe("Root", () => {
+  it("updates the phone header when a different already-named tab gains focus", async () => {
+    const app = shell();
+    app.workspace.newTab(HOME_TERMINAL);
+    const one = app.workspace.activeTab!.id;
+    app.workspace.renameTab(one, "First terminal");
+    app.workspace.newTab(HOME_TERMINAL);
+    const two = app.workspace.activeTab!.id;
+    app.workspace.renameTab(two, "Second terminal");
+    const labels = app.tabNames.getSnapshot();
+    try {
+      await page.viewport(390, 844);
+      const view = await render(<Root shell={app} />);
+      await expect.element(view.getByRole("banner")).toHaveTextContent("Second terminal");
+      app.showTab(one);
+      await expect.element(view.getByRole("banner")).toHaveTextContent("First terminal");
+      expect(app.tabNames.getSnapshot()).toBe(labels);
+    } finally {
+      await page.viewport(1200, 760);
+    }
+  });
+
   it("opens no session twice and closes none when StrictMode mounts it again", async () => {
     setTheme("light");
     const opened: TerminalSession[] = [];
@@ -116,8 +137,12 @@ describe("Root", () => {
       .toBeVisible();
     await expect.element(view.getByRole("tablist", { name: "Terminal tabs" })).toBeVisible();
     await expect
-      .element(view.getByRole("contentinfo", { name: "Status bar" }).first())
-      .toHaveTextContent("Local shell");
+      .element(
+        view
+          .getByRole("contentinfo", { name: "Status bar" })
+          .getByText("Local shell", { exact: true }),
+      )
+      .toBeVisible();
   });
 
   it("shows the name of the selected host in the status bar", async () => {
@@ -132,14 +157,20 @@ describe("Root", () => {
     app.connectHost(app.hosts.getSnapshot().view.hosts[0]!);
     const view = await render(<Root shell={app} />);
     await expect
-      .element(view.getByRole("contentinfo", { name: "Status bar" }))
-      .toHaveTextContent("db-prod");
+      .element(
+        view.getByRole("contentinfo", { name: "Status bar" }).getByText("db-prod", { exact: true }),
+      )
+      .toBeVisible();
     await expect
-      .element(view.getByRole("contentinfo", { name: "Status bar" }))
-      .not.toHaveTextContent("Local shell");
+      .element(
+        view
+          .getByRole("contentinfo", { name: "Status bar" })
+          .getByText("Local shell", { exact: true }),
+      )
+      .not.toBeInTheDocument();
     // Back to a local tab.
     app.commands.run("tab.new");
-    await vi.waitFor(() => expect(bar()).toBe("Local shell"));
+    await vi.waitFor(() => expect(bar()).toContain("Local shell"));
   });
 
   it("lists Open start screen, Settings and Quit in the app menu", async () => {

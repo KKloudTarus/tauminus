@@ -72,6 +72,17 @@ function heldLayout() {
 }
 
 describe("AppShell sidebar", () => {
+  it("keeps desktop panel settings when resetting the phone layout", async () => {
+    const layout = fakeLayout();
+    await layout.saveSidebar({ form: "rail", width: 350 });
+    await layout.saveInspector({ width: 400 });
+    const app = shell(layout);
+    app.selectDeviceLayout("phone");
+    await app.resetLayout();
+    expect(await layout.sidebar()).toEqual({ form: "rail", width: 350 });
+    expect(await layout.inspector()).toEqual({ width: 400 });
+  });
+
   it("loads this device's sidebar from state.db, clamped", async () => {
     const layout = fakeLayout();
     await layout.saveSidebar({ form: "rail", width: 300 });
