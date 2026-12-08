@@ -172,7 +172,8 @@ pub(crate) async fn agent_open_plain(
     if let Some(folder) = &request.folder {
         tauminus_domain::HostPath::parse(family, folder).map_err(launch_error)?;
     }
-    let (token, key, agent_slot) = agents.sessions.reserve_plain(&host)?;
+    let token = tauminus_agents::runtime::plain_launch_token().map_err(AgentError::Runtime)?;
+    let (key, agent_slot) = agents.sessions.reserve_plain(&host, &token)?;
     let conversation = tauminus_agents::runtime::plain_conversation(request.cli, &request.args)
         .map_err(launch_error)?;
     let plan = Launcher::new(Arc::new(PreflightInventory(Arc::clone(preflight_book))))

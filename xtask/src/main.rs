@@ -188,8 +188,12 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
     (
         "tauminus-app",
         &[
+            // base64 encodes the Windows listener query in memory (ADR 0010).
+            "base64",
             "serde",
             "serde_json",
+            // sha1 hashes Git object bytes in memory for Inspector diffs (ADR 0041).
+            "sha1",
             "sha2",
             "tauminus-domain",
             "thiserror",

@@ -8,6 +8,52 @@ use tauminus_app::{FileVersion, ports::SftpError};
 #[path = "replacement/windows.rs"]
 mod windows;
 
+struct DownloadStage(tempfile::TempPath);
+
+impl tauminus_app::project_files::LocalDownloadStage for DownloadStage {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn disarm(&mut self) {
+        self.0.disable_cleanup(true);
+    }
+
+    fn persist_new(self: Box<Self>, destination: &Path) -> std::io::Result<()> {
+        self.0
+            .persist_noclobber(destination)
+            .map_err(|error| error.error)
+    }
+
+    fn replace(
+        &mut self,
+        staged: &std::fs::Metadata,
+        destination: &Path,
+        approval: FileVersion,
+        baseline: &std::fs::Metadata,
+        recovery: Option<&Path>,
+    ) -> Result<(), SftpError> {
+        publish_recorded_local_replacement(
+            (&mut self.0, staged),
+            destination,
+            approval,
+            baseline,
+            recovery,
+        )
+    }
+}
+
+/// Creates the private download file next to the selected destination.
+///
+/// # Errors
+/// Returns the filesystem error when the directory cannot hold a new stage.
+pub fn create_download_stage(
+    parent: &Path,
+) -> std::io::Result<tauminus_app::project_files::StagedDownload> {
+    let (file, path) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+    Ok((file, Box::new(DownloadStage(path))))
+}
+
 /// Publishes a name without overwriting an existing entry, leaving the source
 /// available on failure. The platform adapter uses exclusive rename when available.
 ///
@@ -388,6 +434,38 @@ fn publish_local_replacement_with(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn download_stage_releases_only_the_name_it_still_owns() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("notes");
+        fs::write(&destination, b"original").unwrap();
+
+        let (mut file, stage) = create_download_stage(dir.path()).unwrap();
+        let discarded = stage.path().to_owned();
+        file.write_all(b"refused").unwrap();
+        drop(file);
+        let conflict = stage.persist_new(&destination).unwrap_err();
+        assert_eq!(conflict.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        assert!(!discarded.exists());
+
+        let (mut file, mut stage) = create_download_stage(dir.path()).unwrap();
+        file.write_all(b"incoming").unwrap();
+        let staged = file.metadata().unwrap();
+        drop(file);
+        let approval = FileVersion::read_local(&destination).unwrap().unwrap();
+        let baseline = fs::metadata(&destination).unwrap();
+        let released = stage.path().to_owned();
+        stage
+            .replace(&staged, &destination, approval, &baseline, None)
+            .unwrap();
+        fs::write(&released, b"new occupant").unwrap();
+        drop(stage);
+        assert_eq!(fs::read(destination).unwrap(), b"incoming");
+        assert_eq!(fs::read(released).unwrap(), b"new occupant");
+    }
 
     #[test]
     fn a_volume_without_exclusive_moves_publishes_free_names_and_keeps_late_arrivals() {

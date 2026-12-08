@@ -3485,7 +3485,8 @@ mod streams {
         let world = world();
         let host = HostRef::Local;
         let screens = Screens::default();
-        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        let token = LaunchToken::from_bytes([1; 16]);
+        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
         world
             .agents
             .record_plain(
@@ -3520,7 +3521,8 @@ mod streams {
         let world = world();
         let host = HostRef::Local;
         let screens = Screens::default();
-        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        let token = LaunchToken::from_bytes([2; 16]);
+        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
         world
             .agents
             .record_plain(request(&host), key.clone(), token.clone(), None, None)
@@ -3561,7 +3563,8 @@ mod streams {
         use tauminus_domain::osc_status::{AgentQuestion, StatusState};
         let world = world();
         let host = HostRef::Local;
-        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        let token = LaunchToken::from_bytes([3; 16]);
+        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
         world
             .agents
             .record_plain(request(&host), key.clone(), token.clone(), None, None)
@@ -3738,7 +3741,8 @@ mod streams {
     async fn plain_cancel_refuses_a_replaced_stream_before_its_writer_takes_the_key() {
         let world = world();
         let host = HostRef::Local;
-        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        let token = LaunchToken::from_bytes([4; 16]);
+        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
         world
             .agents
             .record_plain(request(&host), key.clone(), token, None, None)
@@ -3767,7 +3771,8 @@ mod streams {
         let world = world();
         let web = host("web");
         let screens = Screens::default();
-        let (token, key, slot) = world.agents.reserve_plain(&web).unwrap();
+        let token = LaunchToken::from_bytes([5; 16]);
+        let (key, slot) = world.agents.reserve_plain(&web, &token).unwrap();
         world
             .agents
             .record_plain(request(&web), key.clone(), token, None, None)
@@ -3807,7 +3812,8 @@ mod streams {
         assert_eq!(world.agents.rows().len(), 1, "the row is retained");
 
         // A plain agent whose process exits leaves the list.
-        let (token, ended, slot) = world.agents.reserve_plain(&web).unwrap();
+        let token = LaunchToken::from_bytes([6; 16]);
+        let (ended, slot) = world.agents.reserve_plain(&web, &token).unwrap();
         world
             .agents
             .record_plain(request(&web), ended.clone(), token, None, None)

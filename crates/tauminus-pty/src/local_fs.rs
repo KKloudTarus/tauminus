@@ -40,8 +40,9 @@ pub mod transfer_recovery;
 pub use platform::LocalCopyStage;
 use platform::{Located, Root};
 pub use replacement::{
-    local_replacement_supported, move_local_exclusive, publish_download_replacement,
-    publish_local_replacement, publish_new_local_file, publish_recorded_local_replacement,
+    create_download_stage, local_replacement_supported, move_local_exclusive,
+    publish_download_replacement, publish_local_replacement, publish_new_local_file,
+    publish_recorded_local_replacement,
 };
 
 fn copy_stage_name() -> String {
@@ -1157,7 +1158,10 @@ mod tests {
         let root = temp_dir("agent-upload");
         let source = root.join("flight plan.txt");
         std::fs::write(&source, b"flight").unwrap();
-        let files = project_files_for_test(Arc::new(LocalProjectFs::new()));
+        let files = project_files_for_test(
+            Arc::new(LocalProjectFs::new()),
+            crate::create_download_stage,
+        );
         let scope = ProjectScope {
             host: HostRef::Local,
             root: HostPath::parse(
@@ -1170,7 +1174,7 @@ mod tests {
             )
             .unwrap(),
         };
-        let queue = Files::new(Arc::new(Connections::new(Arc::new(NoDial))));
+        let queue = Files::new(Arc::new(Connections::new(Arc::new(NoDial))), || 1);
         let (id, path) = queue
             .upload_for_agent(
                 &files,
@@ -1258,7 +1262,10 @@ mod tests {
         use tauminus_app::{ProjectScope, WriteOptions};
         use tauminus_domain::{HostRef, OsFamily};
         let root = temp_dir("write-umask");
-        let files = project_files_for_test(Arc::new(LocalProjectFs::new()));
+        let files = project_files_for_test(
+            Arc::new(LocalProjectFs::new()),
+            crate::create_download_stage,
+        );
         let scope = ProjectScope {
             host: HostRef::Local,
             root: HostPath::parse(OsFamily::Posix, root.to_str().unwrap()).unwrap(),
@@ -1506,7 +1513,11 @@ mod tests {
                 ..LocalProjectFs::new()
             });
             (
-                ProjectFiles::new(Arc::new(LocalFiles(fs)), Arc::new(Utf8)),
+                ProjectFiles::new(
+                    Arc::new(LocalFiles(fs)),
+                    Arc::new(Utf8),
+                    crate::create_download_stage,
+                ),
                 ProjectScope {
                     host: HostRef::Local,
                     root: HostPath::parse(OsFamily::Posix, root.to_str().unwrap()).unwrap(),
@@ -2268,7 +2279,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, valid_name);
 
-        let project = project_files_for_test(fs);
+        let project = project_files_for_test(fs, crate::create_download_stage);
         let listing = project.list(&scope, path).await.unwrap();
         assert_eq!(listing.entries.len(), 1);
         let raw_name = &listing.entries[0].raw_name;
@@ -2305,7 +2316,7 @@ mod tests {
             host: HostRef::Local,
             root: HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap(),
         };
-        let project = project_files_for_test(fs);
+        let project = project_files_for_test(fs, crate::create_download_stage);
         project
             .copy(&scope, "source.txt", "target.txt", true)
             .await
@@ -2378,7 +2389,13 @@ mod tests {
         let root_str = root_dir.to_string_lossy().into_owned();
         let root_host = HostPath::parse(fs.family(), &root_str).unwrap();
 
-        run_project_fs_contract(fs, root_host, link_created.then_some("escape-link")).await;
+        run_project_fs_contract(
+            fs,
+            root_host,
+            link_created.then_some("escape-link"),
+            crate::create_download_stage,
+        )
+        .await;
 
         let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
@@ -2408,7 +2425,7 @@ mod tests {
         let root_str = junction.to_string_lossy().into_owned();
         let root_host = HostPath::parse(fs.family(), &root_str).unwrap();
 
-        run_project_fs_contract(fs, root_host, None).await;
+        run_project_fs_contract(fs, root_host, None, crate::create_download_stage).await;
 
         let _ = std::fs::remove_dir(&junction);
         let _ = std::fs::remove_dir_all(&fixture);

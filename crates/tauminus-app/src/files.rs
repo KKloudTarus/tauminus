@@ -561,6 +561,7 @@ struct State {
 }
 
 struct Inner {
+    new_nonce: fn() -> u128,
     local_replacement_supported: fn(&Path) -> bool,
     recovery: std::sync::OnceLock<PathBuf>,
     fingerprints: Arc<tokio::sync::Semaphore>,
@@ -623,17 +624,19 @@ impl Inner {
 }
 
 impl Files {
-    pub fn new(connections: Arc<Connections>) -> Self {
-        Self::with_local_replacement_check(connections, |_| false)
+    pub fn new(connections: Arc<Connections>, new_nonce: fn() -> u128) -> Self {
+        Self::with_local_replacement_check(connections, |_| false, new_nonce)
     }
 
     /// Supplies the native destination-volume check used before offering Replace.
     pub fn with_local_replacement_check(
         connections: Arc<Connections>,
         local_replacement_supported: fn(&Path) -> bool,
+        new_nonce: fn() -> u128,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                new_nonce,
                 local_replacement_supported,
                 recovery: std::sync::OnceLock::new(),
                 retirements: watch::channel(()).0,
@@ -901,10 +904,8 @@ impl Files {
                         // Stage privately under an unused sibling. A guarded
                         // publication still targets the originally chosen name.
                         let parent = tauminus_domain::remote_parent(path).unwrap_or(".");
-                        let spare = remote_join(
-                            parent,
-                            &format!(".tauminus-copy-{:016x}", rand::random::<u64>()),
-                        );
+                        let nonce = (self.inner.new_nonce)() >> 64;
+                        let spare = remote_join(parent, &format!(".tauminus-copy-{nonce:016x}"));
                         let mut directory = sftp
                             .copy_directory_for_choice(&spare, mode, modified, true)
                             .await?;

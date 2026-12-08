@@ -129,7 +129,13 @@ async fn project_fs_contract_against_openssh() {
     std::fs::write(&outside, b"outside the project").unwrap();
     std::os::unix::fs::symlink(outside, root.join("outside-link")).unwrap();
     let root = HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap();
-    run_project_fs_contract(fs, root, Some("outside-link")).await;
+    run_project_fs_contract(
+        fs,
+        root,
+        Some("outside-link"),
+        tauminus_pty::create_download_stage,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -246,7 +252,7 @@ async fn openssh_default_acl_refuses_group_or_other_access_and_keeps_private_sav
         host: HostRef::Local,
         root: HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap(),
     };
-    let files = project_files_for_test(fs.clone());
+    let files = project_files_for_test(fs.clone(), tauminus_pty::create_download_stage);
     assert!(
         fs.list(root.to_str().unwrap())
             .await
@@ -370,7 +376,7 @@ mod macos_project_acl {
             host: HostRef::Local,
             root: HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap(),
         };
-        let files = project_files_for_test(fs);
+        let files = project_files_for_test(fs, tauminus_pty::create_download_stage);
         let read = files.read(&scope, "original", None).await.unwrap();
         let save = files
             .write(&scope, "original", "saved", WriteOptions::default())
@@ -443,7 +449,7 @@ async fn project_listing_preserves_the_valid_replacement_character_filename() {
     std::fs::write(&invalid, b"invalid-utf8").unwrap();
     std::fs::write(&valid, b"valid-replacement").unwrap();
     let root = HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap();
-    let files = project_files_for_test(Arc::clone(&fs));
+    let files = project_files_for_test(Arc::clone(&fs), tauminus_pty::create_download_stage);
     let scope = tauminus_app::ProjectScope {
         host: tauminus_domain::HostRef::Local,
         root,
@@ -1115,7 +1121,7 @@ fn queue_over_sshd(setup: &Setup) -> (tauminus_app::Files, tauminus_app::Login) 
         None,
         Arc::default(),
     );
-    (tauminus_app::Files::new(connections), login)
+    (tauminus_app::Files::new(connections, rand::random), login)
 }
 
 async fn until_row(
@@ -1158,7 +1164,10 @@ async fn cancelling_a_partial_agent_upload_over_openssh_discards_only_its_file()
         .set_len(size as u64)
         .unwrap();
     let source = std::fs::File::open(selected).unwrap();
-    let project = project_files_for_test(setup.connection.open_project_fs().await.unwrap());
+    let project = project_files_for_test(
+        setup.connection.open_project_fs().await.unwrap(),
+        tauminus_pty::create_download_stage,
+    );
     let (id, destination) = queue
         .upload_for_agent(&project, &scope, source, "report.txt", &temp)
         .await
@@ -1211,7 +1220,8 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
     let native_source = setup.scratch.path("private-picker-source");
     std::fs::write(&native_source, b"first selection").unwrap();
     let old_fs = setup.connection.open_project_fs().await.unwrap();
-    let old_project = project_files_for_test(Arc::clone(&old_fs));
+    let old_project =
+        project_files_for_test(Arc::clone(&old_fs), tauminus_pty::create_download_stage);
     let (old_id, old_path) = queue
         .upload_for_agent(
             &old_project,
@@ -1272,7 +1282,10 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
     assert_eq!(old.source, "brief_.txt");
 
     std::fs::write(&native_source, b"selected after reconnect").unwrap();
-    let project = project_files_for_test(new_connection.open_project_fs().await.unwrap());
+    let project = project_files_for_test(
+        new_connection.open_project_fs().await.unwrap(),
+        tauminus_pty::create_download_stage,
+    );
     let (new_id, new_path) = queue
         .upload_for_agent(
             &project,

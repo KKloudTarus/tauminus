@@ -222,11 +222,23 @@ impl std::fmt::Debug for TmuxAgentRuntime {
     }
 }
 
-fn random_bytes() -> Option<[u8; 16]> {
-    let mut bytes = [0u8; 16];
+fn system_random_bytes() -> Result<[u8; 16], AgentRuntimeError> {
+    let mut bytes = [0; 16];
     rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes)
-        .ok()
-        .map(|()| bytes)
+        .map_err(|error| AgentRuntimeError::Failed(error.to_string()))?;
+    Ok(bytes)
+}
+
+fn random_bytes() -> Option<[u8; 16]> {
+    system_random_bytes().ok()
+}
+
+/// A fresh identity for a plain PTY launch.
+///
+/// # Errors
+/// Returns a runtime error when the OS random source is unavailable.
+pub fn plain_launch_token() -> Result<LaunchToken, AgentRuntimeError> {
+    system_random_bytes().map(LaunchToken::from_bytes)
 }
 
 /// A version 4 UUID from 16 random bytes: what Claude Code takes as a

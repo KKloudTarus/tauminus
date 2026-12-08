@@ -280,15 +280,30 @@ pub enum CreateKind {
     Dir,
 }
 
-/// Local filesystem adapter that publishes an approved replacement from a
-/// staging path. Its implementation verifies and restores the captured original.
-pub type PublishLocalReplacement = fn(
-    (&mut tempfile::TempPath, &std::fs::Metadata),
-    &std::path::Path,
-    crate::FileVersion,
-    &std::fs::Metadata,
-    Option<&std::path::Path>,
-) -> Result<(), crate::ports::SftpError>;
+/// Owns the private path beside a download destination until publication.
+pub trait LocalDownloadStage: Send {
+    fn path(&self) -> &std::path::Path;
+    /// The path moved or must be retained for recovery. Drop must leave it alone.
+    fn disarm(&mut self);
+    /// Publish a free destination without overwriting an existing entry.
+    fn persist_new(self: Box<Self>, destination: &std::path::Path) -> std::io::Result<()>;
+    /// Publish after verifying the captured original, preserving its recovery record.
+    fn replace(
+        &mut self,
+        staged: &std::fs::Metadata,
+        destination: &std::path::Path,
+        approval: crate::FileVersion,
+        baseline: &std::fs::Metadata,
+        recovery: Option<&std::path::Path>,
+    ) -> Result<(), crate::ports::SftpError>;
+}
+
+/// Creates a private staging file in the supplied local directory. The handle
+/// and the cleanup guard represent the same file.
+pub type CreateDownloadStage = fn(&std::path::Path) -> std::io::Result<StagedDownload>;
+
+/// The original file handle and the owner of its private path.
+pub type StagedDownload = (std::fs::File, Box<dyn LocalDownloadStage>);
 
 /// Native publication of a free destination. An exclusive-create fallback
 /// keeps its private stage when the visible copy is interrupted.
@@ -305,7 +320,8 @@ pub struct ProjectFiles {
     hosts: Arc<dyn HostFs>,
     codec: Arc<dyn FileCodec>,
     nonce: AtomicU64,
-    publish_replacement: Option<PublishLocalReplacement>,
+    create_stage: CreateDownloadStage,
+    allow_replacement: bool,
     publish_new: Option<PublishNewLocal>,
 }
 
@@ -325,20 +341,25 @@ impl HostFs for LiveFiles {
 
 impl ProjectFiles {
     #[must_use]
-    pub fn new(hosts: Arc<dyn HostFs>, codec: Arc<dyn FileCodec>) -> Self {
+    pub fn new(
+        hosts: Arc<dyn HostFs>,
+        codec: Arc<dyn FileCodec>,
+        create_stage: CreateDownloadStage,
+    ) -> Self {
         Self {
             hosts,
             codec,
             nonce: AtomicU64::new(0),
-            publish_replacement: None,
+            create_stage,
+            allow_replacement: false,
             publish_new: None,
         }
     }
 
-    /// Enables approved replacements for downloads into the desktop filesystem.
+    /// Enables the native stage's verified replacement for an approved destination.
     #[must_use]
-    pub fn with_local_replacement(mut self, publish: PublishLocalReplacement) -> Self {
-        self.publish_replacement = Some(publish);
+    pub fn with_local_replacement(mut self) -> Self {
+        self.allow_replacement = true;
         self
     }
 
@@ -356,7 +377,8 @@ impl ProjectFiles {
             hosts: Arc::new(LiveFiles(Arc::clone(&self.hosts))),
             codec: Arc::clone(&self.codec),
             nonce: AtomicU64::new(0),
-            publish_replacement: self.publish_replacement,
+            create_stage: self.create_stage,
+            allow_replacement: self.allow_replacement,
             publish_new: self.publish_new,
         }
     }
@@ -420,12 +442,13 @@ impl ProjectFiles {
         &self,
         host: &HostRef,
         temp: &str,
+        nonce: u128,
     ) -> Result<(Arc<dyn ProjectFs>, HostPath), String> {
         let fs = self.hosts.open(host).await.map_err(|e| e.to_string())?;
         let fs = fs.bind_root(temp).await.map_err(|e| e.to_string())?;
         let root = HostPath::parse(fs.family(), temp).map_err(|e| e.to_string())?;
         let dir = root
-            .join(&format!("tauminus-agent-{:032x}", rand::random::<u128>()))
+            .join(&format!("tauminus-agent-{nonce:032x}"))
             .map_err(|e| e.to_string())?;
         Ok((fs, dir))
     }
@@ -850,8 +873,15 @@ impl ProjectFiles {
                 return Err(ProjectFilesError::PrivateKey.to_string());
             }
             let total = stat.known_size.ok_or("Unknown file size")?;
-            let stage = create_download_stage(destination).await?;
-            let (file, stage) = stage.into_parts();
+            let parent = destination
+                .parent()
+                .ok_or("Missing destination directory")?
+                .to_owned();
+            let create = self.create_stage;
+            let (file, stage) = tokio::task::spawn_blocking(move || create(&parent))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             let mut output = tokio::fs::File::from_std(file);
             let header_len = usize::try_from(total.min(512)).expect("bounded header length");
             let mut header = Vec::with_capacity(header_len);
@@ -934,8 +964,8 @@ impl ProjectFiles {
         #[cfg(not(unix))]
         drop(original_handle);
         closed.map_err(|e| e.to_string())?;
-        let publish_replacement = self.publish_replacement;
         let publish_new = self.publish_new;
+        let allow_replacement = self.allow_replacement;
         let recovery = recovery.map(std::path::Path::to_owned);
         let destination = destination.to_owned();
         let cancel = cancel.clone();
@@ -944,25 +974,31 @@ impl ProjectFiles {
                 return Err("Transfer stopped".to_owned().into());
             }
             if let (Some(approval), Some(existing)) = (approval, existing.as_ref()) {
-                let publish =
-                    publish_replacement.ok_or("Local replacement is unavailable".to_owned())?;
-                publish(
-                    (&mut stage, &staged),
-                    &destination,
-                    approval,
-                    existing,
-                    recovery.as_deref(),
-                )
-                .map_err(|error| match error {
-                    crate::ports::SftpError::Exists(_) => DownloadError::Exists,
-                    error => error.to_string().into(),
-                })?;
+                if !allow_replacement {
+                    return Err("Local replacement is unavailable".to_owned().into());
+                }
+                stage
+                    .replace(
+                        &staged,
+                        &destination,
+                        approval,
+                        existing,
+                        recovery.as_deref(),
+                    )
+                    .map_err(|error| match error {
+                        crate::ports::SftpError::Exists(_) => DownloadError::Exists,
+                        error => error.to_string().into(),
+                    })?;
             } else if let Some(publish) = publish_new {
-                match publish(&stage, &destination, &staged, publication_mode, &|| {
-                    cancel.has_changed().unwrap_or(true)
-                }) {
+                match publish(
+                    stage.path(),
+                    &destination,
+                    &staged,
+                    publication_mode,
+                    &|| cancel.has_changed().unwrap_or(true),
+                ) {
                     Ok(moved) => {
-                        stage.disable_cleanup(true);
+                        stage.disarm();
                         #[cfg(unix)]
                         if moved && let Some(mode) = publication_mode {
                             use std::os::unix::fs::PermissionsExt as _;
@@ -975,14 +1011,14 @@ impl ProjectFiles {
                     }
                     Err(crate::ports::SftpError::Exists(_)) => return Err(DownloadError::Exists),
                     Err(crate::ports::SftpError::PublicationIncomplete(note)) => {
-                        stage.disable_cleanup(true);
+                        stage.disarm();
                         return Err(DownloadError::PublicationIncomplete(note));
                     }
                     Err(error) => return Err(error.to_string().into()),
                 }
             } else {
-                stage.persist_noclobber(&destination).map_err(|error| {
-                    if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                stage.persist_new(&destination).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
                         DownloadError::Exists
                     } else {
                         error.to_string().into()
@@ -1373,19 +1409,6 @@ impl From<String> for DownloadError {
     fn from(error: String) -> Self {
         Self::Other(error)
     }
-}
-
-async fn create_download_stage(
-    destination: &std::path::Path,
-) -> Result<tempfile::NamedTempFile, String> {
-    let parent = destination
-        .parent()
-        .ok_or("Missing destination directory")?
-        .to_owned();
-    tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(parent))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
 }
 
 enum OpenContent {

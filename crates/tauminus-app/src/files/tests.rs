@@ -18,7 +18,7 @@ fn files() -> (Arc<FakeConnector>, Files) {
     ));
     (
         connector,
-        Files::with_local_replacement_check(connections, |_| true),
+        Files::with_local_replacement_check(connections, |_| true, rand::random),
     )
 }
 

@@ -619,8 +619,9 @@ fn manage_projects_unavailable<R: tauri::Runtime>(app: &tauri::App<R>, reason: &
         tauminus_app::ProjectFiles::new(
             Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
             Arc::new(fs::CharsetFileCodec),
+            tauminus_pty::create_download_stage,
         )
-        .with_local_replacement(tauminus_pty::publish_recorded_local_replacement)
+        .with_local_replacement()
         .with_new_local_file(tauminus_pty::publish_new_local_file),
     ));
     app.manage(Arc::new(tauminus_app::GitChanges::new(Arc::new(
@@ -676,8 +677,9 @@ fn manage_projects<R: tauri::Runtime>(
         tauminus_app::ProjectFiles::new(
             Arc::clone(&host_fs) as Arc<dyn tauminus_app::ports::HostFs>,
             Arc::new(fs::CharsetFileCodec),
+            tauminus_pty::create_download_stage,
         )
-        .with_local_replacement(tauminus_pty::publish_recorded_local_replacement)
+        .with_local_replacement()
         .with_new_local_file(tauminus_pty::publish_new_local_file),
     ));
     let saved = Arc::new(tauminus_app::SshHosts::new(logins, connections));
@@ -773,6 +775,7 @@ fn manage_guard<R: tauri::Runtime>(
         let device = tauri::async_runtime::block_on(guard::device_id(&state))?;
         let helpers = tauminus_app::guard_broker::HelperInstaller::new(
             tauminus_app::guard_broker::InstallerDeps {
+                new_nonce: rand::random,
                 version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
                 links: Arc::clone(saved) as Arc<dyn tauminus_app::guard_broker::InstallLinks>,
                 source: Arc::new(guard::BundledHelpers::new(
@@ -1202,6 +1205,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         tauminus_app::Files::with_local_replacement_check(
             Arc::clone(&connections),
             tauminus_pty::local_replacement_supported,
+            rand::random,
         )
         .with_recovery_directory(config_dir.join("transfers")),
     ));

@@ -2407,24 +2407,18 @@ impl AgentSessions {
     /// Reserves the row and stream capacity before the plain process is started.
     ///
     /// # Errors
-    /// [`AgentError::Cap`] when every stream is taken, or a failed read of the
-    /// system's random source.
+    /// [`AgentError::Cap`] when every stream is taken.
     ///
     /// # Panics
     /// Never: `pty` is a valid runtime id.
     pub fn reserve_plain(
         &self,
         host: &HostRef,
-    ) -> Result<(LaunchToken, SessionKey, AttachSlot), AgentError> {
-        use rand::TryRng as _;
-        let mut bytes = [0_u8; 16];
-        rand::rngs::SysRng
-            .try_fill_bytes(&mut bytes)
-            .map_err(|error| AgentRuntimeError::Failed(error.to_string()))?;
-        let token = LaunchToken::from_bytes(bytes);
+        token: &LaunchToken,
+    ) -> Result<(SessionKey, AttachSlot), AgentError> {
         let key = SessionKey::new(
             host.clone(),
-            tauminus_domain::RuntimeInstance::plain_agent(&token),
+            tauminus_domain::RuntimeInstance::plain_agent(token),
             tauminus_domain::RuntimeId::parse("pty").expect("fixed runtime id"),
         );
         let mut book = self.book();
@@ -2437,7 +2431,7 @@ impl AgentSessions {
             key: key.clone(),
             counted: true,
         };
-        Ok((token, key, slot))
+        Ok((key, slot))
     }
 
     /// Records a plain process only after its actual PTY opened.
