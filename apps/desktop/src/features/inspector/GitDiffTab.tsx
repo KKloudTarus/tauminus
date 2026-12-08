@@ -114,6 +114,10 @@ export function GitDiffTab({
   const [sendPreview, setSendPreview] = useState<SendPreviewState | null>(null);
   const root = useRef<HTMLElement>(null);
   const body = useRef<HTMLDivElement>(null);
+  const noteInput = useRef<HTMLTextAreaElement>(null);
+  const noteOpener = useRef<HTMLButtonElement | null>(null);
+  const noteList = useRef<HTMLElement>(null);
+  const noteCount = useRef<HTMLSpanElement>(null);
   const activeProjectRef = useRef(project);
   const notesTicket = useRef(0);
   const saveTicket = useRef(0);
@@ -228,7 +232,8 @@ export function GitDiffTab({
   }, [git, project, path, scope]);
 
   const startNote = useCallback(
-    (anchor: DiffNoteAnchor) => {
+    (anchor: DiffNoteAnchor, trigger: HTMLButtonElement) => {
+      noteOpener.current = trigger;
       setDraft({
         id: null,
         path,
@@ -243,6 +248,21 @@ export function GitDiffTab({
     },
     [path],
   );
+
+  useLayoutEffect(() => {
+    if (draft) noteInput.current?.focus();
+  }, [draft]);
+
+  const closeDraft = () => {
+    const focused = document.activeElement;
+    if (focused === document.body || noteInput.current?.closest("section")?.contains(focused)) {
+      const opener = noteOpener.current;
+      (opener?.isConnected ? opener : (noteList.current ?? noteCount.current))?.focus();
+    }
+    setDraft(null);
+    setDraftBody("");
+    setDraftError("");
+  };
 
   useEffect(() => {
     const el = body.current;
@@ -309,8 +329,7 @@ export function GitDiffTab({
         body: draftBody,
       });
       if (currentSave !== saveTicket.current || activeProjectRef.current !== targetProject) return;
-      setDraft(null);
-      setDraftBody("");
+      closeDraft();
       await reloadNotes(targetProject);
     } catch (failure) {
       if (currentSave === saveTicket.current && activeProjectRef.current === targetProject) {
@@ -323,7 +342,7 @@ export function GitDiffTab({
     }
   };
 
-  const handleDeleteNote = async (id: string) => {
+  const handleDeleteNote = async (id: string, trigger: HTMLButtonElement) => {
     if (!diffNotes) return;
     const targetProject = project;
     const current = ++notesTicket.current;
@@ -331,6 +350,10 @@ export function GitDiffTab({
     try {
       await diffNotes.delete(targetProject, id);
       if (activeProjectRef.current !== targetProject) return;
+      if (document.activeElement === trigger) {
+        const remaining = notes.some((note) => note.id !== id);
+        (remaining ? noteList.current : noteCount.current)?.focus();
+      }
       if (draft?.id === id) {
         setDraft(null);
         setDraftBody("");
@@ -425,15 +448,15 @@ export function GitDiffTab({
         {openFile && <button onClick={openFile}>Open file</button>}
         {diffNotes ? (
           <span className="git-diff-notes-bar" data-diff-notes-controls="">
-            <span data-testid="diff-note-count">
+            <span data-testid="diff-note-count" ref={noteCount} tabIndex={-1}>
               {notes.length === 1 ? "1 note" : `${String(notes.length)} notes`}
             </span>
             {selectedRange ? (
               <Button
                 size="sm"
                 onMouseDown={(event) => event.preventDefault()}
-                onClick={() => {
-                  startNote(selectedRange);
+                onClick={(event) => {
+                  startNote(selectedRange, event.currentTarget);
                   setSelectedRange(null);
                 }}
               >
@@ -483,6 +506,7 @@ export function GitDiffTab({
             {(control) => (
               <Textarea
                 {...control}
+                ref={noteInput}
                 rows={3}
                 value={draftBody}
                 onChange={(event) => {
@@ -493,16 +517,7 @@ export function GitDiffTab({
             )}
           </Field>
           <div className="diff-note-composer-actions">
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={savingNote}
-              onClick={() => {
-                setDraft(null);
-                setDraftBody("");
-                setDraftError("");
-              }}
-            >
+            <Button size="sm" variant="ghost" disabled={savingNote} onClick={closeDraft}>
               Cancel
             </Button>
             <Button
@@ -518,7 +533,7 @@ export function GitDiffTab({
         </section>
       ) : null}
       {diffNotes && (shownNotes.length > 0 || otherFileNotes.length > 0) ? (
-        <section className="diff-notes-list" aria-label="Diff notes">
+        <section className="diff-notes-list" aria-label="Diff notes" ref={noteList} tabIndex={-1}>
           {otherFileNotes.length > 0 ? (
             <div className="diff-notes-other-bar">
               <Button
@@ -547,7 +562,8 @@ export function GitDiffTab({
                         size="sm"
                         variant="ghost"
                         aria-label={`Edit note on ${anchor}`}
-                        onClick={() => {
+                        onClick={(event) => {
+                          noteOpener.current = event.currentTarget;
                           setDraft({
                             id: note.id,
                             path: note.path,
@@ -567,7 +583,7 @@ export function GitDiffTab({
                         size="sm"
                         variant="ghost"
                         aria-label={`Delete note on ${anchor}`}
-                        onClick={() => void handleDeleteNote(note.id)}
+                        onClick={(event) => void handleDeleteNote(note.id, event.currentTarget)}
                       >
                         Delete
                       </Button>

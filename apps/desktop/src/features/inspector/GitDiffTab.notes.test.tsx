@@ -4,6 +4,7 @@
 import "@/app/styles.css";
 import "./inspector.css";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
@@ -299,6 +300,39 @@ const SAMPLE_HUNKS: Record<string, GitDiffHunkView[]> = {
 };
 
 describe("GitDiffTab diff line notes", () => {
+  it("focuses the note editor from the gutter and returns focus after Save, Cancel and Delete", async () => {
+    const git = new FakeGitClient();
+    mockPatch(git, SAMPLE_HUNKS);
+    const view = await render(
+      <GitDiffTab git={git} project="app" path="src/api.ts" diffNotes={fakeDiffNotes()} />,
+    );
+    const gutter = view.getByRole("button", { name: "Add note on line 4" });
+    const note = view.getByRole("textbox", { name: "Note" });
+    await expect.element(gutter).toBeVisible();
+    gutter.element().focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(note).toHaveFocus();
+    await userEvent.keyboard("Check the retry count{Tab}{Tab}{Enter}");
+    await expect.element(gutter).toHaveFocus();
+
+    const edit = view.getByRole("button", { name: "Edit note on src/api.ts:L4" });
+    await expect.element(edit).toBeVisible();
+    edit.element().focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(note).toHaveFocus();
+    await expect.element(note).toHaveValue("Check the retry count");
+    await userEvent.keyboard("{Tab}{Enter}");
+    await expect.element(edit).toHaveFocus();
+    await userEvent.keyboard("{Tab}");
+    await expect
+      .element(view.getByRole("button", { name: "Delete note on src/api.ts:L4" }))
+      .toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    const count = view.getByTestId("diff-note-count");
+    await expect.element(count).toHaveTextContent("0 notes");
+    await expect.element(count).toHaveFocus();
+  });
+
   it("sends a note to the project agent in one paste with path and line and no trailing newline (AC #1, AC #6)", async () => {
     const harness = createHarness();
     const added = await harness.projects.add({
