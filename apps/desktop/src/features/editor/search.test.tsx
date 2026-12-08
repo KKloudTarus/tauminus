@@ -19,7 +19,10 @@ function setup() {
   });
   const load = vi.fn<() => Promise<Search>>(() => pending);
   const createState = (doc: string) =>
-    EditorState.create({ doc, extensions: documentSearch(load) });
+    EditorState.create({
+      doc,
+      extensions: [EditorState.allowMultipleSelections.of(true), documentSearch(load)],
+    });
   const view = new EditorView({ parent: document.body, state: createState("apple pear apple") });
   views.push(view);
   view.focus();
@@ -96,3 +99,42 @@ it("keeps focus in the editor when Escape cancels pending Find", async () => {
   expect(view.dom.querySelector("input")).toBeNull();
   expect(view.state.doc.toString()).toBe("apple pear apple");
 });
+
+it("applies two early Mod-d commands in the same order as the native keymap", async () => {
+  const { view, ready } = setup();
+  const { selectNextOccurrence } = await import("@codemirror/search");
+  const reference = new EditorView({
+    state: EditorState.create({
+      doc: view.state.doc,
+      extensions: EditorState.allowMultipleSelections.of(true),
+    }),
+  });
+  views.push(reference);
+  selectNextOccurrence(reference);
+  selectNextOccurrence(reference);
+  await userEvent.keyboard("{Control>}dd{/Control}");
+  await ready();
+  await expect
+    .poll(() => view.state.selection.toJSON())
+    .toEqual(reference.state.selection.toJSON());
+});
+
+it.each(["move the caret", "leave the editor"])(
+  "abandons an early Mod-d when I %s",
+  async (action) => {
+    const { view, ready } = setup();
+    await userEvent.keyboard("{Control>}d{/Control}");
+    if (action === "move the caret") {
+      view.dispatch({ selection: { anchor: 7 } });
+    } else {
+      const button = document.createElement("button");
+      view.dom.after(button);
+      button.focus();
+      button.remove();
+    }
+    const before = view.state.selection.toJSON();
+    await ready();
+    await new Promise(requestAnimationFrame);
+    expect(view.state.selection.toJSON()).toEqual(before);
+  },
+);

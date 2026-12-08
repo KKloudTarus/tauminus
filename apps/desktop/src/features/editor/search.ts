@@ -36,7 +36,8 @@ export function documentSearch(
       alive = true;
       loading = false;
       input: HTMLInputElement | undefined;
-      command: Open | Select | undefined;
+      command: Open | undefined;
+      selections: Select[] = [];
       submit: "next" | "previous" | undefined;
       readonly view: EditorView;
       readonly listeners = new AbortController();
@@ -46,6 +47,12 @@ export function documentSearch(
         this.selection();
       }
       update(update: ViewUpdate) {
+        if (
+          update.selectionSet ||
+          update.docChanged ||
+          (update.focusChanged && !this.view.hasFocus)
+        )
+          this.selections.length = 0;
         if (update.selectionSet || update.docChanged) this.selection();
       }
       selection() {
@@ -60,12 +67,14 @@ export function documentSearch(
           .then((module) => {
             loaded = module;
             if (!this.alive) return;
-            const { view, command, input, submit } = this;
+            const { view, command, input, submit, selections } = this;
+            const selected = view.hasFocus ? selections.slice() : [];
             const focused = input && view.root.activeElement === input;
             const value = input?.value;
             const start = input?.selectionStart;
             const end = input?.selectionEnd;
             view.dispatch({ effects: slot.reconfigure(extensions(module)) });
+            for (const select of selected) module[select](view);
             if (!command || (input && !focused)) return;
             module[command](view);
             if (!input || value === undefined) return;
@@ -98,8 +107,10 @@ export function documentSearch(
           (this.view.state.selection.main.empty || this.view.state.selection.ranges.length > 1)
         )
           return false;
-        this.command = command;
-        if (command !== "selectNextOccurrence" && command !== "selectSelectionMatches") {
+        if (command === "selectNextOccurrence" || command === "selectSelectionMatches") {
+          this.selections.push(command);
+        } else {
+          this.command = command;
           // Own the first keystrokes synchronously, even on a slow asset read.
           const { view } = this;
           const field = (this.input ??= view.dom.ownerDocument.createElement("input"));
@@ -137,6 +148,7 @@ export function documentSearch(
         this.input?.remove();
         this.input = undefined;
         this.command = undefined;
+        this.selections.length = 0;
         this.submit = undefined;
         if (focused) this.view.focus();
       }

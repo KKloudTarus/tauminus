@@ -90,7 +90,7 @@ already loaded at startup and, for languages, by the editor.
 
 | First use | Uncached gzip bytes | Budget | Result |
 | --- | ---: | ---: | --- |
-| Editor | 109,615 | < 110,000 | Passed |
+| Editor | 109,673 | < 110,000 | Passed |
 | Markdown with its automatic preview, after editor startup | 97,817 | < 75,000 | Missed |
 | Largest other language (HTML) | 69,991 | < 75,000 | Passed |
 
@@ -98,8 +98,8 @@ Run `pnpm exec vitest run --project build src/features/editor/bundle.test.ts`
 from `apps/desktop` to reproduce the totals. Opening Find or selecting text
 loads the search extensions. The editor previously opened with 114,218 B.
 The Markdown preview loads automatically and accounts for 12,495 B. The full
-startup, editor and Markdown path used 962,769 B of JavaScript, counting each
-file once. [Production build and Chromium search tests](https://github.com/hofang42/tauminus/actions/runs/48040256607).
+startup, editor and Markdown path used 962,826 B of JavaScript, counting each
+file once. [Production build and Chromium search tests](https://github.com/hofang42/tauminus/actions/runs/48041503447).
 
 The default suite enforces the editor and the eleven passing language budgets.
 It reports the remaining Markdown miss tracked in #224. The Bench workflow
