@@ -29,7 +29,7 @@ export class FrameCounter {
   finish(at: number): void {
     if (this.#last === undefined) return;
     const gap = at - this.#last;
-    this.dropped += Math.floor(gap / FRAME_MS);
+    this.dropped += Math.floor((gap * 60) / 1000);
     this.maxGapMs = Math.max(this.maxGapMs, gap);
   }
 

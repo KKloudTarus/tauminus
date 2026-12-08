@@ -63,7 +63,7 @@ def check(report):
     # Each refresh gap rounds to the nearest 60 Hz period in FrameCounter.
     # The final partial gap has no delivered frame and counts full missed deadlines.
     tail = coverage["frameTailMs"]
-    tail_drops = math.floor(tail / (1000 / 60))
+    tail_drops = math.floor(tail * 60 / 1000)
     if (shown <= 0 or not 0 <= tail <= scenario["maxGapMs"] or lost < tail_drops
             or not math.isclose(frames or 0, lost / (shown + lost))
             or end - start - tail > (1.5 * shown + lost - tail_drops) * 1000 / 60 + 1

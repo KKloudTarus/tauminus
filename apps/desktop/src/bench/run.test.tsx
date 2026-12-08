@@ -438,6 +438,34 @@ it("stops counting mixed frames at flood completion when the next callback arriv
   }
 });
 
+it.each(["start", "probe"])("releases the frame observer when %s fails", async (failure) => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+  const quiet = {
+    benchmarkOutput: undefined,
+    get terminal(): Terminal {
+      throw new Error("probe failed");
+    },
+  };
+  try {
+    const result = scenario(
+      "failed workload",
+      failure === "probe" ? quiet : undefined,
+      undefined,
+      () => {
+        if (failure === "start") throw new Error("start failed");
+      },
+      () => false,
+      2000,
+      true,
+    );
+    vi.advanceTimersToNextFrame();
+    await expect(result).rejects.toThrow(failure + " failed");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(["start", "end"])(
   "counts a stalled frame at the %s of a measured scenario",
   async (boundary) => {

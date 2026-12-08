@@ -101,6 +101,16 @@ class MixedBudgetTest(unittest.TestCase):
         self.assertTrue(check(self.report))
         self.assertAlmostEqual(self.report["frameBudget"]["stalledShareAt60Hz"], 195 / 3600)
 
+    def test_terminal_refresh_deadline_and_exact_five_percent_budget(self):
+        for tail, lost, invalid in ((249.999, 14, False), (250, 14, True),
+                                    (249.999, 179, False), (250, 180, True)):
+            with self.subTest(tail=tail, lost=lost):
+                report = copy.deepcopy(self.report)
+                scenario = report["scenario"]
+                scenario.update(frames=3600, maxGapMs=250, droppedShare=lost / (3600 + lost))
+                scenario["coverage"].update(frameTailMs=tail, droppedFrames=lost)
+                self.assertEqual(bool(check(report)), invalid)
+
 
 if __name__ == "__main__":
     unittest.main()

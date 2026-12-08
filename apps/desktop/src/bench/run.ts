@@ -251,40 +251,44 @@ export async function scenario(
   };
   let pendingFrame = requestAnimationFrame(frame);
   const startedAt = performance.timeOrigin + firstFrame;
-  start();
   const probes: (ProbeTiming & { index: number })[] = [];
-  const until = performance.now() + timeoutMs;
   let completed = false;
-  let nextNote = performance.now() + 60_000;
-  while (performance.now() < until) {
-    if (quiet && watched && performance.now() > nextNote) {
-      nextNote += 60_000;
-      const last = tail(watched, 1).slice(0, 60);
-      note(
-        quiet,
-        `${name}: ${probes.length} probes, ${counter.frames} frames, last line ${JSON.stringify(last)}`,
-      );
+  let end: number;
+  try {
+    start();
+    const until = performance.now() + timeoutMs;
+    let nextNote = performance.now() + 60_000;
+    while (performance.now() < until) {
+      if (quiet && watched && performance.now() > nextNote) {
+        nextNote += 60_000;
+        const last = tail(watched, 1).slice(0, 60);
+        note(
+          quiet,
+          `${name}: ${probes.length} probes, ${counter.frames} frames, last line ${JSON.stringify(last)}`,
+        );
+      }
+      // oxlint-disable-next-line no-await-in-loop -- one probe at a time, 250 ms apart
+      if (quiet) probes.push({ index: probes.length, ...(await probe(quiet)) });
+      if (done()) {
+        completed = true;
+        break;
+      }
+      // oxlint-disable-next-line no-await-in-loop -- paces the probes
+      await sleep(250);
     }
-    // oxlint-disable-next-line no-await-in-loop -- one probe at a time, 250 ms apart
-    if (quiet) probes.push({ index: probes.length, ...(await probe(quiet)) });
-    if (done()) {
-      completed = true;
-      break;
+    workFinished = performance.now();
+    end = workFinished;
+    if (captureCoverage) {
+      // The last flood marker ends the mixed workload. A callback delivered later
+      // belongs to the quiet period, even if the display is still catching up.
+      counter.finish(end);
+    } else {
+      end = await new Promise<number>((resolve) => {
+        finishAfterPaint = resolve;
+      });
     }
-    // oxlint-disable-next-line no-await-in-loop -- paces the probes
-    await sleep(250);
-  }
-  workFinished = performance.now();
-  let end = workFinished;
-  if (captureCoverage) {
-    // The last flood marker ends the mixed workload. A callback delivered later
-    // belongs to the quiet period, even if the display is still catching up.
+  } finally {
     cancelAnimationFrame(pendingFrame);
-    counter.finish(end);
-  } else {
-    end = await new Promise<number>((resolve) => {
-      finishAfterPaint = resolve;
-    });
   }
   const { latencyMs, p99Probe, lastProbe } = summarizeProbes(probes);
   const endedAt = performance.timeOrigin + end;

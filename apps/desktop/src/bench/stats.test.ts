@@ -23,6 +23,22 @@ describe("FrameCounter", () => {
     for (let i = 0; i < 10; i += 1) counter.tick(i * FRAME_MS * 1.2);
     expect(counter.dropped).toBe(0);
   });
+
+  it.each([
+    [250, 180],
+    [249.999, 179],
+  ])("counts full 60 Hz deadlines through a %s ms terminal gap", (tailMs, expectedDrops) => {
+    const counter = new FrameCounter();
+    counter.tick(0);
+    for (let i = 1; i <= 165; i++) counter.tick(i * 32);
+    // Spread the remaining callbacks evenly before the terminal gap.
+    const remaining = 60_000 - tailMs - 165 * 32;
+    for (let i = 1; i <= 3435; i++) counter.tick(165 * 32 + (remaining * i) / 3435);
+    counter.finish(60_000);
+    expect(counter.frames).toBe(3600);
+    expect(counter.dropped).toBe(expectedDrops);
+    expect(counter.dropped / 3600 >= 0.05).toBe(tailMs === 250);
+  });
 });
 
 it("summarizes readonly numeric samples and returns NaN for empty ranks", () => {
