@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import type { GitClient, GitRefreshTriggerSpec } from "@/ipc/git.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import { PhoneInput } from "./PhoneInput.tsx";
@@ -177,10 +178,13 @@ export function PhoneTerminalHeader({
   const title = active ? names.get(active.id) || "Terminal" : "Terminal";
   const Icon = icons[active?.kind ?? "terminal"];
   const choose = (tab: Tab, pane?: string) => {
-    workspace.activateTab(tab.id);
-    if (pane) workspace.focusPane(pane);
-    setSheet(false);
-    requestAnimationFrame(() => shell.focusActivePane());
+    // Closing the sheet restores its opener. Focus the chosen pane after that cleanup.
+    flushSync(() => {
+      workspace.activateTab(tab.id);
+      if (pane) workspace.focusPane(pane);
+      setSheet(false);
+    });
+    shell.focusShownPane();
   };
   return (
     <>
