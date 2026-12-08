@@ -141,21 +141,26 @@
 .tm-phone-host-actions [aria-disabled="true"] {
   color: var(--tm-muted);
 }
-.tm-scrim:has(> .tm-phone-host-page) {
-  padding: 0;
-}
-.tm-phone-host-page.tm-dialog {
-  width: 100%;
-  height: 100dvh;
-  max-height: 100dvh;
-  max-width: 100%;
-  border: 0;
-  border-radius: 0;
-  padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
-}
-.tm-phone-host-page .tm-dialog-head .tm-icon-btn {
-  order: -1;
-  flex: none;
+/* Phones 640?759px wide still use a full-screen Hosts route. Narrower or
+   shorter dialog containers already get the shared compact treatment. */
+@container dialog-viewport (width >= 640px) and (height >= 560px) {
+  .tm-phone-host-page.tm-dialog {
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    max-width: none;
+    border: 0;
+    border-radius: 0;
+    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  }
+  .tm-phone-host-page .tm-dialog-head > .tm-dialog-back {
+    display: inline-flex;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .tm-phone-host-page .tm-dialog-head > .tm-dialog-close {
+    display: none;
+  }
 }
 .tm-phone-host-page .inspector-tabs[hidden] {
   display: none;

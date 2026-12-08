@@ -469,7 +469,9 @@ export function AddHostDialog({
     body = <FirstKey prompt={verify.prompt} />;
     footer = (
       <>
-        <Button onClick={back}>Back</Button>
+        <Button className="tm-step-back" onClick={back}>
+          Back
+        </Button>
         <Button
           variant="primary"
           data-autofocus
@@ -496,7 +498,12 @@ export function AddHostDialog({
     // Cancel waits too once the try is sent, as it may write the key.
     footer = (
       <>
-        <Button disabled={busy !== undefined} reason="Replacing the saved key" onClick={back}>
+        <Button
+          disabled={busy !== undefined}
+          reason="Replacing the saved key"
+          className="tm-step-back"
+          onClick={back}
+        >
           Back
         </Button>
         <Button
@@ -529,7 +536,7 @@ export function AddHostDialog({
       <output className="block text-sm text-muted">{busy ?? `Signing in to ${target}…`}</output>
     );
     footer = (
-      <Button disabled reason="Signing in" data-autofocus>
+      <Button disabled reason="Signing in" className="tm-step-back" data-autofocus>
         Back
       </Button>
     );
@@ -587,11 +594,15 @@ export function AddHostDialog({
   const [stepNow, stepFailed]: [Step, boolean] = environment
     ? [environment.step, environment.failed]
     : [step, failure !== undefined && step === "connection"];
+  const goBack = environment?.back ?? (step === "verify" ? back : undefined);
   const stepsShown = environment !== undefined || step !== "connection" || failure !== undefined;
 
   return (
     <Dialog
-      {...(phone && { className: "tm-phone-host-page", backLabel: "Back to Hosts" })}
+      {...(phone && {
+        className: "tm-phone-host-page",
+        ...(!goBack && { backLabel: "Back to Hosts" }),
+      })}
       size={inHostTools ? "lg" : "md"}
       {...(inHostTools ? { className: "tm-host-tools", label: "Host tools" } : {})}
       title={inHostTools ? "Host tools" : host ? `Check ${host.label}` : "Add host"}
@@ -604,6 +615,15 @@ export function AddHostDialog({
       dismissBlocked={savingImport ? "Waiting for the import result" : undefined}
       leaveRef={leave}
       onClose={close}
+      onBack={goBack}
+      backBlocked={
+        environment?.backBlocked ??
+        (step === "verify" && !verify
+          ? "Signing in"
+          : verify?.kind === "changed" && busy !== undefined
+            ? "Replacing the saved key"
+            : undefined)
+      }
       footer={footer}
     >
       <div ref={content} className="relative">
