@@ -86,7 +86,7 @@ function defaultCapabilities(family?: HostFamilyView): AgentCapabilitiesView[] {
       guardedLaunch: codexGuard,
       status: "osc7501",
       statusNote:
-        "Guarded Codex (0.172.0) runs through the read-only app-server proxy, where known-safe read commands stay unprompted; per-run hooks need your consent for this host and folder",
+        "Codex runs per-run hooks only with a flag that needs your yes for this host and folder",
       structured: available,
       resume: available,
       preToolHook: { state: "needsConsent", reason: "Codex per-run hooks require your consent." },

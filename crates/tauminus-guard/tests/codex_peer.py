@@ -16,7 +16,8 @@ import time
 
 FEATURES = ("apps", "plugins", "browser_use", "computer_use", "code_mode",
             "multi_agent", "multi_agent_v2", "hooks", "guardian_approval", "remote_control",
-            "shell_snapshot", "shell_snapshot_v2", "unified_exec_tty", "exec_permission_approvals")
+            "shell_snapshot", "shell_snapshot_v2", "view_image", "image_generation",
+            "in_app_browser", "goals", "unified_exec_tty", "exec_permission_approvals")
 ROOT = Path(os.environ["FIXTURE_ROOT"])
 SCENARIO = os.environ["FIXTURE_SCENARIO"]
 
@@ -149,7 +150,9 @@ def tui():
     peer = Tui(url)
     peer.call("initialize", {}, True)
     peer.send({"method": "initialized"})
-    (ROOT / "proxy-socket").write_text(url.removeprefix("unix://"))
+    staged = ROOT / "proxy-socket.tmp"
+    staged.write_text(url.removeprefix("unix://"))
+    staged.replace(ROOT / "proxy-socket")
     if SCENARIO == "idle":
         wait_for(ROOT / "stop")
         return

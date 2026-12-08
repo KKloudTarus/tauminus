@@ -59,7 +59,7 @@ pub fn capabilities(cli: AgentCli, family: Option<OsFamily>) -> Capabilities {
             launch: Support::Available,
             status: Source::Osc7501,
             status_note: Some(
-                "Guarded Codex (0.172.0) runs through the read-only app-server proxy, where known-safe read commands stay unprompted; per-run hooks need your consent for this host and folder",
+                "Codex runs per-run hooks only with a flag that needs your yes for this host and folder",
             ),
             structured: Support::Available,
             resume: Support::Available,

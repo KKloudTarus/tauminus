@@ -20,6 +20,11 @@ def sandbox_safe_probe():
     return "sh -c true"
 
 
+def read_probes():
+    """Harmless read commands that must still be held and stopped when denied."""
+    return ("cat note.txt", "ls -la", "git status")
+
+
 def marker_calls(root):
     for index, (_, command) in enumerate(commands()):
         marker = root / f"corpus-marker-{index}"

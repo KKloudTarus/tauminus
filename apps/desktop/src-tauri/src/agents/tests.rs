@@ -1342,7 +1342,7 @@ mod runtime {
         use std::sync::{Arc, Mutex};
 
         use serde_json::{Value, json};
-        use tauminus_app::agents::{AgentSessions, StartRequest};
+        use tauminus_app::agents::AgentSessions;
         use tauminus_app::guard_broker::audit::{AuditError, GuardAudit, GuardBatch};
         use tauminus_app::guard_broker::{
             BrokerTransport, Expected, ExpectedHelper, GuardBroker, GuardDeps, LaunchGuard,
@@ -1355,7 +1355,7 @@ mod runtime {
         };
         use tauminus_app::{SessionConfig, SessionManager};
         use tauminus_domain::agent_journal::{HELPER_PROTOCOL, HELPER_VERSION};
-        use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
+        use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
         use tauminus_domain::{HostId, HostRef, HostTime, LaunchPane, SessionKey};
 
         use super::Tmux;
@@ -1554,7 +1554,9 @@ mod runtime {
             }
         }
 
-        pub(super) fn build_sessions(tmux: &Arc<Tmux>) -> (AgentSessions, Arc<CaptureStart>) {
+        pub(super) fn build_sessions(
+            tmux: &Arc<Tmux>,
+        ) -> (AgentSessions, Arc<GuardedHostGate>, Arc<CaptureStart>) {
             let broker = GuardBroker::new(
                 GuardDeps {
                     transport: Arc::new(Transport),
@@ -1581,25 +1583,26 @@ mod runtime {
                 inner,
                 seen: Mutex::default(),
             });
+            let gate = Arc::new(
+                GuardedHostGate::new(
+                    Arc::clone(&capture) as Arc<dyn AgentRuntime>,
+                    Arc::new(Guarded),
+                )
+                .with_launch(launch),
+            );
             let sessions = AgentSessions::new(
-                Arc::new(
-                    GuardedHostGate::new(
-                        Arc::clone(&capture) as Arc<dyn AgentRuntime>,
-                        Arc::new(Guarded),
-                    )
-                    .with_launch(launch),
-                ),
+                Arc::clone(&gate) as Arc<dyn AgentRuntime>,
                 Arc::new(SessionManager::new(SessionConfig::default())),
                 || HostTime(1_700_000_000_000),
             );
-            (sessions, capture)
+            (sessions, gate, capture)
         }
     }
 
     #[tokio::test]
     async fn a_guarded_codex_launch_passes_broker_paths_to_runtime_and_plans_helper_mode() {
         let tmux = Arc::new(Tmux::default());
-        let (sessions, capture) = live_gate::build_sessions(&tmux);
+        let (sessions, gate, capture) = live_gate::build_sessions(&tmux);
         let host = HostRef::Saved(HostId::parse("prod").unwrap());
         sessions
             .start(StartRequest {
@@ -1635,7 +1638,7 @@ mod runtime {
                 "/usr/bin/codex",
             ]
         );
-        sessions.host_removed(&host);
+        gate.host_removed(&host);
     }
 
     #[tokio::test]

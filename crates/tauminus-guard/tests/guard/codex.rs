@@ -245,7 +245,8 @@ fn terminating_guarded_codex_removes_the_private_socket_directory() {
         thread::sleep(Duration::from_millis(20));
     }
     let socket = PathBuf::from(fs::read_to_string(path).unwrap());
-    assert!(socket.exists());
+    assert!(socket.is_absolute() && socket.exists());
+    assert!(socket.parent().unwrap().exists());
     kill(
         Pid::from_raw(i32::try_from(child.id()).unwrap()),
         Signal::SIGTERM,

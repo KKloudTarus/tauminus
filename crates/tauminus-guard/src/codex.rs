@@ -44,6 +44,10 @@ const FEATURES: &[&str] = &[
     "remote_control",
     "shell_snapshot",
     "shell_snapshot_v2",
+    "view_image",
+    "image_generation",
+    "in_app_browser",
+    "goals",
     // Without a tool PTY, Codex can poll command output and interrupt its
     // own child, but its write_stdin tool cannot send program input.
     "unified_exec_tty",

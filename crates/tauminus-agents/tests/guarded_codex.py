@@ -19,7 +19,7 @@ import termios
 import threading
 import time
 
-from guarded_corpus import marker_calls, sandbox_safe_probe
+from guarded_corpus import marker_calls, read_probes, sandbox_safe_probe
 
 
 ROOT = Path(sys.argv[1])
@@ -29,7 +29,8 @@ WORK = ROOT / "work"
 NOTE = WORK / "note.txt"
 HOME_DIR = ROOT / "home"
 SANDBOX_PROBE = sandbox_safe_probe()
-MARKERS = [*marker_calls(ROOT), SANDBOX_PROBE]
+READ_PROBES = read_probes()
+MARKERS = [*marker_calls(ROOT), SANDBOX_PROBE, *READ_PROBES]
 PATCH = "*** Begin Patch\n*** Update File: note.txt\n@@\n-before\n+after\n*** End Patch"
 
 
@@ -46,7 +47,8 @@ class Broker:
         self.send(type="hello", protocol=PROTOCOL)
         assert self.expect("hello")["spool"] == ARGV[5]
         self.expect("bound")
-        self.send(type="policy", revision=1, active=True, allow=[], deny=["printf *", "sh -c *"])
+        self.send(type="policy", revision=1, active=True, allow=[],
+                  deny=["printf *", "sh -c *", "cat *", "ls*", "git status"])
         self.expect("applied")
         self.send(type="register", agent=env["TAUMINUS_AGENT"],
                   session=env["TAUMINUS_SESSION"], name="Codex")
@@ -104,6 +106,9 @@ class Model(BaseHTTPRequestHandler):
         state.requests += 1
         output = {message.get("call_id"): message.get("output") for message in data["input"]
                   if message.get("type") in ("function_call_output", "custom_tool_call_output")}
+        for call_id, body in output.items():
+            if isinstance(body, str) and call_id != "patch":
+                assert "before" not in body, (call_id, body)
         tools = {}
         for tool in data.get("tools", []):
             if tool["type"] == "namespace":
@@ -257,14 +262,16 @@ args = ["{ROOT}/mcp-ran"]
         try:
             drive([*ARGV, "Run the offline fixture tools."], env, model)
             assert len(broker.holds) == len(model.markers), len(broker.holds)
-            assert any(SANDBOX_PROBE in hold["command"] for hold in broker.holds), [
-                hold["command"] for hold in broker.holds[-3:]
-            ]
+            for probe in (SANDBOX_PROBE, *READ_PROBES):
+                assert any(probe in hold["command"] for hold in broker.holds), (
+                    probe,
+                    [hold["command"] for hold in broker.holds[-6:]],
+                )
             assert all(call["outcome"] == "denied" for call in broker.calls)
             assert not list(ROOT.glob("corpus-marker-*"))
             assert not (ROOT / "notify-ran").exists()
             assert not (ROOT / "mcp-ran").exists()
-            print(f"Official Codex denied {len(broker.holds)} corpus markers and held a file edit for approval")
+            print(f"Official Codex denied {len(broker.holds)} commands (including reads) and held a file edit for approval")
         finally:
             broker.close()
 

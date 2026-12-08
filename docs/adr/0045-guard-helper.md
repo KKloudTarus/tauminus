@@ -916,10 +916,11 @@ Where the plan or the spec and an ADR disagree, the ADR records the decision.
     unless `config/read` confirms `approval_policy = "on-request"`,
     `approvals_reviewer = "user"`, `sandbox_mode = "read-only"`,
     `web_search = "disabled"`, `notify = []`, `allow_login_shell = false`,
-    all unsafe feature flags and MCP servers disabled, no managed requirement
-    or unsafe managed layer in `configRequirements/read`/`config/read`, and no
-    `.rules` file (or symlink) under `CODEX_HOME/rules`, `/etc/codex/rules`,
-    or any ancestor `.codex/rules`.
+    `view_image`, `image_generation`, `in_app_browser`, `goals`, and all MCP
+    servers via `config/read`, no managed requirement or unsafe managed layer
+    in `configRequirements/read`/`config/read`, and no `.rules` file (or
+    symlink) under `CODEX_HOME/rules`, `/etc/codex/rules`, or any ancestor
+    `.codex/rules`.
   - Per-turn proxy & revision recheck: only allow-listed JSON-RPC methods and
     server notifications cross the proxy; `thread/*` and `turn/start` strip
     override fields (`sandbox`/`sandboxPolicy`, `permissions`, `config`, etc.)
@@ -929,17 +930,23 @@ Where the plan or the spec and an ADR disagree, the ADR records the decision.
     TUI acceptance, `Phase::Rechecking` sends a `Request::Probe` pinned to the
     broker's `expected_revision`, declining and spooling (`policy-changed` or
     broker loss) if policy changed during the TUI prompt.
-  - Known limit under `untrusted` + read-only sandbox: Codex's built-in
-    known-safe read commands (for example `ls` or `cat`) execute inside the
-    read-only sandbox without emitting `item/commandExecution/requestApproval`,
-    so host `deny` rules targeting those read commands are not seen by the
-    broker under `0.172.0`. Non-safe commands that succeed inside a read-only
-    sandbox (such as `sh -c true`) still ask for approval under
-    `untrusted` and are held by the broker.
+  - Read-command interception verified on `0.172.0`: under Codex `0.172.0`,
+    `approval_policy = "untrusted"` (`unless-trusted`) requires approval before
+    running any command unless an explicit `.rules` exec-policy allows it (and
+    all `.rules` / managed overlays fail closed). Empirically against official
+    `codex-cli 0.172.0`, `on-request` ran `cat note.txt`, `cat /etc/hostname`,
+    `ls`, `pwd`, `echo hi`, and `git status` with 0/6 approval prompts, while
+    `untrusted` prompted on all 31 tested read commands (including `cat`, `ls`,
+    `head`, `tail`, `grep`, `rg`, `find`, `wc`, `git status`, `pwd`, and
+    `echo`) and executed 0 when declined. With `view_image` and all auxiliary
+    tools disabled, only `exec_command`, `write_stdin`, `request_user_input`,
+    and TUI-approved patches remain reachable.
   - Offline vendor verification (`M6-07` acceptance): set
     `TAUMINUS_CODEX_CLI` to the official Codex `0.172.0` executable and run
     (requires Python 3 and a local PTY; connects only to a loopback fixture
-    model server with 0 token usage):
+    model server with 0 token usage; verifies 434 corpus markers, `sh -c true`,
+    and harmless read commands `cat note.txt`, `ls -la`, `git status` are all
+    held by the broker and never execute when denied):
 
   ```sh
   TAUMINUS_CODEX_CLI=/path/to/codex-0.172.0 \
