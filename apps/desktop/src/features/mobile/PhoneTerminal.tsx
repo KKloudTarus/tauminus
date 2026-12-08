@@ -22,6 +22,7 @@ import {
 import { connectionName, connectionOf } from "@/features/hosts/host-status.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { sessionHost } from "@/features/workspace/session-place.ts";
+import { TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
 import { HOME_PROJECT, type Tab } from "@/features/workspace/workspace.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import "./phone-terminal.css";
@@ -81,10 +82,17 @@ function PaneName({
     terminal?.subscribe ?? noSubscribe,
     () => terminal?.title || terminal?.defaultTitle,
   );
+  const activity = useSyncExternalStore(
+    terminal?.subscribe ?? noSubscribe,
+    () => terminal?.getActivity() ?? "idle",
+  );
   return (
     <>
-      Pane {number}
-      {title ? ", " + title : ""}
+      <span>
+        Pane {number}
+        {title ? ", " + title : ""}
+      </span>
+      {activity !== "idle" && <small className="shrink-0">{TAB_ACTIVITY_LABEL[activity]}</small>}
     </>
   );
 }
@@ -293,9 +301,7 @@ export function PhoneTerminalHeader({
                             onClick={() => choose(tab, pane)}
                           >
                             <TerminalMark size={15} />
-                            <span>
-                              <PaneName terminal={workspace.terminal(pane)} number={index + 1} />
-                            </span>
+                            <PaneName terminal={workspace.terminal(pane)} number={index + 1} />
                           </button>
                         </li>
                       ))}
