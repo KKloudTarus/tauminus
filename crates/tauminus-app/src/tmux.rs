@@ -641,6 +641,9 @@ struct PaneState {
     ended: Option<TerminalEvent>,
     /// Its cursor, read just before its screen.
     cursor: Option<PaneCursor>,
+    /// Fresh mode declarations from this pane while its screen capture is pending.
+    capture_paste: Option<Box<capture_paste::CapturePaste>>,
+    capture_paused: bool,
     /// The showing's first guarded capture was answered: tmux holds the pane
     /// in the window the showing is for. No input is sent before.
     confirmed: bool,
@@ -1063,6 +1066,9 @@ impl TmuxSessions {
         }
         transition(&mut state, Event::Begin);
         state.phase = Phase::Capturing;
+        state.cursor = None;
+        state.capture_paste = None;
+        state.capture_paused = false;
         state.confirmed = false;
         state.behind = false;
         // Output before the capture is in the screen it reads: the showing's
@@ -1601,6 +1607,11 @@ impl Control {
             return;
         }
         state.cursor = lines.first().and_then(|l| PaneCursor::parse(l));
+        if let Some(on) = state.cursor.and_then(|c| c.bracket_paste)
+            && let Some(paste) = &mut state.capture_paste
+        {
+            paste.native_mode(on);
+        }
     }
 
     /// The screen tmux read for a capture, installed only while the
@@ -1617,7 +1628,14 @@ impl Control {
             self.log_stale(format!("screen for {pane} of generation {generation}"));
             return false;
         }
-        let cursor = state.cursor.take();
+        let mut cursor = state.cursor.take();
+        let observed = state.capture_paste.take();
+        if let (Some(c), Some(paste)) = (&mut cursor, observed) {
+            // A later reset or unfinished sequence also invalidates a native ON.
+            if c.bracket_paste != Some(false) {
+                c.bracket_paste = paste.observed();
+            }
+        }
         let mut installed = false;
         // A failed read (the pane gone) is no screen.
         if state.phase == Phase::Capturing && ok {
@@ -2153,6 +2171,23 @@ impl Reader {
             ControlEvent::Output { pane, data } => {
                 if let Some(shared) = lock(&control.panes).get(&pane).cloned() {
                     let mut state = lock(&shared.state);
+                    if state.phase == Phase::Capturing
+                        && !state.capture_paused
+                        && state.ended.is_none()
+                        && !data.is_empty()
+                    {
+                        let native_mode = state.cursor.and_then(|c| c.bracket_paste);
+                        state
+                            .capture_paste
+                            .get_or_insert_with(|| {
+                                let mut paste = Box::<capture_paste::CapturePaste>::default();
+                                if let Some(on) = native_mode {
+                                    paste.native_mode(on);
+                                }
+                                paste
+                            })
+                            .feed(&data);
+                    }
                     // Behind: dropped; its screen is read again once caught up.
                     let mut pause = false;
                     if state.phase == Phase::Live && state.ended.is_none() && !state.behind {
@@ -2203,10 +2238,17 @@ impl Reader {
                 let _ = self.topology.send(TopologyEvent::Renamed { window, name });
             }
             ControlEvent::Exit { reason } => return Some((reason, false)),
-            // tmux saying so of a pause the app asked for.
-            ControlEvent::Pause { .. }
-            | ControlEvent::Continue { .. }
-            | ControlEvent::SessionChanged { .. } => {}
+            state_event @ (ControlEvent::Pause { pane } | ControlEvent::Continue { pane }) => {
+                if let Some(shared) = lock(&control.panes).get(&pane) {
+                    let mut state = lock(&shared.state);
+                    state.capture_paste = None;
+                    if let Some(cursor) = &mut state.cursor {
+                        cursor.bracket_paste = None;
+                    }
+                    state.capture_paused = matches!(state_event, ControlEvent::Pause { .. });
+                }
+            }
+            ControlEvent::SessionChanged { .. } => {}
         }
         None
     }
@@ -2455,9 +2497,7 @@ fn redraw(rows: &[String], cursor: Option<PaneCursor>) -> Vec<u8> {
     // The modes as tmux has them, whatever output was dropped: first all
     // off (normal screen, whole-screen scrolling, no mouse, normal keys),
     // then those the pane's program asked for.
-    let mut out =
-        b"\x1b[?1049l\x1b[r\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l"
-            .to_vec();
+    let mut out = b"\x1b[?1049l\x1b[r\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l".to_vec();
     if let Some(c) = cursor {
         for (on, set) in [
             (c.alternate, &b"\x1b[?1049h"[..]),
@@ -2466,12 +2506,18 @@ fn redraw(rows: &[String], cursor: Option<PaneCursor>) -> Vec<u8> {
             (c.mouse_button, b"\x1b[?1002h"),
             (c.mouse_any, b"\x1b[?1003h"),
             (c.mouse_sgr, b"\x1b[?1006h"),
-            (c.bracket_paste, b"\x1b[?2004h"),
         ] {
             if on {
                 out.extend_from_slice(set);
             }
         }
+    }
+    if let Some(enabled) = cursor.and_then(|c| c.bracket_paste) {
+        out.extend_from_slice(if enabled {
+            b"\x1b[?2004h"
+        } else {
+            b"\x1b[?2004l"
+        });
     }
     out.extend_from_slice(b"\x1b[H\x1b[2J");
     for (i, row) in rows.iter().enumerate() {
@@ -2529,6 +2575,9 @@ async fn forward(
             if resume {
                 state.behind = false;
                 state.phase = Phase::Capturing;
+                state.cursor = None;
+                state.capture_paste = None;
+                state.capture_paused = true;
             }
             let ended = if chunk.is_none() {
                 state.ended.clone()
@@ -2764,6 +2813,7 @@ impl Terminator for PaneTerminator {
 }
 
 mod attach;
+mod capture_paste;
 pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;

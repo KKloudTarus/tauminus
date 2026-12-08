@@ -344,6 +344,7 @@ export class TerminalController {
   readonly #runtime: RuntimeEvents | undefined;
   /** Whether this pane is a pane of a control-mode client, whose queries tmux answers itself. */
   #controlPane = false;
+  #verifiedNotePasteEpoch: number | undefined;
   /** Cursor position queries (DSR 6) a tmux pane's program sent, not yet answered. */
   #cursorQueries = 0;
   /** The last bytes of output, where a query may have started. */
@@ -846,6 +847,22 @@ export class TerminalController {
       this.#stopSuggestions = this.#suggestions.subscribe(() => {
         this.#suggestCache = undefined;
         void this.#refreshGhost();
+      });
+    }
+    // Capture redraws start by restoring the normal screen. That invalidates
+    // note delivery evidence even when an older tmux cannot report mode 2004
+    // and ordinary keyboard paste keeps using xterm's last known setting.
+    for (const final of ["h", "l", "r"]) {
+      this.terminal.parser.registerCsiHandler({ prefix: "?", final }, (params) => {
+        if (this.#controlPane && this.#outputEpochs[0]?.epoch === this.#openEpoch) {
+          for (const mode of params) {
+            if (mode === 2004)
+              this.#verifiedNotePasteEpoch = final === "h" ? this.#openEpoch : undefined;
+            else if (mode === 47 || mode === 1047 || mode === 1049)
+              this.#verifiedNotePasteEpoch = undefined;
+          }
+        }
+        return false;
       });
     }
     // iTerm2 shell integration identifies itself separately from its OSC 133
@@ -1500,7 +1517,12 @@ export class TerminalController {
       // The ordinary tmux client enables paste on its outer PTY independently of the pane.
       return "This tmux attachment cannot verify the agent pane’s paste mode. Your notes are saved. Copy the preview or choose another agent.";
     }
-    if (this.terminal.modes.bracketedPasteMode) return undefined;
+    if (
+      this.terminal.modes.bracketedPasteMode &&
+      (!tmux || this.#verifiedNotePasteEpoch === this.#openEpoch)
+    ) {
+      return undefined;
+    }
     const hint = tmux
       ? " Stock tmux 3.7 or later can report the pane’s existing mode on reattach."
       : "";

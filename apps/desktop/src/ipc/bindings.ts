@@ -1018,8 +1018,6 @@ export const commands = {
 	gitDiffNotesList: (projectId: string) => typedError<DiffNoteView[], CommandError>(__TAURI_INVOKE("git_diff_notes_list", { projectId })),
 	gitDiffNotesSave: (note: SaveDiffNoteSpec) => typedError<DiffNoteView, CommandError>(__TAURI_INVOKE("git_diff_notes_save", { note })),
 	gitDiffNotesDelete: (projectId: string, id: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("git_diff_notes_delete", { projectId, id })),
-	gitDiffNotesClear: (projectId: string) => typedError<number, CommandError>(__TAURI_INVOKE("git_diff_notes_clear", { projectId })),
-	gitDiffNotesFormat: (projectId: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("git_diff_notes_format", { projectId })),
 	gitDiffNotesPrepareSend: (projectId: string) => typedError<{
 	payload: string,
 	notes: DiffNoteVersionSpec[],

@@ -4471,7 +4471,7 @@ export class AppShell {
     projectId: string,
     targetPaneId: string,
     payload: string,
-    sentNotes?: readonly DiffNoteVersionSpec[],
+    sentNotes: readonly DiffNoteVersionSpec[],
   ): Promise<UserSendOutcome> {
     if (payload.length === 0) {
       return { ok: false, reason: "No notes to send" };
@@ -4514,17 +4514,6 @@ export class AppShell {
     if (!controller || session === undefined) {
       return { ok: false, reason: "Session unavailable" };
     }
-    let notesToConsume: readonly DiffNoteVersionSpec[] = sentNotes ?? [];
-    if (sentNotes === undefined && this.diffNotes) {
-      try {
-        notesToConsume = (await this.diffNotes.list(projectId)).map((note) => ({
-          id: note.id,
-          revision: note.revision,
-        }));
-      } catch {
-        notesToConsume = [];
-      }
-    }
     const guards: AgentInputGuardView[] = [{ session, epoch: controller.inputEpoch, seen: null }];
     const outcome = await this.automaticInput.sendUser(
       controller,
@@ -4536,9 +4525,9 @@ export class AppShell {
       () => (controller.sessionId === session ? verifyTarget() : "Session unavailable"),
       guards,
     );
-    if (outcome.ok && this.diffNotes && notesToConsume.length > 0) {
+    if (outcome.ok && this.diffNotes && sentNotes.length > 0) {
       try {
-        await this.diffNotes.consume(projectId, notesToConsume);
+        await this.diffNotes.consume(projectId, sentNotes);
       } catch (failure) {
         const detail = failure instanceof Error ? failure.message : "Could not clear sent notes.";
         return {

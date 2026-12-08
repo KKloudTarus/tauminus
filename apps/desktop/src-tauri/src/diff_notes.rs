@@ -172,31 +172,6 @@ pub(crate) async fn git_diff_notes_delete(
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn git_diff_notes_clear(
-    db: State<'_, StateDb>,
-    project_id: String,
-) -> Result<u32, CommandError> {
-    validate_project_id(&project_id)?;
-    let count = service(&db)?.clear(project_id).await.map_err(state_error)?;
-    u32::try_from(count)
-        .map_err(|error| CommandError::new(ErrorCode::StoreFailed, error.to_string()))
-}
-
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn git_diff_notes_format(
-    db: State<'_, StateDb>,
-    project_id: String,
-) -> Result<Option<String>, CommandError> {
-    validate_project_id(&project_id)?;
-    service(&db)?
-        .format_for_agent(project_id)
-        .await
-        .map_err(state_error)
-}
-
-#[tauri::command]
-#[specta::specta]
 pub(crate) async fn git_diff_notes_prepare_send(
     db: State<'_, StateDb>,
     project_id: String,

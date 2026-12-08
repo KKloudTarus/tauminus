@@ -505,8 +505,8 @@ pub struct PaneCursor {
     pub mouse_button: bool,
     pub mouse_standard: bool,
     pub mouse_sgr: bool,
-    /// DECSET 2004, reported by stock tmux since 3.7.
-    pub bracket_paste: bool,
+    /// DECSET 2004 when the server reports the native pane field.
+    pub bracket_paste: Option<bool>,
 }
 
 /// The formats [`PaneCursor::parse`] reads, in its order.
@@ -536,8 +536,12 @@ impl PaneCursor {
             bracket_paste: parts
                 .next()
                 .and_then(|field| field.split_once(':'))
-                .is_some_and(|(version, value)| {
-                    TmuxVersion::reports_bracket_paste(version) && value == "1"
+                .and_then(|(version, value)| {
+                    match (TmuxVersion::reports_bracket_paste(version), value) {
+                        (true, "1") => Some(true),
+                        (true, "0") => Some(false),
+                        _ => None,
+                    }
                 }),
         })
     }

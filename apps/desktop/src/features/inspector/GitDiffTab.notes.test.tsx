@@ -633,6 +633,7 @@ describe("GitDiffTab diff line notes", () => {
       projectA.id,
       otherAgent.paneId,
       "src/auth.ts:L10\nNote",
+      [],
     );
     expect(crossProjectAttempt).toEqual({
       ok: false,
@@ -806,7 +807,7 @@ describe("GitDiffTab diff line notes", () => {
     await view.getByRole("textbox", { name: "Note" }).fill("Extract helper for token validation.");
     await view.getByRole("button", { name: "Save note" }).click();
 
-    expect(await harness.diffNotes.format("proj-range")).toBe(
+    expect((await harness.diffNotes.prepareSend("proj-range"))?.payload).toBe(
       "src/auth.ts:L10-L11\n>   if (!token) return false;\n>   return checkSignature(token);\nExtract helper for token validation.",
     );
   });
@@ -864,7 +865,7 @@ describe("GitDiffTab diff line notes", () => {
       quoted: "evil \u001b[201~quote\u009b31m",
       body: "safe \u001b[2Jbody\n",
     });
-    const formatted = await escapeStore.format("esc-proj");
+    const formatted = (await escapeStore.prepareSend("esc-proj"))?.payload;
     expect(formatted).toBe("src/esc.ts:L7 (old)\n> evil [201~quote31m\nsafe [2Jbody");
     expect(formatted).not.toContain("\u001b");
     expect(formatted).not.toContain("\u009b");
@@ -959,7 +960,7 @@ describe("GitDiffTab diff line notes", () => {
     const dialog = view.getByRole("dialog", { name: "Send 1 note" });
     await expect.element(dialog).toBeVisible();
 
-    await harness.diffNotes.clear(projectId);
+    await harness.diffNotes.delete(projectId, (await harness.diffNotes.list(projectId))[0]!.id);
 
     await dialog.getByRole("button", { name: "Send notes" }).click();
     await expect
@@ -977,7 +978,7 @@ describe("GitDiffTab diff line notes", () => {
     await view.getByRole("textbox", { name: "Note" }).fill("Cleared before preview.");
     await view.getByRole("button", { name: "Save note" }).click();
     await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
-    await harness.diffNotes.clear(projectId);
+    await harness.diffNotes.delete(projectId, (await harness.diffNotes.list(projectId))[0]!.id);
 
     await view.getByRole("button", { name: "Send notes" }).click();
     expect(document.querySelector('[data-testid="send-notes-dialog"]')).toBeNull();
@@ -1151,6 +1152,7 @@ describe("GitDiffTab diff line notes", () => {
       project.id,
       plainSiblingPaneId,
       "src/auth.ts:L10\nMust not reach plain shell",
+      [],
     );
     expect(siblingAttempt).toEqual({
       ok: false,
@@ -1166,6 +1168,7 @@ describe("GitDiffTab diff line notes", () => {
       project.id,
       agent.paneId,
       "src/auth.ts:L10\nVanished project",
+      [],
     );
     expect(vanishedAttempt).toEqual({
       ok: false,
@@ -1656,7 +1659,6 @@ describe("GitDiffTab diff line notes", () => {
     await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
 
     const listSpy = vi.spyOn(harness.diffNotes, "list");
-    const formatSpy = vi.spyOn(harness.diffNotes, "format");
     const realPrepare = harness.diffNotes.prepareSend.bind(harness.diffNotes);
     let concurrentAddedId: string | undefined;
     let injectConcurrentOnConfirm = false;
@@ -1684,9 +1686,8 @@ describe("GitDiffTab diff line notes", () => {
     await view.getByRole("button", { name: "Send notes" }).click();
     const dialog = view.getByRole("dialog", { name: "Send 1 note" });
     await expect.element(dialog).toBeVisible();
-    // Opening preview used prepareSend once, without calling format() or list().
+    // Opening preview used prepareSend once, without listing the notes again.
     expect(prepareSpy).toHaveBeenCalledTimes(1);
-    expect(formatSpy).not.toHaveBeenCalled();
     expect(listSpy).not.toHaveBeenCalled();
 
     injectConcurrentOnConfirm = true;
@@ -1696,7 +1697,6 @@ describe("GitDiffTab diff line notes", () => {
       expect(harness.writesBySession.get(controller.sessionId!)?.length).toBe(1),
     );
     expect(prepareSpy).toHaveBeenCalledTimes(2);
-    expect(formatSpy).not.toHaveBeenCalled();
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([
       "\u001b[200~src/auth.ts:L10\n>   if (!token) return false;\nIncluded in atomic snapshot.\u001b[201~",
     ]);
@@ -1707,7 +1707,6 @@ describe("GitDiffTab diff line notes", () => {
     await expect.element(view.getByTestId("diff-note-count")).toHaveTextContent("1 note");
 
     prepareSpy.mockRestore();
-    formatSpy.mockRestore();
     listSpy.mockRestore();
   });
 
