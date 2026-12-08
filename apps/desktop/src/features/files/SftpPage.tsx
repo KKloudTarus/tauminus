@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { createPortal } from "react-dom";
+import { Button } from "@/design/Button.tsx";
+import { useDialogBack, type DialogBackRef } from "@/design/dialog-back.ts";
 import { useEffect, useEffectEvent, useMemo, useState, useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
@@ -29,6 +32,7 @@ import type { TransferView } from "@/ipc/index.ts";
 import "./sftp.css";
 
 export type PaneName = "Source" | "Destination";
+const steps = ["Source", "Destination", "Files", "Review"] as const;
 function useLocation(
   client: FilesClient,
   shell: Pick<AppShell, "unlockVaultThen">,
@@ -82,7 +86,9 @@ export function SftpPage({
   hosts,
   links,
   compact,
+  backRef,
   initialQueueOpen = false,
+  footer,
 }: {
   client: FilesClient;
   shell: Pick<AppShell, "unlockVaultThen"> & Partial<Pick<AppShell, "settings">>;
@@ -90,7 +96,9 @@ export function SftpPage({
   hosts: readonly Pick<HostView, "id" | "label" | "protocol">[];
   links: ReadonlyMap<string, LinkView>;
   compact: boolean;
+  backRef?: DialogBackRef;
   initialQueueOpen?: boolean;
+  footer?: HTMLDivElement | null;
 }) {
   const queue = useMemo(
     () => sharedQueue(client, (retry) => shell.unlockVaultThen(retry)),
@@ -114,7 +122,7 @@ export function SftpPage({
     queue,
     shell.settings?.fileSettings.destination,
   );
-  const [step, setStep] = useState<PaneName>("Source");
+  const [step, setStep] = useState<(typeof steps)[number]>("Source");
   const [pending, setPending] = useState<{
     conflicts: readonly CopyConflict[];
     host: string;
@@ -174,6 +182,9 @@ export function SftpPage({
       current,
       recordRoots,
     );
+  const previous = steps[steps.indexOf(step) - 1];
+  const back = pending ? () => finishConflicts() : previous ? () => setStep(previous) : undefined;
+  useDialogBack(backRef, compact ? back : undefined);
   const registry = copyRegistry(client);
   const { groups, errors, working } = useSyncExternalStore(
     registry.subscribe,
@@ -235,7 +246,7 @@ export function SftpPage({
     groupPath?: string,
   ) => {
     const to = name === "Source" ? source : destination;
-    if (!to.ready || !registry.begin(name)) return;
+    if (!to.ready || !registry.begin(name)) return false;
     const current = to.store.currentFolder(to.which);
     const targetIsCurrent = to.store.transferFolder(to.which);
     let recorded = roots;
@@ -260,8 +271,10 @@ export function SftpPage({
           recorded = selected;
         },
       );
+      return ids.length > 0 || created;
     } catch (error) {
       registry.report(name, { host: to.host, path: to.side.path, message: messageOf(error) });
+      return false;
     } finally {
       for (const release of releases) release();
       // A detached queue store stops reading. Prune group history only from a live backend read.
@@ -284,10 +297,10 @@ export function SftpPage({
   };
   const copy = (name: PaneName, names?: readonly string[]) => {
     const from = name === "Destination" ? source : destination;
-    if (!from.ready) return;
+    if (!from.ready) return Promise.resolve(false);
     const selected = names ? new Set(names) : from.side.selected;
     const entries = from.side.entries.filter((entry) => selected.has(entry.name));
-    void perform(
+    return perform(
       name,
       (to, ids, created, current, subscribe, recordRoots) =>
         prepareCopy(
@@ -338,6 +351,7 @@ export function SftpPage({
   };
   const drop = useEffectEvent(
     async (name: PaneName, paths: readonly string[], error?: string | null) => {
+      if (compact) return;
       const model = name === "Source" ? source : destination;
       await upload(name, paths);
       if (error) registry.report(name, { host: model.host, path: model.side.path, message: error });
@@ -370,6 +384,8 @@ export function SftpPage({
         key={JSON.stringify([name, model.host, model.location.session])}
         name={name}
         model={model}
+        compact={compact}
+        choosingFiles={compact && step === "Files"}
         hosts={hosts}
         links={links}
         setHost={setHost}
@@ -382,7 +398,7 @@ export function SftpPage({
         ]
           .filter(Boolean)
           .join(" ")}
-        onCopy={(names) => copy(name, names)}
+        onCopy={(names) => void copy(name, names)}
         onPick={async (folder) => {
           try {
             const current = model.store.currentFolder(model.which);
@@ -395,34 +411,118 @@ export function SftpPage({
       />
     );
   };
+  const sourceReason = source.ready ? undefined : "Connect the source to continue";
+  const destinationReason =
+    sourceReason ??
+    (!destination.ready
+      ? "Connect the destination to continue"
+      : source.host === destination.host && source.side.path === destination.side.path
+        ? "Choose a destination other than the source folder"
+        : undefined);
+  const selected = source.side.entries.filter((entry) => source.side.selected.has(entry.name));
+  const transferReason = working
+    ? "A transfer is starting"
+    : (destinationReason ?? (selected.length ? undefined : "Select files to transfer"));
+  const setDestination = (id: string) => {
+    setReveal(undefined);
+    setDestinationHost(id);
+  };
+  const locationText = (model: PaneModel) =>
+    transferHostName(hostNames, model.host) +
+    ":" +
+    model.side.path;
+  const startTransfer = async () => {
+    const current = source.store.currentFolder(source.which);
+    if ((await copy("Destination")) && current()) {
+      source.store.setSelection(source.which, new Set());
+      setStep("Source");
+    }
+  };
+  const continueButton =
+    step === "Review" ? (
+      <Button
+        variant="primary"
+        disabled={Boolean(transferReason)}
+        {...(transferReason && { reason: transferReason })}
+        onClick={() => void startTransfer()}
+      >
+        Start transfer
+      </Button>
+    ) : step === "Files" ? (
+      <Button
+        variant="primary"
+        disabled={Boolean(transferReason)}
+        {...(transferReason && { reason: transferReason })}
+        onClick={() => setStep("Review")}
+      >
+        Next: review
+      </Button>
+    ) : step === "Destination" ? (
+      <Button
+        variant="primary"
+        disabled={Boolean(destinationReason)}
+        {...(destinationReason && { reason: destinationReason })}
+        onClick={() => setStep("Files")}
+      >
+        Next: files
+      </Button>
+    ) : (
+      <Button
+        variant="primary"
+        disabled={Boolean(sourceReason)}
+        {...(sourceReason && { reason: sourceReason })}
+        onClick={() => setStep("Destination")}
+      >
+        Next: destination
+      </Button>
+    );
   return (
     <div className="sftp-page">
-      {compact && (
-        <div className="sftp-actions">
-          <button type="button" className="btn" onClick={() => setStep("Source")}>
-            Choose source
-          </button>
-          <button type="button" className="btn" onClick={() => setStep("Destination")}>
-            Choose destination
-          </button>
-        </div>
-      )}
-      <div className="sftp-panes">
-        {(!compact || step === "Source") && pane("Source", source, setSourceHost)}
-        {(!compact || step === "Destination") && (
-          <div className="sftp-arrows">
-            <button
-              className="btn"
-              type="button"
-              aria-label="Copy selected to Destination"
-              disabled={
-                !source.ready || !destination.ready || !source.side.selected.size || working
-              }
-              onClick={() => copy("Destination")}
-            >
-              {compact ? "Send" : "→"}
-            </button>
-            {!compact && (
+      {compact ? (
+        <>
+          <ol className="sftp-steps" aria-label="Transfer steps">
+            {steps.map((item) => (
+              <li key={item} aria-current={item === step ? "step" : undefined}>
+                {item}
+              </li>
+            ))}
+          </ol>
+          {(step === "Source" || step === "Files") && pane("Source", source, setSourceHost)}
+          {step === "Destination" && pane("Destination", destination, setDestination)}
+          {step === "Review" && (
+            <>
+              <dl>
+                <dt>From</dt>
+                <dd>{locationText(source)}</dd>
+                <dt>To</dt>
+                <dd>{locationText(destination)}</dd>
+                <dt>Files</dt>
+                <dd>{selected.map((entry) => entry.name).join(", ")}</dd>
+              </dl>
+              {errors.Destination?.host === destination.host &&
+                errors.Destination.path === destination.side.path && (
+                  <p role="alert">{errors.Destination.message}</p>
+                )}
+            </>
+          )}
+          {footer ? createPortal(continueButton, footer) : continueButton}
+        </>
+      ) : (
+        <>
+          <div className="sftp-panes">
+            {pane("Source", source, setSourceHost)}
+            <div className="sftp-arrows">
+              <button
+                className="btn"
+                type="button"
+                aria-label="Copy selected to Destination"
+                disabled={
+                  !source.ready || !destination.ready || !source.side.selected.size || working
+                }
+                onClick={() => void copy("Destination")}
+              >
+                →
+              </button>
               <button
                 className="btn"
                 type="button"
@@ -430,19 +530,15 @@ export function SftpPage({
                 disabled={
                   !source.ready || !destination.ready || !destination.side.selected.size || working
                 }
-                onClick={() => copy("Source")}
+                onClick={() => void copy("Source")}
               >
                 ←
               </button>
-            )}
+            </div>
+            {pane("Destination", destination, setDestination)}
           </div>
-        )}
-        {(!compact || step === "Destination") &&
-          pane("Destination", destination, (id) => {
-            setReveal(undefined);
-            setDestinationHost(id);
-          })}
-      </div>
+        </>
+      )}
       {notice && <output>{notice}</output>}
       {pending && (
         <TransferConflicts
