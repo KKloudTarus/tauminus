@@ -44,6 +44,7 @@ interface Actions {
   openProjectScreen: (project: ProjectView, screen: ProjectScreen) => void;
   inspectorAvailable: boolean;
   reorderAvailable: boolean;
+  onStepHost: (id: string, delta: -1 | 1) => void;
   projectsReady: boolean;
   onDone: () => void;
 }
@@ -144,9 +145,7 @@ function PhoneHostCard({
   const canEdit = !host.gone;
   const step = (delta: -1 | 1) => {
     if (host.id === null) return;
-    void shell.hosts
-      .stepHost(host.id, delta)
-      .catch((error: unknown) => shell.hosts.notify(String(error)));
+    actions.onStepHost(host.id, delta);
   };
   const move = (label: string, allowed: boolean, delta: -1 | 1): MenuEntry => ({
     label,

@@ -325,6 +325,30 @@ describe("HostsPanel", () => {
       .toBe(app.hosts.getSnapshot().view.hosts.find((h) => h.label === "web")?.id);
   });
 
+  it("explains a failed phone reorder and dismisses the notice without changing the order", async () => {
+    const { app } = await setup({
+      alpha: true,
+      hostsClient: (client) => ({
+        ...client,
+        moveHost: async () => {
+          throw new Error("Saved hosts are read-only");
+        },
+      }),
+    });
+    await render(<HostsPanel phone shell={app} onConnect={() => {}} />);
+    const before = [...app.hosts.getSnapshot().view.order];
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("button", { name: "Move up", exact: true }).click();
+    const notice = page.getByRole("status").filter({ hasText: "Could not save host order" });
+    await expect
+      .element(notice)
+      .toHaveTextContent("Could not save host order: Saved hosts are read-only");
+    expect(app.hosts.getSnapshot().view.order).toEqual(before);
+    await notice.getByRole("button", { name: "Dismiss" }).click();
+    await expect.element(notice).not.toBeInTheDocument();
+    expect(app.hosts.getSnapshot().notice).toBeUndefined();
+  });
+
   it("shows touch-sized host, project and tab rows, connection actions and the full-screen Add host form", async () => {
     const links = new DrivenLinks();
     const { app, web, api } = await setup({ alpha: true, links });

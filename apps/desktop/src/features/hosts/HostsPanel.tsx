@@ -656,6 +656,23 @@ export function HostsPanel({
   // O(H log H), once per Enter.
   const bestMatch = (text: string) => searchHosts(saved, text, store.groupName)[0]?.host;
 
+  const stepHost = (id: string, delta: -1 | 1) =>
+    store.stepHost(id, delta).catch((error: unknown) => {
+      store.notify(`Could not save host order: ${messageOf(error)}`);
+      return undefined;
+    });
+  const notice = state.notice && (
+    <output className="mx-2.5 mb-2 flex items-start gap-2 rounded-lg border border-line bg-surface-2 py-2 pr-1 pl-2.5 text-xs">
+      <span className="flex-1 pt-0.5">{state.notice}</span>
+      <IconButton
+        size="sm"
+        label="Dismiss"
+        icon={<Close />}
+        onClick={() => store.dismissNotice()}
+      />
+    </output>
+  );
+
   const renderDesktop = () => (
     <>
       <div ref={containerRef} className="flex min-h-0 flex-1 flex-col">
@@ -718,17 +735,7 @@ export function HostsPanel({
               className="field !min-h-8 bg-background pl-8 text-[13px]"
             />
           </div>
-          {state.notice && (
-            <output className="mx-2.5 mb-2 flex items-start gap-2 rounded-lg border border-line bg-surface-2 py-2 pr-1 pl-2.5 text-xs">
-              <span className="flex-1 pt-0.5">{state.notice}</span>
-              <IconButton
-                size="sm"
-                label="Dismiss"
-                icon={<Close />}
-                onClick={() => store.dismissNotice()}
-              />
-            </output>
-          )}
+          {notice}
           {state.status === "loading" && <p className="px-4 text-faint">Loading…</p>}
           {state.status === "failed" && (
             <p role="alert" className="px-4 text-error">
@@ -858,15 +865,7 @@ export function HostsPanel({
                     })
                 : undefined
             }
-            onStepHost={
-              canReorder
-                ? (id, delta) =>
-                    store.stepHost(id, delta).catch((error: unknown) => {
-                      store.notify(`Could not save host order: ${messageOf(error)}`);
-                      return undefined;
-                    })
-                : undefined
-            }
+            onStepHost={canReorder ? stepHost : undefined}
             onMoveProject={
               canReorder
                 ? (id, targetId, after) =>
@@ -955,7 +954,7 @@ export function HostsPanel({
               <Button onClick={() => void shell.projects.load()}>Retry</Button>
             </p>
           )}
-          {state.notice && <output>{state.notice}</output>}
+          {notice}
           <PhoneHostCards
             shell={shell}
             hosts={hosts}
@@ -965,6 +964,7 @@ export function HostsPanel({
             projectsReady={projectsReady}
             inspectorAvailable={inspector !== undefined}
             reorderAvailable={canReorder}
+            onStepHost={stepHost}
             onDone={onDone}
             onHostMenu={hostMenuEntries}
             onAddProject={(host) => setProjectDialog({ kind: "add", host: host.id })}
