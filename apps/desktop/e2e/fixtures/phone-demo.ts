@@ -112,6 +112,14 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
   await page.getByRole("button", { name: "Send", exact: true }).tap();
   await expect(ui.focusedScreen).toContainText(fileName);
   await capture?.("terminal");
+  if (capture) {
+    await keys.getByRole("button", { name: "Expand input" }).tap();
+    await expect(page.getByRole("heading", { name: "Compose", exact: true })).toBeVisible();
+    await expect(page.getByRole("textbox", { name: /^demo on dev-box/u })).toBeVisible();
+    await capture("composer");
+    await page.getByRole("button", { name: "Back to Terminal", exact: true }).tap();
+    await expect(ui.focusedPane).toHaveAttribute("data-pane-id", firstPane!);
+  }
   await newProjectShell(page);
   await expect(ui.focusedPane).not.toHaveAttribute("data-pane-id", firstPane!);
   await page.getByRole("button", { name: "Show 2 tabs" }).tap();
