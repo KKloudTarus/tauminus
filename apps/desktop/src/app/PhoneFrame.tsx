@@ -16,19 +16,30 @@ export type PhoneTab = (typeof destinations)[number]["name"];
 interface PhoneFrameProps {
   active: PhoneTab;
   header: ReactNode;
+  status?: ReactNode;
   children: ReactNode;
   /** Unknown while the agent list is opening or unavailable. */
   needsInput: number | undefined;
   onNavigate: (tab: PhoneTab) => void;
 }
 
-export function PhoneFrame({ active, header, children, needsInput, onNavigate }: PhoneFrameProps) {
+export function PhoneFrame({
+  active,
+  header,
+  status,
+  children,
+  needsInput,
+  onNavigate,
+}: PhoneFrameProps) {
   return (
     <div className="tm-phone-frame">
       <header className="tm-phone-header">{header}</header>
       <main className="tm-phone-main" aria-label={active}>
         {children}
       </main>
+      <footer className="tm-phone-status" aria-label="Status bar">
+        {status}
+      </footer>
       <nav aria-label="Workspace views" className="tm-phone-nav">
         {destinations.map(({ name, icon: Icon }) => {
           const count = name === "Agents" ? needsInput : undefined;

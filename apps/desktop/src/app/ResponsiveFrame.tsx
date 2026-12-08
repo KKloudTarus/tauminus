@@ -123,6 +123,7 @@ function PhoneWorkspace({
     <FrameContext value={{ mode: "narrow", dismiss, inspectorVisible: false }}>
       <PhoneFrame
         active={active}
+        status={frame.statusExtra}
         needsInput={needsInput}
         onNavigate={go}
         header={
