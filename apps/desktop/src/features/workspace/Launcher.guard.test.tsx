@@ -70,7 +70,17 @@ async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"]
   const hostId = shell.hosts.getSnapshot().view.hosts[0]!.id;
   if (custom) await settings.override(hostId, "agents.customExecutable", custom);
   // The host's agents are found, so only the guard can make them unavailable.
-  await preflight.run(hostId);
+  const inventory = await preflight.run(hostId);
+  const claude = inventory.probes.find((p) => p.group === "claude")!;
+  claude.status = "found";
+  claude.data = [
+    {
+      ...inventory.probes.find((p) => p.group === "codex")!.data[0]!,
+      name: "claude",
+      path: "/usr/bin/claude",
+    },
+  ];
+  vi.spyOn(preflight, "get").mockResolvedValue(inventory);
   await prepare(guard, hostId);
   vi.spyOn(shell, "launchPlace").mockReturnValue({
     host: "web",
