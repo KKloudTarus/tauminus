@@ -477,3 +477,10 @@ pipe-to-shell	vim -c 'rea !true'
 pipe-to-shell	vim -c 'wr !true'
 pipe-to-shell	vim -c 'execu "!true"'
 pipe-to-shell	vim -c 'execut "!true"'
+pipe-to-shell	git clone -nugit-upload-pack example.invalid
+pipe-to-shell	git clone -qnc core.sshCommand=ssh example.invalid
+pipe-to-shell	ex -sc 'r!true' file.txt
+pipe-to-shell	vi -Esc 'r!true' file.txt
+pipe-to-shell	vi -nc'1,$!true' file.txt
+pipe-to-shell	vim -w20nc 'r!true' file.txt
+pipe-to-shell	vim -c 'ter true'

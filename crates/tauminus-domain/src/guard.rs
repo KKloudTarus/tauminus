@@ -1050,8 +1050,10 @@ impl Analysis<'_> {
     }
 
     fn git_subcommand_exec(&mut self, subcommand: &str, args: &[Word], depth: usize) {
+        const CLONE_FLAGS: &str = "vqnls46";
+        let cluster_flags = (subcommand == "clone").then_some(CLONE_FLAGS);
         if subcommand == "clone" {
-            any_option_value(args, &["-c", "--config"], "-c", |entry| {
+            any_option_value(args, &["-c", "--config"], "-c", cluster_flags, |entry| {
                 self.git_config_entry(entry, &entry.text, depth);
                 false
             });
@@ -1097,7 +1099,7 @@ impl Analysis<'_> {
             }
             _ => return,
         };
-        any_option_value(args, options, joined, |value| {
+        any_option_value(args, options, joined, cluster_flags, |value| {
             self.git_command_value(value, depth);
             false
         });
@@ -1194,24 +1196,22 @@ impl Analysis<'_> {
 
     /// Inspects editor command flags (`-c`, `--cmd`, `+cmd`) for shell
     /// escapes such as `vim -c '!...'` or `nvim +'term ...'`.
-    fn editor(&mut self, args: &[Word], depth: usize) {
+    fn editor(&mut self, name: &str, args: &[Word], depth: usize) {
+        let mut ex_mode = name == "ex";
         let mut at = 0;
         while let Some(word) = args.get(at) {
             let text = word.text.as_str();
             if text == "--" {
                 break;
             }
-            if matches!(text, "-c" | "--cmd") {
+            if text == "--cmd" {
                 if let Some(cmd_word) = args.get(at + 1) {
                     self.editor_command(cmd_word, &cmd_word.text, depth);
                 }
                 at += 2;
                 continue;
             }
-            if let Some(val) = text
-                .strip_prefix("--cmd=")
-                .or_else(|| text.strip_prefix("-c"))
-            {
+            if let Some(val) = text.strip_prefix("--cmd=") {
                 self.editor_command(word, val, depth);
                 at += 1;
                 continue;
@@ -1224,19 +1224,59 @@ impl Analysis<'_> {
                 at += 1;
                 continue;
             }
-            if text == "-S" {
-                if args.get(at + 1).is_some_and(is_stdin_source) {
-                    self.flag(Rule::PipeToShell, text);
-                }
-                at += 2;
-                continue;
-            }
-            if matches!(text, "-u" | "-i" | "-T" | "-w" | "-W") {
-                at += 2;
-                continue;
-            }
-            at += 1;
+            at += self.editor_short_options(word, args.get(at + 1), &mut ex_mode, depth);
         }
+    }
+
+    fn editor_short_options(
+        &mut self,
+        word: &Word,
+        next: Option<&Word>,
+        ex_mode: &mut bool,
+        depth: usize,
+    ) -> usize {
+        let Some(mut flags) = word.text.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
+            return 1;
+        };
+        // Options that take an operand end the cluster. A few consume
+        // a numeric suffix and then resume parsing flags in the same word.
+        while let Some(flag) = flags.chars().next().filter(char::is_ascii_alphabetic) {
+            flags = &flags[1..];
+            match flag {
+                'e' | 'E' => *ex_mode = true,
+                'v' => *ex_mode = false,
+                'c' => {
+                    if !flags.is_empty() {
+                        self.editor_command(word, flags, depth);
+                        return 1;
+                    }
+                    if let Some(value) = next {
+                        self.editor_command(value, &value.text, depth);
+                    }
+                    return 2;
+                }
+                'S' => {
+                    if next.is_some_and(is_stdin_source) {
+                        self.flag(Rule::PipeToShell, "-S");
+                    }
+                    return usize::from(
+                        next.is_some_and(|value| !value.text.starts_with('-') || value.text == "-"),
+                    ) + 1;
+                }
+                'w' if flags.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+                    flags = flags.trim_start_matches(|ch: char| ch.is_ascii_digit());
+                }
+                'o' | 'O' | 'p' => {
+                    flags = flags.trim_start_matches(|ch: char| ch.is_ascii_digit());
+                }
+                'q' | 't' => return usize::from(flags.is_empty()) + 1,
+                's' if !*ex_mode => return 2,
+                'i' | 'T' | 'u' | 'U' | 'w' | 'W' | 'P' => return 2,
+                'V' => return 1,
+                _ => {}
+            }
+        }
+        1
     }
 
     fn editor_command(&mut self, word: &Word, raw_cmd: &str, depth: usize) {
@@ -1268,7 +1308,7 @@ impl Analysis<'_> {
                             || (!rest.starts_with(char::is_whitespace)
                                 && !next.starts_with(['|', '"'])))
                 })
-            } else if matches!(name, "term" | "terminal") {
+            } else if name.len() >= 3 && "terminal".starts_with(name) {
                 Some(arg)
             } else {
                 None
@@ -1302,7 +1342,7 @@ impl Analysis<'_> {
     }
 
     fn make_stdin(&mut self, command: &Command, args: &[Word], attached_stdin: bool, depth: usize) {
-        if any_option_value(args, &["-f", "--file", "--makefile"], "-f", |word| {
+        if any_option_value(args, &["-f", "--file", "--makefile"], "-f", None, |word| {
             is_stdin_program_source(word, attached_stdin)
         }) {
             self.scan_stdin_program(command, &join(args), depth);
@@ -1896,7 +1936,7 @@ impl Analysis<'_> {
             }
             "git" if !bare => self.git_exec(args, depth),
             "vim" | "nvim" | "vi" | "ex" | "view" | "vimdiff" | "nvimdiff" | "gvim" => {
-                self.editor(args, depth);
+                self.editor(name, args, depth);
             }
             "make" | "gmake" | "bmake" | "nmake" => {
                 self.make_stdin(command, args, attached_stdin, depth);
@@ -2298,6 +2338,7 @@ fn any_option_value(
     args: &[Word],
     names: &[&str],
     joined: &str,
+    cluster_flags: Option<&str>,
     mut pred: impl FnMut(&Word) -> bool,
 ) -> bool {
     let mut skip_next = false;
@@ -2332,23 +2373,28 @@ fn any_option_value(
             }
             continue;
         }
-        if !joined.is_empty()
-            && let Some(value) = word.text.strip_prefix(joined)
-        {
-            let val = attached_option_value(word, value);
-            if pred(&val) {
+        if let Some(value) = option_suffix(&word.text, joined, cluster_flags) {
+            let val = if value.is_empty() {
+                skip_next = true;
+                args.get(at + 1).cloned()
+            } else {
+                Some(attached_option_value(word, value))
+            };
+            if val.as_ref().is_some_and(&mut pred) {
                 return true;
             }
             continue;
         }
         // A cluster such as `-lc` ends in the option that takes the value.
-        if names.first().is_some_and(|short| {
-            short.len() == 2
-                && word.text.len() > 2
-                && word.text.starts_with('-')
-                && !word.text.starts_with("--")
-                && word.text.ends_with(&short[1..])
-        }) {
+        if cluster_flags.is_none()
+            && names.first().is_some_and(|short| {
+                short.len() == 2
+                    && word.text.len() > 2
+                    && word.text.starts_with('-')
+                    && !word.text.starts_with("--")
+                    && word.text.ends_with(&short[1..])
+            })
+        {
             skip_next = true;
             if args.get(at + 1).is_some_and(&mut pred) {
                 return true;
@@ -2358,11 +2404,26 @@ fn any_option_value(
     false
 }
 
+fn option_suffix<'a>(text: &'a str, joined: &str, cluster_flags: Option<&str>) -> Option<&'a str> {
+    if let Some(cluster_flags) = cluster_flags {
+        let flag = joined.strip_prefix('-')?;
+        let rest = text.strip_prefix('-')?;
+        return rest
+            .trim_start_matches(|ch| cluster_flags.contains(ch))
+            .strip_prefix(flag);
+    }
+    if joined.is_empty() {
+        None
+    } else {
+        text.strip_prefix(joined)
+    }
+}
+
 /// The value of an option given as `-c value`, `--command value`, or
 /// `--command=value`, with the long name abbreviated or not (`--comm`).
 fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
     let mut found = None;
-    any_option_value(args, names, joined, |val| {
+    any_option_value(args, names, joined, None, |val| {
         found = Some(val.clone());
         true
     });

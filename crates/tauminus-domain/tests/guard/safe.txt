@@ -253,3 +253,11 @@ sudo GIT_CONFIG_COUNT=0 git status
 vim -c 'w!' file.txt
 vim -c 'w! | set number' file.txt
 vim -c'set number' file.txt
+git clone -bmenu https://example.invalid/r
+git clone https://example.invalid/r.git
+git push -u origin main
+git ls-remote --exit-code origin
+sudo FOO=1 make
+ex -sc 'w!' file.txt
+vim -nc 'set number' file.txt
+vim -tconstruct file.txt
