@@ -561,8 +561,14 @@ test.describe("phone dialogs", () => {
     };
     await palette(page).run("Add host");
     await check("Add host");
-    const sidebar = page.getByRole("dialog", { name: "Sidebar" });
-    await sidebar.getByRole("button", { name: /Settings/ }).click();
+    await page
+      .getByRole("navigation", { name: "Workspace views" })
+      .getByRole("button", { name: "More", exact: true })
+      .click();
+    await page
+      .getByRole("main", { name: "More" })
+      .getByRole("button", { name: "Settings" })
+      .click();
     await check("Settings");
     await palette(page).run("Port forwarding");
     await check("Host tools", true);
