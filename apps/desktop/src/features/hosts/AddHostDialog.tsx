@@ -19,7 +19,7 @@ import {
   useState,
 } from "react";
 
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { Dialog } from "@/design/Dialog.tsx";
@@ -108,7 +108,7 @@ interface Asking {
 }
 
 export interface AddHostDialogProps {
-  shell: AppShell;
+  shell: Workbench;
   /** Vault identities; empty while the vault is locked. */
   identities: readonly IdentityView[];
   /**
@@ -127,6 +127,7 @@ export interface AddHostDialogProps {
   /** Return to the picker with the new saved host selected. */
   onSaved?: (id: string) => void;
   inHostTools?: boolean;
+  phone?: boolean;
   /** The mode a new host's dialog opens in; Create connection when absent. */
   mode?: AddHostMode;
   onClose: () => void;
@@ -142,6 +143,7 @@ export function AddHostDialog({
   onClose,
   onSaved,
   inHostTools = false,
+  phone = false,
 }: AddHostDialogProps) {
   // A saved host is only checked: the import modes are for new hosts.
   const [mode, setMode] = useState<AddHostMode>(host ? "create" : opening);
@@ -596,6 +598,10 @@ export function AddHostDialog({
 
   return (
     <Dialog
+      {...(phone && {
+        className: "tm-phone-host-page",
+        ...(stepNow === "connection" && { backLabel: "Back to Hosts" }),
+      })}
       size={inHostTools ? "lg" : "md"}
       {...(inHostTools ? { className: "tm-host-tools", label: "Host tools" } : {})}
       title={inHostTools ? "Host tools" : host ? `Check ${host.label}` : "Add host"}

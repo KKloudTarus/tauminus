@@ -32,6 +32,7 @@ tauminus-agents.workspace = true
 # broker's frames into it (src/broker/core/contract.rs). Test builds only:
 # the helper binary does not link it.
 tauminus-app.workspace = true
+tauminus-ssh.workspace = true
 tauminus-store.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 
