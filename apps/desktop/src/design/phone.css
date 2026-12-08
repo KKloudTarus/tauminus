@@ -21,6 +21,7 @@
 }
 
 .tm-phone-nav {
+  grid-row: 3;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   padding-bottom: env(safe-area-inset-bottom);
