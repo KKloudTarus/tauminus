@@ -354,7 +354,7 @@ for (const question of readSeed()?.agentQuestions ?? []) {
     projectId: question.project,
     activity: "needsInput",
     inputKind: "question",
-    source: "hook",
+    source: "osc7501",
     question: question.text,
   });
 }
@@ -369,7 +369,15 @@ export function connectFakeQuestion(
   const waiting = () =>
     fakeAgents
       .rows()
-      .find((row) => agentKeyId(row.key) === target && row.activity === "needsInput" && !row.stale);
+      .find(
+        (row) =>
+          agentKeyId(row.key) === target &&
+          row.activity === "needsInput" &&
+          row.inputKind === "question" &&
+          row.source === "osc7501" &&
+          !row.guardHeld &&
+          !row.stale,
+      );
   const offer = { revision: "1", session: String(terminal.id), keys: question.keys };
   if (waiting()) {
     fakeAgents.report(question.key, { attached: true, answers: offer });

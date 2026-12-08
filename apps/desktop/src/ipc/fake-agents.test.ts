@@ -38,9 +38,20 @@ function seedPhoneQuestion(): SeedAgentQuestion {
   };
   fakeAgents.restore(key, question.cli, question.pane);
   onTestFinished(() => fakeAgents.remove(key));
-  fakeAgents.report(key, { activity: "needsInput" });
+  fakeAgents.report(key, { activity: "needsInput", inputKind: "question", source: "osc7501" });
   return question;
 }
+
+it("refuses a phone answer when a hook replaces the terminal's question", async () => {
+  const question = seedPhoneQuestion();
+  const write = vi.fn<(input: string) => Promise<void>>().mockResolvedValue(undefined);
+  const output = vi.fn<(bytes: Uint8Array) => void>();
+  const answer = connectFakeQuestion(question, { id: 2, write }, output);
+  fakeAgents.report(question.key, { source: "hook" });
+  await expect(answer(question.key, "1", "y")).rejects.toMatchObject({ code: "not_allowed" });
+  expect(write).not.toHaveBeenCalled();
+  expect(output).not.toHaveBeenCalled();
+});
 
 it("acknowledges the offered answer only on its current fixture stream after the write succeeds", async () => {
   const question = seedPhoneQuestion();
