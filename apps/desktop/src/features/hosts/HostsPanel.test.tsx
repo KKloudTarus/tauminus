@@ -7,15 +7,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
+import { EditorStore } from "@/features/editor/editor-store.ts";
+import { InspectorStore } from "@/features/inspector/inspector-store.ts";
+import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
+import type { InspectorClient } from "@/ipc/inspector.ts";
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { PhoneTerminalHeader } from "@/features/mobile/PhoneTerminal.tsx";
-import { EditorStore } from "@/features/editor/editor-store.ts";
-import { InspectorStore } from "@/features/inspector/inspector-store.ts";
-import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
-import type { InspectorClient } from "@/ipc/inspector.ts";
 import { PhoneFrame } from "@/app/PhoneFrame.tsx";
 import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
@@ -408,6 +408,90 @@ describe("phone terminal with a saved host", () => {
       await expect.poll(() => remote.getStatus().kind).toBe("failed");
       await expect.element(lock).toBeDisabled();
     } finally {
+      await page.viewport(1200, 760);
+    }
+  });
+
+  it("keeps the phone input locked when a restored saved host cannot open", async () => {
+    const { app, api, web } = await setup({ tabs: false });
+    app.workspace.newTab(
+      { host: web.id, project: api.id, kind: "terminal" },
+      {
+        kind: "unavailable",
+        label: web.label,
+        message: "The saved host cannot open.",
+        saved: { kind: "host", hostId: web.id, transport: "ssh" },
+      },
+    );
+    const pane = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    try {
+      await page.viewport(390, 844);
+      const view = await render(<Root shell={app} />);
+      await expect.poll(() => pane.getStatus().kind).toBe("failed");
+      await expect.element(view.getByRole("textbox", { name: /^Input locked:/u })).toBeDisabled();
+    } finally {
+      await page.viewport(1200, 760);
+    }
+  });
+
+  it("drops phone typing during the first saved-host open and preserves the terminal's startup reply", async () => {
+    const writes: string[] = [];
+    let startup: SessionEvents | undefined;
+    let finishOpen!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finishOpen = resolve;
+    });
+    const { app, api, web } = await setup({
+      tabs: false,
+      sessions: (client) => ({
+        ...client,
+        async open(spec, size, events) {
+          if (spec.kind !== "telnet") return client.open(spec, size, events);
+          startup = events;
+          await pending;
+          return {
+            id: 1,
+            async write(data) {
+              writes.push(data);
+            },
+            async writeBytes() {},
+            async resize() {},
+            async acknowledge() {},
+            async close() {},
+          };
+        },
+      }),
+    });
+    app.workspace.newTab(
+      { host: web.id, project: api.id, kind: "terminal" },
+      { kind: "telnet", hostId: web.id, label: web.label },
+    );
+    const pane = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    try {
+      await page.viewport(390, 844);
+      const view = await render(<Root shell={app} />);
+      const lock = view.getByRole("textbox", { name: /^Input locked:/u });
+      await expect.element(lock).toBeDisabled();
+      await expect.poll(() => Boolean(startup)).toBe(true);
+      pane.terminal.focus();
+      await userEvent.keyboard("before-open");
+      const reply = new Promise<string>((resolve) => {
+        const watch = pane.terminal.onData((data) => {
+          watch.dispose();
+          resolve(data);
+        });
+      });
+      startup!.onOutput(new TextEncoder().encode("\u001b[6n"));
+      const cursor = await reply;
+      expect(cursor.slice(1)).toMatch(/^\[\d+;\d+R$/u);
+      expect(writes).toEqual([]);
+      finishOpen();
+      await expect.element(lock).not.toBeInTheDocument();
+      pane.terminal.focus();
+      await userEvent.keyboard("after-open");
+      await expect.poll(() => writes.join("")).toBe(cursor + "after-open");
+    } finally {
+      finishOpen();
       await page.viewport(1200, 760);
     }
   });
