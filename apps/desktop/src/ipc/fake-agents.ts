@@ -9,6 +9,7 @@
 // once, and the list streams every row first, then one change per update.
 
 import {
+  type AgentAttentionView,
   type AgentInputGateView,
   type AgentKeyView,
   type AgentListEventView,
@@ -33,6 +34,10 @@ const INSTANCE = "tmux:4242:1700000000";
 
 function failure(code: ErrorCode, message: string): SessionCommandError {
   return new SessionCommandError({ code, message });
+}
+
+function skipUserSend(reason: string): AgentInputGateView {
+  return { kind: "skipped", reason, confirmation: null, busy: false };
 }
 
 export class FakeAgents implements AgentsClient {
@@ -77,57 +82,19 @@ export class FakeAgents implements AgentsClient {
 
   gateUserSend = (session: number): AgentInputGateView => {
     const key = this.#sessions.get(session);
-    if (!key) return { kind: "allowed" };
+    if (!key) return skipUserSend("the agent's status is unknown");
     const row = this.#rows.get(agentKeyId(key));
-    if (!row) {
-      return {
-        kind: "skipped",
-        reason: "the terminal session is no longer open",
-        confirmation: null,
-        busy: false,
-      };
+    if (!row) return skipUserSend("the terminal session is no longer open");
+
+    // The broker reservation takes priority, then agent_gate::check_user_send applies.
+    if (row.guardHeld || row.activity === "needsInput") {
+      return skipUserSend("the agent is waiting for your input");
     }
-    if (row.activity === "needsInput") {
-      return {
-        kind: "skipped",
-        reason: "the agent is waiting for your input",
-        confirmation: null,
-        busy: false,
-      };
-    }
-    if (row.stale) {
-      return {
-        kind: "skipped",
-        reason: "the agent's status may be out of date",
-        confirmation: null,
-        busy: false,
-      };
-    }
-    if (row.activity === "starting") {
-      return {
-        kind: "skipped",
-        reason: "the agent has not confirmed it is ready",
-        confirmation: null,
-        busy: false,
-      };
-    }
-    if (row.activity === "unknown") {
-      return {
-        kind: "skipped",
-        reason: "the agent's status is unknown",
-        confirmation: null,
-        busy: false,
-      };
-    }
-    if (row.source === "screen" || row.source === "weak" || row.source === "process") {
-      return {
-        kind: "skipped",
-        reason: "the agent's status is read from its screen only",
-        confirmation: null,
-        busy: false,
-      };
-    }
-    return { kind: "allowed" };
+    if (row.stale) return skipUserSend("the agent's status may be out of date");
+    if (row.activity === "starting") return skipUserSend("the agent has not confirmed it is ready");
+    if (row.activity === "unknown") return skipUserSend("the agent's status is unknown");
+    if (row.source === "hook" || row.source === "osc7501") return { kind: "allowed" };
+    return skipUserSend("the agent's status is read from its screen only");
   };
 
   reset(): void {
@@ -219,23 +186,28 @@ export class FakeAgents implements AgentsClient {
   }
 
   /** Evidence arrived for `key`: the fields it changed. */
-  report(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  report(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const old = this.#row(key);
     const ended =
       patch.result != null &&
       (patch.result !== old.result ||
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
-    this.#change(key, {
-      ...(ended ? { phoneUnseen: patch.result === "completed" || patch.result === "failed" } : {}),
-      resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
-      stale: false,
-      changedMs: this.now,
-      confirmedMs: this.now,
-      cancelReport:
-        this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
-      ...patch,
-    });
+    const unseen = patch.result === "completed" || patch.result === "failed";
+    this.#change(
+      key,
+      {
+        ...(ended || patch.result === null ? { unseen, phoneUnseen: unseen } : {}),
+        resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
+        stale: false,
+        changedMs: this.now,
+        confirmedMs: this.now,
+        cancelReport:
+          this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
+        ...patch,
+      },
+      attention,
+    );
   }
 
   /** The link to `hostId` was lost: its rows are stale, and none goes. */
@@ -356,10 +328,10 @@ export class FakeAgents implements AgentsClient {
     return row;
   }
 
-  #change(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  #change(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const row = { ...this.#row(key), ...patch, key: this.#row(key).key };
     this.#rows.set(agentKeyId(key), row);
-    this.#emit({ kind: "row", row });
+    this.#emit({ kind: "row", row, ...(attention && { attention }) });
   }
 
   #emit(event: AgentListEventView): void {
