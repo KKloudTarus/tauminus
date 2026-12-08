@@ -208,8 +208,10 @@ on Ubuntu 22.04, Windows and macOS 26 (Intel). Each build passed the strict
 
 The largest editor build had 153 B of headroom. Markdown with automatic
 preview and embedded JavaScript came closest to the language limit, with 686 B
-of headroom. Each artifact includes the production import graph, per-file gzip
-sizes and bundle test output. [Ubuntu artifact](https://github.com/hofang42/tauminus/actions/runs/48154539528/artifacts/16213210244) · [Windows artifact](https://github.com/hofang42/tauminus/actions/runs/48154539528/artifacts/16211728823) · [macOS artifact](https://github.com/hofang42/tauminus/actions/runs/48158031788/artifacts/16213128202)
+of headroom. Sign in to GitHub to download `editor-bundles-ubuntu-22.04`,
+`editor-bundles-windows-latest` or `editor-bundles-macos-26-intel` from the
+run pages. Each artifact includes the production import graph, per-file gzip
+sizes and bundle test output. [Ubuntu and Windows run](https://github.com/hofang42/tauminus/actions/runs/48154539528) · [macOS Intel run](https://github.com/hofang42/tauminus/actions/runs/48158031788)
 
 A separate Chromium run at
 `682e6234` fetched 74,350 uncached gzip bytes for a document containing
