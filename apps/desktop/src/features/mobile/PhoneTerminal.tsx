@@ -371,26 +371,33 @@ export function PhoneTerminalBody({
           ? active.project
           : undefined;
   const project = projects.projects.find((p) => p.id === projectId && p.host === hostId);
-  const branch = useProjectBranch(git, project, composer.composing && !lockReason && !!project?.path);
+  const branch = useProjectBranch(
+    git,
+    project,
+    composer.composing && !lockReason && !!project?.path,
+  );
   return (
     <>
       <div className="tm-phone-pane-slot" hidden={composer.composing} inert={composer.composing}>
         {children}
       </div>
-      {terminal && active && !lockReason && (active.kind === "terminal" || active.kind === "agent") && (
-        <PhoneInput
-          key={JSON.stringify([active.focused, composer.session, composer.secret])}
-          shell={shell}
-          terminal={terminal}
-          tab={active}
-          project={project?.name ?? (projectId === HOME_PROJECT ? "Home" : "No project")}
-          host={inputHost ?? "This computer"}
-          branch={branch}
-          composing={composer.composing}
-          secret={composer.secret}
-          compose={composer.compose}
-        />
-      )}
+      {terminal &&
+        active &&
+        !lockReason &&
+        (active.kind === "terminal" || active.kind === "agent") && (
+          <PhoneInput
+            key={JSON.stringify([active.focused, composer.session, composer.secret])}
+            shell={shell}
+            terminal={terminal}
+            tab={active}
+            project={project?.name ?? (projectId === HOME_PROJECT ? "Home" : "No project")}
+            host={inputHost ?? "This computer"}
+            branch={branch}
+            composing={composer.composing}
+            secret={composer.secret}
+            compose={composer.compose}
+          />
+        )}
       {lockReason && (
         <input
           aria-label={lockReason}
