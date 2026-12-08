@@ -265,7 +265,11 @@ fn a_clean_command_is_allowed_after_its_recording_ack() {
 #[test]
 fn an_editor_argument_with_an_unknown_value_waits_for_confirmation() {
     let mut rig = Rig::new();
-    for ordinary in ["vim notes.txt", "vim --log session.log notes.txt", "vim -S session.vim"] {
+    for ordinary in [
+        "vim notes.txt",
+        "vim --log session.log notes.txt",
+        "vim -S session.vim",
+    ] {
         let (plain, outputs) = rig.call(ordinary);
         assert_eq!(reply(&outputs, plain), Some(Reply::allow()), "{ordinary}");
         assert_eq!(held(&outputs), None, "{ordinary}");
