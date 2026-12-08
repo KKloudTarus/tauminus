@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
+use tauminus_domain::pane_paste::CapturePaste;
 use tauminus_domain::{
     Acted, AttachPath, ControlEvent, ControlParser, Encoding, GuardRefusal, HostRef,
     MAX_NAME_CHARS, MAX_WINDOWS, PaneCursor, PaneId, SavedHost, SessionId, SessionKey, SessionKind,
@@ -2811,7 +2812,6 @@ impl Terminator for PaneTerminator {
 }
 
 mod attach;
-use tauminus_domain::pane_paste::CapturePaste;
 pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;

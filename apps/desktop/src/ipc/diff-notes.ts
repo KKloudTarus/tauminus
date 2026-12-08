@@ -1,44 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type CommandError, commands } from "./bindings.ts";
+import {
+  type CommandError,
+  commands,
+  type DiffNoteVersionSpec,
+  type DiffNoteView,
+  type PreparedDiffNotesView,
+  type SaveDiffNoteSpec,
+} from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
-export type DiffNoteSideSpec = "old" | "new";
-
-export interface DiffNoteVersionSpec {
-  id: string;
-  revision: number;
-}
-
-export interface PreparedDiffNotesView {
-  payload: string;
-  notes: DiffNoteVersionSpec[];
-}
-
-export interface DiffNoteView {
-  id: string;
-  projectId: string;
-  path: string;
-  side: DiffNoteSideSpec;
-  startLine: number;
-  endLine: number;
-  quoted: string;
-  body: string;
-  createdMs: number;
-  revision: number;
-}
-
-export interface SaveDiffNoteSpec {
-  id: string | null;
-  projectId: string;
-  path: string;
-  side: DiffNoteSideSpec;
-  startLine: number;
-  endLine: number;
-  quoted: string;
-  body: string;
-}
+export type {
+  DiffNoteSideSpec,
+  DiffNoteVersionSpec,
+  DiffNoteView,
+  PreparedDiffNotesView,
+  SaveDiffNoteSpec,
+} from "./bindings.ts";
 
 export const MAX_DIFF_NOTES_PER_PROJECT = 200;
 export const MAX_DIFF_NOTE_BYTES = 4 * 1024;
