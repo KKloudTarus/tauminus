@@ -2744,6 +2744,7 @@ impl AgentSessions {
     /// [`AgentError::NotFound`].
     pub fn seen(&self, key: &SessionKey) -> Result<(), AgentError> {
         self.seen_on(key, crate::state::DeviceClass::Desktop, None)
+            .map(|_| ())
     }
 
     /// Marks only the observed result on the device class that displayed it.
@@ -2755,7 +2756,8 @@ impl AgentSessions {
         key: &SessionKey,
         device: crate::state::DeviceClass,
         observed: Option<u64>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<bool, AgentError> {
+        let mut matched = false;
         self.update(key, |record| {
             let serial = record.state.result_serial();
             if observed.is_none_or(|seen| seen == serial) {
@@ -2764,8 +2766,10 @@ impl AgentSessions {
                     crate::state::DeviceClass::Phone => 1,
                 };
                 record.seen_serial[index] = serial;
+                matched = true;
             }
-        })
+        })?;
+        Ok(matched)
     }
 
     /// The record some launch pane of `launches` belongs to, on `key`'s host and

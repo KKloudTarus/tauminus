@@ -45,7 +45,7 @@ import { tabActions } from "@/features/workspace/TabActions.tsx";
 import { useKeymap } from "@/app/use-keymap.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 import type { HostView, LinkView, IdentityView, ProjectView } from "@/ipc/index.ts";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 
 import { PhoneHostCards } from "@/features/mobile/PhoneHostCards.tsx";
 import { Inspector } from "@/features/inspector/Inspector.tsx";
@@ -109,7 +109,7 @@ interface HostsPanelProps {
   phone?: boolean;
   inspector?: InspectorStore;
   editor?: EditorStore;
-  shell: AppShell;
+  shell: Workbench;
   /** Connects to a saved host. */
   onConnect: (host: HostView) => void;
   /** Runs after the tree opened or showed a tab, so a sheet can put itself away. */
@@ -294,7 +294,7 @@ export function HostsPanel({
     setAdding(undefined);
     if (addFromRail.current) {
       addFromRail.current = false;
-      shell.addHostDone();
+      shell.hostActions.addHostDone();
       // The dialog gives focus back to what opened it: a row, or the pane the
       // palette focused before it ran Add host. When that is gone, focus
       // falls to the page: it goes to the pane, or the view over it, as
@@ -398,7 +398,7 @@ export function HostsPanel({
     // terminal opens where a session no project takes does, and its origin
     // mark names the space.
     const place = project && !isSpaceProject(project.id) ? project : undefined;
-    const result = shell.attachRuntimeSession(
+    const result = shell.tabs.attachRuntimeSession(
       session.host,
       { instance: session.instance, runtimeId: session.id },
       session.witness,
@@ -445,7 +445,7 @@ export function HostsPanel({
       ...HERDR_CLIENTS.map((client): MenuEntry => ({
         label: `Copy ${client} attach command`,
         icon: <Copy />,
-        run: () => shell.copyText(herdrAttachCommand(session, client)),
+        run: () => shell.terminalTools.copyText(herdrAttachCommand(session, client)),
       })),
       ...sessionActions(session),
     ];
@@ -474,7 +474,11 @@ export function HostsPanel({
     { label: "Keep as project", icon: <FolderPlus />, run: () => keepSpace(project) },
     { label: "New terminal", icon: <TerminalMark />, reason: SPACE_NOT_KEPT },
     "sep",
-    { label: "Copy folder path", icon: <Copy />, run: () => shell.copyText(project.path) },
+    {
+      label: "Copy folder path",
+      icon: <Copy />,
+      run: () => shell.terminalTools.copyText(project.path),
+    },
   ];
 
   const tmuxEntries = (session: SessionRef, project: ProjectView | undefined): MenuEntry[] => [
@@ -494,7 +498,7 @@ export function HostsPanel({
       store.notify(SPACE_NOT_KEPT);
       return;
     }
-    if (shell.newTerminalIn(project).ok) onDone();
+    if (shell.tabs.newTerminalIn(project).ok) onDone();
   };
 
   // Rescan sessions: runs one scan of the host, and says why it cannot while
@@ -535,7 +539,7 @@ export function HostsPanel({
         icon: <TerminalMark />,
         ...(view
           ? { reason: NEEDS_HOST_LINK }
-          : { run: () => (home ? newTerminal(home) : void shell.newLocalTerminal()) }),
+          : { run: () => (home ? newTerminal(home) : void shell.tabs.newLocalTerminal()) }),
       },
       "sep",
     ];
@@ -554,7 +558,7 @@ export function HostsPanel({
           : { reason: "The connection status is not known yet" }),
       },
       rescanEntry(view, link),
-      { label: "Copy address", icon: <Copy />, run: () => shell.copyText(address) },
+      { label: "Copy address", icon: <Copy />, run: () => shell.terminalTools.copyText(address) },
       "sep",
       settings,
       {
@@ -589,7 +593,7 @@ export function HostsPanel({
         danger: true,
         ...(state.pendingDeletes.has(view.id)
           ? { reason: "Deletion in progress" }
-          : { run: () => shell.askDeleteHost(view.id) }),
+          : { run: () => shell.hostActions.askDeleteHost(view.id) }),
       },
       "sep",
       connection?.kind === "needsAttention" && connection.class === "hostKey"
@@ -612,13 +616,13 @@ export function HostsPanel({
       label: "Edit host",
       ...(state.pendingDeletes.has(view.id)
         ? { reason: "Deletion in progress" }
-        : { run: () => shell.openHostTools(view.id, true) }),
+        : { run: () => shell.hostActions.openHostTools(view.id, true) }),
     });
     const group = state.view.groups.find((g) => g.id === view.group);
     if (group) {
       entries.push({
         label: "Edit group",
-        run: () => shell.editGroupInHostTools(group.id, view.id),
+        run: () => shell.hostActions.editGroupInHostTools(group.id, view.id),
       });
     }
     return entries;
@@ -631,7 +635,7 @@ export function HostsPanel({
     {
       label: "Reveal active tab",
       icon: <Reveal />,
-      ...(active ? { run: () => shell.revealTab(active.id) } : { reason: NO_OPEN_TAB }),
+      ...(active ? { run: () => shell.tabs.revealTab(active.id) } : { reason: NO_OPEN_TAB }),
     },
   ];
 
@@ -643,13 +647,13 @@ export function HostsPanel({
     "sep",
     ...(onOpenVault ? [{ label: "Vault", run: onOpenVault }] : []),
     ...(onOpenSync ? [{ label: "Sync", run: onOpenSync }] : []),
-    { label: "New group", run: () => shell.editGroupInHostTools(null) },
+    { label: "New group", run: () => shell.hostActions.editGroupInHostTools(null) },
     // The tree shows no groups, so every group is edited, or deleted, from
     // here, also one that holds no host. O(G log G).
     ...(groups.length > 0 ? ["sep" as const] : []),
     ...groups.map((group) => ({
       label: `Edit group ${group.name}`,
-      run: () => shell.editGroupInHostTools(group.id),
+      run: () => shell.hostActions.editGroupInHostTools(group.id),
     })),
   ];
 
@@ -732,7 +736,7 @@ export function HostsPanel({
                   setQuery("");
                 }
               }}
-              className="field !min-h-8 bg-background pl-8 text-[13px]"
+              className="tm-input !min-h-8 bg-background pl-8 text-[13px]"
             />
           </div>
           {notice}
@@ -790,11 +794,11 @@ export function HostsPanel({
                 shell.tree.toggle(projectKey(project.id));
                 return;
               }
-              shell.selectProject(project);
+              shell.tabs.selectProject(project);
               onDone();
             }}
             onActivateTab={(tabId) => {
-              shell.showTab(tabId);
+              shell.tabs.showTab(tabId);
               onDone();
             }}
             onNewTerminal={newTerminal}
@@ -995,7 +999,7 @@ export function HostsPanel({
               {...(editor && { editor })}
               screenTab={phoneView.screen === "Files" ? "files" : "changes"}
               onOpenFile={() => {
-                shell.selectProject(phoneProject);
+                shell.tabs.selectProject(phoneProject);
                 setPhoneView(undefined);
                 onDone();
               }}
@@ -1011,7 +1015,7 @@ export function HostsPanel({
           status={fixingStatus}
           onReconnect={() => hostReconnect.reconnect(fixing.host.id)}
           onVerifyIdentity={() => setVerifying(fixing.host)}
-          onEditHost={() => shell.openHostTools(fixing.host.id, true)}
+          onEditHost={() => shell.hostActions.openHostTools(fixing.host.id, true)}
           onOpenUpdates={() => shell.settings.open({ group: "updates", host: fixing.host.id })}
           onClose={() => setFixing(undefined)}
         />
@@ -1123,7 +1127,7 @@ function HostMenu({
   items,
   menu,
 }: {
-  shell: AppShell;
+  shell: Workbench;
   host: HostNode;
   items: (host: HostNode, link?: LinkView) => MenuEntry[];
   menu: Omit<ComponentProps<typeof Menu>, "items">;

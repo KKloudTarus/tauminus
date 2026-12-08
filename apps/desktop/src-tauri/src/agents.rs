@@ -1875,13 +1875,15 @@ pub(crate) fn agent_seen(
         })
         .transpose()?;
     let key = key.try_into()?;
-    agents.sessions.seen_on(
+    if !agents.sessions.seen_on(
         &key,
         device
             .unwrap_or(crate::layout::PaneLayoutClass::Desktop)
             .into(),
         serial,
-    )?;
+    )? {
+        return Ok(());
+    }
     notices.seen_if(&key, || {
         serial.is_none_or(|observed| {
             agents

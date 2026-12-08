@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { Pill } from "@/design/Pill.tsx";
 import { IconButton } from "@/design/Button.tsx";
 import {
@@ -36,7 +36,7 @@ import "./phone-hosts.css";
 type ProjectScreen = "Files" | "Changes";
 
 interface Actions {
-  shell: AppShell;
+  shell: Workbench;
   onHostMenu: (host: HostNode, link?: LinkView) => MenuEntry[];
   onAddProject: (host: HostNode) => void;
   onReconnect: (host: HostView) => void;
@@ -88,7 +88,7 @@ function ActionSheet({
   );
 }
 
-function PhoneTab({ tab, shell, done }: { tab: TabRef; shell: AppShell; done: () => void }) {
+function PhoneTab({ tab, shell, done }: { tab: TabRef; shell: Workbench; done: () => void }) {
   const name = useSyncExternalStore(shell.tabNames.subscribe, () => shell.tabNames.nameOf(tab.id));
   return (
     <button
@@ -96,7 +96,7 @@ function PhoneTab({ tab, shell, done }: { tab: TabRef; shell: AppShell; done: ()
       type="button"
       aria-current={shell.workspace.activeTab?.id === tab.id ? "page" : undefined}
       onClick={() => {
-        shell.showTab(tab.id);
+        shell.tabs.showTab(tab.id);
         done();
       }}
     >
@@ -260,7 +260,7 @@ function PhoneHostCard({
                         shell.tree.toggle(projectKey(project.id));
                         return;
                       }
-                      shell.selectProject(project);
+                      shell.tabs.selectProject(project);
                       actions.onDone();
                     }}
                   >
@@ -384,7 +384,11 @@ export function PhoneHostCards({
           moveDown={host !== saved.at(-1)}
         />
       ))}
-      <button type="button" className="tm-phone-host-add" onClick={() => actions.shell.addHost()}>
+      <button
+        type="button"
+        className="tm-phone-host-add"
+        onClick={() => actions.shell.hostActions.addHost()}
+      >
         <Plus />
         Add host
       </button>
