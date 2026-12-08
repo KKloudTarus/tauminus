@@ -2142,9 +2142,7 @@ impl AgentSessions {
                     }
                     state
                 }
-                PaneSignal::Question { evidence, .. } => {
-                    record.state.apply(*evidence)
-                }
+                PaneSignal::Question { evidence, .. } => record.state.apply(*evidence),
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
             };
             if record
