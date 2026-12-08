@@ -10,7 +10,7 @@ async fn rechecking_codex_uses_the_new_executable_version() {
     let inventory = Arc::new(Inventory::default());
     let launcher = Launcher::new(inventory.clone());
     let request = request(AgentCli::Codex, &[]);
-    for (version, modern) in [
+    for (version, refused) in [
         (Some("0.148.0"), false),
         (Some("0.149.0"), true),
         (Some("0.153.4"), true),
@@ -36,58 +36,41 @@ async fn rechecking_codex_uses_the_new_executable_version() {
         let result = launcher
             .recheck(&host(), "web-1", &request, "/old/codex")
             .await;
-        if matches!(version, Some("0.153.4" | "0.173.0")) {
-            assert!(matches!(
-                result,
-                Recheck::Refused {
-                    error: LaunchError::UnsupportedCodexApproval(_),
-                    ..
-                }
-            ));
-            continue;
-        }
-        let Recheck::Ready {
-            plan, moved: true, ..
-        } = result
-        else {
-            panic!("{version:?}: {result:?}")
-        };
-        assert_eq!(plan.argv[0], "/new/codex");
-        let expected = if modern {
-            &[
-                "-c",
-                "approval_policy=\"on-request\"",
-                "-c",
-                "sandbox_mode=\"read-only\"",
-                "-c",
-                "approvals_reviewer=\"user\"",
-            ][..]
+        if refused {
+            assert!(
+                matches!(result, Recheck::Refused { .. }),
+                "{version:?}: {result:?}"
+            );
         } else {
-            &[
-                "--ask-for-approval",
-                "untrusted",
-                "--sandbox",
-                "workspace-write",
-            ][..]
-        };
-        let direct = version.is_some_and(|v| matches!(v, "0.172.0" | "0.174.0"));
-        let args = argv(&plan);
-        if direct {
-            assert_eq!(args[1], "--no-daemon");
+            let Recheck::Ready {
+                plan, moved: true, ..
+            } = result
+            else {
+                panic!("{version:?}: {result:?}")
+            };
+            assert_eq!(
+                argv(&plan),
+                [
+                    "/new/codex",
+                    "--ask-for-approval",
+                    "untrusted",
+                    "--sandbox",
+                    "workspace-write"
+                ]
+            );
         }
-        assert_eq!(args[1 + usize::from(direct)..], *expected, "{version:?}");
     }
 }
 
 // TAUMINUS_CODEX_CLI=/path/to/codex cargo test -p tauminus-agents
-// --lib codex_0_174_rejects_the_legacy_policy -- --ignored
+// --lib codex_0_174_rejects_the_supervised_plan -- --ignored
 #[test]
 #[ignore = "requires the official Codex CLI 0.174.0 executable"]
 #[expect(
     clippy::disallowed_methods,
     reason = "this synchronous test observes the external CLI parser"
 )]
-fn codex_0_174_rejects_the_legacy_policy() {
+fn codex_0_174_rejects_the_supervised_plan() {
     let executable = fs::canonicalize(
         env::var_os("TAUMINUS_CODEX_CLI").expect("set the path to Codex CLI 0.174.0"),
     )
@@ -130,76 +113,80 @@ fn codex_0_174_rejects_the_legacy_policy() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the official Linux x86-64 musl Codex 0.143.0 binary and Python 3.11+"]
-fn codex_0_143_keeps_supervised_approval_over_the_user_file() {
-    verify_vendor_policy("0.143.0");
+#[ignore = "requires official Codex 0.174.0 in a disposable Linux container with the read-only managed fixture"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the offline control reads the installed CLI's effective managed requirements"
+)]
+fn a_managed_codex_profile_cannot_authorize_an_ordinary_supervised_start() {
+    let executable = fs::canonicalize(env::var_os("TAUMINUS_CODEX_CLI").unwrap()).unwrap();
+    let managed = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/codex_managed_policy.py"
+        ))
+        .arg(&executable)
+        .env_clear()
+        .env("PATH", env::var_os("PATH").unwrap_or_default())
+        .status()
+        .expect("read the real CLI's managed requirements");
+    assert!(managed.success(), "managed Codex fixture: {managed}");
+    let found = FoundAgent {
+        executable: executable.to_str().unwrap().to_owned(),
+        version: Some("0.174.0".to_owned()),
+    };
+    for args in [&[][..], &["--no-daemon"][..]] {
+        assert_eq!(
+            plan_installed(&found, &request(AgentCli::Codex, args)),
+            Err(LaunchError::UnsupportedCodexApproval("0.174.0".to_owned()))
+        );
+    }
+}
+
+#[test]
+fn a_supported_guarded_codex_preset_forwards_the_direct_tui_option_once() {
+    let found = FoundAgent {
+        executable: "/bin/codex".into(),
+        version: Some("0.172.0".into()),
+    };
+    let launch = request(AgentCli::Codex, &["--no-daemon", "--", "--no-daemon"]);
+    let plan =
+        plan_guarded_codex(&found, &launch, "/bin/guard", "/tmp/socket", "/tmp/spool").unwrap();
+    assert!(
+        plan.argv
+            .ends_with(&["--", "--no-daemon", "--", "--no-daemon"].map(str::to_owned))
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the selected official Linux Codex binary and Python 3.11+"]
-fn modern_codex_keeps_supervision_over_the_user_file() {
-    let version = env::var("TAUMINUS_CODEX_VERSION").expect("set the tested Codex release");
-    assert!(matches!(
-        version.as_str(),
-        "0.149.0" | "0.172.0" | "0.174.0"
-    ));
-    verify_vendor_policy(&version);
-}
-
-#[cfg(target_os = "linux")]
+#[ignore = "requires the official Linux x86-64 musl Codex 0.143.0 binary and Python 3.11+"]
 #[expect(
     clippy::disallowed_methods,
-    clippy::print_stdout,
-    reason = "the offline fixture runs the real CLI and reports its policy and session IDs"
+    reason = "the offline vendor fixture runs a synchronous PTY driver"
 )]
-fn verify_vendor_policy(version: &str) {
+fn codex_0_143_keeps_supervised_approval_over_the_user_file() {
     let executable = fs::canonicalize(
-        env::var_os("TAUMINUS_CODEX_CLI").expect("set the path to the official Codex executable"),
+        env::var_os("TAUMINUS_CODEX_CLI").expect("set the path to Codex CLI 0.143.0"),
     )
     .unwrap();
     let found = FoundAgent {
         executable: executable.to_str().unwrap().to_owned(),
-        version: Some(version.to_owned()),
+        version: Some("0.143.0".to_owned()),
     };
     let plan = plan_installed(&found, &request(AgentCli::Codex, &[])).unwrap();
-    let mut runner = Command::new("python3");
-    runner.arg(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/codex_policy.py"
-    ));
-    if version != "0.143.0" {
-        runner.args(["--modern", version]);
-    }
-    let result = runner
+    let result = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/codex_policy.py"
+        ))
         .args(plan.argv)
         .env_clear()
         .envs(plan.env)
         .env("PATH", env::var_os("PATH").unwrap_or_default())
-        .output()
+        .status()
         .expect("run the Codex TUI policy fixture");
-    let observed = String::from_utf8(result.stdout).unwrap();
-    print!("{observed}");
-    assert!(
-        result.status.success(),
-        "Codex policy fixture: {}\n{}",
-        result.status,
-        String::from_utf8_lossy(&result.stderr)
-    );
-    if version != "0.143.0" {
-        let id = observed
-            .lines()
-            .find_map(|line| line.strip_prefix("Saved conversation "))
-            .expect("vendor fixture returned a saved conversation");
-        assert!(is_conversation_uuid(id));
-        let resume = request(AgentCli::Codex, &["resume", id]);
-        assert_eq!(
-            plan_installed(&found, &resume),
-            Err(LaunchError::CodexRequiresNewConversation(
-                version.to_owned()
-            ))
-        );
-    }
+    assert!(result.success(), "Codex policy fixture: {result}");
 }
 
 #[test]

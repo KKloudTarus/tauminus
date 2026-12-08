@@ -953,45 +953,35 @@ Where the plan or the spec and an ADR disagree, the ADR records the decision.
     cargo test --locked -p tauminus-agents --test guarded_codex_cli -- --ignored --nocapture
   ```
 
-  On unguarded hosts, releases that accept the legacy Codex policy still use
-  `--ask-for-approval untrusted --sandbox workspace-write`. The 0.149.0
-  release removed that approval policy. For the verified Linux releases
-  0.149.0, 0.172.0 and 0.174.0, the launcher selects `on-request`, a
-  read-only sandbox and the human reviewer (`user`) with three `-c` settings.
-  Ordinary workspace writes therefore need additional permission. The two
-  newer releases use the direct interactive TUI (`--no-daemon`).
-  Codex 0.149.0 uses its original interactive entry point.
+  On unguarded hosts, Tauminus passes `--ask-for-approval untrusted` at
+  supervised startup. Codex removed this policy in its 0.149.0 release.
+  The official Windows 0.174.0 executable exits with code 2 on that argument,
+  before it opens a session. Tauminus reports the incompatibility when the
+  host check identifies an affected stable release through 0.174.0. For each
+  new stable release, check the official executable with the supervised launch
+  arguments followed by `--help`. If the parser rejects `untrusted`, add that
+  exact version to `CODEX_WITHOUT_UNTRUSTED` and its launch recheck test.
+  On 0.149.0, 0.172.0 and 0.174.0 a disposable, unmanaged session reported
+  human approval and read-only access when requested. Codex can also select
+  a managed permissions profile. The ordinary launch adapter knows only the
+  executable and release. It cannot verify the effective permissions of the
+  interactive thread, so it refuses these launches before tmux starts.
+  A replacement supervised launch remains open in #606.
 
-  On all three releases, reopening a saved conversation through
-  `thread/resume` restored its previous approval policy and reviewer.
-  Tauminus therefore offers supervised launch for new interactive
-  conversations only. It refuses saved-conversation selectors before
-  starting the CLI. Initial prompt text follows `--`, so the CLI treats it
-  as text even when it matches a subcommand name.
-
-  The opt-in vendor fixture opens a disposable project with user settings
-  that select workspace writes, automatic review and `never`. Without the
-  planner overrides, the real session reports those settings. With the
-  ordinary supervised plan, the CLI's terminal shows read-only access with
-  approval. A separate no-turn `thread/start` reports `on-request`, `user`
-  and `readOnly`. The fixture saves a synthetic conversation using the user
-  settings, reads back its UUID and checks that the planner refuses to resume
-  it. It also checks the protected TOML settings after launch. The fixture
-  runs without a model turn. Run it separately for each official Linux
-  executable. Set `TAUMINUS_CODEX_VERSION` to the exact release and
-  `TAUMINUS_CODEX_CLI` to its absolute executable path.
+  The 0.174.0 opt-in control reads the real service's restrictive managed
+  requirements without opening a conversation. The test then checks that
+  Tauminus refuses the ordinary plan with and without a direct-TUI preset.
+  Run it in a disposable Linux container with
+  `crates/tauminus-agents/tests/codex-read-only-requirements.toml` mounted
+  read-only as `/etc/codex/requirements.toml`. Set `TAUMINUS_CODEX_CLI` to
+  the official executable in the container.
 
   ```sh
-  test_name=launch::tests::codex::modern_codex_keeps_supervision_over_the_user_file
+  test_name=launch::tests::codex::a_managed_codex_profile_cannot_authorize_an_ordinary_supervised_start
   cargo test --locked -p tauminus-agents --lib "$test_name" -- --ignored --exact --list |
     grep -Fx "$test_name: test" &&
   cargo test --locked -p tauminus-agents --lib "$test_name" -- --ignored --exact
   ```
-
-  Other identified releases in `CODEX_WITHOUT_UNTRUSTED` remain unavailable
-  for an ordinary supervised start until their actual session has been
-  verified. For an unrecognized version, the legacy arguments still reach
-  the CLI. A CLI that rejects those arguments exits during parsing.
   [Upstream policy removal](https://github.com/openai/codex/pull/39630)
 
   On the official Linux x86-64 musl Codex 0.174.0 release, two offline

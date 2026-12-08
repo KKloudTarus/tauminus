@@ -403,67 +403,31 @@ async fn a_start_passes_the_plan_as_words_and_answers_with_the_key_the_host_gave
 }
 
 #[tokio::test]
-async fn supervised_codex_opens_only_a_new_conversation_at_tmux() {
+async fn codex_without_verified_thread_permissions_is_refused_before_tmux_starts() {
     let world = world();
-    world
-        .inventory
-        .found
-        .lock()
-        .unwrap()
-        .get_mut(&AgentCli::Codex)
-        .unwrap()
-        .version = Some("0.174.0".into());
-    let conversation = "11111111-1111-4111-8111-111111111111";
-    let mut saved = start(AgentCli::Codex, &[]);
-    saved.resume = Some(AgentRef::parse(conversation).unwrap());
-    for request in [
-        saved,
-        start(
-            AgentCli::Codex,
-            &["--no-alt-screen", "resume", conversation],
-        ),
-        start(AgentCli::Codex, &["fork", "--last"]),
-    ] {
-        let result = world.runtime.start(&request).await;
-        assert!(
-            matches!(result, Err(AgentRuntimeError::Unavailable(why)) if why.contains("new interactive conversations"))
-        );
+    for version in ["0.149.0", "0.172.0", "0.174.0"] {
+        world
+            .inventory
+            .found
+            .lock()
+            .unwrap()
+            .get_mut(&AgentCli::Codex)
+            .unwrap()
+            .version = Some(version.into());
+        let mut resume = start(AgentCli::Codex, &[]);
+        resume.resume = Some(AgentRef::parse("11111111-1111-4111-8111-111111111111").unwrap());
+        for request in [
+            start(AgentCli::Codex, &[]),
+            start(AgentCli::Codex, &["--no-daemon"]),
+            resume,
+        ] {
+            let result = world.runtime.start(&request).await;
+            assert!(
+                matches!(&result, Err(AgentRuntimeError::Unavailable(why)) if why.contains(version) && why.contains("effective permissions")),
+                "{result:?}"
+            );
+        }
     }
-    assert!(world.tmux.starts.lock().unwrap().is_empty());
-    let fresh = start(AgentCli::Codex, &["--model", "resume", "--", "resume"]);
-    world.runtime.start(&fresh).await.unwrap();
-    let starts = world.tmux.starts.lock().unwrap();
-    assert_eq!(
-        &starts[0].1.argv[1..],
-        [
-            "--no-daemon",
-            "-c",
-            "approval_policy=\"on-request\"",
-            "-c",
-            "sandbox_mode=\"read-only\"",
-            "-c",
-            "approvals_reviewer=\"user\"",
-            "--model",
-            "resume",
-            "--",
-            "resume"
-        ]
-    );
-}
-
-#[tokio::test]
-async fn codex_with_an_unverified_replacement_is_refused_before_tmux_starts() {
-    let world = world();
-    world
-        .inventory
-        .found
-        .lock()
-        .unwrap()
-        .get_mut(&AgentCli::Codex)
-        .unwrap()
-        .version = Some("0.173.0".into());
-    let result = world.runtime.start(&start(AgentCli::Codex, &[])).await;
-    assert!(matches!(result, Err(AgentRuntimeError::Unavailable(why)) if why.contains("0.173.0")));
     assert!(world.tmux.starts.lock().unwrap().is_empty());
 }
 

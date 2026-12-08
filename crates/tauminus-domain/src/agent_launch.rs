@@ -249,20 +249,6 @@ pub fn first_disallowed_guarded_codex_arg<'a, I>(args: I) -> Option<&'a str>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    first_disallowed_codex_arg(args, true)
-}
-
-/// Whether the arguments open a fresh interactive Codex session. Initial
-/// prompt text follows `--` so it cannot select a subcommand.
-#[must_use]
-pub fn is_fresh_codex_launch<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
-    first_disallowed_codex_arg(args, false).is_none()
-}
-
-fn first_disallowed_codex_arg<'a>(
-    args: impl IntoIterator<Item = &'a str>,
-    allow_saved: bool,
-) -> Option<&'a str> {
     let mut words = args.into_iter().peekable();
     while let Some(word) = words.next() {
         let (name, inline) = word
@@ -275,14 +261,19 @@ fn first_disallowed_codex_arg<'a>(
                     return Some(word);
                 }
             }
-            "--no-alt-screen" | "--no-daemon" | "--strict-config" | "--oss" if !inline => {}
-            "--last" | "--all" | "--include-non-interactive" | "resume"
-                if allow_saved && !inline => {}
+            "--no-alt-screen"
+            | "--no-daemon"
+            | "--strict-config"
+            | "--last"
+            | "--all"
+            | "--include-non-interactive"
+            | "--oss"
+            | "resume"
+                if !inline => {}
             word if ["-m", "-i", "-C"].into_iter().any(|prefix| {
                 word.strip_prefix(prefix)
                     .is_some_and(|value| !value.is_empty())
             }) => {}
-            _ if !allow_saved => return Some(word),
             _ if name.starts_with('-') => return Some(word),
             // The pinned parser also recognizes these wherever an operand could begin.
             "agents" | "exec" | "e" | "app-server" | "mcp" | "plugin" | "sandbox" | "debug"

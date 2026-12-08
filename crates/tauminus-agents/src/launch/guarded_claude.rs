@@ -99,6 +99,5 @@ pub fn plan_guarded_claude(
             socket,
             spool,
         }),
-        None,
     )
 }
