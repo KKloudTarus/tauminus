@@ -388,7 +388,12 @@ export const commands = {
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
 	/**  The live agent pane currently selected on this device, if any. */
-	agentNoticePane: (key: AgentKeyView | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+	agentNoticePane: (key: {
+	/**  The saved host; `null` for this computer. */
+	hostId: string | null,
+	instance: string,
+	runtimeId: string,
+} | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
 	/**  Read this session's mute state, optionally changing it on this device. */
 	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
@@ -2723,7 +2728,8 @@ export type LegacySkipView = {
 /**  Events pushed from Rust to the main webview over `app_lifecycle_watch`. */
 export type LifecycleEvent = 
 /**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
-{ kind: "quitRequested" } |
+{ kind: "quitRequested" } | 
+/**  The user clicked the native notification for this agent session. */
 { kind: "agentNoticeOpened"; key: AgentKeyView } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
