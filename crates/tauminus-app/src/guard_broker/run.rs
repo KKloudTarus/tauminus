@@ -1145,7 +1145,7 @@ impl<'a> Driver<'a> {
                     user,
                 } => self.record_call(core, &mut queue, call, outcome, reason, user),
                 Out::RecordFinished { finished, user } => {
-                    self.record_finished(core, &mut queue, finished, user)
+                    self.record_finished(core, &mut queue, finished, user);
                 }
                 Out::RecordSpool {
                     epoch,

@@ -629,7 +629,7 @@ impl Core {
                     status,
                 }));
             }
-            In::Finalized { finished, status } => self.finalized(finished, status, &mut out),
+            In::Finalized { finished, status } => self.finalized(&finished, status, &mut out),
             In::RecordingError(status) => self.close(
                 if status == RecordStatus::RecordingBacklog {
                     Close::RecordingBacklog
@@ -651,7 +651,7 @@ impl Core {
         out
     }
 
-    fn finalized(&mut self, finished: FinishedCall, status: RecordStatus, out: &mut Vec<Out>) {
+    fn finalized(&mut self, finished: &FinishedCall, status: RecordStatus, out: &mut Vec<Out>) {
         if status != RecordStatus::Recorded {
             self.close(
                 if status == RecordStatus::RecordingBacklog {
