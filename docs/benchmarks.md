@@ -117,10 +117,20 @@ The Markdown preview loads automatically and accounts for 12,495 B. The full
 startup, editor and Markdown path used 962,826 B of JavaScript, counting each
 file once. [Production build and Chromium search tests](https://github.com/hofang42/tauminus/actions/runs/48041503447).
 
-The default suite enforces the editor and the eleven passing language budgets.
-It reports the remaining Markdown miss tracked in #224. The Bench workflow
-sets `TAUMINUS_BENCH_BUNDLE=1` to enforce every budget after collecting the
-native runtime measurements.
+In a Windows production build based on `7d7bbf30`, loading JavaScript only
+when the HTML parser encounters a script or event handler changed the cold
+Markdown costs below. Each row includes the automatic preview. Chromium
+requested the same assets that the production import graph predicted.
+
+| Markdown contents | Before (gzip B) | After (gzip B) |
+| --- | ---: | ---: |
+| Plain Markdown, an HTML section, or a CSS style block | 97,817 | 64,828 |
+| A JavaScript block, alone or alongside a CSS style block | 97,817 | 98,216 |
+
+Adding a script to an open Markdown document fetched another 33,388 B.
+The default suite enforces the plain Markdown budget and reports the
+remaining script case tracked in #224. The Bench workflow sets
+`TAUMINUS_BENCH_BUNDLE=1` to enforce every budget.
 
 ## 2026-10-21: local shell output through the full pipeline
 
