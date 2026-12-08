@@ -149,6 +149,10 @@ fn plaintext_state_schema_has_only_reviewed_fields() {
         ("mappings", "session_id project_id"),
         ("inventory_cache", "host_id payload fetched_ms"),
         ("recents", "kind item used_ms"),
+        (
+            "diff_notes",
+            "project_id id path side start_line end_line quoted body created_ms revision",
+        ),
         ("project_selections", "workspace_id project_id tab_id"),
         (
             "install_runs",
