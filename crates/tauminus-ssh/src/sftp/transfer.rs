@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use russh_sftp::client::error::Error as RawError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tauminus_app::ports::{
-    Download, EntryKind, HostCopy, OWNER_ID_BITS, SftpError, TransferJob, TransferProgress, Upload,
+    Download, DownloadReceipt, EntryKind, HostCopy, OWNER_ID_BITS, SftpError, TransferJob,
+    TransferProgress, Upload,
 };
 use tauminus_domain::{Source, Start, plan, tail_start};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -43,7 +44,7 @@ pub(super) async fn download(
     mut cancel: watch::Receiver<()>,
     interactive: bool,
     approval: Option<tauminus_app::FileVersion>,
-) -> Result<u64, SftpError> {
+) -> Result<DownloadReceipt, SftpError> {
     // One stat: the size it reports is the most this copies.
     let remote = sftp.stat_path(&job.remote).await?;
     if remote.kind != EntryKind::File {
@@ -153,11 +154,12 @@ pub(super) async fn download(
     if cancel.has_changed().unwrap_or(true) {
         return Err(SftpError::Cancelled);
     }
+    let mut warning = None;
     let fresh = if let (Some(approval), Some(baseline)) = (approval, baseline) {
         let recovery = job.recovery.clone();
         let stage = part.clone();
         let destination = job.local.clone();
-        tokio::task::spawn_blocking(move || {
+        warning = tokio::task::spawn_blocking(move || {
             if cancel.has_changed().unwrap_or(true) {
                 return Err(SftpError::Cancelled);
             }
@@ -195,7 +197,10 @@ pub(super) async fn download(
     let _ = fresh;
     let _ = tokio::fs::remove_file(&record).await;
     let _ = tokio::fs::remove_file(owner_path(&record)).await;
-    Ok(copied)
+    Ok(DownloadReceipt {
+        bytes: copied,
+        warning,
+    })
 }
 
 /// What [`download`] or [`upload`] would do for `job` now, without moving
