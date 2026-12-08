@@ -312,6 +312,30 @@ impl ProjectFs for LocalProjectFs {
         })
     }
 
+    fn write_staged_until<'a>(
+        &'a self,
+        staged_path: &'a str,
+        data: &'a [u8],
+        mode: Option<u32>,
+        stop: tokio::sync::watch::Receiver<()>,
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
+        let staged = PathBuf::from(staged_path);
+        let data = data.to_vec();
+        self.rooted(move |root| {
+            let staged = root.locate(&staged)?;
+            write_staged_file(root, &staged, mode, |file| {
+                for chunk in data.chunks(COPY_CHUNK) {
+                    if stop.has_changed().unwrap_or(true) {
+                        return Err(FsError::NotAdmitted("Upload stopped".into()));
+                    }
+                    file.write_all(chunk)
+                        .map_err(|e| map_io(e, staged.path()))?;
+                }
+                Ok(())
+            })
+        })
+    }
+
     fn copy_to_staged<'a>(
         &'a self,
         from: &'a str,

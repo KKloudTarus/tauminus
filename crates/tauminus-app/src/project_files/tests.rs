@@ -82,6 +82,7 @@ struct FakeFsState {
     tighten_on_stage: Option<String>,
     contents_on_stage: Option<(String, Vec<u8>)>,
     discard_error: Option<FsError>,
+    stage_wait: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     family: Option<OsFamily>,
     /// Recorded sequence of staged writes and renames.
     ops: Vec<String>,
@@ -360,14 +361,20 @@ impl ProjectFs for FakeFs {
         let state = Arc::clone(&self.state);
         let data = data.to_vec();
         Box::pin(async move {
-            let mut guard = state.lock().unwrap();
-            guard.ops.push(format!("write_staged:{staged_path}"));
             let len = data.len() as u64;
-            guard
-                .entries
-                .insert(staged_path.to_owned(), (EntryKind::File, data, mode));
-            guard.finish_staging();
-            Ok(Box::new(FakeStage {
+            let (windows, wait) = {
+                let mut guard = state.lock().unwrap();
+                guard.ops.push(format!("write_staged:{staged_path}"));
+                guard
+                    .entries
+                    .insert(staged_path.to_owned(), (EntryKind::File, data, mode));
+                guard.finish_staging();
+                (
+                    guard.family == Some(OsFamily::Windows),
+                    guard.stage_wait.take(),
+                )
+            };
+            let stage = Box::new(FakeStage {
                 fs: FakeFs {
                     state: Arc::clone(&state),
                 },
@@ -377,13 +384,18 @@ impl ProjectFs for FakeFs {
                         staged_path,
                         EntryKind::File,
                         len,
-                        (guard.family != Some(OsFamily::Windows)).then_some(0o600),
+                        (!windows).then_some(0o600),
                     ),
                     known_size: Some(len),
                     hard_links: Some(1),
                 },
                 published: false,
-            }) as Box<dyn ProjectStage>)
+            });
+            if let Some((started, release)) = wait {
+                started.notify_one();
+                release.notified().await;
+            }
+            Ok(stage as Box<dyn ProjectStage>)
         })
     }
 
@@ -735,6 +747,54 @@ async fn agent_upload_reports_a_private_sanitized_destination_in_the_transfer_qu
     let storage = state.lock().unwrap();
     assert!(storage.entries.contains_key(&path));
     assert!(!storage.entries.contains_key(&unpublished));
+    assert!(
+        !storage
+            .entries
+            .contains_key(unpublished.rsplit_once('/').unwrap().0)
+    );
+}
+
+#[tokio::test]
+async fn cancelling_an_agent_upload_with_a_blocked_write_releases_its_stage() {
+    use crate::fakes::FakeConnector;
+    use crate::{Connections, Files, TransferStatus};
+    use std::io::Write as _;
+    let (fs, state) = FakeFs::new();
+    let project = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    let queue = Files::new(Arc::new(Connections::new(Arc::new(
+        FakeConnector::default(),
+    ))));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    state.lock().unwrap().stage_wait = Some((Arc::clone(&started), release));
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(b"selected content").unwrap();
+    let (id, path) = queue
+        .upload_for_agent(&project, &scope(), source, "report.txt", "/tmp")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        started.notified().await;
+        assert!(queue.cancel(id));
+        while !queue
+            .transfers()
+            .iter()
+            .any(|r| r.id == id && r.status == TransferStatus::Cancelled)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let storage = state.lock().unwrap();
+    assert!(!storage.entries.contains_key(&path));
+    assert!(
+        storage
+            .ops
+            .iter()
+            .any(|op| op.starts_with("remove_staged:"))
+    );
+    assert!(storage.entries.keys().all(|p| !p.contains(".part-")));
 }
 
 struct GitMetadata {

@@ -3588,6 +3588,49 @@ fn git_test_project(app: &App<tauri::test::MockRuntime>, root: &std::path::Path)
 }
 
 #[test]
+fn agent_upload_rejects_a_saved_windows_project_before_opening_the_picker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let picked = Arc::clone(&calls);
+    let picker: crate::inspector::AgentUploadPicker<tauri::test::MockRuntime> =
+        Box::new(move |_| {
+            picked.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        });
+    let (app, _scratch) = app_with_builder(
+        "agent-upload-windows-picker",
+        |config| {
+            std::fs::create_dir_all(config).unwrap();
+            std::fs::write(
+                config.join("projects.json"),
+                json!({"version": 1, "projects": [{
+                    "id": "reports", "host": "windows", "path": r"C:\work\reports",
+                    "name": "Reports", "origin": {"kind": "manual"}, "order": 0
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+        },
+        mock_builder().manage(picker),
+    );
+    let error = call(
+        &app,
+        "agent_upload_file",
+        json!({"projectId": "reports", "host": "windows"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error["message"],
+        "The host temporary folder is unavailable."
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        call(&app, "transfers_status", json!({})).unwrap(),
+        json!([])
+    );
+}
+
+#[test]
 fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};

@@ -44,14 +44,24 @@ pub(crate) async fn agent_upload_file<R: tauri::Runtime>(
     host: Option<String>,
     app: tauri::AppHandle<R>,
 ) -> Result<Option<(u32, String)>, CommandError> {
-    let target = resolve_preview(&app, &project_id, "Reconnect before uploading a file.").await?;
-    let expected_host = match &target.scope.host {
+    let scope = fs::resolve_scope(&app.state::<ProjectsState>(), &project_id)?;
+    let expected_host = match &scope.host {
         tauminus_domain::HostRef::Local => None,
         tauminus_domain::HostRef::Saved(id) => Some(id.as_str()),
     };
     if host.as_deref() != expected_host {
         return Err(unavailable("The selected project changed."));
     }
+    if expected_host.is_some() && scope.root.family() != tauminus_domain::OsFamily::Posix {
+        return Err(unavailable("The host temporary folder is unavailable."));
+    }
+    let target = resolve_preview_in_scope(
+        &app,
+        &project_id,
+        scope,
+        "Reconnect before uploading a file.",
+    )
+    .await?;
     let picker = app.clone();
     let source = tauri::async_runtime::spawn_blocking(move || {
         let pick = picker.state::<AgentUploadPicker<R>>();
@@ -80,12 +90,7 @@ pub(crate) async fn agent_upload_file<R: tauri::Runtime>(
             .into_os_string()
             .into_string()
             .map_err(|_| unavailable("The host temporary path is not UTF-8"))?,
-        tauminus_domain::HostRef::Saved(_)
-            if target.scope.root.family() == tauminus_domain::OsFamily::Posix =>
-        {
-            pager::upload_temp(&target).await?
-        }
-        _ => return Err(unavailable("The host temporary folder is unavailable.")),
+        tauminus_domain::HostRef::Saved(_) => pager::upload_temp(&target).await?,
     };
     let (file, name) = source.into_parts();
     let (id, path) = app
@@ -256,8 +261,17 @@ async fn resolve_preview<R: tauri::Runtime>(
     project_id: &str,
     reconnect: &'static str,
 ) -> Result<ResolvedPreview, CommandError> {
+    let scope = fs::resolve_scope(&app.state::<ProjectsState>(), project_id)?;
+    resolve_preview_in_scope(app, project_id, scope, reconnect).await
+}
+
+async fn resolve_preview_in_scope<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    project_id: &str,
+    scope: tauminus_app::ProjectScope,
+    reconnect: &'static str,
+) -> Result<ResolvedPreview, CommandError> {
     let projects = app.state::<ProjectsState>();
-    let scope = fs::resolve_scope(&projects, project_id)?;
     let connections = app.state::<Arc<tauminus_app::Connections>>();
     let snapshot = preview_context(
         project_id,

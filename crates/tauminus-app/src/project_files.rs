@@ -375,7 +375,7 @@ impl ProjectFiles {
         RandomState::new().hash_one(self.nonce.fetch_add(1, Ordering::Relaxed))
     }
 
-    pub(crate) async fn private_upload_folder(
+    pub(crate) async fn plan_upload_folder(
         &self,
         host: &HostRef,
         temp: &str,
@@ -385,13 +385,6 @@ impl ProjectFiles {
         let root = HostPath::parse(fs.family(), temp).map_err(|e| e.to_string())?;
         let dir = root
             .join(&format!("tauminus-agent-{:032x}", rand::random::<u128>()))
-            .map_err(|e| e.to_string())?;
-        fs.mkdir_with_mode(dir.as_str(), 0o700)
-            .await
-            .map_err(|e| e.to_string())?;
-        let fs = fs
-            .bind_root(dir.as_str())
-            .await
             .map_err(|e| e.to_string())?;
         Ok((fs, dir))
     }

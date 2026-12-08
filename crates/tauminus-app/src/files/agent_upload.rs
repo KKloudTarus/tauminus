@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tauminus_domain::HostPath;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 use super::{Direction, Files, ProjectTransfer, QueuedTarget};
 use crate::ports::{ProjectFs, TransferProgress};
@@ -18,7 +18,8 @@ pub(super) struct AgentUpload {
     source: Arc<std::fs::File>,
     size: u64,
     destination: HostPath,
-    folder: Arc<dyn ProjectFs>,
+    temp: Arc<dyn ProjectFs>,
+    folder: Arc<OnceCell<Arc<dyn ProjectFs>>>,
 }
 
 fn safe_name(name: &str) -> String {
@@ -57,14 +58,15 @@ impl Files {
             return Err("Choose a regular file of at most 100 MiB".into());
         }
         let name = safe_name(basename);
-        let (folder, root) = project.private_upload_folder(&scope.host, temp).await?;
+        let (temp, root) = project.plan_upload_folder(&scope.host, temp).await?;
         let destination = root.join(&name).map_err(|e| e.to_string())?;
         let path = destination.as_str().to_owned();
         let upload = AgentUpload {
             source: Arc::new(source),
             size: metadata.len(),
             destination,
-            folder,
+            temp,
+            folder: Arc::new(OnceCell::new()),
         };
         let id = self
             .queue(
@@ -87,7 +89,7 @@ impl Files {
 
 impl AgentUpload {
     pub(super) fn connection_is_open(&self) -> bool {
-        self.folder.is_open()
+        self.temp.is_open()
     }
 
     pub(super) async fn run(
@@ -108,15 +110,20 @@ impl AgentUpload {
         if bytes.len() as u64 != self.size {
             return Err("The selected file changed size".into());
         }
-        let temp = self
-            .destination
-            .parent()
-            .unwrap()
+        let dir = self.destination.parent().unwrap();
+        let folder = self
+            .folder
+            .get_or_try_init(|| async {
+                self.temp.mkdir_with_mode(dir.as_str(), 0o700).await?;
+                Arc::clone(&self.temp).bind_root(dir.as_str()).await
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let temp = dir
             .join(&format!(".part-{:032x}", rand::random::<u128>()))
             .map_err(|e| e.to_string())?;
-        let stage = self
-            .folder
-            .write_staged(temp.as_str(), &bytes, Some(0o600))
+        let stage = folder
+            .write_staged_until(temp.as_str(), &bytes, Some(0o600), cancel.clone())
             .await
             .map_err(|e| e.to_string())?;
         if cancel.has_changed().unwrap_or(true) {
