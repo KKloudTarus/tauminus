@@ -1147,6 +1147,7 @@ export type AgentRowView = AgentRowView_Serialize | AgentRowView_Deserialize;
 export type AgentRowView_Deserialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
+	launchMode?: LaunchModeView | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1195,6 +1196,7 @@ export type AgentRowView_Deserialize = {
 export type AgentRowView_Serialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
+	launchMode?: LaunchModeView | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -2669,6 +2671,9 @@ export type KnownHostView = {
 };
 
 export type KnownView = "yes" | "no" | "unknown";
+
+/**  Mode requested by the native launch planner. */
+export type LaunchModeView = "supervised";
 
 /**
  *  A connection typed in by hand that became an unavailable pane. The
