@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-export type MainScreen = "Terminal" | "Agents" | "Hosts" | "More";
+import type { PhoneTab } from "@/app/PhoneFrame.tsx";
+
+export type MainScreen = PhoneTab;
 
 /** Screens accepted by the phone workspace, including destinations opened from a tab. */
 export type PhoneRoute =

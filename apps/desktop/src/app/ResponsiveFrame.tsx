@@ -4,8 +4,8 @@
 import { createPortal } from "react-dom";
 import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
 
-import { Button, IconButton } from "@/design/Button.tsx";
-import { Search } from "@/design/icons.tsx";
+import { Button } from "@/design/Button.tsx";
+import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
 import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
 import { PhoneFrame, type PhoneTab } from "./PhoneFrame.tsx";
@@ -117,25 +117,22 @@ function PhoneWorkspace({
         </Button>
         <Button onClick={() => shell.commands.run("app.settings")}>Settings</Button>
         <Button onClick={() => shell.commands.run("app.startScreen")}>Start</Button>
+        <Button onClick={frame.onSearch}>Search commands</Button>
       </div>
     );
   return (
     <FrameContext value={{ mode: "narrow", dismiss, inspectorVisible: false }}>
-      <PhoneFrame
-        active={active}
-        needsInput={needsInput}
-        onNavigate={go}
-        header={
-          <>
-            <span className="truncate">
-              {frame.cover ? "Start" : active === "Terminal" ? title || "Terminal" : active}
-            </span>
-            <IconButton label="Search commands" icon={<Search />} onClick={frame.onSearch} />
-          </>
-        }
-      >
-        {frame.banner}
-        {body}
+      <PhoneFrame active={active} needsInput={needsInput} onNavigate={go}>
+        <PhoneScreen
+          screen={frame.cover ? "Start" : active}
+          shell={shell}
+          title={title}
+          onSearch={frame.onSearch}
+          onBack={go}
+        >
+          {frame.banner}
+          {body}
+        </PhoneScreen>
       </PhoneFrame>
     </FrameContext>
   );
