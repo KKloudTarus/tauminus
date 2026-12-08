@@ -24,16 +24,18 @@ fn saved_project_and_ipc_replies_exclude_vault_credentials() {
     assert_eq!(identities[0]["id"], identity);
     assert_eq!(identities[0]["hasPassword"], true);
 
-    let folder = dir.0.join("home/work");
+    let folder = dir.0.join("home").join("work");
     std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.to_str().unwrap();
     let added = call(
         &app,
         "project_add",
-        json!({"input":{"host":null,"path":folder.to_str().unwrap(),"name":NAME}}),
+        json!({"input":{"host":null,"path":path,"name":NAME}}),
     )
     .unwrap();
     let id = added["added"]["id"].as_str().unwrap();
     assert_eq!(added["added"]["name"], NAME);
+    assert_eq!(added["added"]["path"].as_str(), Some(path));
 
     let file = std::fs::read_to_string(dir.0.join("config/projects.json")).unwrap();
     let document: Value = serde_json::from_str(&file).unwrap();
@@ -46,7 +48,7 @@ fn saved_project_and_ipc_replies_exclude_vault_credentials() {
             .find(|row| row["id"] == id)
             .unwrap();
         assert_eq!(project["name"], NAME);
-        assert_eq!(project["path"], added["added"]["path"]);
+        assert_eq!(project["path"].as_str(), Some(path));
     }
 
     for (receiver, text) in [
