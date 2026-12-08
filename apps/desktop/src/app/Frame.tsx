@@ -69,9 +69,9 @@ export function StatusLocation({
   project?: string | undefined;
 }) {
   return (
-    <span className="truncate">
-      <span>{statusText(status)}</span>
-      {project && <> · {project}</>}
+    <span className="flex min-w-0 items-center gap-2">
+      <span className="truncate">{statusText(status)}</span>
+      {project && <span className="truncate">{project}</span>}
     </span>
   );
 }

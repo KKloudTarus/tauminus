@@ -753,7 +753,8 @@ describe("the production question in a split", () => {
     const header = page.getByRole("banner");
     const status = page.getByRole("contentinfo", { name: "Status bar" });
     await expect.element(header.getByText("app on live", { exact: true })).toBeVisible();
-    await expect.element(status.getByText("live · app", { exact: true })).toBeVisible();
+    await expect.element(status.getByText("live", { exact: true })).toBeVisible();
+    await expect.element(status.getByText("app", { exact: true })).toBeVisible();
     app.workspace.split("row", {
       kind: "host",
       hostId: edgeHost.id,
@@ -764,7 +765,7 @@ describe("the production question in a split", () => {
     const second = paneIds(tab(app).root).find((id) => id !== first)!;
     await expect.element(header.getByText("app on live", { exact: true })).toBeVisible();
     await expect.element(status.getByText("edge", { exact: true })).toBeVisible();
-    await expect.element(status.getByText("edge · app", { exact: true })).not.toBeInTheDocument();
+    await expect.element(status.getByText("app", { exact: true })).not.toBeInTheDocument();
 
     const onLive = await asked(app, first!);
     expect(onLive).toContain("into live (/srv/app).");

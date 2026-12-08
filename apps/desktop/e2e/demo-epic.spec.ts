@@ -57,7 +57,8 @@ test("the project keeps its tmux session through a guard review, commit, transfe
   const projectPlace = `demo on ${host}`;
   const expectWorkspace = async (statusHost = host) => {
     await expect(ui.header.getByText(projectPlace, { exact: true })).toBeVisible();
-    await expect(ui.statusBar.getByText(`${statusHost} · demo`, { exact: true })).toBeVisible();
+    await expect(ui.statusBar.getByText(statusHost, { exact: true })).toBeVisible();
+    await expect(ui.statusBar.getByText("demo", { exact: true })).toBeVisible();
   };
   await ui.connectHost(host);
   await expect(ui.focusedScreen).toContainText("Welcome to reconnect.test");
@@ -249,7 +250,8 @@ test("the project keeps its tmux session through a guard review, commit, transfe
     await expect(
       page.getByRole("banner").getByText(`demo on ${host}`, { exact: true }),
     ).toBeVisible();
-    await expect(ui.statusBar.getByText(`${host} · demo`, { exact: true })).toBeVisible();
+    await expect(ui.statusBar.getByText(host, { exact: true })).toBeVisible();
+    await expect(ui.statusBar.getByText("demo", { exact: true })).toBeVisible();
     await expect(ui.focusedPane).toHaveAttribute("data-pane-id", attachedPane);
     await expect(ui.focusedPane).toBeInViewport();
     await expect(ui.focusedScreen).toBeVisible();
