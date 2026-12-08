@@ -378,22 +378,27 @@ function AgentRow({
   phone: boolean;
 }) {
   const menu = useMenu();
-  const [sheetOpen, setSheetOpen] = useState(false);
-  const [muted, setMuted] = useState<boolean | "loading" | "unavailable">("loading");
+  const [phoneMenu, setPhoneMenu] = useState<symbol | null>(null);
+  const activeMenu = menu.at ?? phoneMenu;
+  const [muteResult, setMuteResult] = useState<{
+    menu: NonNullable<typeof activeMenu>;
+    value: boolean | "unavailable";
+  }>();
+  const muted = muteResult && muteResult.menu === activeMenu ? muteResult.value : "loading";
   const muteWrite = useRef<Promise<void> | undefined>(undefined);
   useEffect(() => {
-    setMuted("loading");
-    if (!menu.at && !sheetOpen) return undefined;
+    if (!activeMenu) return undefined;
+    const currentMenu = activeMenu;
     let active = true;
     async function readMute() {
       try {
         await muteWrite.current;
         if (!active) return;
         const value = await store.muteNotices(row.key, null);
-        if (active) setMuted(value);
+        if (active) setMuteResult({ menu: currentMenu, value });
       } catch (error) {
         if (active) {
-          setMuted("unavailable");
+          setMuteResult({ menu: currentMenu, value: "unavailable" });
           shell.toast(messageOf(error));
         }
       }
@@ -402,7 +407,7 @@ function AgentRow({
     return () => {
       active = false;
     };
-  }, [menu.at, sheetOpen, row.key, shell, store]);
+  }, [activeMenu, row.key, shell, store]);
   const host = labels.host(row.key.hostId);
   const listed = labels.session(row);
   const project = labels.project(row, listed);
@@ -565,8 +570,8 @@ function AgentRow({
       <PhoneAgentRow
         session={session}
         items={entries}
-        sheetOpen={sheetOpen}
-        onSheetChange={setSheetOpen}
+        sheetOpen={phoneMenu !== null}
+        onSheetChange={(open) => setPhoneMenu(open ? Symbol() : null)}
         read={read}
         readSwipeLabel={row.unseen ? "Read" : "Unread"}
         cancel={cancel}

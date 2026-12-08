@@ -1556,10 +1556,12 @@ describe("the row menu", () => {
     "changes the session mute from the %s row actions",
     async (device) => {
       let muted = true;
-      const change = vi.fn((_key: AgentKeyView, value: boolean | null) => {
-        if (value !== null) muted = value;
-        return Promise.resolve(muted);
-      });
+      const change = vi.fn<(key: AgentKeyView, value: boolean | null) => Promise<boolean>>(
+        (_key, value) => {
+          if (value !== null) muted = value;
+          return Promise.resolve(muted);
+        },
+      );
       let releaseRead!: (value: boolean) => void;
       change.mockImplementationOnce(
         () =>
@@ -1588,7 +1590,7 @@ describe("the row menu", () => {
         const pending = page.getByRole(role, { name: /^Session notifications/u });
         await expect.element(pending).toHaveAttribute("aria-disabled", "true");
         // A DOM click still reaches an aria-disabled button.
-        pending.element().click();
+        pending.element().dispatchEvent(new MouseEvent("click", { bubbles: true }));
         expect(change.mock.calls).toEqual([[key, null]]);
         releaseRead(muted);
         await page.getByRole(role, { name: "Unmute session notifications" }).click();
