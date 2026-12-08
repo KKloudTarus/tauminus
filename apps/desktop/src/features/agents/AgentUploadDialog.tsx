@@ -70,6 +70,15 @@ export function AgentUploadDialog({
     };
   }, [files, transfer, path]);
 
+  const copyPath = async () => {
+    try {
+      await shell.terminalTools.writeClipboardText(path);
+      setStatus("Upload path copied");
+    } catch {
+      setStatus("Clipboard unavailable. Select the upload location to copy it manually.");
+    }
+  };
+
   const act = async () => {
     if (pending.current || transfer !== undefined || !files?.uploadForAgent) return;
     pending.current = true;
@@ -118,6 +127,11 @@ export function AgentUploadDialog({
           <Button onClick={() => shell.agentContext.closeAgentContext()} disabled={busy}>
             Close
           </Button>
+          {complete && (
+            <Button onClick={() => void copyPath()} disabled={busy}>
+              Copy path
+            </Button>
+          )}
           <Button
             variant="primary"
             onClick={() => void act()}
@@ -154,8 +168,9 @@ export function AgentUploadDialog({
         )}
       </dl>
       <p>
-        Choose a file up to 100 MiB. After it uploads, paste its path into this session without
-        pressing Enter.
+        {complete
+          ? "Paste path inserts the upload location without pressing Enter. If the session refuses the paste, use Copy path."
+          : "Choose a file up to 100 MiB."}
       </p>
       {status && <output>{status}</output>}
       {error && <p role="alert">{error}</p>}

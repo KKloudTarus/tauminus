@@ -11,6 +11,7 @@ import { InspectorStore } from "./inspector-store.ts";
 import { tauriInspector } from "@/ipc/inspector.ts";
 import { Root } from "@/app/Root.tsx";
 import { fakeFiles } from "@/ipc/fake-files.ts";
+import type { TextClipboard } from "@/ipc/clipboard.ts";
 import type { FilesClient, TransferView } from "@/ipc/files.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
@@ -58,7 +59,11 @@ interface AgentHarness {
   }): { tabId: string; paneId: string; getKey: () => AgentKeyView };
 }
 
-function createHarness(options?: { guardedHost?: boolean; files?: FilesClient }): AgentHarness {
+function createHarness(options?: {
+  guardedHost?: boolean;
+  files?: FilesClient;
+  clipboard?: TextClipboard;
+}): AgentHarness {
   const agents = new FakeAgents();
   const diffNotes = fakeDiffNotes();
   const git = new FakeGitClient();
@@ -157,7 +162,7 @@ function createHarness(options?: { guardedHost?: boolean; files?: FilesClient })
     userAgent: "Mozilla/5.0 (X11; Linux x86_64)",
     storage: undefined,
     root: document.documentElement,
-    clipboard: undefined,
+    clipboard: options?.clipboard,
   });
   shells.push(shell);
 
@@ -201,6 +206,31 @@ function createHarness(options?: { guardedHost?: boolean; files?: FilesClient })
         },
       };
     },
+  };
+}
+
+function completedUpload(destination: string): TransferView {
+  return {
+    id: 42,
+    session: 0,
+    direction: "upload",
+    name: "flight_plan.txt",
+    source: "flight_plan.txt",
+    destination,
+    hosts: [],
+    publicationPending: false,
+    done: 7,
+    total: 7,
+    resumedFrom: 0,
+    status: { kind: "completed" },
+    note: null,
+    stopping: false,
+    resume: null,
+    speed: null,
+    secondsLeft: null,
+    leftover: null,
+    cleaning: false,
+    revision: 1,
   };
 }
 
@@ -425,28 +455,8 @@ describe("GitDiffTab diff line notes", () => {
   it("pastes the relative path and the reported upload destination into only the selected agent", async () => {
     const files = fakeFiles();
     const remote = "/tmp/tauminus-agent-fixture/flight_plan.txt";
-    const row: TransferView = {
-      id: 42,
-      session: 0,
-      direction: "upload",
-      name: "flight_plan.txt",
-      source: "flight_plan.txt",
-      destination: remote,
-      hosts: [],
-      publicationPending: false,
-      done: 7,
-      total: 7,
-      resumedFrom: 0,
-      status: { kind: "failed", reason: "Disk full" },
-      note: null,
-      stopping: false,
-      resume: null,
-      speed: null,
-      secondsLeft: null,
-      leftover: null,
-      cleaning: false,
-      revision: 1,
-    };
+    const row = completedUpload(remote);
+    row.status = { kind: "failed", reason: "Disk full" };
     const expired = {
       ...row,
       destination: "/tmp/old-agent/flight_plan.txt",
@@ -509,6 +519,64 @@ describe("GitDiffTab diff line notes", () => {
       (await shell.agentContext.sendAgentContext(added.id, replacement, "src/main.rs")).ok,
     ).toBe(false);
     expect(writes()).toHaveLength(2);
+  });
+
+  it("copies the completed upload location when the selected agent refuses Paste path", async () => {
+    const remote = "/tmp/tauminus-agent-copy/flight_plan.txt";
+    const row = completedUpload(remote);
+    const files = fakeFiles();
+    files.uploadForAgent = async () => [row.id, remote];
+    files.transfers = async () => [row];
+    let copied = "";
+    const clipboard: TextClipboard = {
+      writeText: vi
+        .fn<TextClipboard["writeText"]>(async (value) => {
+          copied = value;
+        })
+        .mockRejectedValueOnce(new Error("Clipboard unavailable")),
+      readText: async () => copied,
+    };
+    const harness = createHarness({ files, clipboard });
+    const { shell, projects, writesBySession } = harness;
+    const { added } = await projects.add({
+      host: null,
+      path: "/home/me/app",
+      name: "app",
+      origin: "manual",
+    });
+    await shell.projects.load();
+    const agent = harness.openAgent({
+      hostId: null,
+      hostLabel: "This computer",
+      projectId: added.id,
+      label: "Claude Code",
+      bracketedPaste: false,
+    });
+    const controller = shell.workspace.terminal(agent.paneId)!;
+    const view = await render(<Root shell={shell} />);
+    await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    await view.getByRole("button", { name: "More actions for Claude Code" }).click();
+    await view.getByRole("menuitem", { name: "Upload file for agent" }).click();
+    const dialog = view.getByRole("dialog", { name: "Upload file for agent" });
+    await dialog.getByRole("button", { name: "Choose file" }).click();
+    await dialog.getByRole("button", { name: "Paste path" }).click();
+    await expect
+      .element(dialog.getByRole("alert"))
+      .toHaveTextContent(
+        "Could not verify bracketed paste. Enable bracketed paste in this agent while the tab is open, or choose another agent.",
+      );
+    await expect.element(dialog.getByText(remote)).toBeVisible();
+    expect(writesBySession.get(controller.sessionId!)).toEqual([]);
+    const copy = dialog.getByRole("button", { name: "Copy path" });
+    await copy.click();
+    await expect
+      .element(dialog.getByRole("status"))
+      .toHaveTextContent("Clipboard unavailable. Select the upload location to copy it manually.");
+    expect(await clipboard.readText()).toBe("");
+    await copy.click();
+    await expect.element(dialog.getByRole("status")).toHaveTextContent("Upload path copied");
+    expect(await clipboard.readText()).toBe(remote);
+    expect(writesBySession.get(controller.sessionId!)).toEqual([]);
   });
 
   it("focuses the note editor from the gutter and returns focus after Save, Cancel and Delete", async () => {
