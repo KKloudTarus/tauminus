@@ -987,7 +987,8 @@ impl crate::ports::SftpPort for FakeSftp {
                     total: 8,
                     resumed_from: 0,
                 });
-                cancel.changed().await.unwrap();
+                // The queue signals a stop by dropping its sender.
+                let _ = cancel.changed().await;
                 8
             } else {
                 self.download(job, progress, cancel).await?
