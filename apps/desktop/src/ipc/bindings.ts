@@ -1098,6 +1098,8 @@ export type AddedProjectView = {
 	git: GitView | null,
 };
 
+export type AgentAttentionView = "needsInput" | "failed" | "interrupted" | "completed";
+
 /**  One agent CLI's row of the matrix. */
 export type AgentCapabilitiesView = {
 	/**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
@@ -1158,13 +1160,13 @@ export type AgentListEventView = AgentListEventView_Serialize | AgentListEventVi
  *  What the list stream sends: every row first, and again after the view
  *  fell behind; then one change per update.
  */
-export type AgentListEventView_Deserialize = ({ kind: "rows"; rows: AgentRowView_Deserialize[] }) & { key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Deserialize }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { row?: never; rows?: never };
+export type AgentListEventView_Deserialize = ({ kind: "rows"; rows: AgentRowView_Deserialize[] }) & { attention?: never; key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Deserialize; attention?: AgentAttentionView | null }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { attention?: never; row?: never; rows?: never };
 
 /**
  *  What the list stream sends: every row first, and again after the view
  *  fell behind; then one change per update.
  */
-export type AgentListEventView_Serialize = ({ kind: "rows"; rows: AgentRowView_Serialize[] }) & { key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Serialize }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { row?: never; rows?: never };
+export type AgentListEventView_Serialize = ({ kind: "rows"; rows: AgentRowView_Serialize[] }) & { attention?: never; key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Serialize; attention?: AgentAttentionView | null }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { attention?: never; row?: never; rows?: never };
 
 /**  One agent session of the Agents list. */
 export type AgentRowView = AgentRowView_Serialize | AgentRowView_Deserialize;
@@ -1468,7 +1470,7 @@ export type CloudPlanned = {
 
 /**  What an import would do, for the user to accept by `token`. */
 export type CloudPreview = {
-	token: number,
+	previewId: number,
 	/**  The program that ran, so the user sees which. */
 	program: string,
 	account: string,
@@ -2525,7 +2527,7 @@ export type IdentityView = {
 	/**  This device shares it through sync. */
 	sync: boolean,
 	/**  Where a password manager holds a secret: names only. */
-	references: SecretRefsSpec,
+	references: SecretRefsView,
 };
 
 /**  Where the hosts come from. */
@@ -2745,7 +2747,7 @@ export type KnownHostView = {
 	source: string,
 	status: string,
 	line: number,
-	token: string | null,
+	lineDigest: string | null,
 };
 
 export type KnownView = "yes" | "no" | "unknown";
@@ -3596,6 +3598,13 @@ export type SecretRefsSpec = {
 	passphrase?: SecretRefSpec | null,
 };
 
+/**  The locations returned by identities_list. Write requests keep their existing slot names. */
+export type SecretRefsView = {
+	passwordRef: SecretRefSpec | null,
+	privateKeyRef: SecretRefSpec | null,
+	passphraseRef: SecretRefSpec | null,
+};
+
 /**  A host as the user saw it. */
 export type SeenInput = {
 	/**  As [`ReviewView::host`]. */
@@ -3968,7 +3977,7 @@ export type SshConfigImported = {
 
 /**  The config as read, for the user to choose from by `token`. */
 export type SshConfigPreview = {
-	token: number,
+	previewId: number,
 	/**  The first 10 000 aliases, in the config's order. */
 	hosts: SshConfigHost[],
 	/**  How many aliases the config names in all. */
