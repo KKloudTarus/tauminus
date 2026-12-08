@@ -68,9 +68,11 @@
 }
 .tm-phone-chip.attention {
   color: var(--tm-status-attention);
+  background: color-mix(in srgb, var(--tm-status-attention) 14%, transparent);
 }
 .tm-phone-chip.running {
   color: var(--tm-status-progress);
+  background: color-mix(in srgb, var(--tm-status-progress) 12%, transparent);
 }
 .tm-phone-header[data-collapsed="true"] .tm-screen-head.large,
 .tm-screen-head.compact {

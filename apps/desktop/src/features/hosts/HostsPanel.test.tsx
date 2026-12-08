@@ -262,7 +262,7 @@ const deleteItem = () => page.getByRole("menuitem", { name: "Delete host…" });
 describe("HostsPanel", () => {
   it("updates the phone summary when a saved host's connection changes", async () => {
     const links = new DrivenLinks();
-    const { app } = await setup({ links });
+    const { app, web } = await setup({ links, alpha: true });
     await render(
       <PhoneFrame
         active="Hosts"
@@ -284,11 +284,17 @@ describe("HostsPanel", () => {
     const banner = page.getByRole("banner");
     await expect.element(item("This computer")).toBeVisible();
     await expect.element(item("web")).toBeVisible();
-    await expect.element(banner.getByText("2 hosts", { exact: true })).toBeVisible();
+    await expect.element(banner.getByText("3 hosts", { exact: true })).toBeVisible();
     links.emit(linkStatus({ kind: "connected" }));
-    await expect.element(banner.getByText("2 hosts, 2 connected")).toBeVisible();
+    await expect.element(banner.getByText("3 hosts, 3 connected")).toBeVisible();
+    app.connectHost(web);
+    await app.hosts.deleteHost(web.id);
+    const deletedHost = page.getByRole("treeitem", { name: "web", exact: true, level: 1 });
+    await expect.element(deletedHost).toHaveAccessibleDescription("This saved host was deleted");
+    expect(app.getState().hostLinks.has(web.id)).toBe(false);
+    await expect.element(banner.getByText("3 hosts, 2 connected")).toBeVisible();
     links.emit(linkStatus({ kind: "connecting", syncing: false }));
-    await expect.element(banner.getByText("2 hosts, 1 connected")).toBeVisible();
+    await expect.element(banner.getByText("3 hosts, 1 connected")).toBeVisible();
   });
 
   it("collapses everything from the header and closes no tab", async () => {
