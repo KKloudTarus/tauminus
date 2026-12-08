@@ -128,6 +128,7 @@ function PhoneWorkspace({
     body = shell.agentSessions ? (
       <>
         <AgentsList
+          phone
           store={shell.agentSessions}
           shell={shell}
           open={(row) => void open(row)}
