@@ -1232,20 +1232,8 @@ impl Analysis<'_> {
     }
 
     fn interpreter(&mut self, command: &Command, name: &str, args: &[Word], depth: usize) {
-        if matches!(name, "awk" | "gawk" | "mawk" | "nawk")
-            && any_option_value(args, &["-f", "--file"], "-f", |_| true)
-        {
-            if any_option_value(args, &["-f", "--file"], "-f", is_stdin_source) {
-                self.scan_stdin_program(command, &join(args), depth);
-            }
-            any_option_value(args, &["-e", "--source"], "-e", |word| {
-                if word.opaque() {
-                    self.flag(Rule::Opaque, &word.text);
-                } else {
-                    self.foreign(&word.text, depth);
-                }
-                false
-            });
+        if matches!(name, "awk" | "gawk" | "mawk" | "nawk") {
+            self.awk_interpreter(command, args, depth);
             return;
         }
         if let Some(code) = inline_code(name, args) {
@@ -1264,6 +1252,123 @@ impl Analysis<'_> {
             || (operand.is_none() && (command.input.is_some() || reads_pipe_or_process(command)));
         if reads_stdin {
             self.scan_stdin_program(command, &join(args), depth);
+        }
+    }
+
+    fn awk_interpreter(&mut self, command: &Command, args: &[Word], depth: usize) {
+        let mut saw_file = false;
+        let mut file_reads_stdin = false;
+        let mut sources = Vec::new();
+        let mut operand = None;
+        let mut at = 0;
+
+        while let Some(word) = args.get(at) {
+            let text = word.text.as_str();
+            if text == "--" {
+                operand = args.get(at + 1);
+                break;
+            }
+            if !text.starts_with('-') || text.len() < 2 {
+                operand = Some(word);
+                break;
+            }
+            if text.starts_with("--") {
+                let (opt, inline_val) = match text.split_once('=') {
+                    Some((opt, val)) => (
+                        opt,
+                        Some(Word {
+                            text: val.to_owned(),
+                            ..word.clone()
+                        }),
+                    ),
+                    None => (text, None),
+                };
+                let (val, step) = match inline_val {
+                    Some(v) => (Some(v), 1),
+                    None => (args.get(at + 1).cloned(), 2),
+                };
+                if long_option(opt, "--file") {
+                    saw_file = true;
+                    file_reads_stdin |= val.as_ref().is_some_and(is_stdin_source);
+                    at += step;
+                } else if long_option(opt, "--exec") {
+                    saw_file = true;
+                    file_reads_stdin |= val.as_ref().is_some_and(is_stdin_source);
+                    break;
+                } else if long_option(opt, "--source") {
+                    if let Some(code) = val {
+                        sources.push(code);
+                    }
+                    at += step;
+                } else if long_option(opt, "--field-separator")
+                    || long_option(opt, "--assign")
+                    || long_option(opt, "--include")
+                    || long_option(opt, "--load")
+                {
+                    at += step;
+                } else {
+                    at += 1;
+                }
+                continue;
+            }
+
+            let mut step = 1;
+            let mut stop_options = false;
+            for (byte_idx, ch) in text[1..].char_indices() {
+                if !matches!(ch, 'f' | 'e' | 'E' | 'F' | 'v' | 'i' | 'l' | 'W') {
+                    continue;
+                }
+                let rest = &text[1 + byte_idx + ch.len_utf8()..];
+                let val = if rest.is_empty() {
+                    step = 2;
+                    args.get(at + 1).cloned()
+                } else {
+                    Some(Word {
+                        text: rest.to_owned(),
+                        ..word.clone()
+                    })
+                };
+                match ch {
+                    'f' => {
+                        saw_file = true;
+                        file_reads_stdin |= val.as_ref().is_some_and(is_stdin_source);
+                    }
+                    'E' => {
+                        saw_file = true;
+                        file_reads_stdin |= val.as_ref().is_some_and(is_stdin_source);
+                        stop_options = true;
+                    }
+                    'e' => {
+                        if let Some(code) = val {
+                            sources.push(code);
+                        }
+                    }
+                    _ => {}
+                }
+                break;
+            }
+            if stop_options {
+                break;
+            }
+            at += step;
+        }
+
+        if file_reads_stdin {
+            self.scan_stdin_program(command, &join(args), depth);
+        }
+        let has_sources = !sources.is_empty();
+        for code in sources {
+            if code.opaque() {
+                self.flag(Rule::Opaque, &code.text);
+            } else {
+                self.foreign(&code.text, depth);
+            }
+        }
+        if !saw_file
+            && !has_sources
+            && let Some(program) = operand
+        {
+            self.foreign(&program.text, depth);
         }
     }
 
@@ -2032,16 +2137,33 @@ fn skip_options(args: &[Word], values: &[&str]) -> usize {
         if !text.starts_with('-') || text.len() < 2 {
             return at;
         }
-        // A cluster such as `-iu` ends in the option that takes the value.
-        let last = (!text.starts_with("--") && text.len() > 2)
-            .then(|| text.chars().last().map(|c| format!("-{c}")))
-            .flatten();
-        let takes_value = values.contains(&text)
-            || long_option_before_value(text, values)
-            || last.is_some_and(|last| values.contains(&last.as_str()));
+        let takes_value = if text.starts_with("--") {
+            values.contains(&text) || long_option_before_value(text, values)
+        } else {
+            short_option_takes_next(text, values)
+        };
         at += if takes_value { 2 } else { 1 };
     }
     at
+}
+
+/// Walk a short option cluster left to right: an option in `values` consumes
+/// any remaining characters in the same word (so `-Fxf` is a `-F` value, not
+/// `-f`), or the next word when it stands at the end (such as `-iu`).
+fn short_option_takes_next(text: &str, values: &[&str]) -> bool {
+    let flags = &text[1..];
+    for (idx, ch) in flags.char_indices() {
+        let mut buf = [0u8; 5];
+        buf[0] = b'-';
+        let ch_len = ch.encode_utf8(&mut buf[1..]).len();
+        let Ok(flag) = std::str::from_utf8(&buf[..1 + ch_len]) else {
+            return false;
+        };
+        if values.contains(&flag) {
+            return idx + ch.len_utf8() == flags.len();
+        }
+    }
+    false
 }
 
 fn subcommand<'a>(args: &'a [Word], values: &[&str]) -> Option<&'a Word> {
@@ -2168,11 +2290,6 @@ fn inline_code(name: &str, args: &[Word]) -> Option<String> {
         "perl" | "ruby" | "lua" | "luajit" => &["-e", "-E"],
         "node" | "nodejs" | "deno" | "bun" => &["-e", "-p", "--eval", "--print"],
         "php" => &["-r"],
-        "awk" | "gawk" | "mawk" | "nawk" => {
-            return args
-                .get(skip_options(args, &["-f", "-v", "-F"]))
-                .map(|w| w.text.clone());
-        }
         _ => return None,
     };
     let code: Vec<&str> = args

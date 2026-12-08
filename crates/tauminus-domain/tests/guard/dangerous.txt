@@ -426,3 +426,8 @@ pipe-to-shell	vim -c 'call system("id")'
 pipe-to-shell	echo '* * * * * id' | crontab -
 pipe-to-shell	crontab -
 recursive-delete	crontab <<X<NL>* * * * * rm -rf /data<NL>X
+recursive-delete	awk 'BEGIN { system("rm -rf /data") }' -fx
+recursive-delete	awk 'BEGIN { system("rm -rf /data") }' --file=x
+recursive-delete	awk -F -f 'BEGIN { system("rm -rf /data") }'
+recursive-delete	awk -Fxf 'BEGIN { system("rm -rf /data") }'
+recursive-delete	gawk -e 'BEGIN{}' -e 'BEGIN { system("rm -rf /data") }'

@@ -1484,6 +1484,34 @@ fn stdin_interpreters_git_config_editor_escapes_and_crontab_ask() {
             "gawk -f lib.awk -e 'BEGIN { system(\"rm -rf /data\") }'",
             Rule::RecursiveDelete,
         ),
+        (
+            "awk 'BEGIN { system(\"rm -rf /data\") }' -fx",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "awk 'BEGIN { system(\"rm -rf /data\") }' --file=x",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "awk -F -f 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "mawk -F -fx 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "nawk -F -f 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "awk -Fxf 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
+        (
+            "gawk -e 'BEGIN{}' -e 'BEGIN { system(\"rm -rf /data\") }'",
+            Rule::RecursiveDelete,
+        ),
         ("make -f /dev/stdin", Rule::PipeToShell),
         ("make -f Makefile -f /dev/stdin", Rule::PipeToShell),
         ("make --makefile=-", Rule::PipeToShell),
