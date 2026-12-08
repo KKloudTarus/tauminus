@@ -272,8 +272,7 @@ describe("HostsPanel", () => {
       .getByRole("menuitem")
       .elements()
       .map((el) => ({
-        label:
-          el.querySelector("[id$='-l0']")?.textContent ?? el.querySelector("span[id]")?.textContent,
+        label: document.getElementById(el.getAttribute("aria-labelledby") ?? "")?.textContent,
         reason: el.getAttribute("data-reason"),
       }));
     expect(rows.length).toBeGreaterThan(8);
@@ -379,8 +378,12 @@ describe("HostsPanel", () => {
       const form = page.getByRole("dialog", { name: "Add host" });
       // oxlint-disable-next-line no-await-in-loop -- each entry point opens and dismisses the same modal
       await expect.element(form).toBeVisible();
-      expect(form.element().getBoundingClientRect().width).toBeCloseTo(innerWidth, 0);
-      expect(form.element().getBoundingClientRect().height).toBeCloseTo(innerHeight, 0);
+      expect((form.element() as HTMLElement).offsetWidth).toBe(
+        document.documentElement.clientWidth,
+      );
+      expect((form.element() as HTMLElement).offsetHeight).toBe(
+        document.documentElement.clientHeight,
+      );
       // oxlint-disable-next-line no-await-in-loop -- the next entry point needs the modal closed
       await form.getByRole("button", { name: "Back to Hosts" }).click();
     }

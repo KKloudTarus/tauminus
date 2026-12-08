@@ -3,6 +3,7 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
+import { Pill } from "@/design/Pill.tsx";
 import { IconButton } from "@/design/Button.tsx";
 import {
   ChevronRight,
@@ -126,7 +127,7 @@ function PhoneHostCard({
   const [menu, setMenu] = useState<"host" | ProjectView>();
   const link = useHostLink(
     shell.hostLinks,
-    host.saved?.protocol === "ssh" ? host.saved.id : undefined,
+    menu === "host" && host.saved?.protocol === "ssh" ? host.saved.id : undefined,
   );
   const hold = useRef<ReturnType<typeof setTimeout>>(undefined);
   const origin = useRef({ x: 0, y: 0 });
@@ -202,7 +203,10 @@ function PhoneHostCard({
             <OsMark host={host} localOs={shell.localOs} />
           </span>
           <span className="tm-phone-host-title">
-            <strong>{host.label}</strong>
+            <strong>
+              {host.label}
+              {host.guarded && <Pill tone="prod">prod</Pill>}
+            </strong>
             <small>{address}</small>
           </span>
           <ChevronRight size={16} className={expanded ? "rotate-90" : ""} />

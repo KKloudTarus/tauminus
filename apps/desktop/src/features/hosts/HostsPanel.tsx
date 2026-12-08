@@ -436,11 +436,11 @@ export function HostsPanel({
     return [
       reason === undefined
         ? {
-            label: "AttachÃ¢â‚¬Â¦",
+            label: "Attachâ€¦",
             icon: <TerminalMark />,
             run: () => attachSession(session, project),
           }
-        : { label: "AttachÃ¢â‚¬Â¦", icon: <TerminalMark />, reason },
+        : { label: "Attachâ€¦", icon: <TerminalMark />, reason },
       // Which name the host has is not known here: both are offered.
       ...HERDR_CLIENTS.map((client): MenuEntry => ({
         label: `Copy ${client} attach command`,
@@ -524,7 +524,7 @@ export function HostsPanel({
     };
     const entries: MenuEntry[] = [
       {
-        label: "Add projectÃ¢â‚¬Â¦",
+        label: "Add projectâ€¦",
         icon: <FolderPlus />,
         ...(projectsReady
           ? { run: () => setProjectDialog({ kind: "add", host: host.id }) }
@@ -548,7 +548,7 @@ export function HostsPanel({
     entries.push(
       { label: "Reconnect", icon: <RemoteMark />, reason: NEEDS_HOST_LINK },
       {
-        label: "Connection detailsÃ¢â‚¬Â¦",
+        label: "Connection detailsâ€¦",
         ...(link?.kind === "status"
           ? { run: () => setFixing({ host: view, status: link }) }
           : { reason: "The connection status is not known yet" }),
@@ -584,7 +584,7 @@ export function HostsPanel({
           : { reason: "Available for saved SSH hosts" }),
       },
       {
-        label: "Delete hostÃ¢â‚¬Â¦",
+        label: "Delete hostâ€¦",
         icon: <Trash />,
         danger: true,
         ...(state.pendingDeletes.has(view.id)
@@ -604,7 +604,7 @@ export function HostsPanel({
     }
     if (view.protocol !== "telnet") {
       entries.push({
-        label: "Check environmentÃ¢â‚¬Â¦",
+        label: "Check environmentâ€¦",
         ...(disabled ? { reason: "This host is disabled" } : { run: () => setChecking(view) }),
       });
     }
@@ -729,7 +729,7 @@ export function HostsPanel({
               />
             </output>
           )}
-          {state.status === "loading" && <p className="px-4 text-faint">LoadingÃ¢â‚¬Â¦</p>}
+          {state.status === "loading" && <p className="px-4 text-faint">Loadingâ€¦</p>}
           {state.status === "failed" && (
             <p role="alert" className="px-4 text-error">
               Saved hosts are unavailable: {state.error}. The file is left as it is.

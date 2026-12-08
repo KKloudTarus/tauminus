@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { expect, test } from "@playwright/test";
+
+test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+test("opens project screens and both Add host entry points from the phone frame", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "Workspace views" });
+  const hosts = nav.getByRole("button", { name: "Hosts" });
+  await hosts.click();
+  const local = page.getByRole("region", { name: "This computer", exact: true });
+  await expect(local.getByRole("button", { name: "Home", exact: true })).toBeVisible();
+  const topAdd = page.getByRole("banner").getByRole("button", { name: "Add host" });
+  const listAdd = page
+    .getByRole("main", { name: "Hosts" })
+    .getByRole("button", { name: "Add host", exact: true });
+  for (const trigger of [topAdd, listAdd]) {
+    // oxlint-disable-next-line no-await-in-loop -- each trigger opens the same form
+    await trigger.click();
+    const dialog = page.getByRole("dialog", { name: "Add host" });
+    // oxlint-disable-next-line no-await-in-loop -- measure after the form opens
+    await expect(dialog).toBeVisible();
+    // oxlint-disable-next-line no-await-in-loop -- each opener must present the full-screen form
+    await expect
+      .poll(async () => {
+        const box = await dialog.boundingBox();
+        return box && [Math.round(box.width), Math.round(box.height)];
+      })
+      .toEqual([390, 844]);
+    // oxlint-disable-next-line no-await-in-loop -- close before testing another entry point
+    await dialog.getByRole("button", { name: "Back to Hosts" }).click();
+  }
+  const projectMenu = local.getByRole("button", { name: "More actions for Home" });
+  await projectMenu.click();
+  await page
+    .getByRole("dialog", { name: "Actions for Home" })
+    .getByRole("button", { name: "Files", exact: true })
+    .click();
+  await expect(page.getByRole("tabpanel", { name: "Files" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to Hosts" }).click();
+  await projectMenu.click();
+  await page
+    .getByRole("dialog", { name: "Actions for Home" })
+    .getByRole("button", { name: "Changes", exact: true })
+    .click();
+  await expect(page.getByRole("tabpanel", { name: "Changes" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to Hosts" }).click();
+  await local.getByRole("button", { name: "Home", exact: true }).click();
+  await expect(nav.getByRole("button", { name: "Terminal" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+});
