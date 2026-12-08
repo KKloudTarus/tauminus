@@ -13,12 +13,11 @@ use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop
 use tauri::webview::InvokeRequest;
 use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
-use crate::{Paths, install, specta_builder};
+use crate::{Paths, install, invoke_handler};
 
 mod identity_delete;
 mod oversized_inputs;
 mod path_confinement;
-mod project_vault;
 mod status_subscriptions;
 mod transfer_recovery;
 
@@ -53,9 +52,7 @@ pub(crate) fn app_with_builder(
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     seed(&dir.join("config"));
     let app = builder
-        .invoke_handler(crate::bounded_invoke_handler(
-            specta_builder().invoke_handler(),
-        ))
+        .invoke_handler(crate::bounded_invoke_handler(invoke_handler()))
         .build(mock_context(noop_assets()))
         .unwrap();
     // In place of the system's dialog, which the mock runtime has not.
@@ -1330,7 +1327,7 @@ fn an_unreadable_host_file_is_reported_and_left_alone() {
     std::fs::write(dir.join("config/hosts.json"), "{ not json").unwrap();
     let _cleanup = Scratch(dir.clone());
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
     install(
@@ -1378,7 +1375,7 @@ fn a_host_saved_with_an_ipv6_address_new_input_refuses_lists_and_can_be_correcte
     .unwrap();
     let _cleanup = Scratch(dir.clone());
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
     install(
@@ -2310,7 +2307,7 @@ fn projects_with(
     home: Option<std::path::PathBuf>,
 ) -> App<tauri::test::MockRuntime> {
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
     install(
@@ -2512,22 +2509,31 @@ fn project_in_repo(
     setup: &[&[&str]],
 ) -> String {
     let work = dir.0.join("home").join(name);
-    std::fs::create_dir_all(&work).unwrap();
+    let added = add_project_in_repo(app, &work, name, setup);
+    added["added"]["id"].as_str().unwrap().to_owned()
+}
+
+fn add_project_in_repo(
+    app: &App<tauri::test::MockRuntime>,
+    work: &std::path::Path,
+    name: &str,
+    setup: &[&[&str]],
+) -> Value {
+    std::fs::create_dir_all(work).unwrap();
     for args in std::iter::once(&["init", "-q"][..]).chain(setup.iter().copied()) {
         let status = std::process::Command::new("git")
             .args(args)
-            .current_dir(&work)
+            .current_dir(work)
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
     }
-    let added = call(
+    call(
         app,
         "project_add",
         json!({"input": {"host": null, "path": work.to_str().unwrap(), "name": name}}),
     )
-    .unwrap();
-    added["added"]["id"].as_str().unwrap().to_owned()
+    .unwrap()
 }
 
 #[test]
@@ -2656,7 +2662,7 @@ fn unreadable_settings_turn_avatars_off() {
     std::fs::write(dir.join("config/settings.json"), "{ not json").unwrap();
     let scratch = Scratch(dir.clone());
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
     install(
@@ -5191,6 +5197,7 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     const PUBLIC: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDTxw/dPXDs9FLA1tJRe1h9U9nE2bND4rytNwO50DyHQ";
     const PASSPHRASE: &str = "fixture-228-import-passphrase";
+    const GIT_TOKEN: &str = "fixture-228-project-origin-token";
     let (app, dir) = app("imported-identity-metadata");
     call(
         &app,
@@ -5231,6 +5238,27 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     let sidebar = json!({"form":"rail","width":333});
     call(&app, "layout_save_sidebar", json!({"sidebar":sidebar})).unwrap();
     assert_eq!(call(&app, "layout_sidebar", json!({})).unwrap(), sidebar);
+    let folder = dir.0.join("home").join("repo");
+    let origin = format!("https://{GIT_TOKEN}@gitlab.com/acme/api.git");
+    let added = add_project_in_repo(
+        &app,
+        &folder,
+        "repo",
+        &[&["remote", "add", "origin", &origin]],
+    );
+    let project = added["added"]["id"].as_str().unwrap();
+    let listed = call(&app, "projects_list", json!({})).unwrap();
+    let listed_project = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == project)
+        .expect("saved project in list reply");
+    let forge = call(&app, "project_forge", json!({"id":project})).unwrap();
+    assert_eq!(
+        forge,
+        json!({"forge":"gitlab","owner":null,"reachable":true})
+    );
     let config = dir.0.join("config");
     let mut files = std::collections::BTreeMap::new();
     let mut directories = vec![config.clone()];
@@ -5248,6 +5276,13 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
 
     let document: Value = serde_json::from_slice(&files[&config.join("settings.json")]).unwrap();
     assert_eq!(document["app"]["connections.identity"], id);
+    let projects: Value = serde_json::from_slice(&files[&config.join("projects.json")]).unwrap();
+    let submitted_path = folder.to_str().unwrap();
+    for row in [&added["added"], listed_project, &projects["local"][0]] {
+        assert_eq!(row["id"], project);
+        assert_eq!(row["name"], "repo");
+        assert_eq!(row["path"].as_str(), Some(submitted_path));
+    }
     assert!(!files[&config.join("vault.json")].is_empty());
     assert!(files[&config.join("state.db")].starts_with(b"SQLite format 3\0"));
     let contains =
@@ -5263,6 +5298,9 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     );
     let replies = [
         ("identities_list".into(), rows.to_string().into_bytes()),
+        ("project_add".into(), added.to_string().into_bytes()),
+        ("projects_list".into(), listed.to_string().into_bytes()),
+        ("project_forge".into(), forge.to_string().into_bytes()),
         (
             "identity_save error".into(),
             rejected.to_string().into_bytes(),
@@ -5274,6 +5312,7 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
             "fixture-228-password",
             "wrong-fixture-phrase",
             PASSPHRASE,
+            GIT_TOKEN,
             "BEGIN ENCRYPTED PRIVATE KEY",
             PRIVATE.lines().nth(1).unwrap(),
         ] {

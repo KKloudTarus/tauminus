@@ -168,8 +168,10 @@ Sizes measure the compressed Cargo archive or the unpacked npm release, includin
 
 Cargo licences follow the allowlist and scoped exceptions in `deny.toml`. The pnpm production graph uses MIT, the MIT option of Apache-2.0 OR MIT, and OFL-1.1 for bundled fonts. New tooling packages also use Apache-2.0. Run `cargo deny --locked check advisories bans licenses sources`, `pnpm audit --prod --audit-level high` and `reuse lint` to repeat the policy checks. Refresh the affected rows when a lockfile changes a package or version, or a manifest changes a direct dependency or feature. Use the same baseline, registry size units and maintenance sources, then rerun the policy checks.
 
+The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell widths for wrapping and editing. It still drops combining marks from the stored text. With the locked Cargo and desktop dependencies installed, run `node ci/agent-widths.mjs` to compare every Unicode scalar. After updating either width provider, regenerate the differing ranges with `node ci/agent-widths.mjs --write` and run the comparison again.
+
 <details>
-<summary>Rust packages (106)</summary>
+<summary>Rust packages (107)</summary>
 
 | Package and resolved version | Purpose | Declared SPDX licence | Maintenance · date | Bytes |
 | --- | --- | --- | --- | ---: |
@@ -269,6 +271,7 @@ Cargo licences follow the allowlist and scoped exceptions in `deny.toml`. The pn
 | `toml@1.1.8+spec-1.1.0` | A native Rust encoder and decoder of TOML-formatted files and streams. Provides implementations of the standard Serialize/Deserialize traits for TOML data to facilitate deserializing and serializing Rust structures | MIT OR Apache-2.0 | Active · 2026-12-01 | 56,518 |
 | `tray-icon@0.27.0` | Create tray icons for desktop applications | MIT OR Apache-2.0 | Active · 2026-12-03 | 68,911 |
 | `unicode-width@0.1.14` | Determine displayed width of `char` and `str` types according to Unicode Standard Annex #11 rules | MIT OR Apache-2.0 | Active · 2026-10-28 | 271,615 |
+| `unicode-width@0.2.3` | Agent screen cell widths, adjusted to match the desktop's xterm Unicode 11 provider | MIT OR Apache-2.0 | Active · 2026-10-28 | 209,503 |
 | `vte@0.15.0` | Parser for implementing terminal emulators | Apache-2.0 OR MIT | Active · 2026-12-02 | 57,487 |
 | `web_atoms@0.3.0` | Atoms for xml5ever and html5ever | MIT OR Apache-2.0 | Active · 2026-11-17 | 27,901 |
 | `webkit2gtk@3.0.0` | Rust bindings for webkit-gtk library | MIT | Active · 2026-12-02 | 79,584 |
@@ -665,6 +668,26 @@ retained all 64 streams and met the latency limit at 41.09 ms p95. Full-load
 backend RSS was 193.99 MiB, WebKit RSS was 633.01 MiB and combined idle
 CPU was 1.87% of one core. The same job measured 174.62 MiB of backend
 RSS with a single quiet PTY. [Linux report and raw artifact](https://github.com/hofang42/tauminus/actions/runs/48033323749)
+
+A Debian 12 / WSL2 run with WebKitGTK 2.50.6 and Xvfb on a Ryzen 5 6600H
+compared the release at `48e8b968` with a dispatcher that collects Specta
+command metadata only for binding export. Both builds used the same frontend.
+The first pair ran the baseline first. The repeat used the same binaries in
+reverse order.
+
+| Run | Backend peak RSS, 1 / 64 tabs | WebKit peak RSS, 1 / 64 tabs | Combined idle CPU, 1 / 64 tabs | Status p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 187.08 / 208.94 MiB | 289.86 / 652.79 MiB | 2.77% / 3.67% | 24.08 ms |
+| Direct dispatcher | 184.30 / 205.41 MiB | 288.68 / 639.36 MiB | 2.88% / 4.52% | 55.06 ms |
+| Direct dispatcher, repeat | 182.13 / 203.71 MiB | 290.73 / 668.96 MiB | 3.80% / 4.45% | 78.77 ms |
+| Baseline, repeat | 186.62 / 208.11 MiB | 293.63 / 675.29 MiB | 2.58% / 4.86% | 121.38 ms |
+
+Full-load backend RSS fell by 3.54 and 4.40 MiB. The executable mapping
+accounted for 2,504 and 2,220 KiB of those differences. All four runs kept 64
+streams, refused the 65th at both boundaries and delivered 40 status probes
+each. The second baseline failed the 100 ms latency check. All four exceeded
+the backend RSS and combined idle CPU budgets, and CPU and latency changed
+direction between pairs. [Four raw reports and sampling details](https://github.com/KKloudTarus/tauminus/issues/223#issuecomment-7525321419)
 
 **Keep the cap at 64 attached streams.** Even one tab exceeded both
 budgets on this runner. Lowering the cap would restrict sessions while
