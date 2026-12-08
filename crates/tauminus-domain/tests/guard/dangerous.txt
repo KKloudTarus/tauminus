@@ -490,3 +490,8 @@ pipe-to-shell	git push -o -- --receive-pack=git-receive-pack origin
 pipe-to-shell	vim --startuptime -u -c '1,$!true' file.txt
 pipe-to-shell	vim --startuptime -- -c '1,$!true' file.txt
 pipe-to-shell	nvim --listen -u -c '1,$!true' file.txt
+pipe-to-shell	git fetch --submodule-prefix -- --upload-pack=git-upload-pack example.invalid
+pipe-to-shell	git archive --format --exec=git-upload-archive --remote=origin HEAD
+pipe-to-shell	git --attr-source HEAD clone -u git-upload-pack example.invalid
+pipe-to-shell	git --shallow-file /dev/null clone -u git-upload-pack example.invalid
+pipe-to-shell	git fetch --future-value -- --upload-pack=git-upload-pack example.invalid

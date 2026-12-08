@@ -266,3 +266,5 @@ git clone -- https://example.invalid/r -u
 git push -o -- origin main
 vim --startuptime /tmp/vim.log file.txt
 vim -- -c '1,$!true' file.txt
+git clone -q -- https://example.invalid/r -u
+git archive --format=tar --remote=origin HEAD

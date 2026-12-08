@@ -1006,7 +1006,14 @@ impl Analysis<'_> {
             if text == "--" {
                 break;
             }
-            if matches!(text, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
+            if matches!(
+                text,
+                "-C" | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--attr-source"
+                    | "--shallow-file"
+            ) {
                 at += 2;
                 continue;
             }
@@ -1059,7 +1066,7 @@ impl Analysis<'_> {
                 &["-c", "--config"],
                 "-c",
                 cluster_flags,
-                value_options,
+                Some(value_options),
                 |entry| {
                     self.git_config_entry(entry, &entry.text, depth);
                     false
@@ -1112,7 +1119,7 @@ impl Analysis<'_> {
             options,
             joined,
             cluster_flags,
-            value_options,
+            Some(value_options),
             |value| {
                 self.git_command_value(value, depth);
                 false
@@ -1385,7 +1392,7 @@ impl Analysis<'_> {
             &["-f", "--file", "--makefile"],
             "-f",
             None,
-            &[],
+            None,
             |word| is_stdin_program_source(word, attached_stdin),
         ) {
             self.scan_stdin_program(command, &join(args), depth);
@@ -2420,19 +2427,11 @@ fn git_subcommand_value_options(name: &str) -> &'static [&'static str] {
             "--shallow-since",
             "--strategy",
             "--strategy-option",
+            "--submodule-prefix",
         ],
         "ls-remote" => &["-o", "--server-option", "--sort"],
         "fetch-pack" => &["--depth", "--shallow-since", "--shallow-exclude"],
-        "archive" => &[
-            "-o",
-            "--add-file",
-            "--add-virtual-file",
-            "--format",
-            "--mtime",
-            "--output",
-            "--prefix",
-            "--remote",
-        ],
+        "archive" => &["-o", "--output", "--remote"],
         "push" => &["-o", "--push-option", "--repo"],
         "send-pack" => &["--push-option", "--remote"],
         "upload-pack" => &["--timeout"],
@@ -2457,16 +2456,34 @@ fn any_option_value(
     names: &[&str],
     joined: &str,
     cluster_flags: Option<&str>,
-    value_options: &[&str],
+    value_options: Option<&[&str]>,
     mut pred: impl FnMut(&Word) -> bool,
 ) -> bool {
+    let known_values = value_options.unwrap_or(&[]);
     let mut skip_next = false;
+    let mut prev_was_value = false;
     for (at, word) in args.iter().enumerate() {
         if skip_next {
             skip_next = false;
+            prev_was_value = true;
             continue;
         }
+        let was_value = prev_was_value;
+        prev_was_value = false;
         if word.text == "--" {
+            let ambiguous_end = value_options.is_some()
+                && !was_value
+                && at > 0
+                && args.get(at - 1).is_some_and(|prev| {
+                    prev.text.starts_with('-')
+                        && prev.text.len() > 1
+                        && prev.text != "--"
+                        && !prev.text.contains('=')
+                        && !known_values.contains(&prev.text.as_str())
+                });
+            if ambiguous_end {
+                continue;
+            }
             break;
         }
         let long = word.text.starts_with("--")
@@ -2518,12 +2535,12 @@ fn any_option_value(
             if args.get(at + 1).is_some_and(&mut pred) {
                 return true;
             }
-        } else if !value_options.is_empty()
-            && (value_options.contains(&word.text.as_str())
-                || long_option_before_value(&word.text, value_options)
+        } else if !known_values.is_empty()
+            && (known_values.contains(&word.text.as_str())
+                || long_option_before_value(&word.text, known_values)
                 || (word.text.starts_with('-')
                     && !word.text.starts_with("--")
-                    && short_option_takes_next(&word.text, value_options)))
+                    && short_option_takes_next(&word.text, known_values)))
         {
             // An option's value can be the literal word "--".
             skip_next = true;
@@ -2551,7 +2568,7 @@ fn option_suffix<'a>(text: &'a str, joined: &str, cluster_flags: Option<&str>) -
 /// `--command=value`, with the long name abbreviated or not (`--comm`).
 fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
     let mut found = None;
-    any_option_value(args, names, joined, None, &[], |val| {
+    any_option_value(args, names, joined, None, None, |val| {
         found = Some(val.clone());
         true
     });
