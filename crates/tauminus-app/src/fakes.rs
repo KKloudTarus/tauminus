@@ -444,6 +444,20 @@ impl crate::ports::RemoteRead for FakeReader {
         }
         Box::pin(async move { Ok(entry) })
     }
+    fn snapshot_metadata(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::ports::RemoteMetadata, crate::ports::SftpError>> {
+        Box::pin(async move {
+            let e = self.fstat().await?;
+            Ok(crate::ports::RemoteMetadata {
+                kind: e.kind,
+                mode: e.mode,
+                owner: e.uid,
+                len: Some(e.size),
+                mtime: e.modified,
+            })
+        })
+    }
     fn close(&self) -> BoxFuture<'_, ()> {
         self.store.closed_reads.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
@@ -747,6 +761,21 @@ impl crate::ports::SftpPort for FakeSftp {
                 }),
                 None => Err(crate::ports::SftpError::Server(format!("no {path}"))),
             }
+        })
+    }
+    fn snapshot_metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<crate::ports::RemoteMetadata>, crate::ports::SftpError>> {
+        Box::pin(async move {
+            let files = self.store.files.lock().unwrap();
+            Ok(files.get(path).map(|f| crate::ports::RemoteMetadata {
+                kind: crate::ports::EntryKind::File,
+                mode: f.mode,
+                owner: None,
+                len: Some(f.data.len() as u64),
+                mtime: f.modified,
+            }))
         })
     }
     fn open_read<'a>(

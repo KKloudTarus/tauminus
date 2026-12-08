@@ -99,7 +99,48 @@ print("__TAUMINUS_DIR_BEGIN__")
 print("OK" if supported else "UNSUPPORTED")
 print("__TAUMINUS_DIR_END__")"#;
 
+/// A channel may finish before its exit status or framed reply arrives.
+fn directory_reply(
+    capture: &crate::connection::ExecCapture,
+    closed: impl FnOnce() -> bool,
+) -> Result<&str, SftpError> {
+    framed_token(capture, "__TAUMINUS_DIR_BEGIN__", "__TAUMINUS_DIR_END__")
+        .map_err(|_| if closed() { SftpError::Closed } else { SftpError::Server("The server did not confirm the file operation. Check the destination before retrying.".into()) })
+}
+
+#[cfg(test)]
+#[test]
+fn an_incomplete_move_reply_reconnects_only_when_transport_closed() {
+    let partial = crate::connection::ExecCapture {
+        stdout: b"__TAUMINUS_DIR_BEGIN__\n".to_vec(),
+        exit_status: None,
+        signaled: false,
+    };
+    assert!(matches!(
+        directory_reply(&partial, || true),
+        Err(SftpError::Closed)
+    ));
+    assert!(matches!(
+        directory_reply(&partial, || false),
+        Err(SftpError::Server(_))
+    ));
+    let done = crate::connection::ExecCapture {
+        stdout: b"__TAUMINUS_DIR_BEGIN__\nOK\n__TAUMINUS_DIR_END__\n".to_vec(),
+        exit_status: Some(0),
+        signaled: false,
+    };
+    assert!(matches!(directory_reply(&done, || true), Ok("OK")));
+}
+
 impl Sftp {
+    fn transfer_transport_closed(&self) -> bool {
+        *self.closed_rx.borrow()
+            || self
+                .connection
+                .as_ref()
+                .is_some_and(|link| *link.closed_watch().borrow())
+    }
+
     async fn has_directory_helper(&self) -> bool {
         *self
             .directory_helper
@@ -145,12 +186,15 @@ impl Sftp {
                 32 * 1024,
             )
             .await
-            .map_err(SftpError::Server)?
+            .map_err(|error| {
+                if self.transfer_transport_closed() || error == "SSH connection closed" {
+                    SftpError::Closed
+                } else {
+                    SftpError::Server(error)
+                }
+            })?
             .ok_or(SftpError::Cancelled)?;
-        let reply = framed_token(&result, "__TAUMINUS_DIR_BEGIN__", "__TAUMINUS_DIR_END__")
-            .map_err(|_| {
-                SftpError::Server("Cannot verify safe directory publication on this server".into())
-            })?;
+        let reply = directory_reply(&result, || self.transfer_transport_closed())?;
         match reply {
             "HAS_CONTENTS" => Err(SftpError::Server(
                 "Completed child files are still present".into(),
@@ -189,6 +233,9 @@ impl Sftp {
 
     pub(super) async fn require_exclusive_move(&self) -> Result<(), SftpError> {
         if !self.has_directory_helper().await {
+            if self.transfer_transport_closed() {
+                return Err(SftpError::Closed);
+            }
             return Err(SftpError::Server(
                 "This server cannot move a file without replacing an existing name. Choose a destination that supports exclusive file moves.".into(),
             ));

@@ -539,12 +539,12 @@ impl Writer {
                 error
             }
             Err(back) => {
-                if matches!(error, SftpError::Closed) {
-                    return error;
+                if matches!(back, SftpError::Closed) || matches!(error, SftpError::Closed) {
+                    return SftpError::Closed;
                 }
                 SftpError::Server(format!(
-                    "{error}; the file that was to be replaced could not be put back \
-                     ({back}) and is kept as {old}"
+                    "{error}; the restore of {old} to {} was not confirmed ({back}). Check both paths before retrying.",
+                    self.job.to
                 ))
             }
         }
@@ -1136,6 +1136,15 @@ fn swap_record(job: &HostCopy) -> PathBuf {
     )
 }
 
+fn restore_error(error: SftpError, aside: &str, target: &str) -> SftpError {
+    match error {
+        SftpError::Closed => SftpError::Closed,
+        other => SftpError::Server(format!(
+            "{other}. Restore from {aside} to {target} was not confirmed. Check both paths before retrying."
+        )),
+    }
+}
+
 /// Settles a swap an earlier try left in the state folder, before anything
 /// looks at the target. The file moved aside goes back when the target is
 /// empty, so the next try judges the original and never an absent path. With
@@ -1173,12 +1182,7 @@ pub(super) async fn reconcile_swap(
             if interactive || swap.exclusive {
                 sftp.move_exclusive(&swap.aside, &swap.target)
                     .await
-                    .map_err(|error| {
-                        SftpError::Server(format!(
-                            "{error}. The original is kept as {}. Check {} before restoring it.",
-                            swap.aside, swap.target
-                        ))
-                    })?;
+                    .map_err(|error| restore_error(error, &swap.aside, &swap.target))?;
                 done().await;
                 return Ok(());
             }
@@ -1493,6 +1497,25 @@ fn check_mode(actual: Option<u32>, requested: u32) -> Result<(), SftpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unconfirmed_restore_preserves_disconnect_for_queue_reconnection() {
+        assert!(matches!(
+            restore_error(SftpError::Closed, "/saved", "/target"),
+            SftpError::Closed
+        ));
+        let denied = restore_error(
+            SftpError::Server("permission denied".into()),
+            "/saved",
+            "/target",
+        )
+        .to_string();
+        assert!(
+            denied.contains("/saved")
+                && denied.contains("/target")
+                && denied.contains("not confirmed")
+        );
+    }
 
     #[tokio::test]
     async fn an_overwriting_rename_is_refused_for_file_and_directory_publication() {

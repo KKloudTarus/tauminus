@@ -1667,6 +1667,56 @@ mod host_to_host {
     }
 
     #[tokio::test]
+    async fn a_stalled_conflict_fingerprint_frees_the_worker_and_closes_when_skipped() {
+        let (connector, files, from, to) = two_hosts(1000).await;
+        files.set_limits(limits(1));
+        let dst = side(&connector, 1);
+        dst.sftp.store.files.lock().unwrap().insert(
+            "/out/a.bin".into(),
+            FakeFile {
+                data: b"original".to_vec(),
+                ..FakeFile::default()
+            },
+        );
+        dst.sftp.store.stall_read.store(true, Ordering::SeqCst);
+        let queue = |name| {
+            files
+                .copy_as(
+                    (from, "/srv/a.bin"),
+                    (to, "/out"),
+                    false,
+                    "/tmp/s".into(),
+                    Some((name, None)),
+                )
+                .unwrap()
+        };
+        let conflict = queue("a.bin");
+        let row = until(&files, conflict, |row| {
+            row.status == TransferStatus::Conflict
+                && !dst.sftp.store.reads.lock().unwrap().is_empty()
+        })
+        .await;
+        assert!(row.conflict_version.is_none());
+        let sibling = queue("sibling.bin");
+        until(&files, sibling, |row| {
+            row.status == TransferStatus::Completed
+        })
+        .await;
+        files
+            .resolve_conflict(conflict, row.revision, ConflictChoice::Skip, prompter())
+            .await
+            .unwrap();
+        until(&files, conflict, |row| {
+            row.status == TransferStatus::Skipped
+                && dst.sftp.store.closed_reads.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        let files = dst.sftp.store.files.lock().unwrap();
+        assert_eq!(files["/out/sibling.bin"].data.len(), 1000);
+        assert_eq!(files["/out/a.bin"].data, b"original");
+    }
+
+    #[tokio::test]
     async fn a_child_name_conflict_waits_while_its_sibling_completes_then_the_folder_publishes() {
         let (connector, files, from, to) = two_hosts(300_000).await;
         let dst = side(&connector, 1);
@@ -1732,7 +1782,12 @@ mod host_to_host {
                 .is_err()
         );
         files
-            .resolve_conflict(copy, conflict.revision, ConflictChoice::Skip, prompter())
+            .resolve_conflict(
+                copy,
+                get(&files, copy).revision,
+                ConflictChoice::Skip,
+                prompter(),
+            )
             .await
             .unwrap();
         assert_eq!(get(&files, copy).status, TransferStatus::Skipped);

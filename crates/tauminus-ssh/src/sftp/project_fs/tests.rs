@@ -2511,15 +2511,24 @@ async fn discard_preserves_exclusive_and_legacy_swap_receipts_without_a_safe_mov
     use tauminus_app::ports::{HostCopy, TransferJob};
     let target = "/project/recovered";
     let aside = "/project/recovered.tauminus-old-1234";
-    for (version, recovered) in [
-        ("tauminus-swap 5", false),
-        ("tauminus-exclusive-swap 6", false),
-        ("tauminus-swap 6", true),
+    for (version, restored_before_reconnect, recovered) in [
+        ("tauminus-swap 5", false, false),
+        ("tauminus-exclusive-swap 6", false, false),
+        ("tauminus-swap 6", false, true),
+        ("tauminus-exclusive-swap 6", true, true),
     ] {
         let mut peer = Peer::new(false, false);
         let mut original = Node::new(0o100_600);
         original.data = b"original".to_vec();
-        peer.files.insert(aside.into(), original);
+        peer.files.insert(
+            if restored_before_reconnect {
+                target
+            } else {
+                aside
+            }
+            .into(),
+            original,
+        );
         let renames = Arc::clone(&peer.rename_calls);
         let session = connect_sftp(peer).await;
         let state =
@@ -2554,7 +2563,10 @@ async fn discard_preserves_exclusive_and_legacy_swap_receipts_without_a_safe_mov
         let read_from = if recovered {
             result.unwrap();
             assert!(!record.exists());
-            assert_eq!(renames.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                renames.load(Ordering::SeqCst),
+                if restored_before_reconnect { 0 } else { 2 }
+            );
             target
         } else {
             assert!(matches!(result, Err(SftpError::Server(ref reason)) if reason.contains(aside)));

@@ -500,6 +500,7 @@ struct State {
 }
 
 struct Inner {
+    fingerprints: Arc<tokio::sync::Semaphore>,
     retirements: watch::Sender<()>,
     connections: Arc<Connections>,
     state: Mutex<State>,
@@ -568,6 +569,7 @@ impl Files {
                 retirements: watch::channel(()).0,
                 connections,
                 state: Mutex::default(),
+                fingerprints: Arc::new(tokio::sync::Semaphore::new(2)),
                 started: tokio::time::Instant::now(),
                 epoch: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1314,6 +1316,7 @@ impl Files {
                 continue;
             }
             item.retired = true;
+            item.stop = None;
             item.last = None;
             if let QueuedTarget::Directory(handle) = &mut item.target {
                 *handle = None;
@@ -1846,6 +1849,7 @@ fn cancel_one(inner: &Arc<Inner>, id: u64) -> bool {
         {
             // The resolution already owns cleanup. It will observe Cancelled
             // before it can requeue the item or release its destination.
+            signal(&mut state, id);
             return state.machine.cancel(id).is_ok();
         }
         let Ok(effect) = state.machine.cancel(id) else {
@@ -1857,6 +1861,7 @@ fn cancel_one(inner: &Arc<Inner>, id: u64) -> bool {
                 None
             }
             TransferEffect::Discard => {
+                signal(&mut state, id);
                 if let Some(Item {
                     target: QueuedTarget::Directory(handle),
                     ..
@@ -2379,14 +2384,7 @@ fn start_project_download(
     });
     tokio::spawn(async move {
         let result = worker.await;
-        let version = if conflicts
-            && matches!(result, Ok(Err(crate::project_files::DownloadError::Exists)))
-        {
-            conflicts::local_version(&path).await.ok().flatten()
-        } else {
-            None
-        };
-        {
+        let fingerprint = {
             let mut state = inner.lock();
             let outcome = match result {
                 Ok(Ok(())) => TransferOutcome::Done,
@@ -2401,7 +2399,7 @@ fn start_project_download(
             if let Some(item) = state.items.get_mut(&id) {
                 item.stop = None;
                 item.resume = Some(Start::Fresh);
-                item.conflict_version = version;
+                item.conflict_version = None;
             }
             if !matches!(
                 status,
@@ -2410,8 +2408,19 @@ fn start_project_download(
                 release_key(&mut state, &key, id);
             }
             prune(&mut state);
-        }
+            conflicts::start_fingerprint(&mut state, id)
+        };
         pump(&inner);
+        if let Some((revision, stop)) = fingerprint {
+            conflicts::fingerprint(
+                &inner,
+                id,
+                revision,
+                stop,
+                conflicts::PathOrRemote::Local(path),
+            )
+            .await;
+        }
     });
 }
 
@@ -2467,14 +2476,6 @@ async fn work(inner: Arc<Inner>, run: Run) {
         Ended::Ran(Err(error)) => TransferOutcome::Failed(error.to_string()),
         Ended::Failed(cause) | Ended::Refused(cause) => TransferOutcome::Failed(cause),
     };
-    let version = if matches!(outcome, TransferOutcome::Conflict(_)) {
-        conflicts::destination_version(&run.target, last.as_deref())
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
     // What a resume would do, asked while the session is at hand, unless
     // the item is on its way to be cancelled and has no use for it.
     let cancelling = inner.lock().machine.stop_of(run.id) == Some(TransferStop::Cancel);
@@ -2494,7 +2495,7 @@ async fn work(inner: Arc<Inner>, run: Run) {
     // while this runs is seen. A stop was asked and something else went
     // wrong meanwhile: the user wanted it stopped.
     let clean = matches!(outcome, TransferOutcome::Done);
-    let (status, discard) = {
+    let (status, discard, fingerprint) = {
         let mut state = inner.lock();
         if matches!(outcome, TransferOutcome::Failed(_)) && state.machine.stop_of(run.id).is_some()
         {
@@ -2511,7 +2512,7 @@ async fn work(inner: Arc<Inner>, run: Run) {
             item.stop = None;
             item.note = None;
             item.resume = plan;
-            item.conflict_version = version;
+            item.conflict_version = None;
             // A download's part files are local, so its dead session still
             // serves a discard. An upload's session is let go.
             item.last = last.clone().filter(|_| {
@@ -2527,7 +2528,8 @@ async fn work(inner: Arc<Inner>, run: Run) {
         {
             keep_idle(&inner, &mut state, &run.target.login, session);
         }
-        (status.ok(), discard)
+        let fingerprint = conflicts::start_fingerprint(&mut state, run.id);
+        (status.ok(), discard, fingerprint)
     };
     // The slot is free. A cancelled item still holds its target while its
     // part files go.
@@ -2542,6 +2544,16 @@ async fn work(inner: Arc<Inner>, run: Run) {
         prune(&mut state);
     }
     pump(&inner);
+    if let Some((revision, stop)) = fingerprint {
+        let target = match &run.target.job {
+            TransferJob::Download(job) => conflicts::PathOrRemote::Local(job.local.clone()),
+            _ => {
+                let Some(session) = last else { return };
+                conflicts::PathOrRemote::Remote(session, conflicts::destination_of(&run.target))
+            }
+        };
+        conflicts::fingerprint(&inner, run.id, revision, stop, target).await;
+    }
 }
 
 /// Frees the slot and fails the item of a worker that panicked, and frees
@@ -2677,9 +2689,9 @@ async fn attempt(
         };
         if let Some(session) = session {
             if let Some(approval) = run.target.approval
-                && matches!(run.target.job, TransferJob::Download(_))
+                && let TransferJob::Download(download) = &run.target.job
             {
-                match conflicts::destination_version(&run.target, Some(session.as_ref())).await {
+                match conflicts::local_version(&download.local, run.cancel.clone()).await {
                     Ok(current) if current == Some(approval) => {}
                     Ok(_) => {
                         return Ended::Ran(Err(SftpError::Exists(conflicts::destination_of(

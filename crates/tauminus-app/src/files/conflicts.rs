@@ -28,6 +28,13 @@ impl FileVersion {
     /// # Errors
     /// The file's contents or metadata could not be read.
     pub fn read_local(path: &Path) -> Result<Option<Self>, SftpError> {
+        Self::read_local_until(path, || false)
+    }
+
+    fn read_local_until(
+        path: &Path,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<Self>, SftpError> {
         use sha2::{Digest as _, Sha256};
         use std::io::Read as _;
         let inspected = match std::fs::symlink_metadata(path) {
@@ -43,6 +50,9 @@ impl FileVersion {
         let mut hash = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            if stopped() {
+                return Err(SftpError::Cancelled);
+            }
             let count = file.read(&mut buf)?;
             if count == 0 {
                 break;
@@ -62,8 +72,18 @@ impl FileVersion {
     /// # Errors
     /// The server could not read the file's contents or metadata.
     pub async fn remote(session: &dyn SftpPort, path: &str) -> Result<Option<Self>, SftpError> {
+        let (_sender, mut stop) = watch::channel(());
+        Self::remote_until(session, path, &mut stop).await
+    }
+
+    async fn remote_until(
+        session: &dyn SftpPort,
+        path: &str,
+        stop: &mut watch::Receiver<()>,
+    ) -> Result<Option<Self>, SftpError> {
         use sha2::{Digest as _, Sha256};
-        let Some(attrs) = session.snapshot_metadata(path).await? else {
+        let attrs = tokio::select! { biased; _ = stop.changed() => return Err(SftpError::Cancelled), attrs = session.snapshot_metadata(path) => attrs?, };
+        let Some(attrs) = attrs else {
             return Ok(None);
         };
         let Some(size) = attrs.len else {
@@ -72,8 +92,10 @@ impl FileVersion {
         if attrs.kind != crate::ports::EntryKind::File {
             return Ok(None);
         }
+        // Let an already-issued OPEN return its handle so cancellation can close it.
+        // Only the bounded fingerprint worker waits for this request.
         let file = session.open_read(path).await?;
-        let result = async {
+        let read = async {
             if file.snapshot_metadata().await? != attrs {
                 return Ok(None);
             }
@@ -116,8 +138,8 @@ impl FileVersion {
                 mode: attrs.mode.map(|mode| mode & 0o7777),
                 digest: hash.finalize().into(),
             }))
-        }
-        .await;
+        };
+        let result = tokio::select! { biased; _ = stop.changed() => Err(SftpError::Cancelled), result = read => result, };
         file.close().await;
         result
     }
@@ -175,11 +197,16 @@ impl FileVersion {
     }
 }
 
-pub(super) async fn local_version(path: &Path) -> Result<Option<FileVersion>, SftpError> {
+pub(super) async fn local_version(
+    path: &Path,
+    stop: watch::Receiver<()>,
+) -> Result<Option<FileVersion>, SftpError> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || FileVersion::read_local(&path))
-        .await
-        .map_err(std::io::Error::other)?
+    tokio::task::spawn_blocking(move || {
+        FileVersion::read_local_until(&path, || stop.has_changed().unwrap_or(true))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 pub(super) fn destination_of(target: &Target) -> String {
@@ -190,15 +217,74 @@ pub(super) fn destination_of(target: &Target) -> String {
     }
 }
 
-pub(super) async fn destination_version(
-    target: &Target,
-    session: Option<&dyn SftpPort>,
-) -> Result<Option<FileVersion>, SftpError> {
-    if let TransferJob::Download(job) = &target.job {
-        return local_version(&job.local).await;
+pub(super) fn start_fingerprint(state: &mut State, id: u64) -> Option<(u64, watch::Receiver<()>)> {
+    let row = state.machine.snapshot(id)?;
+    if row.status != TransferStatus::Conflict {
+        return None;
     }
-    let session = session.ok_or(SftpError::Closed)?;
-    FileVersion::remote(session, &destination_of(target)).await
+    let item = state.items.get_mut(&id)?;
+    let (sender, receiver) = watch::channel(());
+    item.stop = Some(sender);
+    Some((row.revision, receiver))
+}
+
+/// Each conflict owns a cancellation channel for its original row revision.
+/// Skip, cancellation, or requeue drops the sender before that row is reused.
+pub(super) async fn fingerprint(
+    inner: &Arc<Inner>,
+    id: u64,
+    revision: u64,
+    mut stop: watch::Receiver<()>,
+    target: PathOrRemote,
+) {
+    let permit = tokio::select! {
+        biased;
+        _ = stop.changed() => return,
+        permit = Arc::clone(&inner.fingerprints).acquire_owned() => {
+            let Ok(permit) = permit else { return };
+            permit
+        }
+    };
+    let generation = stop.clone();
+    let result = match target {
+        PathOrRemote::Local(path) => tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            FileVersion::read_local_until(&path, || stop.has_changed().unwrap_or(true))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten(),
+        PathOrRemote::Remote(session, path) => {
+            FileVersion::remote_until(session.as_ref(), &path, &mut stop)
+                .await
+                .ok()
+                .flatten()
+        }
+    };
+    let mut state = inner.lock();
+    if state
+        .machine
+        .snapshot(id)
+        .is_some_and(|row| row.revision >= revision && row.status == TransferStatus::Conflict)
+        && let Some(item) = state.items.get_mut(&id)
+        && !item.retired
+        && item
+            .stop
+            .as_ref()
+            .is_some_and(|sender| sender.subscribe().same_channel(&generation))
+    {
+        item.stop = None;
+        if result.is_some() {
+            item.conflict_version = result;
+            state.machine.touch(id);
+        }
+    }
+}
+
+pub(super) enum PathOrRemote {
+    Local(PathBuf),
+    Remote(Arc<dyn SftpPort>, String),
 }
 
 impl Files {
@@ -299,6 +385,7 @@ fn apply_conflict_choice(
 ) -> Result<(), FilesError> {
     if choice == ConflictChoice::Skip {
         state.machine.skip_conflict(id)?;
+        signal(state, id);
         release_key(state, old_key, id);
         if let Some(Item {
             target: QueuedTarget::Directory(handle),
@@ -393,6 +480,7 @@ fn apply_conflict_choice(
     }
     check_source(state, Some(id), &target, &key)?;
     state.machine.resolve_conflict(id)?;
+    signal(state, id);
     if let Some(target) = target.remote() {
         state.refused.retain(|r| !target.uses(&r.login));
     }
