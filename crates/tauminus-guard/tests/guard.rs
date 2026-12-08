@@ -32,12 +32,36 @@ use sha2::{Digest, Sha256};
 use tauminus_agents::launch::{LaunchPlan, LaunchRequest, plan_guarded_claude};
 use tauminus_app::ports::FoundAgent;
 use tauminus_domain::OsFamily;
-use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const STEM: &str = "0011223344556677-8899aabbccddeeff";
 const FLAGGED: &str = "rm -rf /srv/app";
 const CLEAN: &str = "git status";
+
+#[path = "guard/codex.rs"]
+mod codex;
+#[path = "guard/codex_fixture.rs"]
+mod codex_fixture;
+
+#[test]
+fn codex_mode_fails_closed_without_agent_identity() {
+    let result = Command::new(HELPER)
+        .args([
+            "codex",
+            "--socket",
+            "/missing.sock",
+            "--spool",
+            "/missing.jsonl",
+            "--codex",
+            "/missing-codex",
+        ])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).starts_with("no-agent:"));
+}
 
 fn key(n: usize) -> String {
     format!("{n:032x}")
@@ -375,6 +399,7 @@ fn guarded_claude_plan(broker: &Broker) -> LaunchPlan {
 fn guarded_claude_executable(broker: &Broker, cli: &str) -> LaunchPlan {
     let request = LaunchRequest {
         cli: AgentCli::ClaudeCode,
+        mode: AgentMode::Supervised,
         args: vec![],
         agent: LaunchToken::parse(&key(1)).unwrap(),
         session: None,

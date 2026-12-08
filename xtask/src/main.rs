@@ -115,9 +115,17 @@ fn rust(root: &Path) -> Result<()> {
     Ok(())
 }
 
+const WEB_STEPS: &[&[&str]] = &[
+    &["format:check"],
+    &["lint"],
+    &["typecheck"],
+    &["--filter", "@tauminus/desktop", "test:exports"],
+    &["test"],
+];
+
 fn web(root: &Path) -> Result<()> {
-    for script in ["format:check", "lint", "typecheck", "test"] {
-        run_command(pnpm(root).arg(script).env_remove("VITE_TAUMINUS_BENCH"))?;
+    for step in WEB_STEPS {
+        run_command(pnpm(root).args(*step).env_remove("VITE_TAUMINUS_BENCH"))?;
     }
     run_command(
         pnpm(root)
@@ -163,6 +171,7 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
     // MD5 check with no I/O, for trzsz's lines (ADR 0031). png, zune-jpeg
     // and image-webp: decoders over a byte slice with no I/O, so an avatar
     // is kept only when it decodes (issue #121).
+    // sha2: hash the snippet ID and body in memory for a pinned startup reference.
     (
         "tauminus-domain",
         &[
@@ -174,6 +183,7 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
             "png",
             "regex",
             "regex-syntax",
+            "sha2",
             "thiserror",
             "zmodem2",
             "zune-jpeg",
@@ -183,6 +193,7 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
     // sha2: SHA-256 with no I/O, for the fingerprint another device must
     // not be able to match with a different host (ADR 0030). serde,
     // serde_json and toml parse bounded read-only host snapshot data.
+    // url parses Git addresses without I/O so sync diagnostics can hide credentials.
     (
         "tauminus-app",
         &[
@@ -194,6 +205,7 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
             "tokio",
             "toml",
             "tracing",
+            "url",
             "zeroize",
         ],
     ),
@@ -400,7 +412,7 @@ fn run_command(command: &mut Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ADAPTERS, RUST_STEPS, adapter_violations, layer_violations};
+    use super::{ADAPTERS, RUST_STEPS, WEB_STEPS, adapter_violations, layer_violations};
 
     fn metadata(domain_deps: &[(&str, Option<&str>)]) -> serde_json::Value {
         let deps: Vec<_> = domain_deps
@@ -412,6 +424,7 @@ mod tests {
             { "name": "tauminus-app", "dependencies": [
                 { "name": "tauminus-domain", "kind": null },
                 { "name": "tokio", "kind": null },
+                { "name": "url", "kind": null },
             ] },
             { "name": "tauminus-guard", "dependencies": [
                 { "name": "tauminus-domain", "kind": null },
@@ -436,9 +449,27 @@ mod tests {
     }
 
     #[test]
+    fn the_web_check_runs_the_export_gate_in_ci_order() {
+        let local: Vec<_> = WEB_STEPS.iter().map(|args| args.join(" ")).collect();
+        assert!(
+            local
+                .iter()
+                .any(|step| step == "--filter @tauminus/desktop test:exports")
+        );
+        let ci: Vec<_> = include_str!("../../.github/workflows/ci.yml")
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- run: pnpm "))
+            .collect();
+        assert!(
+            ci.windows(local.len())
+                .any(|steps| steps == local.as_slice())
+        );
+    }
+
+    #[test]
     fn allowed_dependencies_pass() {
         assert_eq!(
-            layer_violations(&metadata(&[("thiserror", None)])),
+            layer_violations(&metadata(&[("thiserror", None), ("sha2", None)])),
             Vec::<String>::new()
         );
     }

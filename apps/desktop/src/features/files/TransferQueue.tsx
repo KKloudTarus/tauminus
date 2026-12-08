@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { memo, useId } from "react";
+import { visibleRouteText } from "@/features/terminal/visible-text.ts";
 import type { TransferView } from "@/ipc/index.ts";
 import type { FilesState, FilesStore } from "./files-store.ts";
 import { TransferRecovery } from "./TransferRecovery.tsx";
@@ -48,6 +49,12 @@ export function Transfers({
   hostNames: ReadonlyMap<string, string>;
 }) {
   const listId = useId();
+  const names = new Set<string>();
+  const repeatedNames = new Set<string>();
+  for (const { name } of transfers) {
+    if (names.has(name)) repeatedNames.add(name);
+    names.add(name);
+  }
   const summary = queueSummary(transfers);
   const cancellable = transfers.filter(
     (row) => isActive(row.status.kind) || row.status.kind === "paused",
@@ -112,6 +119,7 @@ export function Transfers({
                 store={store}
                 reveal={reveal}
                 hostNames={hostNames}
+                identifyByRoute={repeatedNames.has(row.name)}
               />
             ))}
         </ul>
@@ -125,26 +133,33 @@ const TransferRow = memo(function TransferRow({
   store,
   reveal,
   hostNames,
+  identifyByRoute,
 }: {
   row: TransferView;
+  identifyByRoute: boolean;
   store: FilesStore;
   reveal: (row: TransferView) => void;
   hostNames: ReadonlyMap<string, string>;
 }) {
   const routeId = useId();
+  const name = visibleRouteText(row.name);
   const dest = transferDestination(row);
   const srcHost = row.direction === "download" ? row.hosts[0] : undefined;
-  const source = srcHost ? transferHostName(hostNames, srcHost) + ": " + row.source : row.source;
-  const route = `${source} → ${transferHostName(hostNames, dest.host)}: ${dest.path}`;
+  const source = visibleRouteText(row.source);
+  const from = srcHost
+    ? visibleRouteText(transferHostName(hostNames, srcHost)) + ": " + source
+    : source;
+  const route = `${from} → ${visibleRouteText(transferHostName(hostNames, dest.host))}: ${visibleRouteText(dest.path)}`;
+  const detail = identifyByRoute ? ", " + route : "";
   return (
     <li>
-      <strong>{row.name}</strong>
+      <strong>{name}</strong>
       <span id={routeId} className="transfer-route" title={route}>
         {route}
       </span>
       <span>{row.total === null ? "Size unknown" : sizeText(row.total)}</span>
       <progress
-        aria-label={row.name + " progress"}
+        aria-label={name + " progress" + detail}
         max={row.total || 1}
         value={
           row.status.kind === "completed"
@@ -170,7 +185,7 @@ const TransferRow = memo(function TransferRow({
               row.cleaning ||
               (choice === "replace" && row.status.kind === "conflict" && !row.status.can_replace)
             }
-            aria-label={label + " " + row.name}
+            aria-label={label + " " + name + detail}
             aria-describedby={routeId}
             onClick={() => void store.resolve(row.id, row.revision, choice)}
           >
@@ -182,7 +197,7 @@ const TransferRow = memo(function TransferRow({
           type="button"
           className="tm-btn"
           key={action}
-          aria-label={LABELS[action] + " " + row.name}
+          aria-label={LABELS[action] + " " + name + detail}
           onClick={() => void store[action](row.id)}
         >
           {LABELS[action]}
@@ -193,7 +208,7 @@ const TransferRow = memo(function TransferRow({
           type="button"
           className="tm-btn"
           data-reveal-transfer={row.id}
-          aria-label={"Reveal " + row.name + " in destination"}
+          aria-label={"Reveal " + name + " in destination" + detail}
           onClick={() => reveal(row)}
         >
           Reveal in destination

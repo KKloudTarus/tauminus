@@ -1204,6 +1204,7 @@ impl AgentSessions {
         link: Option<crate::ports::AgentLink>,
     ) -> Result<SessionKey, AgentError> {
         let start = AgentStart {
+            guard: None,
             host: request.host.clone(),
             link,
             cli: request.cli,
@@ -1306,6 +1307,7 @@ impl AgentSessions {
 
     /// Starts the conversation of `key` again in a new session, with the
     /// same agent, project and folder. The old record stays.
+    /// Without a device default this entry resumes supervised.
     ///
     /// # Errors
     /// [`AgentError::NotFound`], [`AgentError::NoConversation`] when the
@@ -1316,6 +1318,9 @@ impl AgentSessions {
     }
 
     /// Resumes the conversation on the saved link captured for this launch.
+    /// The caller supplies the device default read for this request. The new
+    /// launch uses the more restrictive of that default and the recorded mode.
+    /// A retry after capacity recovery keeps the mode selected for this request.
     pub async fn resume_on_link(
         &self,
         key: &SessionKey,
@@ -1334,6 +1339,7 @@ impl AgentSessions {
                 record.launch_mode.unwrap_or_default()
             };
             let start = AgentStart {
+                guard: None,
                 host: key.host.clone(),
                 link,
                 cli,

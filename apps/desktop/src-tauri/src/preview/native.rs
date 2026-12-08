@@ -26,6 +26,20 @@
 //!     -- --ignored --exact --test-threads=1
 //! ```
 //!
+//! To check that Allow in the packaged phone layout reaches the native guard
+//! broker, run these commands from the workspace root on Linux with D-Bus,
+//! WebKitGTK and Xvfb. The list check must find the exact ignored test before
+//! the shell starts it. Cargo can otherwise report success with zero matches.
+//!
+//! ```sh
+//! pnpm --dir apps/desktop exec vite build &&
+//! phone=preview::native::phone_guard::phone_allow_reaches_the_native_guard_broker &&
+//! cargo test --locked -p tauminus-desktop --lib --features tauri/custom-protocol \
+//!     "$phone" -- --ignored --exact --list | grep -Fx "$phone: test" &&
+//! dbus-run-session -- cargo test --locked -p tauminus-desktop --lib \
+//!     --features tauri/custom-protocol "$phone" -- --ignored --exact --test-threads=1
+//! ```
+//!
 //! The fixture page runs its checks inside the preview and posts the result
 //! to the fixture server, which hands it to the test. The test builds the
 //! view with [`TauriPreviewHost`], the code the app ships, on the real
@@ -87,13 +101,15 @@ use tauminus_app::{Bounds, PreviewEvent, PreviewHost};
 use tauri::{App, Manager, Wry};
 
 use super::*;
-use crate::{Paths, install, specta_builder};
+use crate::{Paths, install, invoke_handler};
 
 // Tauri only serves the packaged document when custom-protocol is enabled.
 #[cfg(not(dev))]
 mod main_csp;
 #[cfg(not(dev))]
 mod phone_guard;
+#[cfg(not(dev))]
+mod session_mode;
 
 include!("../command_names.rs");
 
@@ -714,7 +730,7 @@ fn native_app_with(
     };
     let mut app = tauri::Builder::<Wry>::default()
         .any_thread()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .setup(move |app| {
             setup(app);
             install(app, paths);

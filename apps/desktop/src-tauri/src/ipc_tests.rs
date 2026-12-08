@@ -13,9 +13,11 @@ use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop
 use tauri::webview::InvokeRequest;
 use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
-use crate::{Paths, install, specta_builder};
+use crate::{Paths, install, invoke_handler};
 
 mod identity_delete;
+mod oversized_inputs;
+mod path_confinement;
 mod status_subscriptions;
 mod transfer_recovery;
 
@@ -50,7 +52,7 @@ pub(crate) fn app_with_builder(
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     seed(&dir.join("config"));
     let app = builder
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(crate::bounded_invoke_handler(invoke_handler()))
         .build(mock_context(noop_assets()))
         .unwrap();
     // In place of the system's dialog, which the mock runtime has not.
@@ -68,6 +70,118 @@ pub(crate) fn app_with_builder(
         },
     );
     (app, Scratch(dir))
+}
+
+#[test]
+fn history_ipc_hides_a_token_in_search_output_and_recent_commands() {
+    const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let (app, _dir) = app("history-token");
+    call(
+        &app,
+        "vault_create",
+        json!({"password": "fixture vault password"}),
+    )
+    .unwrap();
+    let stored = call(
+        &app,
+        "history_record",
+        json!({"entry": {
+            "label": "Local", "command": format!("fixture status {TOKEN}"),
+            "output": format!("matched response {TOKEN}")
+        }}),
+    )
+    .unwrap();
+    assert_eq!(stored, "stored");
+    let hits = call(
+        &app,
+        "history_search",
+        json!({"query": {"text": "matched", "limit": 2}}),
+    )
+    .unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert!(
+        hits[0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("fixture status")
+    );
+    assert!(hits[0]["snippet"].as_str().unwrap().contains("matched"));
+    let output = call(&app, "history_output", json!({"id": hits[0]["id"]})).unwrap();
+    assert!(output.as_str().unwrap().starts_with("matched response"));
+    let recent = call(&app, "history_recent_commands", json!({"host": ""})).unwrap();
+    assert_eq!(recent, json!([hits[0]["command"]]));
+    for reply in [hits, output, recent] {
+        assert!(!reply.to_string().contains(TOKEN));
+    }
+}
+
+#[test]
+fn sync_status_hides_the_token_of_a_saved_git_remote() {
+    use tauminus_app::ports::{Secret, SyncTarget};
+    use tauminus_app::vault::{SyncSetup, Vault};
+
+    const TOKEN: &str = "fixture-228-saved-git-token";
+    let (app, dir) = app("sync-status-token");
+    call(
+        &app,
+        "vault_create",
+        json!({"password": "fixture vault password"}),
+    )
+    .unwrap();
+    let mut prefs = call(&app, "sync_status", json!({})).unwrap()["preferences"].clone();
+    prefs["automatic"] = false.into();
+    call(&app, "sync_preferences", json!({"preferences": prefs})).unwrap();
+
+    // An unfinished private checkout makes Git print the marker before it can fetch.
+    let checkout = dir.0.join("config/sync/git-snippets-v2");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(checkout.join(".git"), format!("gitdir: {TOKEN}\n")).unwrap();
+
+    let vault = app.state::<Arc<Vault>>();
+    let setup = SyncSetup {
+        target: SyncTarget::Git(Secret::new(format!(
+            "https://127.0.0.1/team.git?private_token={TOKEN}"
+        ))),
+        key: zeroize::Zeroizing::new([7; 32]),
+    };
+    tauri::async_runtime::block_on(vault.save_sync_setup(Some(setup))).unwrap();
+    let status = call(&app, "sync_status", json!({})).unwrap();
+    assert_eq!(
+        status["setup"],
+        json!({"kind":"on","through":"git","shown":"https://127.0.0.1/team.git"})
+    );
+    assert!(!status.to_string().contains(TOKEN));
+    let file = std::fs::read_to_string(dir.0.join("config/vault.json")).unwrap();
+    assert!(!file.contains(TOKEN));
+
+    let raw = tauri::async_runtime::block_on(async {
+        tokio::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(["--git-dir=.git", "--work-tree=.", "init", "--quiet"])
+            .output()
+            .await
+    });
+    let raw = match raw {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(std::env::var_os("CI").is_none(), "CI needs git");
+            return;
+        }
+        result => result.unwrap(),
+    };
+    assert!(!raw.status.success());
+    assert!(String::from_utf8_lossy(&raw.stderr).contains(TOKEN));
+
+    let error = call(&app, "sync_now", json!({})).unwrap_err();
+    assert_eq!(error["code"], "connect_failed");
+    let after = call(&app, "sync_status", json!({})).unwrap();
+    let shown = status["setup"]["shown"].as_str().unwrap();
+    for message in [&error["message"], &after["last"]["error"]] {
+        let message = message.as_str().unwrap();
+        assert!(message.contains("git init"));
+        assert!(message.contains(shown));
+    }
+    assert!(!error.to_string().contains(TOKEN));
+    assert!(!after.to_string().contains(TOKEN));
 }
 
 #[test]
@@ -1213,7 +1327,7 @@ fn an_unreadable_host_file_is_reported_and_left_alone() {
     std::fs::write(dir.join("config/hosts.json"), "{ not json").unwrap();
     let _cleanup = Scratch(dir.clone());
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
     install(
@@ -1261,7 +1375,7 @@ fn a_host_saved_with_an_ipv6_address_new_input_refuses_lists_and_can_be_correcte
     .unwrap();
     let _cleanup = Scratch(dir.clone());
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
     install(
@@ -2193,7 +2307,7 @@ fn projects_with(
     home: Option<std::path::PathBuf>,
 ) -> App<tauri::test::MockRuntime> {
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
     install(
@@ -2539,7 +2653,7 @@ fn unreadable_settings_turn_avatars_off() {
     std::fs::write(dir.join("config/settings.json"), "{ not json").unwrap();
     let scratch = Scratch(dir.clone());
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
     install(
@@ -5060,4 +5174,132 @@ fn keys_page_ipc_exposes_only_public_metadata() {
     assert_eq!(row["hasPassword"], true);
     assert_eq!(row["hasKey"], true);
     assert!(!rows.to_string().contains("private-password"));
+}
+
+#[test]
+fn imported_identity_exposes_only_public_metadata_over_ipc() {
+    // A synthetic Ed25519 key encrypted with the fixture passphrase.
+    const PRIVATE: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBC+IzncHmKjSu3yHFxY
+qKoAAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQKWJX+wHJS6WFJ0qr
+URLGmgRARkp9p966fJk84JHDqDXzNaIB+b7e+WEwm5GYGbLYB9RQw6A8VUiFifnO
+JBsteC4ctdUiiHHujHHraMdiSrWNKA==
+-----END ENCRYPTED PRIVATE KEY-----";
+    const PUBLIC: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDTxw/dPXDs9FLA1tJRe1h9U9nE2bND4rytNwO50DyHQ";
+    const PASSPHRASE: &str = "fixture-228-import-passphrase";
+    const GIT_TOKEN: &str = "fixture-228-project-origin-token";
+    let (app, dir) = app("imported-identity-metadata");
+    call(
+        &app,
+        "vault_create",
+        json!({"password":"fixture-228-master"}),
+    )
+    .unwrap();
+    let save = |phrase: &str| {
+        call(
+            &app,
+            "identity_save",
+            json!({"identity":{
+                "name":"imported", "user":"fixture-user", "password":"fixture-228-password",
+                "privateKey":PRIVATE, "passphrase":phrase
+            }}),
+        )
+    };
+    let rejected = save("wrong-fixture-phrase").unwrap_err();
+    assert_eq!(rejected["code"], "invalid_argument");
+    let id = save(PASSPHRASE).unwrap();
+    assert!(id.is_string());
+    let rows = call(&app, "identities_list", json!({})).unwrap();
+    assert_eq!(
+        rows,
+        json!([{
+            "id":id, "name":"imported", "user":"fixture-user", "hasPassword":true,
+            "hasKey":true, "publicKey":PUBLIC, "certificateValidity":null, "sync":false,
+            "references":{"passwordRef":null,"privateKeyRef":null,"passphraseRef":null}
+        }])
+    );
+    // Save the public reference and a device preference while the populated vault is open.
+    call(
+        &app,
+        "settings_set",
+        json!({"id":"connections.identity","value":{"text":id}}),
+    )
+    .unwrap();
+    let sidebar = json!({"form":"rail","width":333});
+    call(&app, "layout_save_sidebar", json!({"sidebar":sidebar})).unwrap();
+    assert_eq!(call(&app, "layout_sidebar", json!({})).unwrap(), sidebar);
+    let project = project_with_remote(
+        &app,
+        &dir,
+        &format!("https://{GIT_TOKEN}@gitlab.com/acme/api.git"),
+    );
+    let listed = call(&app, "projects_list", json!({})).unwrap();
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == project && p["name"] == "repo")
+    );
+    let forge = call(&app, "project_forge", json!({"id":project})).unwrap();
+    assert_eq!(
+        forge,
+        json!({"forge":"gitlab","owner":null,"reachable":true})
+    );
+    let config = dir.0.join("config");
+    let mut files = std::collections::BTreeMap::new();
+    let mut directories = vec![config.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+
+    let document: Value = serde_json::from_slice(&files[&config.join("settings.json")]).unwrap();
+    assert_eq!(document["app"]["connections.identity"], id);
+    let projects: Value = serde_json::from_slice(&files[&config.join("projects.json")]).unwrap();
+    assert_eq!(projects["local"][0]["id"], project);
+    assert_eq!(projects["local"][0]["name"], "repo");
+    assert!(!files[&config.join("vault.json")].is_empty());
+    assert!(files[&config.join("state.db")].starts_with(b"SQLite format 3\0"));
+    let contains =
+        |bytes: &[u8], marker: &str| bytes.windows(marker.len()).any(|w| w == marker.as_bytes());
+    // A committed layout can still live in the WAL.
+    let stored_sidebar = format!(r#""sidebar":{sidebar}"#);
+    assert!(
+        ["state.db", "state.db-wal"]
+            .iter()
+            .filter_map(|name| files.get(&config.join(name)))
+            .any(|bytes| contains(bytes, &stored_sidebar)),
+        "saved sidebar missing from SQLite bytes"
+    );
+    let replies = [
+        ("identities_list".into(), rows.to_string().into_bytes()),
+        ("projects_list".into(), listed.to_string().into_bytes()),
+        ("project_forge".into(), forge.to_string().into_bytes()),
+        (
+            "identity_save error".into(),
+            rejected.to_string().into_bytes(),
+        ),
+    ];
+    for (place, bytes) in files.into_iter().chain(replies) {
+        for marker in [
+            "fixture-228-master",
+            "fixture-228-password",
+            "wrong-fixture-phrase",
+            PASSPHRASE,
+            GIT_TOKEN,
+            "BEGIN ENCRYPTED PRIVATE KEY",
+            PRIVATE.lines().nth(1).unwrap(),
+        ] {
+            assert!(!contains(&bytes, marker), "secret in {}", place.display());
+        }
+    }
 }

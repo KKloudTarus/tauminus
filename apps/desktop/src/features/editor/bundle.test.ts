@@ -9,9 +9,11 @@
 // merge view that Compare shows loads with `import()` on the first Compare.
 
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 
+import type { LRLanguage } from "@codemirror/language";
 import { type Rolldown, build, normalizePath } from "vite";
 import { expect, test } from "vitest";
 import { grammarTables } from "../../../scripts/grammar-tables.ts";
@@ -80,16 +82,20 @@ test("a cold open can exceed the budget even when both assets fit individually",
   expect(uncachedBytes(closure, new Set([shared]))).toBe(uncachedBytes(new Set([facade]), empty));
 });
 
-test("other production consumers retain the public JavaScript completion exports", async () => {
+test("other production consumers retain the public language completion exports", async () => {
   // A real package-local importer lets Vite resolve the unmodified dependency.
   const entry = normalizePath(join(desktop, "completion-export-check.ts"));
-  const names = [
-    "completionPath",
-    "localCompletionSource",
-    "scopeCompletionSource",
-    "snippets",
-    "typescriptSnippets",
-  ];
+  const exportsByLanguage = {
+    javascript: [
+      "completionPath",
+      "localCompletionSource",
+      "scopeCompletionSource",
+      "snippets",
+      "typescriptSnippets",
+    ],
+    css: ["cssCompletionSource", "defineCSSCompletionSource"],
+    html: ["htmlCompletionSource", "htmlCompletionSourceWith"],
+  };
   const result = await build({
     configFile: false,
     root: desktop,
@@ -104,7 +110,12 @@ test("other production consumers retain the public JavaScript completion exports
         },
         load(id) {
           return id === entry
-            ? "export {" + names.join(",") + "} from '@codemirror/lang-javascript';"
+            ? Object.entries(exportsByLanguage)
+                .map(
+                  ([language, names]) =>
+                    `export {${names.join(",")}} from '@codemirror/lang-${language}';`,
+                )
+                .join("\n")
             : null;
         },
       },
@@ -117,8 +128,111 @@ test("other production consumers retain the public JavaScript completion exports
       ? output.output.flatMap((item) => (item.type === "chunk" && item.isEntry ? item.exports : []))
       : [],
   );
-  expect(exported.toSorted()).toEqual(names);
+  expect(exported.toSorted()).toEqual(Object.values(exportsByLanguage).flat().toSorted());
 });
+
+type Grammar = { parser: Pick<LRLanguage["parser"], "parse" | "configure"> };
+
+function assertGrammar(module: unknown): asserts module is Grammar {
+  if (
+    typeof module !== "object" ||
+    module === null ||
+    !("parser" in module) ||
+    typeof module.parser !== "object" ||
+    module.parser === null ||
+    !("parse" in module.parser) ||
+    typeof module.parser.parse !== "function" ||
+    !("configure" in module.parser) ||
+    typeof module.parser.configure !== "function"
+  )
+    throw new Error("Expected a Lezer module exporting a parser");
+}
+
+// Enter/leave order retains the hierarchy. Ranges distinguish trees whose node
+// names agree but whose tokens cover different text in the editor.
+function syntaxNodes(grammar: Grammar, source: string, dialect: string) {
+  const nodes: (string | [string, number, number])[] = [];
+  let hasError = false;
+  const parser = dialect ? grammar.parser.configure({ dialect }) : grammar.parser;
+  parser.parse(source).iterate({
+    enter(node) {
+      hasError ||= node.type.isError;
+      nodes.push([node.name, node.from, node.to]);
+    },
+    leave() {
+      nodes.push("/");
+    },
+  });
+  return { nodes, hasError };
+}
+
+test.each([
+  [
+    "javascript",
+    "const pattern = /[a-z]+/giu;\nconst chosen = items?.[0] ?? 'none';",
+    "function unfinished(a {",
+  ],
+  [
+    "css",
+    "@media (min-width: 40em) { .note:hover { color: var(--accent); } }",
+    ".note { color: rgb(",
+  ],
+  [
+    "html",
+    '<section title="A&amp;B"><!-- note --><strong>café</strong></section>',
+    '<span title="open',
+  ],
+])(
+  "the production %s parser matches the original Lezer syntax tree",
+  async (language, valid, incomplete) => {
+    // Resolve the same installed version that the editor language uses. Load
+    // upstream's parser directly so its own decoder provides the reference.
+    const require = createRequire(import.meta.url);
+    const languageRequire = createRequire(require.resolve(`@codemirror/lang-${language}`));
+    const grammar = `@lezer/${language}`;
+    const original: unknown = languageRequire(grammar);
+    assertGrammar(original);
+    const entry = join(dirname(languageRequire.resolve(grammar)), "index.js");
+    const built = await build({
+      configFile: false,
+      root: desktop,
+      plugins: [grammarTables()],
+      logLevel: "silent",
+      build: { write: false, lib: { entry, formats: ["es"] } },
+    });
+    const outputs = Array.isArray(built) ? built : [built];
+    const entries = outputs.flatMap((output) =>
+      "output" in output
+        ? output.output.filter((item): item is Chunk => item.type === "chunk" && item.isEntry)
+        : [],
+    );
+    expect(entries).toHaveLength(1);
+    const chunk = entries[0]!;
+    expect(
+      chunk.moduleIds.some((id) => id.endsWith("/src/features/editor/grammar-tables.ts")),
+    ).toBe(true);
+    const url = "data:text/javascript;base64," + Buffer.from(chunk.code).toString("base64");
+    const production: unknown = await import(/* @vite-ignore */ url);
+    assertGrammar(production);
+    const fixtures: [string, string][] = [
+      ["", valid],
+      ["", incomplete],
+    ];
+    if (language === "javascript") {
+      // @codemirror/lang-javascript selects these dialects for .ts, .jsx and .tsx.
+      fixtures.push(
+        ["ts", "type Pair<T> = { first: T }; const box: Pair<number> = { first: 1 };"],
+        ["jsx", 'const view = <Panel mode="wide">{items.map(render)}</Panel>;'],
+        ["jsx ts", "type Props<T> = { value: T }; const view = <Box value={1} />;"],
+      );
+    }
+    for (const [dialect, source] of fixtures) {
+      const reference = syntaxNodes(original, source, dialect);
+      expect(reference.hasError).toBe(source === incomplete);
+      expect(syntaxNodes(production, source, dialect)).toEqual(reference);
+    }
+  },
+);
 
 // Both the editor budget and the capability inventory use the same production build.
 async function buildChunks(): Promise<Chunk[]> {
@@ -139,7 +253,7 @@ function productionChunks() {
   return (bundle ??= buildChunks());
 }
 
-test("the main capability covers shipped command consumers and records known gaps", async () => {
+test("the main capability grants exactly the commands used by the shipped desktop", async () => {
   const chunks = await productionChunks();
   const maps = chunks.flatMap((chunk) => (chunk.map ? [chunk.map] : []));
   const bindings = readFileSync(join(desktop, "src/ipc/bindings.ts"), "utf8");
@@ -151,18 +265,7 @@ test("the main capability covers shipped command consumers and records known gap
   const commands = shippedCommands(bindings, maps);
   expect(compareGrants(commands, capability.permissions)).toEqual({
     withoutGrant: [],
-    // #226: native project-file contracts still exercise these seven commands.
-    // Runtime rename is registered, but has no shipped adapter call site yet.
-    withoutBundledConsumer: [
-      "fs_copy",
-      "fs_create",
-      "fs_read",
-      "fs_read_range",
-      "fs_rename",
-      "fs_stat",
-      "fs_write",
-      "runtime_rename",
-    ],
+    withoutBundledConsumer: [],
   });
 }, 600_000);
 

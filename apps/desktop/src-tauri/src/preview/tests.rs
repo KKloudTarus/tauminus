@@ -19,7 +19,7 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindowBuilder};
 
 use super::*;
-use crate::{Paths, install, specta_builder};
+use crate::{Paths, install, invoke_handler};
 
 include!("../command_names.rs");
 
@@ -161,7 +161,7 @@ fn app_with_real_access(name: &str) -> (App<tauri::test::MockRuntime>, PathBuf) 
     // `test = true` leaves out the Info.plist that `run` already embeds on
     // macOS; embedding it twice in one binary does not compile there.
     let app = mock_builder()
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(invoke_handler())
         .build(tauri::generate_context!(test = true))
         .unwrap();
     install(
@@ -227,6 +227,53 @@ fn local_origin() -> &'static str {
     } else {
         "tauri://localhost"
     }
+}
+
+#[test]
+fn main_webview_cannot_invoke_registered_commands_outside_its_capability() {
+    let (app, dir) = app_with_real_access("main-grants");
+    let (_window, main) = main_window(&app);
+    let capability: Value =
+        serde_json::from_str(include_str!("../../capabilities/main.json")).unwrap();
+    let permissions: BTreeSet<_> = capability["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|permission| permission.as_str().unwrap())
+        .collect();
+
+    // Inspector lists project files through the retained fs_list grant.
+    let root = dir.join("project");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "hello").unwrap();
+    let project = invoke(
+        &main,
+        "project_add",
+        json!({"input": {"host": null, "path": root, "name": "demo", "origin": "manual"}}),
+        local_origin(),
+    )
+    .unwrap();
+    let listing = invoke(
+        &main,
+        "fs_list",
+        json!({"projectId": project["added"]["id"], "path": "", "liveOnly": true}),
+        local_origin(),
+    )
+    .unwrap();
+    assert_eq!(listing["entries"][0]["name"], "note.txt");
+
+    for &name in COMMANDS {
+        let permission = format!("allow-{}", name.replace('_', "-"));
+        if !permissions.contains(permission.as_str()) {
+            let error = invoke(&main, name, json!({}), local_origin()).unwrap_err();
+            let message = error.to_string().to_ascii_lowercase();
+            assert!(
+                message.contains("not allowed"),
+                "{name} returned a different error: {error}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
