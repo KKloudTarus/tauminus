@@ -73,6 +73,12 @@ while typing and 61.94 fps during the transfer, with 0% dropped in both
 windows. All Linux editor runtime gates passed. Neither macOS job obtained
 a runner for this revision. [Linux measurements](https://github.com/hofang42/tauminus/actions/runs/48050246435/job/147421855379)
 
+The Windows WebView2 release build opened the file in 73.8 ms and the unified
+and split diffs in 65.2 and 151.8 ms. Key latency was 18.2 ms at p95 across
+100 inputs, above the 16 ms budget. The neighbouring terminal reached
+64.04 fps while typing and 64.00 fps during the local PTY flood, with 0%
+dropped in both windows. [Windows measurements](https://github.com/hofang42/tauminus/actions/runs/48050246435/job/147421855182)
+
 ### Release measurements on the hosted runners
 
 All four jobs at `b131262d` built the release application and published seven terminal scenarios plus editor measurements. Each job used the standard hosted runner selected by the Bench workflow. [Native matrix 47991569395](https://github.com/hofang42/tauminus/actions/runs/47991569395)
