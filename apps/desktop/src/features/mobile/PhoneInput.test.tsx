@@ -20,13 +20,15 @@ afterEach(async () => {
   await page.viewport(1200, 760);
 });
 
-async function phone(beforeAnswer?: () => Promise<void>) {
+async function phone(beforeAnswer?: () => Promise<void>, guarded = false) {
   await page.viewport(320, 640);
   const received: string[] = [];
   let events: SessionEvents | undefined;
   const agents = new FakeAgents();
+  const hosts = fakeHosts();
+  const check = vi.spyOn(hosts, "checkCommand");
   shell = new Workbench({
-    hosts: fakeHosts(),
+    hosts,
     vault: fakeVault(),
     agentSessions: agents,
     userAgent: "test",
@@ -63,7 +65,21 @@ async function phone(beforeAnswer?: () => Promise<void>) {
       },
     },
   });
-  shell.workspace.newTab(HOME_TERMINAL, { kind: "local", project: "home" });
+  if (guarded) {
+    const saved = await hosts.saveHost({
+      label: "Phone fixture",
+      address: "reconnect.test",
+      tags: ["prod"],
+    });
+    const host = saved.hosts.find((item) => item.label === "Phone fixture")!;
+    await shell.hosts.load();
+    shell.workspace.newTab(
+      { ...HOME_TERMINAL, host: host.id },
+      { kind: "host", hostId: host.id, label: host.label, target: host.target! },
+    );
+  } else {
+    shell.workspace.newTab(HOME_TERMINAL, { kind: "local", project: "home" });
+  }
   const view = await render(<Root shell={shell} />);
   const command = view.getByRole("textbox", { name: "Command" });
   await expect.element(command).toBeEnabled();
@@ -73,6 +89,7 @@ async function phone(beforeAnswer?: () => Promise<void>) {
     command,
     terminal,
     received,
+    check,
     agents,
     output: (text: string) => events!.onOutput(new TextEncoder().encode(text)),
   };
@@ -221,6 +238,7 @@ it("takes smart keys only from the live pane's current reported question", async
   agents.report(key, { source: "osc7501" });
   const smart = view.getByRole("toolbar", { name: "Agent answers" });
   await expect.element(smart).toBeVisible();
+  await expect.element(smart.getByText("Continue?", { exact: true })).toBeVisible();
   expect(smart.getByRole("button").all()).toHaveLength(4);
   const no = smart.getByRole("button", { name: "n No, answer" });
   await no.click();
@@ -331,15 +349,40 @@ it("keeps Send above a shortened visual viewport and hides inputs on document ta
   }
 });
 
-it("masks a credential prompt and sends its input only to the focused receiver", async () => {
-  const { view, command, received } = await phone();
+it("checks a guarded command and sends masked input as keys without a check or dialog", async () => {
+  const { view, command, received, check, terminal } = await phone(undefined, true);
+  expect(terminal.guarded).toBe(true);
   await command.fill("sudo demo");
   await userEvent.keyboard("{Enter}");
   const password = view.getByLabelText("Password", { exact: true });
   await expect.element(password).toHaveAttribute("type", "password");
+  expect(check).toHaveBeenCalled();
+  expect(received).toEqual(["sudo demo", "\r"]);
+  check.mockClear();
   await expect.element(view.getByRole("button", { name: "Expand input" })).toBeDisabled();
   await password.fill("fixture");
   await view.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => received.join("")).toBe("sudo demo\rfixture\r");
+  await expect.poll(() => received).toEqual(["sudo demo", "\r", "fixture", "\r"]);
   await expect.element(command).toHaveValue("");
+  expect(check).not.toHaveBeenCalled();
+  await expect.element(view.getByTestId("guard-dialog")).not.toBeInTheDocument();
 });
+
+it.each(["echo fixture", "echo one\necho two"])(
+  "keeps the composer draft %j and its focus when the host guard refuses it",
+  async (draft) => {
+    const { view, received, terminal } = await phone(undefined, true);
+    expect(terminal.guarded).toBe(true);
+    await view.getByRole("button", { name: "Expand input" }).click();
+    const editor = view.getByPlaceholder("Type a command");
+    await editor.fill(draft);
+    await view.getByRole("button", { name: "Send to terminal" }).click();
+    const dialog = view.getByRole("dialog", { name: /Paste .* into Phone fixture/ });
+    await expect.element(dialog).toBeVisible();
+    expect(terminal.getGuardRequest()?.kind).toBe("paste");
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect.element(editor).toHaveValue(draft);
+    await expect.element(editor).toHaveFocus();
+    expect(received).toEqual([]);
+  },
+);

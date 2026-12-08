@@ -115,7 +115,8 @@ export function PhoneInput({
     if (secret) {
       const password = field.current;
       if (password?.value && terminal.atSecretPrompt) {
-        send(password.value + "\r");
+        send(password.value);
+        send("\r");
         password.value = "";
         setHasPassword(false);
       }
@@ -131,9 +132,9 @@ export function PhoneInput({
         compose(false);
       });
       return;
-    } else {
-      send(text + "\r");
     }
+    send(text);
+    send("\r");
     setText("");
   };
   const spec = terminal.spec;
@@ -172,6 +173,11 @@ export function PhoneInput({
     };
     return (
       <div className="tm-phone-keys smart" role="toolbar" aria-label="Agent answers">
+        {row.question && (
+          <p className="tm-phone-question" dir="auto">
+            {row.question}
+          </p>
+        )}
         <div className="tm-phone-key-scroll">
           {answers.keys.map(([hotkey, label]) => (
             <button

@@ -3143,7 +3143,7 @@ mod streams {
         assert_eq!(row(&world.agents, &key).cancel_report, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn smart_answer_rechecks_the_question_at_the_receiving_writer_and_spends_it_once() {
         use tauminus_domain::osc_status::{AgentQuestion, StatusState};
         let world = world();
@@ -3178,6 +3178,85 @@ mod streams {
             row(&world.agents, &key).state.prompt_revision()
         };
         let first = ask(1, "First");
+        let initial = row(&world.agents, &key).state;
+        let stamp = Stamp {
+            seq: 2,
+            at: HostTime(2),
+        };
+        let permission = initial.apply(Evidence::Osc7501(
+            stamp,
+            StatusState::Blocked(Some(InputKind::Permission)),
+        ));
+        let hooked = initial.apply(Evidence::Hook(
+            Stamp {
+                seq: 1,
+                at: HostTime(2),
+            },
+            HookReport::NeedsInput(Some(InputKind::Question)),
+        ));
+        assert_eq!(permission.input_kind(), Some(InputKind::Permission));
+        assert_eq!(hooked.source(), Some(Source::Hook));
+        // Keep the cached offered key in place to exercise each independent writer check.
+        for (reason, state, revision, observed) in [
+            ("cached revision", initial, first, first + 1),
+            ("live revision", initial.question_changed(), first, first),
+            (
+                "stale",
+                initial.mark_stale(),
+                initial.mark_stale().prompt_revision(),
+                initial.mark_stale().prompt_revision(),
+            ),
+            (
+                "input kind",
+                permission,
+                permission.prompt_revision(),
+                permission.prompt_revision(),
+            ),
+            (
+                "source",
+                hooked,
+                hooked.prompt_revision(),
+                hooked.prompt_revision(),
+            ),
+        ] {
+            {
+                let mut book = world.agents.book();
+                let record = book.records.get_mut(&key).unwrap();
+                record.state = state;
+                record.question.as_mut().unwrap().0 = observed;
+            }
+            let (answer, bytes) = tokio::join!(
+                world
+                    .agents
+                    .answer_question(key.clone(), session, revision, 'y'),
+                async { receiver.recv().await.unwrap().at_writer() },
+            );
+            assert!(answer.is_err() && bytes.is_none(), "{reason}");
+        }
+        {
+            let mut book = world.agents.book();
+            let record = book.records.get_mut(&key).unwrap();
+            record.state = initial;
+            record.question.as_mut().unwrap().0 = first;
+        }
+        let (other, _other_stream, mut other_writer) = gate_stream_with_input(&world, true);
+        let (wrong_stream, bytes) = tokio::join!(
+            world.agents.answer_question(key.clone(), other, first, 'y'),
+            async { other_writer.recv().await.unwrap().at_writer() },
+        );
+        assert!(wrong_stream.is_err() && bytes.is_none());
+        assert!(receiver.try_recv().is_err());
+        let (late, bytes) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, first, 'y'),
+            async {
+                let pending = receiver.recv().await.unwrap();
+                tokio::time::advance(HANDOFF + Duration::from_millis(1)).await;
+                pending.at_writer()
+            },
+        );
+        assert!(late.is_err() && bytes.is_none());
         {
             let mut expect_refused = async |hotkey| {
                 let (answer, input) = tokio::join!(

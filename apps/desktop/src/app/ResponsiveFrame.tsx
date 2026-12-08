@@ -82,7 +82,9 @@ function PhoneWorkspace({
 }) {
   const [tab, setTab] = useState<PhoneTab>("Terminal");
   const active = frame.navSheet ? "Hosts" : tab === "Hosts" ? "Terminal" : tab;
-  const composer = usePhoneComposer(shell);
+  const launcher = useSyncExternalStore(shell.subscribe, () => shell.getState().tabLauncher);
+  const screen = frame.cover ? "Start" : active === "Terminal" && launcher ? "New tab" : active;
+  const composer = usePhoneComposer(shell, screen === "Terminal");
   const go = (next: PhoneTab) => {
     composer.compose(false);
     if (shell.getState().tabLauncher) shell.tabs.closeTabLauncher(false);
@@ -95,8 +97,6 @@ function PhoneWorkspace({
     const list = shell.agentSessions?.getSnapshot();
     return list?.loaded && !list.error ? list.needsInput : undefined;
   });
-  const launcher = useSyncExternalStore(shell.subscribe, () => shell.getState().tabLauncher);
-  const screen = frame.cover ? "Start" : active === "Terminal" && launcher ? "New tab" : active;
   useLayoutEffect(() => {
     shell.windowLayout.setFrameMode("narrow", "phone");
     if (hostSlot.querySelector("dialog[open]")) shell.windowLayout.setNavSheet(true);

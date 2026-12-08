@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { flushSync } from "react-dom";
 import type { GitClient, GitRefreshTriggerSpec } from "@/ipc/git.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
@@ -322,21 +329,26 @@ export function PhoneTerminalHeader({
 }
 
 /** A composer belongs to the pane and live session that opened it. */
-export function usePhoneComposer(shell: Workbench) {
+export function usePhoneComposer(shell: Workbench, visible: boolean) {
   const { active, terminal, lockReason } = usePhoneTerminalPlace(shell);
   const session = useSyncExternalStore(
     terminal?.subscribe ?? noSubscribe,
     () => terminal?.sessionId,
   );
-  const secret = useSyncExternalStore(
-    (listener) => {
-      const subscription = terminal?.terminal.onWriteParsed(listener);
+  const input =
+    visible && !lockReason && (active?.kind === "terminal" || active?.kind === "agent")
+      ? terminal
+      : undefined;
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const subscription = input?.terminal.onWriteParsed(listener);
       return () => subscription?.dispose();
     },
-    () => terminal?.atSecretPrompt ?? false,
+    [input],
   );
+  const secret = useSyncExternalStore(subscribe, () => input?.atSecretPrompt ?? false);
   const recipient =
-    session === undefined || lockReason || secret
+    session === undefined || !input || secret
       ? undefined
       : JSON.stringify([active?.focused, session]);
   const [open, setOpen] = useState<string>();

@@ -321,21 +321,18 @@ export class TerminalController {
   benchmarkOutput:
     | { received: (data: Uint8Array) => void; parsed: (chunk: Uint8Array) => void }
     | undefined;
-  #singlePaneInput = false;
-  #phoneAccepted: (() => void) | undefined;
+  #phoneInput: { paste: boolean; accepted: (() => void) | undefined } | undefined;
   #answeredQuestion: { session: number; agent: string; revision: string } | undefined;
 
   /** Phone controls name a single recipient, including when broadcast is active. */
   inputToPane(data: string, paste = false, accepted?: () => void): void {
     if (this.#status.kind !== "running" || this.inputLocked) return;
-    this.#singlePaneInput = true;
-    this.#phoneAccepted = accepted;
+    this.#phoneInput = { paste, accepted };
     try {
       if (paste) this.terminal.paste(data);
       else this.terminal.input(data, true);
     } finally {
-      this.#singlePaneInput = false;
-      this.#phoneAccepted = undefined;
+      this.#phoneInput = undefined;
     }
   }
   hasAnsweredQuestion(key: AgentKeyView, revision: string): boolean {
@@ -1044,7 +1041,7 @@ export class TerminalController {
       // pane's screen; they mean nothing in another. Pastes that require
       // confirmation — and any input typed behind them while pending — hold
       // broadcast delivery until confirmed or dropped so peers stay in order.
-      const broadcast = !this.#fromPointer && !this.#singlePaneInput;
+      const broadcast = !this.#fromPointer && !this.#phoneInput;
       const holdBroadcast =
         broadcast &&
         data !== "\u0003" &&
@@ -1061,7 +1058,8 @@ export class TerminalController {
         this.#typeInput(data, {
           checkPaste: true,
           broadcast: holdBroadcast,
-          accepted: this.#phoneAccepted,
+          explicitPaste: this.#phoneInput?.paste === true,
+          accepted: this.#phoneInput?.accepted,
         });
     });
     this.terminal.onBinary((data) => {

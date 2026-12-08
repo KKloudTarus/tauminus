@@ -205,6 +205,15 @@
   background: var(--tm-phone-surface);
   border-inline-start: 1px solid var(--tm-phone-hairline);
 }
+.tm-phone-keys.smart {
+  flex-wrap: wrap;
+}
+.tm-phone-question {
+  flex: 0 0 100%;
+  max-height: 3lh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 .tm-phone-keys.smart button {
   padding-inline: 10px;
 }
