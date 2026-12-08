@@ -185,14 +185,11 @@ function ReconnectHost({
 
 const sections = ["Hosts", "SFTP", "Keys & vaults", "Tunnels", "Terminal tools"] as const;
 type Section = (typeof sections)[number];
-const commands = {
-  "Terminal tools": ["triggers.open", "captures.open"],
-} as const;
-
 export function HostToolsDialog({
   shell,
   initialHost,
   initialSection = "Hosts",
+  initialQueueOpen = false,
   initialEdit = false,
   initialGroup,
   initialTerminalTab,
@@ -204,6 +201,7 @@ export function HostToolsDialog({
   shell: AppShell;
   initialHost: string | null;
   initialSection?: Section | undefined;
+  initialQueueOpen?: boolean | undefined;
   initialEdit?: boolean;
   initialTerminalTab?: "History" | "Session logs" | undefined;
   initialVaultTab?: "Identities" | "Known hosts" | undefined;
@@ -757,6 +755,7 @@ export function HostToolsDialog({
                 <SftpPage
                   key={target}
                   client={shell.files}
+                  initialQueueOpen={initialQueueOpen}
                   shell={shell}
                   target={target}
                   hosts={view.hosts}
@@ -889,31 +888,6 @@ export function HostToolsDialog({
                     ))}
                 </>
               )}
-              {(section !== "Terminal tools" || terminalTab === "Session logs") &&
-                section !== "Hosts" &&
-                section !== "Tunnels" &&
-                section !== "Keys & vaults" &&
-                section !== "SFTP" &&
-                commands[section].map((id) => {
-                  const command = shell.commands.get(id);
-                  if (!command) return null;
-                  const reason = shell.commands.unavailableReason(id);
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      className="btn"
-                      title={reason}
-                      disabled={reason !== undefined}
-                      onClick={() => {
-                        onClose();
-                        shell.commands.run(id);
-                      }}
-                    >
-                      {command.label}
-                    </button>
-                  );
-                })}
               <output aria-live="polite">{message || (status === "failed" ? error : "")}</output>
             </section>
           )}

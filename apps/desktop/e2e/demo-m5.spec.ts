@@ -73,6 +73,25 @@ test("M5 keeps the agent across detach, answers its question and opens its compl
   await report({ activity: "needsInput", inputKind: "permission", source: "hook" });
   const waiting = region.getByRole("button", { name: /Codex.*Needs input/u });
   await expect(waiting).toHaveCount(1);
+  await expect(region.getByRole("heading", { name: /^Agents 1 needs? input$/u })).toBeVisible();
+  await expect(
+    page
+      .getByRole("contentinfo", { name: "Status bar" })
+      .getByRole("button", { name: /^1 needs? input$/u }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Collapse sidebar", exact: true }).click();
+  await expect(page.getByRole("button", { name: /^Agents, 1 needs? input$/u })).toBeVisible();
+  await page
+    .getByRole("banner")
+    .getByRole("button", { name: "Search commands", exact: true })
+    .click();
+  await page.getByRole("combobox").fill("Needs input");
+  await expect(page.getByRole("option", { name: /Needs input 1 needs? input/iu })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("banner")
+    .getByRole("button", { name: "Expand sidebar", exact: true })
+    .click();
   await expect(ui.tabs).toHaveCount(1);
   await expect(ui.tabs).toHaveAttribute("data-lifecycle", "persistent");
   await expect(ui.tabs).toContainText("Needs input");

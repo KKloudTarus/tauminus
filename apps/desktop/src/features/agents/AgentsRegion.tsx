@@ -41,6 +41,7 @@ import { HOME_PROJECT, type Placement } from "@/features/workspace/workspace.ts"
 
 import {
   cliName,
+  inputCountLabel,
   inputKindText,
   type ListedAgent,
   statusLabel,
@@ -201,7 +202,7 @@ function linkWord(link: LinkView | undefined): string {
  * never changes and the row is not highlighted; on success the sheet
  * dismisses.
  */
-export function useOpenRow(shell: AppShell, dismiss: () => void) {
+export function useOpenRow(shell: AppShell, dismiss: () => void, dismissForApproval = dismiss) {
   const [opening, setOpening] = useState<string | null>(null);
   const busy = useRef(false);
   const mounted = useRef(true);
@@ -216,6 +217,14 @@ export function useOpenRow(shell: AppShell, dismiss: () => void) {
   const open = async (target: OpenRow) => {
     if (busy.current) return;
     const { row } = target;
+    const call = shell.heldCalls
+      .getSnapshot()
+      .find((item) => item.hostId === row.key.hostId && item.agent === row.agent);
+    if (call) {
+      dismissForApproval();
+      shell.heldCalls.open(call);
+      return;
+    }
     const hostId = row.key.hostId;
     const key = { instance: row.key.instance, runtimeId: row.key.runtimeId };
     // a. A live tab for the key, even when the row is stale: the agent's own
@@ -599,12 +608,13 @@ export function AgentsList({ store, shell, open, opening, menuId }: AgentsListPr
  */
 export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: AppShell }) {
   const chrome = useSyncExternalStore(store.subscribeChrome, store.getChrome);
+  const waiting = useSyncExternalStore(store.subscribe, () => store.getSnapshot().needsInput);
   // The sheet's dismiss, so a successful open puts an open sheet away.
   const { dismiss } = useFrame();
   const { open, opening, dialog } = useOpenRow(shell, dismiss);
 
   const heading = (
-    <h2 className="flex-1 text-[13px] font-semibold tracking-[-0.005em]">
+    <h2 className="flex flex-1 items-center justify-between gap-2 text-[13px] font-semibold tracking-[-0.005em]">
       <button
         type="button"
         aria-expanded={!chrome.collapsed}
@@ -618,6 +628,9 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: AppS
         )}
         Agents
       </button>
+      {waiting > 0 && (
+        <span className="text-xs font-normal text-muted">{inputCountLabel(waiting)}</span>
+      )}
     </h2>
   );
 

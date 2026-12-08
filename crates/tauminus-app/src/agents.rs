@@ -285,10 +285,16 @@ pub enum Applied {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRow {
     pub key: SessionKey,
+    /// The launch token the guard broker registered, if this session has one.
+    pub agent: Option<LaunchToken>,
+    /// An active broker request supplies the displayed permission status.
+    pub guard_held: bool,
     /// `None` for a session found without a launch of Tauminus.
     pub cli: Option<AgentCli>,
     pub project: Option<ProjectId>,
     pub state: AgentState,
+    /// The current request's text and first observation, held only in memory.
+    pub question: Option<(HostTime, String)>,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
     /// The result is Completed or Failed and this device has not shown it.
@@ -560,6 +566,9 @@ struct Record {
     state: AgentState,
     attached: Option<SessionId>,
     seen_serial: u64,
+    // Bind display text to the exact observed prompt; gaps, detach and status
+    // transitions invalidate it even when another question has the same kind.
+    question: Option<(u64, HostTime, String)>,
     report_after_cancel: bool,
     cancel_report: u32,
     /// The creation second the host's runtime reported for the session, `0`
@@ -703,6 +712,7 @@ struct Book {
     /// Within one server and second, session numbers bound the local time of a new row.
     tmux_starts: HashMap<(HostRef, tauminus_domain::RuntimeInstance, u64), BTreeMap<u64, u32>>,
     by_agent: HashMap<LaunchToken, SessionKey>,
+    guard_permissions: HashMap<(HostRef, LaunchToken), HostTime>,
     by_stream: HashMap<SessionId, SessionKey>,
     prompt_tickets: HashMap<SessionId, PromptTicket>,
     next_ticket: u64,
@@ -860,11 +870,26 @@ impl Book {
     }
 
     fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
+        let permission = record.agent.as_ref().and_then(|token| {
+            self.guard_permissions
+                .get(&(key.host.clone(), token.clone()))
+        });
         AgentRow {
             key: key.clone(),
+            agent: record.agent.clone(),
             cli: record.cli,
             project: record.project.clone(),
-            state: record.state,
+            guard_held: permission.is_some(),
+            state: permission.map_or(record.state, |since| record.state.awaiting_guard(*since)),
+            question: record
+                .question
+                .as_ref()
+                .and_then(|(revision, asked, text)| {
+                    (permission.is_none()
+                        && record.state.prompt_revision() == *revision
+                        && !record.state.is_stale())
+                    .then(|| (*asked, text.clone()))
+                }),
             attached: record.attached,
             unseen: record.state.is_unseen(record.seen_serial),
             cancel_report: record.cancel_report,
@@ -938,6 +963,35 @@ impl AgentSessions {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Updates permissions from the broker's authoritative pending set. Multiple
+    /// calls from one agent are a single status until its last call is gone.
+    pub fn set_guard_permissions(&self, waiting: HashSet<(HostRef, LaunchToken)>) {
+        let mut book = self.book();
+        let now = (self.clock)();
+        let old = std::mem::take(&mut book.guard_permissions);
+        let changed: Vec<_> = old
+            .keys()
+            .filter(|id| !waiting.contains(*id))
+            .chain(waiting.iter().filter(|id| !old.contains_key(*id)))
+            .filter_map(|(host, token)| {
+                book.by_agent
+                    .get(token)
+                    .filter(|key| &key.host == host)
+                    .cloned()
+            })
+            .collect();
+        book.guard_permissions = waiting
+            .into_iter()
+            .map(|id| {
+                let since = old.get(&id).copied().unwrap_or(now);
+                (id, since)
+            })
+            .collect();
+        for key in changed {
+            self.publish(&book, &key);
+        }
+    }
+
     /// Sends the row of `key` to subscribers, if it has a record. Called
     /// with the book locked, so changes go out in the order they happened.
     fn publish(&self, book: &Book, key: &SessionKey) {
@@ -998,6 +1052,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
@@ -1035,6 +1090,7 @@ impl AgentSessions {
                             state: AgentState::launched(HostTime::default()),
                             attached: None,
                             seen_serial: 0,
+                            question: None,
                             report_after_cancel: false,
                             cancel_report: 0,
                             witness: found.started.witness,
@@ -1109,6 +1165,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
@@ -1145,6 +1202,7 @@ impl AgentSessions {
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
@@ -1189,6 +1247,7 @@ impl AgentSessions {
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness,
@@ -2002,10 +2061,40 @@ impl AgentSessions {
             return Ok(());
         }
         if let Some(record) = book.records.get_mut(&key) {
-            let state = match signal {
-                PaneSignal::Evidence { evidence, .. } => record.state.apply(*evidence),
+            let mut state = match signal {
+                PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
+                    record.state.apply(*evidence)
+                }
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
             };
+            if record
+                .question
+                .as_ref()
+                .is_some_and(|(revision, _, _)| *revision != state.prompt_revision())
+            {
+                record.question = None;
+            }
+            if state.confirmation_revision() != record.state.confirmation_revision()
+                && state.source() == Some(Source::Osc7501)
+            {
+                let text = match signal {
+                    PaneSignal::Question { text, .. }
+                        if state.activity()
+                            == tauminus_domain::agent_status::Activity::NeedsInput =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                };
+                let previous = record.question.as_ref().map(|(_, _, text)| text);
+                if previous != text {
+                    if state.prompt_revision() == record.state.prompt_revision() {
+                        state = state.question_changed();
+                    }
+                    record.question = text
+                        .map(|text| (state.prompt_revision(), state.confirmed_at(), text.clone()));
+                }
+            }
             record.accept_evidence(state);
         }
         self.publish(&book, &key);
@@ -2123,6 +2212,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,

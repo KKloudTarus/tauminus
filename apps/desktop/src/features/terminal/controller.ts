@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { type Activity, ACTIVITY_RANK } from "./activity.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import { MAX_PATH_BYTES } from "@/ipc/projects.ts";
 import { FitAddon } from "@xterm/addon-fit";
@@ -57,7 +58,7 @@ import {
 import type { AutomaticAdmission } from "./auto-input.ts";
 import { CommandRecorder, type RecordedCommand } from "./recorder.ts";
 import type { ZmodemHub, ZmodemState } from "./zmodem.ts";
-import { ShellMarks } from "./shell-marks.ts";
+import { ShellMarks, SnippetPromptMarks } from "./shell-marks.ts";
 import {
   historySuffix,
   suggestionWord,
@@ -171,24 +172,6 @@ const MARK_WAIT_MS = 2000;
  */
 const CHECK_RETRY_MS = 1500;
 const CHECK_MAX_MS = 12_000;
-/**
- * What happened in a pane while no one looked at it, most urgent last:
- * output arrived, the shell asked for input (a new prompt or a bell), or
- * a command or the session failed.
- */
-export type Activity = "idle" | "unread" | "waiting" | "error";
-
-const ACTIVITY_RANK: Record<Activity, number> = { idle: 0, unread: 1, waiting: 2, error: 3 };
-
-/** The most urgent of `activities`. */
-export function mostUrgent(activities: Iterable<Activity>): Activity {
-  let most: Activity = "idle";
-  for (const activity of activities) {
-    if (ACTIVITY_RANK[activity] > ACTIVITY_RANK[most]) most = activity;
-  }
-  return most;
-}
-
 export type TerminalStatus =
   | { kind: "starting" }
   | { kind: "running" }
@@ -466,6 +449,7 @@ export class TerminalController {
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
   readonly #marks: ShellMarks;
+  readonly #snippetMarks: SnippetPromptMarks;
   readonly #suggestions: HistorySuggestionSource | undefined;
   #stopSuggestions: (() => void) | undefined;
   #suggestRevision = 0;
@@ -803,8 +787,8 @@ export class TerminalController {
           },
           screen: () => this.terminal.buffer.active,
           mark: () => this.terminal.registerMarker(0),
-          promptMarker: () => this.#marks.promptMarker,
-          emptyPrompt: () => this.#typedLine() === "",
+          promptMarker: () => this.#snippetMarks.promptMarker,
+          emptyPrompt: () => this.#typedLine(this.#snippetMarks) === "",
           ask: (request) => this.#askGuard(request),
           parsed: () => this.#parses,
           nextParse: (ms) =>
@@ -844,10 +828,10 @@ export class TerminalController {
       : undefined;
     // Shell integration (OSC 133): where prompts, commands, and output start,
     // and how each command ended. Other handlers still see the sequence.
-    this.#marks = new ShellMarks(
-      () => this.terminal.registerMarker(0),
-      () => this.terminal.buffer.active.cursorX,
-    );
+    const mark = () => this.terminal.registerMarker(0);
+    const cursorX = () => this.terminal.buffer.active.cursorX;
+    this.#marks = new ShellMarks(mark, cursorX);
+    this.#snippetMarks = new SnippetPromptMarks(mark, cursorX);
     // The completion list's keys, until the app adds its own shortcuts.
     this.setKeyHandler(() => false);
     // Its place is a cell, which a resize moves.
@@ -873,10 +857,16 @@ export class TerminalController {
       }
       return false;
     });
+    this.terminal.parser.registerOscHandler(633, (data) => {
+      if (this.#config.shellIntegration && this.#guard && this.#parsingCurrentOutput())
+        this.#snippetMarks.handle633(data);
+      return false;
+    });
     this.terminal.parser.registerOscHandler(133, (data) => {
       // Shell integration off for this session: its marks mean nothing here.
       if (!this.#config.shellIntegration) return false;
       this.#marks.handle(data);
+      if (this.#guard && this.#parsingCurrentOutput()) this.#snippetMarks.handle(data);
       this.#recorder?.shellMark(data);
       // A new prompt waits for input; a command that ended with a
       // non-zero status failed.
@@ -958,6 +948,11 @@ export class TerminalController {
     if (!watched) this.#clearGhost();
     if (watched) this.#activity = "idle";
     this.#notify();
+  }
+
+  /** A status report from the agent can arrive independently of terminal output. */
+  markAgentActivity(activity: "waiting" | "error"): void {
+    this.#mark(activity);
   }
 
   /** Raises the activity while off screen; O(1) per call, notifies on change only. */
@@ -1781,8 +1776,24 @@ export class TerminalController {
    * Keys on their way to the shell, past the guard: a line sent leaves the
    * prompt until the shell marks another, for a shell that sends no C mark.
    */
-  #sent(data: string): void {
-    if (/[\r\n]/u.test(data)) this.#marks.submitted();
+  #sent(
+    data: string,
+    promptRevision = this.#snippetMarks.revision,
+    original633Prompt = this.#snippetMarks.original633Prompt,
+  ): void {
+    if (/[\r\n]/u.test(data)) {
+      this.#marks.submitted();
+      if (!original633Prompt) this.#snippetMarks.unmarkedSubmission();
+      // A fast shell may already have started or completed this command
+      // before the native write acknowledgement reached the pane.
+      if (promptRevision === this.#snippetMarks.revision) this.#snippetMarks.localInput();
+    } else if (data === "\u0003") {
+      this.#snippetMarks.reset();
+    } else if (data !== "") {
+      // A local edit can reach the shell before it echoes. This prompt can
+      // no longer prove the editable line is empty.
+      this.#snippetMarks.localInput();
+    }
   }
 
   /**
@@ -1844,12 +1855,13 @@ export class TerminalController {
    * to the cursor, when the cursor ends it; `undefined` when completing
    * would guess.
    */
-  #typedLine(): string | undefined {
+  #typedLine(marks = this.#marks): string | undefined {
     const screen = this.terminal.buffer.active;
-    const input = this.#marks.input;
+    const input = marks.input;
     if (screen.type === "alternate" || !input || this.atSecretPrompt) return undefined;
     const row = screen.baseY + screen.cursorY;
     if (input.line > row || row - input.line > 16) return undefined;
+    if (row === input.line && screen.cursorX < input.x) return undefined;
     let text = "";
     for (let y = input.line; y <= row; y += 1) {
       const line = screen.getLine(y);
@@ -1890,6 +1902,10 @@ export class TerminalController {
 
   get snippetLineUnknown(): boolean {
     return this.#guard?.uncheckedLine ?? false;
+  }
+
+  get snippetPrompt(): object | undefined {
+    return this.#snippetMarks.promptMarker;
   }
 
   #noteTyping(data: string): void {
@@ -1975,12 +1991,14 @@ export class TerminalController {
                 this.#inputLocked()
               )
                 return false;
+              const promptRevision = this.#snippetMarks.revision;
+              const original633Prompt = this.#snippetMarks.original633Prompt;
               const sent = await admission.write(session, data);
               if (sent && this.#session === session && !this.#disposed) {
                 // Keys typed while the write waited describe the newer line.
                 if (this.#typingRevision === typingRevision) this.#noteTyping(data);
                 this.#checkFill();
-                this.#sent(data);
+                this.#sent(data, promptRevision, original633Prompt);
                 this.#recorder?.input(data);
               }
               return sent;
@@ -2212,9 +2230,14 @@ export class TerminalController {
     }
   }
 
-  #handleOsc52(raw: string): void {
+  /** Queued terminal output can still parse after a replacement session opens. */
+  #parsingCurrentOutput(): boolean {
     const parsing = this.#outputEpochs[0];
-    if (this.#disposed || (parsing && parsing.epoch !== this.#openEpoch)) return;
+    return !this.#disposed && (!parsing || parsing.epoch === this.#openEpoch);
+  }
+
+  #handleOsc52(raw: string): void {
+    if (!this.#parsingCurrentOutput()) return;
     const parsed = parseOsc52(raw);
     if (!parsed || parsed.payload.length > MAX_OSC52_PAYLOAD) return;
     const sessionId = this.#session?.id;
@@ -2890,6 +2913,7 @@ export class TerminalController {
     this.#stopConfig();
     this.#stopLink?.();
     this.#marks.dispose();
+    this.#snippetMarks.dispose();
     this.#stopZmodem?.();
     this.detach();
     clearTimeout(this.#ackRetry);
@@ -2986,6 +3010,7 @@ export class TerminalController {
     // The backend counts output per session, from its first byte, which
     // may be parsed before `open` returns.
     this.#parsedBytes = 0;
+    this.#snippetMarks.reset();
     this.agentReady = false;
     this.agentResponded = false;
     this.#awaitingAgentResponse = false;

@@ -287,6 +287,48 @@ async fn idle_agent(world: &World, on: &HostRef, id: u64) -> SessionKey {
 }
 
 #[tokio::test]
+async fn registered_guard_permissions_overlay_reports_until_the_last_call_is_gone() {
+    let world = world();
+    let web = host("web");
+    let other = host("other");
+    world.agents.set_tracking(&web, HOOKS);
+    let first = world.agents.start(request(&web)).await.unwrap();
+    let second = world.agents.start(request(&web)).await.unwrap();
+    world
+        .agents
+        .set_guard_permissions([(other, token(1))].into_iter().collect());
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::Starting
+    );
+    world.agents.cancel(&first).await.unwrap();
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    let waiting = row(&world.agents, &first);
+    assert!(waiting.guard_held);
+    assert_eq!(waiting.cancel_report, 0);
+    assert_eq!(waiting.state.activity(), Activity::NeedsInput);
+    assert_eq!(waiting.state.input_kind(), Some(InputKind::Permission));
+    assert_eq!(
+        row(&world.agents, &second).state.activity(),
+        Activity::Starting
+    );
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(row(&world.agents, &first).cancel_report, 1);
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::NeedsInput
+    );
+    world.agents.set_guard_permissions(HashSet::new());
+    assert!(!row(&world.agents, &first).guard_held);
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::Working
+    );
+}
+
+#[tokio::test]
 async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merge() {
     let world = world();
     let web = host("web");
@@ -295,6 +337,9 @@ async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merg
     let second = world.agents.start(request(&web)).await.unwrap();
     assert_ne!(first, second);
     assert_eq!(world.agents.rows().len(), 2);
+
+    assert_eq!(row(&world.agents, &first).agent, Some(token(1)));
+    assert_eq!(row(&world.agents, &second).agent, Some(token(2)));
 
     // Evidence of one launch changes its own record only.
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
@@ -4772,4 +4817,70 @@ async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports
             assert_eq!(result, Ok(()));
         }
     }
+}
+
+#[tokio::test]
+async fn current_question_text_and_time_follow_the_accepted_request() {
+    use tauminus_domain::osc_status::StatusState;
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    attach(&world.agents, &key, 1);
+    let stream = SessionId::new(1);
+    let ask = |seq, text: &str| {
+        world
+            .agents
+            .pane(
+                stream,
+                &PaneSignal::Question {
+                    evidence: Evidence::Osc7501(
+                        Stamp {
+                            seq,
+                            at: HostTime(100 + seq),
+                        },
+                        StatusState::Blocked(None),
+                    ),
+                    text: text.into(),
+                },
+            )
+            .unwrap();
+    };
+    ask(1, "First?");
+    let first = row(&world.agents, &key).state.prompt_revision();
+    ask(2, "First?");
+    assert_eq!(row(&world.agents, &key).state.prompt_revision(), first);
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(101), "First?".into()))
+    );
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    let held = row(&world.agents, &key);
+    assert!(held.guard_held);
+    assert_eq!(held.question, None);
+    world.agents.set_guard_permissions(HashSet::new());
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(101), "First?".into()))
+    );
+    ask(3, "Second?");
+    assert_ne!(row(&world.agents, &key).state.prompt_revision(), first);
+    ask(1, "Old?");
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(103), "Second?".into()))
+    );
+    world.agents.pane(stream, &PaneSignal::Gap).unwrap();
+    assert_eq!(row(&world.agents, &key).question, None);
+    world.agents.link_lost(&web);
+    world.agents.link_regained(&web);
+    ask(4, "Second?");
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(104), "Second?".into()))
+    );
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    ask(5, "Outranked?");
+    assert_eq!(row(&world.agents, &key).question, None);
 }

@@ -941,6 +941,37 @@ pub(crate) async fn host_edit_forward(
     Ok(listed(book))
 }
 
+/// Updates a saved host's highlight assignments if the displayed list is still current.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_set_highlight_sets(
+    hosts: State<'_, Hosts>,
+    gate: State<'_, crate::sync::Gate>,
+    id: String,
+    expected: Vec<String>,
+    sets: Vec<String>,
+) -> Result<HostsView, CommandError> {
+    let id = HostId::parse(&id).map_err(invalid)?;
+    let parse = |ids: Vec<String>| {
+        if ids.len() > tauminus_domain::MAX_LEVEL_SETS {
+            return Err(invalid(HostsError::Triggers));
+        }
+        ids.iter()
+            .map(|id| TriggerSetId::parse(id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)
+    };
+    let expected = parse(expected)?;
+    let sets = parse(sets)?;
+    let library = gate.library_before().await;
+    let book = hosts.book()?;
+    let (before, after) = book
+        .edit_both(|inventory| inventory.set_highlight_sets(&id, &expected, sets))
+        .await?;
+    gate.hosts_edited(library, &before, &after).await;
+    Ok(listed(book))
+}
+
 /// Changes a single startup choice on the current saved host.
 #[tauri::command]
 #[specta::specta]
@@ -1299,12 +1330,22 @@ pub(crate) async fn host_delete(
 ) -> Result<HostsView, CommandError> {
     let id = HostId::parse(&id).map_err(invalid)?;
     let book = hosts.book()?;
+    let mut audit_cleanup = None;
     let (removed, saved) = book
         .remove_host(&id, || {
             forwards.stop_host(&id);
             files.cancel_host(&id);
+            if let Some(guard) = &guard.0 {
+                guard.broker.stop(&id, None);
+                audit_cleanup = Some(guard.broker.forget_recording_host(&id));
+            }
         })
         .await;
+    if let Some(done) = audit_cleanup
+        && done.await.is_err()
+    {
+        tracing::warn!("could not clear the guard event replay marks of a deleted host");
+    }
     if removed {
         // The host's install rows and slot go with it (ADR 0042).
         if let Some(installs) = &installs.0 {
