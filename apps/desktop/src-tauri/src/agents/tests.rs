@@ -241,6 +241,73 @@ mod sessions {
     }
 
     #[test]
+    fn session_info_serialises_the_visible_change_and_its_confirming_report() {
+        use tauminus_app::ports::{PaneSignal, RuleRef};
+        use tauminus_domain::agent_status::ScreenReport;
+        use tauminus_domain::osc_status::StatusState;
+
+        let agents = agents();
+        let session = SessionKey::try_from(key(None, "$1")).unwrap();
+        agents
+            .discovered(session.clone(), None, Some(AgentCli::Codex), None)
+            .unwrap();
+        let stream = SessionId::new(42);
+        agents
+            .attach(agents.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let observe = |evidence, rule| {
+            agents
+                .pane(stream, &PaneSignal::Evidence { evidence, rule })
+                .unwrap();
+            let rows = agents.rows();
+            serde_json::to_value(AgentRowView::from(&rows[0])).unwrap()
+        };
+        let stamp = |seq, at| Stamp {
+            seq,
+            at: HostTime(at),
+        };
+
+        let working = observe(Evidence::Osc7501(stamp(1, 50), StatusState::Working), None);
+        assert_eq!(working["activity"], "working");
+        assert_eq!(working["changedMs"], 50.0);
+
+        let prompt = observe(
+            Evidence::Screen(
+                stamp(1, 100),
+                ScreenReport::NeedsInput(Some(InputKind::Permission)),
+            ),
+            Some(RuleRef {
+                agent: "demo".into(),
+                version: 7,
+                rule: "permission".into(),
+                evidence: "Allow edit?".into(),
+                overridden: false,
+            }),
+        );
+        assert_eq!(prompt["activity"], "needsInput");
+        assert_eq!(prompt["inputKind"], "permission");
+        assert_eq!(prompt["changedMs"], 100.0);
+        assert_eq!(
+            prompt["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "screen", "observedMs": 100.0,
+                "text": "Allow edit?", "rule": "permission", "version": 7
+            })
+        );
+
+        let cleared = observe(Evidence::Screen(stamp(2, 300), ScreenReport::Idle), None);
+        assert_eq!(cleared["activity"], "working");
+        assert_eq!(cleared["changedMs"], 300.0);
+        assert_eq!(
+            cleared["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "osc7501", "observedMs": 50.0,
+                "text": "Working", "rule": null, "version": null
+            })
+        );
+    }
+
+    #[test]
     fn each_failure_has_its_own_code() {
         let cases = [
             (AgentError::Cap, ErrorCode::LimitReached),
