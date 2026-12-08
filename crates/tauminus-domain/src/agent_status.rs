@@ -552,6 +552,20 @@ impl AgentState {
             && !matches!(self.view.activity, Activity::NeedsInput)
     }
 
+    /// A pending broker request is direct permission evidence. This copy is
+    /// published while it waits; the original continues receiving CLI reports.
+    #[must_use]
+    pub const fn awaiting_guard(mut self, since: HostTime) -> Self {
+        self.view.activity = Activity::NeedsInput;
+        self.view.kind = Some(InputKind::Permission);
+        self.view.suggested = false;
+        self.source = Some(Source::Hook);
+        self.stale = None;
+        self.changed_at = since;
+        self.confirmed_at = since;
+        self
+    }
+
     pub const fn activity(&self) -> Activity {
         if self.screen_danger_overrides() {
             Activity::NeedsInput
@@ -604,6 +618,14 @@ impl AgentState {
     /// Distinguishes prompts across gaps and transitions with the same host timestamp.
     pub const fn prompt_revision(&self) -> u64 {
         self.prompt_revision
+    }
+
+    /// A newer request has different display text although its source and kind
+    /// stayed the same. A confirmation for the old question no longer applies.
+    #[must_use]
+    pub const fn question_changed(mut self) -> Self {
+        self.prompt_revision = self.prompt_revision.wrapping_add(1);
+        self
     }
 
     /// When a report last changed or repeated the current status.

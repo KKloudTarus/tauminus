@@ -6,6 +6,8 @@ import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
+import { SettingsHub } from "@/features/settings-dialog/hub.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { SftpPage } from "./SftpPage.tsx";
 
 function deferred<T>() {
@@ -15,6 +17,44 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+it("opens the configured local folder and requires confirmation before queuing a replacement", async () => {
+  const client = fakeFiles();
+  const prefs = fakeSettings();
+  const settings = new SettingsHub(prefs, document.documentElement, () => {});
+  settings.take(await prefs.set("files.destination", "/home/me/photos"));
+  const upload = vi.spyOn(client, "upload");
+  const view = await render(
+    <SftpPage
+      client={client}
+      shell={{ settings, unlockVaultThen: () => {} }}
+      hosts={[{ id: "db", label: "Database", protocol: "ssh" }]}
+      target="db"
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const src = view.getByRole("region", { name: "Source", exact: true });
+  const dst = view.getByRole("region", { name: "Destination", exact: true });
+  await expect.element(src.getByLabelText("Source path")).toHaveValue("/home/me/photos");
+  await dst.getByRole("button", { name: "Connect to browse" }).click();
+  await src.getByLabelText("Source path").fill("/home/me");
+  await userEvent.keyboard("{Enter}");
+  await src.getByRole("row").filter({ hasText: "notes.txt" }).click();
+  await view.getByRole("checkbox", { name: "Replace files of the same name" }).click();
+  await view.getByRole("button", { name: "Copy selected to Destination" }).click();
+  const confirm = view.getByRole("group", { name: "Confirm file replacement" });
+  await expect.element(confirm).toBeVisible();
+  expect(confirm.element().textContent).toContain("Database");
+  expect(confirm.element().textContent).toContain("/home/ops");
+  expect(upload).not.toHaveBeenCalled();
+  await confirm.getByRole("button", { name: "Cancel" }).click();
+  expect(upload).not.toHaveBeenCalled();
+  settings.take(await prefs.set("files.confirmDuplicate", false));
+  await view.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await expect.poll(() => upload.mock.calls.length).toBe(1);
+  expect(upload.mock.calls[0]?.at(-1)).toBe(true);
+});
 
 it("shows the destination's original write error at that pane", async () => {
   const client = fakeFiles();
@@ -110,6 +150,109 @@ const hosts = [
   { id: "idle", label: "Idle test host", protocol: "ssh" as const },
 ];
 const shell = { unlockVaultThen: () => {} };
+it("keeps completion and cancellation history until the mounted queue expands at zero retention", async () => {
+  const warning = "The partial app.log file could not be removed.";
+  const client = fakeFiles({ historyKeep: 0, tickMs: 25, leftoverOnCancel: warning });
+  const ack = vi.spyOn(client, "ackTransfers");
+  // Drive the backend and pane polling independently of browser interactions.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const page = await render(
+      <SftpPage
+        client={client}
+        shell={shell}
+        hosts={hosts}
+        target="db"
+        links={new Map()}
+        compact={false}
+      />,
+    );
+    const source = page.getByRole("region", { name: "Source", exact: true });
+    const dest = page.getByRole("region", { name: "Destination", exact: true });
+    const summary = page.getByRole("button", { name: /^Transfers / });
+    await dest.getByRole("button", { name: "Connect to browse" }).click();
+    await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
+    await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+    await dest.getByRole("row").filter({ hasText: "app.log" }).click();
+    await page.getByRole("button", { name: "Copy selected to Source" }).click();
+    await vi.advanceTimersByTimeAsync(25);
+    const download = (await client.transfers()).find((row) => row.name === "app.log")!;
+    expect(download.done).toBeGreaterThan(0);
+    await client.cancel(download.id);
+    expect((await client.transfers()).find((row) => row.id === download.id)?.cleaning).toBe(true);
+    await expect
+      .poll(async () => (await client.transfers()).find((row) => row.id === download.id)?.leftover)
+      .toBe(warning);
+    await vi.advanceTimersByTimeAsync(2500);
+    await expect.element(summary).toHaveAttribute("aria-expanded", "false");
+    expect(ack).not.toHaveBeenCalled();
+    await expect.element(dest.getByRole("row").filter({ hasText: "notes.txt" })).toBeVisible();
+    const retained = await client.transfers();
+    expect(retained.map((row) => [row.name, row.status.kind])).toEqual([
+      ["notes.txt", "completed"],
+      ["app.log", "cancelled"],
+    ]);
+    await dest.getByRole("combobox").selectOptions("idle");
+    await summary.click();
+    const list = page.getByRole("list", { name: "Transfers" });
+    await expect.element(list.getByText(warning, { exact: false })).toBeVisible();
+    expect(ack.mock.calls).toEqual([[retained.map(({ id, revision }) => ({ id, revision }))]]);
+    expect(await client.transfers()).toEqual([]);
+    await list.getByRole("button", { name: "Reveal notes.txt in destination" }).click();
+    await expect.element(dest.getByRole("combobox")).toHaveValue("db");
+    await dest.getByRole("button", { name: "Connect to browse" }).click();
+    await expect
+      .element(dest.getByRole("row").filter({ hasText: "notes.txt" }))
+      .toHaveAttribute("aria-selected", "true");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("reveals a staged folder child only at its published destination", async () => {
+  const client = fakeFiles({ tickMs: 20 });
+  const sealStarted = deferred<void>();
+  const publish = deferred<void>();
+  const localChange = client.localChange.bind(client);
+  vi.spyOn(client, "localChange").mockImplementation(async (change) => {
+    if (change.kind === "sealDirectory") {
+      sealStarted.resolve();
+      await publish.promise;
+    }
+    return localChange(change);
+  });
+  const props = {
+    client,
+    shell,
+    hosts,
+    target: "db",
+    links: new Map(),
+    compact: false,
+    initialQueueOpen: true,
+  };
+  const page = await render(<SftpPage {...props} />);
+  const source = page.getByRole("region", { name: "Source", exact: true });
+  const dest = page.getByRole("region", { name: "Destination", exact: true });
+  await dest.getByRole("button", { name: "Connect to browse" }).click();
+  await source.getByRole("row").filter({ hasText: "photos" }).click();
+  await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await sealStarted.promise;
+  const row = page.getByRole("listitem").filter({ hasText: "cat.jpg" });
+  try {
+    await expect.element(row.getByText("Completed", { exact: true })).toBeVisible();
+    await expect
+      .element(row.getByRole("button", { name: "Reveal cat.jpg in destination" }))
+      .not.toBeInTheDocument();
+  } finally {
+    publish.resolve();
+  }
+  await row.getByRole("button", { name: "Reveal cat.jpg in destination" }).click();
+  await expect.element(dest.getByLabelText("Destination path")).toHaveValue("/home/ops/photos");
+  await expect
+    .element(dest.getByRole("row").filter({ hasText: "cat.jpg" }))
+    .toHaveAttribute("aria-selected", "true");
+});
+
 async function startFolderCopy(client = fakeFiles({ tickMs: 15 })) {
   await client.localChange({
     kind: "rename",
@@ -215,6 +358,7 @@ it.each(["cancel", "restart"] as const)(
     const dest = reopened.getByRole("region", { name: "Destination", exact: true });
     await dest.getByRole("button", { name: "Connect to browse" }).click();
     continueQueueing.resolve();
+    await reopened.getByRole("button", { name: /^Transfers / }).click();
     const restart = reopened.getByRole("button", { name: "Restart group in a new folder" });
     await expect.element(restart).toBeVisible();
     const cancel = reopened.getByRole("button", { name: "Cancel group" });
@@ -335,6 +479,7 @@ it("keeps a partial-copy error through refreshes and shows newly created empty f
   await expect.element(dest.getByRole("alert")).toHaveTextContent("Directory creation refused");
   await dest.getByRole("button", { name: "Refresh" }).click();
   await expect.element(dest.getByRole("alert")).toHaveTextContent("Directory creation refused");
+  await page.getByRole("button", { name: /^Transfers / }).click();
   await expect
     .element(page.getByRole("list", { name: "Transfers" }).getByText("notes.txt"))
     .toBeVisible();
@@ -361,6 +506,7 @@ it("keeps the queue and a destination failure visible after selecting a disconne
   await page.getByRole("button", { name: "Copy selected to Destination" }).click();
   await source.getByRole("combobox").selectOptions("idle");
   await expect.element(source.getByText("No listing is cached for this host.")).toBeVisible();
+  await page.getByRole("button", { name: /^Transfers / }).click();
   await expect.element(page.getByRole("button", { name: "Retry notes.txt" })).toBeVisible();
   await expect.element(dest.getByRole("alert")).toBeVisible();
 });
@@ -392,7 +538,10 @@ it("shows a skipped drop path and a later host write failure on the same destina
     y: y + 2,
     error: "Skipped a path that cannot be represented",
   });
+  await page.getByRole("button", { name: /^Transfers / }).click();
   await expect.element(page.getByRole("button", { name: "Retry notes.txt" })).toBeVisible();
+  const failedRow = page.getByRole("list", { name: "Transfers" }).getByRole("listitem");
+  expect(failedRow.element().textContent).toContain("Failed: the connection closed");
   expect(inspect).toHaveBeenCalledWith("/home/me/notes.txt");
   expect(parentListing).not.toHaveBeenCalled();
   await expect
@@ -520,6 +669,7 @@ it("restarts the original selection in a fresh folder after reopening Host tools
   const source = first.getByRole("region", { name: "Source", exact: true });
   await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
   await first.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await first.getByRole("button", { name: /^Transfers / }).click();
   await expect
     .element(first.getByRole("button", { name: "Restart group in a new folder" }))
     .toBeVisible();
@@ -529,6 +679,7 @@ it("restarts the original selection in a fresh folder after reopening Host tools
     .getByRole("region", { name: "Destination", exact: true })
     .getByRole("button", { name: "Connect to browse" })
     .click();
+  await reopened.getByRole("button", { name: /^Transfers / }).click();
   await reopened.getByRole("button", { name: "Restart group in a new folder" }).click();
   const form = reopened.getByRole("form", { name: "Restart transfer group" });
   const mkdir = vi.spyOn(client, "change");
@@ -590,6 +741,7 @@ it.each(["retry", "resume"] as const)(
       await requeue(id, ask);
     });
     const reopened = await render(<SftpPage {...props} />);
+    await reopened.getByRole("button", { name: /^Transfers / }).click();
     await reopened
       .getByRole("button", { name: action === "retry" ? /^Retry / : /^Resume / })
       .click();
@@ -894,3 +1046,34 @@ it.each(["cancel", "withdraw"] as const)(
       .toEqual([{ kind: "cancel" }, { kind: "responses", values: ["second-only"] }]);
   },
 );
+
+it("refreshes the destination when open details read the completion before the panes", async () => {
+  const client = fakeFiles({ historyKeep: 0, tickMs: 25 });
+  const ack = vi.spyOn(client, "ackTransfers");
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const page = await render(
+      <SftpPage
+        client={client}
+        shell={{ unlockVaultThen: () => {} }}
+        hosts={[{ id: "db", label: "db", protocol: "ssh" }]}
+        target="db"
+        links={new Map()}
+        compact={false}
+        initialQueueOpen
+      />,
+    );
+    const source = page.getByRole("region", { name: "Source", exact: true });
+    const dest = page.getByRole("region", { name: "Destination", exact: true });
+    await dest.getByRole("button", { name: "Connect to browse" }).click();
+    await vi.advanceTimersByTimeAsync(500);
+    await source.getByRole("row").filter({ hasText: "notes.txt" }).click();
+    await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(await client.transfers()).toEqual([]);
+    await expect.element(dest.getByRole("row").filter({ hasText: "notes.txt" })).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
