@@ -6,6 +6,26 @@ import { describe, expect, it } from "vitest";
 import { FRAME_MS, FrameCounter, summarize, summarizeProbes, toHex } from "./stats.ts";
 
 describe("FrameCounter", () => {
+  it.each([
+    [0, 0],
+    [0.4, 0],
+    [0.4, 1],
+  ])(
+    "counts millisecond-quantized 60 Hz callbacks at phase %s with %i missed refreshes",
+    (phase, missed) => {
+      const counter = new FrameCounter();
+      // Both the origin and each delivered callback share the browser's precision.
+      const clock = (i: number) => Math.round(phase + (i * 1000) / 60);
+      counter.tick(clock(0));
+      for (let i = 1; i <= 3600; i++) {
+        if (missed && i === 1800) continue;
+        counter.tick(clock(i));
+      }
+      counter.finish(clock(3600));
+      expect(counter.frames).toBe(3600 - missed);
+      expect(counter.emptyRefreshSlots).toBe(missed);
+    },
+  );
   it("retains empty refresh slots when 50 Hz is followed by 65 Hz", () => {
     const counter = new FrameCounter();
     counter.tick(0);

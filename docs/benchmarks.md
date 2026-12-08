@@ -18,7 +18,9 @@ The RSS budget applies to the sum of WebKit RSS. Every in-flood sample must be
 within 50,000,000 bytes of the four-pane idle median taken before starting the
 agent and download. The process identities must match throughout both windows.
 Dropped frames must stay below 5% using per-gap drops, lost frames relative to
-60 Hz, and the fraction of complete 60 Hz intervals with no callback. The
+60 Hz, and the fraction of completed 60 Hz deadlines with no matching callback.
+Each callback matches its nearest nominal refresh, so rounding a timestamp to
+the nearest millisecond preserves an uninterrupted 60 Hz cadence. The
 window ends when the last of the three panes parses its flood completion marker.
 An input already in flight contributes its observed latency. Input p99 must stay below 50 ms. At least 100 probes
 must span the timed flood, with gaps no longer than three seconds. Adjacent readings

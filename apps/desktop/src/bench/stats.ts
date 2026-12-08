@@ -20,9 +20,10 @@ export class FrameCounter {
 
   tick(at: number): void {
     this.#origin ??= at;
-    // Each interval (start + (i-1)/60, start + i/60] can show one refresh.
-    // Extra callbacks in the same slot cannot fill an earlier empty interval.
-    const slot = Math.ceil(((at - this.#origin) * 60) / 1000);
+    // Match each callback to the nearest nominal refresh. Browser timestamps
+    // can round a punctual callback to either side of its deadline.
+    // Extra callbacks at one deadline cannot fill an earlier missed deadline.
+    const slot = Math.round(((at - this.#origin) * 60) / 1000);
     if (slot > this.#lastSlot) {
       this.emptyRefreshSlots += slot - this.#lastSlot - 1;
       this.#lastSlot = slot;
