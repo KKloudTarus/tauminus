@@ -28,7 +28,7 @@ it("opens the configured local folder and requires confirmation before queuing a
   const view = await render(
     <SftpPage
       client={client}
-      shell={{ settings, unlockVaultThen: () => {} }}
+      shell={{ settings, hostActions: { unlockVaultThen: () => {} } }}
       hosts={[
         { id: "db", label: "Build", protocol: "ssh" },
         { id: "ci", label: "Build", protocol: "ssh" },
@@ -140,7 +140,7 @@ it("shows the destination's original write error at that pane", async () => {
   vi.spyOn(client, "copyFile").mockRejectedValue(new Error("Permission denied by the destination"));
   const page = await render(
     <SftpPage
-      shell={{ unlockVaultThen: () => {} }}
+      shell={{ hostActions: { unlockVaultThen: () => {} } }}
       client={client}
       target="db"
       hosts={[]}
@@ -169,7 +169,7 @@ it("keeps navigation and a newer editor when a folder change finishes", async ()
   vi.spyOn(client, "change").mockReturnValue(pending.promise);
   const page = await render(
     <SftpPage
-      shell={{ unlockVaultThen: () => {} }}
+      shell={{ hostActions: { unlockVaultThen: () => {} } }}
       client={client}
       target="db"
       hosts={[]}
@@ -198,7 +198,7 @@ it("keeps the destination on navigation during enqueue and ignores an empty pick
   const pick = vi.spyOn(client, "pick").mockResolvedValue([]);
   const page = await render(
     <SftpPage
-      shell={{ unlockVaultThen: () => {} }}
+      shell={{ hostActions: { unlockVaultThen: () => {} } }}
       client={client}
       target="db"
       hosts={[]}
@@ -228,7 +228,7 @@ const hosts = [
   { id: "db", label: "db", protocol: "ssh" as const },
   { id: "idle", label: "Idle test host", protocol: "ssh" as const },
 ];
-const shell = { unlockVaultThen: () => {} };
+const shell = { hostActions: { unlockVaultThen: () => {} } };
 
 it("holds a group until every conflict is decided, then replaces and skips the chosen files", async () => {
   const client = fakeFiles({ tickMs: 10 });
@@ -1315,7 +1315,7 @@ it("refreshes the destination when open details read the completion before the p
     const page = await render(
       <SftpPage
         client={client}
-        shell={{ unlockVaultThen: () => {} }}
+        shell={{ hostActions: { unlockVaultThen: () => {} } }}
         hosts={[{ id: "db", label: "db", protocol: "ssh" }]}
         target="db"
         links={new Map()}

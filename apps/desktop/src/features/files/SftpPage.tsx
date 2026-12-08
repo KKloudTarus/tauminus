@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { Button } from "@/design/Button.tsx";
 import { useDialogBack, type DialogBackRef } from "@/design/dialog-back.ts";
 import { useEffect, useEffectEvent, useMemo, useState, useSyncExternalStore } from "react";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
@@ -35,14 +35,14 @@ export type PaneName = "Source" | "Destination";
 const steps = ["Source", "Destination", "Files", "Review"] as const;
 function useLocation(
   client: FilesClient,
-  shell: Pick<AppShell, "unlockVaultThen">,
+  shell: { hostActions: Pick<Workbench["hostActions"], "unlockVaultThen"> },
   host: string,
   link: LinkView | undefined,
   queue: FilesStore,
   initialFolder?: string,
 ) {
   const store = useMemo(
-    () => new FilesStore(client, host, (retry) => shell.unlockVaultThen(retry)),
+    () => new FilesStore(client, host, (retry) => shell.hostActions.unlockVaultThen(retry)),
     [client, host, shell],
   );
   useEffect(() => store.followQueue(queue, host ? "remote" : "local"), [store, queue, host]);
@@ -91,7 +91,9 @@ export function SftpPage({
   footer,
 }: {
   client: FilesClient;
-  shell: Pick<AppShell, "unlockVaultThen"> & Partial<Pick<AppShell, "settings">>;
+  shell: { hostActions: Pick<Workbench["hostActions"], "unlockVaultThen"> } & Partial<
+    Pick<Workbench, "settings">
+  >;
   target: string;
   hosts: readonly Pick<HostView, "id" | "label" | "protocol">[];
   links: ReadonlyMap<string, LinkView>;
@@ -101,7 +103,7 @@ export function SftpPage({
   footer?: HTMLDivElement | null;
 }) {
   const queue = useMemo(
-    () => sharedQueue(client, (retry) => shell.unlockVaultThen(retry)),
+    () => sharedQueue(client, (retry) => shell.hostActions.unlockVaultThen(retry)),
     [client, shell],
   );
   const [sourceHost, setSourceHost] = useState("");
@@ -513,7 +515,7 @@ export function SftpPage({
             {pane("Source", source, setSourceHost)}
             <div className="sftp-arrows">
               <button
-                className="btn"
+                className="tm-btn"
                 type="button"
                 aria-label="Copy selected to Destination"
                 disabled={
@@ -524,7 +526,7 @@ export function SftpPage({
                 →
               </button>
               <button
-                className="btn"
+                className="tm-btn"
                 type="button"
                 aria-label="Copy selected to Source"
                 disabled={
@@ -569,7 +571,7 @@ export function SftpPage({
                 ) && (
                   <button
                     type="button"
-                    className="btn"
+                    className="tm-btn"
                     disabled={working}
                     onClick={() => {
                       setRestart(group);
@@ -580,7 +582,7 @@ export function SftpPage({
                   </button>
                 )}
               <button
-                className="btn"
+                className="tm-btn"
                 type="button"
                 onClick={() => void queue.cancelGroup(group.ids)}
               >
@@ -634,7 +636,7 @@ export function SftpPage({
           <label>
             New folder name
             <input
-              className="field"
+              className="tm-input"
               value={newFolder}
               onChange={(e) => setNewFolder(e.target.value)}
               required
@@ -651,7 +653,7 @@ export function SftpPage({
           <div>
             <button
               type="button"
-              className="btn"
+              className="tm-btn"
               disabled={working}
               onClick={() => setRestart(undefined)}
             >
@@ -659,7 +661,7 @@ export function SftpPage({
             </button>
             <button
               type="submit"
-              className="btn"
+              className="tm-btn"
               disabled={
                 working ||
                 !newFolder.trim() ||
