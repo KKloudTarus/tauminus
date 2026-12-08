@@ -571,7 +571,7 @@ function AgentRow({
         session={session}
         items={entries}
         sheetOpen={phoneMenu !== null}
-        onSheetChange={(open) => setPhoneMenu(open ? Symbol() : null)}
+        onSheetChange={(shown) => setPhoneMenu(shown ? Symbol() : null)}
         read={read}
         readSwipeLabel={row.unseen ? "Read" : "Unread"}
         cancel={cancel}
