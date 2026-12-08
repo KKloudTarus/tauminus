@@ -129,8 +129,9 @@ function DocumentView({
         if (position.textContent !== label) position.textContent = label;
       },
       preview.current ?? undefined,
+      phoneFiles,
     );
-  }, [store, projectId, ready]);
+  }, [store, projectId, ready, phoneFiles]);
   useEffect(() => {
     const parent = comparison.current;
     if (!comparing || !parent) return undefined;
