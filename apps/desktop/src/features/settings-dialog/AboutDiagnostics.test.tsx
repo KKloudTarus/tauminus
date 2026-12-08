@@ -4,7 +4,7 @@
 import { expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -17,7 +17,7 @@ function fixture() {
   const hosts = fakeHosts();
   const vault = fakeVault();
   const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
-  const shell = new AppShell({
+  const shell = new Workbench({
     sessions: fakeSessions,
     hosts,
     vault,
@@ -28,6 +28,41 @@ function fixture() {
   });
   return { hosts, vault, shell, writeText };
 }
+
+it("keeps saved identity and host details out of displayed and copied diagnostics", async () => {
+  const { shell, writeText } = fixture();
+  const master = "fixture-228-master";
+  const identity = {
+    name: "fixture-228-identity",
+    user: "fixture-228-user",
+    password: "fixture-228-password",
+    privateKey: "fixture-228-private-key",
+  };
+  const host = {
+    label: "fixture-228-host",
+    address: "fixture-228.example.test",
+    protocol: "ssh" as const,
+  };
+  try {
+    await shell.vault.create(master);
+    await shell.vault.saveIdentity(identity);
+    await shell.hosts.saveHost(host);
+    expect(shell.vault.getSnapshot().identities).toMatchObject([
+      { name: identity.name, user: identity.user, hasPassword: true, hasKey: true },
+    ]);
+    await render(<AboutDiagnostics shell={shell} />);
+    await page.getByRole("button", { name: "View diagnostics" }).click();
+    await expect.poll(report).toContain("Identities: 1");
+    expect(report()).toContain("Hosts: 1 (1 SSH)");
+    await page.getByRole("button", { name: "Copy diagnostics" }).click();
+    await expect.poll(() => writeText.mock.calls).toEqual([[report()]]);
+    for (const value of [master, ...Object.values(identity), host.label, host.address]) {
+      expect(report()).not.toContain(value);
+    }
+  } finally {
+    shell.dispose();
+  }
+});
 
 it.each(["View", "Copy"])(
   "%s detects a native idle lock without refocusing or reopening About",

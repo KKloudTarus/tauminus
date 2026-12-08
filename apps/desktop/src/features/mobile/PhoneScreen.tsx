@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useSyncExternalStore } from "react";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { IconButton } from "@/design/Button.tsx";
 import { Search } from "@/design/icons.tsx";
 import { useTabRefs } from "@/features/hosts/host-nodes.ts";
@@ -13,7 +13,7 @@ import type { MainScreen, PhoneRoute } from "./phone-routes.ts";
 
 const noSubscribe = () => () => {};
 
-function HostsHeader({ shell }: { shell: AppShell }) {
+function HostsHeader({ shell }: { shell: Workbench }) {
   const state = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const links = useSyncExternalStore(shell.subscribe, () => shell.getState().hostLinks);
   const { tabRefs } = useTabRefs(shell);
@@ -29,11 +29,16 @@ function HostsHeader({ shell }: { shell: AppShell }) {
         unlisted.filter((id) => connectionOf(links.get(id))?.kind === "connected").length
       : undefined;
   return (
-    <PhoneHeader screen="Hosts" hosts={hosts} connected={connected} onAdd={() => shell.addHost()} />
+    <PhoneHeader
+      screen="Hosts"
+      hosts={hosts}
+      connected={connected}
+      onAdd={() => shell.hostActions.addHost()}
+    />
   );
 }
 
-function AgentsHeader({ shell }: { shell: AppShell }) {
+function AgentsHeader({ shell }: { shell: Workbench }) {
   const state = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
   );
@@ -48,7 +53,7 @@ export function PhoneScreenHeader({
   onBack,
 }: {
   screen: Exclude<PhoneRoute, "Terminal">;
-  shell: AppShell;
+  shell: Workbench;
   onSearch: () => void;
   onBack: (parent: MainScreen) => void;
 }) {

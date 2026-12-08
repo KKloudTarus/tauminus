@@ -13,11 +13,11 @@ import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
 import { PhoneFrame, type PhoneTab } from "./PhoneFrame.tsx";
 import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
-import type { AppShell } from "./shell.ts";
+import type { Workbench } from "./workbench.ts";
 
 interface ResponsiveFrameProps extends FrameProps {
   git?: GitClient | undefined;
-  shell: AppShell;
+  shell: Workbench;
 }
 
 export function ResponsiveFrame({ shell, git, ...desktop }: ResponsiveFrameProps) {
@@ -69,7 +69,7 @@ function PhoneWorkspace({
   hosts,
   hostSlot,
 }: {
-  shell: AppShell;
+  shell: Workbench;
   git?: GitClient | undefined;
   frame: FrameProps;
   hosts: ReactNode;
@@ -78,10 +78,10 @@ function PhoneWorkspace({
   const [tab, setTab] = useState<PhoneTab>("Terminal");
   const active = frame.navSheet ? "Hosts" : tab === "Hosts" ? "Terminal" : tab;
   const go = (next: PhoneTab) => {
-    if (shell.getState().tabLauncher) shell.closeTabLauncher(false);
-    if (next !== "Terminal") shell.setPhoneTerminalVisible(false);
+    if (shell.getState().tabLauncher) shell.tabs.closeTabLauncher(false);
+    if (next !== "Terminal") shell.agentActivity.setPhoneTerminalVisible(false);
     frame.onNavSheetChange(next === "Hosts");
-    shell.closeStart(false);
+    shell.savedWorkspaces.closeStart(false);
     setTab(next);
   };
   const needsInput = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () => {
@@ -91,18 +91,18 @@ function PhoneWorkspace({
   const launcher = useSyncExternalStore(shell.subscribe, () => shell.getState().tabLauncher);
   const screen = frame.cover ? "Start" : active === "Terminal" && launcher ? "New tab" : active;
   useLayoutEffect(() => {
-    shell.setFrameMode("narrow", "phone");
-    if (hostSlot.querySelector("dialog[open]")) shell.setNavSheet(true);
+    shell.windowLayout.setFrameMode("narrow", "phone");
+    if (hostSlot.querySelector("dialog[open]")) shell.windowLayout.setNavSheet(true);
     return () => {
       if (!phoneLayout()) {
-        if (shell.getState().tabLauncher) shell.closeTabLauncher(false);
-        shell.selectDeviceLayout("desktop");
-        shell.setPhoneTerminalVisible(true);
+        if (shell.getState().tabLauncher) shell.tabs.closeTabLauncher(false);
+        shell.windowLayout.selectDeviceLayout("desktop");
+        shell.agentActivity.setPhoneTerminalVisible(true);
       }
     };
   }, [hostSlot, shell]);
   useLayoutEffect(() => {
-    shell.setPhoneTerminalVisible(screen === "Terminal");
+    shell.agentActivity.setPhoneTerminalVisible(screen === "Terminal");
   }, [screen, shell]);
   const dismiss = () => go("Terminal");
   const { open, opening, dialog } = useOpenRow(shell, dismiss);
@@ -130,7 +130,11 @@ function PhoneWorkspace({
   else if (active === "More")
     body = (
       <div className="flex flex-col items-start gap-2 p-4">
-        <Button onClick={() => shell.openHostTools(shell.focusedHost()?.id ?? null)}>
+        <Button
+          onClick={() =>
+            shell.hostActions.openHostTools(shell.hostActions.focusedHost()?.id ?? null)
+          }
+        >
           Host tools
         </Button>
         <Button onClick={() => shell.commands.run("app.settings")}>Settings</Button>
