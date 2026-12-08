@@ -1864,7 +1864,6 @@ pub(crate) fn agent_seen(
     device: Option<crate::layout::PaneLayoutClass>,
     serial: Option<String>,
 ) -> Result<(), CommandError> {
-    let key = key.try_into()?;
     let serial = serial
         .map(|text| {
             text.parse::<u64>().map_err(|_| {
@@ -1875,6 +1874,7 @@ pub(crate) fn agent_seen(
             })
         })
         .transpose()?;
+    let key = key.try_into()?;
     if agents.sessions.seen_on(
         &key,
         device
@@ -1882,7 +1882,7 @@ pub(crate) fn agent_seen(
             .into(),
         serial,
     )? {
-        notices.seen(&key);
+        notices.seen(&key, serial, &agents.sessions);
     }
     Ok(())
 }

@@ -53,8 +53,22 @@ impl AgentNotices {
     pub(crate) fn cancel(&self, key: &SessionKey) {
         self.lock().gate.cancel(key);
     }
-    pub(crate) fn seen(&self, key: &SessionKey) {
-        self.lock().gate.seen(key);
+    pub(crate) fn seen(
+        &self,
+        key: &SessionKey,
+        serial: Option<u64>,
+        sessions: &tauminus_app::agents::AgentSessions,
+    ) {
+        // Hold the gate while checking the serial so a late acknowledgement cannot
+        // clear a newer result that the notification watcher has already queued.
+        let mut device = self.lock();
+        if serial.is_none_or(|seen| {
+            sessions
+                .row(key)
+                .is_some_and(|row| row.state.result_serial() == seen)
+        }) {
+            device.gate.seen(key);
+        }
     }
 }
 
@@ -466,6 +480,85 @@ mod tests {
             } else {
                 assert_eq!(displayed.as_slice(), [(view, Notice::NeedsInput)]);
             }
+        }
+    }
+
+    #[test]
+    fn a_late_seen_acknowledgement_keeps_the_current_notice_until_it_is_shown() {
+        use std::time::Duration;
+        use tauminus_app::ports::JournalItem;
+        use tauminus_domain::agent_journal::Position;
+        use tauminus_domain::agent_launch::LaunchToken;
+        use tauminus_domain::agent_status::{Evidence, HookReport, HostTime, Outcome, Stamp};
+        use tauminus_domain::notify_gate::{HOLD, Notice};
+        use tauminus_domain::{RuntimeId, RuntimeInstance};
+
+        let (app, _scratch) = crate::ipc_tests::app("device-notice-seen");
+        let agents = app.state::<AgentsState>();
+        let sessions = &agents.sessions;
+        let notices = app.state::<AgentNotices>();
+        let key = SessionKey::new(
+            HostRef::Local,
+            RuntimeInstance::tmux(42, 1000),
+            RuntimeId::parse("$1").unwrap(),
+        );
+        let token = LaunchToken::from_bytes([1; 16]);
+        sessions
+            .discovered(key.clone(), Some(token.clone()), None, None)
+            .unwrap();
+        let previous = sessions.row(&key).unwrap().state.result_serial();
+        for (seq, report) in [
+            (1, HookReport::Working),
+            (2, HookReport::TurnEnded(Outcome::Completed)),
+        ] {
+            sessions.journal(
+                &HostRef::Local,
+                JournalItem::Evidence {
+                    agent: token.clone(),
+                    evidence: Evidence::Hook(
+                        Stamp {
+                            seq,
+                            at: HostTime(seq),
+                        },
+                        report,
+                    ),
+                    position: Position {
+                        generation: 1,
+                        offset: seq,
+                    },
+                    restart: 0,
+                },
+            );
+        }
+        let serial = sessions.row(&key).unwrap().state.result_serial();
+        assert!(serial > previous);
+        let acknowledge = |observed: Option<u64>| {
+            crate::agents::agent_seen(
+                app.state(),
+                app.state(),
+                AgentKeyView::from(&key),
+                Some(crate::layout::PaneLayoutClass::Phone),
+                observed.map(|value| value.to_string()),
+            )
+            .unwrap();
+        };
+        // Seed an actual pending notification and observe whether dispatch can consume it.
+        let mut now = Duration::from_secs(10);
+        for (observed, expected) in [
+            (Some(previous), Some(Notice::Completed)),
+            (Some(serial), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                notices.lock().gate.report(now, &key, Notice::Completed),
+                Some(now + HOLD)
+            );
+            acknowledge(observed);
+            assert_eq!(
+                notices.lock().gate.take(now + HOLD, &key, None, |_| true),
+                expected
+            );
+            now += Duration::from_secs(10);
         }
     }
 
