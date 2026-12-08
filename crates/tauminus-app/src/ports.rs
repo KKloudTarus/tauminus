@@ -2088,6 +2088,9 @@ pub enum SftpError {
     /// The source changed size while it was copied.
     #[error("the file changed while it was copied")]
     Changed,
+    /// The local upload source changed and its staged file still needs deletion.
+    #[error("the file changed while it was copied; partial upload cleanup is pending: {0}")]
+    UploadSourceChangedWithStage(String),
     #[error("{0} already exists")]
     Exists(String),
     #[error("{0} is larger than allowed here")]

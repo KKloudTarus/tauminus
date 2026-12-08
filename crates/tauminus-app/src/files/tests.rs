@@ -2690,6 +2690,48 @@ async fn a_worker_that_panics_after_finishing_frees_its_target_and_slot() {
 }
 
 #[tokio::test]
+async fn reconnect_after_a_changed_source_retries_only_cleanup_until_the_user_retries() {
+    let (connector, files) = files();
+    let session = open(&files).await;
+    let fake = sftp(&connector);
+    *fake.upload_error.lock().unwrap() = Some(SftpError::UploadSourceChangedWithStage(
+        SftpError::Closed.to_string(),
+    ));
+    *fake.discard_error.lock().unwrap() = Some("closed".into());
+    *fake.part.lock().unwrap() = Some(3);
+    let id = files
+        .upload(
+            session,
+            Path::new("/notes/meeting.txt"),
+            "/shared",
+            false,
+            "/state".into(),
+        )
+        .unwrap();
+    let failed = until(&files, id, |row| {
+        row.status == TransferStatus::Failed && row.leftover.is_some() && !row.cleaning
+    })
+    .await;
+    assert_eq!(failed.resume, Some(Start::Fresh));
+    assert!(failed.cause.unwrap().contains("file changed"));
+    assert_eq!(fake.uploads.lock().unwrap().len(), 1);
+    assert_eq!(*fake.part.lock().unwrap(), Some(3));
+
+    *fake.discard_error.lock().unwrap() = None;
+    open(&files).await;
+    let cleaned = until(&files, id, |row| row.leftover.is_none() && !row.cleaning).await;
+    assert_eq!(cleaned.status, TransferStatus::Failed);
+    assert_eq!(fake.uploads.lock().unwrap().len(), 1);
+    assert!(fake.part.lock().unwrap().is_none());
+    files.retry(id).unwrap();
+    let done = until(&files, id, |row| row.status == TransferStatus::Completed).await;
+    assert_eq!(done.progress.resumed_from, 0);
+    let attempts = fake.uploads.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(!attempts[1].resume);
+}
+
+#[tokio::test]
 async fn a_discard_that_cannot_reach_the_host_says_so_and_is_tried_on_the_next_session() {
     let (connector, files) = files();
     let id = open(&files).await;

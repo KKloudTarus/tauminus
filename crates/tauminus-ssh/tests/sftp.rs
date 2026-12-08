@@ -597,6 +597,88 @@ async fn renaming_the_selected_upload_file_stops_publication() {
 }
 
 #[tokio::test]
+async fn unavailable_upload_cleanup_retains_only_a_deletion_receipt() {
+    let Some(setup) = setup_with("internal-sftp -P remove").await else {
+        return;
+    };
+    let mut job = upload(&setup, "note.txt", "published.txt");
+    job.overwrite = false;
+    job.owner = 11;
+    std::fs::write(&job.local, b"original note").unwrap();
+    let (report, mut updates) = progress();
+    let (result, ()) = tokio::join!(setup.sftp.upload(&job, report, never()), async {
+        drop(
+            updates
+                .wait_for(|progress| progress.total > 0)
+                .await
+                .unwrap(),
+        );
+        std::fs::rename(&job.local, setup.scratch.path("filed.txt")).unwrap();
+        std::fs::write(&job.local, b"revised note!").unwrap();
+    });
+    assert!(
+        matches!(result, Err(SftpError::UploadSourceChangedWithStage(_))),
+        "{result:?}"
+    );
+    let receipts: Vec<_> = std::fs::read_dir(&job.state)
+        .unwrap()
+        .map(Result::unwrap)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(
+        receipts
+            .iter()
+            .any(|name| name.to_string_lossy().ends_with(".discard"))
+    );
+    assert!(
+        !receipts
+            .iter()
+            .any(|name| name.to_string_lossy().ends_with(".part"))
+    );
+    assert_eq!(
+        setup
+            .sftp
+            .resume_plan(&TransferJob::Upload(job.clone()))
+            .await
+            .unwrap(),
+        tauminus_domain::Start::Fresh
+    );
+    assert!(!Path::new(&job.remote).exists());
+
+    // The resume preview also requires a regular file at the selected name.
+    std::fs::remove_file(&job.local).unwrap();
+    std::fs::create_dir(&job.local).unwrap();
+    assert!(matches!(
+        setup
+            .sftp
+            .resume_plan(&TransferJob::Upload(job.clone()))
+            .await,
+        Err(SftpError::Local(_))
+    ));
+    std::fs::remove_dir(&job.local).unwrap();
+    std::fs::write(&job.local, b"revised note!").unwrap();
+
+    // Both fixture sessions see the same scratch directory. This server
+    // accepts deletion, as a restored session would.
+    let restored = self::setup().await.unwrap();
+    let (report, updates) = progress();
+    let copied = restored.sftp.upload(&job, report, never()).await.unwrap();
+    assert_eq!(copied, 13);
+    assert_eq!(updates.borrow().resumed_from, 0);
+    assert_eq!(std::fs::read(&job.remote).unwrap(), b"revised note!");
+    assert_eq!(std::fs::read_dir(&job.state).unwrap().count(), 0);
+    assert!(
+        !std::fs::read_dir(&setup.scratch.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("published.txt.tauminus-part-"))
+    );
+}
+
+#[tokio::test]
 async fn a_new_interactive_upload_preserves_a_file_created_while_it_runs() {
     let Some(setup) = setup().await else { return };
     let mut job = upload(&setup, "incoming", "notes (1).txt");

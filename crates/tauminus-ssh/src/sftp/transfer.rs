@@ -274,7 +274,8 @@ pub(super) async fn resume_plan(sftp: &Sftp, job: &TransferJob) -> Result<Start,
             Ok(plan(Some(&source), &source, size.min(acked)))
         }
         TransferJob::Upload(job) => {
-            let local = tokio::fs::metadata(&job.local).await?;
+            let (file, _) = open_upload_source(&job.local).await?;
+            let local = file.metadata().await?;
             let now = Source {
                 host: job.host.clone(),
                 path: format!("{}\n{}", job.remote, job.local.display()),
@@ -389,6 +390,7 @@ async fn discard_remote(
     {
         return Ok(());
     }
+    discard_invalid_upload_part(sftp, &record, remote).await?;
     if let Some((part, _, _)) = read_part_record(&part_record).await
         && is_part_name(&part, remote)
     {
@@ -397,6 +399,32 @@ async fn discard_remote(
     remove_if_file(&part_record).await?;
     remove_if_file(&record).await?;
     remove_if_file(&owner_path(&record)).await?;
+    Ok(())
+}
+
+/// A changed upload's receipt is retained for deletion only. A new upload
+/// consumes it before creating or resuming a stage at the same destination.
+async fn discard_invalid_upload_part(
+    sftp: &Sftp,
+    record: &Path,
+    remote: &str,
+) -> Result<(), SftpError> {
+    let pending = with_suffix(record, ".discard");
+    match tokio::fs::symlink_metadata(&pending).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let (part, _, _) = read_part_record(&pending)
+        .await
+        .filter(|(part, _, _)| is_part_name(part, remote))
+        .ok_or_else(|| {
+            SftpError::Local(std::io::Error::other(
+                "Invalid pending upload cleanup receipt",
+            ))
+        })?;
+    remove_part(sftp, &part).await?;
+    remove_if_file(&pending).await?;
     Ok(())
 }
 
@@ -779,6 +807,8 @@ pub(super) async fn upload(
     }
     let (mut file, source_id) = open_upload_source(&job.local).await?;
     let local = file.metadata().await?;
+    let record = job.state.join(record_name(&job.host, &job.remote));
+    discard_invalid_upload_part(sftp, &record, &job.remote).await?;
     let lookup = sftp
         .raw
         .lstat(job.remote.as_str())
@@ -807,7 +837,6 @@ pub(super) async fn upload(
         modified: modified_nanos(&local),
     };
     tokio::fs::create_dir_all(&job.state).await?;
-    let record = job.state.join(record_name(&job.host, &job.remote));
     let part_record = with_suffix(&record, ".part");
     let recorded = if job.resume {
         read_record(&record)
@@ -854,15 +883,30 @@ pub(super) async fn upload(
         Ok(copied) => copied,
         Err(error) => {
             let _ = sftp.raw.close(handle.as_str()).await;
-            if job.resume && !matches!(error, SftpError::Changed) {
+            let changed = matches!(error, SftpError::Changed);
+            if changed {
+                // Remove the stage from resume discovery before any remote
+                // cleanup. Reconnection may retry deletion, never this upload.
+                if let Err(cause) =
+                    tokio::fs::rename(&part_record, with_suffix(&record, ".discard")).await
+                {
+                    return Err(SftpError::UploadSourceChangedWithStage(cause.to_string()));
+                }
+            }
+            if job.resume && !changed {
                 // A resume starts where every byte before is known written.
                 let _ = saved.save().await;
             } else {
-                // A changed source starts fresh even when the job permits resume.
-                discard_remote(sftp, record, &job.remote, job.owner, |source| {
+                let cleanup = discard_remote(sftp, record, &job.remote, job.owner, |source| {
                     upload_is_for(source, job)
                 })
-                .await?;
+                .await;
+                if let Err(cause) = cleanup {
+                    if changed {
+                        return Err(SftpError::UploadSourceChangedWithStage(cause.to_string()));
+                    }
+                    return Err(cause);
+                }
             }
             return Err(error);
         }

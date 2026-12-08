@@ -1285,6 +1285,9 @@ impl Files {
                 return Err(FilesError::ReselectUpload);
             }
             let item = state.items.get(&transfer).ok_or(FilesError::NoTransfer)?;
+            if state.cleaning.contains(&transfer) {
+                return Err(FilesError::Busy(item.key.clone()));
+            }
             if item.retired {
                 return Err(FilesError::NoSession);
             }
@@ -2151,12 +2154,9 @@ async fn discard_and_report(
         }
         Discarded::Failed(cause) => Some(cause_note(cause)),
     };
-    // The note first, then the end of the cleaning, in one lock section, so
-    // a reader that sees the cleaning over sees the final note.
+    // KeyGuard clears cleaning and releases the key together after the
+    // final note is visible. An explicit retry can then claim the same row.
     set_leftover(&mut state, id, leftover);
-    state.cleaning.remove(&id);
-    // The final note is news to the reader, whatever it saw while cleaning.
-    state.machine.touch(id);
 }
 
 /// Tries again the discards that waited for a session to `host`, on
@@ -2217,8 +2217,7 @@ async fn retry_one(inner: Arc<Inner>, session: Arc<dyn SftpPort>, id: u64) {
         Err(SftpError::Closed) => set_leftover(&mut state, id, Some(EXHAUSTED.to_owned())),
         Err(error) => set_leftover(&mut state, id, Some(cause_note(error))),
     }
-    state.cleaning.remove(&id);
-    state.machine.touch(id);
+    // KeyGuard publishes the end of cleaning together with the key release.
 }
 
 /// The error a refused login gave, if the target is that login. A verdict
@@ -2620,6 +2619,10 @@ async fn work(inner: Arc<Inner>, run: Run) {
         let progress = *run.progress.borrow();
         progress.done >= progress.total
     };
+    let changed_stage = matches!(
+        &ended,
+        Ended::Ran(Err(SftpError::UploadSourceChangedWithStage(_)))
+    );
     let keep_publication = matches!(&ended, Ended::Ran(Err(SftpError::PublicationIncomplete(_))));
     let mut completion_note = None;
     let mut outcome = match ended {
@@ -2642,6 +2645,7 @@ async fn work(inner: Arc<Inner>, run: Run) {
     // the item is on its way to be cancelled and has no use for it.
     let cancelling = inner.lock().machine.stop_of(run.id) == Some(TransferStop::Cancel);
     let plan = match &last {
+        _ if changed_stage => Some(Start::Fresh),
         Some(session)
             if !cancelling
                 && !matches!(
@@ -2666,7 +2670,7 @@ async fn work(inner: Arc<Inner>, run: Run) {
             outcome = TransferOutcome::Stopped;
         }
         let status = state.finished_transfer(run.id, outcome);
-        let discard = status == Ok(TransferStatus::Cancelled)
+        let discard = (status == Ok(TransferStatus::Cancelled) || changed_stage)
             && state.items.get(&run.id).is_some_and(|item| !item.retired);
         if discard {
             // Its part files go next: the row says so from the first read.
@@ -2676,6 +2680,14 @@ async fn work(inner: Arc<Inner>, run: Run) {
             item.stop = None;
             item.note = completion_note;
             item.resume = plan;
+            // A local receipt update can also fail. This row must still start
+            // fresh if its user retries before the old stage can be removed.
+            if changed_stage
+                && let QueuedTarget::Remote(target) = &mut item.target
+                && let TransferJob::Upload(job) = &mut target.job
+            {
+                job.resume = false;
+            }
             item.conflict_version = None;
             // A download's part files are local, so its dead session still
             // serves a discard. An upload's session is let go.
@@ -2702,7 +2714,10 @@ async fn work(inner: Arc<Inner>, run: Run) {
     }
     {
         let mut state = inner.lock();
-        if status.is_some_and(|s| !matches!(s, TransferStatus::Paused | TransferStatus::Conflict)) {
+        if !discard
+            && status
+                .is_some_and(|s| !matches!(s, TransferStatus::Paused | TransferStatus::Conflict))
+        {
             release_key(&mut state, &run.key, run.id);
         }
         prune(&mut state);
