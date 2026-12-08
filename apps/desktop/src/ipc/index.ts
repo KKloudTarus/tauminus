@@ -9,8 +9,8 @@ import type { InspectorClient } from "./inspector.ts";
 import type { HostLinkClient } from "./host-links.ts";
 import type { ClipboardGateClient, TextClipboard } from "./clipboard.ts";
 import type { FilesClient } from "./files.ts";
+import type { DiffNotesClient } from "./diff-notes.ts";
 import type { GitClient } from "./git.ts";
-import type { ProjectFilesClient } from "./project-files.ts";
 import type { FakeRules, ForwardsClient } from "./forwards.ts";
 import type { PreviewClient } from "./preview.ts";
 import type { FakeRule } from "./fake-preview.ts";
@@ -79,12 +79,17 @@ export {
 } from "./settings.ts";
 export type { UpdatesClient, UpdateView } from "./updates.ts";
 export {
-  type GitClient,
-  type GitDiffContentView,
-  type GitDiffHunkView,
-  type GitDiffScopeSpec,
-  type GitStatusView,
-} from "./git.ts";
+  type DiffNotesClient,
+  type DiffNoteSideSpec,
+  type DiffNoteVersionSpec,
+  type DiffNoteView,
+  type PreparedDiffNotesView,
+  MAX_DIFF_NOTE_BYTES,
+  MAX_DIFF_NOTES_PER_PROJECT,
+  diffNoteByteLength,
+  isBlankDiffNoteBody,
+  isValidDiffNotePath,
+} from "./diff-notes.ts";
 export {
   type ChangeSpec,
   type EntryView,
@@ -99,14 +104,13 @@ export {
   type ForwardState,
   type ForwardsClient,
 } from "./forwards.ts";
-export { type PreviewClient, type PreviewEventSpec, type PreviewOpenedSpec } from "./preview.ts";
+export { type PreviewClient } from "./preview.ts";
 export {
   type FlowSpec,
   type ParitySpec,
   type SerialClient,
   type SerialPortsView,
   type SerialSpec,
-  describePort,
 } from "./serial.ts";
 export {
   type AddedProjectView,
@@ -124,11 +128,9 @@ export {
   type ProjectOriginView,
   type ProjectView,
   type ProjectsClient,
-  MAX_PATH_BYTES,
   errorField,
 } from "./projects.ts";
 export {
-  type ConversationSpec,
   type LegacyImportView,
   type LoadedWorkspaceView,
   type PaneLaunchSpec,
@@ -147,7 +149,6 @@ export {
   type AgentStartView,
   type AgentsClient,
   agentKeyId,
-  applyAgentEvent,
   tauriAgents,
 } from "./agents.ts";
 export {
@@ -193,7 +194,7 @@ export {
   type VaultClient,
   type VaultStatusSpec,
 } from "./vault.ts";
-export { type LinkOpener, tauriLinks } from "./links.ts";
+export { type LinkOpener } from "./links.ts";
 export { type BookmarkSpec, type RecordingView, type RecordingsClient } from "./recordings.ts";
 export {
   type AnswerSpec,
@@ -458,15 +459,6 @@ export async function filesClient(): Promise<FilesClient> {
   return (await import("./files.ts")).tauriFiles;
 }
 
-/** Project-scoped files (local FS and SFTP); the `e2e` build uses an in-memory fake. */
-export async function projectFilesClient(): Promise<ProjectFilesClient> {
-  if (import.meta.env.MODE === "e2e") {
-    const { FakeProjectFilesClient } = await import("./fake-project-files.ts");
-    return new FakeProjectFilesClient();
-  }
-  return (await import("./project-files.ts")).tauriProjectFiles;
-}
-
 /** Project repository operations. */
 export async function gitClient(): Promise<GitClient> {
   if (import.meta.env.MODE === "e2e") {
@@ -474,6 +466,15 @@ export async function gitClient(): Promise<GitClient> {
     return sharedFakeGit();
   }
   return (await import("./git.ts")).tauriGit;
+}
+
+/** Project-scoped diff line notes; the `e2e` build keeps them in memory. */
+export async function diffNotesClient(): Promise<DiffNotesClient> {
+  if (import.meta.env.MODE === "e2e") {
+    const { sharedFakeDiffNotes } = await import("./fake-diff-notes.ts");
+    return sharedFakeDiffNotes();
+  }
+  return (await import("./diff-notes.ts")).tauriDiffNotes;
 }
 
 /**
