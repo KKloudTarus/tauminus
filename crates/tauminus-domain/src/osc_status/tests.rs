@@ -523,3 +523,21 @@ fn only_explicit_keys_of_a_named_root_question_are_available() {
     assert!(parse(question).is_empty());
     assert!(parse(&question.replace("question", "auth")).is_empty());
 }
+
+#[test]
+fn a_question_offers_nine_keys_and_discards_the_whole_list_at_ten() {
+    let nine = "1.T0s,2.T0s,3.T0s,4.T0s,5.T0s,6.T0s,7.T0s,8.T0s,9.T0s";
+    let parse_keys = |keys: &str| {
+        let fields = format!("app=codex:state=blocked:kind=question:msg=QQ:tauminuskeys={keys}");
+        let Some(OscSignal::Status(status)) = report(&fields) else {
+            panic!("missing status for a named root question")
+        };
+        status
+            .question
+            .expect("the question remains available")
+            .keys
+    };
+    let expected: Vec<_> = ('1'..='9').map(|key| (key, String::from("OK"))).collect();
+    assert_eq!(parse_keys(nine), expected);
+    assert!(parse_keys(&format!("{nine},a.T0s")).is_empty());
+}
