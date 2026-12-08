@@ -44,7 +44,7 @@ function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench;
       const reveal =
         row &&
         list.current?.querySelector<HTMLButtonElement>(
-          `[data-reveal-transfer="${CSS.escape(row.id)}"]`,
+          `[data-reveal-transfer="${String(row.id)}"]`,
         );
       (reveal ?? newTransfer.current)?.focus();
     }
