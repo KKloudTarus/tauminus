@@ -1271,7 +1271,7 @@ async fn turning_scope_off_omits_values_without_tombstoning_them() {
     let right = sync_projects(
         &b.remote,
         SyncData {
-            settings: Some(tauminus_domain::settings::SettingsDoc::default()),
+            settings: Some(SettingsDoc::default()),
             ..Default::default()
         },
     )
