@@ -515,7 +515,11 @@ mod tests {
                 "uses_default_features": defaults,
                 "features": features,
             }]);
-            assert_eq!(layer_violations(&manifest).is_empty(), allowed, "{manifest}");
+            assert_eq!(
+                layer_violations(&manifest).is_empty(),
+                allowed,
+                "{manifest}"
+            );
         }
     }
 
