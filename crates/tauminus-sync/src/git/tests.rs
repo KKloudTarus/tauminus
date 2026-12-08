@@ -144,7 +144,6 @@ fn assert_private_bounded_history(bare: &Path) {
         .unwrap();
     assert!(log.status.success());
     let authors = String::from_utf8_lossy(&log.stdout);
-    assert!(!authors.trim().is_empty());
     assert!(
         authors
             .lines()
@@ -159,10 +158,11 @@ fn assert_private_bounded_history(bare: &Path) {
         .output()
         .unwrap();
     assert!(count.status.success());
-    let count: u32 = String::from_utf8_lossy(&count.stdout)
+    let count: usize = String::from_utf8_lossy(&count.stdout)
         .trim()
         .parse()
         .unwrap();
+    assert_eq!(authors.lines().count(), count);
     assert!((1..=8).contains(&count), "{count}");
 }
 
