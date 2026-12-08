@@ -345,11 +345,11 @@ impl From<&AgentRow> for AttentionObservation {
 
 impl AttentionObservation {
     fn edge(&self, previous: Option<&Self>, row: &AgentRow) -> Option<Notice> {
-        use tauminus_domain::agent_status::{Activity, TurnResult};
+        use tauminus_domain::agent_status::TurnResult;
         if row.state.is_stale() {
             return None;
         }
-        if self.activity == Activity::NeedsInput
+        if self.activity.needs_input()
             && previous.is_none_or(|old| {
                 old.activity != self.activity
                     || old.input != self.input
@@ -358,8 +358,7 @@ impl AttentionObservation {
         {
             return Some(Notice::NeedsInput);
         }
-        if self.activity == Activity::Working || self.serial == previous.map_or(0, |old| old.serial)
-        {
+        if self.activity.is_working() || self.serial == previous.map_or(0, |old| old.serial) {
             return None;
         }
         match row.state.result()? {
@@ -650,6 +649,10 @@ struct Record {
 }
 
 impl Record {
+    fn state_with_guard(&self, permission: Option<HostTime>) -> AgentState {
+        permission.map_or(self.state, |since| self.state.awaiting_guard(since))
+    }
+
     /// Publish one fresh confirmation to the requester even when it repeats the
     /// current status. Ordinary repeated reports stay off the list stream.
     fn accept_evidence(&mut self, state: AgentState) -> bool {
@@ -814,14 +817,15 @@ struct Book {
 
 impl Book {
     fn cancellable_record(&mut self, key: &SessionKey) -> Result<&mut Record, AgentError> {
-        let record = self.records.get_mut(key).ok_or(AgentError::NotFound)?;
-        if !record.state.can_cancel() {
+        let record = self.records.get(key).ok_or(AgentError::NotFound)?;
+        let permission = self.guard_permission_since(key, record);
+        if !record.state_with_guard(permission).can_cancel() {
             return Err(AgentRuntimeError::Unavailable(
                 "the agent must have a current, active task to cancel".into(),
             )
             .into());
         }
-        Ok(record)
+        self.records.get_mut(key).ok_or(AgentError::NotFound)
     }
 
     /// Keeps `item` for the launch `agent` of `host`, which has no record yet.
@@ -960,7 +964,7 @@ impl Book {
             launch_cli: record.launch_cli,
             project: record.project.clone(),
             guard_held: permission.is_some(),
-            state: permission.map_or(record.state, |since| record.state.awaiting_guard(since)),
+            state: record.state_with_guard(permission),
             question: record
                 .question
                 .as_ref()
