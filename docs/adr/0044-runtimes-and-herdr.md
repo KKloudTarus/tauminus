@@ -200,8 +200,9 @@ Limits:
 - Sending multiline diff notes requires the agent pane to have requested bracketed
   paste. In control mode, Tauminus observes that request in live pane output.
   On reattach, stock tmux 3.7 and later also report an already-enabled mode via
-  `bracket_paste_flag`. Older servers leave the mode unknown until the pane
-  reports it live. The ordinary tmux PTY represents the outer client only.
+  `bracket_paste_flag`. During a control-mode capture, an older server can also forward a live
+  paste-mode change from that pane before its screen snapshot arrives. An
+  unobserved mode remains unknown after an output gap. The ordinary tmux PTY represents the outer client only.
   When the pane's mode is unknown or disabled, the notes stay saved.
 - Control mode (path A) needs tmux 3.2 (`TmuxVersion::MIN`: `pause-after` and
   `%extended-output`). Path B uses tmux's ordinary client and does not call for

@@ -1618,6 +1618,7 @@ pub struct SyncChoice {
     pub local: String,
     pub remote: String,
     pub device: String,
+    pub held: bool,
 }
 
 /// Local review state, read even when the target is offline.
@@ -1625,6 +1626,7 @@ pub struct SyncChoice {
 pub struct SyncHistory {
     pub device: Option<String>,
     pub last_success: Option<u64>,
+    pub pending: bool,
     pub conflicts: Vec<SyncChoice>,
 }
 
@@ -1788,7 +1790,11 @@ pub trait SyncConnector: Send + Sync + 'static {
         passphrase: &'a Secret,
     ) -> BoxFuture<'a, Result<SyncKeyBytes, SyncError>>;
     /// The local encrypted history can be read when the target is unreachable.
-    fn history(&self, _key: &SyncKeyBytes) -> BoxFuture<'_, Result<SyncHistory, SyncError>> {
+    fn history(
+        &self,
+        _key: &SyncKeyBytes,
+        _local: SyncData,
+    ) -> BoxFuture<'_, Result<SyncHistory, SyncError>> {
         Box::pin(async { Ok(SyncHistory::default()) })
     }
     /// The other devices, through `target`, sealed with `key`.

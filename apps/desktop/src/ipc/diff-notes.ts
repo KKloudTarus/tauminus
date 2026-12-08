@@ -133,8 +133,6 @@ export interface DiffNotesClient {
   list(projectId: string): Promise<DiffNoteView[]>;
   save(note: SaveDiffNoteSpec): Promise<DiffNoteView>;
   delete(projectId: string, id: string): Promise<boolean>;
-  clear(projectId: string): Promise<number>;
-  format(projectId: string): Promise<string | null>;
   prepareSend(projectId: string): Promise<PreparedDiffNotesView | null>;
   consume(projectId: string, notes: readonly DiffNoteVersionSpec[]): Promise<number>;
 }
@@ -151,8 +149,6 @@ export const tauriDiffNotes: DiffNotesClient = {
   list: (projectId) => unwrap(commands.gitDiffNotesList(projectId)),
   save: (note) => unwrap(commands.gitDiffNotesSave(note)),
   delete: (projectId, id) => unwrap(commands.gitDiffNotesDelete(projectId, id)),
-  clear: (projectId) => unwrap(commands.gitDiffNotesClear(projectId)),
-  format: (projectId) => unwrap(commands.gitDiffNotesFormat(projectId)),
   prepareSend: (projectId) => unwrap(commands.gitDiffNotesPrepareSend(projectId)),
   consume: (projectId, notes) => unwrap(commands.gitDiffNotesConsume(projectId, [...notes])),
 };

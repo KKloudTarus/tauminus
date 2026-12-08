@@ -4537,7 +4537,7 @@ export class AppShell {
     projectId: string,
     targetPaneId: string,
     payload: string,
-    sentNotes?: readonly DiffNoteVersionSpec[],
+    sentNotes: readonly DiffNoteVersionSpec[],
     confirmed?: AgentInputConfirmationView,
   ): Promise<UserSendOutcome> {
     if (payload.length === 0) {
@@ -4570,7 +4570,7 @@ export class AppShell {
       if (this.#latched(targetPaneId) || paneController.atSecretPrompt) {
         return "the terminal is asking for a password or another secret";
       }
-      return paneController.agentPasteProblem(sentNotes === undefined || sentNotes.length > 0);
+      return paneController.agentPasteProblem(sentNotes.length > 0);
     };
     const initialProblem = verifyTarget();
     if (initialProblem) {
@@ -4580,17 +4580,6 @@ export class AppShell {
     const session = controller?.sessionId;
     if (!controller || session === undefined) {
       return { ok: false, reason: "Session unavailable" };
-    }
-    let notesToConsume: readonly DiffNoteVersionSpec[] = sentNotes ?? [];
-    if (sentNotes === undefined && this.diffNotes) {
-      try {
-        notesToConsume = (await this.diffNotes.list(projectId)).map((note) => ({
-          id: note.id,
-          revision: note.revision,
-        }));
-      } catch {
-        notesToConsume = [];
-      }
     }
     const guards: AgentInputGuardView[] = [{ session, epoch: controller.inputEpoch, seen: null }];
     const outcome = await this.automaticInput.sendUser(
@@ -4607,9 +4596,9 @@ export class AppShell {
       guards,
       confirmed,
     );
-    if (outcome.ok && this.diffNotes && notesToConsume.length > 0) {
+    if (outcome.ok && this.diffNotes && sentNotes.length > 0) {
       try {
-        await this.diffNotes.consume(projectId, notesToConsume);
+        await this.diffNotes.consume(projectId, sentNotes);
       } catch (failure) {
         const detail = failure instanceof Error ? failure.message : "Could not clear sent notes.";
         return {

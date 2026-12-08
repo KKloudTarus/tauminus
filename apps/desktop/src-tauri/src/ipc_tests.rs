@@ -326,12 +326,8 @@ fn git_diff_notes_commands_save_format_and_remove_project_notes() {
         call(&app, "git_diff_notes_list", scope.clone()),
         Ok(json!([saved]))
     );
-    assert_eq!(
-        call(&app, "git_diff_notes_format", scope.clone()),
-        Ok(json!(
-            "src/lib.rs:L8-L9 (old)\n> one\n> two\nReview these lines"
-        ))
-    );
+    let prepared = call(&app, "git_diff_notes_prepare_send", scope.clone()).unwrap();
+    assert_eq!(prepared["payload"], "src/lib.rs:L8-L9 (old)\n> one\n> two\nReview these lines");
     assert_eq!(
         call(
             &app,
@@ -341,11 +337,9 @@ fn git_diff_notes_commands_save_format_and_remove_project_notes() {
         Ok(json!(true))
     );
     assert_eq!(
-        call(&app, "git_diff_notes_format", scope.clone()),
+        call(&app, "git_diff_notes_prepare_send", scope),
         Ok(json!(null))
     );
-    call(&app, "git_diff_notes_save", json!({"note": note})).unwrap();
-    assert_eq!(call(&app, "git_diff_notes_clear", scope), Ok(json!(1)));
 }
 
 #[test]
@@ -408,8 +402,6 @@ fn git_diff_notes_commands_report_limits_and_reject_invalid_project_ids() {
             "git_diff_notes_delete",
             json!({"projectId": invalid, "id": "note"}),
         ),
-        ("git_diff_notes_clear", json!({"projectId": invalid})),
-        ("git_diff_notes_format", json!({"projectId": invalid})),
         ("git_diff_notes_prepare_send", json!({"projectId": invalid})),
         (
             "git_diff_notes_consume",

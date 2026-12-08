@@ -1019,8 +1019,6 @@ export const commands = {
 	gitDiffNotesList: (projectId: string) => typedError<DiffNoteView[], CommandError>(__TAURI_INVOKE("git_diff_notes_list", { projectId })),
 	gitDiffNotesSave: (note: SaveDiffNoteSpec) => typedError<DiffNoteView, CommandError>(__TAURI_INVOKE("git_diff_notes_save", { note })),
 	gitDiffNotesDelete: (projectId: string, id: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("git_diff_notes_delete", { projectId, id })),
-	gitDiffNotesClear: (projectId: string) => typedError<number, CommandError>(__TAURI_INVOKE("git_diff_notes_clear", { projectId })),
-	gitDiffNotesFormat: (projectId: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("git_diff_notes_format", { projectId })),
 	gitDiffNotesPrepareSend: (projectId: string) => typedError<{
 	payload: string,
 	notes: DiffNoteVersionSpec[],
@@ -1094,6 +1092,7 @@ export type AgentCapabilitiesView = {
 	id: string,
 	name: string,
 	launch: SupportView,
+	guardedLaunch: SupportView,
 	status: StatusSourceView,
 	/**  What limits the status source. */
 	statusNote: string | null,
@@ -1162,6 +1161,7 @@ export type AgentRowView = AgentRowView_Serialize | AgentRowView_Deserialize;
 export type AgentRowView_Deserialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
+	launchMode?: LaunchModeView | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1210,6 +1210,7 @@ export type AgentRowView_Deserialize = {
 export type AgentRowView_Serialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
+	launchMode?: LaunchModeView | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -2705,6 +2706,9 @@ export type KnownHostView = {
 
 export type KnownView = "yes" | "no" | "unknown";
 
+/**  Mode requested by the native launch planner. */
+export type LaunchModeView = "supervised";
+
 /**
  *  A connection typed in by hand that became an unavailable pane. The
  *  endpoint is shown once and not stored.
@@ -3972,6 +3976,7 @@ export type SyncChoiceView = {
 	local: string,
 	remote: string,
 	device: string,
+	held: boolean,
 };
 
 export type SyncPreferencesView = {
@@ -3987,6 +3992,7 @@ export type SyncStatusView = {
 	preferences: SyncPreferencesView,
 	conflicts: SyncChoiceView[],
 	lastSuccess: number | null,
+	pending: boolean,
 	device: string | null,
 	offline: boolean,
 	setup: SetupSpec,

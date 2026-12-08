@@ -117,22 +117,6 @@ export function fakeDiffNotes(): DiffNotesClient {
       return Promise.resolve(notes ? notes.delete(id) : false);
     },
 
-    clear(projectId) {
-      checkIdentifier("project id", projectId);
-      const notes = byProject.get(projectId);
-      if (!notes) return Promise.resolve(0);
-      const count = notes.size;
-      notes.clear();
-      return Promise.resolve(count);
-    },
-
-    format(projectId) {
-      checkIdentifier("project id", projectId);
-      const notes = byProject.get(projectId);
-      if (!notes || notes.size === 0) return Promise.resolve(null);
-      return Promise.resolve(formatDiffNotes([...notes.values()]));
-    },
-
     prepareSend(projectId): Promise<PreparedDiffNotesView | null> {
       checkIdentifier("project id", projectId);
       const notes = byProject.get(projectId);

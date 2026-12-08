@@ -46,6 +46,9 @@ export function plainAgentSpec(
     hasRequest: () => pending !== undefined,
     label,
     hostLabel,
+    project: request.projectId ?? HOME_PROJECT,
+    ...(request.folder ? { folder: request.folder } : {}),
+    hasRequest: () => pending !== undefined,
     ...(conversation ? { conversation } : {}),
     takeRequest() {
       const first = pending;

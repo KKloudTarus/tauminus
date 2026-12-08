@@ -637,6 +637,55 @@ async fn refuses_old_tmux_and_split_windows_and_detaches() {
 }
 
 #[tokio::test]
+async fn legacy_capture_restores_only_the_current_panes_observed_paste_mode() {
+    let note = "\x1b[200~file.txt:1\nannotation\x1b[201~";
+    for (version, output, want) in [
+        ("3.6a", "%output %1 \\033[?20\n%output %1 04h\n", true),
+        ("3.6a", "%output %2 \\033[?2004h\n", false),
+        ("3.6a", "%output %1 \\033[?2004h\\033[?2004l\n", false),
+        ("3.6a", "%output %1 \\033[?2004h\\033[?1049h\n", false),
+        ("3.6a", "%output %1 \\033[?2004h\\033[?20\n", false),
+        (
+            "3.6a",
+            "%output %1 \\033[?2004h\n%pause %1\n%continue %1\n",
+            false,
+        ),
+        ("3.7", "%output %1 \\033[?2004h\n", false),
+        ("3.7a", "%output %1 \\033[?2004l\n", false),
+        ("3.7a", "%output %1 ordinary\\015\\012\n", true),
+        ("3.6a", "%pause %1\n%output %1 \\033[?2004h\n", false),
+    ] {
+        let world = world(version, &["@1 %1 1 receiver", "@2 %2 1 other"]);
+        world.tmux.state().bracket_paste = version == "3.7a";
+        world.tmux.state().before_capture = output.as_bytes().to_vec();
+        let opened = world.open().await.unwrap();
+        let sink = Sink::default();
+        let id = world
+            .tmuxes
+            .attach_pane(
+                opened.control,
+                PaneId(1),
+                TerminalSize::default(),
+                sink.clone(),
+            )
+            .await
+            .unwrap();
+        until("first screen was delivered", || !sink.drawn().is_empty()).await;
+        let enabled = sink.text().contains("\x1b[?2004h");
+        assert_eq!(enabled, want, "{version}: {output}");
+        if enabled {
+            assert!(send_and_confirm(&world.sessions, id, note.to_owned()).await);
+        }
+        let state = world.tmux.state();
+        assert_eq!(
+            state.keys.get(&1).map(Vec::as_slice).unwrap_or_default(),
+            if want { note.as_bytes() } else { &[] }
+        );
+        assert!(!state.keys.contains_key(&2));
+    }
+}
+
+#[tokio::test]
 async fn a_shown_pane_draws_its_screen_then_streams_and_takes_keys() {
     let world = world("3.2a", &["@1 %1 1 shell"]);
     world
@@ -2038,6 +2087,14 @@ async fn a_capture_reply_of_an_entry_that_was_evicted_and_tracked_again_is_not_t
     // Switch away. The results of a page that was in flight arrive: they offer
     // other windows, drop the hidden pane, and then offer it again.
     world.sessions.close(first).unwrap();
+    until("the closed stream released its pane", || {
+        let shared = lock(&control.panes).get(&target.pane).cloned();
+        shared.is_none_or(|p| {
+            let state = lock(&p.state);
+            state.life.life == Life::Hidden && state.pins == 0
+        })
+    })
+    .await;
     for n in (260..400).filter(|n| *n != 300) {
         let _ = control.track_extra(&TabWindow {
             window: WindowId(n),
@@ -2717,7 +2774,7 @@ async fn windows_added_closed_renamed_and_replaced_reach_the_view() {
 
 #[tokio::test]
 async fn a_pane_the_view_falls_behind_on_skips_to_its_screen_and_holds_no_other_up() {
-    let world = world("3.4", &["@1 %1 1 flood", "@2 %2 1 quiet"]);
+    let world = world("3.6a", &["@1 %1 1 flood", "@2 %2 1 quiet"]);
     let opened = world.open().await.unwrap();
     let flood = Sink::default();
     let quiet = Sink::default();
@@ -2741,6 +2798,12 @@ async fn a_pane_the_view_falls_behind_on_skips_to_its_screen_and_holds_no_other_
         )
         .await
         .unwrap();
+    until("initial screen", || !flood.drawn().is_empty()).await;
+    world.tmux.emit(b"%output %1 \\033[?2004h\n").await;
+    until("receiver enabled bracketed paste", || {
+        flood.text().contains("\x1b[?2004h")
+    })
+    .await;
     // Not acknowledged yet: the flooded session stops taking output, and
     // the pane's queue stops at its cap.
     let line = format!("%output %1 {}\n", "x".repeat(16 * 1024));
@@ -2774,6 +2837,10 @@ async fn a_pane_the_view_falls_behind_on_skips_to_its_screen_and_holds_no_other_
     }
     for _ in 0..400 {
         if flood.text().ends_with("$ after\x1b[0m\x1b[2;4H") {
+            let text = flood.text();
+            let (_, redraw) = text.rsplit_once("\x1b[?1049l").unwrap();
+            assert!(!redraw.contains("\x1b[?2004l"));
+            assert!(!redraw.contains("\x1b[?2004h"));
             assert!(
                 world
                     .tmux
@@ -3242,6 +3309,7 @@ mod real {
             let mut stdout = child.stdout.take().unwrap();
             let (to_app, events) = mpsc::channel(64);
             let (input, mut inputs) = mpsc::channel::<TerminalInput>(64);
+            let note_gate = self.tmp.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 loop {
@@ -3275,6 +3343,17 @@ mod real {
                         }
                         _ => continue,
                     };
+                    if bytes
+                        .windows(b"#{cursor_x}".len())
+                        .any(|s| s == b"#{cursor_x}")
+                        && note_gate.join("hold-note-snapshot").exists()
+                    {
+                        std::fs::write(note_gate.join("snapshot-waiting"), []).unwrap();
+                        until("test released the gated snapshot", || {
+                            note_gate.join("release-snapshot").exists()
+                        })
+                        .await;
+                    }
                     if stdin.write_all(&bytes).await.is_err() {
                         if let Some(delivery) = delivery {
                             delivery.failed_tail();
@@ -3586,6 +3665,9 @@ mod real {
         const RECEIVER: &str = r#"import os, pathlib, select, sys, time, tty
 root = pathlib.Path(sys.argv[1])
 tty.setraw(0)
+if sys.argv[3] == "during":
+    while not (root / "set-mode").exists():
+        time.sleep(0.01)
 os.write(1, b"note receiver" + b"\x1b[?2004" + sys.argv[2].encode() + b"\x1b[?2004$p")
 reply = b""
 while not reply.endswith(b"$y"):
@@ -3602,9 +3684,12 @@ while True:
 time.sleep(10)
 "#;
         const NOTE: &[u8] = b"\x1b[200~file.txt:1\nannotation\x1b[201~";
-        for enabled in [false, true] {
+        for (enabled, during) in [(false, false), (true, false), (false, true), (true, true)] {
             let rig = rig("tauminus-cold-note");
             let dir = &rig.server.0;
+            if during {
+                std::fs::write(dir.join("hold-note-snapshot"), []).unwrap();
+            }
             rig.server
                 .tmux(&[
                     "new-session",
@@ -3616,6 +3701,7 @@ time.sleep(10)
                     RECEIVER,
                     dir.to_str().unwrap(),
                     if enabled { "h" } else { "l" },
+                    if during { "during" } else { "before" },
                 ])
                 .await;
             let mode = if enabled {
@@ -3623,10 +3709,11 @@ time.sleep(10)
             } else {
                 b"\x1b[?2004;2$y"
             };
-            until("receiver confirmed its own mode", || {
-                std::fs::read(dir.join("mode")).is_ok_and(|reply| reply == mode)
-            })
-            .await;
+            let receiver_confirmed =
+                || std::fs::read(dir.join("mode")).is_ok_and(|reply| reply == mode);
+            if !during {
+                until("receiver confirmed its own mode", receiver_confirmed).await;
+            }
             let version = rig
                 .server
                 .tmux(&["display-message", "-p", "#{version}"])
@@ -3652,12 +3739,30 @@ time.sleep(10)
                 )
                 .await
                 .unwrap();
-            until("cold redraw completed", || !sink.drawn().is_empty()).await;
+            if during {
+                until("snapshot reached the fixture", || {
+                    dir.join("snapshot-waiting").exists()
+                })
+                .await;
+                std::fs::write(dir.join("set-mode"), []).unwrap();
+                until("receiver confirmed its own mode", receiver_confirmed).await;
+                let control = Arc::clone(&lock(&rig.tmuxes.controls)[&opened.control]);
+                let pane = Arc::clone(&lock(&control.panes)[&window.pane]);
+                until("pane output reached the pending capture", || {
+                    lock(&pane.state)
+                        .capture_paste
+                        .as_ref()
+                        .is_some_and(|p| p.enabled() == enabled)
+                })
+                .await;
+                std::fs::write(dir.join("release-snapshot"), []).unwrap();
+            }
+            until("redraw completed", || !sink.drawn().is_empty()).await;
             let verified = sink.text().contains("\x1b[?2004h");
             assert_eq!(
                 verified,
-                enabled && reports,
-                "server {version}, enabled {enabled}"
+                enabled && (reports || during),
+                "server {version}, enabled {enabled}, during capture {during}"
             );
             if verified {
                 assert!(
@@ -3671,7 +3776,11 @@ time.sleep(10)
             }
             std::fs::write(dir.join("finish"), []).unwrap();
             until("receiver drained its input", || dir.join("final").exists()).await;
-            let wanted = if verified { NOTE } else { &[] };
+            let wanted = if enabled && (reports || during) {
+                NOTE
+            } else {
+                &[]
+            };
             assert_eq!(std::fs::read(dir.join("final")).unwrap(), wanted);
         }
     }
