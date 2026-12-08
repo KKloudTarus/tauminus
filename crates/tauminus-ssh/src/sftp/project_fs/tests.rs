@@ -2535,6 +2535,13 @@ async fn pending_upload_cleanup_preserves_unconfirmed_owners_and_allows_retry() 
     ] {
         let job = cleanup_upload_job();
         write_pending_upload_fixture(&job, RECEIPTED_STAGE, recorded).await;
+        let receipt = std::fs::read_dir(&job.state)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().extension().is_some_and(|s| s == "discard"))
+            .unwrap()
+            .path();
+        let original_receipt = std::fs::read(&receipt).unwrap();
         let peer = cleanup_peer(current);
         let removes = Arc::clone(&peer.remove_calls);
         let session = connect_sftp(peer).await;
@@ -2553,7 +2560,76 @@ async fn pending_upload_cleanup_preserves_unconfirmed_owners_and_allows_retry() 
         let published = session.open_read(&job.remote).await.unwrap();
         assert_eq!(published.read(0, 4).await.unwrap(), b"note");
         published.close().await;
-        assert_eq!(std::fs::read_dir(&job.state).unwrap().count(), 1);
+        if recorded.is_none() || current.is_none() {
+            let err = session
+                .discard(&tauminus_app::ports::TransferJob::Upload(job.clone()))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(RECEIPTED_STAGE), "{err}");
+            assert_eq!(std::fs::read(&receipt).unwrap(), original_receipt);
+            assert_eq!(removes.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(!receipt.exists());
+        }
+        std::fs::remove_dir_all(job.state).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelling_an_upload_with_a_locked_older_stage_revokes_its_writable_receipt() {
+    use crate::sftp::transfer::{write_active_upload_fixture, write_pending_upload_fixture};
+    use tauminus_app::ports::{TransferJob, TransferProgress};
+    use tauminus_domain::Start;
+    const CURRENT: &str = "/project/report.tauminus-part-1234567890abcdef";
+    for current_locked in [false, true] {
+        let job = cleanup_upload_job();
+        let transfer = TransferJob::Upload(job.clone());
+        write_pending_upload_fixture(&job, RECEIPTED_STAGE, Some(17)).await;
+        write_active_upload_fixture(&job, CURRENT, 17).await;
+        let mut peer = cleanup_peer(Some(17));
+        let mut current = peer.files[RECEIPTED_STAGE].clone();
+        current.data = b"no".to_vec();
+        peer.files.insert(CURRENT.into(), current);
+        peer.locked_upload_stage = Some(RECEIPTED_STAGE);
+        peer.deny_remove = current_locked;
+        let session = connect_sftp(peer).await;
+        assert_eq!(
+            session.resume_plan(&transfer).await.unwrap(),
+            Start::Resume { offset: 2 }
+        );
+        session.discard(&transfer).await.unwrap_err();
+        assert_eq!(session.resume_plan(&transfer).await.unwrap(), Start::Fresh);
+        assert_eq!(session.raw.lstat(CURRENT).await.is_ok(), current_locked);
+        let old = session.open_read(RECEIPTED_STAGE).await.unwrap();
+        assert_eq!(old.read(0, 8).await.unwrap(), b"previous");
+        old.close().await;
+        let entries: Vec<_> = std::fs::read_dir(&job.state)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|p| p.extension().is_some_and(|s| s == "discard"))
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .any(|p| p.extension().is_some_and(|s| s == "discards")),
+            current_locked
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|p| p.extension().is_some_and(|s| s == "part"))
+        );
+        let (progress, observed) = tokio::sync::watch::channel(TransferProgress::default());
+        let (_active, cancel) = tokio::sync::watch::channel(());
+        assert_eq!(session.upload(&job, progress, cancel).await.unwrap(), 4);
+        assert_eq!(observed.borrow().resumed_from, 0);
+        let published = session.open_read(&job.remote).await.unwrap();
+        assert_eq!(published.read(0, 4).await.unwrap(), b"note");
+        published.close().await;
         std::fs::remove_dir_all(job.state).unwrap();
     }
 }
@@ -2936,6 +3012,7 @@ struct Peer {
     removed: Arc<Notify>,
     remove_calls: Arc<AtomicUsize>,
     deny_remove: bool,
+    locked_upload_stage: Option<&'static str>,
     extended_size: Arc<AtomicUsize>,
     tighten_on_write: Option<&'static str>,
     tighten_during_close: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -2986,6 +3063,7 @@ impl Peer {
             removed: Arc::default(),
             remove_calls: Arc::default(),
             deny_remove: false,
+            locked_upload_stage: None,
             extended_size: Arc::default(),
             tighten_on_write: None,
             tighten_during_close: None,
@@ -3648,6 +3726,7 @@ impl Handler for Peer {
         self.upload_request("remove").await?;
         self.remove_calls.fetch_add(1, Ordering::Relaxed);
         if self.deny_remove
+            || self.locked_upload_stage == Some(path.as_str())
             || matches!(
                 self.failure,
                 Some(PeerFailure::StageRemove | PeerFailure::RenameRollbackRemove)

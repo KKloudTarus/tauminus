@@ -2175,19 +2175,12 @@ pub struct Upload {
     pub owner: u64,
 }
 
-/// The selected local file held across automatic reconnects for a single upload run.
-#[derive(Debug)]
-pub struct PinnedUploadSource {
-    pub file: tokio::fs::File,
-    pub identity: DirIdentity,
-    pub metadata: std::fs::Metadata,
-}
-
 /// A new explicit run selects its source again. Automatic attempts share the
 /// open file and the one-time invalidation of the previous writable receipt.
 #[derive(Debug, Default)]
 pub struct UploadAttempt {
-    pub source: Option<PinnedUploadSource>,
+    /// Owned by the SFTP adapter. The queue retains this token for the run.
+    pub source: Option<Box<dyn std::any::Any + Send + Sync>>,
     pub retire_previous: Arc<std::sync::atomic::AtomicBool>,
     pub interactive: bool,
     pub approval: Option<crate::FileVersion>,
