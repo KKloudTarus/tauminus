@@ -3,7 +3,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -348,7 +348,7 @@ describe("OSC 52 clipboard policy", () => {
   it("can allow a blocked terminal clipboard write from the phone status bar", async () => {
     await page.viewport(390, 844);
     const backend = new FakeClipboardBackend();
-    const shell = new AppShell({
+    const shell = new Workbench({
       sessions: new FakeSessions(),
       hosts: fakeHosts(),
       vault: fakeVault(),
@@ -359,7 +359,7 @@ describe("OSC 52 clipboard policy", () => {
       clipboardGate: backend.client,
     });
     try {
-      shell.connect(hostSpec("h-1", "app-box"));
+      shell.tabs.connect(hostSpec("h-1", "app-box"));
       await render(<Root shell={shell} />);
       const controller = shell.workspace.terminal(shell.workspace.activeTab!.focused)!;
       await expect.poll(() => controller.status.kind).toBe("running");
