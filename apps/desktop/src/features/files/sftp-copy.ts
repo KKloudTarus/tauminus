@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { EntryView, FilesClient, Listing } from "@/ipc/index.ts";
+import type { EntryView, FilesClient, Listing, TransferView } from "@/ipc/index.ts";
 import { numberedCopyName } from "@/ipc/file-names.ts";
 import { joinPath } from "./files-store.ts";
 
@@ -454,7 +454,10 @@ class CopyRegistry {
     });
   }
 
-  resolved(id: number, status: "skipped" | "renamed", path: string) {
+  resolved = (before: TransferView, after: TransferView) => {
+    const skipped = after.status.kind === "skipped";
+    if (!skipped && before.destination === after.destination) return;
+    const { id, destination: path } = after;
     const groups = this.#state.groups.map((group) => {
       if (!group.roots.some((root) => root.transfer === id)) return group;
       const last = /^[a-z]:|^\\\\/i.test(path)
@@ -463,14 +466,14 @@ class CopyRegistry {
       const roots = group.roots.flatMap((root) =>
         root.transfer !== id
           ? [root]
-          : status === "skipped"
+          : skipped
             ? []
             : [{ ...root, targetName: path.slice(last + 1) }],
       );
       return { ...group, roots };
     });
     this.#publish({ ...this.#state, groups });
-  }
+  };
 
   finish(group: CopyGroup, listed: ReadonlySet<number> | undefined) {
     const previous = this.#state.groups;

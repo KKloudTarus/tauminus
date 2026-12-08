@@ -695,10 +695,7 @@ export function SftpPage({
         reveal={showDestination}
         hostNames={hostNames}
         onResolved={(before, after) => {
-          if (after.status.kind === "skipped")
-            registry.resolved(after.id, "skipped", after.destination);
-          else if (after.destination !== before.destination)
-            registry.resolved(after.id, "renamed", after.destination);
+          registry.resolved(before, after);
           void source.store.refreshQueue();
           void destination.store.refreshQueue();
         }}
