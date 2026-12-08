@@ -2265,6 +2265,18 @@ async fn attention_edges_travel_with_the_published_row_and_never_replay_on_subsc
     };
     assert!(rows[0].unseen);
 
+    let mut failed = rows[0].clone();
+    let observation = AttentionObservation::from(&failed);
+    for (desktop, phone, expected) in [
+        (false, false, None),
+        (true, false, Some(Notice::Failed)),
+        (false, true, Some(Notice::Failed)),
+    ] {
+        failed.unseen = desktop;
+        failed.phone_unseen = phone;
+        assert_eq!(observation.edge(None, &failed), expected);
+    }
+
     // A seen update and a working row can still carry the last failed result.
     world.agents.seen(&key).unwrap();
     assert_eq!(next_edge(&mut stream).await, None);

@@ -169,6 +169,9 @@ impl Watcher {
                 notices.lock().gate.remove(&key);
             }
             ListEvent::Change(AgentChange::Row(row, kind)) => {
+                let kind = kind.filter(|notice| {
+                    !matches!(notice, Notice::Completed | Notice::Failed) || row.unseen
+                });
                 let current = Observation::from(row.as_ref());
                 let last = self.known.insert(row.key.clone(), current.clone());
                 let finished = last
@@ -506,6 +509,32 @@ mod tests {
         let serial = agents.sessions.row(&key).unwrap().state.result_serial();
         assert!(serial > 0);
         let notices = app.state::<AgentNotices>();
+        let other = SessionKey::new(
+            HostRef::Local,
+            RuntimeInstance::tmux(42, 1000),
+            RuntimeId::parse("$2").unwrap(),
+        );
+        agents
+            .sessions
+            .discovered(other.clone(), None, None, None)
+            .unwrap();
+        let due = notices
+            .lock()
+            .gate
+            .report(Duration::ZERO, &key, Notice::Completed)
+            .unwrap();
+        crate::agents::agent_seen(
+            app.state(),
+            app.state(),
+            AgentKeyView::from(&other),
+            Some(crate::layout::PaneLayoutClass::Desktop),
+            Some("0".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            notices.lock().gate.take(due, &key, None, |_| true),
+            Some(Notice::Completed)
+        );
         for (at, observed, expected) in [
             (0, Some(serial - 1), Some(Notice::Completed)),
             (10, Some(serial), None),

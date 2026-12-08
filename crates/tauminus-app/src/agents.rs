@@ -363,8 +363,8 @@ impl AttentionObservation {
             return None;
         }
         match row.state.result()? {
-            TurnResult::Failed if row.unseen => Some(Notice::Failed),
-            TurnResult::Completed if row.unseen => Some(Notice::Completed),
+            TurnResult::Failed if row.unseen || row.phone_unseen => Some(Notice::Failed),
+            TurnResult::Completed if row.unseen || row.phone_unseen => Some(Notice::Completed),
             TurnResult::Interrupted => Some(Notice::Interrupted),
             _ => None,
         }

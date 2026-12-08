@@ -260,7 +260,12 @@ export class AgentsStore {
     const before = this.#snapshot.rows;
     this.#rows = applyAgentEvent(this.#rows, event);
     if (event.kind === "row" && event.attention) {
-      for (const listener of this.#attention) listener(event.row, event.attention);
+      const { attention, row } = event;
+      const result = attention === "completed" || attention === "failed";
+      const unseen = this.#device === "phone" ? row.phoneUnseen : row.unseen;
+      if (!result || unseen) {
+        for (const listener of this.#attention) listener(row, attention);
+      }
     }
     for (const [id, { row: previous }] of this.#cancels) {
       const next = this.#rows.get(id);

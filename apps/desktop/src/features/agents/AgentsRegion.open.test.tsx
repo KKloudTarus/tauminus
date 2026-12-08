@@ -158,9 +158,9 @@ const AGENT_PANE = 7000;
  * A connected saved host whose agent session has `count` windows: the agent
  * runs in the last one, the others are shells the person added.
  */
-async function agentWithShells(count: number) {
+async function agentWithShells(count: number, client?: FakeAgents) {
   const links = new DrivenLinks();
-  const { app, agents, host } = await setup({ links });
+  const { app, agents, host } = await setup({ links, ...(client && { agents: client }) });
   links.emit(connectedLink());
   const instance = fakeRuntimeControls.instance(host.id);
   const id = "$5";
@@ -504,6 +504,34 @@ describe("Needs input", () => {
       .toHaveAttribute("aria-expanded", "true");
     await expect.element(queue.getByText("app.log", { exact: true })).toBeVisible();
     await expect.element(queue.getByRole("button", { name: "Retry app.log" })).toBeVisible();
+  });
+
+  it("uses a replayed failed row as a baseline without marking the hidden pane", async () => {
+    const client = new FakeAgents();
+    const list = client.list.bind(client);
+    let replay!: Parameters<FakeAgents["list"]>[0];
+    vi.spyOn(client, "list").mockImplementation((receive) => {
+      replay = receive;
+      return list(receive);
+    });
+    const { app, host, key, agentWindow } = await agentWithShells(2, client);
+    await show(app);
+    await rowButton(/^work/).click();
+    await allRunning(app, 2);
+    const pane = app.workspace.terminal(paneOfWindow(app, agentWindow)!)!;
+    expect(app.tabs.connectHost(host).ok).toBe(true);
+    const row = client.rows().find((item) => item.key.runtimeId === key.runtimeId)!;
+    const failed = {
+      ...row,
+      activity: "idle",
+      result: "failed",
+      resultSerial: "7",
+      unseen: true,
+    } as const;
+    replay({ kind: "rows", rows: [failed] });
+    expect(pane.getActivity()).toBe("idle");
+    replay({ kind: "row", row: { ...failed, resultSerial: "8" }, attention: "failed" });
+    await expect.poll(pane.getActivity).toBe("error");
   });
 
   it("marks an offscreen agent pane for fresh input and failure, and clears its mark when shown", async () => {
