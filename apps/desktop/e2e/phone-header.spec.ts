@@ -10,7 +10,7 @@ async function checkHeaderSearch(page: Page) {
   const size = await search.boundingBox();
   expect(size?.width).toBeGreaterThanOrEqual(44);
   expect(size?.height).toBeGreaterThanOrEqual(44);
-  await search.click();
+  await search.tap();
   const palette = page.getByRole("dialog", { name: "Command palette" });
   const input = palette.getByRole("combobox", { name: "Search commands" });
   await expect(input).toBeFocused();
@@ -18,7 +18,7 @@ async function checkHeaderSearch(page: Page) {
   await expect(palette).toHaveCount(0);
 }
 
-test.use({ viewport: { width: 390, height: 420 }, reducedMotion: "reduce" });
+test.use({ viewport: { width: 390, height: 420 }, reducedMotion: "reduce", hasTouch: true });
 
 test("uses the host list's scroll position and opens Add host from its compact heading", async ({
   page,
@@ -35,6 +35,17 @@ test("uses the host list's scroll position and opens Add host from its compact h
   await expect(banner.getByText("10 hosts, 1 connected")).toBeVisible();
 
   const main = page.getByRole("main", { name: "Hosts" });
+  const footer = page.getByRole("contentinfo", { name: "Status bar" });
+  await Promise.all(
+    [banner, main, footer, tabs].map((landmark) => expect(landmark).toHaveCount(1)),
+  );
+  expect(
+    await main.evaluate((el) => [
+      el.previousElementSibling?.tagName,
+      el.nextElementSibling?.tagName,
+      el.nextElementSibling?.nextElementSibling?.tagName,
+    ]),
+  ).toEqual(["HEADER", "FOOTER", "NAV"]);
   await expect(main).toHaveClass("tm-phone-main");
   await expect(main).toHaveCSS("overflow-y", "auto");
   expect(

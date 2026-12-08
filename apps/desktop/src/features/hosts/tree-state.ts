@@ -115,8 +115,8 @@ export class TreeState {
    * applied on top of them, in order, and the result is saved. Of two
    * overlapping loads only the later one lands.
    */
-  async load(): Promise<void> {
-    if (!this.#client) return;
+  async load(): Promise<boolean> {
+    if (!this.#client) return true;
     // A load that starts over an unsettled one keeps that one's changes.
     const journal: Change[] = [...(this.#journal ?? [])];
     this.#journal = journal;
@@ -125,13 +125,13 @@ export class TreeState {
       saved = await this.#client.openBranches(this.#device);
     } catch (error) {
       this.#onError(`The open hosts and projects could not be read: ${messageOf(error)}`);
-      if (this.#journal !== journal) return;
+      if (this.#journal !== journal) return false;
       this.#journal = undefined;
       // The saves held back for the load run now.
       if (journal.length > 0) this.#commit();
-      return;
+      return false;
     }
-    if (this.#journal !== journal) return;
+    if (this.#journal !== journal) return false;
     this.#journal = undefined;
     this.#hostsOpen = saved.hostsOpen;
     this.#projectsOpen = saved.projectsOpen;
@@ -149,6 +149,7 @@ export class TreeState {
     }
     if (journal.length > 0) this.#commit();
     else this.#changed();
+    return true;
   }
 
   isOpen(key: NodeKey): boolean {
