@@ -1851,6 +1851,7 @@ impl crate::ports::AgentRuntime for Sessions {
         let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         Box::pin(async move {
             Ok(crate::ports::AgentStarted {
+                session: None,
                 key: SessionKey::new(
                     start.host.clone(),
                     tauminus_domain::RuntimeInstance::tmux(4242, 1_700_000_000),

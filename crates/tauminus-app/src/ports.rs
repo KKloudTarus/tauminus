@@ -3888,9 +3888,17 @@ impl PartialEq for AgentLink {
 
 impl Eq for AgentLink {}
 
+/// The broker paths for this guarded launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardSession {
+    pub socket: String,
+    pub spool: String,
+}
+
 /// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStart {
+    pub guard: Option<GuardSession>,
     pub host: HostRef,
     /// The saved link this request was made on, when managed by the host monitor.
     pub link: Option<AgentLink>,
@@ -3913,6 +3921,8 @@ pub struct AgentStart {
 /// A started agent session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStarted {
+    /// The runtime launch token exported as `TAUMINUS_SESSION`.
+    pub session: Option<tauminus_domain::agent_launch::LaunchToken>,
     /// The new runtime session: the record's identity.
     pub key: tauminus_domain::SessionKey,
     /// The launch's key, as `TAUMINUS_AGENT`: the journal names the launch

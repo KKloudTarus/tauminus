@@ -79,13 +79,7 @@ fn the_matrix_serialises_to_the_ipc_type_the_launcher_and_settings_read() {
     );
 
     let codex = &rows[1];
-    assert_eq!(codex["guardedLaunch"]["state"], "unavailable");
-    assert!(
-        codex["guardedLaunch"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("Codex")
-    );
+    assert_eq!(codex["guardedLaunch"]["state"], "available");
     assert_eq!(codex["status"], "osc7501");
     assert_eq!(codex["preToolHook"]["state"], "needsConsent");
     assert_ne!(codex["preToolHook"]["reason"].as_str().unwrap(), "");
@@ -102,6 +96,13 @@ fn the_matrix_serialises_to_the_ipc_type_the_launcher_and_settings_read() {
 #[test]
 fn the_matrix_follows_the_host_family_it_is_asked_for() {
     let windows = serde_json::to_value(agent_capabilities(Some(HostFamilyView::Windows))).unwrap();
+    assert_eq!(windows[1]["guardedLaunch"]["state"], "unavailable");
+    assert!(
+        windows[1]["guardedLaunch"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Windows")
+    );
     let claude = &windows[0];
     assert_eq!(claude["status"], "osc7501");
     assert_eq!(claude["preToolHook"]["state"], "unavailable");
@@ -112,8 +113,14 @@ fn the_matrix_follows_the_host_family_it_is_asked_for() {
             .contains("Windows")
     );
 
-    // The CLI cannot enforce the guard on any host family.
     let unknown = serde_json::to_value(agent_capabilities(None)).unwrap();
+    assert_eq!(unknown[1]["guardedLaunch"]["state"], "limited");
+    assert!(
+        unknown[1]["guardedLaunch"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("POSIX")
+    );
     let claude = &unknown[0];
     assert_eq!(claude["preToolHook"]["state"], "limited");
     assert!(
@@ -1177,6 +1184,7 @@ mod runtime {
             );
             let launch = LaunchToken::from_bytes([3; 16]);
             let start = AgentStart {
+                guard: None,
                 link: None,
                 host: host.clone(),
                 cli: AgentCli::Codex,
@@ -1280,7 +1288,7 @@ mod runtime {
             },
             0,
         );
-        let launch = LaunchGuard::new(Arc::clone(&broker), Arc::new(Links), true);
+        let launch = LaunchGuard::new(Arc::clone(&broker), Arc::new(Links), |_| true);
         let tmux = Arc::new(Tmux::default());
         let inner: Arc<dyn AgentRuntime> = Arc::new(tauminus_agents::TmuxAgentRuntime::new(
             Arc::new(Inventory),
@@ -3291,6 +3299,7 @@ mod runtime {
         let agent = LaunchToken::from_bytes([61; 16]);
         let sessions = Arc::new(AgentSessions::new(
             Arc::new(Fixed(AgentStarted {
+                session: None,
                 key: key.clone(),
                 agent: agent.clone(),
                 conversation: None,

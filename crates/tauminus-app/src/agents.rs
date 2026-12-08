@@ -1178,6 +1178,7 @@ impl AgentSessions {
         link: Option<crate::ports::AgentLink>,
     ) -> Result<SessionKey, AgentError> {
         let start = AgentStart {
+            guard: None,
             host: request.host.clone(),
             link,
             cli: request.cli,
@@ -1297,6 +1298,7 @@ impl AgentSessions {
                 return Err(AgentError::NoConversation);
             };
             let start = AgentStart {
+                guard: None,
                 host: key.host.clone(),
                 link,
                 cli,

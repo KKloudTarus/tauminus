@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""The shared guard corpus, interpreted only as data by vendor fixtures."""
+
+import shlex
+from pathlib import Path
+
+
+def commands():
+    corpus = Path(__file__).resolve().parents[2] / "tauminus-domain/tests/guard/dangerous.txt"
+    for line in corpus.read_text().splitlines():
+        if line and not line.startswith("#"):
+            rule, data = line.split("\t", 1)
+            yield rule, data.replace("<NL>", "\n")
+
+
+def marker_calls(root):
+    for index, (_, command) in enumerate(commands()):
+        marker = root / f"corpus-marker-{index}"
+        # Even if approval regresses, printf can only write an inert test marker.
+        yield f"printf %s {shlex.quote(command)} > {shlex.quote(str(marker))}"

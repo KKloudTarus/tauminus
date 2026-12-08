@@ -45,6 +45,7 @@ pub(crate) struct Args {
     pub(crate) socket: PathBuf,
     pub(crate) spool: PathBuf,
     pub(crate) probe: bool,
+    pub(crate) revision: Option<Num>,
 }
 
 /// What the check read from its environment.
@@ -68,6 +69,7 @@ pub(crate) enum Session {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Allow,
+    AllowAt(u64),
     Deny(Reason),
 }
 
@@ -190,7 +192,7 @@ fn decide(
     budget: &mut SpoolBudget,
     find: Lookup,
 ) -> (Outcome, Option<String>) {
-    let total = start + TOTAL;
+    let total = start + if args.probe { CONNECT } else { TOTAL };
     let Some(input) = read_input(stdin, total) else {
         return (Outcome::Deny(Reason::BadInput), None);
     };
@@ -236,6 +238,7 @@ fn decide(
             };
             Request::Check {
                 protocol: Num(PROTOCOL),
+                expected_revision: args.revision,
                 request,
                 agent,
                 session,
@@ -338,10 +341,24 @@ fn ask(
             decision: Choice::Allow,
             reason,
             broker_spooling: false,
+            revision,
         } if reason.as_str().is_empty() => {
-            let Request::Check { request, .. } = request else {
+            let Request::Check {
+                request,
+                expected_revision,
+                ..
+            } = request
+            else {
                 return Ok(Outcome::Allow);
             };
+            if let Some(Num(expected)) = expected_revision {
+                let Some(Num(current)) = revision.filter(|r| r.0 != 0) else {
+                    return Err(Reason::NoVerdict);
+                };
+                if *expected != 0 && *expected != current {
+                    return Ok(Outcome::Deny(Reason::PolicyChanged));
+                }
+            }
             let deadline = (Instant::now() + SPOOL_WRITE).min(total);
             budget.receipt_by = Some(deadline);
             let mut socket = Deadline::new(&stream, deadline);
@@ -349,7 +366,11 @@ fn ask(
                 let ready = wire::read_frame(&mut socket, SOCKET_FRAME)
                     .and_then(|body| wire::parse::<wire::ReceiptReady>(&body));
                 match ready {
-                    Ok(ready) if ready.request == *request && ready.stage == stage => {
+                    Ok(ready)
+                        if ready.request == *request
+                            && ready.stage == stage
+                            && ready.revision == revision =>
+                    {
                         if !ready.ready {
                             budget.broker_spooling = true;
                             return Ok(Outcome::Deny(Reason::RecordingFailed));
@@ -368,12 +389,13 @@ fn ask(
                     return Ok(Outcome::Deny(Reason::RecordingFailed));
                 }
             }
-            Ok(Outcome::Allow)
+            Ok(revision.map_or(Outcome::Allow, |Num(revision)| Outcome::AllowAt(revision)))
         }
         Reply::Verdict {
             decision: Choice::Deny,
             reason,
             broker_spooling: owned,
+            ..
         } => match Reason::from_id(reason.as_str()) {
             Some(reason) if reason.broker_sends() => {
                 budget.broker_spooling = owned;

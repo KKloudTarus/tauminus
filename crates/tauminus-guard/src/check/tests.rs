@@ -30,6 +30,7 @@ impl Setup {
         let folder = dir.path().join("guard");
         sys::create_private_dir(&folder).unwrap();
         let args = Args {
+            revision: None,
             socket: folder.join("00-11.sock"),
             spool: dir.path().join("spool/00-11.jsonl"),
             probe: false,
@@ -72,7 +73,7 @@ impl Setup {
                         &spool,
                         agent,
                         session.as_ref(),
-                        request,
+                        (request, None),
                         sync_candidate,
                     );
                 }
@@ -416,6 +417,7 @@ fn a_disconnected_hook_cannot_turn_a_durable_release_into_a_delivery() {
     wire::write_frame(
         &mut socket,
         &Request::Check {
+            expected_revision: None,
             protocol: Num(PROTOCOL),
             request: key.clone(),
             agent: key.clone(),
@@ -467,6 +469,7 @@ fn an_allow_verdict_allows_and_the_request_carries_the_call() {
         session,
         cwd,
         command,
+        expected_revision: None,
     }) = read.recv().unwrap()
     else {
         panic!("not a check");
@@ -544,11 +547,13 @@ fn broker_full_is_spooled() {
 fn replies_that_do_not_say_allow_deny() {
     let odd = [
         Reply::Verdict {
+            revision: None,
             broker_spooling: false,
             decision: Choice::Allow,
             reason: Text::new("check-failed".to_owned()).unwrap(),
         },
         Reply::Verdict {
+            revision: None,
             broker_spooling: false,
             decision: Choice::Deny,
             reason: Text::new("made-up".to_owned()).unwrap(),
@@ -628,6 +633,7 @@ fn unsafe_folders_and_sockets_are_refused_before_connecting() {
         Outcome::Deny(Reason::NoBroker)
     );
     let relative = Args {
+        revision: None,
         socket: "guard/00-11.sock".into(),
         ..setup.args.clone()
     };

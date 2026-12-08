@@ -47,6 +47,7 @@ fn register(agent: &Key) -> FromDesktop {
 
 fn check(agent: &Key, command: &str) -> Request {
     Request::Check {
+        expected_revision: None,
         request: Key::new("00112233445566778899aabbccddeeff").unwrap(),
         protocol: Num(PROTOCOL),
         agent: agent.clone(),

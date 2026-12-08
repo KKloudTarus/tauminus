@@ -67,6 +67,7 @@ impl AgentRuntime for FakeRuntime {
             self.starts.lock().unwrap().push(start.clone());
             let agent = self.same_agent.lock().unwrap().clone();
             Ok(crate::ports::AgentStarted {
+                session: None,
                 key: key_on(&start.host, n),
                 agent: agent.unwrap_or_else(|| token(n)),
                 // As the real runtime: Claude Code's new conversation gets an id.
@@ -401,6 +402,7 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
             folder: Some("/srv/db".into()),
             project: Some(project()),
             started: crate::ports::AgentStarted {
+                session: None,
                 key: found.clone(),
                 agent: token(50),
                 conversation: None,
@@ -2805,6 +2807,7 @@ async fn two_starts_completed_in_reverse_order_sort_by_their_creation() {
     // sessions were created in the same second.
     reply_younger
         .send(crate::ports::AgentStarted {
+            session: None,
             key: key_on(&web, 2),
             agent: token(2),
             conversation: None,
@@ -2816,6 +2819,7 @@ async fn two_starts_completed_in_reverse_order_sort_by_their_creation() {
     let younger = second_start.await.unwrap().unwrap();
     reply_older
         .send(crate::ports::AgentStarted {
+            session: None,
             key: key_on(&web, 1),
             agent: token(1),
             conversation: None,
@@ -3230,6 +3234,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
         let key = self.key.clone().unwrap();
         Box::pin(async move {
             Ok(crate::ports::AgentStarted {
+                session: None,
                 key,
                 agent: token(n),
                 conversation: None,

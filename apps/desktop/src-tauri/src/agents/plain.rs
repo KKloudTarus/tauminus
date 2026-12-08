@@ -161,6 +161,12 @@ pub(crate) async fn agent_open_plain(
                 .await
                 .map_err(|why| AgentError::Runtime(AgentRuntimeError::Unavailable(why)))?;
         }
+        if request.cli == AgentCli::Codex {
+            return Err(AgentError::Runtime(AgentRuntimeError::Unavailable(
+                "Guarded Codex requires a tmux session.".into(),
+            ))
+            .into());
+        }
         return Err(AgentError::Runtime(guarded_start()).into());
     }
     let (preflight_book, folders) = preflight
