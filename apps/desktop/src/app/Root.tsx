@@ -54,6 +54,7 @@ import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
 import { useKeymap } from "./use-keymap.ts";
 import { useFrame } from "./Frame.tsx";
+import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
 import { ResponsiveFrame } from "./ResponsiveFrame.tsx";
 import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
@@ -78,6 +79,7 @@ export function Root({
   editor?: EditorStore;
 }) {
   const { workspace } = shell;
+  const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const { tabs, activeTabId } = useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
   const active = tabs.find((tab) => tab.id === activeTabId);
   const focusedController = active ? workspace.terminal(active.focused) : undefined;
@@ -238,6 +240,7 @@ export function Root({
   return (
     <ToastProvider>
       <ResponsiveFrame
+        git={inspector?.git}
         shell={shell}
         status={statusHostOf(focusedSpec)}
         statusExtra={
@@ -371,7 +374,7 @@ export function Root({
               className="pointer-events-none absolute inset-x-0 top-0 z-10 h-0.5 bg-prod"
             />
           )}
-          <TabStrip shell={shell} />
+          {!phone && <TabStrip shell={shell} />}
           <FirstLaunchHint shell={shell} />
           <AutoInputReport store={shell.automaticInput} />
           {project && <MissingSpaceBanner shell={shell} project={project} />}
@@ -456,8 +459,8 @@ export function Root({
                       workspace={workspace}
                       broadcast={shell.broadcast}
                       tab={active}
-                      maximized={maximized === active.id}
-                      onRestore={() => shell.toggleMaximize(active.id)}
+                      maximized={phone || maximized === active.id}
+                      onRestore={phone ? undefined : () => shell.toggleMaximize(active.id)}
                       onSpace={shell.setWorkArea}
                       projectOf={projectOf}
                       onUnlockVault={(retry) => shell.unlockVaultThen(retry)}

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type ReactNode, useSyncExternalStore } from "react";
+import type { GitClient } from "@/ipc/git.ts";
 import type { AppShell } from "@/app/shell.ts";
 import { IconButton } from "@/design/Button.tsx";
 import { Search } from "@/design/icons.tsx";
 import { useTabRefs } from "@/features/hosts/host-nodes.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import { unlistedHosts } from "@/features/hosts/host-tree.ts";
+import { PhoneTerminal } from "./PhoneTerminal.tsx";
 import { PhoneHeader, PhoneListScreen } from "./PhoneHeader.tsx";
 import type { MainScreen, PhoneRoute } from "./phone-routes.ts";
 
@@ -44,18 +46,24 @@ function AgentsScreen({ shell, children }: { shell: AppShell; children: ReactNod
 export function PhoneScreen({
   screen,
   shell,
-  title,
+  git,
   onSearch,
   onBack,
   children,
 }: {
   screen: PhoneRoute;
   shell: AppShell;
-  title: string;
+  git?: GitClient | undefined;
   onSearch: () => void;
   onBack: (parent: MainScreen) => void;
   children: ReactNode;
 }) {
+  if (screen === "Terminal")
+    return (
+      <PhoneTerminal shell={shell} git={git}>
+        {children}
+      </PhoneTerminal>
+    );
   if (screen === "Hosts") return <HostsScreen shell={shell}>{children}</HostsScreen>;
   if (screen === "Agents") return <AgentsScreen shell={shell}>{children}</AgentsScreen>;
   if (screen === "More") return <PhoneListScreen header={{ screen }}>{children}</PhoneListScreen>;
@@ -63,11 +71,7 @@ export function PhoneScreen({
   return (
     <>
       <header className="tm-phone-screen-banner">
-        {screen === "Terminal" ? (
-          <PhoneHeader screen={screen} title={title || screen} trailing={search} />
-        ) : (
-          <PhoneHeader screen={screen} onBack={onBack} trailing={search} />
-        )}
+        <PhoneHeader screen={screen} onBack={onBack} trailing={search} />
       </header>
       {screen === "Start" ? (
         <div className="tm-phone-main">{children}</div>

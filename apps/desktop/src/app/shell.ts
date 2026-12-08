@@ -1308,6 +1308,7 @@ export class AppShell {
   setPhoneTerminalVisible(visible: boolean): void {
     if (this.#phoneTerminalVisible === visible) return;
     this.#phoneTerminalVisible = visible;
+    this.#syncWatched();
     this.#set({ ...this.#state });
   }
 
@@ -3576,7 +3577,11 @@ export class AppShell {
     const rect = opener.getBoundingClientRect();
     const at = { x: rect.left + 16, y: rect.bottom + 2, opener };
     const target = project ? ({ kind: "project", project } as const) : this.#newTabTarget();
-    this.#set({ ...this.#state, tabLauncher: { at, target, menuId, fromStrip: !project } });
+    this.#set({
+      ...this.#state,
+      navSheet: this.#layoutClass === "phone" ? false : this.#state.navSheet,
+      tabLauncher: { at, target, menuId, fromStrip: !project },
+    });
   }
 
   closeTabLauncher(refocus: boolean): void {
@@ -3977,6 +3982,7 @@ export class AppShell {
     if (this.#layoutClass === device) return;
     this.#layoutClass = device;
     this.workspace.setLayoutClass(device);
+    this.#syncWatched();
     this.agentSessions?.setDevice(device);
     void this.loadDeviceTree();
     this.#set({ ...this.#state });
@@ -4364,7 +4370,12 @@ export class AppShell {
       for (const pane of paneIds(tab.root)) {
         this.workspace
           .terminal(pane)
-          ?.setWatched(tab.id === activeTabId && (maximized !== tab.id || pane === tab.focused));
+          ?.setWatched(
+            tab.id === activeTabId &&
+              (this.#layoutClass === "phone"
+                ? this.#phoneTerminalVisible && pane === tab.focused
+                : maximized !== tab.id || pane === tab.focused),
+          );
       }
     }
   }

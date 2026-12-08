@@ -263,7 +263,7 @@ describe("HostsPanel", () => {
     const links = new DrivenLinks();
     const { app } = await setup({ links });
     await render(
-      <PhoneScreen screen="Hosts" shell={app} title="" onBack={() => {}} onSearch={() => {}}>
+      <PhoneScreen screen="Hosts" shell={app} onBack={() => {}} onSearch={() => {}}>
         <HostsPanel shell={app} onConnect={() => {}} />
       </PhoneScreen>,
     );

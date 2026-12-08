@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
 
 import { Button } from "@/design/Button.tsx";
+import type { GitClient } from "@/ipc/git.ts";
 import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
 import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
@@ -13,10 +14,11 @@ import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
 import type { AppShell } from "./shell.ts";
 
 interface ResponsiveFrameProps extends FrameProps {
+  git?: GitClient | undefined;
   shell: AppShell;
 }
 
-export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
+export function ResponsiveFrame({ shell, git, ...desktop }: ResponsiveFrameProps) {
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const [hostSlot] = useState(slotHost);
   const hostView = <Mount host={hostSlot} className="flex h-full min-h-0 w-full flex-1 flex-col" />;
@@ -27,7 +29,13 @@ export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
   return (
     <>
       {phone ? (
-        <PhoneWorkspace shell={shell} hosts={hostView} hostSlot={hostSlot} frame={desktop} />
+        <PhoneWorkspace
+          git={git}
+          shell={shell}
+          hosts={hostView}
+          hostSlot={hostSlot}
+          frame={desktop}
+        />
       ) : (
         <Frame {...desktop} sidebar={hostView} />
       )}
@@ -49,11 +57,13 @@ export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
 
 function PhoneWorkspace({
   shell,
+  git,
   frame,
   hosts,
   hostSlot,
 }: {
   shell: AppShell;
+  git?: GitClient | undefined;
   frame: FrameProps;
   hosts: ReactNode;
   hostSlot: HTMLElement;
@@ -61,6 +71,7 @@ function PhoneWorkspace({
   const [tab, setTab] = useState<PhoneTab>("Terminal");
   const active = frame.navSheet ? "Hosts" : tab === "Hosts" ? "Terminal" : tab;
   const go = (next: PhoneTab) => {
+    if (shell.getState().tabLauncher) shell.closeTabLauncher(false);
     shell.setPhoneTerminalVisible(next === "Terminal");
     frame.onNavSheetChange(next === "Hosts");
     shell.closeStart(false);
@@ -70,26 +81,21 @@ function PhoneWorkspace({
     const list = shell.agentSessions?.getSnapshot();
     return list?.loaded && !list.error ? list.needsInput : undefined;
   });
-  const activeTab = useSyncExternalStore(
-    shell.workspace.subscribe,
-    () => shell.workspace.activeTab?.id,
-  );
-  const title = useSyncExternalStore(shell.tabNames.subscribe, () =>
-    activeTab ? shell.tabNames.nameOf(activeTab) : "",
-  );
+  const launcherOpen = useSyncExternalStore(shell.subscribe, () => !!shell.getState().tabLauncher);
   useLayoutEffect(() => {
     shell.setFrameMode("narrow", "phone");
     if (hostSlot.querySelector("dialog[open]")) shell.setNavSheet(true);
     return () => {
       if (!phoneLayout()) {
+        if (shell.getState().tabLauncher) shell.closeTabLauncher(false);
         shell.selectDeviceLayout("desktop");
         shell.setPhoneTerminalVisible(true);
       }
     };
   }, [hostSlot, shell]);
   useLayoutEffect(() => {
-    shell.setPhoneTerminalVisible(active === "Terminal");
-  }, [active, shell]);
+    shell.setPhoneTerminalVisible(active === "Terminal" && !launcherOpen);
+  }, [active, launcherOpen, shell]);
   const dismiss = () => go("Terminal");
   const { open, opening, dialog } = useOpenRow(shell, dismiss);
   let body = frame.children;
@@ -126,7 +132,7 @@ function PhoneWorkspace({
         <PhoneScreen
           screen={frame.cover ? "Start" : active}
           shell={shell}
-          title={title}
+          git={git}
           onSearch={frame.onSearch}
           onBack={go}
         >
