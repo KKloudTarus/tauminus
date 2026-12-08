@@ -13,6 +13,8 @@ mod cut;
 mod demo_m3;
 #[path = "openssh/demo_m4.rs"]
 mod demo_m4;
+#[path = "openssh/demo_m7.rs"]
+mod demo_m7;
 mod support;
 use cut::CuttableProxy;
 
