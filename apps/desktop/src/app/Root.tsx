@@ -68,7 +68,8 @@ import type { HostView, ProjectView } from "@/ipc/index.ts";
 import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
 import { useKeymap } from "./use-keymap.ts";
-import { Frame, useFrame } from "./Frame.tsx";
+import { useFrame } from "./Frame.tsx";
+import { ResponsiveFrame } from "./ResponsiveFrame.tsx";
 import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
 import { type Workbench } from "@/app/workbench.ts";
@@ -268,7 +269,8 @@ export function Root({
 
   return (
     <ToastProvider>
-      <Frame
+      <ResponsiveFrame
+        shell={shell}
         status={
           active?.kind === "preview"
             ? {
@@ -344,7 +346,7 @@ export function Root({
         treeHeld={addingHost}
         navSheet={navSheet}
         onNavSheetChange={(open) => shell.windowLayout.setNavSheet(open)}
-        onModeChange={(mode) => shell.windowLayout.setFrameMode(mode)}
+        onModeChange={(mode) => shell.windowLayout.setFrameMode(mode, "desktop")}
         menu={menu}
         onSearch={() => shell.commands.run("palette.open")}
         onDismiss={() => shell.focusActivePane()}
@@ -386,7 +388,7 @@ export function Root({
         }
         banner={<>{shell.migration && <MigrationBanner store={shell.migration} />}</>}
         cover={startOpen ? <Start shell={shell} /> : undefined}
-        sidebar={<HostSidebar shell={shell} />}
+        sidebar={<HostSidebar shell={shell} inspector={inspector} editor={editor} />}
         rail={
           <Rail
             shell={shell}
@@ -565,7 +567,7 @@ export function Root({
             )}
           </div>
         </div>
-      </Frame>
+      </ResponsiveFrame>
       {shell.settings.client ? (
         <SettingsMount
           controller={shell.settings.controller}
@@ -695,8 +697,16 @@ export function Root({
 const noSubscribe = (): (() => void) => () => {};
 
 /** The saved hosts, in the frame's sidebar slot. */
-function HostSidebar({ shell }: { shell: Workbench }) {
-  const { dismiss } = useFrame();
+function HostSidebar({
+  shell,
+  inspector,
+  editor,
+}: {
+  shell: Workbench;
+  inspector: InspectorStore | undefined;
+  editor: EditorStore | undefined;
+}) {
+  const { dismiss, phone } = useFrame();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const reason = shell.commands.unavailableReason("app.settings");
   const keymap = useKeymap(shell);
@@ -760,6 +770,9 @@ function HostSidebar({ shell }: { shell: Workbench }) {
   const panel = (
     <HostsPanel
       shell={shell}
+      phone={phone === true}
+      {...(inspector && { inspector })}
+      {...(editor && { editor })}
       onConnect={(host: HostView) => {
         shell.tabs.connectHost(host);
         // A sheet covers the terminal, so connecting puts it away.
@@ -799,7 +812,7 @@ function HostSidebar({ shell }: { shell: Workbench }) {
           </Button>
         </>
       }
-      {...(agents
+      {...(agents && !phone
         ? {
             below,
             hostsFlex: collapsed ? "1 1 0%" : `${100 - share} 1 0%`,
