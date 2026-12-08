@@ -39,7 +39,7 @@ impl Sequence {
 
 /// The rule outcome last reported, so a screen that still shows the same
 /// thing reports nothing more.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 struct Outcome {
     rule: RuleRef,
     report: ScreenReport,
@@ -131,7 +131,7 @@ impl PaneScreen {
         for report in [end, last].into_iter().flatten() {
             let evidence = Evidence::Osc7501(self.stamp(at), report.state);
             out.push(match report.question {
-                Some(text) => PaneSignal::Question { evidence, text },
+                Some(question) => PaneSignal::Question { evidence, question },
                 None => PaneSignal::Evidence {
                     evidence,
                     rule: None,
@@ -220,22 +220,32 @@ impl PaneScreen {
             self.reported = None;
             return None;
         };
-        let outcome = Outcome {
-            rule: RuleRef {
-                agent: set.agent().to_owned(),
-                version: set.version(),
-                rule: rule.name().to_owned(),
-                overridden: *overridden,
-            },
-            report: rule.report(),
-        };
-        if self.reported.as_ref() == Some(&outcome) {
+        let report = rule.report();
+        // A timer or typed prompt can change the matched text on every redraw.
+        // Only a different rule or report confirms a new screen outcome.
+        if self.reported.as_ref().is_some_and(|previous| {
+            previous.report == report
+                && previous.rule.agent == set.agent()
+                && previous.rule.version == set.version()
+                && previous.rule.rule == rule.name()
+                && previous.rule.overridden == *overridden
+        }) {
             return None;
         }
-        self.reported = Some(outcome.clone());
+        let matched = RuleRef {
+            agent: set.agent().to_owned(),
+            version: set.version(),
+            rule: rule.name().to_owned(),
+            evidence: rule.matched_text(self.screen.title(), &self.tail),
+            overridden: *overridden,
+        };
+        self.reported = Some(Outcome {
+            rule: matched.clone(),
+            report,
+        });
         Some(PaneSignal::Evidence {
-            evidence: Evidence::Screen(self.stamp(at), outcome.report),
-            rule: Some(outcome.rule),
+            evidence: Evidence::Screen(self.stamp(at), report),
+            rule: Some(matched),
         })
     }
 }

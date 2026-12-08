@@ -345,6 +345,19 @@ export const commands = {
 	 */
 	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
 	/**
+	 *  Returns the effective default agent launch mode for a host (device-local,
+	 *  fail-closed to `supervised` on guarded or unknown hosts).
+	 */
+	agentHostMode: (hostId: string | null) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_host_mode", { hostId })),
+	/**
+	 *  Sets the device-local default agent launch mode for a host. Enabling
+	 *  `fullAccess` is refused on guarded or unknown hosts and requires an explicit
+	 *  native confirmation dialog naming the host.
+	 */
+	agentSetHostMode: (hostId: string | null, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_host_mode", { hostId, mode })),
+	/**  The current process's approval arguments are fixed at spawn. */
+	agentSetSessionMode: (key: AgentKeyView, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_session_mode", { key, mode })),
+	/**
 	 *  Opens a foreground agent on its own PTY. Its process belongs to this
 	 *  stream; no detached terminal or persistent runtime identity is created.
 	 */
@@ -359,6 +372,8 @@ export const commands = {
 	 *  the turn.
 	 */
 	agentCancel: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_cancel", { key })),
+	/**  Delivers one answer key to its exact live question. */
+	agentAnswer: (key: AgentKeyView, session: SessionHandle, revision: string, hotkey: string) => typedError<null, CommandError>(__TAURI_INVOKE("agent_answer", { key, session, revision, hotkey })),
 	/**
 	 *  Starts the session's conversation again in a new session; the old row
 	 *  stays.
@@ -380,9 +395,12 @@ export const commands = {
 	stamp: string,
 } | null, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed, guards })),
 	/**  Checks a live agent before a user-requested send. */
-	agentGateUserSend: (session: SessionHandle) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session })),
+	agentGateUserSend: (session: SessionHandle, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session, offerConfirmation })),
 	/**  Writes an explicit send only while the target and pane guards still hold. */
-	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards })),
+	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[], confirmed: {
+	key: AgentKeyView,
+	stamp: string,
+} | null, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards, confirmed, offerConfirmation })),
 	/**
 	 *  The pane of `session` left or joined a broadcast, or its sign-in state
 	 *  changed: an automatic write the view decided before `epoch` is refused
@@ -748,7 +766,7 @@ export const commands = {
 	sftpOpen: (host: string, onPrompt: Channel<PromptRequest>, onClosed: Channel<null>) => typedError<SftpHandle, CommandError>(__TAURI_INVOKE("sftp_open", { host, onPrompt, onClosed })),
 	sftpClose: (id: number) => __TAURI_INVOKE<void>("sftp_close", { id }),
 	/**  A remote folder's entries, at most 100 000. */
-	sftpList: (id: number, path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
+	sftpList: (id: number, path: string) => typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
 	/**  One change to the server's files. */
 	sftpChange: (id: number, change: ChangeSpec) => typedError<{
 	id: number,
@@ -764,9 +782,11 @@ export const commands = {
 	/**  Queues a local file through the same anchored reader used for project downloads. */
 	transferLocal: (path: string, into: string) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into })),
 	/**  A folder on this machine. Links are listed as links, not followed. */
-	localList: (path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("local_list", { path })),
+	localList: (path: string) => typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("local_list", { path })),
+	/**  Checks candidate basenames using the destination's own lookup rules. */
+	transferExistingEntries: (id: number | null, folder: string, names: string[], fingerprint: boolean) => typedError<EntryView_Serialize[], CommandError>(__TAURI_INVOKE("transfer_existing_entries", { id, folder, names, fingerprint })),
 	/**  Inspects only the selected local path without following its final symlink. */
-	localEntry: (path: string) => typedError<EntryView, CommandError>(__TAURI_INVOKE("local_entry", { path })),
+	localEntry: (path: string) => typedError<EntryView_Serialize, CommandError>(__TAURI_INVOKE("local_entry", { path })),
 	/**  The user's home folder, where the local side starts. */
 	localHome: () => typedError<string, CommandError>(__TAURI_INVOKE("local_home")),
 	/**  Copies a remote file into a local folder under its checked name. */
@@ -778,6 +798,8 @@ export const commands = {
 	 *  The bytes stream through this machine and touch no file on it.
 	 */
 	transferCopy: (from: number, path: string, to: number, into: string, overwrite: boolean) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_copy", { from, path, to, into, overwrite })),
+	transferSftpFile: (spec: SftpCopySpec) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_sftp_file", { spec })),
+	transferResolve: (id: number, revision: number, choice: ConflictChoiceSpec, prompts: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resolve", { id, revision, choice, prompts })),
 	transfersStatus: () => __TAURI_INVOKE<TransferView[]>("transfers_status"),
 	/**
 	 *  Stops a transfer for good and removes its part files. False when it
@@ -988,6 +1010,7 @@ export const commands = {
 	 *  is never overwritten, including when two jobs select the same name.
 	 */
 	inspectorDownload: (projectId: string, scope: InspectorReadScope, path: string) => typedError<number | null, CommandError>(__TAURI_INVOKE("inspector_download", { projectId, scope, path })),
+	agentUploadFile: (projectId: string, host: string | null) => typedError<[number, string] | null, CommandError>(__TAURI_INVOKE("agent_upload_file", { projectId, host })),
 	/**  Prepares the fixed, read-only pager helper for the currently selected project. */
 	inspectorPreparePager: (projectId: string, scope: InspectorReadScope) => typedError<string | null, CommandError>(__TAURI_INVOKE("inspector_prepare_pager", { projectId, scope })),
 	inspectorGitStatus: (projectId: string) => typedError<InspectorGitView, CommandError>(__TAURI_INVOKE("inspector_git_status", { projectId })),
@@ -1094,6 +1117,13 @@ export type AddedProjectView = {
 	git: GitView | null,
 };
 
+/**  Answer keys belong to one live input stream and one prompt revision. */
+export type AgentAnswersView = {
+	session: string,
+	revision: string,
+	keys: ([string, string])[],
+};
+
 export type AgentAttentionView = "needsInput" | "failed" | "interrupted" | "completed";
 
 /**  One agent CLI's row of the matrix. */
@@ -1109,6 +1139,20 @@ export type AgentCapabilitiesView = {
 	structured: SupportView,
 	resume: SupportView,
 	preToolHook: SupportView,
+};
+
+export type AgentEvidenceView = {
+	source: EvidenceSourceView,
+	observedMs: number | null,
+	text: string,
+	rule: string | null,
+	version: number | null,
+};
+
+export type AgentExplanationView = {
+	confirmed: AgentEvidenceView,
+	disagreement: AgentEvidenceView | null,
+	cause: string | null,
 };
 
 export type AgentInputConfirmationView = {
@@ -1172,6 +1216,9 @@ export type AgentRowView_Deserialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
+	guardedFullAccess?: boolean,
+	/**  The helper acknowledged this exact launch on its original broker run. */
+	guardRegistrationConfirmed?: boolean | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1180,12 +1227,15 @@ export type AgentRowView_Deserialize = {
 	inputKind: InputKindView | null,
 	/**  Display text supplied by the current request, when available. */
 	question: string | null,
+	/**  Single-key answers explicitly supplied by this question. */
+	answers?: AgentAnswersView | null,
 	/**  When this question text first appeared, on the host's clock. */
 	askedMs: number | null,
 	result: TurnResultView | null,
 	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
 	resultSerial: string,
 	source: EvidenceSourceView | null,
+	explanation: AgentExplanationView | null,
 	/**
 	 *  Evidence may have been missed: a lost link, a detach or a journal
 	 *  gap. The status may be cached.
@@ -1223,6 +1273,9 @@ export type AgentRowView_Serialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
+	guardedFullAccess?: boolean,
+	/**  The helper acknowledged this exact launch on its original broker run. */
+	guardRegistrationConfirmed?: boolean | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1231,12 +1284,15 @@ export type AgentRowView_Serialize = {
 	inputKind: InputKindView | null,
 	/**  Display text supplied by the current request, when available. */
 	question: string | null,
+	/**  Single-key answers explicitly supplied by this question. */
+	answers?: AgentAnswersView | null,
 	/**  When this question text first appeared, on the host's clock. */
 	askedMs: number | null,
 	result: TurnResultView | null,
 	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
 	resultSerial: string,
 	source: EvidenceSourceView | null,
+	explanation?: AgentExplanationView | null,
 	/**
 	 *  Evidence may have been missed: a lost link, a detach or a journal
 	 *  gap. The status may be cached.
@@ -1376,7 +1432,7 @@ export type ChallengeFieldSpec = {
 	echo: boolean,
 };
 
-export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "transferMkdir"; parent: string; name: string; local_source: boolean; source_sessions?: number[]; mode: number | null; modified?: number | null } | { kind: "sealDirectory"; id: number; children: number[] } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
+export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "transferMkdir"; interactive?: boolean; parent: string; name: string; local_source: boolean; source_sessions?: number[]; mode: number | null; modified?: number | null } | { kind: "sealDirectory"; id: number; children: number[] } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
 
 export type ChangeView = {
 	path: string,
@@ -1505,6 +1561,8 @@ export type CommandError = {
 	class?: ErrorClassView | null,
 };
 
+export type ConflictChoiceSpec = "replace" | "skip" | "keepBoth";
+
 export type ConnectionView = { kind: "connecting"; 
 /**  The link is up and the host's current state is being read. */
 syncing: boolean } | { kind: "connected" } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null; reason: string; class: ErrorClassView } | { kind: "needsAttention"; reason: string; retryAtMs: number | null; class: ErrorClassView } | { kind: "unreachable"; sinceMs: number | null; reason: string; class: ErrorClassView } | { kind: "disabled" };
@@ -1631,7 +1689,10 @@ export type EntryKindSpec = "file" | "dir" | "link" | "other" | "noAccess" |
 "unknown";
 
 /**  One entry of a folder, here or on the server. */
-export type EntryView = {
+export type EntryView = EntryView_Serialize | EntryView_Deserialize;
+
+/**  One entry of a folder, here or on the server. */
+export type EntryView_Deserialize = {
 	/**  As the system or the server named it; shown as text only. */
 	name: string,
 	kind: EntryKindSpec,
@@ -1639,6 +1700,22 @@ export type EntryView = {
 	size: number | null,
 	/**  Seconds since the epoch. */
 	modified: number | null,
+	digest: string | null,
+	canReplace: boolean | null,
+	mode: number | null,
+};
+
+/**  One entry of a folder, here or on the server. */
+export type EntryView_Serialize = {
+	/**  As the system or the server named it; shown as text only. */
+	name: string,
+	kind: EntryKindSpec,
+	/**  Bytes; a JS number is exact up to 8 PiB. */
+	size: number | null,
+	/**  Seconds since the epoch. */
+	modified: number | null,
+	digest?: string | null,
+	canReplace?: boolean | null,
 	mode: number | null,
 };
 
@@ -1796,6 +1873,13 @@ export type FailureView = {
 };
 
 export type FamilyView = "posix" | "windows";
+
+export type FileVersionSpec = {
+	digest: string,
+	size: string,
+	modified: string | null,
+	mode: number | null,
+};
 
 /**  What a pane may offer at a password prompt. */
 export type FillOfferView = {
@@ -2721,7 +2805,7 @@ export type KnownHostView = {
 export type KnownView = "yes" | "no" | "unknown";
 
 /**  Mode requested by the native launch planner. */
-export type LaunchModeView = "supervised";
+export type LaunchModeView = "supervised" | "fullAccess";
 
 /**
  *  A connection typed in by hand that became an unavailable pane. The
@@ -2831,10 +2915,20 @@ export type ListeningService = {
 };
 
 /**  A folder's entries and where it is, so the view can go up. */
-export type Listing = {
+export type Listing = Listing_Serialize | Listing_Deserialize;
+
+/**  A folder's entries and where it is, so the view can go up. */
+export type Listing_Deserialize = {
 	path: string,
 	parent: string | null,
-	entries: EntryView[],
+	entries: EntryView_Deserialize[],
+};
+
+/**  A folder's entries and where it is, so the view can go up. */
+export type Listing_Serialize = {
+	path: string,
+	parent: string | null,
+	entries: EntryView_Serialize[],
 };
 
 export type LoadedWorkspaceView = LoadedWorkspaceView_Serialize | LoadedWorkspaceView_Deserialize;
@@ -3334,7 +3428,7 @@ export type ResumeSpec =
 /**  Continue the part file from this byte. */
 { kind: "from"; offset: number | null } | 
 /**  It must transfer again from the start. */
-{ kind: "again" };
+{ kind: "again" } | { kind: "chooseFile" };
 
 export type ReviewView = {
 	/**  A host's id, or `identity:<id>` for a vault identity. */
@@ -3825,6 +3919,16 @@ export type SettledView_Serialize = {
 
 export type SetupSpec = { kind: "locked" } | { kind: "off" } | { kind: "on"; through: TargetKind; shown: string };
 
+/**  A file picked in the SFTP page. None means this computer. */
+export type SftpCopySpec = {
+	from: number | null,
+	path: string,
+	to: number | null,
+	into: string,
+	name: string,
+	replace: FileVersionSpec | null,
+};
+
 export type SftpHandle = {
 	id: number,
 	/**  The login folder, where browsing starts. */
@@ -4073,7 +4177,7 @@ export type TransferProtocolView = "zmodem" |
 /**  trzsz (ADR 0031). */
 "trzsz";
 
-export type TransferStatusSpec = { kind: "queued" } | { kind: "transferring" } | { kind: "paused" } | { kind: "completed" } | { kind: "cancelled" } | 
+export type TransferStatusSpec = { kind: "queued" } | { kind: "transferring" } | { kind: "paused" } | { kind: "completed" } | { kind: "cancelled" } | { kind: "skipped" } | { kind: "conflict"; reason: string; can_replace: boolean } | 
 /**  With the cause, for the row and its tooltip. */
 { kind: "failed"; reason: string };
 

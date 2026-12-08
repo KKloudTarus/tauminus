@@ -18,9 +18,13 @@ fn separate_failed_turns_reach_the_view_with_distinct_result_serials() {
         guard_held: false,
         cli: None,
         launch_cli: None,
+        launch_mode: None,
+        guarded_full_access: false,
         project: None,
         state: AgentState::launched(HostTime(1)),
         question: None,
+        confirmed_rule: None,
+        outranked_rule: None,
         attached: None,
         unseen: false,
         phone_unseen: false,
@@ -219,20 +223,34 @@ mod sessions {
         );
         agents.link_lost(&web);
 
-        let json =
-            serde_json::to_value(AgentListEventView::from(ListEvent::Rows(agents.rows()))).unwrap();
+        let json = serde_json::to_value(AgentListEventView::for_list(
+            ListEvent::Rows(agents.rows()),
+            None,
+        ))
+        .unwrap();
         assert_eq!(
             json,
             serde_json::json!({
                 "kind": "rows",
                 "rows": [{
+                    "agent": LaunchToken::from_bytes([1; 16]).as_str(),
                     "key": { "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$1" },
                     "cli": "claude-code",
                     "projectId": null,
                     "activity": "needsInput",
                     "inputKind": "permission",
+                    "question": null,
+                    "askedMs": null,
                     "result": null,
+                    "resultSerial": "0",
                     "source": "hook",
+                    "explanation": {
+                        "confirmed": {
+                            "source": "hook", "observedMs": 1_700_000_000_500.0,
+                            "text": "Needs input (permission)", "rule": null, "version": null
+                        },
+                        "disagreement": null, "cause": null
+                    },
                     "stale": true,
                     "changedMs": 1_700_000_000_500.0,
                     "confirmedMs": 1_700_000_000_500.0,
@@ -244,6 +262,134 @@ mod sessions {
                     "pane": null,
                     "startOrder": "000000006553f100000l0000000000000001",
                 }]
+            })
+        );
+    }
+
+    #[test]
+    fn session_info_serialises_the_visible_change_and_its_confirming_report() {
+        use tauminus_app::ports::{PaneSignal, RuleRef};
+        use tauminus_domain::agent_status::ScreenReport;
+        use tauminus_domain::osc_status::StatusState;
+
+        let agents = agents();
+        let session = SessionKey::try_from(key(None, "$1")).unwrap();
+        agents
+            .discovered(session.clone(), None, Some(AgentCli::Codex), None)
+            .unwrap();
+        let stream = SessionId::new(42);
+        agents
+            .attach(agents.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let observe = |evidence, rule| {
+            agents
+                .pane(stream, &PaneSignal::Evidence { evidence, rule })
+                .unwrap();
+            let rows = agents.rows();
+            serde_json::to_value(AgentRowView::from(&rows[0])).unwrap()
+        };
+        let stamp = |seq, elapsed_ms: u64| Stamp {
+            seq,
+            at: HostTime(1_700_000_000_000 + elapsed_ms),
+        };
+
+        let working = observe(Evidence::Osc7501(stamp(1, 50), StatusState::Working), None);
+        assert_eq!(working["activity"], "working");
+        assert_eq!(working["changedMs"], 1_700_000_000_050.0);
+
+        let prompt = observe(
+            Evidence::Screen(
+                stamp(1, 100),
+                ScreenReport::NeedsInput(Some(InputKind::Permission)),
+            ),
+            Some(RuleRef {
+                agent: "demo".into(),
+                version: 7,
+                rule: "permission".into(),
+                evidence: "Allow edit?".into(),
+                overridden: false,
+            }),
+        );
+        assert_eq!(prompt["activity"], "needsInput");
+        assert_eq!(prompt["inputKind"], "permission");
+        assert_eq!(prompt["changedMs"], 1_700_000_000_100.0);
+        assert_eq!(
+            prompt["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "screen", "observedMs": 1_700_000_000_100.0,
+                "text": "Allow edit?", "rule": "permission", "version": 7
+            })
+        );
+
+        let cleared = observe(Evidence::Screen(stamp(2, 300), ScreenReport::Idle), None);
+        assert_eq!(cleared["activity"], "working");
+        assert_eq!(cleared["changedMs"], 1_700_000_000_300.0);
+        assert_eq!(
+            cleared["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "osc7501", "observedMs": 1_700_000_000_050.0,
+                "text": "Working", "rule": null, "version": null
+            })
+        );
+    }
+
+    #[test]
+    fn session_info_explains_a_held_permission_until_the_broker_releases_it() {
+        use tauminus_app::ports::PaneSignal;
+        use tauminus_domain::osc_status::StatusState;
+
+        let agents = agents();
+        let session = SessionKey::try_from(key(None, "$1")).unwrap();
+        let token = LaunchToken::from_bytes([1; 16]);
+        agents
+            .discovered(
+                session.clone(),
+                Some(token.clone()),
+                Some(AgentCli::Codex),
+                None,
+            )
+            .unwrap();
+        let stream = SessionId::new(42);
+        agents
+            .attach(agents.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let ipc_row = || serde_json::to_value(AgentRowView::from(&agents.rows()[0])).unwrap();
+        agents.set_guard_permissions([(session.host.clone(), token)].into_iter().collect());
+        let held = ipc_row();
+        assert_eq!(held["activity"], "needsInput");
+        assert_eq!(held["inputKind"], "permission");
+        assert_eq!(
+            held["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "hook", "observedMs": 1_700_000_000_000.0,
+                "text": "Agent hook is waiting for permission", "rule": null, "version": null
+            })
+        );
+        let stamp = Stamp {
+            seq: 1,
+            at: HostTime(1_700_000_000_050),
+        };
+        agents
+            .pane(
+                stream,
+                &PaneSignal::Evidence {
+                    evidence: Evidence::Osc7501(stamp, StatusState::Working),
+                    rule: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ipc_row()["explanation"]["confirmed"],
+            held["explanation"]["confirmed"]
+        );
+        agents.set_guard_permissions(Default::default());
+        let released = ipc_row();
+        assert_eq!(released["activity"], "working");
+        assert_eq!(
+            released["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "osc7501", "observedMs": 1_700_000_000_050.0,
+                "text": "Working", "rule": null, "version": null
             })
         );
     }
@@ -389,6 +535,7 @@ mod runtime {
         tagged: Mutex<Option<LaunchPane>>,
         /// The launch keys the host was asked a pane or a key for.
         asked: Mutex<Vec<LaunchToken>>,
+        key_reply: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     impl AgentTmux for Tmux {
@@ -440,7 +587,13 @@ mod runtime {
             }
             self.asked.lock().unwrap().push(launch.clone());
             self.keys.lock().unwrap().push((session.clone(), pane, key));
-            Box::pin(async { Ok(()) })
+            let reply = self.key_reply.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(reply) = reply {
+                    reply.await.unwrap();
+                }
+                Ok(())
+            })
         }
 
         fn find<'a>(
@@ -534,6 +687,35 @@ mod runtime {
         });
         let (app, scratch) = app_with_builder(name, seed_hosts, builder);
         (app, scratch, tmux, events)
+    }
+
+    fn report_waiting(app: &tauri::App<tauri::test::MockRuntime>) {
+        use tauminus_app::ports::JournalItem;
+        use tauminus_domain::agent_journal::Position;
+        use tauminus_domain::agent_status::{Evidence, HookReport, HostTime, Stamp};
+
+        let sessions = &tauri::Manager::state::<AgentsState>(app).sessions;
+        for row in sessions.rows() {
+            sessions.link_regained(&row.key.host);
+            sessions.journal(
+                &row.key.host,
+                JournalItem::Evidence {
+                    agent: row.agent.unwrap(),
+                    evidence: Evidence::Hook(
+                        Stamp {
+                            seq: 1,
+                            at: HostTime(1_700_000_000_001),
+                        },
+                        HookReport::NeedsInput(None),
+                    ),
+                    position: Position {
+                        generation: 1,
+                        offset: 1,
+                    },
+                    restart: 0,
+                },
+            );
+        }
     }
 
     fn start_request(cli: &str, project: &str) -> Value {
@@ -894,6 +1076,7 @@ mod runtime {
         let request = |host: &str, n: usize| StartRequest {
             host: HostRef::Saved(HostId::parse(host).unwrap()),
             cli: AgentCli::Codex,
+            mode: AgentMode::Supervised,
             args: vec![format!("--n{n}")],
             project: None,
             folder: None,
@@ -1003,6 +1186,7 @@ mod runtime {
                 link: None,
                 host: host.clone(),
                 cli: AgentCli::Codex,
+                mode: AgentMode::Supervised,
                 args: Vec::new(),
                 folder: None,
                 executable: None,
@@ -1117,6 +1301,7 @@ mod runtime {
         let request = StartRequest {
             host: HostRef::Saved(HostId::parse("prod").unwrap()),
             cli: AgentCli::ClaudeCode,
+            mode: AgentMode::Supervised,
             args: Vec::new(),
             project: None,
             folder: None,
@@ -3114,6 +3299,7 @@ mod runtime {
         let agent = LaunchToken::from_bytes([61; 16]);
         let sessions = Arc::new(AgentSessions::new(
             Arc::new(Fixed(AgentStarted {
+                mode: None,
                 key: key.clone(),
                 agent: agent.clone(),
                 conversation: None,
@@ -3180,6 +3366,7 @@ mod runtime {
             .start(StartRequest {
                 host: web.clone(),
                 cli: AgentCli::ClaudeCode,
+                mode: AgentMode::Supervised,
                 args: Vec::new(),
                 project: None,
                 folder: None,
@@ -4280,17 +4467,6 @@ mod runtime {
         assert_eq!(row.cli, Some(AgentCli::ClaudeCode));
         assert!(!row.tracking.cli_unknown);
         assert!(!row.tracking.describe().contains("view only"));
-        // The cancel is the CLI's key, to the pane the row was verified by.
-        let key_json =
-            json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$61" });
-        call(&app, "agent_cancel", json!({ "key": key_json })).unwrap();
-        {
-            let keys = tmux.keys.lock().unwrap();
-            assert_eq!(keys.len(), 1);
-            assert_eq!(keys[0].1, Some(launch_pane(610)));
-            assert_eq!(keys[0].2, CancelKey::Escape);
-        }
-
         // The pane's stream joins the row, with the prompt on it: the worker was
         // made with the CLI the row has, so the prompt is read.
         let (feed, pane, stream) = begin_agent_stream(&app, Quiet);
@@ -4308,6 +4484,17 @@ mod runtime {
             row.state.activity() == Activity::NeedsInput
         }));
         assert_eq!(row.attached, Some(pane));
+
+        // The cancel is the CLI's key, to the pane the row was verified by.
+        let key_json =
+            json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$61" });
+        call(&app, "agent_cancel", json!({ "key": key_json })).unwrap();
+        {
+            let keys = tmux.keys.lock().unwrap();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].1, Some(launch_pane(610)));
+            assert_eq!(keys[0].2, CancelKey::Escape);
+        }
     }
 
     /// A session an earlier version started has no CLI variable: the row has no
@@ -4346,6 +4533,7 @@ mod runtime {
         assert!(row.tracking.describe().contains("view only"));
         let key_json =
             json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$62" });
+        report_waiting(&app);
         let refused = call(&app, "agent_cancel", json!({ "key": key_json })).unwrap_err();
         assert_eq!(refused["code"], "unsupported");
         assert!(
@@ -5204,6 +5392,60 @@ mod runtime {
     }
 
     #[test]
+    fn a_screen_only_cancel_waits_through_codex_counter_ticks() {
+        use tauminus_agents::{
+            pane::{PaneScreen, Sequence},
+            rules::RuleBook,
+        };
+
+        let (app, _scratch, tmux, _) = app("agent-cancel-counter");
+        // A saved test host loses its link and drops pane observations.
+        let request = json!({ "request": { "hostId": null, "cli": "codex", "args": [] } });
+        let key = call(&app, "agent_start", request).unwrap();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let session =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(key.clone()).unwrap())
+                .unwrap();
+        let stream = SessionId::new(42);
+        state
+            .sessions
+            .attach(state.sessions.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let mut pane = PaneScreen::new(
+            TerminalSize::new(80, 8).unwrap(),
+            "codex",
+            Arc::new(Sequence::new(1)),
+        );
+        let rules = RuleBook::built_in()
+            .rules_for(&session.host, "codex")
+            .unwrap();
+        let mut redraw = |bytes: &[u8], at| {
+            let at = HostTime(at);
+            let mut signals = Vec::new();
+            pane.feed(bytes, at, &mut signals);
+            signals.extend(pane.evaluate(tokio::time::Instant::now(), at, Some(&rules)));
+            for signal in signals {
+                state.sessions.pane(stream, &signal).unwrap();
+            }
+            serde_json::to_value(AgentRowView::from(&state.sessions.rows()[0])).unwrap()
+        };
+        let first = redraw(b"* Working (4s, esc to interrupt)", 4_000);
+        assert_eq!(first["activity"], "working");
+        assert_eq!(first["source"], "screen");
+        call(&app, "agent_cancel", json!({ "key": key })).unwrap();
+        assert_eq!(tmux.keys.lock().unwrap().len(), 1);
+        let ticking = redraw(b"\r* Working (5s, esc to interrupt)", 5_000);
+        assert_eq!(ticking["cancelReport"], 0);
+        assert_eq!(
+            ticking["explanation"]["confirmed"],
+            first["explanation"]["confirmed"]
+        );
+        let response = redraw(b"\r\x1b[K? for shortcuts", 6_000);
+        assert_eq!(response["activity"], "idle");
+        assert_eq!(response["cancelReport"], 1);
+    }
+
+    #[test]
     fn a_cancel_by_key_sends_the_agents_cancel_key_to_that_session_s_pane_only() {
         let (app, _scratch, tmux, events) = app("agent-cancel");
         let claude = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
@@ -5211,6 +5453,7 @@ mod runtime {
         let unknown =
             json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$42" });
 
+        report_waiting(&app);
         call(&app, "agent_cancel", json!({ "key": claude })).unwrap();
         call(&app, "agent_cancel", json!({ "key": codex })).unwrap();
         let gone = call(&app, "agent_cancel", json!({ "key": unknown })).unwrap_err();
@@ -5255,6 +5498,7 @@ mod runtime {
         let launch = tmux.starts.lock().unwrap()[0].1.agent.clone();
         *tmux.tagged.lock().unwrap() = Some(launch_pane(33));
 
+        report_waiting(&app);
         call(&app, "agent_cancel", json!({ "key": started })).unwrap();
         {
             let keys = tmux.keys.lock().unwrap();
@@ -5279,11 +5523,78 @@ mod runtime {
     }
 
     #[test]
+    fn only_an_accepted_stop_suppresses_the_pending_notice() {
+        use crate::notices::agents::tests::pending_notice;
+        use tauminus_domain::notify_gate::Notice;
+
+        let (app, _scratch, tmux, _events) = app("agent-stop-notice");
+        let claude = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let mut request = start_request("custom", "web-app");
+        request["request"]["executable"] = json!("/opt/agent/run");
+        let custom = call(&app, "agent_start", request).unwrap();
+        let session = |key: &Value| {
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(key.clone()).unwrap())
+                .unwrap()
+        };
+        report_waiting(&app);
+        let refused = pending_notice(&app, session(&custom));
+        assert_eq!(
+            call(&app, "agent_cancel", json!({ "key": custom })).unwrap_err()["code"],
+            "unsupported"
+        );
+        assert!(tmux.keys.lock().unwrap().is_empty());
+        let accepted = pending_notice(&app, session(&claude));
+        call(&app, "agent_cancel", json!({ "key": claude })).unwrap();
+        assert_eq!(
+            tmux.keys.lock().unwrap().as_slice(),
+            [(session(&claude), Some(launch_pane(10)), CancelKey::Escape)]
+        );
+        assert_eq!(accepted(), None);
+        assert_eq!(refused(), Some(Notice::NeedsInput));
+    }
+
+    #[test]
+    fn an_accepted_stop_does_not_mute_a_launch_that_reused_its_key_before_the_reply() {
+        use crate::notices::agents::tests::pending_notice;
+        use tauminus_domain::notify_gate::Notice;
+        use tauri::Manager as _;
+
+        let (app, _scratch, tmux, _events) = app("agent-stop-replaced-notice");
+        let view: AgentKeyView = serde_json::from_value(
+            call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap(),
+        )
+        .unwrap();
+        let key = SessionKey::try_from(view.clone()).unwrap();
+        let agents = app.state::<AgentsState>();
+        let sessions = &agents.sessions;
+        let original = sessions.row(&key).unwrap().agent.unwrap();
+        report_waiting(&app);
+        let (ack, wait) = tokio::sync::oneshot::channel();
+        *tmux.key_reply.lock().unwrap() = Some(wait);
+        let (stop, replacement_notice) = tauri::async_runtime::block_on(async {
+            tokio::join!(biased; agent_cancel(app.state(), app.state(), view), async {
+                assert_eq!(*tmux.asked.lock().unwrap().last().unwrap(), original);
+                assert_eq!(tmux.keys.lock().unwrap().len(), 1);
+                sessions.remove(&key).unwrap();
+                let replacement = LaunchToken::from_bytes([99; 16]);
+                sessions.discovered(key.clone(), Some(replacement), Some(AgentCli::ClaudeCode), None).unwrap();
+                report_waiting(&app);
+                let notice = pending_notice(&app, key.clone());
+                ack.send(()).unwrap();
+                notice
+            })
+        });
+        stop.unwrap();
+        assert_eq!(replacement_notice(), Some(Notice::NeedsInput));
+    }
+
+    #[test]
     fn a_cancel_of_an_agent_with_no_known_cancel_key_says_why_and_sends_nothing() {
         let (app, _scratch, tmux, _events) = app("agent-cancel-custom");
         let mut request = start_request("custom", "web-app");
         request["request"]["executable"] = json!("/opt/agent/run");
         let custom = call(&app, "agent_start", request).unwrap();
+        report_waiting(&app);
         let error = call(&app, "agent_cancel", json!({ "key": custom })).unwrap_err();
         assert_eq!(error["code"], "unsupported");
         assert!(
@@ -5311,6 +5622,7 @@ mod runtime {
         let request = |n: u8| StartRequest {
             host: HostRef::Saved(HostId::parse("web").unwrap()),
             cli: AgentCli::Codex,
+            mode: AgentMode::Supervised,
             args: vec![format!("--{n}")],
             project: None,
             folder: None,
@@ -5412,5 +5724,155 @@ mod runtime {
         // A host never checked, and a custom command, are not "not installed".
         assert!(found(&HostInventory::default()).is_err());
         assert!(found_agent(&HostInventory::default(), AgentCli::Custom).is_err());
+    }
+
+    #[derive(Default)]
+    struct RecordingConsent {
+        allow: std::sync::atomic::AtomicBool,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl FullAccessConsent for RecordingConsent {
+        fn approve(&self, host_label: String) -> BoxFuture<'_, bool> {
+            self.asked.lock().unwrap().push(host_label);
+            let allow = self.allow.load(Ordering::SeqCst);
+            Box::pin(async move { allow })
+        }
+    }
+
+    fn app_with_consent(
+        name: &str,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        crate::ipc_tests::Scratch,
+        Arc<Tmux>,
+        Events,
+        Arc<RecordingConsent>,
+    ) {
+        let consent = Arc::new(RecordingConsent::default());
+        let injected = Arc::clone(&consent) as Arc<dyn FullAccessConsent>;
+        let (app, scratch, tmux, events) = app_with(name, |builder| builder.manage(injected));
+        (app, scratch, tmux, events, consent)
+    }
+
+    #[test]
+    fn saved_hosts_refuse_unrevocable_mode_and_a_running_process_keeps_its_launch_flags() {
+        let (app, _scratch, tmux, _events, consent) = app_with_consent("agent-mode-revocation");
+        consent.allow.store(true, Ordering::SeqCst);
+        for host in ["web", "prod", "missing"] {
+            let failed = call(
+                &app,
+                "agent_set_host_mode",
+                json!({"hostId":host,"mode":"fullAccess"}),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                failed["code"].as_str(),
+                Some("not_allowed" | "invalid_argument")
+            ));
+            assert_eq!(
+                call(&app, "agent_host_mode", json!({"hostId":host})).unwrap(),
+                json!("supervised")
+            );
+        }
+        assert!(consent.asked.lock().unwrap().is_empty());
+        let key = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let session_key: SessionKey = serde_json::from_value::<AgentKeyView>(key.clone())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let slot = state.sessions.reserve(&session_key).unwrap();
+        state.sessions.attach(slot, SessionId::new(1)).unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "agent_set_session_mode",
+                json!({"key":key,"mode":"fullAccess"})
+            )
+            .unwrap_err()["code"],
+            "not_allowed"
+        );
+        assert_eq!(
+            state.sessions.row(&session_key).unwrap().launch_mode,
+            Some(AgentMode::Supervised)
+        );
+        let starts = tmux.starts.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(&starts[0].1.argv[1..3], ["--permission-mode", "default"]);
+        assert!(consent.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_default_changes_the_arguments_received_by_tmux_on_the_next_launch() {
+        let (app, _scratch, tmux, _events, consent) = app_with_consent("agent-mode-local-start");
+        consent.allow.store(true, Ordering::SeqCst);
+        let request = json!({ "request": { "hostId": null, "cli": "claude-code", "args": [] } });
+
+        for mode in ["fullAccess", "supervised"] {
+            call(
+                &app,
+                "agent_set_host_mode",
+                json!({ "hostId": null, "mode": mode }),
+            )
+            .unwrap();
+            call(&app, "agent_start", request.clone()).unwrap();
+        }
+
+        assert_eq!(consent.asked.lock().unwrap().as_slice(), ["This computer"]);
+        let starts = tmux.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        for ((host, start), expected) in starts.iter().zip(["bypassPermissions", "default"]) {
+            assert_eq!(host, &HostRef::Local);
+            assert_eq!(
+                &start.argv[..3],
+                ["/usr/bin/claude", "--permission-mode", expected]
+            );
+        }
+    }
+
+    #[test]
+    fn local_default_requires_consent_and_reverts_to_supervised() {
+        let (app, _scratch, _tmux, _events, consent) = app_with_consent("agent-mode-local-consent");
+        let requested = json!({"hostId":null,"mode":"fullAccess"});
+        assert_eq!(
+            call(&app, "agent_set_host_mode", requested.clone()).unwrap_err()["code"],
+            "cancelled"
+        );
+        assert_eq!(
+            call(&app, "agent_host_mode", json!({"hostId":null})).unwrap(),
+            json!("supervised")
+        );
+        consent.allow.store(true, Ordering::SeqCst);
+        assert_eq!(
+            call(&app, "agent_set_host_mode", requested).unwrap(),
+            json!("fullAccess")
+        );
+        assert_eq!(
+            call(&app, "agent_host_mode", json!({"hostId":null})).unwrap(),
+            json!("fullAccess")
+        );
+        assert_eq!(
+            call(
+                &app,
+                "agent_set_host_mode",
+                json!({"hostId":null,"mode":"supervised"})
+            )
+            .unwrap(),
+            json!("supervised")
+        );
+        assert_eq!(
+            consent.asked.lock().unwrap().as_slice(),
+            ["This computer", "This computer"]
+        );
+        assert_eq!(
+            call(
+                &app,
+                "agent_set_host_mode",
+                json!({"hostId":"missing","mode":"supervised"})
+            )
+            .unwrap_err()["code"],
+            "invalid_argument"
+        );
     }
 }

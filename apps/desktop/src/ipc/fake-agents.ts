@@ -11,16 +11,20 @@
 import {
   type AgentAttentionView,
   type AgentInputGateView,
+  type AgentInputConfirmationView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
   type AgentsClient,
   type AgentStartView,
+  type LaunchModeView,
   agentKeyId,
 } from "./agents.ts";
 import type { AgentCapabilitiesView, ErrorCode, HostFamilyView } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 import { createFakeAgentSession } from "./fake-runtime.ts";
+import { readSeed, type SeedAgentQuestion } from "./fake-seed.ts";
+import type { TerminalSession } from "./sessions.ts";
 
 /** Sessions attached at once, as the backend caps them. */
 export const MAX_ATTACHED = 64;
@@ -53,6 +57,8 @@ export class FakeAgents implements AgentsClient {
   }
   readonly #rows = new Map<string, AgentRowView>();
   readonly #sessions = new Map<number, AgentKeyView>();
+  readonly #offers = new Map<number, AgentInputConfirmationView>();
+  #nextOffer = 0;
   readonly #listeners = new Set<(event: AgentListEventView) => void>();
   /** Hosts whose hooks report; `null` is this computer. */
   readonly #hooks = new Set<string | null>();
@@ -65,30 +71,75 @@ export class FakeAgents implements AgentsClient {
   /** Every key this device was told it showed, in order. */
   readonly seenCalls: AgentKeyView[] = [];
   capabilityRows: AgentCapabilitiesView[] = [];
+  readonly #hostModes = new Map<string | null, LaunchModeView>();
+  readonly #guardedHosts = new Set<string>();
+  /** Optional test hook for native full-access consent; defaults to approved. */
+  confirmFullAccess: ((hostId: string | null) => boolean | Promise<boolean>) | undefined;
 
-  /** Fake terminal streams have no native agent attachment. */
-  gateInput() {
-    return { kind: "allowed" } as const;
+  gateInput(session?: number, confirmed?: AgentInputConfirmationView | null): AgentInputGateView {
+    if (!confirmed || session === undefined) return { kind: "allowed" };
+    const current = this.gateUserSend(session, true);
+    const offer = current.kind === "skipped" ? current.confirmation : null;
+    if (
+      !offer ||
+      offer.stamp !== confirmed.stamp ||
+      agentKeyId(offer.key) !== agentKeyId(confirmed.key)
+    ) {
+      return {
+        kind: "skipped",
+        reason: "status changed since confirmation",
+        confirmation: offer,
+        busy: false,
+      };
+    }
+    return { kind: "allowed" };
+  }
+
+  receiveUserSend(
+    session: number,
+    confirmed?: AgentInputConfirmationView,
+    offerConfirmation = false,
+  ): AgentInputGateView {
+    if (!confirmed) return this.gateUserSend(session, offerConfirmation);
+    const decision = this.gateInput(session, confirmed);
+    if (decision.kind === "allowed") this.#offers.delete(session);
+    return decision;
   }
 
   /** Associates a fake terminal session id with its agent record for user-send checks. */
   bindSession(session: number, key: AgentKeyView): void {
+    this.#offers.delete(session);
     this.#sessions.set(session, key);
   }
 
   unbindSession(session: number): void {
+    this.#offers.delete(session);
     this.#sessions.delete(session);
   }
 
-  gateUserSend = (session: number): AgentInputGateView => {
+  gateUserSend = (session: number, offerConfirmation = false): AgentInputGateView => {
     const key = this.#sessions.get(session);
     if (!key) return skipUserSend("the agent's status is unknown");
     const row = this.#rows.get(agentKeyId(key));
     if (!row) return skipUserSend("the terminal session is no longer open");
 
     // The broker reservation takes priority, then agent_gate::check_user_send applies.
-    if (row.guardHeld || row.activity === "needsInput") {
+    if (row.guardHeld) {
+      this.#offers.delete(session);
       return skipUserSend("the agent is waiting for your input");
+    }
+    if (row.activity === "needsInput") {
+      let confirmation: AgentInputConfirmationView | null = null;
+      if (offerConfirmation && !row.stale && row.source && key.instance.startsWith("plain:")) {
+        confirmation = this.#offers.get(session) ?? { key, stamp: String(++this.#nextOffer) };
+        this.#offers.set(session, confirmation);
+      }
+      return {
+        kind: "skipped",
+        reason: "the agent is waiting for your input",
+        confirmation,
+        busy: false,
+      };
     }
     if (row.stale) return skipUserSend("the agent's status may be out of date");
     if (row.activity === "starting") return skipUserSend("the agent has not confirmed it is ready");
@@ -100,6 +151,7 @@ export class FakeAgents implements AgentsClient {
   reset(): void {
     this.#rows.clear();
     this.#sessions.clear();
+    this.#offers.clear();
     this.#listeners.clear();
     this.#hooks.clear();
     this.#next = 0;
@@ -107,15 +159,59 @@ export class FakeAgents implements AgentsClient {
     this.cancels.length = 0;
     this.#awaitingReport.clear();
     this.seenCalls.length = 0;
+    this.#hostModes.clear();
+    this.#guardedHosts.clear();
+    this.confirmFullAccess = undefined;
+  }
+
+  /** Marks `hostId` as guarded or unguarded for fake mode checks. */
+  setHostGuarded(hostId: string, guarded: boolean): void {
+    if (guarded) {
+      this.#guardedHosts.add(hostId);
+      this.#hostModes.set(hostId, "supervised");
+    } else {
+      this.#guardedHosts.delete(hostId);
+    }
+  }
+
+  hostMode(hostId: string | null): Promise<LaunchModeView> {
+    if (hostId !== null && this.#guardedHosts.has(hostId)) {
+      return Promise.resolve("supervised");
+    }
+    return Promise.resolve(this.#hostModes.get(hostId) ?? "supervised");
+  }
+
+  async setHostMode(hostId: string | null, mode: LaunchModeView): Promise<LaunchModeView> {
+    if (mode === "fullAccess") {
+      if (hostId !== null && this.#guardedHosts.has(hostId)) {
+        throw failure("not_allowed", "Guarded hosts can only run supervised.");
+      }
+      if (hostId !== null) {
+        throw failure(
+          "not_allowed",
+          "This adapter cannot enforce guard changes on a running agent.",
+        );
+      }
+      if (this.confirmFullAccess && !(await this.confirmFullAccess(hostId))) {
+        throw failure("cancelled", "Full access confirmation was cancelled.");
+      }
+    }
+    this.#hostModes.set(hostId, mode);
+    return mode;
+  }
+
+  async setSessionMode(key: AgentKeyView, mode: LaunchModeView): Promise<LaunchModeView> {
+    if (this.#row(key).launchMode === mode) return mode;
+    throw failure("not_allowed", "The running process's launch mode is fixed.");
   }
 
   capabilities(_family?: HostFamilyView): Promise<AgentCapabilitiesView[]> {
     return Promise.resolve(this.capabilityRows);
   }
 
-  start(request: AgentStartView): Promise<AgentKeyView> {
+  async start(request: AgentStartView): Promise<AgentKeyView> {
     this.starts.push(request);
-    return Promise.resolve(this.#add(request, null));
+    return this.#add(request, null);
   }
 
   openPlain(request: AgentStartView): AgentKeyView {
@@ -138,7 +234,7 @@ export class FakeAgents implements AgentsClient {
     return Promise.resolve();
   }
 
-  resume(key: AgentKeyView): Promise<AgentKeyView> {
+  async resume(key: AgentKeyView): Promise<AgentKeyView> {
     const row = this.#row(key);
     if (row.cli === null || row.conversation === null) {
       return Promise.reject(failure("not_allowed", "this session has no conversation to resume"));
@@ -152,7 +248,8 @@ export class FakeAgents implements AgentsClient {
       executable: null,
     };
     this.starts.push(request);
-    return Promise.resolve(this.#add(request, row.conversation));
+    const mode = row.guardedFullAccess ? "supervised" : (row.launchMode ?? "supervised");
+    return this.#add(request, row.conversation, false, mode);
   }
 
   seen(key: AgentKeyView, device: "desktop" | "phone" = "desktop", serial?: string): Promise<void> {
@@ -261,7 +358,22 @@ export class FakeAgents implements AgentsClient {
     this.#emit({ kind: "row", row });
   }
 
-  #add(request: AgentStartView, conversation: string | null, plain = false): AgentKeyView {
+  #add(
+    request: AgentStartView,
+    conversation: string | null,
+    plain = false,
+    resumeMode?: LaunchModeView,
+  ): AgentKeyView {
+    const mode =
+      resumeMode ??
+      (request.hostId === null ? (this.#hostModes.get(null) ?? "supervised") : "supervised");
+    if (mode === "fullAccess" && request.hostId !== null) {
+      throw failure("not_allowed", "This adapter cannot enforce guard changes on a running agent.");
+    }
+    const hasApprovalMode = ["claude-code", "codex", "gemini-cli"].includes(request.cli);
+    if (mode === "fullAccess" && !hasApprovalMode) {
+      throw failure("not_allowed", "This CLI has no approval-mode arguments.");
+    }
     this.#next += 1;
     const made = plain
       ? {
@@ -282,7 +394,7 @@ export class FakeAgents implements AgentsClient {
       made.pane,
       plain,
     );
-    if (["claude-code", "codex", "gemini-cli"].includes(request.cli)) row.launchMode = "supervised";
+    if (hasApprovalMode) row.launchMode = mode;
     this.#rows.set(agentKeyId(made.key), row);
     this.#emit({ kind: "row", row });
     return made.key;
@@ -329,6 +441,11 @@ export class FakeAgents implements AgentsClient {
   }
 
   #change(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
+    if (patch.changedMs !== undefined || patch.stale) {
+      for (const [session, offer] of this.#offers) {
+        if (agentKeyId(offer.key) === agentKeyId(key)) this.#offers.delete(session);
+      }
+    }
     const row = { ...this.#row(key), ...patch, key: this.#row(key).key };
     this.#rows.set(agentKeyId(key), row);
     this.#emit({ kind: "row", row, ...(attention && { attention }) });
@@ -345,3 +462,70 @@ export function fakeStartOrder(sequence: number): string {
 }
 
 export const fakeAgents = new FakeAgents(createFakeAgentSession);
+
+for (const question of readSeed()?.agentQuestions ?? []) {
+  fakeAgents.restore(question.key, question.cli, question.pane);
+  fakeAgents.report(question.key, {
+    projectId: question.project,
+    activity: "needsInput",
+    inputKind: "question",
+    source: "osc7501",
+    question: question.text,
+  });
+}
+
+/** Advertise one question on this stream and acknowledge an answer after its write succeeds. */
+export function connectFakeQuestion(
+  question: SeedAgentQuestion,
+  terminal: Pick<TerminalSession, "id" | "write">,
+  output: (bytes: Uint8Array) => void,
+): (key: AgentKeyView, revision: string, hotkey: string) => Promise<void> {
+  const target = agentKeyId(question.key);
+  const waiting = () =>
+    fakeAgents
+      .rows()
+      .find(
+        (row) =>
+          agentKeyId(row.key) === target &&
+          row.activity === "needsInput" &&
+          row.inputKind === "question" &&
+          row.source === "osc7501" &&
+          !row.guardHeld &&
+          !row.stale,
+      );
+  const offer = { revision: "1", session: String(terminal.id), keys: question.keys };
+  if (waiting()) {
+    fakeAgents.report(question.key, { attached: true, answers: offer });
+  }
+  const offeredHere = () => {
+    const row = waiting();
+    return row?.attached && row.answers === offer;
+  };
+  let writing = false;
+  return async (key, revision, hotkey) => {
+    const answer = offer.keys.find(([offeredKey]) => offeredKey === hotkey);
+    if (
+      writing ||
+      !answer ||
+      agentKeyId(key) !== target ||
+      revision !== offer.revision ||
+      !offeredHere()
+    ) {
+      throw failure("not_allowed", "This stream has no matching question or answer.");
+    }
+    writing = true;
+    try {
+      await terminal.write(hotkey);
+      if (!offeredHere()) return;
+      fakeAgents.report(question.key, {
+        activity: "working",
+        inputKind: null,
+        question: null,
+        answers: null,
+      });
+      output(new TextEncoder().encode(`\r\nAnswer received: ${answer[1]}\r\n`));
+    } finally {
+      writing = false;
+    }
+  };
+}

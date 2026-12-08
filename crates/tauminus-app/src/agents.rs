@@ -97,6 +97,8 @@
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::test_sessions;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher as _;
@@ -104,7 +106,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::{self, Refusal};
-use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_status::{
     AgentState, Evidence, ExitCause, HostTime, ProcessReport, Source, Stamp,
 };
@@ -284,6 +286,10 @@ pub enum Applied {
 
 /// One agent session as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent display and guard-state flags for the agent list row"
+)]
 pub struct AgentRow {
     pub key: SessionKey,
     /// The launch token the guard broker registered, if this session has one.
@@ -295,10 +301,18 @@ pub struct AgentRow {
     /// The CLI of a start this device observed, including an acknowledged retry.
     /// Rediscovery of a session on the host cannot establish its launch options.
     pub launch_cli: Option<AgentCli>,
+    /// The approval mode of a start this device observed, or updated while attached.
+    /// Rediscovery of a session on the host cannot establish its launch mode.
+    pub launch_mode: Option<AgentMode>,
+    /// The session was launched in full-access mode and its host has since become guarded.
+    /// Shell calls are refused until the session is restarted supervised.
+    pub guarded_full_access: bool,
     pub project: Option<ProjectId>,
     pub state: AgentState,
+    pub confirmed_rule: Option<crate::ports::RuleRef>,
+    pub outranked_rule: Option<crate::ports::RuleRef>,
     /// The current request's text and first observation, held only in memory.
-    pub question: Option<(HostTime, String)>,
+    pub question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
     /// The result is Completed or Failed and this device has not shown it.
@@ -329,7 +343,7 @@ struct AttentionObservation {
     activity: tauminus_domain::agent_status::Activity,
     serial: u64,
     input: Option<tauminus_domain::agent_status::InputKind>,
-    question: Option<(HostTime, String)>,
+    question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
 }
 
 impl From<&AgentRow> for AttentionObservation {
@@ -601,6 +615,8 @@ pub struct InputRefused {
 enum GateMode<'a> {
     Automatic(Option<&'a InputConfirmation>),
     UserSend,
+    ContextSend,
+    ConfirmedUserSend(&'a InputConfirmation),
 }
 
 /// What to start: an agent CLI on a host, for a project.
@@ -608,6 +624,7 @@ enum GateMode<'a> {
 pub struct StartRequest {
     pub host: HostRef,
     pub cli: AgentCli,
+    pub mode: AgentMode,
     pub args: Vec<String>,
     pub project: Option<ProjectId>,
     pub folder: Option<String>,
@@ -622,14 +639,19 @@ struct Record {
     pane: Option<LaunchPane>,
     cli: Option<AgentCli>,
     launch_cli: Option<AgentCli>,
+    launch_mode: Option<AgentMode>,
+    guarded_full_access: bool,
     project: Option<ProjectId>,
     folder: Option<String>,
     state: AgentState,
+    confirmed_rule: Option<(Evidence, crate::ports::RuleRef)>,
+    outranked_rule: Option<(Evidence, crate::ports::RuleRef)>,
     attached: Option<SessionId>,
     seen_serial: [u64; 2],
     // Bind display text to the exact observed prompt; gaps, detach and status
     // transitions invalidate it even when another question has the same kind.
-    question: Option<(u64, HostTime, String)>,
+    question: Option<(u64, HostTime, tauminus_domain::osc_status::AgentQuestion)>,
+    answered_revision: Option<u64>,
     report_after_cancel: bool,
     cancel_report: u32,
     /// The creation second the host's runtime reported for the session, `0`
@@ -654,7 +676,7 @@ impl Record {
     }
 
     /// Publish one fresh confirmation to the requester even when it repeats the
-    /// current status. Ordinary repeated reports stay off the list stream.
+    /// current status. Other repeated confirmations can wait for the next flush.
     fn accept_evidence(&mut self, state: AgentState) -> bool {
         let confirmed = self.report_after_cancel
             && state.confirmation_revision() != self.state.confirmation_revision();
@@ -662,10 +684,7 @@ impl Record {
             self.report_after_cancel = false;
             self.cancel_report = self.cancel_report.wrapping_add(1);
         }
-        // The list shows relative time. At most one repeated-status update per host second.
-        let changed = confirmed
-            || state.confirmed_at().0 / 1000 != self.state.confirmed_at().0 / 1000
-            || state.shows_differently(&self.state);
+        let changed = confirmed || state.shows_differently(&self.state);
         self.state = state;
         changed
     }
@@ -765,6 +784,8 @@ impl HeldHost {
 
 #[derive(Debug, Default)]
 struct Book {
+    /// Rows with a fresh confirmation but no visible activity change.
+    pending_confirmations: HashSet<SessionKey>,
     /// Journal items for launches that have no record yet, by host. See
     /// [`AgentSessions::journal`].
     held: HashMap<HostRef, HeldHost>,
@@ -955,6 +976,17 @@ impl Book {
         })
     }
 
+    /// Derive attention from the last published row while the book is locked.
+    fn publish_row(&mut self, key: &SessionKey, changes: &broadcast::Sender<AgentChange>) {
+        if let Some(record) = self.records.get(key) {
+            let row = self.row(key, record);
+            let current = AttentionObservation::from(&row);
+            let edge = current.edge(self.attention.get(key), &row);
+            self.attention.insert(key.clone(), current);
+            let _ = changes.send(AgentChange::Row(Box::new(row), edge));
+        }
+    }
+
     fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
         let permission = self.guard_permission_since(key, record);
         AgentRow {
@@ -962,9 +994,21 @@ impl Book {
             agent: record.agent.clone(),
             cli: record.cli,
             launch_cli: record.launch_cli,
+            launch_mode: record.launch_mode,
+            guarded_full_access: record.guarded_full_access,
             project: record.project.clone(),
             guard_held: permission.is_some(),
             state: record.state_with_guard(permission),
+            confirmed_rule: record
+                .confirmed_rule
+                .as_ref()
+                .filter(|(report, _)| Some(*report) == record.state.confirmed_evidence())
+                .map(|(_, rule)| rule.clone()),
+            outranked_rule: record
+                .outranked_rule
+                .as_ref()
+                .filter(|(report, _)| Some(*report) == record.state.outranked())
+                .map(|(_, rule)| rule.clone()),
             question: record
                 .question
                 .as_ref()
@@ -1073,6 +1117,11 @@ impl AgentSessions {
             })
             .collect();
         for key in changed {
+            // A second permission can arrive within the same clock tick. Its
+            // matching timestamp cannot extend consent for the previous one.
+            if let Some(id) = book.records.get(&key).and_then(|record| record.attached) {
+                book.prompt_tickets.remove(&id);
+            }
             self.publish(&mut book, &key);
         }
     }
@@ -1080,12 +1129,49 @@ impl AgentSessions {
     /// Sends the row of `key` to subscribers, if it has a record. Called
     /// with the book locked, so changes go out in the order they happened.
     fn publish(&self, book: &mut Book, key: &SessionKey) {
-        if let Some(record) = book.records.get(key) {
-            let row = book.row(key, record);
-            let current = AttentionObservation::from(&row);
-            let edge = current.edge(book.attention.get(key), &row);
-            book.attention.insert(key.clone(), current);
-            let _ = self.changes.send(AgentChange::Row(Box::new(row), edge));
+        book.publish_row(key, &self.changes);
+    }
+
+    /// Refresh guard evidence on the existing ordered list stream. A run
+    /// change must not replace subscriptions and lose pending attention edges.
+    pub(crate) fn guard_registrations_changed(&self, keys: &[SessionKey]) {
+        let mut book = self.book();
+        for key in keys {
+            self.publish(&mut book, key);
+        }
+    }
+
+    /// Publish changes immediately. Coalesce repeat confirmations across all rows
+    /// for up to one device second, then deliver the latest row even if input stops.
+    fn publish_evidence(&self, book: &mut Book, key: &SessionKey, state: AgentState) {
+        let Some(record) = book.records.get_mut(key) else {
+            return;
+        };
+        let fresh = state.confirmation_revision() != record.state.confirmation_revision();
+        if record.accept_evidence(state) {
+            self.publish(book, key);
+            return;
+        }
+        if !fresh || self.changes.receiver_count() == 0 {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.publish(book, key);
+            return;
+        };
+        let schedule = book.pending_confirmations.is_empty();
+        book.pending_confirmations.insert(key.clone());
+        if schedule {
+            let book = Arc::downgrade(&self.book);
+            let changes = self.changes.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(book) = book.upgrade() else { return };
+                let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
+                for key in std::mem::take(&mut book.pending_confirmations) {
+                    book.publish_row(&key, &changes);
+                }
+            });
         }
     }
 
@@ -1121,6 +1207,7 @@ impl AgentSessions {
             host: request.host.clone(),
             link,
             cli: request.cli,
+            mode: request.mode,
             args: request.args,
             folder: request.folder.clone(),
             executable: request.executable,
@@ -1135,17 +1222,22 @@ impl AgentSessions {
                 pane: started.pane,
                 cli: Some(request.cli),
                 launch_cli: Some(request.cli),
+                launch_mode: started.mode,
+                guarded_full_access: false,
                 project: request.project,
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
                 created_millis: started.created_millis,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: started.conversation,
             },
@@ -1174,17 +1266,22 @@ impl AgentSessions {
                             pane: found.started.pane,
                             cli: Some(found.cli),
                             launch_cli: Some(found.cli),
+                            launch_mode: found.started.mode,
+                            guarded_full_access: false,
                             project: found.project,
                             folder: found.folder,
                             state: AgentState::launched(HostTime::default()),
                             attached: None,
                             seen_serial: [0; 2],
                             question: None,
+                            answered_revision: None,
                             report_after_cancel: false,
                             cancel_report: 0,
                             witness: found.started.witness,
                             created_millis: 0,
                             order: String::new(),
+                            confirmed_rule: None,
+                            outranked_rule: None,
                             applied_restart: 0,
                             conversation: found.started.conversation,
                         },
@@ -1230,10 +1327,16 @@ impl AgentSessions {
             let (Some(cli), Some(conversation)) = (record.cli, record.conversation.clone()) else {
                 return Err(AgentError::NoConversation);
             };
+            let mode = if record.guarded_full_access {
+                AgentMode::Supervised
+            } else {
+                record.launch_mode.unwrap_or_default()
+            };
             let start = AgentStart {
                 host: key.host.clone(),
                 link,
                 cli,
+                mode,
                 args: Vec::new(),
                 folder: record.folder.clone(),
                 executable: None,
@@ -1250,17 +1353,22 @@ impl AgentSessions {
                 pane: started.pane,
                 cli: Some(start.cli),
                 launch_cli: Some(start.cli),
+                launch_mode: started.mode,
+                guarded_full_access: false,
                 project,
                 folder: start.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
                 created_millis: started.created_millis,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: started.conversation.or(start.resume),
             },
@@ -1288,17 +1396,22 @@ impl AgentSessions {
                 pane: None,
                 cli,
                 launch_cli: None,
+                launch_mode: None,
+                guarded_full_access: false,
                 project,
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: None,
             },
@@ -1334,17 +1447,22 @@ impl AgentSessions {
                 pane: Some(pane),
                 cli,
                 launch_cli: None,
+                launch_mode: None,
+                guarded_full_access: false,
                 project: None,
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation: None,
             },
@@ -1395,6 +1513,7 @@ impl AgentSessions {
             let cli_before = existing.cli;
             existing.cli = existing.cli.or(record.cli);
             existing.launch_cli = record.launch_cli;
+            existing.launch_mode = existing.launch_mode.or(record.launch_mode);
             // A pane attached while its agent was unknown reads its screen
             // with the rules of "unknown": the model is told the CLI now, in
             // place. The stream, the attached state, the status and the
@@ -1445,6 +1564,7 @@ impl AgentSessions {
                 let cli_before = existing.cli;
                 existing.cli = existing.cli.or(record.cli);
                 existing.launch_cli = record.launch_cli;
+                existing.launch_mode = existing.launch_mode.or(record.launch_mode);
                 // As above: a pane attached while the CLI was unknown is told.
                 if cli_before.is_none()
                     && let (Some(cli), Some(session)) = (existing.cli, existing.attached)
@@ -1553,6 +1673,31 @@ impl AgentSessions {
         self.update(key, |record| record.conversation = Some(conversation))
     }
 
+    /// Marks every full-access session running on `host` as guarded and returns
+    /// their launch tokens so callers can unregister or deny them in the guard
+    /// broker.
+    pub fn host_became_guarded(&self, host: &HostRef) -> Vec<LaunchToken> {
+        let mut book = self.book();
+        let mut changed = Vec::new();
+        let mut tokens = Vec::new();
+        for (key, record) in &mut book.records {
+            if &key.host == host
+                && record.launch_mode == Some(AgentMode::FullAccess)
+                && !record.guarded_full_access
+            {
+                record.guarded_full_access = true;
+                changed.push(key.clone());
+                if let Some(token) = &record.agent {
+                    tokens.push(token.clone());
+                }
+            }
+        }
+        for key in &changed {
+            self.publish(&mut book, key);
+        }
+        tokens
+    }
+
     /// What reports status on `host` now. Records keep their state: a
     /// status changes only by evidence.
     pub fn set_tracking(&self, host: &HostRef, tracking: Tracking) {
@@ -1646,11 +1791,8 @@ impl AgentSessions {
                     book.hold(host, agent, Held::Evidence(evidence, restart));
                     return;
                 };
-                // A line that changes nothing (a repeated report, one the rules
-                // keep out, a lower source's) publishes nothing: a program that
-                // holds the launch key can write lines as fast as it likes, and
-                // each would otherwise reach every subscriber of the list.
-                let mut changed = false;
+                // Visible changes publish immediately. Repeat confirmations share
+                // a timer so high-volume input cannot flood list subscribers.
                 if let Some(record) = book.records.get_mut(&key) {
                     // A line decoded before a restart the row is past is from before
                     // that break (a late item of a reader that was replaced): the row
@@ -1664,10 +1806,7 @@ impl AgentSessions {
                     if lost {
                         state = state.mark_stale();
                     }
-                    changed = record.accept_evidence(state);
-                }
-                if changed {
-                    self.publish(&mut book, &key);
+                    self.publish_evidence(&mut book, &key, state);
                 }
             }
             JournalItem::Gap { agent, .. } => {
@@ -1775,9 +1914,7 @@ impl AgentSessions {
         if lost {
             state = state.mark_stale();
         }
-        if record.accept_evidence(state) {
-            self.publish(&mut book, &key);
-        }
+        self.publish_evidence(&mut book, &key, state);
     }
 
     /// Items the pending store could not keep since the start: dropped over
@@ -1935,13 +2072,9 @@ impl AgentSessions {
         if book.lost.contains(&key.host) {
             return Ok(Applied::Dropped);
         }
-        let mut changed = false;
-        if let Some(record) = book.records.get_mut(key) {
+        if let Some(record) = book.records.get(key) {
             let state = record.state.apply(Evidence::Process(stamp, report));
-            changed = record.accept_evidence(state);
-        }
-        if changed {
-            self.publish(&mut book, key);
+            self.publish_evidence(&mut book, key, state);
         }
         Ok(Applied::Taken)
     }
@@ -2157,9 +2290,23 @@ impl AgentSessions {
         }
         if let Some(record) = book.records.get_mut(&key) {
             let mut state = match signal {
-                PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
-                    record.state.apply(*evidence)
+                PaneSignal::Evidence { evidence, rule } => {
+                    let state = record.state.apply(*evidence);
+                    if state != record.state && matches!(evidence, Evidence::Screen(..)) {
+                        if state.confirmed_evidence() == Some(*evidence)
+                            || state.screen_prompt_evidence() == Some(*evidence)
+                        {
+                            record.confirmed_rule = rule.clone().map(|rule| (*evidence, rule));
+                        }
+                        if state.outranked() != record.state.outranked()
+                            && state.outranked() == Some(*evidence)
+                        {
+                            record.outranked_rule = rule.clone().map(|rule| (*evidence, rule));
+                        }
+                    }
+                    state
                 }
+                PaneSignal::Question { evidence, .. } => record.state.apply(*evidence),
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
             };
             if record
@@ -2172,22 +2319,22 @@ impl AgentSessions {
             if state.confirmation_revision() != record.state.confirmation_revision()
                 && state.source() == Some(Source::Osc7501)
             {
-                let text = match signal {
-                    PaneSignal::Question { text, .. }
+                let question = match signal {
+                    PaneSignal::Question { question, .. }
                         if state.activity()
                             == tauminus_domain::agent_status::Activity::NeedsInput =>
                     {
-                        Some(text)
+                        Some(question)
                     }
                     _ => None,
                 };
-                let previous = record.question.as_ref().map(|(_, _, text)| text);
-                if previous != text {
+                let previous = record.question.as_ref().map(|(_, _, question)| question);
+                if previous != question {
                     if state.prompt_revision() == record.state.prompt_revision() {
                         state = state.question_changed();
                     }
-                    record.question = text
-                        .map(|text| (state.prompt_revision(), state.confirmed_at(), text.clone()));
+                    record.question = question
+                        .map(|q| (state.prompt_revision(), state.confirmed_at(), q.clone()));
                 }
             }
             record.accept_evidence(state);
@@ -2295,6 +2442,7 @@ impl AgentSessions {
         key: SessionKey,
         token: LaunchToken,
         conversation: Option<AgentRef>,
+        launch_mode: Option<AgentMode>,
     ) -> Result<SessionKey, AgentError> {
         self.record_started(
             key,
@@ -2303,17 +2451,22 @@ impl AgentSessions {
                 pane: None,
                 cli: Some(request.cli),
                 launch_cli: Some(request.cli),
+                launch_mode,
+                guarded_full_access: false,
                 project: request.project,
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: [0; 2],
                 question: None,
+                answered_revision: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
                 created_millis: 0,
                 order: String::new(),
+                confirmed_rule: None,
+                outranked_rule: None,
                 applied_restart: 0,
                 conversation,
             },
@@ -2370,6 +2523,9 @@ impl AgentSessions {
         }
         let record = book.records.get_mut(&key).ok_or(AgentError::NotFound)?;
         let before = record.attached.replace(id);
+        if before != Some(id) {
+            record.question = None;
+        }
         if let Some(before) = before {
             book.prompt_tickets.remove(&before);
             book.by_stream.remove(&before);
@@ -2425,6 +2581,13 @@ impl AgentSessions {
     /// The current refusal, without a confirmation offer.
     pub fn gate_user_send(&self, id: SessionId) -> Result<(), Box<InputRefused>> {
         self.check_locked(&mut self.book(), id, GateMode::UserSend)
+    }
+
+    /// Check an explicit context paste and offer the original prompt's ticket on refusal.
+    /// # Errors
+    /// The refusal and, for an identified current prompt, its one-use confirmation.
+    pub fn gate_context_send(&self, id: SessionId) -> Result<(), Box<InputRefused>> {
+        self.check_locked(&mut self.book(), id, GateMode::ContextSend)
     }
 
     /// The view's input epoch of `id` is now `epoch`: a write it decided at
@@ -2492,6 +2655,33 @@ impl AgentSessions {
         self.write_gated(id, text, GateMode::UserSend, guards).await
     }
 
+    /// Write explicit context, or return the offer for the prompt that refused the write.
+    /// # Errors
+    /// A session error, or the current gate refusal.
+    pub async fn write_context_send(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        self.write_gated(id, text, GateMode::ContextSend, guards)
+            .await
+    }
+
+    /// Send context after the user confirms this exact Needs input prompt.
+    /// Admission rechecks its ticket at the transport, and success waits for
+    /// the receiving transport to acknowledge the whole paste.
+    pub async fn write_confirmed_user_send(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        confirmed: &InputConfirmation,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        self.write_gated(id, text, GateMode::ConfirmedUserSend(confirmed), guards)
+            .await
+    }
+
     async fn write_gated(
         self: &Arc<Self>,
         id: SessionId,
@@ -2511,7 +2701,7 @@ impl AgentSessions {
         let nonblocking = text.contains(char::from(3));
         let admitted = Instant::now();
         let (reply, written) = tokio::sync::oneshot::channel();
-        let (complete, completed) = if matches!(mode, GateMode::UserSend) {
+        let (complete, completed) = if !matches!(mode, GateMode::Automatic(_)) {
             let (reply, completed) = tokio::sync::oneshot::channel();
             let complete: crate::ports::ReportComplete = Box::new(move |sent| {
                 let _ = reply.send(sent);
@@ -2555,6 +2745,11 @@ impl AgentSessions {
                     GateMode::Automatic(None),
                 ),
                 GateMode::UserSend => (None, GateMode::UserSend),
+                GateMode::ContextSend => (None, GateMode::ContextSend),
+                GateMode::ConfirmedUserSend(_) => (
+                    book.prompt_tickets.get(&id).cloned(),
+                    GateMode::Automatic(None),
+                ),
             };
             let agents = Arc::downgrade(self);
             let decide = answer.clone();
@@ -2651,8 +2846,11 @@ impl AgentSessions {
             && self.sessions.meta(id).is_ok()
             && book.records.get(&ticket.offer.key).is_some_and(|record| {
                 let state = record.state;
-                book.guard_permission_since(&ticket.offer.key, record)
-                    .is_none()
+                !record.guarded_full_access
+                    && book
+                        .guard_permission_since(&ticket.offer.key, record)
+                        .is_none()
+                    && !state.is_stale()
                     && agent_gate::check(&state) == Err(Refusal::NeedsInput)
                     && ticket.revision == state.prompt_revision()
                     && ticket.changed_at == state.changed_at()
@@ -2683,13 +2881,17 @@ impl AgentSessions {
         }
         let confirmed = match mode {
             GateMode::Automatic(confirmed) => confirmed,
-            GateMode::UserSend => None,
+            GateMode::UserSend | GateMode::ContextSend => None,
+            GateMode::ConfirmedUserSend(confirmed) => Some(confirmed),
         };
         let key = book.current_stream_key(id);
         let Some(key) = key else {
             return if confirmed.is_some() {
                 Err(hard(Refusal::Changed))
-            } else if matches!(mode, GateMode::UserSend) || meta.agent || meta.tmux_client {
+            } else if matches!(mode, GateMode::UserSend | GateMode::ContextSend)
+                || meta.agent
+                || meta.tmux_client
+            {
                 Err(hard(Refusal::Unknown))
             } else {
                 Ok(())
@@ -2697,6 +2899,7 @@ impl AgentSessions {
         };
         let record = &book.records[&key];
         let state = record.state;
+
         let refused = |refusal, confirmation| {
             Box::new(InputRefused {
                 skip: GateSkip {
@@ -2707,6 +2910,15 @@ impl AgentSessions {
                 confirmation,
             })
         };
+        if record.guarded_full_access {
+            book.prompt_tickets.remove(&id);
+            let reason = if confirmed.is_some() {
+                Refusal::Changed
+            } else {
+                Refusal::Unknown
+            };
+            return Err(refused(reason, None));
+        }
         // A broker permission is resolved through the guard UI. It cannot
         // use a terminal prompt confirmation, even if one was already offered.
         if book.guard_permission_since(&key, record).is_some() {
@@ -2721,7 +2933,12 @@ impl AgentSessions {
         if matches!(mode, GateMode::UserSend) {
             return agent_gate::check_user_send(&state).map_err(|reason| refused(reason, None));
         }
-        let reason = agent_gate::check(&state).err();
+        let reason = if matches!(mode, GateMode::ContextSend) {
+            agent_gate::check_user_send(&state)
+        } else {
+            agent_gate::check(&state)
+        }
+        .err();
         let prompt_source = state.source().filter(|_| {
             !meta.tmux_client && !state.is_stale() && reason == Some(Refusal::NeedsInput)
         });
@@ -2797,11 +3014,11 @@ impl AgentSessions {
         gated
     }
 
-    /// Sends the agent's cancel key to `key`: the user asked to stop.
+    /// Sends the agent's cancel key and returns the launch that accepted it.
     ///
     /// # Errors
     /// [`AgentError::NotFound`] and the runtime's.
-    pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
+    pub async fn cancel(&self, key: &SessionKey) -> Result<Option<LaunchToken>, AgentError> {
         if key.kind() == tauminus_domain::RuntimeKind::Plain {
             return self.cancel_plain(key).await;
         }
@@ -2837,32 +3054,25 @@ impl AgentSessions {
             record.report_after_cancel = true;
             record.cli
         };
-        Ok(self.runtime.cancel(key, cli, pane, launch.as_ref()).await?)
+        self.runtime.cancel(key, cli, pane, launch.as_ref()).await?;
+        Ok(launch)
     }
 
     /// The foreground PTY belongs to the launch. Check that it still belongs
     /// to this row when the writer takes the key, including after a disconnect.
-    async fn cancel_plain(&self, key: &SessionKey) -> Result<(), AgentError> {
+    async fn cancel_plain(&self, key: &SessionKey) -> Result<Option<LaunchToken>, AgentError> {
         let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
-        let (id, interrupt) = {
+        let (id, interrupt, launch) = {
             let book = self.book();
             let record = book.records.get(key).ok_or(AgentError::NotFound)?;
             let id = record
                 .attached
                 .ok_or_else(|| unavailable("the agent's terminal is no longer attached"))?;
-            (id, cancel_key(record.cli)?)
+            (id, cancel_key(record.cli)?, record.agent.clone())
         };
-        let busy = || unavailable("the agent's terminal is busy or has changed");
-        let failed = |error: crate::session::SessionError| unavailable(&error.to_string());
-        let permit = self
-            .sessions
-            .try_reserve_input(id)
-            .map_err(failed)?
-            .ok_or_else(busy)?;
         let key = key.clone();
         let book = Arc::clone(&self.book);
         let admitted = Instant::now();
-        let (report, written) = tokio::sync::oneshot::channel();
         let check: crate::ports::BeginWrite = Box::new(move |write| {
             let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
             let Ok(record) = book.cancellable_record(&key) else {
@@ -2877,13 +3087,86 @@ impl AgentSessions {
             }
             false
         });
-        let report = Box::new(move |sent| {
-            let _ = report.send(sent);
-        });
         let byte = match interrupt {
             CancelKey::Escape => '\u{1b}',
             CancelKey::CtrlC => '\u{3}',
         };
+        self.write_agent_key(id, byte, check).await?;
+        Ok(launch)
+    }
+
+    /// Writes a source-supplied answer only while that exact question is current.
+    ///
+    /// # Errors
+    /// Returns an error if the receiver, question or selected key changed before dispatch.
+    pub async fn answer_question(
+        &self,
+        key: SessionKey,
+        id: SessionId,
+        revision: u64,
+        hotkey: char,
+    ) -> Result<(), AgentError> {
+        let book = Arc::clone(&self.book);
+        let admitted = Instant::now();
+        let check: crate::ports::BeginWrite = Box::new(move |write| {
+            let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
+            if book.current_stream_key(id).as_ref() != Some(&key) {
+                return false;
+            }
+            if book
+                .records
+                .get(&key)
+                .and_then(|record| book.guard_permission_since(&key, record))
+                .is_some()
+            {
+                return false;
+            }
+            let Some(record) = book.records.get_mut(&key) else {
+                return false;
+            };
+            let Some((observed, _, question)) = &record.question else {
+                return false;
+            };
+            if record.answered_revision == Some(revision)
+                || *observed != revision
+                || record.state.prompt_revision() != revision
+                || record.state.is_stale()
+                || record.state.input_kind()
+                    != Some(tauminus_domain::agent_status::InputKind::Question)
+                || record.state.source() != Some(Source::Osc7501)
+                || !question.keys.iter().any(|(choice, _)| *choice == hotkey)
+                || admitted.elapsed() > HANDOFF
+            {
+                return false;
+            }
+            if write() != std::task::Poll::Ready(true) {
+                return false;
+            }
+            // No second reader or delayed device may spend the same choice.
+            record.answered_revision = Some(revision);
+            true
+        });
+        self.write_agent_key(id, hotkey, check).await
+    }
+
+    async fn write_agent_key(
+        &self,
+        id: SessionId,
+        byte: char,
+        check: crate::ports::BeginWrite,
+    ) -> Result<(), AgentError> {
+        let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
+        let busy = || unavailable("the agent's terminal is busy or has changed");
+        let failed = |error: crate::session::SessionError| unavailable(&error.to_string());
+        let permit = self
+            .sessions
+            .try_reserve_input(id)
+            .map_err(failed)?
+            .ok_or_else(busy)?;
+        let (report, written) = tokio::sync::oneshot::channel();
+        let report = Box::new(move |sent| {
+            let _ = report.send(sent);
+        });
         if !self
             .sessions
             .admit_text(id, permit, byte.to_string(), true, (check, report), None)

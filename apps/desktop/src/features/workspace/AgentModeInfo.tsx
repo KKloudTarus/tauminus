@@ -34,19 +34,34 @@ export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: Pan
   });
   const hosts = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   if (!row) return null;
+  const showCodexPolicy = row.cli === "codex" && row.launchMode === "supervised";
   const hostId = row.key.hostId;
   const host = hosts.view.hosts.find((entry) => entry.id === hostId);
   const supervised = row.launchMode === "supervised";
+  const fullAccess = row.launchMode === "fullAccess";
+  const confirmed = supervised && row.guardRegistrationConfirmed && !row.stale;
   const reason = host?.guarded
     ? `${host.label} is guarded. Agents can only run supervised here.`
     : hostId !== null && !host
       ? "The host's guard setting is unknown."
-      : "Full access is unavailable for agent launches in this version.";
+      : hostId !== null
+        ? "This host adapter cannot enforce guard changes on a running full-access agent."
+        : "Full access skips approval prompts. Codex also disables its sandbox.";
   return (
-    <fieldset aria-label="Agent mode" className="mt-4 grid gap-2 text-[13px]">
+    <fieldset
+      aria-label="Agent mode"
+      aria-describedby={showCodexPolicy ? `${id}-codex-policy` : undefined}
+      className="mt-4 grid gap-2 text-[13px]"
+    >
       <legend className="mb-1.5 text-[12px] font-semibold tracking-wide text-muted uppercase">
         Launch mode
       </legend>
+      {showCodexPolicy && (
+        <p id={`${id}-codex-policy`} className="text-muted">
+          Tauminus requested supervised mode at launch.
+          {row.attached && " Use /status in this Codex session to check its permissions."}
+        </p>
+      )}
       <label className="flex items-start gap-2">
         <input
           type="radio"
@@ -68,7 +83,7 @@ export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: Pan
           type="radio"
           name={id}
           disabled
-          checked={false}
+          checked={fullAccess}
           aria-label="Full access"
           aria-describedby={`${id}-full`}
         />
@@ -79,7 +94,19 @@ export function AgentModeInfo({ shell, paneId }: { shell: Workbench; paneId: Pan
           </small>
         </span>
       </label>
-      {!supervised && <p className="text-muted">Launch mode unknown for this session.</p>}
+      {host?.guarded && confirmed && !row.guardedFullAccess && (
+        <p className="text-muted">The guard acknowledged this process at launch.</p>
+      )}
+      {(row.guardedFullAccess || (host?.guarded && !confirmed)) && (
+        <p role="alert" className="text-error">
+          The guard for this running process is unverified. End the process before continuing on
+          this guarded host.
+        </p>
+      )}
+      {row.launchMode == null && (
+        <p className="text-muted">Launch mode unknown for this session.</p>
+      )}
+      {row.attached && <p className="text-muted">Launch mode is fixed when the process starts.</p>}
       {!row.attached && (
         <p className="text-muted">The mode is locked while the session is detached.</p>
       )}
