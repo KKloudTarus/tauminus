@@ -38,8 +38,8 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_app::ports::{
-    AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, AgentTmux,
-    AgentTmuxStart, BoxFuture, HelperLocator, Reconciled,
+    AgentInventory, AgentLink, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted,
+    AgentTmux, AgentTmuxStart, BoxFuture, HelperLocator, Reconciled,
 };
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken, is_plain_path};
 use tauminus_domain::{
@@ -83,7 +83,7 @@ const MAX_PENDING: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttemptKey {
     host: HostRef,
-    link: Option<tauminus_app::ports::AgentLink>,
+    link: Option<AgentLink>,
     cli: AgentCli,
     mode: AgentMode,
     args: Vec<String>,
@@ -506,7 +506,7 @@ impl TmuxAgentRuntime {
                 let Some(entry) = registry.entries.iter_mut().find(|entry| {
                     &entry.key.host == host
                         && entry.phase == Phase::Unsettled
-                        && !entry.key.link.as_ref().is_some_and(|link| link.retired())
+                        && !entry.key.link.as_ref().is_some_and(AgentLink::retired)
                 }) else {
                     return Ok(None);
                 };
@@ -579,7 +579,7 @@ impl TmuxAgentRuntime {
         if start.link.is_some() {
             self.registry().entries.retain(|attempt| {
                 attempt.key.host != start.host
-                    || !attempt.key.link.as_ref().is_some_and(|link| link.retired())
+                    || !attempt.key.link.as_ref().is_some_and(AgentLink::retired)
             });
         }
         let key = AttemptKey::of(start);
@@ -838,7 +838,7 @@ impl AgentRuntime for TmuxAgentRuntime {
 /// A closed link is a removed host. Inventory and helper discovery may have
 /// waited since the request first captured it.
 fn ensure_live_link(start: &AgentStart) -> Result<(), AgentRuntimeError> {
-    if start.link.as_ref().is_some_and(|link| link.retired()) {
+    if start.link.as_ref().is_some_and(AgentLink::retired) {
         return Err(AgentRuntimeError::Unavailable(
             "the saved host link was removed".into(),
         ));
