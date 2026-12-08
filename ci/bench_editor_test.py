@@ -61,5 +61,20 @@ class EditorGate(unittest.TestCase):
             measure({})
         example = report()
         example["editor"]["cat"]["frames"] = 0
-        with self.assertRaises(ValueError):
-            measure(example)
+        rows = measure(example)
+        self.assertTrue(all(row[-1] for row in rows[:-2]))
+        self.assertTrue(all(row[1] is None and not row[-1] for row in rows[-2:]))
+
+    def test_failed_layout_keeps_the_other_layout_and_editor_measurements(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            data = report()
+            del data["editor"]["unifiedMs"]
+            data["editor"]["errors"] = ["Unified diff did not render"]
+            (out / "report.json").write_text(json.dumps(data))
+            self.assertEqual(main(out), 1)
+            summary = (out / "editor.md").read_text(encoding="utf-8")
+            self.assertIn("Unified diff did not render", summary)
+            self.assertIn("unified | unavailable | < 300 | fail", summary)
+            self.assertIn("side by side | 299.99 ms | < 300 | pass", summary)
+            self.assertIn("Open 50,000 lines | 199.99 ms | < 200 | pass", summary)
