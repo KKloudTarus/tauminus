@@ -69,6 +69,7 @@ import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
 import { useKeymap } from "./use-keymap.ts";
 import { useFrame } from "./Frame.tsx";
+import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
 import { ResponsiveFrame } from "./ResponsiveFrame.tsx";
 import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
@@ -97,6 +98,7 @@ export function Root({
   editor?: EditorStore;
 }) {
   const { workspace } = shell;
+  const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const serialOpen = useSyncExternalStore(
     shell.serialPicker.subscribe,
     shell.serialPicker.getSnapshot,
@@ -270,6 +272,7 @@ export function Root({
   return (
     <ToastProvider>
       <ResponsiveFrame
+        git={inspector?.git}
         shell={shell}
         status={
           active?.kind === "preview"
@@ -410,7 +413,7 @@ export function Root({
               className="pointer-events-none absolute inset-x-0 top-0 z-10 h-0.5 bg-prod"
             />
           )}
-          <TabStrip shell={shell} />
+          {!phone && <TabStrip shell={shell} />}
           <FirstLaunchHint shell={shell} />
           <AutoInputReport store={shell.terminalInput.automaticInput} />
           {project && <MissingSpaceBanner shell={shell} project={project} />}
@@ -517,8 +520,8 @@ export function Root({
                       workspace={workspace}
                       broadcast={shell.terminalInput.broadcast}
                       tab={active}
-                      maximized={maximized === active.id}
-                      onRestore={() => shell.tabs.toggleMaximize(active.id)}
+                      maximized={phone || maximized === active.id}
+                      onRestore={phone ? undefined : () => shell.tabs.toggleMaximize(active.id)}
                       onSpace={shell.tabs.setWorkArea}
                       projectOf={projectOf}
                       onUnlockVault={(retry) => shell.hostActions.unlockVaultThen(retry)}
@@ -542,7 +545,11 @@ export function Root({
                         "a deleted host")
                   }`}
                   onOpen={() => void shell.tabs.newTerminalIn(picked)}
-                  onNewTab={() => void shell.tabs.newTabHere()}
+                  onNewTab={(opener) =>
+                    phone
+                      ? shell.tabs.openTabLauncher(opener, picked)
+                      : void shell.tabs.newTabHere()
+                  }
                 />
               ) : pickedHost ? (
                 <ProjectEmpty
@@ -852,7 +859,7 @@ function ProjectEmpty({
   message: string;
   place?: string;
   onOpen: () => void;
-  onNewTab?: () => void;
+  onNewTab?: (opener: HTMLElement) => void;
 }) {
   return (
     <section
@@ -866,7 +873,7 @@ function ProjectEmpty({
         <Button variant="primary" icon={<TerminalMark />} onClick={onOpen}>
           Open terminal
         </Button>
-        {onNewTab && <Button onClick={onNewTab}>New tab</Button>}
+        {onNewTab && <Button onClick={(event) => onNewTab(event.currentTarget)}>New tab</Button>}
       </span>
     </section>
   );
