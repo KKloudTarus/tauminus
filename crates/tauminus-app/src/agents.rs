@@ -1307,20 +1307,25 @@ impl AgentSessions {
 
     /// Starts the conversation of `key` again in a new session, with the
     /// same agent, project and folder. The old record stays.
+    /// Without a device default this entry resumes supervised.
     ///
     /// # Errors
     /// [`AgentError::NotFound`], [`AgentError::NoConversation`] when the
     /// record has no conversation reference or no known agent, and the
     /// errors of [`Self::start`].
     pub async fn resume(&self, key: &SessionKey) -> Result<SessionKey, AgentError> {
-        self.resume_on_link(key, None).await
+        self.resume_on_link(key, None, AgentMode::Supervised).await
     }
 
     /// Resumes the conversation on the saved link captured for this launch.
+    /// The caller supplies the device default read for this request. The new
+    /// launch uses the more restrictive of that default and the recorded mode.
+    /// A retry after capacity recovery keeps the mode selected for this request.
     pub async fn resume_on_link(
         &self,
         key: &SessionKey,
         link: Option<crate::ports::AgentLink>,
+        current_default: AgentMode,
     ) -> Result<SessionKey, AgentError> {
         let (start, project) = {
             let book = self.book();
@@ -1328,7 +1333,7 @@ impl AgentSessions {
             let (Some(cli), Some(conversation)) = (record.cli, record.conversation.clone()) else {
                 return Err(AgentError::NoConversation);
             };
-            let mode = if record.guarded_full_access {
+            let mode = if record.guarded_full_access || current_default == AgentMode::Supervised {
                 AgentMode::Supervised
             } else {
                 record.launch_mode.unwrap_or_default()
