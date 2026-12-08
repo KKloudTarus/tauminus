@@ -1006,14 +1006,7 @@ impl Analysis<'_> {
             if text == "--" {
                 break;
             }
-            if matches!(
-                text,
-                "-C" | "--git-dir"
-                    | "--work-tree"
-                    | "--namespace"
-                    | "--attr-source"
-                    | "--shallow-file"
-            ) {
+            if GIT_GLOBAL_VALUES.contains(&text) {
                 at += 2;
                 continue;
             }
@@ -1059,14 +1052,13 @@ impl Analysis<'_> {
     fn git_subcommand_exec(&mut self, subcommand: &str, args: &[Word], depth: usize) {
         const CLONE_FLAGS: &str = "vqnls46";
         let cluster_flags = (subcommand == "clone").then_some(CLONE_FLAGS);
-        let value_options = git_subcommand_value_options(subcommand);
         if subcommand == "clone" {
             any_option_value(
                 args,
                 &["-c", "--config"],
                 "-c",
                 cluster_flags,
-                Some(value_options),
+                Some(subcommand),
                 |entry| {
                     self.git_config_entry(entry, &entry.text, depth);
                     false
@@ -1119,7 +1111,7 @@ impl Analysis<'_> {
             options,
             joined,
             cluster_flags,
-            Some(value_options),
+            Some(subcommand),
             |value| {
                 self.git_command_value(value, depth);
                 false
@@ -2382,6 +2374,34 @@ fn subcommand<'a>(args: &'a [Word], values: &[&str]) -> Option<&'a Word> {
     args.get(skip_options(args, values))
 }
 
+const GIT_GLOBAL_VALUES: &[&str] = &[
+    "-C",
+    "--attr-source",
+    "--git-dir",
+    "--namespace",
+    "--shallow-file",
+    "--work-tree",
+];
+
+/// These switches cannot consume a separate value. Other unknown options
+/// remain ambiguous if followed by an end-of-options marker.
+fn git_switch_without_value(subcommand: &str, option: &str) -> bool {
+    match subcommand {
+        "clone" => matches!(
+            option,
+            "-q" | "--quiet" | "-v" | "--verbose" | "--bare" | "--mirror" | "--no-checkout"
+        ),
+        "fetch" | "pull" | "push" => {
+            matches!(option, "-q" | "--quiet" | "-v" | "--verbose" | "--dry-run")
+        }
+        "ls-remote" => matches!(
+            option,
+            "-q" | "--quiet" | "--exit-code" | "--refs" | "--tags"
+        ),
+        _ => false,
+    }
+}
+
 fn git_subcommand_value_options(name: &str) -> &'static [&'static str] {
     match name {
         "clone" => &[
@@ -2456,10 +2476,12 @@ fn any_option_value(
     names: &[&str],
     joined: &str,
     cluster_flags: Option<&str>,
-    value_options: Option<&[&str]>,
+    git_subcommand: Option<&str>,
     mut pred: impl FnMut(&Word) -> bool,
 ) -> bool {
-    let known_values = value_options.unwrap_or(&[]);
+    let known_values = git_subcommand
+        .map(git_subcommand_value_options)
+        .unwrap_or(&[]);
     let mut skip_next = false;
     let mut prev_was_value = false;
     for (at, word) in args.iter().enumerate() {
@@ -2471,15 +2493,16 @@ fn any_option_value(
         let was_value = prev_was_value;
         prev_was_value = false;
         if word.text == "--" {
-            let ambiguous_end = value_options.is_some()
-                && !was_value
+            let ambiguous_end = !was_value
                 && at > 0
-                && args.get(at - 1).is_some_and(|prev| {
+                && git_subcommand.is_some_and(|subcommand| {
+                    let prev = &args[at - 1];
                     prev.text.starts_with('-')
                         && prev.text.len() > 1
                         && prev.text != "--"
                         && !prev.text.contains('=')
                         && !known_values.contains(&prev.text.as_str())
+                        && !git_switch_without_value(subcommand, &prev.text)
                 });
             if ambiguous_end {
                 continue;
@@ -3167,7 +3190,7 @@ fn git_reads(words: &[Word]) -> bool {
             return false;
         };
         match word.text.as_str() {
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" => at += 2,
+            text if GIT_GLOBAL_VALUES.contains(&text) => at += 2,
             "-c" => return false,
             text if long_option(text, "--config-env") || long_option(text, "--exec-path") => {
                 return false;

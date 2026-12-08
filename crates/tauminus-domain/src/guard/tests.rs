@@ -1509,6 +1509,27 @@ fn environment_hooks_require_confirmation() {
 }
 
 #[test]
+fn git_boolean_switches_leave_option_looking_filenames_after_the_delimiter() {
+    for line in [
+        "git clone --quiet -- --upload-pack=README",
+        "git ls-remote --exit-code -- --upload-pack=README",
+        "git push --dry-run -- --receive-pack=README",
+    ] {
+        assert_eq!(on().check(line).class, VerdictClass::Clean, "{line}");
+    }
+}
+
+#[test]
+fn git_read_detection_skips_global_source_operands() {
+    for option in ["--attr-source", "--shallow-file"] {
+        for (subcommand, reads) in [("status", true), ("clone", false)] {
+            let parsed = lex(&format!("git {option} source {subcommand}"));
+            assert_eq!(git_reads(&parsed.commands[0].words), reads);
+        }
+    }
+}
+
+#[test]
 fn git_subcommand_execution_options_require_confirmation() {
     assert_guard_confirmation(&[
         "git clone -c core.sshCommand=ssh example.invalid",
