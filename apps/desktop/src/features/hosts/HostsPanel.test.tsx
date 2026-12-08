@@ -580,12 +580,7 @@ describe("HostsPanel", () => {
         onNavigate={() => {}}
         needsInput={undefined}
         header={
-          <PhoneScreenHeader
-            screen="Hosts"
-            shell={app}
-            onBack={() => {}}
-            onSearch={() => {}}
-          />
+          <PhoneScreenHeader screen="Hosts" shell={app} onBack={() => {}} onSearch={() => {}} />
         }
       >
         <HostsPanel phone shell={app} onDone={done} onConnect={() => {}} />
