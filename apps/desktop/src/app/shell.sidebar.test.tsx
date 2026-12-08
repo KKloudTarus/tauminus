@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
@@ -72,6 +72,22 @@ function heldLayout() {
 }
 
 describe("AppShell sidebar", () => {
+  it("retries a failed phone tree read on the next visit", async () => {
+    const layout = fakeLayout();
+    await layout.saveOpenBranches({ hostsOpen: false, projectsOpen: false, flipped: [] }, "phone");
+    const reads = vi.spyOn(layout, "openBranches").mockRejectedValueOnce(new Error("unavailable"));
+    const app = shell(layout);
+    app.selectDeviceLayout("phone");
+    await app.loadDeviceTree();
+    expect(app.tree.isOpen(hostKey(null))).toBe(true);
+    app.selectDeviceLayout("desktop");
+    await app.loadDeviceTree();
+    app.selectDeviceLayout("phone");
+    await app.loadDeviceTree();
+    expect(app.tree.isOpen(hostKey(null))).toBe(false);
+    expect(reads.mock.calls).toEqual([["phone"], ["desktop"], ["phone"]]);
+  });
+
   it("keeps desktop panel settings when resetting the phone layout", async () => {
     const layout = fakeLayout();
     await layout.saveSidebar({ form: "rail", width: 350 });
