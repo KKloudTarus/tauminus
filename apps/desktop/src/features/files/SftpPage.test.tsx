@@ -155,7 +155,7 @@ it("keeps completion and cancellation history until the mounted queue expands at
   const client = fakeFiles({ historyKeep: 0, tickMs: 25, leftoverOnCancel: warning });
   const ack = vi.spyOn(client, "ackTransfers");
   // Drive the backend and pane polling independently of browser interactions.
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
   try {
     const page = await render(
       <SftpPage
@@ -180,9 +180,10 @@ it("keeps completion and cancellation history until the mounted queue expands at
     expect(download.done).toBeGreaterThan(0);
     await client.cancel(download.id);
     expect((await client.transfers()).find((row) => row.id === download.id)?.cleaning).toBe(true);
-    await expect
-      .poll(async () => (await client.transfers()).find((row) => row.id === download.id)?.leftover)
-      .toBe(warning);
+    await vi.advanceTimersByTimeAsync(75);
+    expect((await client.transfers()).find((row) => row.id === download.id)?.leftover).toBe(
+      warning,
+    );
     await vi.advanceTimersByTimeAsync(2500);
     await expect.element(summary).toHaveAttribute("aria-expanded", "false");
     expect(ack).not.toHaveBeenCalled();
@@ -670,7 +671,21 @@ async function transferForm(compact: boolean) {
 
 it("enqueues the same reviewed files and destination through compact steps and desktop panes", async () => {
   const phone = await transferForm(true);
+  await phone.view.getByRole("combobox", { name: "Source host" }).selectOptions("idle");
+  await expect
+    .element(phone.button("Next: destination"))
+    .toHaveAccessibleDescription("Connect the source to continue");
+  await phone.view.getByRole("combobox", { name: "Source host" }).selectOptions("");
   await phone.button("Next: destination").click();
+  await expect
+    .element(phone.button("Next: files"))
+    .toHaveAccessibleDescription("Connect the destination to continue");
+  const destinationHost = phone.view.getByRole("combobox", { name: "Destination host" });
+  await destinationHost.selectOptions("");
+  await expect
+    .element(phone.button("Next: files"))
+    .toHaveAccessibleDescription("Choose a destination other than the source folder");
+  await destinationHost.selectOptions("db");
   await phone.button("Connect to browse").click();
   await phone.button("New folder").click();
   const folder = phone.view.getByRole("dialog", { name: "New folder" });
@@ -683,10 +698,13 @@ it("enqueues the same reviewed files and destination through compact steps and d
   await userEvent.keyboard("{Escape}");
   await folder.getByRole("button", { name: "Discard", exact: true }).click();
   await phone.button("Next: files").click();
+  await expect
+    .element(phone.button("Next: review"))
+    .toHaveAccessibleDescription("Select files to transfer");
   await phone.selectFile();
   await phone.button("Next: review").click();
-  await expect.element(phone.view.getByText("This computer · /home/me")).toBeVisible();
-  await expect.element(phone.view.getByText("db · /home/ops")).toBeVisible();
+  await expect.element(phone.view.getByText("This computer:/home/me")).toBeVisible();
+  await expect.element(phone.view.getByText("db:/home/ops")).toBeVisible();
   await expect.element(phone.view.getByText("notes.txt", { exact: true })).toBeVisible();
   expect(phone.upload).not.toHaveBeenCalled();
   expect(await phone.client.transfers()).toEqual([]);

@@ -409,7 +409,8 @@ export function HostToolsDialog({
   return (
     <Dialog
       size="lg"
-      title="Host tools"
+      title={compact && level === "page" ? section : "Host tools"}
+      label="Host tools"
       portalRoot={originDialog}
       className="tm-host-tools"
       dirty={dirty && !savingTunnel && !snippetSaving}
@@ -520,7 +521,7 @@ export function HostToolsDialog({
         <output>
           {section === "Tunnels" &&
             host &&
-            (host.protocol === "ssh" ? "Supervised SSH link · " : "Terminal connection · ")}
+            (host.protocol === "ssh" ? "Supervised SSH link: " : "Terminal connection: ")}
           {connection}
         </output>
       </div>

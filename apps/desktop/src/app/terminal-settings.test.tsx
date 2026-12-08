@@ -589,7 +589,7 @@ describe("Terminal settings in the dialog", () => {
       await card.getByRole("button", { name: "Start", exact: true }).first().click();
       await tools.getByRole("combobox", { name: "Target host" }).selectOptions(web);
       const headerScope = protocol === "ssh" ? "Supervised SSH link" : "Terminal connection";
-      await expect.element(tools.getByText(new RegExp(headerScope + " · "))).toBeVisible();
+      await expect.element(tools.getByText(new RegExp(headerScope + ": "))).toBeVisible();
       await expect
         .element(card.getByText("SSH host web · Connected", { exact: true }))
         .toBeVisible();

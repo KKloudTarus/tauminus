@@ -361,19 +361,25 @@ export function SftpPage({
       />
     );
   };
-  const canChooseFiles =
-    source.ready &&
-    destination.ready &&
-    (source.host !== destination.host || source.side.path !== destination.side.path);
+  const sourceReason = source.ready ? undefined : "Connect the source to continue";
+  const destinationReason =
+    sourceReason ??
+    (!destination.ready
+      ? "Connect the destination to continue"
+      : source.host === destination.host && source.side.path === destination.side.path
+        ? "Choose a destination other than the source folder"
+        : undefined);
   const selected = source.side.entries.filter((entry) => source.side.selected.has(entry.name));
-  const canSend = canChooseFiles && selected.length > 0 && !working;
+  const transferReason = working
+    ? "A transfer is starting"
+    : (destinationReason ?? (selected.length ? undefined : "Select files to transfer"));
   const setDestination = (id: string) => {
     setReveal(undefined);
     setDestinationHost(id);
   };
   const locationText = (model: PaneModel) =>
     (model.host ? (hostNames.get(model.host) ?? model.host) : "This computer") +
-    " · " +
+    ":" +
     model.side.path;
   const startTransfer = async () => {
     const current = source.store.currentFolder(source.which);
@@ -384,19 +390,39 @@ export function SftpPage({
   };
   const continueButton =
     step === "Review" ? (
-      <Button variant="primary" disabled={!canSend} onClick={() => void startTransfer()}>
+      <Button
+        variant="primary"
+        disabled={Boolean(transferReason)}
+        {...(transferReason && { reason: transferReason })}
+        onClick={() => void startTransfer()}
+      >
         Start transfer
       </Button>
     ) : step === "Files" ? (
-      <Button variant="primary" disabled={!canSend} onClick={() => setStep("Review")}>
+      <Button
+        variant="primary"
+        disabled={Boolean(transferReason)}
+        {...(transferReason && { reason: transferReason })}
+        onClick={() => setStep("Review")}
+      >
         Next: review
       </Button>
     ) : step === "Destination" ? (
-      <Button variant="primary" disabled={!canChooseFiles} onClick={() => setStep("Files")}>
+      <Button
+        variant="primary"
+        disabled={Boolean(destinationReason)}
+        {...(destinationReason && { reason: destinationReason })}
+        onClick={() => setStep("Files")}
+      >
         Next: files
       </Button>
     ) : (
-      <Button variant="primary" disabled={!source.ready} onClick={() => setStep("Destination")}>
+      <Button
+        variant="primary"
+        disabled={Boolean(sourceReason)}
+        {...(sourceReason && { reason: sourceReason })}
+        onClick={() => setStep("Destination")}
+      >
         Next: destination
       </Button>
     );
