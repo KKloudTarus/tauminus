@@ -23,7 +23,8 @@ import {
   TerminalMark,
 } from "@/design/icons.tsx";
 import { IconButton } from "@/design/Button.tsx";
-import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
+import { type MenuItem, Menu, useMenu } from "@/design/Menu.tsx";
+import { PhoneAgentRow } from "./PhoneAgentRow.tsx";
 import { useFrame } from "@/app/Frame.tsx";
 import { type AgentRowView, agentKeyId } from "@/ipc/agents.ts";
 import type { AppShell } from "@/app/shell.ts";
@@ -364,6 +365,7 @@ function AgentRow({
   open,
   opening,
   menuId,
+  phone,
 }: {
   row: ListedAgent;
   labels: Labels;
@@ -373,6 +375,7 @@ function AgentRow({
   open: (target: OpenRow) => void;
   opening: string | null;
   menuId?: string;
+  phone: boolean;
 }) {
   const menu = useMenu();
   const host = labels.host(row.key.hostId);
@@ -422,85 +425,96 @@ function AgentRow({
 
   const finished = row.result === "completed" || row.result === "failed";
   const unavailable = useSyncExternalStore(subscribeTabs, () => cancelReason(shell, row));
-  const entries: MenuEntry[] = [
-    { label: "Open", icon: <TerminalMark />, run: activate },
-    finished
-      ? {
-          label: row.unseen ? "Mark as read" : "Mark as unread",
-          icon: row.unseen ? <Check /> : <Minus />,
-          run: () =>
-            row.unseen
-              ? store.markRead(row.key, (message) => shell.toast(message))
-              : store.markUnread(row.key),
-        }
-      : { label: "Mark as unread", icon: <Minus />, reason: "Only finished results can be unread" },
+  const read: MenuItem = finished
+    ? {
+        label: row.unseen ? "Mark as read" : "Mark as unread",
+        icon: row.unseen ? <Check /> : <Minus />,
+        run: () =>
+          row.unseen
+            ? store.markRead(row.key, (message) => shell.toast(message))
+            : store.markUnread(row.key),
+      }
+    : { label: "Mark as unread", icon: <Minus />, reason: "Only finished results can be unread" };
+  const info: MenuItem =
     tabId !== undefined
       ? {
           label: "Session info",
           icon: <Info />,
           run: () => shell.showSessionInfo(tabId),
         }
-      : { label: "Session info", icon: <Info />, reason: "Open the session first" },
-    "sep",
-    cancelAgentAction(shell, row, "Cancel task", session, unavailable),
-  ];
+      : { label: "Session info", icon: <Info />, reason: "Open the session first" };
+  const cancel = cancelAgentAction(shell, row, "Cancel task", session, unavailable);
+  const openItem = { label: "Open", icon: <TerminalMark />, run: activate };
 
+  const content = (
+    <button
+      type="button"
+      data-flyout-row
+      onClick={activate}
+      aria-label={accessible}
+      aria-haspopup={phone ? "dialog" : menu.triggerProps["aria-haspopup"]}
+      onContextMenu={
+        phone
+          ? undefined
+          : (event) => {
+              event.currentTarget.focus();
+              menu.triggerProps.onContextMenu(event);
+            }
+      }
+      onKeyDown={phone ? undefined : menu.triggerProps.onKeyDown}
+      className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border"
+    >
+      <span
+        // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
+        role="img"
+        aria-label={cli}
+        data-tip={cli}
+        className="inline-flex shrink-0 text-muted"
+      >
+        <AgentMark className="size-4" aria-hidden />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="flex items-center gap-1.5">
+          <span className="truncate font-medium">{session}</span>
+          {row.unseen && (
+            <span
+              // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
+              role="img"
+              aria-label="Unseen"
+              data-tip="Unseen"
+              className="inline-flex shrink-0"
+            >
+              <Dot weight="fill" size={8} className="text-status-attention" aria-hidden />
+            </span>
+          )}
+        </span>
+        <span className="truncate text-muted">
+          {isOpening ? (
+            "Attaching\u2026"
+          ) : (
+            <>
+              {place}
+              {when && `, ${when}`}
+            </>
+          )}
+        </span>
+        {kind !== null && <span className="text-status-attention">{kind}</span>}
+      </span>
+      {row.stale && (
+        <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>
+      )}
+      <AgentStatusIcon status={row} />
+    </button>
+  );
+  if (phone)
+    return (
+      <PhoneAgentRow session={session} open={openItem} read={read} info={info} cancel={cancel}>
+        {content}
+      </PhoneAgentRow>
+    );
   return (
     <li className="group relative flex items-center gap-2 px-3.5 py-1.5 hover:bg-hover">
-      <button
-        type="button"
-        data-flyout-row
-        onClick={activate}
-        aria-label={accessible}
-        aria-haspopup={menu.triggerProps["aria-haspopup"]}
-        onContextMenu={(event) => {
-          event.currentTarget.focus();
-          menu.triggerProps.onContextMenu(event);
-        }}
-        onKeyDown={(event) => menu.triggerProps.onKeyDown(event)}
-        className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border"
-      >
-        <span
-          // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
-          role="img"
-          aria-label={cli}
-          data-tip={cli}
-          className="inline-flex shrink-0 text-muted"
-        >
-          <AgentMark className="size-4" aria-hidden />
-        </span>
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex items-center gap-1.5">
-            <span className="truncate font-medium">{session}</span>
-            {row.unseen && (
-              <span
-                // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
-                role="img"
-                aria-label="Unseen"
-                data-tip="Unseen"
-                className="inline-flex shrink-0"
-              >
-                <Dot weight="fill" size={8} className="text-status-attention" aria-hidden />
-              </span>
-            )}
-          </span>
-          <span className="truncate text-muted">
-            {isOpening ? (
-              "Attaching\u2026"
-            ) : (
-              <>
-                {place}
-                {when && `, ${when}`}
-              </>
-            )}
-          </span>
-          {kind !== null && <span className="text-status-attention">{kind}</span>}
-        </span>
-        {row.stale && (
-          <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>
-        )}
-        <AgentStatusIcon status={row} />
-      </button>
+      {content}
       <RowActions>
         <IconButton
           size="sm"
@@ -515,7 +529,7 @@ function AgentRow({
           x={menu.at.x}
           y={menu.at.y}
           label={`Actions for ${session}`}
-          items={entries}
+          items={[openItem, read, info, "sep", cancel]}
           opener={menu.at.opener}
           onClose={(refocus) => {
             menu.close(false);
@@ -528,6 +542,7 @@ function AgentRow({
 }
 
 export interface AgentsListProps {
+  phone?: boolean;
   store: AgentsStore;
   shell: AppShell;
   open: (target: OpenRow) => void;
@@ -542,7 +557,14 @@ export interface AgentsListProps {
  * rows through this. It reads the store, the names around a row and a live
  * clock, so the relative times advance once a minute.
  */
-export function AgentsList({ store, shell, open, opening, menuId }: AgentsListProps) {
+export function AgentsList({
+  store,
+  shell,
+  open,
+  opening,
+  menuId,
+  phone = false,
+}: AgentsListProps) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   // Re-read the names around a row whenever the hosts, projects or inventory change.
   const hosts = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
@@ -581,7 +603,7 @@ export function AgentsList({ store, shell, open, opening, menuId }: AgentsListPr
           >
             {group.heading} ({group.rows.length})
           </h3>
-          <ul className="m-0 list-none p-0">
+          <ul className={phone ? "tm-phone-agent-group" : "m-0 list-none p-0"}>
             {group.rows.map((row) => (
               <AgentRow
                 key={agentKeyId(row.key)}
@@ -592,6 +614,7 @@ export function AgentsList({ store, shell, open, opening, menuId }: AgentsListPr
                 store={store}
                 open={open}
                 opening={opening}
+                phone={phone}
                 {...(menuId ? { menuId } : {})}
               />
             ))}

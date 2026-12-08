@@ -976,6 +976,34 @@ describe("opening a plain agent's row", () => {
 });
 
 describe("the seen watcher", () => {
+  it("opens a phone row in Terminal and only marks the result seen on the phone", async () => {
+    const { app, agents, host, key } = await hostRow();
+    const seen = vi.spyOn(agents, "seen");
+    try {
+      await page.viewport(390, 844);
+      await show(app);
+      const nav = page.getByRole("navigation", { name: "Workspace views" });
+      await nav.getByRole("button", { name: /^Agents/ }).click();
+      agents.report(key, { activity: "idle", result: "completed", unseen: true });
+      const list = page.getByRole("main", { name: "Agents" });
+      const target = list.getByRole("button", { name: /^work\./ });
+      await expect.element(target).toBeVisible();
+      expect(seen.mock.calls).toEqual([]);
+      await target.click();
+      await expect
+        .element(nav.getByRole("button", { name: "Terminal" }))
+        .toHaveAttribute("aria-current", "page");
+      await waitFor(() => expect(app.runtimeTabs.openTab(host.id, key)).toBeDefined());
+      await waitFor(() => expect(seen.mock.calls).toEqual([[key, "phone", expect.any(String)]]));
+      expect(agents.rows().find((entry) => entry.key.runtimeId === key.runtimeId)).toMatchObject({
+        unseen: true,
+        phoneUnseen: false,
+      });
+    } finally {
+      await page.viewport(1200, 760);
+    }
+  });
+
   it("records a result behind the phone Agents screen only on the desktop where it becomes visible", async () => {
     const { app, agents, host, key } = await hostRow();
     const sent = vi.spyOn(agents, "seen");
