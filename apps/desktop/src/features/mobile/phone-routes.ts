@@ -5,22 +5,23 @@ import type { PhoneTab } from "@/app/PhoneFrame.tsx";
 
 export type MainScreen = PhoneTab;
 
-/** Screens accepted by the phone workspace, including destinations opened from a tab. */
-export type PhoneRoute =
-  | MainScreen
-  | "New tab"
-  | "Tabs"
-  | "Compose"
-  | "Needs input"
-  | "Host settings"
-  | "Files"
-  | "Changes"
-  | "Ports"
-  | "Transfers"
-  | "Preview"
-  | "Host tools"
-  | "Settings"
-  | "Session sharing"
-  | "Start";
+/** Phone destinations that return to a parent tab. */
+export const SUB_SCREENS = [
+  "New tab",
+  "Tabs",
+  "Compose",
+  "Needs input",
+  "Host settings",
+  "Files",
+  "Changes",
+  "Ports",
+  "Transfers",
+  "Preview",
+  "Host tools",
+  "Settings",
+  "Session sharing",
+  "Start",
+] as const;
 
-export type SubScreen = Exclude<PhoneRoute, MainScreen>;
+export type SubScreen = (typeof SUB_SCREENS)[number];
+export type PhoneRoute = MainScreen | SubScreen;

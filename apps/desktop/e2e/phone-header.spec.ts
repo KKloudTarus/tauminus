@@ -1,8 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { TEN_HOSTS } from "./fixtures/data.ts";
+
+async function checkHeaderSearch(page: Page) {
+  const search = page.getByRole("banner").getByRole("button", { name: "Search commands" });
+  await expect(search).toBeVisible();
+  const size = await search.boundingBox();
+  expect(size?.width).toBeGreaterThanOrEqual(44);
+  expect(size?.height).toBeGreaterThanOrEqual(44);
+  await search.click();
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  const input = palette.getByRole("combobox", { name: "Search commands" });
+  await expect(input).toBeFocused();
+  await input.press("Escape");
+  await expect(palette).toHaveCount(0);
+}
 
 test.use({ viewport: { width: 390, height: 420 }, reducedMotion: "reduce" });
 
@@ -60,11 +74,13 @@ test("uses the host list's scroll position and opens Add host from its compact h
 
 test("returns to More through Start's named back button", async ({ page }) => {
   await page.goto("/");
+  await checkHeaderSearch(page);
   const tabs = page.getByRole("navigation", { name: "Workspace views" });
   await tabs.getByRole("button", { name: "More" }).click();
   await page.getByRole("main", { name: "More" }).getByRole("button", { name: "Start" }).click();
   const banner = page.getByRole("banner");
   await expect(banner.getByRole("heading", { name: "Start" })).toBeVisible();
+  await checkHeaderSearch(page);
   await banner.getByRole("button", { name: "Back to More" }).click();
   await expect(banner.getByRole("heading", { name: "More" })).toBeVisible();
   await expect(page.getByRole("main", { name: "Start" })).toHaveCount(0);
