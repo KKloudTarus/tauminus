@@ -587,13 +587,12 @@ fn published_settings(remote: &Remote, target: &Folder) -> Doc {
     serde_json::from_value(payload["documents"]["settings"]["doc"].take()).unwrap()
 }
 
-#[tokio::test]
-async fn an_oversized_held_batch_keeps_peer_stamps_and_refills_after_review() {
+async fn stage_oversized_clipboard_batch(
+    a: &Remote,
+    b: &Remote,
+    host: &HostId,
+) -> (SyncData, SyncData, tauminus_domain::settings::SettingsDoc) {
     use tauminus_domain::settings::{SettingsDoc, Value as Setting};
-    let (a, b, root) = pair("held-review-limit").await;
-    let target = Folder::new(root.join("target"));
-    let host = HostId::parse("host-256").unwrap();
-    let record = "setting:host/host-256";
     let field = "terminal.clipboard";
     let mut from = project_data("source");
     let mut settings = clipboard_hosts(MAX_CLASHES + 1);
@@ -601,8 +600,7 @@ async fn an_oversized_held_batch_keeps_peer_stamps_and_refills_after_review() {
         .app
         .insert("files.wrap".into(), Setting::Bool(true));
     from.settings = Some(settings);
-    let from = sync_projects(&a.remote, from).await.data;
-    let source = published_settings(&a.remote, &target).records[record].fields[field].clone();
+    let from = sync_projects(a, from).await.data;
 
     let mut local = SettingsDoc::default();
     local
@@ -611,7 +609,6 @@ async fn an_oversized_held_batch_keeps_peer_stamps_and_refills_after_review() {
         .or_default()
         .insert(field.into(), Setting::Text("write".into()));
     let merged = b
-        .remote
         .merge(SyncData {
             settings: Some(local.clone()),
             ..Default::default()
@@ -628,19 +625,31 @@ async fn an_oversized_held_batch_keeps_peer_stamps_and_refills_after_review() {
             .any(|n| n.contains("Held settings deferred: 1."))
     );
     // The settings file was saved and adopted, but the final header was interrupted.
-    b.remote.adopt(SyncPart::Settings).await.unwrap();
+    b.adopt(SyncPart::Settings).await.unwrap();
     let sealed = b
-        .remote
         .inner
-        .read_local(&Kind::Settings.path(&b.remote.inner, "doc"), "settings.doc")
+        .read_local(&Kind::Settings.path(&b.inner, "doc"), "settings.doc")
         .unwrap()
         .unwrap();
     assert!(
         serde_json::from_slice::<Doc>(&sealed).is_err(),
         "an older reader must stop before stamping held local values"
     );
+    (from, merged.data, local)
+}
+
+#[tokio::test]
+async fn an_oversized_held_batch_keeps_peer_stamps_and_refills_after_review() {
+    use tauminus_domain::settings::Value as Setting;
+    let (a, b, root) = pair("held-review-limit").await;
+    let target = Folder::new(root.join("target"));
+    let host = HostId::parse("host-256").unwrap();
+    let record = "setting:host/host-256";
+    let field = "terminal.clipboard";
+    let (from, mut disk, local) =
+        stage_oversized_clipboard_batch(&a.remote, &b.remote, &host).await;
+    let source = published_settings(&a.remote, &target).records[record].fields[field].clone();
     let b = restarted(b, &root, "b");
-    let mut disk = merged.data;
     // A copy containing the remote value cannot approve it, including after a restart.
     disk.settings
         .as_mut()
@@ -673,7 +682,7 @@ async fn an_oversized_held_batch_keeps_peer_stamps_and_refills_after_review() {
         left.settings.as_ref().unwrap().hosts[&host][field],
         Setting::Text("both".into())
     );
-    assert!(a.remote.history().await.unwrap().conflicts.is_empty());
+    assert_eq!(a.remote.history().await.unwrap().conflicts.as_slice(), &[]);
 
     let b = restarted(b, &root, "b");
     b.remote.resolve(rows[0].id.clone(), false).await.unwrap();
