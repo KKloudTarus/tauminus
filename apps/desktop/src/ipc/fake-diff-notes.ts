@@ -3,12 +3,11 @@
 
 import type { ErrorCode } from "./bindings.ts";
 import {
-  compareDiffNotes,
   diffNoteByteLength,
+  type DiffNoteSideSpec,
   type DiffNotesClient,
   type DiffNoteVersionSpec,
   type DiffNoteView,
-  formatDiffNotes,
   isBlankDiffNoteBody,
   isValidDiffNotePath,
   MAX_DIFF_NOTE_BYTES,
@@ -18,7 +17,73 @@ import {
 } from "./diff-notes.ts";
 import { SessionCommandError } from "./sessions.ts";
 
-export { compareDiffNotes, diffNoteByteLength, formatDiffNotes };
+export { diffNoteByteLength };
+
+function compareText(a: string, b: string): number {
+  if (a === b) return 0;
+  const left = Array.from(a);
+  const right = Array.from(b);
+  const len = Math.min(left.length, right.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (left[i]!.codePointAt(0) ?? 0) - (right[i]!.codePointAt(0) ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return left.length - right.length;
+}
+
+function sideRank(side: DiffNoteSideSpec): number {
+  return side === "old" ? 0 : 1;
+}
+
+export function compareDiffNotes(a: DiffNoteView, b: DiffNoteView): number {
+  return (
+    compareText(a.path, b.path) ||
+    a.startLine - b.startLine ||
+    a.endLine - b.endLine ||
+    sideRank(a.side) - sideRank(b.side) ||
+    a.createdMs - b.createdMs ||
+    compareText(a.id, b.id)
+  );
+}
+
+function sanitizeDiffNoteText(text: string): string {
+  // Keep line breaks and tab indentation while stripping terminal controls (including ESC and CSI).
+  return text
+    .replaceAll("\r\n", "\n")
+    .replaceAll("\r", "\n")
+    .replaceAll(/[^\P{Cc}\n\t]/gu, "");
+}
+
+function splitRustLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const trimmed = text.endsWith("\n") ? text.slice(0, -1) : text;
+  return trimmed.split("\n");
+}
+
+export function formatDiffNotes(notes: readonly DiffNoteView[]): string | null {
+  if (notes.length === 0) return null;
+  const ordered = [...notes].toSorted(compareDiffNotes);
+  const sections: string[] = [];
+  for (const note of ordered) {
+    const cleanPath = sanitizeDiffNoteText(note.path);
+    const body = sanitizeDiffNoteText(note.body).replace(/\n+$/u, "");
+    let block = `${cleanPath}:L${String(note.startLine)}`;
+    if (note.endLine !== note.startLine) {
+      block += `-L${String(note.endLine)}`;
+    }
+    if (note.side === "old") {
+      block += " (old)";
+    }
+    for (const line of splitRustLines(sanitizeDiffNoteText(note.quoted))) {
+      block += `\n> ${line}`;
+    }
+    if (body) block += `\n${body}`;
+    sections.push(block);
+  }
+  if (sections.length === 0) return null;
+  const payload = sections.join("\n\n").replace(/[\r\n]+$/u, "");
+  return payload.length > 0 ? payload : null;
+}
 
 const UTF8 = new TextEncoder();
 const MAX_ID_BYTES = 256;

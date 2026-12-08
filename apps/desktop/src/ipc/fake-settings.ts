@@ -5,7 +5,7 @@
 // rules: a host overrides only a setting with the host flag, a write in Host
 // scope leaves the App value alone, a reset touches one group in one scope,
 // and the old webview keys import once. Given a storage it keeps its state
-// under `tauminus.e2e.settings`, so a page reload in a browser test finds
+// under `e2e.tauminus.settings`, so a page reload in a browser test finds
 // the values again, as the backend's files would.
 
 import type { LegacyEntryInput, LegacyReportView, SettingView } from "./bindings.ts";
@@ -32,7 +32,28 @@ export interface FakeDefinition {
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
 /** The settings of the backend's registry. */
+const notice = (id: string, value: boolean, host: boolean, device = false): FakeDefinition => ({
+  id,
+  group: "notifications",
+  kind: { type: "bool" },
+  default: value,
+  apply: "now",
+  host,
+  device,
+});
+
 export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
+  notice("notify.input", true, true),
+  notice("notify.completed", false, true),
+  notice("notify.failed", true, true),
+  notice("notify.interrupted", true, true),
+  notice("notify.transfer", true, false),
+  notice("notify.connection", true, true),
+  notice("notify.install", true, true),
+  notice("notify.sound", false, false),
+  notice("notify.os", true, false, true),
+  notice("notify.quiet", false, false),
+  notice("notify.mute", false, true),
   {
     id: "agents.defaultRuntime",
     group: "agents",
@@ -501,7 +522,7 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
   },
 ];
 
-const STORAGE_KEY = "tauminus.e2e.settings";
+const STORAGE_KEY = "e2e.tauminus.settings";
 
 interface State {
   app: Record<string, SettingValue>;

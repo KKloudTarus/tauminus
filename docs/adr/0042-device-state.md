@@ -38,7 +38,10 @@ needed them. That no longer holds:
 (sidebar and Inspector width, open tree nodes, pane split ratios), settings
 that belong to the device, session records, the last known status of each agent
 session, seen marks, confirmed session-to-project mappings, the inventory cache
-and recents.
+and recents. The device-only `diff_notes` table stores quoted source lines and
+review text by project. Removing a project clears its notes after the project
+list is saved. A late save for the removed project is refused. Retrying removal
+also clears notes left if the database was unavailable after the list was saved.
 
 The backend is the only writer of all four. The webview never opens a file and,
 once the move is done, keeps nothing under `tauminus.*` in its own storage.

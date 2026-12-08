@@ -92,13 +92,6 @@ impl DiffNotes {
         self.store.clear_diff_notes(project_id).await
     }
 
-    /// # Errors
-    /// The store refuses the key or cannot read its notes.
-    pub async fn format_for_agent(&self, project_id: String) -> Result<Option<String>, StateError> {
-        let notes = self.list(project_id).await?;
-        Ok(format_notes_for_agent(&notes))
-    }
-
     /// Reads the paste and the versions it represents from the same snapshot.
     ///
     /// # Errors

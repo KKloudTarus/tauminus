@@ -35,6 +35,7 @@ pub mod link_settings;
 pub mod listeners;
 mod local;
 mod mosh;
+pub mod notify;
 pub mod ports;
 pub mod preflight;
 mod preview;
