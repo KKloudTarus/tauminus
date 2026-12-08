@@ -278,7 +278,7 @@ jobs:
 
   # Run the exit gate independently of the full frontend suite and its lint checks.
   m9-demo:
-    name: M9 demo (${{ matrix.os }})
+    name: Milestone demos (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
