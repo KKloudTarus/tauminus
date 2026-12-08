@@ -96,7 +96,7 @@ async function visitMoreDestinations(page: Page, more: Locator, capture?: Captur
   await capture?.("keys-and-vaults");
   await back.tap();
   await expect(sections).toBeVisible();
-  await back.tap();
+  await hostTools.getByRole("button", { name: "Back to More", exact: true }).tap();
   await expect(hostTools).toHaveCount(0);
   await expect(more).toBeVisible();
   await more.getByRole("button", { name: "Settings", exact: true }).tap();
