@@ -17,7 +17,14 @@ def measure(report):
 
     def metric(label, value, unit, limit, check):
         valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
-        rows.append((label, value if valid else None, unit, limit, valid and check(value)))
+        passed = valid and check(value)
+        observed = "unavailable"
+        if valid:
+            formatted = f"{value:.2f}"
+            if check(float(formatted)) != passed:
+                formatted = str(value)
+            observed = f"{formatted} {unit}"
+        rows.append((label, value if valid else None, observed, limit, passed))
 
     for field, label, limit in [
         ("openMs", "Open 50,000 lines", 200),
@@ -53,8 +60,7 @@ def main(directory):
     else:
         lines = ["### Editor budgets", "", "| Workload | Observed | Budget | Result |",
                  "|---|---:|---:|---|"]
-        for label, value, unit, limit, ok in rows:
-            observed = "unavailable" if value is None else f"{value:.2f} {unit}"
+        for label, _, observed, limit, ok in rows:
             lines.append(f"| {label} | {observed} | {limit} | {'pass' if ok else 'fail'} |")
         if errors:
             lines.extend(["", *[f"- {message}" for message in errors]])

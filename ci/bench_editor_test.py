@@ -78,3 +78,17 @@ class EditorGate(unittest.TestCase):
             self.assertIn("unified | unavailable | < 300 | fail", summary)
             self.assertIn("side by side | 299.99 ms | < 300 | pass", summary)
             self.assertIn("Open 50,000 lines | 199.99 ms | < 200 | pass", summary)
+
+    def test_displayed_observations_stay_on_the_measured_side_of_each_cutoff(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            data = report()
+            data["editor"].update(unifiedMs=299.999, splitMs=300)
+            data["editor"]["cat"]["droppedShare"] = 0.050001
+            (out / "report.json").write_text(json.dumps(data))
+            self.assertEqual(main(out), 1)
+            summary = (out / "editor.md").read_text(encoding="utf-8")
+            self.assertIn("unified | 299.999 ms | < 300 | pass", summary)
+            self.assertIn("side by side | 300.00 ms | < 300 | fail", summary)
+            self.assertIn("p95 | 15.999 ms | < 16 (100 inputs) | pass", summary)
+            self.assertIn("dropped frames | 5.0001 % | ≤ 5 | fail", summary)
