@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { GitClient } from "@/ipc/git.ts";
+import type { GitClient, GitRefreshTriggerSpec } from "@/ipc/git.ts";
+import { onGitRefresh } from "@/ipc/git-refresh.ts";
 import { sessionHost, type AppShell } from "@/app/shell.ts";
 import { IconButton } from "@/design/Button.tsx";
 import { Search } from "@/design/icons.tsx";
@@ -81,9 +82,8 @@ export function PhoneTerminal({
     place?.hostLabel ??
     pickedHost?.label ??
     (tabHost === null ? "This computer" : "Saved host");
-  const inputHostId = target?.id ?? tabHost;
   const inputHost =
-    hosts.view.hosts.find((item) => item.id === inputHostId)?.label ?? target?.label ?? host;
+    target && (hosts.view.hosts.find((item) => item.id === target.id)?.label ?? target.label);
   const status = useSyncExternalStore(terminal?.subscribe ?? noSubscribe, () =>
     terminal?.getStatus(),
   );
@@ -91,14 +91,19 @@ export function PhoneTerminal({
     terminal?.subscribe ?? noSubscribe,
     () => terminal?.hostLink,
   );
-  const link = inputHostId && connectionOf(hostLinks.get(inputHostId) ?? paneLink);
-  const state = link
-    ? connectionName(link)
-    : inputHostId === null || status?.kind === "running"
+  // A tab retains its placement while its focused pane can belong to a different host.
+  const inputLink = target && connectionOf(hostLinks.get(target.id) ?? paneLink);
+  const tabLink =
+    tabHost === null
+      ? undefined
+      : (connectionOf(hostLinks.get(tabHost)) ?? (target?.id === tabHost ? inputLink : undefined));
+  const state = tabLink
+    ? connectionName(tabLink)
+    : tabHost === null || (target?.id === tabHost && status?.kind === "running")
       ? "Connected"
       : "Connection unknown";
   const locked =
-    !!inputHostId && !!terminal && (link ? link.kind !== "connected" : status?.kind !== "running");
+    !!target && (inputLink ? inputLink.kind !== "connected" : status?.kind !== "running");
   const [sheet, setSheet] = useState(false);
   const drag = useRef<{ id: number; x: number; y: number } | undefined>(undefined);
   const swiped = useRef(false);
@@ -109,21 +114,34 @@ export function PhoneTerminal({
   }>();
   const canReadBranch =
     !!project?.path &&
-    (project.host === null || (project.host === inputHostId && state === "Connected"));
+    (project.host === null || (project.host === tabHost && state === "Connected"));
   useEffect(() => {
     if (!git || !project || !canReadBranch) return undefined;
-    let current = true;
-    // Git status uses an existing lease for a saved host and can return a stale cache offline.
-    void git.status(project.id, "openChanges", false).then(
-      (result) => {
-        if (current) setRepository({ project, branch: result.stale ? null : result.branch.name });
-      },
-      () => {
-        if (current) setRepository({ project, branch: null });
-      },
-    );
+    let revision = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = (trigger: GitRefreshTriggerSpec, ticket: number) => {
+      // Saved-host reads use an existing lease. An offline cache cannot confirm the branch.
+      void git.status(project.id, trigger, false).then(
+        (result) => {
+          if (ticket === revision)
+            setRepository({ project, branch: result.stale ? null : result.branch.name });
+        },
+        () => {
+          if (ticket === revision) setRepository({ project, branch: null });
+        },
+      );
+    };
+    read("openChanges", ++revision);
+    const unsubscribe = onGitRefresh((id, trigger) => {
+      if (id !== project.id) return;
+      const ticket = ++revision;
+      clearTimeout(timer);
+      timer = setTimeout(() => read(trigger, ticket), 100);
+    });
     return () => {
-      current = false;
+      ++revision;
+      clearTimeout(timer);
+      unsubscribe();
     };
   }, [canReadBranch, git, project]);
   const branch = canReadBranch && repository?.project === project ? repository?.branch : undefined;

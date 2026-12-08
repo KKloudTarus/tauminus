@@ -8,6 +8,9 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
+import { Root } from "@/app/Root.tsx";
+import { FakeGitClient } from "@/ipc/fake-git.ts";
+import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import { SyncStore } from "@/features/sync/sync-store.ts";
@@ -257,6 +260,102 @@ const rescan = () => page.getByRole("menuitem", { name: "Rescan sessions" });
 const scanning = () => page.getByRole("treeitem", { name: "Scanning sessions" });
 
 const deleteItem = () => page.getByRole("menuitem", { name: "Delete host…" });
+
+describe("phone terminal with a saved host", () => {
+  it("refreshes the displayed branch for the same project and ignores an older reply", async () => {
+    const { app } = await setup({ tabs: false });
+    app.workspace.newTab({ host: null, project: "home", kind: "terminal" });
+    const git = new FakeGitClient();
+    const snapshot = await git.status("sample", "openChanges");
+    let name = "main";
+    const read = vi.spyOn(git, "status").mockImplementation(async () => ({
+      ...snapshot,
+      branch: { ...snapshot.branch, name },
+    }));
+    const view = await render(
+      <PhoneScreen screen="Terminal" shell={app} git={git} onBack={() => {}} onSearch={() => {}}>
+        <div />
+      </PhoneScreen>,
+    );
+    const header = view.getByRole("banner");
+    await expect.element(header.getByText("main", { exact: true })).toBeVisible();
+    notifyGitRefresh("another-project", "commandEnded");
+    expect(read).toHaveBeenCalledTimes(1);
+    name = "topic/phone";
+    notifyGitRefresh("home", "commandEnded");
+    await expect.element(header.getByText(name, { exact: true })).toBeVisible();
+    let resolveOlder!: (value: typeof snapshot) => void;
+    read.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveOlder = resolve;
+      }),
+    );
+    notifyGitRefresh("home", "editorSaved");
+    await expect.poll(() => read.mock.calls.length).toBe(3);
+    name = "latest";
+    notifyGitRefresh("home", "manual", { statusAlreadyRead: true });
+    await expect.element(header.getByText(name, { exact: true })).toBeVisible();
+    resolveOlder(snapshot);
+    await frames(2);
+    await expect.element(header.getByText("latest", { exact: true })).toBeVisible();
+  });
+
+  it("sends from a local split even when the tab's saved host is disabled", async () => {
+    const links = new DrivenLinks();
+    const received: { kind: string; text: string }[] = [];
+    const { app, api, web } = await setup({
+      tabs: false,
+      links,
+      sessions: (client) => ({
+        ...client,
+        async open(spec, size, events) {
+          const session = await client.open(spec, size, events);
+          const write = session.write.bind(session);
+          vi.spyOn(session, "write").mockImplementation(async (bytes) => {
+            received.push({ kind: spec.kind, text: bytes });
+            await write(bytes);
+          });
+          return session;
+        },
+      }),
+    });
+    app.workspace.newTab(
+      { host: web.id, project: api.id, kind: "terminal" },
+      { kind: "telnet", hostId: web.id, label: web.label },
+    );
+    const remotePane = app.workspace.activeTab!.focused;
+    app.workspace.split("row", { kind: "local", project: "home" });
+    const localPane = app.workspace.activeTab!.focused;
+    try {
+      await page.viewport(390, 844);
+      const view = await render(<Root shell={app} />);
+      const local = app.workspace.terminal(localPane)!;
+      await expect.poll(() => local.getStatus().kind).toBe("running");
+      links.emit(linkStatus({ kind: "disabled" }));
+      local.terminal.input("echo mixed-receiver\r", true);
+      await expect
+        .poll(() =>
+          received
+            .filter((event) => event.kind === "local")
+            .map((event) => event.text)
+            .join(""),
+        )
+        .toContain("mixed-receiver");
+      expect(
+        received
+          .filter((event) => event.kind === "telnet")
+          .map((event) => event.text)
+          .join(""),
+      ).not.toContain("mixed-receiver");
+      const lock = view.getByPlaceholder("Input locked: web is not connected");
+      await expect.element(lock).not.toBeInTheDocument();
+      app.workspace.focusPane(remotePane);
+      await expect.element(lock).toBeDisabled();
+    } finally {
+      await page.viewport(1200, 760);
+    }
+  });
+});
 
 describe("HostsPanel", () => {
   it("updates the phone summary when a saved host's connection changes", async () => {
