@@ -108,14 +108,6 @@
   min-height: 0;
   flex: 1;
 }
-.tm-phone-empty-project {
-  height: 100%;
-  display: grid;
-  justify-items: center;
-  align-content: center;
-  gap: 8px;
-  color: var(--tm-muted);
-}
 .tm-phone-input-locked {
   width: 100%;
   padding: 8px 14px;

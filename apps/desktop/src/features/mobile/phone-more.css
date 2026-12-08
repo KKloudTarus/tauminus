@@ -73,6 +73,7 @@
   line-height: 17px;
 }
 .phone-more-screen {
+  height: 100%;
   position: relative;
 }
 .phone-inspector,

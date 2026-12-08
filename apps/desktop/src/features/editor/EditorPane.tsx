@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { Button, IconButton } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
@@ -71,7 +71,7 @@ export function EditorPane({
   suspended?: boolean;
   phoneFiles?: boolean;
   projectId: string | undefined;
-  shell: AppShell;
+  shell: Workbench;
 }) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const doc = projectId === undefined ? undefined : snapshot.docs.get(projectId);
@@ -107,7 +107,7 @@ function DocumentView({
   phoneFiles: boolean;
   doc: EditorDoc;
   store: EditorStore;
-  shell: AppShell;
+  shell: Workbench;
   asking: EditorSnapshot["asking"];
   navigator: Navigator | undefined;
 }) {

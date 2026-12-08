@@ -43,7 +43,8 @@ export default mergeConfig(
             browser: {
               enabled: true,
               headless: true,
-              viewport: { width: 1200, height: 760 },
+              // Desktop is the normal entry point. Compact tests set their own viewport.
+              viewport: { width: 1280, height: 900 },
               provider: playwright(),
               instances: [{ browser: "chromium" }],
             },

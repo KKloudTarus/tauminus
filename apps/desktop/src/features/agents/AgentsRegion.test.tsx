@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
@@ -20,17 +20,17 @@ import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import { AGENTS_MAX, AGENTS_MIN, AgentsRegion, clampShare, keyShare } from "./AgentsRegion.tsx";
 import { AgentsStore } from "./agents-store.ts";
 
-const shells: AppShell[] = [];
+const shells: Workbench[] = [];
 afterEach(() => {
   for (const made of shells.splice(0)) made.dispose();
 });
 
-async function setup(): Promise<{ app: AppShell; agents: FakeAgents }> {
+async function setup(): Promise<{ app: Workbench; agents: FakeAgents }> {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
   const projects = fakeProjects({ home: "/home/me", folders: [{ host: null, path: "/home/me" }] });
   const agents = new FakeAgents();
-  const app = new AppShell({
+  const app = new Workbench({
     sessions: fakeSessionsOver(projects),
     projects,
     hosts,
@@ -44,12 +44,12 @@ async function setup(): Promise<{ app: AppShell; agents: FakeAgents }> {
   });
   shells.push(app);
   await app.hosts.load();
-  await app.restoreWorkspace(fakeWorkspace());
+  await app.savedWorkspaces.restoreWorkspace(fakeWorkspace());
   await Promise.all([app.projects.load(), app.tree.load()]);
   return { app, agents };
 }
 
-async function show(app: AppShell) {
+async function show(app: Workbench) {
   return render(
     <div style={{ width: 280, height: 640, display: "flex", flexDirection: "column" }}>
       <AgentsRegion store={app.agentSessions!} shell={app} />
@@ -102,13 +102,14 @@ describe("AgentsRegion", () => {
     });
     agents.report(a, { activity: "needsInput", inputKind: "permission" });
     await show(app);
-    await expect.element(region().getByRole("button", { name: "Agents" })).toBeVisible();
-    await expect.element(region().getByText("1 need input", { exact: true })).toBeVisible();
-    const headings = region()
+    const heading = region().getByRole("heading", { level: 2 });
+    await expect.element(heading.getByRole("button", { name: "Agents" })).toBeVisible();
+    await expect.element(heading.getByText("1 need input")).toBeVisible();
+    const groups = region()
       .getByRole("heading", { level: 3 })
       .elements()
       .map((el) => el.textContent);
-    expect(headings).toEqual(["Need attention (1)", "In progress (1)"]);
+    expect(groups).toEqual(["Need attention (1)", "In progress (1)"]);
   });
 
   it("shows no search field and no filter", async () => {
@@ -145,6 +146,14 @@ describe("AgentsRegion", () => {
       await expect.element(header.getByText("1 need attention")).toBeVisible();
       await expect.element(list.getByRole("heading", { name: "In progress (1)" })).toBeVisible();
       await expect.element(header.getByText("1 running")).toBeVisible();
+      const attention = getComputedStyle(
+        header.getByText("1 need attention").element(),
+      ).backgroundColor;
+      const running = getComputedStyle(header.getByText("1 running").element()).backgroundColor;
+      const neutral = getComputedStyle(header.getByText("all hosts").element()).backgroundColor;
+      expect(attention).not.toBe(running);
+      expect(attention).not.toBe(neutral);
+      expect(running).not.toBe(neutral);
       agents.report(waiting, { activity: "working", inputKind: null });
       await expect.element(list.getByRole("heading", { name: "In progress (2)" })).toBeVisible();
       await expect.element(header.getByText("2 running")).toBeVisible();
@@ -207,7 +216,7 @@ describe("AgentsRegion", () => {
   it("moves the divider by keyboard and stays between 20 and 75", async () => {
     const { app, agents } = await setup();
     agents.trackHooks(null);
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -428,7 +437,7 @@ describe("AgentsRegion", () => {
 
   it("collapses to just the heading and hides the divider", async () => {
     const { app } = await setup();
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -446,7 +455,7 @@ describe("AgentsRegion", () => {
 
   it("puts the bottom bar after the Agents region, in the document and on screen", async () => {
     const { app } = await setup();
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -467,7 +476,7 @@ describe("AgentsRegion", () => {
 
   it("keeps the bottom bar inside the Hosts landmark", async () => {
     const { app } = await setup();
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />
@@ -480,7 +489,7 @@ describe("AgentsRegion", () => {
 
   it("dragging the divider sets the share from the area above the bar and stays within 20 and 75", async () => {
     const { app } = await setup();
-    app.setSidebar({ form: "tree", width: 300 });
+    app.windowLayout.setSidebar({ form: "tree", width: 300 });
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={app} />

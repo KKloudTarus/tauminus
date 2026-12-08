@@ -45,7 +45,8 @@ test("the phone tab sheet selects a pane, keeps hidden output, and a 50 px drag 
     "aria-current",
     "page",
   );
-  await expect(sheet.getByRole("button", { name: /^Pane [12]/u })).toHaveCount(2);
+  await expect(sheet.getByRole("button", { name: /^Pane [12], .+/u })).toHaveCount(2);
+  await expect(sheet).not.toContainText(" \u00b7 ");
   await sheet.getByRole("button", { name: /^Pane 1/u }).click();
   await expect(sheet).toHaveCount(0);
   await expect(ui.focusedScreen).toContainText("first-pane-output");
@@ -98,14 +99,16 @@ test("an empty project keeps its path, branch and launcher target on the phone",
   await add.getByRole("button", { name: "Add project", exact: true }).click();
   await expect(ui.project("Phone demo")).toHaveAttribute("aria-selected", "true");
   await page.setViewportSize(phone);
-  const empty = page.getByRole("region", { name: "No open tabs" });
+  const empty = page.getByRole("region", { name: "No open tabs in Phone demo" });
   await expect(empty).toContainText("/work/demo on This computer");
   const header = page.getByRole("banner");
   await expect(header).toContainText("Phone demo on This computer");
   await expect(header.getByText("main", { exact: true })).toBeVisible();
   await empty.getByRole("button", { name: "New tab" }).click();
   const launcher = page.getByRole("main", { name: "New tab" });
-  await expect(launcher).toContainText("/work/demo");
+  await expect(launcher.getByRole("strong").filter({ hasText: /^This computer$/u })).toBeVisible();
+  await expect(launcher.getByText("/work/demo", { exact: true })).toBeVisible();
+  await expect(launcher).not.toContainText(" \u00b7 ");
   await launcher
     .getByRole("button", { name: /default/i })
     .first()
@@ -124,12 +127,18 @@ test("the phone launcher exposes the desktop groups, returns to Terminal and ope
   const header = page.getByRole("banner");
   await header.getByRole("button", { name: "New tab" }).click();
   const launcher = page.getByRole("main", { name: "New tab" });
+  await expect(header).toHaveCount(1);
+  await expect(page.getByRole("main")).toHaveCount(1);
+  await header.getByRole("button", { name: "Search commands" }).click();
+  await expect(palette(page).input).toBeFocused();
+  await page.keyboard.press("Escape");
   await expect(launcher.getByRole("heading")).toHaveText([
     "Terminal",
     "Coding agents",
     "Preview & settings",
   ]);
   await header.getByRole("button", { name: "Back to Terminal" }).click();
+  await expect(header.getByRole("button", { name: "New tab" })).toBeFocused();
   await expect(ui.focusedScreen).toContainText("$");
   await header.getByRole("button", { name: "New tab" }).click();
   await launcher
@@ -138,6 +147,38 @@ test("the phone launcher exposes the desktop groups, returns to Terminal and ope
     .click();
   await expect(header.getByRole("button", { name: "Show 2 tabs" })).toBeVisible();
   await expect(ui.focusedScreen).toContainText("$");
+});
+
+test("opens and revisits Web preview in the phone Terminal without replacing its shell", async ({
+  page,
+}) => {
+  await page.setViewportSize(phone);
+  await page.goto("/");
+  const ui = frame(page);
+  await expect(ui.focusedScreen).toContainText("$");
+  const pane = await ui.focusedPaneId();
+  const header = page.getByRole("banner");
+  await header.getByRole("button", { name: "New tab" }).click();
+  await page
+    .getByRole("main", { name: "New tab" })
+    .getByRole("button", { name: /^Web preview/u })
+    .click();
+  const terminal = page.getByRole("main", { name: "Terminal" });
+  const preview = terminal.getByRole("region", { name: "Web preview for Home" });
+  await expect(preview).toBeVisible();
+  await expect(ui.focusedScreen).toHaveCount(0);
+  await header.getByRole("button", { name: "Show 2 tabs" }).click();
+  const sheet = page.getByRole("dialog", { name: "Tabs in Home" });
+  await expect(sheet.getByRole("button", { name: "Web preview", exact: true })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await sheet.getByRole("button", { name: "Terminal", exact: true }).click();
+  await expect(ui.focusedScreen).toContainText("$");
+  expect(await ui.focusedPaneId()).toBe(pane);
+  await header.getByRole("button", { name: "Show 2 tabs" }).click();
+  await sheet.getByRole("button", { name: "Web preview", exact: true }).click();
+  await expect(preview).toBeVisible();
 });
 
 test("the same PTY reports its phone grid and its original desktop grid on return", async ({
@@ -182,7 +223,9 @@ test("a disconnected phone terminal explains the input lock and accepts no termi
   await page.setViewportSize(phone);
   await enter(page, "drop");
   await expect(ui.focusedScreen).toContainText("[connection lost]");
-  await expect(page.getByPlaceholder("Input locked: router is not connected")).toBeDisabled();
+  await expect(
+    page.getByRole("textbox", { name: "Input locked: router is not connected" }),
+  ).toBeDisabled();
   await ui.inputOf(ui.focusedPane).focus();
   await page.keyboard.type("unsent-phone-input");
   await page.keyboard.press("Enter");
@@ -201,9 +244,11 @@ test("the phone keeps the tmux window bar above the focused pane", async ({ page
   await expect(bar).toBeVisible();
   await page.setViewportSize(phone);
   await expect(bar).toBeVisible();
+  await expect(bar.getByRole("tab")).toHaveCount(6);
   const top = await bar.boundingBox();
   const pane = await ui.focusedPane.boundingBox();
   if (!top || !pane) throw new Error("Missing tmux window bar or pane");
   expect(top.y + top.height).toBeLessThanOrEqual(pane.y + 1);
-  await expect(bar.getByRole("tab")).not.toHaveCount(0);
+  expect(top.x).toBeGreaterThanOrEqual(0);
+  expect(top.x + top.width).toBeLessThanOrEqual(phone.width);
 });

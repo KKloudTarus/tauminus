@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { SftpPage } from "@/features/files/SftpPage.tsx";
 import { sharedQueue } from "@/features/files/shared-queue.ts";
@@ -11,13 +11,13 @@ import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import type { FilesClient, TransferView } from "@/ipc/index.ts";
 import "@/features/files/sftp.css";
 
-export function PhoneTransfers({ shell, host }: { shell: AppShell; host: string }) {
+export function PhoneTransfers({ shell, host }: { shell: Workbench; host: string }) {
   if (!shell.files) return <p>File transfers unavailable.</p>;
   return <Queue client={shell.files} shell={shell} host={host} />;
 }
-function Queue({ client, shell, host }: { client: FilesClient; shell: AppShell; host: string }) {
+function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench; host: string }) {
   const queue = useMemo(
-    () => sharedQueue(client, (retry) => shell.unlockVaultThen(retry)),
+    () => sharedQueue(client, (retry) => shell.hostActions.unlockVaultThen(retry)),
     [client, shell],
   );
   const { transfers, queueRead, prompt, error } = useSyncExternalStore(

@@ -4,9 +4,8 @@
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { GitClient, GitRefreshTriggerSpec } from "@/ipc/git.ts";
 import { onGitRefresh } from "@/ipc/git-refresh.ts";
-import { sessionHost, type AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { IconButton } from "@/design/Button.tsx";
-import { Search } from "@/design/icons.tsx";
 import { Sheet } from "@/design/Sheet.tsx";
 import {
   AgentMark,
@@ -14,15 +13,15 @@ import {
   ChevronDown,
   File,
   Plus,
+  Search,
   TerminalMark,
   WebPage,
 } from "@/design/icons.tsx";
 import { connectionName, connectionOf } from "@/features/hosts/host-status.ts";
-import { Launcher } from "@/features/workspace/Launcher.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
+import { sessionHost } from "@/features/workspace/session-place.ts";
 import { type Tab } from "@/features/workspace/workspace.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
-import { PhoneHeader } from "./PhoneHeader.tsx";
 import "./phone-terminal.css";
 
 const noSubscribe = () => () => {};
@@ -42,35 +41,22 @@ function PaneName({
   return (
     <>
       Pane {number}
-      {title ? " · " + title : ""}
+      {title ? ", " + title : ""}
     </>
   );
 }
 
-export function PhoneTerminal({
-  shell,
-  git,
-  onSearch,
-  children,
-}: {
-  shell: AppShell;
-  git?: GitClient | undefined;
-  onSearch: () => void;
-  children: ReactNode;
-}) {
+function usePhoneTerminalPlace(shell: Workbench) {
   const { workspace } = shell;
   const { tabs, activeTabId } = useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
-  const names = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getSnapshot);
-  const { hostLinks, pickedProject, pickedHost, tabLauncher } = useSyncExternalStore(
+  const { hostLinks, pickedProject, pickedHost } = useSyncExternalStore(
     shell.subscribe,
     shell.getState,
   );
   const hosts = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const active = tabs.find((tab) => tab.id === activeTabId);
-  const group = active && workspace.groupKey(active);
-  const visibleTabs = active ? tabs.filter((tab) => workspace.groupKey(tab) === group) : [];
-  const place = active && shell.tabPlace(active);
+  const place = active && shell.tabs.tabPlace(active);
   const project = projects.projects.find(
     (item) => item.id === (place ? place.project : pickedProject),
   );
@@ -91,6 +77,10 @@ export function PhoneTerminal({
     terminal?.subscribe ?? noSubscribe,
     () => terminal?.hostLink,
   );
+  const inputLocked = useSyncExternalStore(
+    terminal?.subscribe ?? noSubscribe,
+    () => terminal?.inputLocked ?? false,
+  );
   // A tab retains its placement while its focused pane can belong to a different host.
   const inputLink = target && connectionOf(hostLinks.get(target.id) ?? paneLink);
   const tabLink =
@@ -102,12 +92,33 @@ export function PhoneTerminal({
     : tabHost === null || (target?.id === tabHost && status?.kind === "running")
       ? "Connected"
       : "Connection unknown";
-  const locked =
-    !!target && (inputLink ? inputLink.kind !== "connected" : status?.kind !== "running");
+  let lockReason: string | undefined;
+  if (target && (inputLocked || status?.kind !== "running")) {
+    if (inputLink?.kind !== "connected") lockReason = `Input locked: ${inputHost} is not connected`;
+    else if (terminal?.awaitingFreshScreen)
+      lockReason = `Input locked: waiting for a fresh screen from ${inputHost}`;
+    else lockReason = `Input locked: the session on ${inputHost} is not ready`;
+  }
+  return { active, tabs, project, host, tabHost, state, lockReason };
+}
+
+export function PhoneTerminalHeader({
+  shell,
+  git,
+  onSearch,
+}: {
+  shell: Workbench;
+  git?: GitClient | undefined;
+  onSearch: () => void;
+}) {
+  const { active, tabs, project, host, tabHost, state } = usePhoneTerminalPlace(shell);
+  const { workspace } = shell;
+  const names = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getSnapshot);
+  const group = active && workspace.groupKey(active);
+  const visibleTabs = active ? tabs.filter((tab) => workspace.groupKey(tab) === group) : [];
   const [sheet, setSheet] = useState(false);
   const drag = useRef<{ id: number; x: number; y: number } | undefined>(undefined);
   const swiped = useRef(false);
-  const launcher = tabLauncher;
   const [repository, setRepository] = useState<{
     project: typeof project;
     branch: string | null;
@@ -153,138 +164,93 @@ export function PhoneTerminal({
     setSheet(false);
     requestAnimationFrame(() => shell.focusActivePane());
   };
-  const openLauncher = (opener: HTMLElement) => shell.openTabLauncher(opener);
-  const back = () => {
-    shell.closeTabLauncher(false);
-    requestAnimationFrame(() => document.getElementById("phone-terminal-new-tab")?.focus());
-  };
   return (
     <>
-      <header className="tm-phone-screen-banner">
-        {launcher ? (
-          <PhoneHeader screen="New tab" onBack={back} />
-        ) : (
-          <div
-            className="tm-phone-terminal-head"
-            onPointerDown={(event) => {
-              if (!event.isPrimary || event.button !== 0) return;
-              swiped.current = false;
-              drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
-              if (event.target instanceof Element) event.target.setPointerCapture(event.pointerId);
-            }}
-            onPointerCancel={() => {
-              drag.current = undefined;
-            }}
-            onPointerUp={(event) => {
-              const start = drag.current;
-              if (start?.id !== event.pointerId) return;
-              drag.current = undefined;
-              const dx = event.clientX - start.x;
-              if (Math.abs(dx) < 50 || Math.abs(dx) <= Math.abs(event.clientY - start.y)) return;
-              swiped.current = true;
-              const index = visibleTabs.findIndex((tab) => tab.id === activeTabId);
-              const next = visibleTabs[index + (dx < 0 ? 1 : -1)];
-              if (next) choose(next);
-            }}
-            onClickCapture={(event) => {
-              if (swiped.current && event.detail !== 0) {
-                swiped.current = false;
-                event.preventDefault();
-                event.stopPropagation();
-              }
-            }}
-          >
-            <h1 className="tm-phone-tab-heading" aria-label={title}>
-              <button
-                className="tm-phone-tab-context"
-                type="button"
-                disabled={!active}
-                onClick={() => setSheet(true)}
-                aria-haspopup="dialog"
-                aria-expanded={sheet}
-              >
-                <span className="tm-phone-tab-icon">
-                  <Icon size={18} />
-                </span>
-                <span className="tm-phone-tab-text">
-                  <strong>
-                    {title} <ChevronDown size={14} />
-                  </strong>
-                  <small>
-                    <span
-                      aria-hidden="true"
-                      className="tm-phone-link"
-                      data-connected={state === "Connected"}
-                    />
-                    <span className="sr-only">{state}. </span>
-                    <span className="tm-phone-tab-place">
-                      {project ? project.name + " on " : ""}
-                      {host}
-                    </span>
-                    {branch && <span className="tm-phone-tab-branch">{branch}</span>}
-                  </small>
-                </span>
-              </button>
-            </h1>
-            <IconButton label="Search commands" icon={<Search />} onClick={onSearch} />
-            <button
-              className="tm-phone-tab-count"
-              type="button"
-              aria-label={`Show ${visibleTabs.length} ${visibleTabs.length === 1 ? "tab" : "tabs"}`}
-              aria-haspopup="dialog"
-              disabled={!active}
-              onClick={() => setSheet(true)}
-            >
-              <span>{visibleTabs.length}</span>
-            </button>
-            <button
-              className="tm-phone-new-tab"
-              type="button"
-              aria-label="New tab"
-              id="phone-terminal-new-tab"
-              onClick={(event) => openLauncher(event.currentTarget)}
-            >
-              <Plus size={20} />
-            </button>
-          </div>
-        )}
-      </header>
-      <main
-        aria-label={launcher ? "New tab" : "Terminal"}
-        className="tm-phone-main tm-phone-terminal"
+      <div
+        className="tm-phone-terminal-head"
+        onPointerDown={(event) => {
+          if (!event.isPrimary || event.button !== 0) return;
+          swiped.current = false;
+          drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+          if (event.target instanceof Element) event.target.setPointerCapture(event.pointerId);
+        }}
+        onPointerCancel={() => {
+          drag.current = undefined;
+        }}
+        onPointerUp={(event) => {
+          const start = drag.current;
+          if (start?.id !== event.pointerId) return;
+          drag.current = undefined;
+          const dx = event.clientX - start.x;
+          if (Math.abs(dx) < 50 || Math.abs(dx) <= Math.abs(event.clientY - start.y)) return;
+          swiped.current = true;
+          const index = visibleTabs.findIndex((tab) => tab.id === active?.id);
+          const next = visibleTabs[index + (dx < 0 ? 1 : -1)];
+          if (next) choose(next);
+        }}
+        onClickCapture={(event) => {
+          if (swiped.current && event.detail !== 0) {
+            swiped.current = false;
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
       >
-        {launcher ? (
-          <Launcher shell={shell} launcher={launcher} screen />
-        ) : active ? (
-          <>
-            <div className="tm-phone-pane-slot">{children}</div>
-            {locked && (
-              <input
-                aria-label="Terminal input locked"
-                className="tm-phone-input-locked"
-                disabled
-                placeholder={`Input locked: ${inputHost} is not connected`}
-              />
-            )}
-          </>
-        ) : (
-          <section className="tm-phone-empty-project" aria-label="No open tabs">
-            <strong>No open tabs</strong>
-            <span>
-              {project?.path ? project.path + " on " : ""}
-              {host}
+        <h1 className="tm-phone-tab-heading" aria-label={title}>
+          <button
+            className="tm-phone-tab-context"
+            type="button"
+            disabled={!active}
+            onClick={() => setSheet(true)}
+            aria-haspopup="dialog"
+            aria-expanded={sheet}
+          >
+            <span className="tm-phone-tab-icon">
+              <Icon size={18} />
             </span>
-            <button
-              className="btn btn-primary"
-              type="button"
-              onClick={(event) => openLauncher(event.currentTarget)}
-            >
-              New tab
-            </button>
-          </section>
-        )}
-      </main>
-      {sheet && active && !launcher && (
+            <span className="tm-phone-tab-text">
+              <strong>
+                {title} <ChevronDown size={14} />
+              </strong>
+              <small>
+                <span
+                  aria-hidden="true"
+                  className="tm-phone-link"
+                  data-connected={state === "Connected"}
+                />
+                <span className="sr-only">{state}. </span>
+                <span className="tm-phone-tab-place">
+                  {project ? project.name + " on " : ""}
+                  {host}
+                </span>
+                {branch && <span className="tm-phone-tab-branch">{branch}</span>}
+              </small>
+            </span>
+          </button>
+        </h1>
+        <IconButton label="Search commands" icon={<Search />} onClick={onSearch} />
+        <button
+          className="tm-phone-tab-count"
+          type="button"
+          aria-label={`Show ${visibleTabs.length} ${visibleTabs.length === 1 ? "tab" : "tabs"}`}
+          aria-haspopup="dialog"
+          aria-expanded={sheet}
+          disabled={!active}
+          onClick={() => setSheet(true)}
+        >
+          <span>{visibleTabs.length}</span>
+        </button>
+        <button
+          className="tm-phone-new-tab"
+          type="button"
+          aria-label="New tab"
+          id="phone-terminal-new-tab"
+          onClick={(event) => shell.tabs.openTabLauncher(event.currentTarget)}
+        >
+          <Plus size={20} />
+        </button>
+      </div>
+      {sheet && active && (
         <Sheet
           side="bottom"
           label={`Tabs in ${project?.name ?? host}`}
@@ -330,6 +296,23 @@ export function PhoneTerminal({
             })}
           </ul>
         </Sheet>
+      )}
+    </>
+  );
+}
+
+export function PhoneTerminalBody({ shell, children }: { shell: Workbench; children: ReactNode }) {
+  const { lockReason } = usePhoneTerminalPlace(shell);
+  return (
+    <>
+      <div className="tm-phone-pane-slot">{children}</div>
+      {lockReason && (
+        <input
+          aria-label={lockReason}
+          className="tm-phone-input-locked"
+          disabled
+          placeholder={lockReason}
+        />
       )}
     </>
   );

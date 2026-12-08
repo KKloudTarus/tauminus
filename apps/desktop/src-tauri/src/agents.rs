@@ -1666,10 +1666,15 @@ pub(crate) fn agent_list(
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_cancel(
+    notices: State<'_, crate::notices::agents::AgentNotices>,
     agents: State<'_, AgentsState>,
     key: AgentKeyView,
 ) -> Result<(), CommandError> {
-    Ok(agents.sessions.cancel(&key.try_into()?).await?)
+    let key = key.try_into()?;
+    if agents.sessions.is_agent(&key) {
+        notices.cancel(&key);
+    }
+    Ok(agents.sessions.cancel(&key).await?)
 }
 
 /// Starts the session's conversation again in a new session; the old row
@@ -1853,6 +1858,7 @@ fn input_verdict(
 #[specta::specta]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
 pub(crate) fn agent_seen(
+    notices: State<'_, crate::notices::agents::AgentNotices>,
     agents: State<'_, AgentsState>,
     key: AgentKeyView,
     device: Option<crate::layout::PaneLayoutClass>,
@@ -1868,13 +1874,17 @@ pub(crate) fn agent_seen(
             })
         })
         .transpose()?;
-    Ok(agents.sessions.seen_on(
-        &key.try_into()?,
+    let key = key.try_into()?;
+    if agents.sessions.seen_on(
+        &key,
         device
             .unwrap_or(crate::layout::PaneLayoutClass::Desktop)
             .into(),
         serial,
-    )?)
+    )? {
+        notices.seen(&key, serial, &agents.sessions);
+    }
+    Ok(())
 }
 
 /// This computer's time, for when a record starts. It never decides a

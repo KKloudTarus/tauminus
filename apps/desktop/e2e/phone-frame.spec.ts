@@ -29,6 +29,9 @@ test("keeps the terminal command line across a frame switch and tab navigation",
   const visit = async (name: string) => {
     const button = nav.getByRole("button", { name, exact: true });
     await button.click();
+    await expect(page.getByRole("banner")).toHaveCount(1);
+    await expect(page.getByRole("main")).toHaveCount(1);
+    await expect(page.getByRole("main", { name, exact: true })).toBeVisible();
     await expect(button).toHaveAttribute("aria-current", "page");
     await expect(nav.locator("[aria-current=page]")).toHaveCount(1);
     expect(await button.evaluate((el) => getComputedStyle(el).fontWeight)).toBe("700");
@@ -69,7 +72,7 @@ test("reads desktop panel widths only after leaving the phone frame", async ({ p
     // oxlint-disable-next-line typescript/unbound-method -- preserve the native receiver with call below
     const get = Storage.prototype.getItem;
     Storage.prototype.getItem = function (key) {
-      if (key === "tauminus.e2e.sidebar" || key === "tauminus.e2e.inspector")
+      if (key === "e2e.tauminus.sidebar" || key === "e2e.tauminus.inspector")
         document.documentElement.setAttribute(
           "data-panel-reads",
           (document.documentElement.getAttribute("data-panel-reads") ?? "") + key + " ",
@@ -81,8 +84,11 @@ test("reads desktop panel widths only after leaving the phone frame", async ({ p
   await expect(page.getByRole("navigation", { name: "Workspace views" })).toBeVisible();
   await expect(page.locator("html")).not.toHaveAttribute("data-panel-reads");
   await page.setViewportSize({ width: 1200, height: 844 });
-  await expect(page.locator("html")).toHaveAttribute("data-panel-reads", /tauminus.e2e.sidebar/);
-  await expect(page.locator("html")).toHaveAttribute("data-panel-reads", /tauminus.e2e.inspector/);
+  await expect(page.locator("html")).toHaveAttribute("data-panel-reads", /e2e\.tauminus\.sidebar/u);
+  await expect(page.locator("html")).toHaveAttribute(
+    "data-panel-reads",
+    /e2e\.tauminus\.inspector/u,
+  );
 });
 
 test("returns to the host search draft after crossing the frame boundary", async ({ page }) => {

@@ -5685,8 +5685,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tauminus-agents",
  "tauminus-app",
  "tauminus-domain",
+ "tauminus-ssh",
  "tauminus-store",
  "tokio",
 ]
@@ -5827,6 +5829,7 @@ dependencies = [
  "sha2",
  "tauminus-app",
  "tauminus-domain",
+ "tauminus-runtime",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

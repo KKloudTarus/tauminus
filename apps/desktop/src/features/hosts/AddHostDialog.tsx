@@ -19,7 +19,7 @@ import {
   useState,
 } from "react";
 
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { Dialog } from "@/design/Dialog.tsx";
@@ -108,7 +108,7 @@ interface Asking {
 }
 
 export interface AddHostDialogProps {
-  shell: AppShell;
+  shell: Workbench;
   /** Vault identities; empty while the vault is locked. */
   identities: readonly IdentityView[];
   /**
@@ -127,6 +127,7 @@ export interface AddHostDialogProps {
   /** Return to the picker with the new saved host selected. */
   onSaved?: (id: string) => void;
   inHostTools?: boolean;
+  phone?: boolean;
   /** The mode a new host's dialog opens in; Create connection when absent. */
   mode?: AddHostMode;
   onClose: () => void;
@@ -142,6 +143,7 @@ export function AddHostDialog({
   onClose,
   onSaved,
   inHostTools = false,
+  phone = false,
 }: AddHostDialogProps) {
   // A saved host is only checked: the import modes are for new hosts.
   const [mode, setMode] = useState<AddHostMode>(host ? "create" : opening);
@@ -467,7 +469,9 @@ export function AddHostDialog({
     body = <FirstKey prompt={verify.prompt} />;
     footer = (
       <>
-        <Button onClick={back}>Back</Button>
+        <Button className="tm-step-back" onClick={back}>
+          Back
+        </Button>
         <Button
           variant="primary"
           data-autofocus
@@ -494,7 +498,12 @@ export function AddHostDialog({
     // Cancel waits too once the try is sent, as it may write the key.
     footer = (
       <>
-        <Button disabled={busy !== undefined} reason="Replacing the saved key" onClick={back}>
+        <Button
+          disabled={busy !== undefined}
+          reason="Replacing the saved key"
+          className="tm-step-back"
+          onClick={back}
+        >
           Back
         </Button>
         <Button
@@ -527,7 +536,7 @@ export function AddHostDialog({
       <output className="block text-sm text-muted">{busy ?? `Signing in to ${target}…`}</output>
     );
     footer = (
-      <Button disabled reason="Signing in" data-autofocus>
+      <Button disabled reason="Signing in" className="tm-step-back" data-autofocus>
         Back
       </Button>
     );
@@ -589,6 +598,10 @@ export function AddHostDialog({
 
   return (
     <Dialog
+      {...(phone && {
+        className: "tm-phone-host-page",
+        ...(stepNow === "connection" && { backLabel: "Back to Hosts" }),
+      })}
       size={inHostTools ? "lg" : "md"}
       {...(inHostTools ? { className: "tm-host-tools", label: "Host tools" } : {})}
       title={inHostTools ? "Host tools" : host ? `Check ${host.label}` : "Add host"}
@@ -601,6 +614,15 @@ export function AddHostDialog({
       dismissBlocked={savingImport ? "Waiting for the import result" : undefined}
       leaveRef={leave}
       onClose={close}
+      onBack={environment?.back ?? (step === "verify" ? back : undefined)}
+      backBlocked={
+        environment?.backBlocked ??
+        (step === "verify" && !verify
+          ? "Signing in"
+          : verify?.kind === "changed" && busy !== undefined
+            ? "Replacing the saved key"
+            : undefined)
+      }
       footer={footer}
     >
       <div ref={content} className="relative">

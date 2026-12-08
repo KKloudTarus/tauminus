@@ -9,7 +9,7 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeForwards } from "@/ipc/fake-forwards.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
@@ -18,7 +18,7 @@ import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { HOME_TERMINAL, PREVIEW_SPLIT_REASON } from "@/features/workspace/workspace.ts";
 
-const apps: AppShell[] = [];
+const apps: Workbench[] = [];
 afterEach(() => {
   for (const app of apps.splice(0)) app.dispose();
 });
@@ -40,22 +40,13 @@ async function fixture({
   });
   await projects.add({ host: "dev", name: "Web", path: "/work" });
   const forwards = fakeForwards((_host, rule) => rule);
-  const preview = fakePreview(
-    (_rule, project) => ({
-      project,
-      local: true,
-      running: true,
-      prod,
-      destination: "dev.test:3000",
-    }),
-    unavailable,
-  );
+  const preview = fakePreview((rule, project) => app.preview.sourceFor(rule, project), unavailable);
   const clipboard = {
     readText: async () => "",
     writeText: vi.fn<(value: string) => Promise<void>>().mockResolvedValue(undefined),
   };
   const links = { open: vi.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined) };
-  const app = new AppShell({
+  const app: Workbench = new Workbench({
     hosts,
     projects,
     sessions: fakeSessions,
@@ -72,9 +63,9 @@ async function fixture({
   await app.hosts.load();
   await app.projects.load();
   const project = app.projects.getSnapshot().projects.find((p) => p.name === "Web")!;
-  app.selectProject(project);
-  const add = (id: string) =>
-    app.hosts.editForward("dev", {
+  app.tabs.selectProject(project);
+  const add = (id: string, host = "dev") =>
+    app.hosts.editForward(host, {
       kind: "add",
       rule: {
         id,
@@ -121,7 +112,7 @@ it("opens one preview from the launcher, offers Add forward, and disables splitt
     .element(
       page
         .getByRole("contentinfo", { name: "Status bar" })
-        .getByText("Web preview · Dev box", { exact: true }),
+        .getByText("Web preview on Dev box", { exact: true }),
     )
     .toBeVisible();
   const first = f.app.workspace.activeTab!;
@@ -130,11 +121,33 @@ it("opens one preview from the launcher, offers Add forward, and disables splitt
   await button("Add forward").click();
   await expect.element(page.getByRole("form", { name: "New tunnel" })).toBeVisible();
   expect(f.app.getState().hostTools?.tunnelProject).toBe(f.project.id);
-  f.app.closeHostTools();
+  f.app.hostActions.closeHostTools();
   await launch();
   expect(f.app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual([first.id]);
   expect(f.app.workspace.terminal(first.focused)).toBeUndefined();
   expect(f.preview.views()).toHaveLength(0);
+});
+
+it("resolves a repeated rule ID only on the unique active host for its project", async () => {
+  const f = await fixture();
+  await f.app.hosts.saveHost({
+    id: "other",
+    label: "Production",
+    address: "prod.test",
+    tags: ["prod"],
+  });
+  await f.add("site");
+  await f.add("site", "other");
+  await f.app.forwards!.start("other", "site");
+  expect(f.app.preview.sourceFor("site", f.project.id)).toMatchObject({
+    running: true,
+    prod: true,
+  });
+  expect(f.app.preview.sourceFor("site", "another-project")).toBeUndefined();
+  await f.app.forwards!.start("dev", "site");
+  expect(() => f.app.preview.sourceFor("site", f.project.id)).toThrow(
+    expect.objectContaining({ code: "not_allowed" }),
+  );
 });
 
 it("starts only on request, loads the checked view, navigates, copies and opens the device address, and leaves the tunnel running", async () => {
@@ -173,15 +186,18 @@ it("starts only on request, loads the checked view, navigates, copies and opens 
   await address().fill("https://outside.test/private?secret=123");
   await userEvent.keyboard("{Enter}");
   await expect
-    .element(page.getByText("Blocked navigation · https://outside.test/private", { exact: true }))
+    .element(page.getByText("Blocked navigation to https://outside.test/private", { exact: true }))
     .toBeVisible();
   await expect.element(address()).toHaveValue(view.origin + "/docs");
   expect(f.links.open).not.toHaveBeenCalled();
+  await expect
+    .element(button("Copy address"))
+    .toHaveAttribute("title", "This address works while the preview tab is open.");
   await button("Copy address").click();
   expect(f.clipboard.writeText).toHaveBeenCalledWith(view.origin + "/docs");
   await button("Open in external browser").click();
   expect(f.links.open).toHaveBeenCalledWith(view.origin + "/docs");
-  f.app.openHostTools("dev", false, "Tunnels");
+  f.app.hostActions.openHostTools("dev", false, "Tunnels");
   const card = page.getByRole("listitem", { name: "service" });
   await expect.element(card.getByText("1 tab", { exact: true })).toBeVisible();
   await expect.poll(() => view.bounds.width).toBe(0);
@@ -195,11 +211,43 @@ it("starts only on request, loads the checked view, navigates, copies and opens 
   await expect.poll(() => f.preview.views()).toHaveLength(0);
   expect((await f.forwards.status())[0]?.phase).toBe("active");
   expect(stop).not.toHaveBeenCalled();
-  f.app.openHostTools("dev", false, "Tunnels");
+  f.app.hostActions.openHostTools("dev", false, "Tunnels");
   await expect.element(card.getByText("0 tabs", { exact: true })).toBeVisible();
   await card.getByRole("button", { name: "Open preview" }).click();
   await expect.poll(() => f.preview.views()).toHaveLength(1);
   expect(f.app.workspace.activeTab?.previewRule).toBe("service");
+});
+
+it("ends loading after a refused redirect and keeps only complete checked addresses for toolbar actions", async () => {
+  const f = await fixture();
+  const open = vi.spyOn(f.preview, "open");
+  await f.add("web");
+  await f.app.forwards!.start("dev", "web");
+  await f.show();
+  await launch();
+  const view = f.preview.views()[0]!;
+  const root = view.origin + "/";
+  await expect.element(address()).toHaveValue(root);
+  await expect.element(button("Copy address")).toBeEnabled();
+  const event = open.mock.calls.at(-1)![1];
+  event({ kind: "page", address: null, loading: true });
+  await expect.element(page.getByText("Loading preview…")).toBeVisible();
+  event({ kind: "blocked", url: "http://localhost:3000/", suppressed: 0 });
+  await expect
+    .element(page.getByText("Blocked navigation to http://localhost:3000/"))
+    .toBeVisible();
+  await expect.element(page.getByText("Loading preview…")).not.toBeInTheDocument();
+  await expect.element(address()).toHaveValue(root);
+  event({ kind: "page", address: "http://localhost:3000/", loading: false });
+  await button("Copy address").click();
+  expect(f.clipboard.writeText).toHaveBeenCalledWith(root);
+
+  event({ kind: "page", address: null, loading: false });
+  await expect.element(address()).toHaveValue("");
+  await expect.element(button("Copy address")).toBeDisabled();
+  await expect.element(button("Open in external browser")).toBeDisabled();
+  await button("Back").click();
+  await expect.element(address()).toHaveValue(root);
 });
 
 it("shows the probe cause and distinguishes checked DNS, TLS, tunnel, and service failures", async () => {
@@ -210,7 +258,7 @@ it("shows the probe cause and distinguishes checked DNS, TLS, tunnel, and servic
   await launch();
   await expect
     .element(page.getByRole("alert"))
-    .toHaveTextContent("Service not responding · connection refused");
+    .toHaveTextContent("Service not responding (connection refused)");
   const probe = vi.spyOn(f.forwards, "check");
   await button("Retry").click();
   expect(probe).toHaveBeenCalledWith("dev", "down");
@@ -224,7 +272,7 @@ it("shows the probe cause and distinguishes checked DNS, TLS, tunnel, and servic
   ] as const) {
     f.preview.fail(view.id, kind, "fixture cause");
     // oxlint-disable-next-line no-await-in-loop -- each event must produce its own cause before the next one
-    await expect.element(page.getByRole("alert")).toHaveTextContent(label + " · fixture cause");
+    await expect.element(page.getByRole("alert")).toHaveTextContent(label + " (fixture cause)");
   }
 });
 
@@ -247,15 +295,15 @@ it("hides a late open, keeps it across tab switches, and closes it before replac
   f.app.workspace.newTab(HOME_TERMINAL);
   gate.release();
   await expect.poll(() => f.preview.views()[0]?.bounds.width).toBe(0);
-  f.app.showTab(tab);
+  f.app.tabs.showTab(tab);
   await expect.poll(() => f.preview.views()[0]?.bounds.width ?? 0).toBeGreaterThan(0);
   const old = f.preview.views()[0]!.id;
-  f.app.openStart();
+  f.app.savedWorkspaces.openStart();
   await expect.poll(() => f.preview.views()[0]?.bounds.width).toBe(0);
-  f.app.openPreview(f.project);
+  f.app.tabs.openPreview(f.project);
   await expect.poll(() => f.preview.views()[0]?.bounds.width ?? 0).toBeGreaterThan(0);
   expect(f.preview.views()[0]!.id).toBe(old);
-  f.app.openPreview(f.project, "two");
+  f.app.tabs.openPreview(f.project, "two");
   await expect.poll(() => f.preview.views().map((v) => v.rule)).toEqual(["two"]);
   expect(f.app.workspace.activeTab!.id).toBe(tab);
   expect(f.preview.views()[0]!.id).not.toBe(old);
@@ -284,7 +332,7 @@ it("closes an in-flight native open before reopening the same project", async ()
   await launch();
   await expect.poll(() => opens.mock.calls).toHaveLength(1);
   await button("Close Web preview").click();
-  f.app.openPreview(f.project, "site");
+  f.app.tabs.openPreview(f.project, "site");
   gate.release();
   await expect.poll(() => close.mock.calls).toEqual([["1"]]);
   await expect.poll(() => f.preview.views().map((v) => v.id)).toEqual(["2"]);
@@ -309,7 +357,7 @@ it("requires consent for production and the typed host to allow writes", async (
   await writes.getByRole("button", { name: "Allow writes" }).click();
   await expect.poll(() => f.preview.views()[0]?.readOnly).toBe(false);
   await button("Close Web preview").click();
-  f.app.openPreview(f.project, "site");
+  f.app.tabs.openPreview(f.project, "site");
   await expect.poll(() => f.preview.views()[0]?.readOnly).toBe(true);
 });
 

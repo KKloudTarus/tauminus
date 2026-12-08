@@ -387,6 +387,15 @@ export const commands = {
 	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView, device: "desktop" | "phone" | null, serial: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key, device, serial })),
+	/**  The live agent pane currently selected on this device, if any. */
+	agentNoticePane: (key: {
+	/**  The saved host; `null` for this computer. */
+	hostId: string | null,
+	instance: string,
+	runtimeId: string,
+} | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+	/**  Read this session's mute state, optionally changing it on this device. */
+	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
 	 *  What the host has of the guard helper and of its broker. Reads the host and
 	 *  changes nothing on it.
@@ -2729,6 +2738,8 @@ export type LegacySkipView = {
 export type LifecycleEvent = 
 /**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
 { kind: "quitRequested" } | 
+/**  The user clicked the native notification for this agent session. */
+{ kind: "agentNoticeOpened"; key: AgentKeyView } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */
@@ -3055,8 +3066,8 @@ export type PreviewBounds = {
 
 /**  What the tab hears from the view. */
 export type PreviewEventSpec = 
-/**  A top-level page load on the checked loopback origin. */
-{ kind: "page"; address: string; loading: boolean } | 
+/**  A load on the checked loopback origin. Only a finished address within the path limit is sent. */
+{ kind: "page"; address: string | null; loading: boolean } | 
 /**
  *  A navigation, popup or download the view refused. `url` is cleaned,
  *  has no query, fragment or user part, and is cut to 200 bytes.

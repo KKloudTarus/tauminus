@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type ReactNode, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
+import { PhoneFrame, type PhoneTab } from "@/app/PhoneFrame.tsx";
 import { FrameContext } from "@/app/Frame.tsx";
 import {
   ChevronRight,
@@ -23,7 +24,7 @@ import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { WebPreview } from "@/features/preview/WebPreview.tsx";
 import { NO_RELAY } from "@/features/workspace/TabActions.tsx";
 import type { ProjectView } from "@/ipc/projects.ts";
-import { PhoneHeader, PhoneListScreen } from "./PhoneHeader.tsx";
+import { PhoneHeader } from "./PhoneHeader.tsx";
 import { PhoneTransfers } from "./PhoneTransfers.tsx";
 import "./phone-more.css";
 
@@ -95,7 +96,17 @@ export function PhoneMore({
   editor,
   onTerminal,
   banner,
-}: PhoneMoreContext & { shell: AppShell; onTerminal: () => void; banner: ReactNode }) {
+  status,
+  needsInput,
+  onNavigate,
+}: PhoneMoreContext & {
+  shell: Workbench;
+  onTerminal: () => void;
+  banner: ReactNode;
+  status: ReactNode;
+  needsInput: number | undefined;
+  onNavigate: (tab: PhoneTab) => void;
+}) {
   const [screen, setScreen] = useState<Screen>();
   const [openingFile, setOpeningFile] = useState<string>();
   const { view } = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
@@ -110,7 +121,7 @@ export function PhoneMore({
     view.hosts.find((item) => item.id === selectedHost)?.label ??
     (selectedHost ? "Saved host" : "This computer");
   const editing = !!doc && screen === "Files" && openingFile === project?.id;
-  const heading = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLDivElement>(null);
   const previous = useRef<Screen | undefined>(undefined);
   const list = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -125,7 +136,7 @@ export function PhoneMore({
   }, [screen, editing]);
   const open = (row: Row) => {
     if (row === "Session sharing") return;
-    if (row === "Host tools") return shell.openHostTools(selectedHost ?? null);
+    if (row === "Host tools") return shell.hostActions.openHostTools(selectedHost ?? null);
     if (row === "Settings") {
       shell.commands.run("app.settings");
       return;
@@ -134,13 +145,14 @@ export function PhoneMore({
       shell.commands.run("app.startScreen");
       return;
     }
-    if (row === "Preview" && project) shell.openPreview(project);
+    if (row === "Preview" && project) shell.tabs.openPreview(project);
     setOpeningFile(undefined);
     setScreen(row);
   };
+  const frame = { active: "More" as const, status, needsInput, onNavigate };
   if (!screen)
     return (
-      <PhoneListScreen header={{ screen: "More" }}>
+      <PhoneFrame {...frame} header={<PhoneHeader screen="More" />}>
         {banner}
         <div className="phone-more" ref={list}>
           <Rows
@@ -154,7 +166,7 @@ export function PhoneMore({
             its own.
           </p>
         </div>
-      </PhoneListScreen>
+      </PhoneFrame>
     );
   const back = () => {
     if (editing && project && editor) {
@@ -170,18 +182,20 @@ export function PhoneMore({
     (tab) => tab.kind === "preview" && tab.project === project?.id && tab.host === project.host,
   );
   return (
-    <>
-      <header ref={heading} className="tm-phone-screen-banner">
-        <PhoneHeader
-          screen={screen}
-          onBack={back}
-          {...(editing ? { title: editorFileName(doc.path), backLabel: "Files" } : {})}
-        />
-      </header>
-      <main
-        className="tm-phone-main phone-more-screen"
-        aria-label={editing ? "File editor" : screen}
-      >
+    <PhoneFrame
+      {...frame}
+      screen={screen}
+      header={
+        <div ref={heading}>
+          <PhoneHeader
+            screen={screen}
+            onBack={back}
+            {...(editing ? { title: editorFileName(doc.path), backLabel: "Files" } : {})}
+          />
+        </div>
+      }
+    >
+      <div className="phone-more-screen" aria-label={editing ? "File editor" : screen}>
         {banner}
         {screen === "Transfers" ? (
           <PhoneTransfers shell={shell} host={selectedHost ?? ""} />
@@ -232,7 +246,7 @@ export function PhoneMore({
             )}
           </>
         )}
-      </main>
-    </>
+      </div>
+    </PhoneFrame>
   );
 }
