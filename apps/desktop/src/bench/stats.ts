@@ -20,11 +20,14 @@ export class FrameCounter {
 
   tick(at: number): void {
     this.#origin ??= at;
-    // Match each callback to the nearest nominal refresh. Browser timestamps
-    // can round a punctual callback to either side of its deadline.
-    // Extra callbacks at one deadline cannot fill an earlier missed deadline.
-    const slot = Math.round(((at - this.#origin) * 60) / 1000);
-    if (slot > this.#lastSlot) {
+    // The origin and callback can each be rounded by half a millisecond.
+    // Near a half-period boundary either neighboring refresh can therefore
+    // match. Use the earliest still available, leaving the later one free.
+    const elapsed = at - this.#origin;
+    const earliest = Math.ceil(((elapsed - 1) * 60 - 500) / 1000);
+    const latest = Math.floor(((elapsed + 1) * 60 + 500) / 1000);
+    const slot = Math.max(this.#lastSlot + 1, earliest);
+    if (slot <= latest) {
       this.emptyRefreshSlots += slot - this.#lastSlot - 1;
       this.#lastSlot = slot;
     }

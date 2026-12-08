@@ -6,6 +6,22 @@ import { describe, expect, it } from "vitest";
 import { FRAME_MS, FrameCounter, summarize, summarizeProbes, toHex } from "./stats.ts";
 
 describe("FrameCounter", () => {
+  it.each([0, 1])(
+    "counts %i omitted callbacks when 59.94 Hz drifts across a rounded half-slot",
+    (omitted) => {
+      const counter = new FrameCounter();
+      counter.tick(0);
+      for (let i = 1; i <= 3600; i++) {
+        if (omitted && i === 1800) continue;
+        // The first 500 periods are 1001/60 ms. Subsequent periods are 1000/60 ms.
+        counter.tick(Math.round((i * 1000 + Math.min(i, 500)) / 60));
+      }
+      counter.finish(60_008);
+      expect(counter.frames).toBe(3600 - omitted);
+      expect(counter.emptyRefreshSlots).toBe(omitted);
+      expect(counter.maxGapMs).toBeLessThanOrEqual(omitted ? 34 : 17);
+    },
+  );
   it.each([
     [0, 0],
     [0.4, 0],
