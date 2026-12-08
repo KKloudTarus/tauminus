@@ -46,6 +46,23 @@ test("keeps the terminal command line across a frame switch and tab navigation",
   await expect(rows).toContainText("resize-kept");
 });
 
+test("keeps phone controls inside the viewport safe area", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const device = await page.context().newCDPSession(page);
+  await device.send("Emulation.setSafeAreaInsetsOverride", {
+    insets: { top: 24, right: 9, bottom: 34, left: 7 },
+  });
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "Workspace views" });
+  const buttons = nav.getByRole("button");
+  await expect(buttons).toHaveCount(4);
+  expect(await buttons.first().evaluate((el) => el.getBoundingClientRect().left)).toBe(7);
+  expect(await buttons.last().evaluate((el) => el.getBoundingClientRect().right)).toBe(390 - 9);
+  expect(await buttons.first().evaluate((el) => el.getBoundingClientRect().bottom)).toBe(844 - 34);
+  const search = page.getByRole("button", { name: "Search commands", exact: true });
+  expect(await search.evaluate((el) => el.getBoundingClientRect().top)).toBeGreaterThanOrEqual(24);
+});
+
 test("reads desktop panel widths only after leaving the phone frame", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => {
