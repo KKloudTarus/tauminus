@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { createPortal } from "react-dom";
-import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { Sheet } from "@/design/Sheet.tsx";
 import { PhoneMore, type PhoneMoreContext } from "@/features/mobile/PhoneMore.tsx";
@@ -127,8 +127,19 @@ function PhoneWorkspace({
   useLayoutEffect(() => {
     shell.agentActivity.setPhoneTerminalVisible(screen === "Terminal");
   }, [screen, shell]);
+  const previousScreen = useRef(screen);
+  useLayoutEffect(() => {
+    if (screen === "More" && previousScreen.current === "Start")
+      document.getElementById("phone-more-start")?.focus();
+    previousScreen.current = screen;
+  }, [screen]);
   const dismiss = () => go("Terminal");
   const { open, opening, dialog } = useOpenRow(shell, dismiss);
+  const inspectorOverlay = frame.inspectorOverlay !== undefined && (
+    <Sheet side="right" label="Inspector" onClose={() => frame.onCloseInspectorOverlay?.()}>
+      <div className="flex h-full min-h-0 flex-col pt-10">{frame.inspectorOverlay}</div>
+    </Sheet>
+  );
   let body = frame.children;
   if (frame.cover) body = frame.cover;
   else if (screen === "New tab" && launcher)
@@ -165,6 +176,7 @@ function PhoneWorkspace({
           onTerminal={dismiss}
           banner={frame.banner}
         />
+        {inspectorOverlay}
       </FrameContext>
     );
   return (
@@ -197,11 +209,7 @@ function PhoneWorkspace({
         {frame.banner}
         {body}
       </PhoneFrame>
-      {frame.inspectorOverlay !== undefined && (
-        <Sheet side="right" label="Inspector" onClose={() => frame.onCloseInspectorOverlay?.()}>
-          <div className="flex h-full min-h-0 flex-col pt-10">{frame.inspectorOverlay}</div>
-        </Sheet>
-      )}
+      {inspectorOverlay}
     </FrameContext>
   );
 }

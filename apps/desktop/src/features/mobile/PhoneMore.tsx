@@ -71,6 +71,7 @@ function Rows({
           <li key={label}>
             <button
               type="button"
+              id={label === "Start" ? "phone-more-start" : undefined}
               aria-disabled={label === "Session sharing" || undefined}
               aria-describedby={label === "Session sharing" ? "phone-sharing-reason" : undefined}
               onClick={() => open(label)}
@@ -195,7 +196,7 @@ export function PhoneMore({
         </div>
       }
     >
-      <div className="phone-more-screen" aria-label={editing ? "File editor" : screen}>
+      <div className="phone-more-screen">
         {banner}
         {screen === "Transfers" ? (
           <PhoneTransfers shell={shell} host={selectedHost ?? ""} />

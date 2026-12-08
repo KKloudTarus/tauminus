@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { SftpPage } from "@/features/files/SftpPage.tsx";
@@ -32,6 +32,24 @@ function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench;
   );
   const [expanded, setExpanded] = useState(true);
   const [browse, setBrowse] = useState<{ row?: TransferView }>();
+  const previousBrowse = useRef(browse);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const newTransfer = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (browse) {
+      backButton.current?.focus();
+    } else if (previousBrowse.current) {
+      const row = previousBrowse.current.row;
+      const reveal =
+        row &&
+        list.current?.querySelector<HTMLButtonElement>(
+          `[data-reveal-transfer="${CSS.escape(row.id)}"]`,
+        );
+      (reveal ?? newTransfer.current)?.focus();
+    }
+    previousBrowse.current = browse;
+  }, [browse]);
   useEffect(() => {
     if (browse) return undefined;
     const stop = queue.watchQueue(expanded);
@@ -43,7 +61,9 @@ function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench;
   if (browse)
     return (
       <>
-        <Button onClick={() => setBrowse(undefined)}>Back to transfers</Button>
+        <Button ref={backButton} onClick={() => setBrowse(undefined)}>
+          Back to transfers
+        </Button>
         <SftpPage
           client={client}
           shell={shell}
@@ -56,7 +76,7 @@ function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench;
       </>
     );
   return (
-    <div className="phone-transfer-queue">
+    <div className="phone-transfer-queue" ref={list}>
       <Transfers
         transfers={transfers}
         queueRead={queueRead}
@@ -67,7 +87,9 @@ function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench;
         hostNames={names}
       />
       {error && <p role="alert">{error}</p>}
-      <Button onClick={() => setBrowse({})}>New transfer</Button>
+      <Button ref={newTransfer} onClick={() => setBrowse({})}>
+        New transfer
+      </Button>
       {prompt && (
         <PromptDialog key={prompt.instance} prompt={prompt.prompt} onAnswer={prompt.answer} />
       )}

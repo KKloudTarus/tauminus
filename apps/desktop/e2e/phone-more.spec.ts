@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { expect, test, type Page } from "@playwright/test";
-import { frame } from "./pages/index.ts";
+import { frame, palette } from "./pages/index.ts";
 
 const phone = { width: 390, height: 844 };
 const nav = (page: Page) => page.getByRole("navigation", { name: "Workspace views" });
@@ -72,13 +72,25 @@ test("orders the two More groups and opens each destination from the keyboard", 
       await expect(page.getByRole("button", { name: "Scan ports" })).toBeVisible();
     if (name === "Preview")
       await expect(page.getByRole("region", { name: "Web preview for Home" })).toBeVisible();
+    if (name === "Start")
+      await expect(page.getByRole("button", { name: "Open terminal", exact: true })).toBeFocused();
     await page.getByRole("button", { name: "Back to More", exact: true }).click();
     await expect(list).toBeVisible();
+    if (name === "Start") await expect(cell).toBeFocused();
   };
   for (const name of [...projectLabels, "Host tools", "Settings", "Start"]) {
     // oxlint-disable-next-line no-await-in-loop -- every visit returns through the same navigation.
     await visit(name);
   }
+  await palette(page).run("Captured lines");
+  const captured = frame(page).inspectorSheet;
+  await expect(captured.getByRole("region", { name: "Captured lines" })).toBeVisible();
+  await captured
+    .getByRole("region", { name: "Captured lines" })
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await expect(captured).toHaveCount(0);
+  await expect(list).toBeVisible();
   // More opens the workspace preview. Going back leaves the same preview selected in Terminal.
   await nav(page).getByRole("button", { name: "Terminal", exact: true }).click();
   await expect(page.getByRole("region", { name: "Web preview for Home" })).toBeVisible();
@@ -166,15 +178,22 @@ test("shows a desktop transfer and opens its destination or a new transfer", asy
   await expect(phoneQueue.getByRole("listitem").locator(".transfer-route")).toHaveText(
     desktopOrder,
   );
-  await phoneQueue.getByRole("button", { name: "Reveal notes.txt in destination" }).click();
+  const reveal = phoneQueue.getByRole("button", { name: "Reveal notes.txt in destination" });
+  await reveal.click();
+  const back = page.getByRole("button", { name: "Back to transfers", exact: true });
+  await expect(back).toBeFocused();
   const dest = page.getByRole("region", { name: "Destination", exact: true });
   const connect = dest.getByRole("button", { name: "Connect to browse" });
+  const destinationRow = dest.getByRole("row").filter({ hasText: "notes.txt" });
+  await expect(connect.or(destinationRow).first()).toBeVisible();
   if (await connect.isVisible()) await connect.click();
-  await expect(dest.getByRole("row").filter({ hasText: "notes.txt" })).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
-  await page.getByRole("button", { name: "Back to transfers", exact: true }).click();
-  await page.getByRole("button", { name: "New transfer", exact: true }).click();
+  await expect(destinationRow).toHaveAttribute("aria-selected", "true");
+  await back.click();
+  await expect(reveal).toBeFocused();
+  const start = page.getByRole("button", { name: "New transfer", exact: true });
+  await start.click();
+  await expect(back).toBeFocused();
   await expect(page.getByRole("region", { name: "Source", exact: true })).toBeVisible();
+  await back.click();
+  await expect(start).toBeFocused();
 });
