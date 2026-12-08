@@ -70,6 +70,8 @@ pub enum FilesError {
     SameFile(String),
     #[error("no such transfer")]
     NoTransfer,
+    #[error("The upload connection closed. Choose the file again in Upload file for agent.")]
+    ReselectUpload,
     #[error("{0}")]
     Transition(TransferTransitionError),
 }
@@ -120,6 +122,8 @@ pub struct TransferState {
     /// What a resume would do, once known (after a pause or a failure):
     /// `Resume` continues the part file, `Fresh` transfers it all again.
     pub resume: Option<Start>,
+    /// The native selection was bound to a connection that has since closed.
+    pub reselect_upload: bool,
     /// Bytes a second, once 3 s of samples exist.
     pub speed: Option<u64>,
     /// Seconds left at that speed.
@@ -981,6 +985,9 @@ impl Files {
     ) -> Result<(), FilesError> {
         {
             let mut state = self.inner.lock();
+            if reselect_disconnected_upload(&mut state, transfer) {
+                return Err(FilesError::ReselectUpload);
+            }
             let item = state.items.get(&transfer).ok_or(FilesError::NoTransfer)?;
             if item.retired {
                 return Err(FilesError::NoSession);
@@ -1144,12 +1151,13 @@ impl Files {
     /// acknowledges it ([`Files::acknowledge`]); a Failed row stays until it
     /// is retried, cancelled or cleared.
     pub fn transfers(&self) -> Vec<TransferState> {
-        let state = self.inner.lock();
+        let mut state = self.inner.lock();
         let rows: Vec<TransferState> = state
             .machine
             .list()
             .into_iter()
             .filter_map(|shown| {
+                let reselect_upload = reselect_disconnected_upload(&mut state, shown.id);
                 let item = state.items.get(&shown.id)?;
                 let progress = *item.progress.borrow();
                 let (speed, seconds_left) = state
@@ -1171,6 +1179,7 @@ impl Files {
                         shown.status == TransferStatus::Transferring && !shown.stopping
                     }),
                     stopping: shown.stopping,
+                    reselect_upload,
                     resume: item.resume.filter(|_| {
                         matches!(
                             shown.status,
@@ -1181,7 +1190,7 @@ impl Files {
                     seconds_left,
                     leftover: item.leftover.clone(),
                     cleaning: state.cleaning.contains(&shown.id),
-                    revision: shown.revision,
+                    revision: state.machine.revision(shown.id)?,
                 })
             })
             .collect();
@@ -2100,6 +2109,32 @@ fn start_directory_publication(
     });
 }
 
+/// Release the original picker handle once a stopped upload loses its connection.
+/// The replacement connection requires its own native selection and private folder.
+fn reselect_disconnected_upload(state: &mut State, id: u64) -> bool {
+    if !matches!(
+        state.machine.status(id),
+        Some(TransferStatus::Failed | TransferStatus::Paused)
+    ) {
+        return false;
+    }
+    let Some(QueuedTarget::Project(ProjectTransfer::Upload {
+        host: HostRef::Saved(_),
+        handle,
+    })) = state.items.get_mut(&id).map(|item| &mut item.target)
+    else {
+        return false;
+    };
+    if handle
+        .as_ref()
+        .is_some_and(|upload| !upload.connection_is_open())
+    {
+        *handle = None;
+        state.machine.touch(id);
+    }
+    handle.is_none()
+}
+
 fn start_project_transfer(
     inner: Arc<Inner>,
     id: u64,
@@ -2153,6 +2188,7 @@ fn start_project_transfer(
                     transfer.release_upload();
                 }
             }
+            reselect_disconnected_upload(&mut state, id);
             if status != Ok(TransferStatus::Paused) {
                 release_key(&mut state, &key, id);
             }

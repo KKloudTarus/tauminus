@@ -140,7 +140,7 @@ describe("statusText", () => {
 
 function actionsOf(kind: TransferKind, stopping = false) {
   const status: TransferView["status"] = kind === "failed" ? { kind, reason: "x" } : { kind };
-  return actionsFor({ status, stopping });
+  return actionsFor({ status, stopping, resume: null });
 }
 
 describe("actions", () => {

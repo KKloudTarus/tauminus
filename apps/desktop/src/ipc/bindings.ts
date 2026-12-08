@@ -3312,7 +3312,7 @@ export type ResumeSpec =
 /**  Continue the part file from this byte. */
 { kind: "from"; offset: number | null } | 
 /**  It must transfer again from the start. */
-{ kind: "again" };
+{ kind: "again" } | { kind: "chooseFile" };
 
 export type ReviewView = {
 	/**  A host's id, or `identity:<id>` for a vault identity. */

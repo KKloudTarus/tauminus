@@ -86,6 +86,10 @@ impl Files {
 }
 
 impl AgentUpload {
+    pub(super) fn connection_is_open(&self) -> bool {
+        self.folder.is_open()
+    }
+
     pub(super) async fn run(
         &self,
         progress: &watch::Sender<TransferProgress>,

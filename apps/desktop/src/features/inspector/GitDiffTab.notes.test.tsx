@@ -327,9 +327,17 @@ describe("GitDiffTab diff line notes", () => {
       cleaning: false,
       revision: 1,
     };
-    const pick = vi.fn<NonNullable<FilesClient["uploadForAgent"]>>(async () => [42, remote]);
+    const expired = {
+      ...row,
+      destination: "/tmp/old-agent/flight_plan.txt",
+      resume: { kind: "chooseFile" } as const,
+    };
+    const pick = vi
+      .fn<NonNullable<FilesClient["uploadForAgent"]>>()
+      .mockResolvedValueOnce([expired.id, expired.destination])
+      .mockResolvedValueOnce([43, remote]);
     files.uploadForAgent = pick;
-    files.transfers = vi.fn<FilesClient["transfers"]>(async () => [row]);
+    files.transfers = vi.fn<FilesClient["transfers"]>(async () => [expired, { ...row, id: 43 }]);
     const harness = createHarness({ files });
     const { shell, projects, writesBySession } = harness;
     const { added } = await projects.add({
@@ -358,11 +366,15 @@ describe("GitDiffTab diff line notes", () => {
     shell.showAgentUpload(added.id, target!);
     const dialog = view.getByRole("dialog", { name: "Upload file for agent" });
     await dialog.getByRole("button", { name: "Choose file" }).click();
-    await expect.element(dialog.getByRole("alert")).toHaveTextContent("Disk full");
+    await expect
+      .element(dialog.getByRole("alert"))
+      .toHaveTextContent("Disk full. The upload connection closed. Choose the file again.");
+    await expect.element(dialog.getByText(expired.destination)).toBeVisible();
     expect(writes()).toHaveLength(1);
     row.status = { kind: "completed" };
     await dialog.getByRole("button", { name: "Choose file" }).click();
     await expect.element(dialog.getByText(remote)).toBeVisible();
+    expect(writes()).toHaveLength(1);
     await dialog.getByRole("button", { name: "Paste path" }).click();
     await vi.waitFor(() =>
       expect(writes()).toEqual([

@@ -40,6 +40,10 @@ export function AgentUploadDialog({
         const row = rows.find((r) => r.id === transfer);
         if (!row || row.destination !== path)
           throw new Error("The transfer result is unavailable.");
+        if (row.resume?.kind === "chooseFile") {
+          const cause = row.status.kind === "failed" ? row.status.reason : "Upload paused";
+          throw new Error(cause + ". The upload connection closed. Choose the file again.");
+        }
         if (row.status.kind === "failed") throw new Error(row.status.reason);
         if (row.status.kind === "cancelled") throw new Error("Upload cancelled.");
         if (row.status.kind === "completed") {
