@@ -41,9 +41,6 @@ export function plainAgentSpec(
   return {
     kind: "plain-agent",
     hostId: request.hostId,
-    project: request.projectId ?? HOME_PROJECT,
-    ...(request.folder ? { folder: request.folder } : {}),
-    hasRequest: () => pending !== undefined,
     label,
     hostLabel,
     project: request.projectId ?? HOME_PROJECT,
