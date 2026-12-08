@@ -17,6 +17,7 @@ import { snapshot } from "@/features/recording/snapshot.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
+import { savedHostId } from "@/features/workspace/session-place.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AgentStartView,
@@ -901,8 +902,25 @@ export class TerminalController {
       this.#handleOsc52(data);
       return true;
     });
+    // xterm's public onData combines keys, paste and parser replies. Its core
+    // emits onUserInput synchronously just before onData for user-originated text.
+    const xterm = this.terminal as Terminal & {
+      _core: { coreService: { onUserInput: (listener: () => void) => void } };
+    };
+    let userInput = false;
+    xterm._core.coreService.onUserInput(() => {
+      userInput = true;
+    });
     this.terminal.onData((raw) => {
-      if (this.inputLocked) return;
+      const fromUser = userInput;
+      userInput = false;
+      if (this.inputLocked) {
+        // An opening PTY can issue a device query before open resolves. Only
+        // the emulator's own replies belong to this pending session.
+        if (this.#opening && !fromUser && !this.#screenLocked && !this.#controlPane)
+          this.#input.push({ kind: "text", data: raw });
+        return;
+      }
       // tmux answers its panes' queries itself: an answer from here would
       // reach the program twice.
       if (this.#controlPane && this.#isReply(raw)) return;
@@ -1025,7 +1043,7 @@ export class TerminalController {
   lockUntilFreshScreen(): void {
     if (this.#staleScreen) return;
     this.#staleScreen = true;
-    this.terminal.options.disableStdin = this.inputLocked;
+    this.terminal.options.disableStdin = this.#screenLocked;
     this.#notify();
   }
 
@@ -1265,7 +1283,7 @@ export class TerminalController {
     if (this.#status.kind === "cached") {
       this.#setStatus({ kind: "running" });
     } else {
-      this.terminal.options.disableStdin = this.inputLocked;
+      this.terminal.options.disableStdin = this.#screenLocked;
       this.#notify();
     }
   }
@@ -1465,8 +1483,15 @@ export class TerminalController {
       .catch((error: unknown) => this.#linkFailed(error));
   }
 
-  /** Whether this screen can accept input after losing its connection. */
+  /** Whether the pane can accept user input now. */
   get inputLocked(): boolean {
+    return (
+      this.#screenLocked ||
+      (this.#status.kind !== "running" && savedHostId(this.#spec) !== undefined)
+    );
+  }
+
+  get #screenLocked(): boolean {
     return this.#afterLoss || this.#staleScreen || this.#status.kind === "cached";
   }
 
@@ -2968,7 +2993,7 @@ export class TerminalController {
   /** The session to send input to, waiting for one that is still opening. */
   async #writable(): Promise<TerminalSession | undefined> {
     // Keys typed at a lost session were meant for it, not for the next.
-    if (this.inputLocked) return undefined;
+    if (this.#screenLocked) return undefined;
     const epoch = this.#openEpoch;
     const pending = this.#opening ? this.#opened : undefined;
     const session = this.#session ?? (await pending);
@@ -3535,7 +3560,7 @@ export class TerminalController {
       this.#clearGhost();
       this.#suggestCache = undefined;
     }
-    this.terminal.options.disableStdin = this.inputLocked;
+    this.terminal.options.disableStdin = this.#screenLocked;
     // A recording ends with the session it records.
     if (status.kind !== "running") {
       this.#recording = undefined;

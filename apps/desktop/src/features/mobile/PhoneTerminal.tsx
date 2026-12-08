@@ -93,7 +93,7 @@ function usePhoneTerminalPlace(shell: Workbench) {
       ? "Connected"
       : "Connection unknown";
   let lockReason: string | undefined;
-  if (target && (inputLocked || status?.kind !== "running")) {
+  if (target && inputLocked) {
     if (inputLink?.kind !== "connected") lockReason = `Input locked: ${inputHost} is not connected`;
     else if (terminal?.awaitingFreshScreen)
       lockReason = `Input locked: waiting for a fresh screen from ${inputHost}`;
