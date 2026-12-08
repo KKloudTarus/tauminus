@@ -39,7 +39,12 @@ impl Fixture {
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let home = Arc::new(LocalHelper(path));
         sshd::keygen(&home.0, &["-q", "-t", "ed25519", "-N", "", "-f", "id"]);
-        let server = sshd::Sshd::start(binary, &[&home.0.join("id.pub")], None, Default::default());
+        let server = sshd::Sshd::start(
+            binary,
+            &[&home.0.join("id.pub")],
+            None,
+            sshd::SshdOptions::default(),
+        );
         fs::write(
             home.0.join("known_hosts"),
             format!("[127.0.0.1]:{} {}", server.port, server.host_public_key()),
@@ -91,13 +96,13 @@ impl Fixture {
         command
     }
 
-    async fn agent(&self, live: &LiveInfo, line: &'static str) -> Output {
+    async fn agent(&self, live: &LiveInfo, command_text: &'static str) -> Output {
         // The hook receives exactly the command the agent will run. The result
         // file belongs to the host and only the successful shell branch writes it.
         let mut child = self
             .ssh()
             .arg(format!(
-                "TAUMINUS_AGENT={AGENT} ./guard check --socket '{}' --spool '{}' && {line} >> ran",
+                "TAUMINUS_AGENT={AGENT} ./guard check --socket '{}' --spool '{}' && {command_text} >> ran",
                 live.socket, live.spool
             ))
             .stdin(Stdio::piped())
@@ -105,7 +110,7 @@ impl Fixture {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let request = serde_json::json!({"cwd": self.home.0, "tool_name": "Bash", "tool_input": {"command": line}});
+        let request = serde_json::json!({"cwd": self.home.0, "tool_name": "Bash", "tool_input": {"command": command_text}});
         child
             .stdin
             .take()
@@ -138,7 +143,7 @@ impl BrokerTransport for Fixture {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            Ok(broker_pipe(child, socket))
+            Ok(broker_pipe(child, &socket))
         })
     }
 }
@@ -268,7 +273,6 @@ async fn demo(binary: &Path) {
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .find(|record| record["d"] == offline_digest)
         .expect("the offline hook wrote its denial before returning");
-    let offline_id = offline_receipt["q"].as_str().expect("offline call id");
 
     fixture.online.store(true, Ordering::SeqCst);
     broker.start(&host, 2);
@@ -283,62 +287,7 @@ async fn demo(binary: &Path) {
     assert!(result.status.success(), "{result:?}");
     vault.unlock(password()).await.unwrap();
     let keys = vault.recording_keys().await.unwrap();
-    let rows = loop {
-        let rows = store.read_session(&keys.secret, HISTORY).unwrap();
-        if rows
-            .iter()
-            .any(|row| row.call_id.as_deref() == Some(offline_id))
-        {
-            break rows;
-        }
-        sleep(Duration::from_millis(20)).await;
-    };
-    for (line, decision, actor) in [
-        (ALLOW, "allowed", "user"),
-        (STALE, "denied", "guard-helper"),
-        (OFFLINE, "denied", "guard-helper"),
-    ] {
-        let matches: Vec<_> = rows
-            .iter()
-            .filter(|row| {
-                row.phase == GuardEventPhase::Final
-                    && if line == OFFLINE {
-                        row.command_sha256.as_deref() == Some(&offline_digest)
-                    } else {
-                        row.command.as_deref() == Some(line)
-                    }
-            })
-            .collect();
-        assert_eq!(matches.len(), 1, "{line}");
-        let row = matches[0];
-        assert_eq!(row.decision, decision);
-        assert_eq!(row.decided_by, actor);
-        assert_eq!(row.host, PROD);
-        assert_eq!(row.project.as_deref(), Some(PROJECT));
-        assert_eq!(row.session.as_deref(), Some(HISTORY));
-        assert_eq!(row.agent.as_deref(), Some(AGENT));
-        assert!(row.call_id.is_some());
-        assert!(
-            rows.iter()
-                .filter(
-                    |event| event.call_id == row.call_id && event.phase == GuardEventPhase::Final
-                )
-                .all(|event| event.decision == decision),
-            "conflicting final outcomes for {line}"
-        );
-        if line == OFFLINE {
-            assert_eq!(row.call_id.as_deref(), Some(offline_id));
-            assert_eq!(Some(row.reason.as_str()), offline_receipt["r"].as_str());
-            assert!(matches!(row.reason.as_str(), "no-broker" | "broker-gone"));
-        } else {
-            assert!(
-                rows.iter()
-                    .any(|event| event.phase == GuardEventPhase::Proposal
-                        && event.command.as_deref() == Some(line)
-                        && event.call_id == row.call_id)
-            );
-        }
-    }
+    check_history(&store, &keys.secret, &offline_receipt, &offline_digest).await;
     assert_eq!(fixture.ran(), format!("approved{}\n", root.display()));
     broker.stop(&host, None);
 }
@@ -388,5 +337,70 @@ async fn exercise_holds(fixture: &Fixture, broker: &GuardBroker, host: &HostId, 
             denied(&result, "policy changed");
         }
         assert_eq!(fixture.ran(), "approved");
+    }
+}
+
+async fn check_history(
+    store: &FileGuardEventStore,
+    secret: &[u8; 32],
+    offline_receipt: &serde_json::Value,
+    offline_digest: &str,
+) {
+    let offline_id = offline_receipt["q"].as_str().expect("offline call id");
+    let rows = loop {
+        let rows = store.read_session(secret, HISTORY).unwrap();
+        if rows
+            .iter()
+            .any(|row| row.call_id.as_deref() == Some(offline_id))
+        {
+            break rows;
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+    for (line, decision, actor) in [
+        (ALLOW, "allowed", "user"),
+        (STALE, "denied", "guard-helper"),
+        (OFFLINE, "denied", "guard-helper"),
+    ] {
+        let matches: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.phase == GuardEventPhase::Final
+                    && if line == OFFLINE {
+                        row.command_sha256.as_deref() == Some(offline_digest)
+                    } else {
+                        row.command.as_deref() == Some(line)
+                    }
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "{line}");
+        let row = matches[0];
+        assert_eq!(row.decision, decision);
+        assert_eq!(row.decided_by, actor);
+        assert_eq!(row.host, PROD);
+        assert_eq!(row.project.as_deref(), Some(PROJECT));
+        assert_eq!(row.session.as_deref(), Some(HISTORY));
+        assert_eq!(row.agent.as_deref(), Some(AGENT));
+        assert!(row.call_id.is_some());
+        assert!(
+            rows.iter()
+                .filter(
+                    |event| event.call_id == row.call_id && event.phase == GuardEventPhase::Final
+                )
+                .all(|event| event.decision == decision),
+            "conflicting final outcomes for {line}"
+        );
+        if line == OFFLINE {
+            assert_eq!(row.call_id.as_deref(), Some(offline_id));
+            assert_eq!(Some(row.reason.as_str()), offline_receipt["r"].as_str());
+            assert!(matches!(row.reason.as_str(), "no-broker" | "broker-gone"));
+        } else {
+            assert!(
+                rows.iter()
+                    .any(|event| event.phase == GuardEventPhase::Proposal
+                        && event.command.as_deref() == Some(line)
+                        && event.call_id == row.call_id)
+            );
+        }
     }
 }

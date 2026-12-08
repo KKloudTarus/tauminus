@@ -148,12 +148,12 @@ impl BrokerTransport for LocalHelper {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            Ok(broker_pipe(child, socket))
+            Ok(broker_pipe(child, &socket))
         })
     }
 }
 
-fn broker_pipe(mut child: tokio::process::Child, socket: PathBuf) -> Opened {
+fn broker_pipe(mut child: tokio::process::Child, socket: &Path) -> Opened {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let (input, mut writes) = mpsc::channel(64);
