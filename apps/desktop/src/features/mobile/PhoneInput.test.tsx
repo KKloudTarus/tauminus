@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { page, userEvent } from "vitest/browser";
 import { Root } from "@/app/Root.tsx";
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
@@ -14,7 +14,7 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { SessionEvents } from "@/ipc/sessions.ts";
 
-let shell: AppShell;
+let shell: Workbench;
 afterEach(async () => {
   shell?.dispose();
   await page.viewport(1200, 760);
@@ -25,7 +25,7 @@ async function phone(beforeAnswer?: () => Promise<void>) {
   const received: string[] = [];
   let events: SessionEvents | undefined;
   const agents = new FakeAgents();
-  shell = new AppShell({
+  shell = new Workbench({
     hosts: fakeHosts(),
     vault: fakeVault(),
     agentSessions: agents,

@@ -6,9 +6,8 @@ import type { GitClient, GitRefreshTriggerSpec } from "@/ipc/git.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import { PhoneInput } from "./PhoneInput.tsx";
 import { onGitRefresh } from "@/ipc/git-refresh.ts";
-import { sessionHost, type AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { IconButton } from "@/design/Button.tsx";
-import { Search } from "@/design/icons.tsx";
 import { Sheet } from "@/design/Sheet.tsx";
 import {
   AgentMark,
@@ -16,11 +15,13 @@ import {
   ChevronDown,
   File,
   Plus,
+  Search,
   TerminalMark,
   WebPage,
 } from "@/design/icons.tsx";
 import { connectionName, connectionOf } from "@/features/hosts/host-status.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
+import { sessionHost } from "@/features/workspace/session-place.ts";
 import { HOME_PROJECT, type Tab } from "@/features/workspace/workspace.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import "./phone-terminal.css";
@@ -88,7 +89,7 @@ function PaneName({
   );
 }
 
-function usePhoneTerminalPlace(shell: AppShell) {
+function usePhoneTerminalPlace(shell: Workbench) {
   const { workspace } = shell;
   const { tabs, activeTabId } = useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
   const { hostLinks, pickedProject, pickedHost } = useSyncExternalStore(
@@ -98,7 +99,7 @@ function usePhoneTerminalPlace(shell: AppShell) {
   const hosts = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const active = tabs.find((tab) => tab.id === activeTabId);
-  const place = active && shell.tabPlace(active);
+  const place = active && shell.tabs.tabPlace(active);
   const project = projects.projects.find(
     (item) => item.id === (place ? place.project : pickedProject),
   );
@@ -140,7 +141,7 @@ export function PhoneTerminalHeader({
   git,
   onSearch,
 }: {
-  shell: AppShell;
+  shell: Workbench;
   git?: GitClient | undefined;
   onSearch: () => void;
 }) {
@@ -244,7 +245,7 @@ export function PhoneTerminalHeader({
           type="button"
           aria-label="New tab"
           id="phone-terminal-new-tab"
-          onClick={(event) => shell.openTabLauncher(event.currentTarget)}
+          onClick={(event) => shell.tabs.openTabLauncher(event.currentTarget)}
         >
           <Plus size={20} />
         </button>
@@ -301,7 +302,7 @@ export function PhoneTerminalHeader({
 }
 
 /** A composer belongs to the pane and live session that opened it. */
-export function usePhoneComposer(shell: AppShell) {
+export function usePhoneComposer(shell: Workbench) {
   const { active, terminal, locked } = usePhoneTerminalPlace(shell);
   const session = useSyncExternalStore(
     terminal?.subscribe ?? noSubscribe,
@@ -333,7 +334,7 @@ export function PhoneTerminalBody({
   git,
   composer,
 }: {
-  shell: AppShell;
+  shell: Workbench;
   children: ReactNode;
   git?: GitClient | undefined;
   composer: ReturnType<typeof usePhoneComposer>;

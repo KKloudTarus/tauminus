@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { type AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { ArrowUp, Maximize } from "@/design/icons.tsx";
 import type { ListedAgent } from "@/features/agents/agents-list.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
@@ -53,7 +53,7 @@ export function PhoneInput({
   secret,
   compose,
 }: {
-  shell: AppShell;
+  shell: Workbench;
   terminal: TerminalController;
   tab: Tab;
   project: string;
