@@ -40,7 +40,7 @@ pub use platform::LocalCopyStage;
 use platform::{Located, Root};
 pub use replacement::{
     local_replacement_supported, move_local_exclusive, publish_download_replacement,
-    publish_local_replacement, publish_new_local_file,
+    publish_local_replacement, publish_new_local_file, publish_recorded_local_replacement,
 };
 
 fn copy_stage_name() -> String {

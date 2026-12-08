@@ -18,6 +18,113 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+it("shows interrupted replacements after reopening transfers with both hosts offline", async () => {
+  const client = fakeFiles();
+  const copy = vi.spyOn(client, "copyFile");
+  const open = vi.spyOn(client, "open");
+  const cleaning = {
+    id: 27,
+    session: 1,
+    revision: 1,
+    direction: "upload" as const,
+    name: "result",
+    source: "/home/me/result",
+    destination: "/srv/result",
+    hosts: ["db"],
+    status: { kind: "cancelled" as const },
+    done: 8,
+    total: 16,
+    resumedFrom: 0,
+    speed: null,
+    secondsLeft: null,
+    resume: null,
+    note: null,
+    stopping: false,
+    cleaning: true,
+    leftover: null,
+    publicationPending: false,
+  };
+  const transfers = vi.spyOn(client, "transfers").mockResolvedValue([cleaning]);
+  const remoteRecord = {
+    kind: "remote" as const,
+    host: "db",
+    destination: "/srv/result",
+    original: "/srv/result.tauminus-old-1234567890abcdef",
+    published: true,
+  };
+  const report = vi.spyOn(client, "transferRecovery").mockResolvedValue([
+    {
+      kind: "local",
+      destination: "/home/me/report",
+      original: "/home/me/.tauminus-replace-abc/original/report",
+      published: false,
+    },
+    remoteRecord,
+    {
+      kind: "unavailableHost",
+      host: "old-host",
+      destination: "/srv/before",
+      original: "/srv/before.tauminus-old-0000000000000001",
+      record: "/state/old.copy.swap",
+      published: false,
+    },
+  ]);
+  const view = await render(
+    <SftpPage
+      client={client}
+      shell={{ hostActions: { unlockVaultThen: () => {} } }}
+      hosts={[{ id: "db", label: "Build", protocol: "ssh" }]}
+      target="db"
+      links={new Map()}
+      compact={false}
+      initialQueueOpen
+    />,
+  );
+  const recovery = view.getByRole("region", { name: "Interrupted replacements" });
+  await expect.element(recovery).toBeVisible();
+  const rows = recovery.getByRole("listitem");
+  const local = rows.filter({ hasText: "This computer" });
+  await expect.element(local).toBeVisible();
+  expect(local.element().textContent).toContain("Publication was not confirmed.");
+  await expect.element(local.getByText("/home/me/report", { exact: true })).toBeVisible();
+  await expect
+    .element(local.getByText("/home/me/.tauminus-replace-abc/original/report", { exact: true }))
+    .toBeVisible();
+  const remote = rows.filter({ hasText: "Build" });
+  await expect.element(remote).toBeVisible();
+  expect(remote.element().textContent).toContain("Publication was confirmed.");
+  await expect.element(remote.getByText("/srv/result", { exact: true })).toBeVisible();
+  await expect
+    .element(remote.getByText("/srv/result.tauminus-old-1234567890abcdef", { exact: true }))
+    .toBeVisible();
+  const unavailable = rows.filter({ hasText: "/state/old.copy.swap" });
+  await expect.element(unavailable.getByText("old-host", { exact: true })).toBeVisible();
+  await expect
+    .element(unavailable.getByText("/srv/before.tauminus-old-0000000000000001", { exact: true }))
+    .toBeVisible();
+  const queue = view.getByRole("region", { name: "Transfer queue", exact: true });
+  const toggle = queue.getByRole("button", { name: /Transfers/ });
+  await toggle.click();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  report.mockResolvedValue([remoteRecord]);
+  await toggle.click();
+  await expect.element(local).not.toBeInTheDocument();
+  await expect.element(remote).toBeVisible();
+  const cancelled = queue.getByRole("list", { name: "Transfers" }).getByRole("listitem");
+  await expect.element(cancelled).toBeVisible();
+  expect(cancelled.element().textContent).toContain("Cancelled");
+
+  // Discard settles the journal while the same cancelled row remains in the open queue.
+  report.mockResolvedValue([]);
+  transfers.mockResolvedValue([{ ...cleaning, revision: 2, cleaning: false }]);
+  await expect.element(recovery).not.toBeInTheDocument();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect.element(cancelled).toBeVisible();
+  expect(cancelled.element().textContent).toContain("Cancelled");
+  expect(copy).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
+});
+
 it("opens the configured local folder and requires confirmation before queuing a replacement", async () => {
   const client = fakeFiles();
   const prefs = fakeSettings();

@@ -28,6 +28,10 @@ tempfile = "3"
 tracing.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Check ownership and open recovery records without following links or blocking on a pipe.
+nix = { version = "0.28", default-features = false, features = ["user"] }
+
 [features]
 # The in-memory state store and the contract suite, for adapter tests.
 testing = []
