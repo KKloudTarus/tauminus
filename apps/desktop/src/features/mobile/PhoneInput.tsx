@@ -172,24 +172,26 @@ export function PhoneInput({
     };
     return (
       <div className="tm-phone-keys smart" role="toolbar" aria-label="Agent answers">
-        {answers.keys.map(([hotkey, label]) => (
-          <button
-            type="button"
-            key={hotkey}
-            disabled={disabled || answered}
-            aria-label={`Answer ${hotkey}: ${label}`}
-            onClick={() => {
-              if (!current() || terminal.hasAnsweredQuestion(row.key, answers.revision)) return;
-              void terminal.answerQuestion(row.key, answers.revision, hotkey).then((sent) => {
-                if (!sent) {
-                  shell.toast("The question changed or its terminal is unavailable");
-                }
-              });
-            }}
-          >
-            <b>{hotkey}</b> {label}
-          </button>
-        ))}
+        <div className="tm-phone-key-scroll">
+          {answers.keys.map(([hotkey, label]) => (
+            <button
+              type="button"
+              key={hotkey}
+              disabled={disabled || answered}
+              aria-label={`${hotkey} ${label}, answer`}
+              onClick={() => {
+                if (!current() || terminal.hasAnsweredQuestion(row.key, answers.revision)) return;
+                void terminal.answerQuestion(row.key, answers.revision, hotkey).then((sent) => {
+                  if (!sent) {
+                    shell.toast("The question changed or its terminal is unavailable");
+                  }
+                });
+              }}
+            >
+              <b>{hotkey}</b> <span>{label}</span>
+            </button>
+          ))}
+        </div>
         <button
           type="button"
           disabled={disabled}
@@ -225,9 +227,19 @@ export function PhoneInput({
                   : "Ctrl, locked"
             }
             aria-pressed={ctrl === "off" ? false : ctrl === "once" ? "mixed" : true}
-            onClick={() => {
+            onKeyDown={(event) => {
+              if (
+                !event.nativeEvent.isComposing &&
+                event.key !== " " &&
+                ctrl !== "off" &&
+                applyCtrl(event.key)
+              ) {
+                event.preventDefault();
+              }
+            }}
+            onClick={(event) => {
               setCtrl(ctrl === "off" ? "once" : ctrl === "once" ? "locked" : "off");
-              field.current?.focus();
+              if (event.detail > 0) field.current?.focus();
             }}
           >
             Ctrl

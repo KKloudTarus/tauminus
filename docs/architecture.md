@@ -649,7 +649,9 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
   comma-separated entries pair one ASCII letter or digit with a base64 UTF-8
   label, separated by a dot (for example, `y.WWVz,n.Tm8` for Yes and No).
   The phone sends the specified key once. It offers no keys for an omitted,
-  malformed or duplicate choice, or for more than nine choices.
+  malformed or duplicate choice, or for more than nine choices. These choices
+  carry the same trust as the program writing OSC 7501 reports into the pane.
+  A label containing a Unicode format character invalidates the choices.
 - Rules read the title and the last 24 rows that hold text. A screen no rule
   matches, or two rules of the same priority with different reports, yields
   nothing. Evidence goes out only when the outcome changes.

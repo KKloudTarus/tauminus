@@ -411,6 +411,9 @@ fn parse_status(rest: &[u8]) -> Option<StatusReport> {
 /// hotkeys paired with base64 display labels. A malformed list offers no keys.
 fn answer_keys(value: &[u8]) -> Option<Vec<(char, String)>> {
     let mut keys = Vec::new();
+    static FORMAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\p{Cf}").expect("Unicode format character category")
+    });
     for choice in value.split(|&b| b == b',') {
         let [key, b'.', label @ ..] = choice else {
             return None;
@@ -420,7 +423,7 @@ fn answer_keys(value: &[u8]) -> Option<Vec<(char, String)>> {
             return None;
         }
         let label = decode_text(label, MAX_TITLE)?;
-        if label.trim().is_empty() {
+        if label.trim().is_empty() || FORMAT.is_match(&label) {
             return None;
         }
         keys.push((key, label));

@@ -2947,7 +2947,7 @@ mod streams {
         let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
         world
             .agents
-            .record_plain(request(&host), key.clone(), token, None)
+            .record_plain(request(&host), key.clone(), token.clone(), None)
             .unwrap();
         let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
         world.agents.attach(slot, session).unwrap();
@@ -2974,6 +2974,24 @@ mod streams {
             row(&world.agents, &key).state.prompt_revision()
         };
         let first = ask(1, "First");
+        {
+            let mut expect_refused = async |hotkey| {
+                let (answer, input) = tokio::join!(
+                    world
+                        .agents
+                        .answer_question(key.clone(), session, first, hotkey),
+                    async { receiver.recv().await.unwrap().at_writer() },
+                );
+                assert!(answer.is_err());
+                assert!(input.is_none());
+            };
+            expect_refused('z').await;
+            world
+                .agents
+                .set_guard_permissions([(host.clone(), token.clone())].into_iter().collect());
+            expect_refused('y').await;
+            world.agents.set_guard_permissions(HashSet::new());
+        }
         let (old, next) = tokio::join!(
             world
                 .agents
@@ -2995,12 +3013,29 @@ mod streams {
         sent.unwrap();
         assert_eq!(data, crate::ports::TerminalInput::Text("y".into()));
         let (duplicate, ()) = tokio::join!(
-            world.agents.answer_question(key, session, next, 'y'),
+            world
+                .agents
+                .answer_question(key.clone(), session, next, 'y'),
             async {
                 assert!(receiver.recv().await.unwrap().at_writer().is_none());
             }
         );
         assert!(duplicate.is_err());
+        let mut hooked = hook(1, 3, HookReport::NeedsInput(Some(InputKind::Question)));
+        if let JournalItem::Evidence { agent, .. } = &mut hooked {
+            *agent = token;
+        }
+        world.agents.journal(&host, hooked);
+        let state = row(&world.agents, &key).state;
+        assert_eq!(state.source(), Some(Source::Hook));
+        let (answer, input) = tokio::join!(
+            world
+                .agents
+                .answer_question(key, session, state.prompt_revision(), 'y'),
+            async { receiver.recv().await.unwrap().at_writer() },
+        );
+        assert!(answer.is_err());
+        assert!(input.is_none());
     }
 
     #[tokio::test]

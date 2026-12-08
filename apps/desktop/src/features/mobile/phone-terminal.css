@@ -173,8 +173,7 @@
   background: var(--tm-phone-surface);
   border-top: 1px solid var(--tm-phone-hairline);
 }
-.tm-phone-key-scroll,
-.tm-phone-keys.smart {
+.tm-phone-key-scroll {
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -208,6 +207,17 @@
 }
 .tm-phone-keys.smart button {
   padding-inline: 10px;
+}
+.tm-phone-keys.smart .tm-phone-key-scroll button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+.tm-phone-keys.smart .tm-phone-key-scroll span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tm-phone-command input {
   flex: 1;

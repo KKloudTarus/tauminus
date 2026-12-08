@@ -82,6 +82,13 @@ it("writes the selected control key once and uses the pane's current cursor mode
   const { view, command, received, output, terminal } = await phone();
   const ctrl = view.getByRole("button", { name: /^Ctrl/u });
   await expect.element(ctrl).toHaveAttribute("aria-pressed", "false");
+  const toggle = ctrl.element();
+  if (!(toggle instanceof HTMLButtonElement)) throw new Error("Expected Ctrl button");
+  toggle.focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(ctrl).toHaveFocus();
+  await expect.element(ctrl).toHaveAttribute("aria-pressed", "mixed");
+  await userEvent.keyboard("{Enter}{Enter}");
   const sendButton = view.getByRole("button", { name: "Send", exact: true });
   await command.fill("echo discarded");
   await view.getByRole("button", { name: "Esc", exact: true }).click();
@@ -215,7 +222,7 @@ it("takes smart keys only from the live pane's current reported question", async
   const smart = view.getByRole("toolbar", { name: "Agent answers" });
   await expect.element(smart).toBeVisible();
   expect(smart.getByRole("button").all()).toHaveLength(4);
-  const no = smart.getByRole("button", { name: "Answer n: No" });
+  const no = smart.getByRole("button", { name: "n No, answer" });
   await no.click();
   await expect.element(no).toBeDisabled();
   await expect.poll(() => received.join("")).toBe("n");
@@ -227,6 +234,39 @@ it("takes smart keys only from the live pane's current reported question", async
   await smart.getByRole("button", { name: "Stop" }).click();
   await expect.poll(() => agents.cancels).toEqual([key]);
   await expect.element(normal).toBeVisible();
+});
+
+it("keeps Stop reachable beside nine answers at 320 pixels", async () => {
+  const { view, agents, terminal } = await phone();
+  const key = { hostId: null, instance: "plain:1", runtimeId: "pty" };
+  agents.restore(key, "codex");
+  const keys: [string, string][] = Array.from({ length: 9 }, (_, i) => [
+    String(i + 1),
+    i === 0 ? "Long ".repeat(36).trim() : "Continue",
+  ]);
+  agents.report(key, {
+    attached: true,
+    activity: "needsInput",
+    inputKind: "question",
+    source: "osc7501",
+    question: "Choose",
+    answers: { session: String(terminal.sessionId), revision: "9", keys },
+  });
+  const toolbar = view.getByRole("toolbar", { name: "Agent answers" });
+  const stop = toolbar.getByRole("button", { name: "Stop" });
+  await expect.element(stop).toBeVisible();
+  const rect = stop.element().getBoundingClientRect();
+  expect(rect.right).toBeLessThanOrEqual(320);
+  for (const x of [rect.left + 1, rect.right - 1]) {
+    expect(stop.element().contains(document.elementFromPoint(x, rect.top + rect.height / 2))).toBe(
+      true,
+    );
+  }
+  await expect
+    .element(toolbar.getByRole("button", { name: `1 ${keys[0]![1]}, answer` }))
+    .toBeVisible();
+  await stop.click();
+  await expect.poll(() => agents.cancels).toEqual([key]);
 });
 
 it("reenables a refused answer on the current screen after returning from More", async () => {
@@ -249,7 +289,7 @@ it("reenables a refused answer on the current screen after returning from More",
     question: "Continue?",
     answers: { session: String(terminal.sessionId), revision: "1", keys: [["y", "Yes"]] },
   });
-  const yes = view.getByRole("button", { name: "Answer y: Yes" });
+  const yes = view.getByRole("button", { name: "y Yes, answer" });
   await yes.click();
   await expect.poll(() => typeof refuse).toBe("function");
   await view.getByRole("button", { name: "More", exact: true }).click();
