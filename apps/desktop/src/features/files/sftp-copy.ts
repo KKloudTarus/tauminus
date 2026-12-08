@@ -336,8 +336,8 @@ async function queuePlan(
         skippedDepth = depth;
         continue;
       }
-      const name = choice?.name ?? entry.name;
       const root = roots?.get(index);
+      const name = choice?.name ?? root?.targetName ?? entry.name;
       const path = joinPath(source.path, entry.name);
       const into = parents[depth]!;
       const target = joinPath(into, name);
@@ -551,7 +551,6 @@ export async function restartGroup(
     entries.push({ source, entry });
   }
   const plan = await planCopy(client, entries, { ...destination, path });
-  const names = new Map<number, CopyDecision>();
   const restarted = new Map<number, CopyRoot>();
   let rootIndex = 0;
   for (const [index, entry] of plan.entries()) {
@@ -559,11 +558,9 @@ export async function restartGroup(
     const root = group.roots[rootIndex++]!;
     const { transfer: _previous, ...next } = root;
     restarted.set(index, next);
-    if (root.targetName) names.set(index, { name: root.targetName, replace: null });
   }
   const mkdir = {
     kind: "transferMkdir" as const,
-    interactive: true,
     parent: group.path,
     name: folder,
     local_source: false,
@@ -600,7 +597,7 @@ export async function restartGroup(
       false,
       ids,
       created,
-      names,
+      new Map(),
       restarted,
     );
     await client.localChange({ kind: "sealDirectory", id: wrapper, children: ids.slice(1) });

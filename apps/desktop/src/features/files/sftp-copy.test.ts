@@ -229,6 +229,34 @@ async function sftpOnlyFolderCopy() {
 }
 
 describe("folder publication on an SFTP-only destination", () => {
+  it("restarts into a free folder under the saved name and preserves an occupied restart target", async () => {
+    const { client, session, roots, to } = await sftpOnlyFolderCopy();
+    const { source, entry } = roots[0]!;
+    const group: CopyGroup = {
+      host: to.host,
+      path: to.path,
+      name: "Destination",
+      ids: [1],
+      roots: [{ host: source.host, parent: source.path, ...entry, targetName: "photos (1)" }],
+    };
+    const restart = (ids: number[]) =>
+      restartGroup(client, group, "fresh", to, () => source, ids, vi.fn());
+    const ids: number[] = [];
+    await restart(ids);
+    const received = async () =>
+      (await client.list(session, "/home/ops/fresh/photos (1)/nested")).entries;
+    await expect
+      .poll(received)
+      .toEqual([expect.objectContaining({ name: "cat.jpg", size: 48000 })]);
+    const before = await received();
+    const copy = vi.spyOn(client, "copyFile");
+    const retried: number[] = [];
+    await expect(restart(retried)).rejects.toThrow("exists");
+    expect(retried).toEqual([]);
+    expect(copy).not.toHaveBeenCalled();
+    expect(await received()).toEqual(before);
+  });
+
   it("publishes free root and nested folders with their file through copyWithConflicts", async () => {
     const { client, session, mkdir, roots, to } = await sftpOnlyFolderCopy();
     const choose = vi.fn<ChooseConflicts>();
