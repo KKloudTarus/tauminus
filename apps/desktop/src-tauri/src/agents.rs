@@ -1469,7 +1469,7 @@ impl From<&AgentRow> for AgentRowView {
                 TurnResult::Unconfirmed => TurnResultView::Unconfirmed,
             }),
             source: state.source().map(Into::into),
-            explanation: explanation::AgentExplanationView::for_row(row),
+            explanation: explanation::AgentExplanationView::for_row(row, confirmed_ms),
             stale: state.is_stale(),
             changed_ms,
             confirmed_ms,

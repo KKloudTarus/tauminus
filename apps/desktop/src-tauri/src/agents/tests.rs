@@ -308,6 +308,67 @@ mod sessions {
     }
 
     #[test]
+    fn session_info_explains_a_held_permission_until_the_broker_releases_it() {
+        use tauminus_app::ports::PaneSignal;
+        use tauminus_domain::osc_status::StatusState;
+
+        let agents = agents();
+        let session = SessionKey::try_from(key(None, "$1")).unwrap();
+        let token = LaunchToken::from_bytes([1; 16]);
+        agents
+            .discovered(
+                session.clone(),
+                Some(token.clone()),
+                Some(AgentCli::Codex),
+                None,
+            )
+            .unwrap();
+        let stream = SessionId::new(42);
+        agents
+            .attach(agents.reserve(&session).unwrap(), stream)
+            .unwrap();
+        let ipc_row = || serde_json::to_value(AgentRowView::from(&agents.rows()[0])).unwrap();
+        agents.set_guard_permissions([(session.host.clone(), token)].into_iter().collect());
+        let held = ipc_row();
+        assert_eq!(held["activity"], "needsInput");
+        assert_eq!(held["inputKind"], "permission");
+        assert_eq!(
+            held["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "hook", "observedMs": 1_700_000_000_000.0,
+                "text": "Agent hook is waiting for permission", "rule": null, "version": null
+            })
+        );
+        let stamp = Stamp {
+            seq: 1,
+            at: HostTime(1_700_000_000_050),
+        };
+        agents
+            .pane(
+                stream,
+                &PaneSignal::Evidence {
+                    evidence: Evidence::Osc7501(stamp, StatusState::Working),
+                    rule: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ipc_row()["explanation"]["confirmed"],
+            held["explanation"]["confirmed"]
+        );
+        agents.set_guard_permissions(Default::default());
+        let released = ipc_row();
+        assert_eq!(released["activity"], "working");
+        assert_eq!(
+            released["explanation"]["confirmed"],
+            serde_json::json!({
+                "source": "osc7501", "observedMs": 1_700_000_000_050.0,
+                "text": "Working", "rule": null, "version": null
+            })
+        );
+    }
+
+    #[test]
     fn each_failure_has_its_own_code() {
         let cases = [
             (AgentError::Cap, ErrorCode::LimitReached),
