@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import type { Seed, SeedAgentQuestion } from "../../src/ipc/fake-seed.ts";
 import { frame } from "../pages/index.ts";
 
@@ -71,6 +71,44 @@ async function newProjectShell(page: Page, capture?: Capture) {
   await expect(page.getByRole("textbox", { name: "Command", exact: true })).toBeEnabled();
 }
 
+async function visitMoreDestinations(page: Page, more: Locator, capture?: Capture): Promise<void> {
+  await expect(more.getByRole("button", { name: "Session sharing" })).toBeDisabled();
+  const visit = async (name: string, file: string) => {
+    await more.getByRole("button", { name, exact: true }).tap();
+    await expect(page.getByRole("heading", { name, exact: true }).first()).toBeVisible();
+    await capture?.(file);
+    await page.getByRole("button", { name: "Back to More" }).tap();
+    await expect(more).toBeVisible();
+  };
+  await visit("Changes", "changes");
+  await visit("Ports", "ports");
+  await visit("Transfers", "transfers");
+  await visit("Preview", "preview");
+  await more.getByRole("button", { name: "Host tools", exact: true }).tap();
+  const hostTools = page.getByRole("dialog", { name: "Host tools" });
+  await expect(hostTools.getByRole("heading", { name: "dev-box", exact: true })).toBeVisible();
+  await capture?.("host-tools");
+  const back = hostTools.getByRole("button", { name: "Back", exact: true });
+  await back.tap();
+  const sections = hostTools.getByRole("navigation", { name: "Host tools sections" });
+  await sections.getByRole("button", { name: "Keys & vaults", exact: true }).tap();
+  await expect(hostTools.getByRole("region", { name: "Personal vault" })).toBeVisible();
+  await capture?.("keys-and-vaults");
+  await back.tap();
+  await expect(sections).toBeVisible();
+  await back.tap();
+  await expect(hostTools).toHaveCount(0);
+  await expect(more).toBeVisible();
+  await more.getByRole("button", { name: "Settings", exact: true }).tap();
+  const settingsDialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await expect(settingsDialog).toBeVisible();
+  await capture?.("settings");
+  await settingsDialog.getByRole("button", { name: /^Back(?: to More)?$/u }).tap();
+  await expect(settingsDialog).toHaveCount(0);
+  await expect(more).toBeVisible();
+  await visit("Start", "start");
+}
+
 /** Drives the mobile milestone with the in-memory host and its two waiting agents. */
 export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void> {
   await page.addInitScript((s) => {
@@ -89,8 +127,9 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
 
   await nav.getByRole("button", { name: "Hosts" }).tap();
   const card = page.getByRole("region", { name: host, exact: true });
-  const expand = card.getByRole("button", { name: "Show projects on dev-box" });
-  if (await expand.isVisible()) await expand.tap();
+  const projectToggle = card.getByRole("button", { name: /^(Show|Hide) projects on dev-box$/u });
+  await expect(projectToggle).toHaveAttribute("aria-expanded", /^(true|false)$/u);
+  if ((await projectToggle.getAttribute("aria-expanded")) === "false") await projectToggle.tap();
   const demo = card.getByRole("button", { name: "demo", exact: true });
   await expect(demo).toBeVisible();
   await capture?.("hosts");
@@ -112,14 +151,12 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
   await page.getByRole("button", { name: "Send", exact: true }).tap();
   await expect(ui.focusedScreen).toContainText(fileName);
   await capture?.("terminal");
-  if (capture) {
-    await keys.getByRole("button", { name: "Expand input" }).tap();
-    await expect(page.getByRole("heading", { name: "Compose", exact: true })).toBeVisible();
-    await expect(page.getByRole("textbox", { name: /^demo on dev-box/u })).toBeVisible();
-    await capture("composer");
-    await page.getByRole("button", { name: "Back to Terminal", exact: true }).tap();
-    await expect(ui.focusedPane).toHaveAttribute("data-pane-id", firstPane!);
-  }
+  await keys.getByRole("button", { name: "Expand input" }).tap();
+  await expect(page.getByRole("heading", { name: "Compose", exact: true })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: /^demo on dev-box/u })).toBeVisible();
+  await capture?.("composer");
+  await page.getByRole("button", { name: "Back to Terminal", exact: true }).tap();
+  await expect(ui.focusedPane).toHaveAttribute("data-pane-id", firstPane!);
   await newProjectShell(page);
   await expect(ui.focusedPane).not.toHaveAttribute("data-pane-id", firstPane!);
   await page.getByRole("button", { name: "Show 2 tabs" }).tap();
@@ -155,6 +192,7 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
   const more = page.getByRole("main", { name: "More" });
   await expect(more.getByRole("heading", { name: "demo on dev-box" })).toBeVisible();
   await capture?.("more");
+  await visitMoreDestinations(page, more, capture);
   await more.getByRole("button", { name: "Files", exact: true }).tap();
   const inspector = page.getByRole("region", { name: "Project Inspector" });
   const file = inspector.locator('[data-file-path="phone-notes.md"]');
