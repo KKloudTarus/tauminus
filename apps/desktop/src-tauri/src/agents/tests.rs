@@ -1356,7 +1356,8 @@ mod runtime {
         use tauminus_app::{SessionConfig, SessionManager};
         use tauminus_domain::agent_journal::{HELPER_PROTOCOL, HELPER_VERSION};
         use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
-        use tauminus_domain::{HostId, HostRef, HostTime, LaunchPane, SessionKey};
+        use tauminus_domain::agent_status::HostTime;
+        use tauminus_domain::{HostId, HostRef, LaunchPane, SessionKey};
 
         use super::Tmux;
         use crate::agents::{GuardedHostGate, HostGuards};
