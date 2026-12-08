@@ -18,6 +18,7 @@ import { snapshot } from "@/features/recording/snapshot.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
+import { sessionHost } from "@/features/workspace/session-place.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AgentStartView,
@@ -212,6 +213,28 @@ export type LiveSessionStep = "offered" | "marking" | "checking" | "unmarked";
 
 /** An inaccessible project folder prevents starting a restored pane in another directory. */
 export class RestoreFolderError extends Error {}
+
+// xterm emits this event synchronously before public onData for keyboard input
+// and paste. Without the event, keep every input locked until open resolves.
+function observeUserInput(terminal: Terminal, onInput: () => void): boolean {
+  const core: unknown = Reflect.get(terminal, "_core");
+  if (typeof core !== "object" || core === null || !("coreService" in core)) return false;
+  const service = core.coreService;
+  if (!hasUserInputEvent(service)) return false;
+  service.onUserInput(onInput);
+  return true;
+}
+
+function hasUserInputEvent(service: unknown): service is {
+  onUserInput: (listener: () => void) => void;
+} {
+  return (
+    typeof service === "object" &&
+    service !== null &&
+    "onUserInput" in service &&
+    typeof service.onUserInput === "function"
+  );
+}
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
 
@@ -961,8 +984,27 @@ export class TerminalController {
       this.#handleOsc52(data);
       return true;
     });
+    let userInput = false;
+    const tracksUserInput = observeUserInput(this.terminal, () => {
+      userInput = true;
+    });
     this.terminal.onData((raw) => {
-      if (this.inputLocked) return;
+      const fromUser = userInput;
+      userInput = false;
+      if (this.inputLocked) {
+        // An opening PTY can issue a device query before open resolves. Only
+        // the emulator's own replies belong to this pending session.
+        if (
+          this.#opening &&
+          tracksUserInput &&
+          !fromUser &&
+          !this.#screenLocked &&
+          !this.#controlPane &&
+          this.#outputEpochs[0]?.epoch === this.#openEpoch
+        )
+          this.#input.push({ kind: "text", data: raw });
+        return;
+      }
       // tmux answers its panes' queries itself: an answer from here would
       // reach the program twice.
       if (this.#controlPane && this.#isReply(raw)) return;
@@ -1086,7 +1128,7 @@ export class TerminalController {
   lockUntilFreshScreen(): void {
     if (this.#staleScreen) return;
     this.#staleScreen = true;
-    this.terminal.options.disableStdin = this.inputLocked;
+    this.terminal.options.disableStdin = this.#screenLocked;
     this.#notify();
   }
 
@@ -1326,7 +1368,7 @@ export class TerminalController {
     if (this.#status.kind === "cached") {
       this.#setStatus({ kind: "running" });
     } else {
-      this.terminal.options.disableStdin = this.inputLocked;
+      this.terminal.options.disableStdin = this.#screenLocked;
       this.#notify();
     }
   }
@@ -1526,8 +1568,15 @@ export class TerminalController {
       .catch((error: unknown) => this.#linkFailed(error));
   }
 
-  /** Whether this screen can accept input after losing its connection. */
+  /** Whether the pane can accept user input now. */
   get inputLocked(): boolean {
+    return (
+      this.#screenLocked ||
+      (this.#status.kind !== "running" && sessionHost(this.#spec) !== undefined)
+    );
+  }
+
+  get #screenLocked(): boolean {
     return this.#afterLoss || this.#staleScreen || this.#status.kind === "cached";
   }
 
@@ -3032,7 +3081,7 @@ export class TerminalController {
   /** The session to send input to, waiting for one that is still opening. */
   async #writable(): Promise<TerminalSession | undefined> {
     // Keys typed at a lost session were meant for it, not for the next.
-    if (this.inputLocked) return undefined;
+    if (this.#screenLocked) return undefined;
     const epoch = this.#openEpoch;
     const pending = this.#opening ? this.#opened : undefined;
     const session = this.#session ?? (await pending);
@@ -3599,7 +3648,7 @@ export class TerminalController {
       this.#clearGhost();
       this.#suggestCache = undefined;
     }
-    this.terminal.options.disableStdin = this.inputLocked;
+    this.terminal.options.disableStdin = this.#screenLocked;
     // A recording ends with the session it records.
     if (status.kind !== "running") {
       this.#recording = undefined;
