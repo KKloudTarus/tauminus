@@ -6,6 +6,9 @@ import "./inspector.css";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
+import { Root } from "@/app/Root.tsx";
+import { InspectorStore } from "./inspector-store.ts";
+import { tauriInspector } from "@/ipc/inspector.ts";
 import { Workbench } from "@/app/workbench.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
@@ -709,7 +712,7 @@ describe("GitDiffTab diff line notes", () => {
     expect(options).toEqual(["App Claude (Failed)"]);
   });
 
-  it("routes through CommandGuard as a multi-line paste on a guarded host: denying keeps notes, allowing delivers (AC #7)", async () => {
+  it("guards notes sent from the active diff to a background pane: denying retains the note and allowing delivers it once (AC #7)", async () => {
     const harness = createHarness();
     const savedView = await harness.hosts.saveHost({
       label: "staging-box",
@@ -739,27 +742,14 @@ describe("GitDiffTab diff line notes", () => {
     });
     const controller = harness.shell.workspace.terminal(agent.paneId)!;
 
-    const view = await render(
-      <div style={{ width: 680, height: 620 }}>
-        <div style={{ height: 120 }}>
-          <TerminalView controller={controller} className="h-full w-full" />
-        </div>
-        <GitDiffTab
-          git={harness.git}
-          project={remoteProject.id}
-          path="src/auth.ts"
-          location="staging-box / remote-app"
-          diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.diffNotes.targets(remoteProject.id)}
-          sendNotes={(paneId, payload, sentNoteIds) =>
-            harness.shell.diffNotes.send(remoteProject.id, paneId, payload, sentNoteIds)
-          }
-        />
-      </div>,
+    const inspector = new InspectorStore(
+      { ...tauriInspector, context: async () => "test" },
+      harness.git,
     );
-
+    const view = await render(<Root shell={harness.shell} inspector={inspector} />);
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+    harness.shell.workspace.openDiff(remoteProject, "src/auth.ts");
     expect(controller.guarded).toBe(true);
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Check guarded paste behavior.");
@@ -773,6 +763,8 @@ describe("GitDiffTab diff line notes", () => {
     await vi.waitFor(() => expect(controller.getGuardRequest()?.kind).toBe("paste"));
     const guardDialog = view.getByTestId("guard-dialog");
     await expect.element(guardDialog).toBeVisible();
+    expect(guardDialog.elements()).toHaveLength(1);
+    expect(harness.shell.workspace.activeTab?.diff?.path).toBe("src/auth.ts");
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
 
     // 1. Deny the guard prompt -> nothing written, notes kept!
