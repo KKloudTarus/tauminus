@@ -444,15 +444,22 @@ function AgentRow({
         }
       : { label: "Session info", icon: <Info />, reason: "Open the session first" };
   const cancel = cancelAgentAction(shell, row, "Cancel task", session, unavailable);
-  const openItem = { label: "Open", icon: <TerminalMark />, run: activate };
+  const openItem: MenuItem = {
+    label: "Open",
+    icon: <TerminalMark />,
+    ...(phone && opening !== null
+      ? { reason: isOpening ? "Opening this session" : "Wait for the current session to open" }
+      : { run: activate }),
+  };
 
   const content = (
     <button
       type="button"
       data-flyout-row
-      onClick={activate}
+      onClick={openItem.run}
+      aria-disabled={(phone && opening !== null) || undefined}
       aria-label={accessible}
-      aria-haspopup={phone ? "dialog" : menu.triggerProps["aria-haspopup"]}
+      aria-haspopup={phone ? undefined : menu.triggerProps["aria-haspopup"]}
       onContextMenu={
         phone
           ? undefined

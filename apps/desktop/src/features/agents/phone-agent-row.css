@@ -65,8 +65,8 @@
   background: var(--tm-phone-pressed);
 }
 .tm-sheet.tm-agent-action-sheet {
-  inset: auto 0 0;
-  width: 100%;
+  inset: auto env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  width: auto;
   max-height: 85dvh;
   border: 0;
   border-radius: 16px 16px 0 0;

@@ -976,6 +976,55 @@ describe("opening a plain agent's row", () => {
 });
 
 describe("the seen watcher", () => {
+  it("explains why a second phone row cannot open during another session's scan", async () => {
+    const links = new DrivenLinks();
+    const held = deferredInventory();
+    const { app, agents, host } = await setup({ links, inventory: held.client });
+    links.emit(connectedLink());
+    const first = await agents.start({ ...startRequest, hostId: host.id });
+    const second = await agents.start({ ...startRequest, hostId: host.id });
+    fakeRuntimeControls.setSessions(host.id, [
+      {
+        id: first.runtimeId,
+        name: "Build",
+        witness: 1_700_000_500,
+        windows: [{ index: 0, name: "shell", panes: 1 }],
+      },
+    ]);
+    try {
+      await page.viewport(390, 844);
+      await show(app);
+      await page
+        .getByRole("navigation", { name: "Workspace views" })
+        .getByRole("button", { name: /^Agents/ })
+        .click();
+      const list = page.getByRole("main", { name: "Agents" });
+      const firstButton = list.getByRole("button", { name: first.runtimeId + ".", exact: false });
+      await expect.element(firstButton).not.toHaveAttribute("aria-haspopup");
+      await firstButton.click();
+      await list.getByRole("button", { name: "Actions for " + second.runtimeId }).click();
+      const sheet = page.getByRole("dialog", { name: "Actions for " + second.runtimeId });
+      await expect.element(sheet.getByText("Wait for the current session to open")).toBeVisible();
+      await expect
+        .element(sheet.getByRole("button", { name: /^Open/ }))
+        .toHaveAttribute("aria-disabled", "true");
+      held.release();
+      await waitFor(() => expect(app.runtimeTabs.openTab(host.id, first)).toBeDefined());
+      expect(app.runtimeTabs.openTab(host.id, second)).toBeUndefined();
+      await expect
+        .element(
+          page
+            .getByRole("navigation", { name: "Workspace views" })
+            .getByRole("button", { name: "Terminal" }),
+        )
+        .toHaveAttribute("aria-current", "page");
+      expect(held.scans).toHaveLength(1);
+    } finally {
+      held.release();
+      await page.viewport(1200, 760);
+    }
+  });
+
   it("opens a phone row in Terminal and only marks the result seen on the phone", async () => {
     const { app, agents, host, key } = await hostRow();
     const seen = vi.spyOn(agents, "seen");

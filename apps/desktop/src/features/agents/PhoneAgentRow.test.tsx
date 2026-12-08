@@ -1,9 +1,9 @@
-﻿// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import "@/app/styles.css";
 import { expect, it, vi } from "vitest";
-import { cdp, page } from "vitest/browser";
+import { cdp, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { PhoneAgentRow } from "./PhoneAgentRow.tsx";
 
@@ -113,4 +113,25 @@ it("opens the same sheet by long press and the visible button, and keeps a tap s
   await sheet.getByRole("button", { name: "Open", exact: true }).click();
   expect(open).toHaveBeenCalledTimes(2);
   expect(sheet.elements()).toHaveLength(0);
+});
+
+it("keeps keyboard-opened sheet controls clear of landscape cutouts", async () => {
+  const device = cdp();
+  try {
+    await page.viewport(844, 390);
+    await device.send("Emulation.setSafeAreaInsetsOverride", { insets: { left: 47, right: 47 } });
+    await setup();
+    const actions = page.getByRole("button", { name: "Actions for Build" });
+    actions.element().focus();
+    await userEvent.keyboard("{Enter}");
+    const sheet = page.getByRole("dialog", { name: "Actions for Build" });
+    await expect.element(sheet).toBeVisible();
+    const close = sheet.getByRole("button", { name: "Close" }).element().getBoundingClientRect();
+    const item = sheet.getByText("Open", { exact: true }).element().getBoundingClientRect();
+    expect(close.right).toBeLessThanOrEqual(window.innerWidth - 47);
+    expect(item.left).toBeGreaterThanOrEqual(47);
+  } finally {
+    await device.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+    await page.viewport(1200, 760);
+  }
 });
