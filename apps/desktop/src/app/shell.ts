@@ -4025,7 +4025,9 @@ export class AppShell {
     const tree = this.tree;
     const existing = this.#loadedTrees.get(tree);
     if (existing) return existing;
-    const load = tree.load();
+    const load = tree.load().then((loaded) => {
+      if (!loaded) this.#loadedTrees.delete(tree);
+    });
     this.#loadedTrees.set(tree, load);
     return load;
   }

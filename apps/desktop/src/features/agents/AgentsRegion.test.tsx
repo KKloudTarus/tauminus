@@ -146,6 +146,14 @@ describe("AgentsRegion", () => {
       await expect.element(header.getByText("1 need attention")).toBeVisible();
       await expect.element(list.getByRole("heading", { name: "In progress (1)" })).toBeVisible();
       await expect.element(header.getByText("1 running")).toBeVisible();
+      const attention = getComputedStyle(
+        header.getByText("1 need attention").element(),
+      ).backgroundColor;
+      const running = getComputedStyle(header.getByText("1 running").element()).backgroundColor;
+      const neutral = getComputedStyle(header.getByText("all hosts").element()).backgroundColor;
+      expect(attention).not.toBe(running);
+      expect(attention).not.toBe(neutral);
+      expect(running).not.toBe(neutral);
       agents.report(waiting, { activity: "working", inputKind: null });
       await expect.element(list.getByRole("heading", { name: "In progress (2)" })).toBeVisible();
       await expect.element(header.getByText("2 running")).toBeVisible();

@@ -460,6 +460,20 @@ describe("Needs input", () => {
     await expect.element(dialog).toBeVisible();
     await userEvent.keyboard("{Escape}");
     expect(document.activeElement).toBe(trigger.element());
+
+    await page.viewport(390, 844);
+    try {
+      const nav = page.getByRole("navigation", { name: "Workspace views" });
+      const badge = nav.getByRole("button", { name: "Agents, 3 need input" });
+      await expect.element(badge).toBeVisible();
+      expect(badge.element().querySelector(".tm-phone-count")?.textContent).toBe("3");
+      for (const key of [a, b, c]) agents.report(key, { activity: "working" });
+      const agentsTab = nav.getByRole("button", { name: "Agents", exact: true });
+      await expect.element(agentsTab).toBeVisible();
+      expect(agentsTab.element().querySelector(".tm-phone-count")).toBeNull();
+    } finally {
+      await page.viewport(1280, 720);
+    }
   });
 
   it("shows a failed transfer and a lost host with nothing waiting for input", async () => {

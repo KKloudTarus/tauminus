@@ -18,6 +18,7 @@ interface PhoneFrameProps {
   /** A cover such as Start can change while its parent tab stays selected. */
   screen?: string;
   header: ReactNode;
+  status?: ReactNode;
   children: ReactNode;
   /** Unknown while the agent list is opening or unavailable. */
   needsInput: number | undefined;
@@ -70,6 +71,7 @@ export function PhoneFrame({
   active,
   screen = active,
   header,
+  status,
   children,
   needsInput,
   onNavigate,
@@ -79,6 +81,9 @@ export function PhoneFrame({
       <PhoneContent key={screen} screen={screen} header={header}>
         {children}
       </PhoneContent>
+      <footer className="tm-phone-status" aria-label="Status bar">
+        {status}
+      </footer>
       <nav aria-label="Workspace views" className="tm-phone-nav">
         {destinations.map(({ name, icon: Icon }) => {
           const count = name === "Agents" ? needsInput : undefined;

@@ -143,6 +143,7 @@ function PhoneWorkspace({
       <PhoneFrame
         active={active}
         screen={screen}
+        status={frame.statusExtra}
         needsInput={needsInput}
         onNavigate={go}
         header={
