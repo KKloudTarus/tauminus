@@ -98,6 +98,7 @@ export interface FakeFilesOptions {
 interface Job {
   originalName: string;
   view: TransferView;
+  publication?: number;
   directory?: { mode: number; modified: number; children?: number[]; publishAs?: string };
   source: Node;
   to: Tree;
@@ -160,6 +161,18 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
   }
 
   const kind = (job: Job) => job.view.status.kind;
+  const pruneHistory = () => {
+    const finished = [...jobs.values()].filter((job) => {
+      if (!delivered.has(job.view.id)) return false;
+      const owner = job.publication === undefined ? undefined : jobs.get(job.publication);
+      return !owner || kind(owner) === "cancelled";
+    });
+    for (const job of finished.slice(0, Math.max(0, finished.length - historyKeep))) {
+      jobs.delete(job.view.id);
+      delivered.delete(job.view.id);
+    }
+  };
+
   const set = (job: Job, patch: Partial<TransferView>) => {
     job.view = { ...job.view, ...patch, revision: job.view.revision + 1 };
   };
@@ -210,6 +223,13 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         modified: job.directory.modified,
       });
       set(job, { status: { kind: "completed" } });
+      for (const child of jobs.values()) {
+        if (child.publication === job.view.id) {
+          delete child.publication;
+          delivered.delete(child.view.id);
+          set(child, { publicationPending: false });
+        }
+      }
       return;
     }
     const total = job.source.size;
@@ -302,13 +322,21 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     );
     if (taken) throw new Error(`${target} is already being transferred`);
     const transfer = next++;
+    const logical = directory?.publishAs ?? target;
+    const parent = [...jobs.values()]
+      .filter(
+        (job) => job.to === to && job.directory?.publishAs && logical.startsWith(job.target + "/"),
+      )
+      .toSorted((a, b) => b.target.length - a.target.length)[0];
+    const publication = parent && (parent.publication ?? parent.view.id);
     const view: TransferView = {
       id: transfer,
       session: id,
       direction,
-      name,
+      name: nameOf(logical),
       source: path,
-      destination: target,
+      destination: parent ? parent.view.destination + logical.slice(parent.target.length) : logical,
+      publicationPending: publication !== undefined,
       hosts: [...new Set(host === undefined ? sourceHosts : [host, ...sourceHosts])],
       done: 0,
       total: source.size,
@@ -335,6 +363,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       since: 0,
       doneAtStart: 0,
       ...(directory === undefined ? {} : { directory }),
+      ...(publication === undefined ? {} : { publication }),
     });
     run();
     return transfer;
@@ -379,6 +408,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         set(job, { cleaning: false, leftover: options.leftoverOnCancel ?? null });
       }, tickMs * 3);
     }
+    pruneHistory();
     schedule();
     return true;
   };
@@ -391,46 +421,25 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     switch (c.kind) {
       case "transferMkdir": {
         const path = join(c.parent, c.name);
-        if (c.mode === 0o700 && c.modified === null) {
-          if (nodes.has(path)) throw new Error(path + " already exists");
-          const workPath = join(c.parent, ".tauminus-copy-" + crypto.randomUUID());
-          nodes.set(workPath, { ...DIR, mode: 0o700 });
-          const id = start(
-            session,
-            "copy",
-            nodes,
-            workPath,
-            nodes,
-            c.parent,
-            true,
-            {
-              mode: 0o700,
-              modified: 0,
-              publishAs: path,
-            },
-            c.source_sessions,
-          );
-          return { id, workPath };
-        }
-        change({ kind: "mkdir", path }, nodes);
-        nodes.set(path, { ...DIR, mode: 0o700 });
-        const mode = c.mode === null ? 0o700 : c.mode & 0o777;
-        if (mode !== 0o700 || c.modified != null)
-          return start(
-            session,
-            "copy",
-            nodes,
-            path,
-            nodes,
-            c.parent,
-            true,
-            {
-              mode,
-              modified: c.modified ?? 0,
-            },
-            c.source_sessions,
-          );
-        return;
+        if (nodes.has(path)) throw new Error(path + " already exists");
+        const workPath = join(c.parent, ".tauminus-copy-" + crypto.randomUUID());
+        nodes.set(workPath, { ...DIR, mode: 0o700 });
+        const id = start(
+          session,
+          "copy",
+          nodes,
+          workPath,
+          nodes,
+          c.parent,
+          true,
+          {
+            mode: (c.mode ?? 0o700) & 0o777,
+            modified: c.modified ?? 0,
+            publishAs: path,
+          },
+          c.source_sessions,
+        );
+        return { id, workPath };
       }
       case "sealDirectory": {
         const job = jobs.get(c.id);
@@ -511,7 +520,9 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       const nodes = session === null ? local : remote;
       const requested = new Set(names);
       return settled(() =>
-        listing(nodes, folder).entries.filter(({ name }) => requested.has(name)),
+        listing(nodes, folder)
+          .entries.filter(({ name }) => requested.has(name))
+          .map((entry) => ({ ...entry, digest: entry.kind === "file" ? "00".repeat(32) : null })),
       );
     },
     localChange: (c) => settled(() => change(c, local)),
@@ -588,12 +599,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
           delivered.add(id);
         }
       }
-      // What was acknowledged may go, beyond what the setting keeps.
-      const gone = [...jobs.values()].filter((j) => delivered.has(j.view.id));
-      for (const job of gone.slice(0, Math.max(0, gone.length - historyKeep))) {
-        jobs.delete(job.view.id);
-        delivered.delete(job.view.id);
-      }
+      pruneHistory();
       return Promise.resolve();
     },
     cancel: (transfer) => Promise.resolve(cancel(transfer)),

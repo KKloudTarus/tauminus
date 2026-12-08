@@ -700,6 +700,18 @@ impl crate::ports::SftpPort for FakeSftp {
             if stop.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
                 return Err(crate::ports::SftpError::Cancelled);
             }
+            let mut files = self.store.files.lock().unwrap();
+            let prefix = format!("{}/", dir.work_path);
+            let children: Vec<_> = files
+                .range(prefix.clone()..)
+                .take_while(|(path, _)| path.starts_with(&prefix))
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in children {
+                let destination = format!("{}/{}", dir.destination, &path[prefix.len()..]);
+                let child = files.remove(&path).unwrap();
+                files.insert(destination, child);
+            }
             self.published_directories
                 .lock()
                 .unwrap()

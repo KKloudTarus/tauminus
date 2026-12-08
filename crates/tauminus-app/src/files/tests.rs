@@ -656,6 +656,117 @@ async fn retirement_while_staging_never_discards_on_the_original_or_replacement_
 }
 
 #[tokio::test]
+async fn completed_children_wait_for_the_outer_directory_to_publish_before_reveal() {
+    let (_connector, files) = files();
+    files.set_limits(TransferLimits {
+        history_keep: 0,
+        ..limits(2)
+    });
+    let session = open(&files).await;
+    let (outer, root) = files
+        .stage_remote_directory(session, &[], "photos", "/home/ops/photos", 0o755, None)
+        .await
+        .unwrap();
+    let (inner, work) = files
+        .stage_remote_directory(session, &[], "pets", &format!("{root}/pets"), 0o755, None)
+        .await
+        .unwrap();
+    let child = files
+        .upload(
+            session,
+            Path::new("/home/me/cat.jpg"),
+            &work,
+            false,
+            PathBuf::new(),
+        )
+        .unwrap();
+    let complete = until(&files, child, |row| row.status == TransferStatus::Completed).await;
+    assert_eq!(complete.destination, "/home/ops/photos/pets/cat.jpg");
+    assert!(complete.publication_pending);
+    files.acknowledge(&[(child, complete.revision)]);
+    assert_eq!(get(&files, child), complete);
+    files.seal_directory(inner, vec![child]).unwrap();
+    until(&files, inner, |row| row.status == TransferStatus::Completed).await;
+    assert!(get(&files, child).publication_pending);
+    files.seal_directory(outer, vec![inner, child]).unwrap();
+    until(&files, outer, |row| row.status == TransferStatus::Completed).await;
+    let published = get(&files, child);
+    assert!(!published.publication_pending);
+    assert!(published.revision > complete.revision);
+    assert_eq!(published.destination, complete.destination);
+    files.acknowledge(&[(child, complete.revision)]);
+    assert_eq!(get(&files, child), published);
+    files.acknowledge(&[(child, published.revision)]);
+    assert!(files.transfers().iter().all(|row| row.id != child));
+}
+
+#[tokio::test]
+async fn cancelled_publication_releases_completed_children_but_retryable_failure_keeps_them() {
+    for action in ["cancel", "cancel group", "retry"] {
+        let (connector, files) = files();
+        files.set_limits(TransferLimits {
+            history_keep: 0,
+            ..limits(2)
+        });
+        let session = open(&files).await;
+        let (parent, work) = files
+            .stage_remote_directory(session, &[], "photos", "/photos", 0o755, None)
+            .await
+            .unwrap();
+        let child = files
+            .upload(
+                session,
+                Path::new("/home/me/cat.jpg"),
+                &work,
+                false,
+                PathBuf::new(),
+            )
+            .unwrap();
+        let staged = until(&files, child, |row| row.status == TransferStatus::Completed).await;
+        if action != "cancel" {
+            files.acknowledge(&[(child, staged.revision)]);
+        }
+        assert!(get(&files, child).publication_pending);
+        if action == "retry" {
+            connector.made.lock().unwrap()[0].drop_link();
+            connector.refuse.store(true, Ordering::SeqCst);
+            files.seal_directory(parent, vec![child]).unwrap();
+            until(&files, parent, |row| row.status == TransferStatus::Failed).await;
+            files.acknowledge(&[(child, staged.revision)]);
+            assert!(get(&files, child).publication_pending);
+            connector.refuse.store(false, Ordering::SeqCst);
+            files.retry(parent).unwrap();
+            until(&files, parent, |row| {
+                row.status == TransferStatus::Completed
+            })
+            .await;
+            assert!(!get(&files, child).publication_pending);
+        } else {
+            if action == "cancel group" {
+                assert_eq!(files.cancel_many(&[child, parent]), 1);
+            } else {
+                assert!(files.cancel(parent));
+            }
+            until(&files, parent, |row| {
+                row.status == TransferStatus::Cancelled && !row.cleaning
+            })
+            .await;
+            if action == "cancel group" {
+                assert!(files.transfers().iter().all(|row| row.id != child));
+                continue;
+            }
+            assert!(get(&files, child).publication_pending);
+        }
+        let last = get(&files, child);
+        files.acknowledge(&[(child, last.revision)]);
+        assert!(
+            files.transfers().iter().all(|row| row.id != child),
+            "{action} left completed child in zero-retention history"
+        );
+    }
+}
+
+#[tokio::test]
 async fn ordinary_queue_rejection_discards_its_staged_directory() {
     let (connector, files) = files();
     let session = open(&files).await;
@@ -1556,35 +1667,34 @@ mod host_to_host {
     }
 
     #[tokio::test]
-    async fn a_late_name_conflict_preserves_the_destination_and_does_not_block_other_files() {
+    async fn a_child_name_conflict_waits_while_its_sibling_completes_then_the_folder_publishes() {
         let (connector, files, from, to) = two_hosts(300_000).await;
         let dst = side(&connector, 1);
         *dst.sftp.store.write_delay.lock().unwrap() = Duration::from_millis(100);
+        let (folder, stage) = files
+            .stage_remote_directory(to, &[], "folder", "/out/folder", 0o755, None)
+            .await
+            .unwrap();
+        let original = format!("{stage}/a.bin");
+        let sibling_path = format!("{stage}/sibling.bin");
         let copy = files
             .copy_as(
                 (from, "/srv/a.bin"),
-                (to, "/out"),
+                (to, &stage),
                 false,
                 "/tmp/s".into(),
                 Some(("a.bin", None)),
             )
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !dst
-                .sftp
-                .store
-                .parts
-                .lock()
-                .unwrap()
-                .contains_key("/out/a.bin")
-            {
+            while !dst.sftp.store.parts.lock().unwrap().contains_key(&original) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
         .unwrap();
         dst.sftp.store.files.lock().unwrap().insert(
-            "/out/a.bin".into(),
+            original.clone(),
             FakeFile {
                 data: b"existing".to_vec(),
                 ..FakeFile::default()
@@ -1593,16 +1703,23 @@ mod host_to_host {
         let sibling = files
             .copy_as(
                 (from, "/srv/a.bin"),
-                (to, "/out"),
+                (to, &stage),
                 false,
                 "/tmp/s".into(),
                 Some(("sibling.bin", None)),
             )
             .unwrap();
+        files.seal_directory(folder, vec![copy, sibling]).unwrap();
         let conflict = until(&files, copy, |t| t.status == TransferStatus::Conflict).await;
         until(&files, sibling, |t| t.status == TransferStatus::Completed).await;
-        assert_eq!(files.clear_history(), 1);
+        assert_eq!(get(&files, folder).status, TransferStatus::Queued);
+        assert!(get(&files, sibling).publication_pending);
         assert_eq!(get(&files, copy).status, TransferStatus::Conflict);
+        {
+            let storage = dst.sftp.store.files.lock().unwrap();
+            assert!(!storage.contains_key("/out/folder/sibling.bin"));
+            assert_eq!(storage[&sibling_path].data.len(), 300_000);
+        }
         assert!(
             files
                 .resolve_conflict(
@@ -1619,9 +1736,16 @@ mod host_to_host {
             .await
             .unwrap();
         assert_eq!(get(&files, copy).status, TransferStatus::Skipped);
+        until(&files, folder, |row| {
+            row.status == TransferStatus::Completed
+        })
+        .await;
+        assert!(!get(&files, sibling).publication_pending);
         let storage = dst.sftp.store.files.lock().unwrap();
-        assert_eq!(storage["/out/a.bin"].data, b"existing");
-        assert_eq!(storage["/out/sibling.bin"].data.len(), 300_000);
+        assert_eq!(storage["/out/folder/a.bin"].data, b"existing");
+        assert_eq!(storage["/out/folder/sibling.bin"].data.len(), 300_000);
+        assert!(!storage.contains_key(&original));
+        assert!(!storage.contains_key(&sibling_path));
     }
 
     #[tokio::test]

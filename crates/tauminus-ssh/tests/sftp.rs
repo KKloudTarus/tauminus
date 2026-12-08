@@ -555,25 +555,39 @@ async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
     job.destination_login = Some("test-login".into());
     std::fs::write(&job.local, b"incoming content").unwrap();
     std::fs::write(&job.remote, b"original").unwrap();
-    let version =
-        || tauminus_app::FileVersion::local(&std::fs::symlink_metadata(&job.remote).unwrap());
-    let approval = version();
+    let approval = tauminus_app::FileVersion::remote(setup.sftp.as_ref(), &job.remote)
+        .await
+        .unwrap()
+        .expect("the original destination can be fingerprinted over SFTP");
     let (report, mut updates) = progress();
     let (result, ()) = tokio::join!(
         setup
             .sftp
-            .upload_interactive(&job, report, never(), approval),
+            .upload_interactive(&job, report, never(), Some(approval)),
         async {
             updates.changed().await.unwrap();
             assert!(updates.borrow().total > 0);
-            std::fs::write(&job.remote, b"changed original").unwrap();
+            let time = std::fs::metadata(&job.remote).unwrap().modified().unwrap();
+            std::fs::write(&job.remote, b"modified").unwrap();
+            std::fs::File::open(&job.remote)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
         },
     );
     assert!(matches!(result, Err(SftpError::Exists(_))));
-    assert_eq!(std::fs::read(&job.remote).unwrap(), b"changed original");
+    assert_eq!(std::fs::read(&job.remote).unwrap(), b"modified");
+    let changed = tauminus_app::FileVersion::remote(setup.sftp.as_ref(), &job.remote)
+        .await
+        .unwrap()
+        .expect("the newer destination was restored");
+    assert_eq!(changed.size, approval.size);
+    assert_eq!(changed.modified, approval.modified);
+    assert_eq!(changed.mode, approval.mode);
+    assert_ne!(changed.digest, approval.digest);
     setup
         .sftp
-        .upload_interactive(&job, progress().0, never(), version())
+        .upload_interactive(&job, progress().0, never(), Some(changed))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");

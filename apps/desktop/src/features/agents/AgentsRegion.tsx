@@ -13,25 +13,14 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 
 import {
   AgentMark,
-  AsksInput,
-  Cancelled,
   Check,
-  CheckCircle,
   ChevronDown,
   ChevronRight,
   Dot,
-  Failed,
   Info,
-  Interrupted,
   Minus,
   More,
-  NoResult,
-  Power,
-  Starting,
   TerminalMark,
-  Unknown,
-  Unconfirmed,
-  Working,
 } from "@/design/icons.tsx";
 import { IconButton } from "@/design/Button.tsx";
 import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
@@ -52,12 +41,14 @@ import { HOME_PROJECT, type Placement } from "@/features/workspace/workspace.ts"
 
 import {
   cliName,
+  inputCountLabel,
   inputKindText,
   type ListedAgent,
-  type StatusWord,
   statusLabel,
   statusWord,
 } from "./agents-list.ts";
+import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
+import { cancelAgentAction, cancelReason } from "./cancel-action.tsx";
 import { AGENTS_DEFAULT, type AgentsStore } from "./agents-store.ts";
 
 export { AGENTS_DEFAULT };
@@ -163,51 +154,6 @@ export function labelsOf(
   };
 }
 
-/** The status icon: its own shape per status, with an accessible name and tooltip (9.2-R5). */
-const STATUS_ICON: Record<StatusWord, (props: { className?: string }) => React.JSX.Element> = {
-  "Needs input": AsksInput,
-  Failed: Failed,
-  Interrupted: Interrupted,
-  Starting: Starting,
-  Working: Working,
-  "Cancelling…": Working,
-  Completed: CheckCircle,
-  Cancelled: Cancelled,
-  "No result": NoResult,
-  Unconfirmed: Unconfirmed,
-  Unknown: Unknown,
-};
-
-function StatusIcon({ row }: { row: ListedAgent }) {
-  const word = statusWord(row);
-  const status = statusLabel(row);
-  const label = `${status}${row.stale ? " (last known)" : ""}`;
-  const Icon = STATUS_ICON[word];
-  const colour =
-    word === "Needs input"
-      ? "text-status-attention"
-      : word === "Failed"
-        ? "text-danger"
-        : "text-muted";
-  return (
-    <span
-      // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- the span names an inline SVG
-      role="img"
-      aria-label={label}
-      data-tip={label}
-      className="inline-flex shrink-0 items-center gap-1"
-    >
-      <Icon className={`size-3 ${colour}`} aria-hidden />
-      <span
-        aria-hidden="true"
-        className={row.cancelling ? "text-muted" : "hidden text-muted any-pointer-coarse:inline"}
-      >
-        {row.result !== null && row.activity !== "idle" ? status : word}
-      </span>
-    </span>
-  );
-}
-
 /**
  * Buttons at a row's end. They show at rest on every pointer (D18): a row a
  * person scans shows its menu button before any hover or focus.
@@ -256,7 +202,7 @@ function linkWord(link: LinkView | undefined): string {
  * never changes and the row is not highlighted; on success the sheet
  * dismisses.
  */
-export function useOpenRow(shell: AppShell, dismiss: () => void) {
+export function useOpenRow(shell: AppShell, dismiss: () => void, dismissForApproval = dismiss) {
   const [opening, setOpening] = useState<string | null>(null);
   const busy = useRef(false);
   const mounted = useRef(true);
@@ -271,6 +217,14 @@ export function useOpenRow(shell: AppShell, dismiss: () => void) {
   const open = async (target: OpenRow) => {
     if (busy.current) return;
     const { row } = target;
+    const call = shell.heldCalls
+      .getSnapshot()
+      .find((item) => item.hostId === row.key.hostId && item.agent === row.agent);
+    if (call) {
+      dismissForApproval();
+      shell.heldCalls.open(call);
+      return;
+    }
     const hostId = row.key.hostId;
     const key = { instance: row.key.instance, runtimeId: row.key.runtimeId };
     // a. A live tab for the key, even when the row is stale: the agent's own
@@ -467,21 +421,7 @@ function AgentRow({
   const accessible = nameParts.join(". ");
 
   const finished = row.result === "completed" || row.result === "failed";
-  const link = useSyncExternalStore(shell.subscribe, () =>
-    hostId === null ? undefined : shell.getState().hostLinks.get(hostId),
-  );
-  const cancelReason = row.cancelling
-    ? "Waiting for confirmation from the agent"
-    : row.activity === "starting" || row.activity === "working" || row.activity === "needsInput"
-      ? row.cli === "custom" || row.cli === null
-        ? "This agent has no known cancel key"
-        : row.stale || (hostId !== null && !linkIsUp(link))
-          ? `${host} is not connected`
-          : row.key.runtimeId === "pty"
-            ? "Cancel task requires a verified tmux agent pane"
-            : undefined
-      : "Nothing to cancel";
-
+  const unavailable = useSyncExternalStore(subscribeTabs, () => cancelReason(shell, row));
   const entries: MenuEntry[] = [
     { label: "Open", icon: <TerminalMark />, run: activate },
     finished
@@ -502,18 +442,7 @@ function AgentRow({
         }
       : { label: "Session info", icon: <Info />, reason: "Open the session first" },
     "sep",
-    cancelReason === undefined
-      ? {
-          label: "Cancel task",
-          icon: <Power />,
-          danger: true,
-          run: () => {
-            void store.cancel(row.key, (reason) => {
-              shell.toast(`Cancel task for ${session}: ${reason}`);
-            });
-          },
-        }
-      : { label: "Cancel task", icon: <Power />, danger: true, reason: cancelReason },
+    cancelAgentAction(shell, row, "Cancel task", session, unavailable),
   ];
 
   return (
@@ -570,7 +499,7 @@ function AgentRow({
         {row.stale && (
           <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>
         )}
-        <StatusIcon row={row} />
+        <AgentStatusIcon status={row} />
       </button>
       <RowActions>
         <IconButton
@@ -679,12 +608,13 @@ export function AgentsList({ store, shell, open, opening, menuId }: AgentsListPr
  */
 export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: AppShell }) {
   const chrome = useSyncExternalStore(store.subscribeChrome, store.getChrome);
+  const waiting = useSyncExternalStore(store.subscribe, () => store.getSnapshot().needsInput);
   // The sheet's dismiss, so a successful open puts an open sheet away.
   const { dismiss } = useFrame();
   const { open, opening, dialog } = useOpenRow(shell, dismiss);
 
   const heading = (
-    <h2 className="flex-1 text-[13px] font-semibold tracking-[-0.005em]">
+    <h2 className="flex flex-1 items-center justify-between gap-2 text-[13px] font-semibold tracking-[-0.005em]">
       <button
         type="button"
         aria-expanded={!chrome.collapsed}
@@ -698,6 +628,9 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: AppS
         )}
         Agents
       </button>
+      {waiting > 0 && (
+        <span className="text-xs font-normal text-muted">{inputCountLabel(waiting)}</span>
+      )}
     </h2>
   );
 

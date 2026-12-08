@@ -28,6 +28,9 @@ tempfile = "3"
 tracing.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [features]
 # The in-memory state store and the contract suite, for adapter tests.
 testing = []

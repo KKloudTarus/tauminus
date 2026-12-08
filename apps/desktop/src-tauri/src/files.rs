@@ -71,6 +71,8 @@ pub(crate) struct EntryView {
     pub(crate) size: f64,
     /// Seconds since the epoch.
     pub(crate) modified: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) digest: Option<String>,
     pub(crate) mode: Option<u32>,
 }
 
@@ -85,6 +87,7 @@ fn as_number(value: u64) -> f64 {
 impl From<RemoteEntry> for EntryView {
     fn from(entry: RemoteEntry) -> Self {
         Self {
+            digest: None,
             name: entry.name,
             kind: entry.kind.into(),
             size: as_number(entry.size),
@@ -159,6 +162,7 @@ pub(crate) struct TransferView {
     /// Where the bytes come from, and where they go.
     pub(crate) source: String,
     pub(crate) destination: String,
+    pub(crate) publication_pending: bool,
     /// The ids of the saved hosts it reaches: its own and, for a host-to-host
     /// copy, the source's.
     pub(crate) hosts: Vec<String>,
@@ -196,6 +200,7 @@ impl From<TransferState> for TransferView {
             name: state.name,
             source: state.source,
             destination: state.destination,
+            publication_pending: state.publication_pending,
             hosts: state
                 .hosts
                 .iter()
@@ -495,6 +500,7 @@ pub(crate) async fn transfer_existing_entries(
                 .await
                 .map_err(sftp_failed)?
                 .map(|metadata| EntryView {
+                    digest: None,
                     name,
                     kind: if metadata.kind == EntryKind::File && metadata.len.is_none() {
                         EntryKindSpec::Unknown
@@ -512,7 +518,38 @@ pub(crate) async fn transfer_existing_entries(
                 Err(error) => return Err(sftp_failed(error.into())),
             }
         };
-        existing.extend(entry);
+        if let Some(mut entry) = entry {
+            if matches!(entry.kind, EntryKindSpec::File) {
+                let version = if let Some(sftp) = &sftp {
+                    FileVersion::remote(
+                        sftp.as_ref(),
+                        &tauminus_domain::remote_join(folder, &entry.name),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    let path = Path::new(folder).join(&entry.name);
+                    tokio::task::spawn_blocking(move || FileVersion::read_local(&path))
+                        .await
+                        .map_err(invalid)?
+                        .ok()
+                        .flatten()
+                };
+                if let Some(version) = version {
+                    entry.size = as_number(version.size);
+                    entry.modified = version.modified.map(as_number);
+                    entry.mode = version.mode;
+                    let mut digest = String::with_capacity(64);
+                    for byte in version.digest {
+                        use std::fmt::Write as _;
+                        let _ = write!(digest, "{byte:02x}");
+                    }
+                    entry.digest = Some(digest);
+                }
+            }
+            existing.push(entry);
+        }
     }
     Ok(existing)
 }
@@ -554,6 +591,7 @@ fn local_entry_view(name: String, metadata: &std::fs::Metadata) -> EntryView {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| as_number(d.as_secs()));
     EntryView {
+        digest: None,
         name,
         kind,
         size: as_number(metadata.len()),
@@ -707,6 +745,7 @@ pub(crate) struct SftpCopySpec {
 
 #[derive(Debug, Deserialize, Type)]
 struct FileVersionSpec {
+    digest: String,
     size: String,
     modified: Option<String>,
     mode: Option<u32>,
@@ -715,7 +754,17 @@ struct FileVersionSpec {
 impl FileVersionSpec {
     fn parse(self) -> Result<FileVersion, CommandError> {
         let number = |value: String| value.parse::<u64>().map_err(invalid);
+        let digest = self.digest.as_bytes();
+        if digest.len() != 64 || !digest.iter().all(u8::is_ascii_hexdigit) {
+            return Err(invalid("Invalid destination content digest"));
+        }
+        let mut bytes = [0; 32];
+        for (byte, pair) in bytes.iter_mut().zip(digest.chunks_exact(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).map_err(invalid)?, 16)
+                .map_err(invalid)?;
+        }
         Ok(FileVersion {
+            digest: bytes,
             size: number(self.size)?,
             modified: self.modified.map(number).transpose()?,
             mode: self.mode,

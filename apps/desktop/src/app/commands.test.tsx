@@ -182,25 +182,23 @@ describe("the shell's commands", () => {
     expect(hostTools).toEqual(
       expect.arrayContaining([
         "vault.open",
-        "sync.open",
         "history.open",
         "forwards.open",
         "files.open",
         "snippets.open",
         "serial.open",
         "recordings.open",
-        "triggers.open",
-        "captures.open",
       ]),
     );
+    expect(app.commands.list().find((c) => c.id === "sync.open")?.group).toBe("Settings");
   });
 
-  it("opens a legacy dialog through the bridge", () => {
+  it("opens captured lines in the inspector through the command", () => {
     const app = bare();
     expect(app.commands.run("captures.open")).toEqual({ status: "ran" });
-    expect(app.legacy.isOpen("captures")).toBe(true);
-    expect(app.legacy.anyOpen()).toBe(true);
-    app.legacy.close("captures");
+    expect(app.getState().capturesOpen).toBe(true);
+    app.closeCaptures();
+    expect(app.getState().capturesOpen).toBe(false);
     expect(app.legacy.anyOpen()).toBe(false);
   });
 
@@ -210,7 +208,7 @@ describe("the shell's commands", () => {
       status: "unavailable",
       reason: "Sync is not available in this window",
     });
-    expect(app.legacy.isOpen("sync")).toBe(false);
+    expect(app.settings.controller.request).toBeUndefined();
     expect(app.commands.run("serial.open").status).toBe("unavailable");
     expect(app.legacy.isOpen("serial")).toBe(false);
   });

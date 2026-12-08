@@ -11,7 +11,7 @@ export interface Location {
   path: string;
 }
 export type Picked = Pick<EntryView, "name" | "kind"> &
-  Partial<Pick<EntryView, "mode" | "modified" | "size">>;
+  Partial<Pick<EntryView, "mode" | "modified" | "size" | "digest">>;
 export async function listAt(client: FilesClient, loc: Location): Promise<Listing> {
   return loc.host ? client.list(handle(loc), loc.path) : client.localList(loc.path);
 }
@@ -171,12 +171,7 @@ export async function copyWithConflicts(
   const canProbe = (name: string) => session === null || !name.includes("\\");
   const candidates = new Set<string>();
   for (const { depth, entry } of plan) {
-    if (
-      depth === 0 &&
-      canProbe(entry.name) &&
-      !occupied.has(entry.name) &&
-      listedFolded.has(entry.name.toLowerCase())
-    )
+    if (depth === 0 && canProbe(entry.name) && listedFolded.has(entry.name.toLowerCase()))
       candidates.add(entry.name);
   }
   const aliases = new Map<string, Picked>();
@@ -184,7 +179,10 @@ export async function copyWithConflicts(
   for (let start = 0; start < names.length; start += 64) {
     // oxlint-disable-next-line no-await-in-loop -- bound destination lookups.
     const found = await client.existingEntries(session, path, names.slice(start, start + 64));
-    for (const entry of found) aliases.set(entry.name, entry);
+    for (const entry of found) {
+      if (occupied.has(entry.name)) occupied.set(entry.name, entry);
+      else aliases.set(entry.name, entry);
+    }
   }
   const reserved = new Set(occupied.keys());
   const planned = new Set<string>();
@@ -205,6 +203,7 @@ export async function copyWithConflicts(
         canReplace:
           existing.kind === "file" &&
           existing.size != null &&
+          !!existing.digest &&
           entry.kind === "file" &&
           !planned.has(name) &&
           !(reserveFolded && aliasKeys.has(folded) && plannedFolded.has(folded)),
@@ -225,11 +224,12 @@ export async function copyWithConflicts(
     if (choice === "skip") {
       copies.set(conflict.index, null);
     } else if (choice === "replace" && conflict.canReplace) {
-      const { name, size, modified, mode } = conflict.existing;
-      if (size == null) throw new Error("The existing file size is unavailable.");
+      const { name, size, modified, mode, digest } = conflict.existing;
+      if (size == null || !digest) throw new Error("The destination version is unavailable.");
       copies.set(conflict.index, {
         name,
         replace: {
+          digest,
           size: String(size),
           modified: modified == null ? null : String(modified),
           mode: mode ?? null,

@@ -53,9 +53,7 @@ pub(super) async fn download(
     }
     let baseline = if let Some(approval) = approval {
         match tokio::fs::symlink_metadata(&job.local).await {
-            Ok(metadata) if tauminus_app::FileVersion::local(&metadata) == Some(approval) => {
-                Some(metadata)
-            }
+            Ok(metadata) if approval.matches_local_metadata(&metadata) => Some(metadata),
             Ok(_) => return Err(SftpError::Exists(job.local.display().to_string())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(SftpError::Exists(job.local.display().to_string()));
@@ -162,8 +160,10 @@ pub(super) async fn download(
             if cancel.has_changed().unwrap_or(true) {
                 return Err(SftpError::Cancelled);
             }
+            let mut stage = tempfile::TempPath::try_from_path(stage)?;
+            stage.disable_cleanup(true);
             tauminus_app::publish_local_replacement(
-                (&stage, &staged),
+                (&mut stage, &staged),
                 &destination,
                 approval,
                 &baseline,
@@ -171,7 +171,6 @@ pub(super) async fn download(
         })
         .await
         .map_err(std::io::Error::other)??;
-        let _ = tokio::fs::remove_file(&part).await;
         false
     } else {
         commit(&part, &job.local, job.overwrite, interactive).await?
@@ -476,6 +475,21 @@ async fn commit(
     overwrite: bool,
     interactive: bool,
 ) -> Result<bool, SftpError> {
+    if interactive && !overwrite {
+        let from = part.to_owned();
+        let to = local.to_owned();
+        return tokio::task::spawn_blocking(move || tauminus_app::move_local_exclusive(&from, &to))
+            .await
+            .map_err(std::io::Error::other)?
+            .map(|()| true)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    SftpError::Exists(local.display().to_string())
+                } else {
+                    error.into()
+                }
+            });
+    }
     match tokio::fs::hard_link(part, local).await {
         Ok(()) => {
             tokio::fs::remove_file(part).await?;

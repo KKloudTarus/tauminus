@@ -33,6 +33,7 @@ tauminus-charset.workspace = true
 tauminus-domain.workspace = true
 # FIDO2 key files sign through a security key (ADR 0027).
 tauminus-fido.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing.workspace = true

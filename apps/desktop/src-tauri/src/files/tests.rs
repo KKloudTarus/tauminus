@@ -221,16 +221,7 @@ fn a_local_conflict_can_replace_or_keep_both_without_losing_the_original() {
             b"incoming"
         );
         wait_for(
-            queue(Some(FileVersion {
-                size: 8,
-                modified: std::fs::metadata(&original)
-                    .unwrap()
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|time| time.as_secs()),
-                mode: mode_of(&std::fs::metadata(&original).unwrap()),
-            })),
+            queue(FileVersion::read_local(&original).unwrap()),
             TransferStatus::Completed,
         )
         .await;
@@ -246,6 +237,7 @@ fn state(status: TransferStatus) -> TransferState {
         name: "a.log".into(),
         source: "/home/me/a.log".into(),
         destination: "/srv/a.log".into(),
+        publication_pending: false,
         hosts: vec![tauminus_domain::HostId::parse("web").unwrap()],
         progress: tauminus_app::ports::TransferProgress {
             done: 5,

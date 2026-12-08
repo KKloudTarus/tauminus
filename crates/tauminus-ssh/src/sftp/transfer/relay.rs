@@ -496,6 +496,17 @@ impl Writer {
     /// whose permissions are not reported is put back, and the copy fails.
     async fn judge_aside(&self, old: &str) -> Result<Option<u32>, SftpError> {
         let looked = target_state(self.sftp.raw.lstat(old).await.map(|a| a.attrs), true);
+        if let Some(approval) = self.approval {
+            match tauminus_app::FileVersion::remote(&self.sftp, old).await {
+                Ok(Some(found)) if found == approval => {}
+                Ok(_) => {
+                    return Err(self
+                        .restore(old, SftpError::Exists(self.job.to.clone()))
+                        .await);
+                }
+                Err(error) => return Err(self.restore(old, error).await),
+            }
+        }
         match looked {
             Ok(ref attrs) if !approval_matches(self.approval, attrs.as_ref()) => Err(self
                 .restore(old, SftpError::Exists(self.job.to.clone()))

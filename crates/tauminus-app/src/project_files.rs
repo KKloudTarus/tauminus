@@ -765,7 +765,9 @@ impl ProjectFiles {
             None
         };
         if let Some(approval) = approval
-            && existing.as_ref().and_then(crate::FileVersion::local) != Some(approval)
+            && !existing
+                .as_ref()
+                .is_some_and(|meta| approval.matches_local_metadata(meta))
         {
             return Err(DownloadError::Exists);
         }
@@ -867,7 +869,7 @@ impl ProjectFiles {
         }
         .await;
         let closed = handle.close().await;
-        let (stage, staged) = result?;
+        let (mut stage, staged) = result?;
         closed.map_err(|e| e.to_string())?;
         let destination = destination.to_owned();
         let cancel = cancel.clone();
@@ -877,7 +879,7 @@ impl ProjectFiles {
             }
             if let (Some(approval), Some(existing)) = (approval, existing.as_ref()) {
                 crate::publish_local_replacement(
-                    (&stage, &staged),
+                    (&mut stage, &staged),
                     &destination,
                     approval,
                     existing,

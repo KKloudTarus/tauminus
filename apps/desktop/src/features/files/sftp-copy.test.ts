@@ -27,7 +27,7 @@ describe("case-only destination names", () => {
   const from = { host: "", path: "/home/me" };
   const to = { host: "db", path: "/home/ops", session: 1 };
   const roots = [{ source: from, entry: { ...existing, name: "report.txt" } }];
-  const found = { ...existing, name: "report.txt" };
+  const found = { ...existing, name: "report.txt", digest: "00".repeat(32) };
 
   it.each([true, false])("uses the destination's case rules (alias exists: %s)", async (alias) => {
     const client = fakeFiles();
@@ -48,7 +48,7 @@ describe("case-only destination names", () => {
       path: "/home/me/report.txt",
       into: to.path,
       name: "report.txt",
-      replace: alias ? { size: "5", modified: "10", mode: 0o600 } : null,
+      replace: alias ? { digest: found.digest, size: "5", modified: "10", mode: 0o600 } : null,
     });
   });
 
@@ -71,6 +71,18 @@ describe("case-only destination names", () => {
     expect(queue).toHaveBeenCalledWith(expect.objectContaining({ name: "report (2).txt" }));
   });
 
+  it("offers Skip when the exact destination cannot supply a content digest", async () => {
+    const client = fakeFiles();
+    const entry = { ...existing, name: "report.txt" };
+    vi.spyOn(client, "list").mockResolvedValue({ path: to.path, parent: "/", entries: [entry] });
+    vi.spyOn(client, "existingEntries").mockResolvedValue([entry]);
+    const queue = vi.spyOn(client, "copyFile");
+    const choose = vi.fn<ChooseConflicts>(() => Promise.resolve(new Map([[0, "skip"]])));
+    await copyWithConflicts(client, roots, to, choose, [], vi.fn(), () => true, vi.fn());
+    expect(choose.mock.calls[0]?.[0][0]?.canReplace).toBe(false);
+    expect(queue).not.toHaveBeenCalled();
+  });
+
   it("keeps the lookup version when an exact name appears after listing its case variant", async () => {
     const client = fakeFiles();
     vi.spyOn(client, "list").mockResolvedValue({ path: to.path, parent: "/", entries: [existing] });
@@ -81,7 +93,7 @@ describe("case-only destination names", () => {
     expect(queue).toHaveBeenCalledWith(
       expect.objectContaining({
         name: "report.txt",
-        replace: { size: "17", modified: "10", mode: 0o600 },
+        replace: { digest: found.digest, size: "17", modified: "10", mode: 0o600 },
       }),
     );
   });
@@ -127,7 +139,9 @@ describe("copySelection", () => {
       .mockResolvedValueOnce(1)
       .mockResolvedValueOnce(2)
       .mockResolvedValueOnce(3);
-    const mkdir = vi.spyOn(client, "change");
+    const mkdir = vi
+      .spyOn(client, "change")
+      .mockResolvedValue({ id: 4, workPath: "/staged/photos" });
     const session = (await client.open("db", () => Promise.resolve({ kind: "cancel" }))).id;
     const ids: number[] = [];
     await copySelection(
@@ -142,11 +156,11 @@ describe("copySelection", () => {
       false,
       ids,
     );
-    expect(ids).toEqual([1, 2, 3]);
+    expect(ids).toEqual([1, 2, 4, 3]);
     expect(upload.mock.calls.map((args) => args.slice(1, 3))).toEqual([
       ["/home/me/one", "/home/ops"],
       ["/home/me/two", "/home/ops"],
-      ["/home/me/photos/cat.jpg", "/home/ops/photos"],
+      ["/home/me/photos/cat.jpg", "/staged/photos"],
     ]);
     expect(mkdir).toHaveBeenCalledWith(session, {
       kind: "transferMkdir",
@@ -320,7 +334,7 @@ it("seals inner and empty folders before their parent and preserves file retries
     ),
   );
   const listing = () => client.list(session, "/home/ops");
-  expect((await listing()).entries.find((row) => row.name === "photos")?.mode).toBe(0o700);
+  expect((await listing()).entries.some((row) => row.name === "photos")).toBe(false);
   const file = (await client.transfers()).find((row) => row.name === "cat.jpg")!;
   await client.clearHistory();
   expect((await client.transfers()).find((row) => row.id === file.id)?.status.kind).toBe("failed");
