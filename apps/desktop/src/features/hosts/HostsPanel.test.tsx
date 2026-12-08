@@ -8,6 +8,7 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
+import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import { SyncStore } from "@/features/sync/sync-store.ts";
 import { FAKE_FINGERPRINT, fakeSessionsOver } from "@/ipc/fake.ts";
@@ -258,6 +259,24 @@ const scanning = () => page.getByRole("treeitem", { name: "Scanning sessions" })
 const deleteItem = () => page.getByRole("menuitem", { name: "Delete host…" });
 
 describe("HostsPanel", () => {
+  it("updates the phone summary when a saved host's connection changes", async () => {
+    const links = new DrivenLinks();
+    const { app } = await setup({ links });
+    await render(
+      <PhoneScreen screen="Hosts" shell={app} title="" onBack={() => {}} onSearch={() => {}}>
+        <HostsPanel shell={app} onConnect={() => {}} />
+      </PhoneScreen>,
+    );
+    const banner = page.getByRole("banner");
+    await expect.element(item("This computer")).toBeVisible();
+    await expect.element(item("web")).toBeVisible();
+    await expect.element(banner.getByText("2 hosts", { exact: true })).toBeVisible();
+    links.emit(linkStatus({ kind: "connected" }));
+    await expect.element(banner.getByText("2 hosts, 2 connected")).toBeVisible();
+    links.emit(linkStatus({ kind: "connecting", syncing: false }));
+    await expect.element(banner.getByText("2 hosts, 1 connected")).toBeVisible();
+  });
+
   it("collapses everything from the header and closes no tab", async () => {
     const { app } = await setup();
     await show(app);
