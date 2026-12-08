@@ -262,7 +262,7 @@ mod sessions {
             let rows = agents.rows();
             serde_json::to_value(AgentRowView::from(&rows[0])).unwrap()
         };
-        let stamp = |seq, elapsed_ms| Stamp {
+        let stamp = |seq, elapsed_ms: u64| Stamp {
             seq,
             at: HostTime(1_700_000_000_000 + elapsed_ms),
         };
