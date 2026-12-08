@@ -248,3 +248,8 @@ git bisect reset
 git commit -m VIMINIT='terminal true'
 vim -c 'write! file.txt'
 vim -c 'set number | set relativenumber'
+sudo -u root GIT_PAGER=less git log
+sudo GIT_CONFIG_COUNT=0 git status
+vim -c 'w!' file.txt
+vim -c 'w! | set number' file.txt
+vim -c'set number' file.txt

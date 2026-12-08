@@ -829,8 +829,9 @@ impl Analysis<'_> {
                 self.flag(Rule::Unreadable, text);
                 break;
             }
+            let attached_stdin = command.input.is_some() || reads_pipe_or_process(command);
             for words in segments(&command.words) {
-                self.command(command, words, depth);
+                self.command(command, words, attached_stdin, depth);
             }
             self.redirects(command);
         }
@@ -904,16 +905,23 @@ impl Analysis<'_> {
         }
     }
 
-    fn command(&mut self, command: &Command, words: &[Word], depth: usize) {
+    fn command(&mut self, command: &Command, words: &[Word], attached_stdin: bool, depth: usize) {
         let start = command_start(words);
         // Set before the quoted arguments are read: `parallel 'rm -rf x'`.
         let outer = self.fed;
         self.fed |= feeds(&words[start..]);
-        self.command_in(command, words, start, depth);
+        self.command_in(command, words, start, attached_stdin, depth);
         self.fed = outer;
     }
 
-    fn command_in(&mut self, command: &Command, words: &[Word], start: usize, depth: usize) {
+    fn command_in(
+        &mut self,
+        command: &Command,
+        words: &[Word],
+        start: usize,
+        attached_stdin: bool,
+        depth: usize,
+    ) {
         let effective = unwrap(words, start);
         // Assignments alone, such as `PROMPT_COMMAND='...'`, still hold code.
         self.deferred(words, effective, depth);
@@ -982,7 +990,7 @@ impl Analysis<'_> {
                 if scanned && self.denied_forms(words, false) {
                     self.flag(Rule::Denied, &join(words));
                 }
-                self.at(command, words, depth, scanned && !runs);
+                self.at(command, words, attached_stdin, depth, scanned && !runs);
             }
             runs |= word.text == "--" || RUNNERS.contains(&basename(&word.text));
         }
@@ -1049,9 +1057,10 @@ impl Analysis<'_> {
             });
         }
         let (options, joined): (&[&str], &str) = match subcommand {
-            "clone" | "fetch" | "pull" | "ls-remote" => (&["--upload-pack"], ""),
-            "archive" => (&["--upload-pack", "--exec"], ""),
-            "push" | "send-pack" => (&["--receive-pack"], ""),
+            "clone" => (&["-u", "--upload-pack"], "-u"),
+            "fetch" | "pull" => (&["--upload-pack"], ""),
+            "archive" | "fetch-pack" | "ls-remote" => (&["--upload-pack", "--exec"], ""),
+            "push" | "send-pack" => (&["--receive-pack", "--exec"], ""),
             "upload-pack" | "receive-pack" => (&["--exec"], ""),
             "rebase" => (&["-x", "--exec"], "-x"),
             "difftool" => (&["-x", "--extcmd"], "-x"),
@@ -1199,7 +1208,10 @@ impl Analysis<'_> {
                 at += 2;
                 continue;
             }
-            if let Some(val) = text.strip_prefix("--cmd=") {
+            if let Some(val) = text
+                .strip_prefix("--cmd=")
+                .or_else(|| text.strip_prefix("-c"))
+            {
                 self.editor_command(word, val, depth);
                 at += 1;
                 continue;
@@ -1243,18 +1255,23 @@ impl Analysis<'_> {
                 .unwrap_or(trimmed.len());
             let (name, tail) = trimmed.split_at(end);
             let arg = tail.trim_start();
-            let shell_cmd = match name {
-                "" | "r" | "read" => arg.strip_prefix('!'),
-                "w" | "write" => {
-                    // A spaced filename after :write! is a forced file write.
-                    arg.strip_prefix('!').filter(|rest| {
-                        tail != arg
-                            || !rest.starts_with(char::is_whitespace)
-                            || rest.trim_start().starts_with('!')
-                    })
-                }
-                "term" | "terminal" => Some(arg),
-                _ => None,
+            let execute = name.len() >= 3 && "execute".starts_with(name);
+            let shell_cmd = if "read".starts_with(name) {
+                arg.strip_prefix('!')
+            } else if "write".starts_with(name) {
+                // A bare :write! or a spaced filename forces a file write.
+                arg.strip_prefix('!').filter(|rest| {
+                    let next = rest.trim_start();
+                    !next.is_empty()
+                        && (tail != arg
+                            || next.starts_with('!')
+                            || (!rest.starts_with(char::is_whitespace)
+                                && !next.starts_with(['|', '"'])))
+                })
+            } else if matches!(name, "term" | "terminal") {
+                Some(arg)
+            } else {
+                None
             };
             if let Some(shell_cmd) = shell_cmd {
                 let before = self.findings.len();
@@ -1264,9 +1281,9 @@ impl Analysis<'_> {
                 }
                 return;
             }
-            let expression = matches!(name, "exe" | "exec" | "execute" | "call" | "echo" | "let");
+            let expression = execute || matches!(name, "call" | "echo" | "let");
             let (segment, rest) = ex_segment(trimmed, end, expression);
-            if matches!(name, "exe" | "exec" | "execute") {
+            if execute {
                 if let Some(literal) = ex_command_literal(segment[end..].trim()) {
                     self.editor_command(word, literal, depth + 1);
                 } else {
@@ -1284,25 +1301,22 @@ impl Analysis<'_> {
         }
     }
 
-    fn make_stdin(&mut self, command: &Command, args: &[Word], depth: usize) {
-        let attached = has_program_input(command);
+    fn make_stdin(&mut self, command: &Command, args: &[Word], attached_stdin: bool, depth: usize) {
         if any_option_value(args, &["-f", "--file", "--makefile"], "-f", |word| {
-            is_stdin_program_source(word, attached)
+            is_stdin_program_source(word, attached_stdin)
         }) {
             self.scan_stdin_program(command, &join(args), depth);
         }
     }
 
-    fn crontab(&mut self, command: &Command, args: &[Word], depth: usize) {
+    fn crontab(&mut self, command: &Command, args: &[Word], attached_stdin: bool, depth: usize) {
         let safe_mode = args.iter().any(|w| matches!(w.text.as_str(), "-l" | "-r"));
         if safe_mode {
             return;
         }
         let has_stdin_arg = args.iter().any(is_stdin_source);
         let interactive_edit = args.iter().any(|w| w.text == "-e");
-        if !has_stdin_arg
-            && (interactive_edit || (command.input.is_none() && !reads_pipe_or_process(command)))
-        {
+        if !has_stdin_arg && (interactive_edit || !attached_stdin) {
             return;
         }
         if let Some(input) = &command.input
@@ -1317,9 +1331,16 @@ impl Analysis<'_> {
         self.flag(Rule::PipeToShell, &join(args));
     }
 
-    fn interpreter(&mut self, command: &Command, name: &str, args: &[Word], depth: usize) {
+    fn interpreter(
+        &mut self,
+        command: &Command,
+        name: &str,
+        args: &[Word],
+        attached_stdin: bool,
+        depth: usize,
+    ) {
         if matches!(name, "awk" | "gawk" | "mawk" | "nawk") {
-            self.awk_interpreter(command, args, depth);
+            self.awk_interpreter(command, args, attached_stdin, depth);
             return;
         }
         if let Some(code) = inline_code(name, args) {
@@ -1334,16 +1355,23 @@ impl Analysis<'_> {
             return;
         }
         let operand = subcommand(args, &["-m", "-W", "-X"]);
-        let attached = has_program_input(command);
-        let reads_stdin = operand.map_or(attached, |word| is_stdin_program_source(word, attached));
+        let reads_stdin = operand.map_or(attached_stdin, |word| {
+            is_stdin_program_source(word, attached_stdin)
+        });
         if reads_stdin {
             self.scan_stdin_program(command, &join(args), depth);
         }
     }
 
-    fn awk_interpreter(&mut self, command: &Command, args: &[Word], depth: usize) {
+    fn awk_interpreter(
+        &mut self,
+        command: &Command,
+        args: &[Word],
+        attached_stdin: bool,
+        depth: usize,
+    ) {
         let mut scan = AwkScan {
-            attached_stdin: has_program_input(command),
+            attached_stdin,
             ..AwkScan::default()
         };
         let mut at = 0;
@@ -1628,7 +1656,14 @@ impl Analysis<'_> {
         clippy::too_many_lines,
         reason = "one arm per command family reads better than a table of closures"
     )]
-    fn at(&mut self, command: &Command, words: &[Word], depth: usize, bare: bool) {
+    fn at(
+        &mut self,
+        command: &Command,
+        words: &[Word],
+        attached_stdin: bool,
+        depth: usize,
+        bare: bool,
+    ) {
         let bare = bare || self.quoted;
         let name = basename(&words[0].text);
         let args = &words[1..];
@@ -1863,9 +1898,11 @@ impl Analysis<'_> {
             "vim" | "nvim" | "vi" | "ex" | "view" | "vimdiff" | "nvimdiff" | "gvim" => {
                 self.editor(args, depth);
             }
-            "make" | "gmake" | "bmake" | "nmake" => self.make_stdin(command, args, depth),
-            "crontab" if !bare => self.crontab(command, args, depth),
-            _ => self.interpreter(command, name, args, depth),
+            "make" | "gmake" | "bmake" | "nmake" => {
+                self.make_stdin(command, args, attached_stdin, depth);
+            }
+            "crontab" if !bare => self.crontab(command, args, attached_stdin, depth),
+            _ => self.interpreter(command, name, args, attached_stdin, depth),
         }
     }
 
@@ -2337,8 +2374,20 @@ fn is_simple_git_pager(command: &str) -> bool {
     match args.next() {
         None => true,
         Some("true" | "false" | "yes" | "no" | "on" | "off" | "0" | "1") => args.next().is_none(),
-        Some("cat" | "less" | "more" | "most") => args.all(|arg| {
-            arg.starts_with('-') && arg.bytes().all(|b| b == b'-' || b.is_ascii_alphanumeric())
+        Some(pager @ ("cat" | "less" | "more" | "most")) => args.all(|arg| {
+            let Some(flags) = arg.strip_prefix('-') else {
+                return false;
+            };
+            let writes_log = pager == "less"
+                && if flags.starts_with('-') {
+                    long_option(arg, "--log-file")
+                } else {
+                    flags.contains(['o', 'O'])
+                };
+            !writes_log
+                && flags
+                    .bytes()
+                    .all(|b| b == b'-' || b.is_ascii_alphanumeric())
         }),
         _ => false,
     }
@@ -2461,10 +2510,6 @@ fn is_stdin_source(word: &Word) -> bool {
     normalized == "/dev/stdin"
         || normalized.starts_with("/dev/fd/")
         || normalized.starts_with("/proc/self/fd/")
-}
-
-fn has_program_input(command: &Command) -> bool {
-    command.input.is_some() || reads_pipe_or_process(command)
 }
 
 fn is_stdin_program_source(word: &Word, attached_stdin: bool) -> bool {
@@ -3197,7 +3242,8 @@ fn unwrap(words: &[Word], start: usize) -> Option<usize> {
         }
         let rest = &words[at + 1..];
         // Options with a value, then how many operands come before the command.
-        let (values, operands): (&[&str], usize) = match basename(&word.text) {
+        let name = basename(&word.text);
+        let (values, operands): (&[&str], usize) = match name {
             "sudo" => (
                 &[
                     "-u",
@@ -3261,10 +3307,12 @@ fn unwrap(words: &[Word], start: usize) -> Option<usize> {
             _ => return Some(at),
         };
         let mut next = at + 1 + skip_options(rest, values);
-        if basename(&word.text) == "env" {
-            while words.get(next).is_some_and(|word| word.text.contains('=')) {
-                next += 1;
-            }
+        while words.get(next).is_some_and(|word| match name {
+            "env" => word.text.contains('='),
+            "sudo" => assignment(word).is_some(),
+            _ => false,
+        }) {
+            next += 1;
         }
         next += operands;
         at = next;

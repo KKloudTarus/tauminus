@@ -410,6 +410,12 @@ fn adversarial() -> (Vec<String>, [Policy; 3]) {
         "eval ".repeat(MAX_LINE / 5),
         "bash -c ".repeat(MAX_LINE / 8),
         "python -c x; ".repeat(MAX_LINE / 13),
+        // One command with interpreter words among its arguments and many input redirects.
+        format!(
+            "echo {}{}",
+            "python3 ".repeat(MAX_LINE / 32),
+            "</tmp/input ".repeat(MAX_LINE / 32),
+        ),
         "delete from t ".repeat(MAX_LINE / 14),
         format!("{}{}", "'".repeat(3), "\"$(".repeat(MAX_LINE / 4)),
         format!("rm {}", "a".repeat(MAX_LINE - 3)),
@@ -1495,6 +1501,10 @@ fn environment_hooks_require_confirmation() {
         "env GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=ssh GIT_CONFIG_KEY_0=core.sshCommand git status",
         "export VIMINIT='terminal true'",
         "env EXINIT='set number | terminal true' ex",
+        "sudo -u root GIT_PAGER=sh git log",
+        "sudo GIT_SSH_COMMAND=ssh git fetch",
+        "sudo VIMINIT='terminal true' vim",
+        "GIT_PAGER='less -ooutput' git log",
     ]);
 }
 
@@ -1505,6 +1515,12 @@ fn git_subcommand_execution_options_require_confirmation() {
         "git clone --config=core.sshCommand=ssh example.invalid",
         "git fetch --upload-pack=git-upload-pack",
         "git push --receive-pack git-receive-pack",
+        "git clone -u git-upload-pack example.invalid",
+        "git clone -ugit-upload-pack example.invalid",
+        "git push --exec=git-receive-pack origin",
+        "git send-pack --exec=git-receive-pack origin",
+        "git fetch-pack --exec=git-upload-pack example.invalid",
+        "git ls-remote --exec=git-upload-pack example.invalid",
         "git archive --exec=git-upload-archive HEAD",
         "git rebase -x true HEAD",
         "git difftool --extcmd=true",
@@ -1525,6 +1541,11 @@ fn editor_command_forms_require_confirmation() {
         "vim -c 'write!true'",
         r#"vim -c 'sil! exe "!true"'"#,
         r"vim -c $'execute \x27!true\x27'",
+        "vim -c'1,$!true' file.txt",
+        "vim -c 'rea !true'",
+        "vim -c 'wr !true'",
+        r#"vim -c 'execu "!true"'"#,
+        r#"vim -c 'execut "!true"'"#,
     ]);
 }
 
@@ -1728,6 +1749,11 @@ fn ordinary_guard_arguments_stay_clean() {
         "GIT_PAGER='' git log",
         "GIT_CONFIG_COUNT=0 GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0=ssh git status",
         "git commit -m VIMINIT='terminal true'",
+        "sudo -u root GIT_PAGER=less git log",
+        "sudo GIT_CONFIG_COUNT=0 git status",
+        "vim -c 'w!' file.txt",
+        "vim -c 'w! | set number' file.txt",
+        "vim -c'set number' file.txt",
         "vim -c 'write! file.txt'",
         "vim -c 'set number | set relativenumber'",
         r#"printf '' | python3 "$SCRIPT_DIR/run.py""#,

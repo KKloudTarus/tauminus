@@ -462,3 +462,18 @@ pipe-to-shell	vim -c '1,$!true'
 pipe-to-shell	vim -c '/pattern/,+2 !true'
 pipe-to-shell	vim -c 'silent!r!true'
 pipe-to-shell	vim -c 'sil! exe "!true"'
+pipe-to-shell	sudo -u root GIT_PAGER=sh git log
+pipe-to-shell	sudo GIT_SSH_COMMAND=ssh git fetch
+pipe-to-shell	sudo VIMINIT='terminal true' vim
+pipe-to-shell	GIT_PAGER='less -ooutput' git log
+pipe-to-shell	git clone -u git-upload-pack example.invalid
+pipe-to-shell	git clone -ugit-upload-pack example.invalid
+pipe-to-shell	git push --exec=git-receive-pack origin
+pipe-to-shell	git send-pack --exec=git-receive-pack origin
+pipe-to-shell	git fetch-pack --exec=git-upload-pack example.invalid
+pipe-to-shell	git ls-remote --exec=git-upload-pack example.invalid
+pipe-to-shell	vim -c'1,$!true' file.txt
+pipe-to-shell	vim -c 'rea !true'
+pipe-to-shell	vim -c 'wr !true'
+pipe-to-shell	vim -c 'execu "!true"'
+pipe-to-shell	vim -c 'execut "!true"'
