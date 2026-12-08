@@ -821,17 +821,13 @@ pub(crate) enum LifecycleEvent {
     /// Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit).
     QuitRequested,
     /// The user clicked the native notification for this agent session.
-    AgentNoticeOpened {
-        key: crate::agents::AgentKeyView,
-    },
+    AgentNoticeOpened { key: crate::agents::AgentKeyView },
     /// The main window was hidden into the tray.
     HiddenToTray,
     /// The main window was restored from the tray.
     RestoredFromTray,
     /// The window maximized state changed.
-    MaximizedChanged {
-        maximized: bool,
-    },
+    MaximizedChanged { maximized: bool },
     /// System tray availability changed while the window was running.
     TrayAvailabilityChanged {
         tray_available: bool,
