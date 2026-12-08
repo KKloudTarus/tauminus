@@ -12,8 +12,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 
-import { type Rolldown, build } from "vite";
+import { type Rolldown, build, normalizePath } from "vite";
 import { expect, test } from "vitest";
+import { grammarTables } from "../../../scripts/grammar-tables.ts";
 import { compareGrants, shippedCommands } from "../../../scripts/bundle-grants.ts";
 
 type Chunk = Rolldown.OutputChunk;
@@ -77,6 +78,46 @@ test("a cold open can exceed the budget even when both assets fit individually",
   const closure = new Set([facade, shared]);
   expect(uncachedBytes(closure, empty)).toBeGreaterThan(limit);
   expect(uncachedBytes(closure, new Set([shared]))).toBe(uncachedBytes(new Set([facade]), empty));
+});
+
+test("other production consumers retain the public JavaScript completion exports", async () => {
+  // A real package-local importer lets Vite resolve the unmodified dependency.
+  const entry = normalizePath(join(desktop, "completion-export-check.ts"));
+  const names = [
+    "completionPath",
+    "localCompletionSource",
+    "scopeCompletionSource",
+    "snippets",
+    "typescriptSnippets",
+  ];
+  const result = await build({
+    configFile: false,
+    root: desktop,
+    logLevel: "silent",
+    plugins: [
+      grammarTables(),
+      {
+        name: "completion-export-check",
+        enforce: "pre",
+        resolveId(id) {
+          return normalizePath(id) === entry ? entry : null;
+        },
+        load(id) {
+          return id === entry
+            ? "export {" + names.join(",") + "} from '@codemirror/lang-javascript';"
+            : null;
+        },
+      },
+    ],
+    build: { write: false, lib: { entry, formats: ["es"] } },
+  });
+  const outputs = Array.isArray(result) ? result : [result];
+  const exported = outputs.flatMap((output) =>
+    "output" in output
+      ? output.output.flatMap((item) => (item.type === "chunk" && item.isEntry ? item.exports : []))
+      : [],
+  );
+  expect(exported.toSorted()).toEqual(names);
 });
 
 // Both the editor budget and the capability inventory use the same production build.

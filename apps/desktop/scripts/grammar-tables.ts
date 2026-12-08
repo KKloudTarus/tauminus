@@ -190,25 +190,28 @@ export function grammarTables(): Plugin {
     name: "tauminus-grammar-tables",
     apply: "build",
     enforce: "pre",
-    // The public entry re-exports completion helpers. Only the grammar entry
-    // belongs to the first-open request. Development keeps Vite's usual URL.
-    config() {
-      return {
-        resolve: {
-          alias: [
-            {
-              find: /^@codemirror\/lang-javascript$/u,
-              replacement: fileURLToPath(
-                import.meta.resolve("@codemirror/lang-javascript/grammar"),
-              ),
-            },
-          ],
-        },
-      };
-    },
     transform: {
-      filter: { id: grammars },
+      filter: {
+        id: [
+          grammars,
+          /[/]src[/]features[/]editor[/]codemirror[.]ts$/u,
+          /[/]node_modules[/]@codemirror[/]lang-html[/]dist[/]index[.]js$/u,
+        ],
+      },
       handler(source, id) {
+        if (!grammars.test(id)) {
+          // Only the two grammar consumers use this entry. Other imports keep
+          // CodeMirror's full public API in production and development.
+          const imports = new MagicString(source);
+          for (const quote of ["'", '"']) {
+            const name = "@codemirror/lang-javascript";
+            imports.replaceAll(quote + name + quote, quote + name + "/grammar" + quote);
+          }
+          return {
+            code: imports.toString(),
+            map: imports.generateMap({ source: id, includeContent: true, hires: "boundary" }),
+          };
+        }
         const states = /^ +states: ("[^"\n]*"),$/mu.exec(source)?.[1];
         if (!states) throw new Error("Missing Lezer parser states");
         const stateTable = readLezerNumbers(JSON.parse(states));
