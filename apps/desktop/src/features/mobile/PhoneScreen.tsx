@@ -1,19 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ReactNode, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { IconButton } from "@/design/Button.tsx";
 import { Search } from "@/design/icons.tsx";
 import { useTabRefs } from "@/features/hosts/host-nodes.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import { unlistedHosts } from "@/features/hosts/host-tree.ts";
-import { PhoneHeader, PhoneListScreen } from "./PhoneHeader.tsx";
+import { PhoneHeader } from "./PhoneHeader.tsx";
 import type { MainScreen, PhoneRoute } from "./phone-routes.ts";
 
 const noSubscribe = () => () => {};
 
-function HostsScreen({ shell, children }: { shell: AppShell; children: ReactNode }) {
+function HostsHeader({ shell }: { shell: AppShell }) {
   const state = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const links = useSyncExternalStore(shell.subscribe, () => shell.getState().hostLinks);
   const { tabRefs } = useTabRefs(shell);
@@ -27,55 +27,38 @@ function HostsScreen({ shell, children }: { shell: AppShell; children: ReactNode
       ? 1 + connections.filter((connection) => connection?.kind === "connected").length
       : undefined;
   return (
-    <PhoneListScreen header={{ screen: "Hosts", hosts, connected, onAdd: () => shell.addHost() }}>
-      {children}
-    </PhoneListScreen>
+    <PhoneHeader screen="Hosts" hosts={hosts} connected={connected} onAdd={() => shell.addHost()} />
   );
 }
 
-function AgentsScreen({ shell, children }: { shell: AppShell; children: ReactNode }) {
+function AgentsHeader({ shell }: { shell: AppShell }) {
   const state = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
   );
   const groups = state?.loaded && state.error === undefined ? state.groups : undefined;
-  return <PhoneListScreen header={{ screen: "Agents", groups }}>{children}</PhoneListScreen>;
+  return <PhoneHeader screen="Agents" groups={groups} />;
 }
 
-export function PhoneScreen({
+export function PhoneScreenHeader({
   screen,
   shell,
   title,
   onSearch,
   onBack,
-  children,
 }: {
   screen: PhoneRoute;
   shell: AppShell;
   title: string;
   onSearch: () => void;
   onBack: (parent: MainScreen) => void;
-  children: ReactNode;
 }) {
-  if (screen === "Hosts") return <HostsScreen shell={shell}>{children}</HostsScreen>;
-  if (screen === "Agents") return <AgentsScreen shell={shell}>{children}</AgentsScreen>;
-  if (screen === "More") return <PhoneListScreen header={{ screen }}>{children}</PhoneListScreen>;
+  if (screen === "Hosts") return <HostsHeader shell={shell} />;
+  if (screen === "Agents") return <AgentsHeader shell={shell} />;
+  if (screen === "More") return <PhoneHeader screen={screen} />;
   const search = <IconButton label="Search commands" icon={<Search />} onClick={onSearch} />;
-  return (
-    <>
-      <header className="tm-phone-screen-banner">
-        {screen === "Terminal" ? (
-          <PhoneHeader screen={screen} title={title || screen} trailing={search} />
-        ) : (
-          <PhoneHeader screen={screen} onBack={onBack} trailing={search} />
-        )}
-      </header>
-      {screen === "Start" ? (
-        <div className="tm-phone-main">{children}</div>
-      ) : (
-        <main aria-label={screen} className="tm-phone-main">
-          {children}
-        </main>
-      )}
-    </>
+  return screen === "Terminal" ? (
+    <PhoneHeader screen={screen} title={title || screen} trailing={search} />
+  ) : (
+    <PhoneHeader screen={screen} onBack={onBack} trailing={search} />
   );
 }

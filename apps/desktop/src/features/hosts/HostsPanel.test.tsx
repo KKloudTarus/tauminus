@@ -12,7 +12,8 @@ import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import type { InspectorClient } from "@/ipc/inspector.ts";
 import { AppShell } from "@/app/shell.ts";
-import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
+import { PhoneFrame } from "@/app/PhoneFrame.tsx";
+import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import { SyncStore } from "@/features/sync/sync-store.ts";
 import { FAKE_FINGERPRINT, fakeSessionsOver } from "@/ipc/fake.ts";
@@ -329,9 +330,22 @@ describe("HostsPanel", () => {
     const { app, web, api } = await setup({ alpha: true, links });
     const done = vi.fn<() => void>();
     await render(
-      <PhoneScreen screen="Hosts" shell={app} title="" onSearch={() => {}} onBack={() => {}}>
+      <PhoneFrame
+        active="Hosts"
+        onNavigate={() => {}}
+        needsInput={undefined}
+        header={
+          <PhoneScreenHeader
+            screen="Hosts"
+            shell={app}
+            title=""
+            onBack={() => {}}
+            onSearch={() => {}}
+          />
+        }
+      >
         <HostsPanel phone shell={app} onDone={done} onConnect={() => {}} />
-      </PhoneScreen>,
+      </PhoneFrame>,
     );
     const webToggle = page.getByRole("button", { name: "Hide projects on web" });
     expect(webToggle.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(60);
@@ -451,9 +465,22 @@ describe("HostsPanel", () => {
     const links = new DrivenLinks();
     const { app } = await setup({ links });
     await render(
-      <PhoneScreen screen="Hosts" shell={app} title="" onBack={() => {}} onSearch={() => {}}>
+      <PhoneFrame
+        active="Hosts"
+        onNavigate={() => {}}
+        needsInput={undefined}
+        header={
+          <PhoneScreenHeader
+            screen="Hosts"
+            shell={app}
+            title=""
+            onBack={() => {}}
+            onSearch={() => {}}
+          />
+        }
+      >
         <HostsPanel shell={app} onConnect={() => {}} />
-      </PhoneScreen>,
+      </PhoneFrame>,
     );
     const banner = page.getByRole("banner");
     await expect.element(item("This computer")).toBeVisible();

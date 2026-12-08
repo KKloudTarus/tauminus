@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
 
 import { Button } from "@/design/Button.tsx";
-import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
+import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
 import { PhoneFrame, type PhoneTab } from "./PhoneFrame.tsx";
@@ -19,7 +19,12 @@ interface ResponsiveFrameProps extends FrameProps {
 export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const [hostSlot] = useState(slotHost);
-  const hostView = <Mount host={hostSlot} className="flex h-full min-h-0 w-full flex-1 flex-col" />;
+  const hostView = (
+    <Mount
+      host={hostSlot}
+      className={phone ? "flex w-full flex-col" : "flex h-full min-h-0 w-full flex-1 flex-col"}
+    />
+  );
   const dismissHosts = () => {
     desktop.onNavSheetChange(false);
     desktop.onDismiss?.();
@@ -121,18 +126,24 @@ function PhoneWorkspace({
       </div>
     );
   return (
-    <FrameContext value={{ mode: "narrow", dismiss, inspectorVisible: false }}>
-      <PhoneFrame active={active} needsInput={needsInput} onNavigate={go}>
-        <PhoneScreen
-          screen={frame.cover ? "Start" : active}
-          shell={shell}
-          title={title}
-          onSearch={frame.onSearch}
-          onBack={go}
-        >
-          {frame.banner}
-          {body}
-        </PhoneScreen>
+    <FrameContext value={{ mode: "narrow", phone: true, dismiss, inspectorVisible: false }}>
+      <PhoneFrame
+        active={active}
+        screen={frame.cover ? "Start" : active}
+        needsInput={needsInput}
+        onNavigate={go}
+        header={
+          <PhoneScreenHeader
+            screen={frame.cover ? "Start" : active}
+            shell={shell}
+            title={title}
+            onSearch={frame.onSearch}
+            onBack={go}
+          />
+        }
+      >
+        {frame.banner}
+        {body}
       </PhoneFrame>
     </FrameContext>
   );

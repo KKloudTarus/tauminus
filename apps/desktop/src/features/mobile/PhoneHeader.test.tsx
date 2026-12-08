@@ -6,7 +6,9 @@ import { render } from "vitest-browser-react";
 
 import { groupRows, type ListedAgent } from "@/features/agents/agents-list.ts";
 import { fakeStartOrder } from "@/ipc/fake-agents.ts";
-import { PhoneHeader, PhoneListScreen } from "./PhoneHeader.tsx";
+import { PhoneFrame } from "@/app/PhoneFrame.tsx";
+import "@/app/styles.css";
+import { PhoneHeader } from "./PhoneHeader.tsx";
 import type { MainScreen, SubScreen } from "./phone-routes.ts";
 
 function agent(
@@ -51,19 +53,19 @@ describe("Phone screen headers", () => {
   });
 
   it.each([
-    ["Agents", <PhoneHeader key="Agents" screen="Agents" collapsed={false} groups={[]} />],
+    ["Agents", <PhoneHeader key="Agents" screen="Agents" groups={[]} />],
     [
       "Hosts",
       <PhoneHeader
         key="Hosts"
         screen="Hosts"
-        collapsed={false}
+
         hosts={0}
         connected={0}
         onAdd={() => {}}
       />,
     ],
-    ["More", <PhoneHeader key="More" screen="More" collapsed={false} />],
+    ["More", <PhoneHeader key="More" screen="More" />],
   ] as const)("gives %s a large title", async (name, header) => {
     const view = await render(header);
     const title = view.getByRole("heading", { name }).element();
@@ -76,64 +78,64 @@ describe("Phone screen headers", () => {
       agent("b", "needsInput", null),
       agent("c", "working", null),
     ]);
-    const view = await render(<PhoneHeader screen="Agents" groups={groups} collapsed={false} />);
+    const view = await render(<PhoneHeader screen="Agents" groups={groups} />);
     await expect.element(view.getByText("2 need attention")).toBeVisible();
     await expect.element(view.getByText("1 running")).toBeVisible();
     await view.rerender(
-      <PhoneHeader
-        screen="Agents"
-        groups={groupRows([agent("c", "idle", null)])}
-        collapsed={false}
-      />,
+      <PhoneHeader screen="Agents" groups={groupRows([agent("c", "idle", null)])} />,
     );
     expect(view.getByText("1 running").query()).toBeNull();
   });
 
-  it("collapses after 40 px of actual scrolling and reopens on the way back", async () => {
+  it("collapses on the frame main and preserves the scroll range of a short list", async () => {
+    document.documentElement.setAttribute("data-motion", "reduced");
     const view = await render(
-      <div style={{ display: "grid", height: 200 }}>
-        <PhoneListScreen header={{ screen: "Hosts", hosts: 2, connected: 1, onAdd: () => {} }}>
-          <div style={{ height: 168 }}>List end</div>
-        </PhoneListScreen>
-      </div>,
+      <PhoneFrame
+        active="Hosts"
+        header={<PhoneHeader screen="Hosts" hosts={2} connected={1} onAdd={() => {}} />}
+        needsInput={0}
+        onNavigate={() => {}}
+      >
+        <div style={{ height: 168 }}>List end</div>
+      </PhoneFrame>,
     );
-    const heading = view.getByRole("heading", { name: "Hosts" }).element();
-    const header = heading.closest(".tm-screen-head")!;
-    const list = heading.closest(".tm-phone-list-screen")!;
-    const initialRange = list.scrollHeight - list.clientHeight;
-    expect(initialRange).toBeGreaterThan(40);
-    list.scrollTop = 40;
+    const title = view.getByRole("heading", { name: "Hosts" }).element();
+    const banner = view.getByRole("banner").element();
+    const main = view.getByRole("main", { name: "Hosts" }).element();
+    const frame = main.parentElement!;
+    frame.style.height = "230px";
+    expect(main.matches("main.tm-phone-main")).toBe(true);
+    expect(getComputedStyle(main).overflowY).toBe("auto");
+    expect(banner.nextElementSibling).toBe(main);
+    const range = main.scrollHeight - main.clientHeight;
+    expect(range).toBeGreaterThan(40);
+    main.scrollTop = 40;
     await new Promise<void>((done) => requestAnimationFrame(() => done()));
-    expect(header.getAttribute("data-collapsed")).toBe("false");
-    list.scrollTop = 41;
-    await expect.poll(() => header.getAttribute("data-collapsed")).toBe("true");
-    expect(list.scrollTop).toBe(41);
-    expect(list.scrollHeight - list.clientHeight).toBe(initialRange);
-    list.scrollTop = 39;
-    await expect.poll(() => header.getAttribute("data-collapsed")).toBe("false");
+    expect(banner.getAttribute("data-collapsed")).toBe("false");
+    main.scrollTop = 41;
+    await expect.poll(() => banner.getAttribute("data-collapsed")).toBe("true");
+    expect(main.scrollTop).toBe(41);
+    expect(main.scrollHeight - main.clientHeight).toBe(range);
+    expect(banner.getBoundingClientRect().height).toBe(52);
+    expect(getComputedStyle(title).transitionDuration).toBe("0s");
+    const rect = title.getBoundingClientRect(),
+      bar = banner.getBoundingClientRect();
+    expect(Math.abs((rect.left + rect.right - bar.left - bar.right) / 2)).toBeLessThanOrEqual(1);
+    main.scrollTop = 40;
+    await expect.poll(() => banner.getAttribute("data-collapsed")).toBe("false");
+    expect(getComputedStyle(title).fontSize).toBe("28px");
   });
 
-  it("sizes the centred title bar and the Add host target, and opens the supplied action", async () => {
+  it("sizes the Add host target and opens the supplied action", async () => {
     document.documentElement.setAttribute("data-motion", "reduced");
     const add = vi.fn<() => void>();
-    const view = await render(
-      <PhoneHeader screen="Hosts" hosts={3} connected={1} onAdd={add} collapsed={false} />,
-    );
+    const view = await render(<PhoneHeader screen="Hosts" hosts={3} connected={1} onAdd={add} />);
     await expect.element(view.getByText("3 hosts, 1 connected")).toBeVisible();
     const action = view.getByRole("button", { name: "Add host" });
     expect(action.element().getBoundingClientRect().width).toBeGreaterThanOrEqual(44);
     expect(action.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
     await action.click();
     expect(add).toHaveBeenCalledTimes(1);
-    await view.rerender(
-      <PhoneHeader screen="Hosts" hosts={3} connected={1} onAdd={add} collapsed />,
-    );
-    const heading = view.getByRole("heading", { name: "Hosts" }).element();
-    const rect = heading.getBoundingClientRect();
-    const bar = heading.closest(".tm-screen-head")!.getBoundingClientRect();
-    expect(bar.height).toBe(52);
-    expect(Math.abs((rect.left + rect.right - bar.left - bar.right) / 2)).toBeLessThanOrEqual(1);
-    expect(getComputedStyle(heading).transitionDuration).toBe("0s");
   });
 
   it.each(

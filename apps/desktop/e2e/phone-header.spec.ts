@@ -20,13 +20,40 @@ test("uses the host list's scroll position and opens Add host from its compact h
   await expect(title).toHaveCSS("font-size", "28px");
   await expect(banner.getByText("10 hosts, 1 connected")).toBeVisible();
 
-  const list = page.locator(".tm-phone-list-screen");
-  await list.evaluate((el) => {
-    el.scrollTop = 41;
-  });
+  const main = page.getByRole("main", { name: "Hosts" });
+  await expect(main).toHaveClass("tm-phone-main");
+  await expect(main).toHaveCSS("overflow-y", "auto");
+  expect(
+    await main.evaluate((el) => el.previousElementSibling?.matches("header.tm-phone-header")),
+  ).toBe(true);
+  const scroll = (top: number) =>
+    main.evaluate((el, value) => {
+      el.scrollTop = value;
+      return new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
+    }, top);
+  await main.hover();
+  await page.mouse.wheel(0, 80);
+  await expect.poll(() => main.evaluate((el) => el.scrollTop)).toBeGreaterThan(40);
+  await expect(title).toHaveCSS("font-size", "16px");
+  await scroll(40);
+  await expect(title).toHaveCSS("font-size", "28px");
+  await scroll(41);
   await expect(title).toHaveCSS("font-size", "16px");
   await expect(title).toHaveCSS("transition-duration", "0s");
   await expect(banner).toHaveCSS("height", "52px");
+  await scroll(40);
+  await expect(title).toHaveCSS("font-size", "28px");
+  await scroll(41);
+  await expect(title).toHaveCSS("font-size", "16px");
+  await tabs.getByRole("button", { name: "More" }).click();
+  await expect(banner.getByRole("heading", { name: "More" })).toHaveCSS("font-size", "28px");
+  await tabs.getByRole("button", { name: "Hosts" }).click();
+  expect(await main.evaluate((el) => el.scrollTop)).toBe(0);
+  await expect(title).toHaveCSS("font-size", "28px");
+  await scroll(41);
+  await expect(title).toHaveCSS("font-size", "16px");
   await banner.getByRole("button", { name: "Add host" }).click();
   await expect(page.getByRole("dialog", { name: "Add host" })).toBeVisible();
 });
