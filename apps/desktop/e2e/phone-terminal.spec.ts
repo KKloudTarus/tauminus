@@ -149,6 +149,38 @@ test("the phone launcher exposes the desktop groups, returns to Terminal and ope
   await expect(ui.focusedScreen).toContainText("$");
 });
 
+test("opens and revisits Web preview in the phone Terminal without replacing its shell", async ({
+  page,
+}) => {
+  await page.setViewportSize(phone);
+  await page.goto("/");
+  const ui = frame(page);
+  await expect(ui.focusedScreen).toContainText("$");
+  const pane = await ui.focusedPaneId();
+  const header = page.getByRole("banner");
+  await header.getByRole("button", { name: "New tab" }).click();
+  await page
+    .getByRole("main", { name: "New tab" })
+    .getByRole("button", { name: /^Web preview/u })
+    .click();
+  const terminal = page.getByRole("main", { name: "Terminal" });
+  const preview = terminal.getByRole("region", { name: "Web preview for Home" });
+  await expect(preview).toBeVisible();
+  await expect(ui.focusedScreen).toHaveCount(0);
+  await header.getByRole("button", { name: "Show 2 tabs" }).click();
+  const sheet = page.getByRole("dialog", { name: "Tabs in Home" });
+  await expect(sheet.getByRole("button", { name: "Web preview", exact: true })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await sheet.getByRole("button", { name: "Terminal", exact: true }).click();
+  await expect(ui.focusedScreen).toContainText("$");
+  expect(await ui.focusedPaneId()).toBe(pane);
+  await header.getByRole("button", { name: "Show 2 tabs" }).click();
+  await sheet.getByRole("button", { name: "Web preview", exact: true }).click();
+  await expect(preview).toBeVisible();
+});
+
 test("the same PTY reports its phone grid and its original desktop grid on return", async ({
   page,
 }) => {

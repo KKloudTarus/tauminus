@@ -21,7 +21,7 @@ import type { LayoutClient } from "@/ipc/layout.ts";
 import { Root } from "./Root.tsx";
 import { AppShell } from "./shell.ts";
 
-const bar = () => document.querySelector('footer[aria-label="Status bar"]')?.textContent;
+const bar = () => page.getByRole("contentinfo", { name: "Status bar" });
 
 /** The Name field of the open Add host dialog. */
 const name = () => {
@@ -77,9 +77,17 @@ describe("Root", () => {
     try {
       await page.viewport(390, 844);
       const view = await render(<Root shell={app} />);
-      await expect.element(view.getByRole("banner")).toHaveTextContent("Second terminal");
+      await expect
+        .element(
+          view.getByRole("banner").getByRole("heading", { name: "Second terminal", exact: true }),
+        )
+        .toBeVisible();
       app.showTab(one);
-      await expect.element(view.getByRole("banner")).toHaveTextContent("First terminal");
+      await expect
+        .element(
+          view.getByRole("banner").getByRole("heading", { name: "First terminal", exact: true }),
+        )
+        .toBeVisible();
       expect(app.tabNames.getSnapshot()).toBe(labels);
     } finally {
       await page.viewport(1200, 760);
@@ -136,13 +144,7 @@ describe("Root", () => {
       .element(view.getByRole("banner").getByRole("button", { name: "Search commands" }))
       .toBeVisible();
     await expect.element(view.getByRole("tablist", { name: "Terminal tabs" })).toBeVisible();
-    await expect
-      .element(
-        view
-          .getByRole("contentinfo", { name: "Status bar" })
-          .getByText("Local shell", { exact: true }),
-      )
-      .toBeVisible();
+    await expect.element(bar().getByText("Local shell", { exact: true })).toBeVisible();
   });
 
   it("shows the name of the selected host in the status bar", async () => {
@@ -155,22 +157,12 @@ describe("Root", () => {
     const app = shell(fakeSessions, hosts);
     await app.hosts.load();
     app.connectHost(app.hosts.getSnapshot().view.hosts[0]!);
-    const view = await render(<Root shell={app} />);
-    await expect
-      .element(
-        view.getByRole("contentinfo", { name: "Status bar" }).getByText("db-prod", { exact: true }),
-      )
-      .toBeVisible();
-    await expect
-      .element(
-        view
-          .getByRole("contentinfo", { name: "Status bar" })
-          .getByText("Local shell", { exact: true }),
-      )
-      .not.toBeInTheDocument();
+    await render(<Root shell={app} />);
+    await expect.element(bar().getByText("db-prod", { exact: true })).toBeVisible();
+    await expect.element(bar().getByText("Local shell", { exact: true })).not.toBeInTheDocument();
     // Back to a local tab.
     app.commands.run("tab.new");
-    await vi.waitFor(() => expect(bar()).toContain("Local shell"));
+    await expect.element(bar().getByText("Local shell", { exact: true })).toBeVisible();
   });
 
   it("lists Open start screen, Settings and Quit in the app menu", async () => {
