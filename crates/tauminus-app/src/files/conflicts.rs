@@ -247,19 +247,34 @@ pub(super) async fn fingerprint(
     };
     let generation = stop.clone();
     let result = match target {
-        PathOrRemote::Local(path) => tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            FileVersion::read_local_until(&path, || stop.has_changed().unwrap_or(true))
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten(),
+        PathOrRemote::Local(path) => {
+            let supported = inner.local_replacement_supported;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if !path.parent().is_some_and(supported) {
+                    return Ok(None);
+                }
+                FileVersion::read_local_until(&path, || stop.has_changed().unwrap_or(true))
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+        }
         PathOrRemote::Remote(session, path) => {
-            FileVersion::remote_until(session.as_ref(), &path, &mut stop)
-                .await
-                .ok()
-                .flatten()
+            let supported = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                capable = session.replacement_supported(remote_parent(&path).unwrap_or(".")) => capable,
+            };
+            if supported {
+                FileVersion::remote_until(session.as_ref(), &path, &mut stop)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
         }
     };
     let mut state = inner.lock();

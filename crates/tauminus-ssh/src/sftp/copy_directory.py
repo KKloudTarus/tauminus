@@ -241,9 +241,10 @@ def run():
             work, receipt = args
             return discard_empty(stack, work, receipt.decode("ascii"))
         target = open_directory(stack, parent)
-        if action == b"move-file":
+        if action in (b"move-file", b"probe-file"):
             source, marker, nonce = args
-            if any(item in (b"", b".", b"..") or b"/" in item for item in (source, marker)):
+            names = (source, marker) if action == b"move-file" else (marker,)
+            if any(item in (b"", b".", b"..") or b"/" in item for item in names):
                 return "CHANGED"
             if len(nonce) != 32:
                 return "CHANGED"
@@ -252,6 +253,20 @@ def run():
             if not stat.S_ISREG(os.fstat(fd).st_mode) or os.read(fd, len(nonce) + 1) != nonce:
                 return "CHANGED"
             rename, flags = native
+            if action == b"probe-file":
+                # The SFTP nonce pins the namespace. Exercise this volume's
+                # move with our own files, without opening the user's target.
+                probe = b".tauminus-probe-" + secrets.token_hex(20).encode()
+                os.mkdir(probe, 0o700, dir_fd=target)
+                stack.callback(os.rmdir, probe, dir_fd=target)
+                directory = open_directory(stack, probe, target)
+                os.close(os.open(b"from", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory))
+                if rename(directory, b"from", directory, b"to", flags):
+                    code = ctypes.get_errno()
+                    os.unlink(b"from", dir_fd=directory)
+                    raise OSError(code, "exclusive moves unavailable")
+                os.unlink(b"to", dir_fd=directory)
+                return "OK"
             if rename(target, source, target, name, flags):
                 code = ctypes.get_errno()
                 if code in (errno.EEXIST, errno.ENOTEMPTY):
@@ -271,7 +286,9 @@ try:
 except (AttributeError, NotImplementedError):
     result = "UNSUPPORTED"
 except OSError as error:
-    if error.errno in (errno.ENOSPC, errno.EDQUOT):
+    if error.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
+        result = "UNSUPPORTED"
+    elif error.errno in (errno.ENOSPC, errno.EDQUOT):
         result = "DISK_FULL"
     elif error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
         result = "DENIED"

@@ -55,6 +55,25 @@ it("opens the configured local folder and requires confirmation before queuing a
   expect(upload).not.toHaveBeenCalled();
   settings.take(await prefs.set("files.confirmDuplicate", false));
   const existing = client.existingEntries.bind(client);
+  const limited = vi
+    .spyOn(client, "existingEntries")
+    .mockImplementation(async (...args) =>
+      (await existing(...args)).map((entry) => ({ ...entry, canReplace: false })),
+    );
+  await view.getByRole("button", { name: "Copy selected to Destination" }).click();
+  const bulk = confirm.getByRole("group", { name: "Apply to all conflicts" });
+  await expect.element(bulk.getByRole("button", { name: "Replace all" })).toBeDisabled();
+  const replace = confirm.getByRole("radio", { name: "Replace", exact: true });
+  await expect.element(replace).toBeDisabled();
+  await expect
+    .element(replace)
+    .toHaveAccessibleDescription("Replace is unavailable at this destination.");
+  await expect.element(bulk.getByRole("button", { name: "Keep both all" })).toBeEnabled();
+  expect(limited.mock.calls.every((args) => !args[3])).toBe(true);
+  await bulk.getByRole("button", { name: "Skip all" }).click();
+  await confirm.getByRole("button", { name: "Continue" }).click();
+  expect(upload).not.toHaveBeenCalled();
+  limited.mockRestore();
   const lookup = vi.spyOn(client, "existingEntries").mockImplementation(async (...args) => {
     const entries = await existing(...args);
     return args[3] ? entries.map((entry) => ({ ...entry, digest: null })) : entries;

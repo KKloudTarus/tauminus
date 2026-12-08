@@ -183,7 +183,7 @@ async fn copy_within(
     };
     // Not cancellable: see the module notes.
     let outcome = match outcome {
-        Ok(moved) => finish(from, &*reader, &*writer, &job.from)
+        Ok(moved) => finish(from, &*reader, &*writer, &job.from, cancel)
             .await
             .map(|()| moved),
         Err(error) => Err(error),
@@ -232,6 +232,7 @@ async fn finish(
     reader: &dyn RemoteRead,
     writer: &dyn RemoteWrite,
     path: &str,
+    cancel: watch::Receiver<()>,
 ) -> Result<(), SftpError> {
     let entry = reader.entry();
     // By path, a file replaced by another; by handle, the open file edited.
@@ -243,10 +244,13 @@ async fn finish(
         }
     }
     writer
-        .finish(CopyMeta {
-            mode: entry.mode,
-            modified: entry.modified,
-        })
+        .finish_until(
+            CopyMeta {
+                mode: entry.mode,
+                modified: entry.modified,
+            },
+            Some(cancel),
+        )
         .await
 }
 

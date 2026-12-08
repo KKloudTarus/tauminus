@@ -522,6 +522,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       return settled(() => {
         const matches = listing(nodes, folder).entries.filter(({ name }) => requested.has(name));
         for (const entry of matches) {
+          entry.canReplace = entry.kind === "file";
           entry.digest = fingerprint && entry.kind === "file" ? "00".repeat(32) : null;
         }
         return matches;

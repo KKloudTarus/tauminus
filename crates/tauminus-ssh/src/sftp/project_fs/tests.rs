@@ -2374,11 +2374,13 @@ async fn connect_sftp(peer: Peer) -> Sftp {
 enum UploadResult {
     Published,
     Conflict,
-    Unsupported,
+    Incomplete,
+    ConflictWithStage,
 }
 
 async fn upload_pair(peer: Peer, outcome: UploadResult) -> (usize, usize) {
     use tauminus_app::ports::{TransferProgress, Upload};
+    let metadata_refused = peer.failure == Some(PeerFailure::FreeMetadataRefused);
     let links = Arc::clone(&peer.link_calls);
     let renames = Arc::clone(&peer.rename_calls);
     let session = connect_sftp(peer).await;
@@ -2387,6 +2389,12 @@ async fn upload_pair(peer: Peer, outcome: UploadResult) -> (usize, usize) {
     std::fs::create_dir(&scratch).unwrap();
     let source = scratch.join("input");
     std::fs::write(&source, b"incoming").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
     let (progress, _) = tokio::sync::watch::channel(TransferProgress::default());
     let (_active, cancel) = tokio::sync::watch::channel(());
     for (owner, basename) in [(1, "first"), (2, "second")] {
@@ -2412,17 +2420,42 @@ async fn upload_pair(peer: Peer, outcome: UploadResult) -> (usize, usize) {
                 result.unwrap();
                 b"incoming".as_slice()
             }
-            UploadResult::Unsupported => {
-                assert!(
-                    matches!(result, Err(SftpError::Server(ref reason)) if reason.contains("exclusive"))
-                );
-                assert!(
-                    matches!(session.raw.lstat(job.remote.as_str()).await, Err(russh_sftp::client::error::Error::Status(reply)) if reply.status_code == StatusCode::NoSuchFile)
-                );
+            UploadResult::ConflictWithStage => {
+                let Err(SftpError::ConflictWithStage(note)) = result else {
+                    panic!("expected a conflict and a recoverable stage: {result:?}")
+                };
+                let stage = note
+                    .split("confirm closing ")
+                    .nth(1)
+                    .unwrap()
+                    .split(" (")
+                    .next()
+                    .unwrap();
+                assert!(note.contains(&job.remote));
+                let kept = session.open_read(stage).await.unwrap();
+                assert_eq!(kept.read(0, 8).await.unwrap(), b"incoming");
+                kept.close().await;
+                b"existing destination".as_slice()
+            }
+            UploadResult::Incomplete => {
+                let Err(SftpError::PublicationIncomplete(reason)) = result else {
+                    panic!("expected interrupted publication: {result:?}")
+                };
+                let stage = reason.split("the completed file is at ").nth(1).unwrap();
+                let kept = session.open_read(stage).await.unwrap();
+                assert_eq!(kept.read(0, 8).await.unwrap(), b"incoming");
+                kept.close().await;
+                let partial = session.open_read(&job.remote).await.unwrap();
+                assert_eq!(partial.entry().size, 0);
+                partial.close().await;
                 continue;
             }
         };
         let received = session.open_read(&job.remote).await.unwrap();
+        if matches!(outcome, UploadResult::Published) && metadata_refused {
+            assert_eq!(received.entry().mode.unwrap() & 0o777, 0o600);
+            assert_ne!(received.entry().modified, Some(1_700_000_000));
+        }
         assert_eq!(
             received.entry().size,
             u64::try_from(expected.len()).unwrap()
@@ -2448,19 +2481,38 @@ async fn two_interactive_uploads_use_advertised_exclusive_links_without_rename_p
 }
 
 #[tokio::test]
-async fn interactive_uploads_report_missing_exclusive_publication_without_renaming() {
+async fn interactive_uploads_publish_free_names_using_v3_exclusive_create() {
     assert_eq!(
-        upload_pair(Peer::new(false, false), UploadResult::Unsupported).await,
+        upload_pair(Peer::new(false, false), UploadResult::Published).await,
         (0, 0)
     );
 }
 
 #[tokio::test]
-async fn interactive_uploads_stop_when_the_volume_rejects_the_link_and_has_no_native_move() {
+async fn interactive_uploads_publish_free_names_when_the_volume_rejects_links() {
     let mut peer = Peer::new(false, false);
     peer.extensions.hardlink = true;
     peer.failure = Some(PeerFailure::LinkUnsupported);
-    assert_eq!(upload_pair(peer, UploadResult::Unsupported).await, (2, 0));
+    assert_eq!(upload_pair(peer, UploadResult::Published).await, (2, 0));
+}
+
+#[tokio::test]
+async fn v3_exclusive_create_preserves_a_late_name_and_reports_interrupted_copies() {
+    let mut peer = Peer::new(false, false);
+    peer.failure = Some(PeerFailure::FreeMetadataRefused);
+    assert_eq!(upload_pair(peer, UploadResult::Published).await, (0, 0));
+    let mut peer = Peer::new(false, false);
+    peer.failure = Some(PeerFailure::FreeCreateLate);
+    assert_eq!(upload_pair(peer, UploadResult::Conflict).await, (0, 0));
+    let mut peer = Peer::new(false, false);
+    peer.failure = Some(PeerFailure::FreeCreateLateAndCloseFails);
+    assert_eq!(
+        upload_pair(peer, UploadResult::ConflictWithStage).await,
+        (0, 0)
+    );
+    let mut peer = Peer::new(false, false);
+    peer.failure = Some(PeerFailure::FreeWriteRefused);
+    assert_eq!(upload_pair(peer, UploadResult::Incomplete).await, (0, 0));
 }
 
 #[tokio::test]
@@ -2469,6 +2521,51 @@ async fn interactive_uploads_keep_a_late_file_at_the_link_destination() {
     peer.extensions.hardlink = true;
     peer.failure = Some(PeerFailure::DestinationAppears);
     assert_eq!(upload_pair(peer, UploadResult::Conflict).await, (2, 0));
+}
+
+#[tokio::test]
+async fn v3_relay_writes_the_free_name_and_keeps_an_occupied_name() {
+    use tauminus_app::ports::{CopyMeta, HostCopy};
+    let mut peer = Peer::new(false, false);
+    peer.original().data = b"original".to_vec();
+    let session = connect_sftp(peer).await;
+    assert!(!session.replacement_supported("/project").await);
+    let state = std::env::temp_dir().join(format!("tauminus-relay-{:016x}", rand::random::<u64>()));
+    let source = session.stat("/project/original").await.unwrap();
+    let job = HostCopy {
+        from: "/project/original".into(),
+        from_host: "a".into(),
+        from_login: "a".into(),
+        to: "/project/relay".into(),
+        to_host: "b".into(),
+        to_login: "b".into(),
+        state: state.clone(),
+        overwrite: false,
+        resume: false,
+        owner: 1,
+    };
+    let writer = session
+        .open_write_interactive(&job, &source, None)
+        .await
+        .unwrap();
+    writer.feed(0, b"original");
+    writer.write(0, b"original".to_vec()).await.unwrap();
+    writer.acked(8);
+    writer
+        .finish(CopyMeta {
+            mode: Some(0o640),
+            modified: source.modified,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.open_write_interactive(&job, &source, None).await,
+        Err(SftpError::Exists(_))
+    ));
+    let received = session.open_read(&job.to).await.unwrap();
+    assert_eq!(received.read(0, 8).await.unwrap(), b"original");
+    received.close().await;
+    std::fs::remove_dir_all(state).unwrap();
 }
 
 #[tokio::test]
@@ -2624,6 +2721,10 @@ enum PeerFailure {
     Rename,
     RenameWithReplacement,
     DestinationAppears,
+    FreeCreateLate,
+    FreeCreateLateAndCloseFails,
+    FreeWriteRefused,
+    FreeMetadataRefused,
     StageClose,
     StageModeWithReplacement,
     StageFstatWithReplacement,
@@ -2921,6 +3022,16 @@ impl Handler for Peer {
             self.read_opens.fetch_add(1, Ordering::SeqCst);
         }
         if flags.contains(OpenFlags::CREATE) {
+            if matches!(
+                self.failure,
+                Some(PeerFailure::FreeCreateLate | PeerFailure::FreeCreateLateAndCloseFails)
+            ) && ["/project/first", "/project/second"].contains(&path.as_str())
+            {
+                assert!(flags.contains(OpenFlags::EXCLUDE));
+                let mut late = Node::new(0o100_600);
+                late.data = b"existing destination".to_vec();
+                self.files.insert(path.clone(), late);
+            }
             self.creates.fetch_add(1, Ordering::SeqCst);
             if self.files.contains_key(&path) {
                 return Err(StatusCode::Failure.into());
@@ -2963,6 +3074,11 @@ impl Handler for Peer {
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
         self.record("close");
         let closed = self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
+        if self.failure == Some(PeerFailure::FreeCreateLateAndCloseFails)
+            && matches!(&closed, OpenHandle::File(path, flags) if flags.contains(OpenFlags::READ) && path.contains(".tauminus-part-"))
+        {
+            return Err(StatusCode::Failure.into());
+        }
         if matches!(&closed, OpenHandle::File(_, flags) if flags.contains(OpenFlags::WRITE))
             && let Some((closing, release)) = self.tighten_during_close.take()
         {
@@ -3033,6 +3149,11 @@ impl Handler for Peer {
     ) -> Result<Status, Self::Error> {
         self.record("write");
         let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
+        if self.failure == Some(PeerFailure::FreeWriteRefused)
+            && ["/project/first", "/project/second"].contains(&path.as_str())
+        {
+            return Err(StatusCode::Failure.into());
+        }
         if self.nonce_expected.swap(false, Ordering::SeqCst) {
             assert_eq!((offset, data.len()), (0, CLEANUP_TOKEN_LEN));
             self.nonce_writes.fetch_add(1, Ordering::SeqCst);
@@ -3218,6 +3339,12 @@ impl Handler for Peer {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         self.record("fsetstat");
+        if self.failure == Some(PeerFailure::FreeMetadataRefused)
+            && ["/project/first", "/project/second"]
+                .contains(&self.file_handle(&handle, OpenFlags::WRITE)?)
+        {
+            return Err(StatusCode::OpUnsupported.into());
+        }
         if let Some(size) = attrs.size {
             let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
             self.files

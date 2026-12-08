@@ -737,6 +737,10 @@ impl Sftp {
 }
 
 impl SftpPort for Sftp {
+    fn replacement_supported<'a>(&'a self, parent: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(self.can_replace_in(parent))
+    }
+
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>> {
         Box::pin(async move { self.list_dir(dir).await.map_err(Into::into) })
     }

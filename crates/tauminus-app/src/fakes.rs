@@ -268,6 +268,8 @@ pub(crate) struct FakeSftp {
     /// Fails the next transfer with this server error once `size / 2`
     /// bytes are in place, leaving the partial copy.
     pub(crate) fail: Mutex<Option<String>>,
+    pub(crate) replacement_unavailable: AtomicBool,
+    pub(crate) incomplete_on_stop: Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>,
     /// Connection drops that cut a transfer once `size / 2` bytes are in
     /// place, leaving the partial copy, one per count.
     pub(crate) cut: AtomicUsize,
@@ -629,6 +631,11 @@ impl FakeSftp {
         } else {
             0
         };
+        let visible_copy = self.incomplete_on_stop.lock().unwrap().take();
+        if let Some((stage, target)) = &visible_copy {
+            std::fs::write(stage, b"complete contents")?;
+            std::fs::write(target, b"complete")?;
+        }
         let failing = self.fail.lock().unwrap().take();
         progress.send_replace(crate::ports::TransferProgress {
             done: from,
@@ -655,7 +662,16 @@ impl FakeSftp {
                 _ = cancel.changed() => true,
             };
             if stopped {
-                result = Err(crate::ports::SftpError::Cancelled);
+                result = Err(match &visible_copy {
+                    Some((stage, target)) => {
+                        crate::ports::SftpError::PublicationIncomplete(format!(
+                            "Incomplete {}. The complete file is at {}",
+                            target.display(),
+                            stage.display()
+                        ))
+                    }
+                    None => crate::ports::SftpError::Cancelled,
+                });
                 break;
             }
             progress.send_modify(|p| p.done = at + 1);
@@ -670,6 +686,10 @@ impl FakeSftp {
 }
 
 impl crate::ports::SftpPort for FakeSftp {
+    fn replacement_supported<'a>(&'a self, _: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async { !self.replacement_unavailable.load(Ordering::SeqCst) })
+    }
+
     fn copy_directory<'a>(
         &'a self,
         path: &'a str,

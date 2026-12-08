@@ -30,7 +30,7 @@ describe("case-only destination names", () => {
   const from = { host: "", path: "/home/me" };
   const to = { host: "db", path: "/home/ops", session: 1 };
   const roots = [{ source: from, entry: { ...existing, name: "report.txt" } }];
-  const found = { ...existing, name: "report.txt", digest: "00".repeat(32) };
+  const found = { ...existing, name: "report.txt", canReplace: true, digest: "00".repeat(32) };
 
   it.each([true, false])("uses the destination's case rules (alias exists: %s)", async (alias) => {
     const client = fakeFiles();

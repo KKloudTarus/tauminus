@@ -289,12 +289,23 @@ pub type PublishLocalReplacement = fn(
     &std::fs::Metadata,
 ) -> Result<(), crate::ports::SftpError>;
 
+/// Native publication of a free destination. An exclusive-create fallback
+/// keeps its private stage when the visible copy is interrupted.
+pub type PublishNewLocal = fn(
+    &std::path::Path,
+    &std::path::Path,
+    &std::fs::Metadata,
+    Option<u32>,
+    &dyn Fn() -> bool,
+) -> Result<bool, crate::ports::SftpError>;
+
 /// Unified project file use case for local and remote hosts.
 pub struct ProjectFiles {
     hosts: Arc<dyn HostFs>,
     codec: Arc<dyn FileCodec>,
     nonce: AtomicU64,
     publish_replacement: Option<PublishLocalReplacement>,
+    publish_new: Option<PublishNewLocal>,
 }
 
 impl std::fmt::Debug for ProjectFiles {
@@ -319,6 +330,7 @@ impl ProjectFiles {
             codec,
             nonce: AtomicU64::new(0),
             publish_replacement: None,
+            publish_new: None,
         }
     }
 
@@ -326,6 +338,13 @@ impl ProjectFiles {
     #[must_use]
     pub fn with_local_replacement(mut self, publish: PublishLocalReplacement) -> Self {
         self.publish_replacement = Some(publish);
+        self
+    }
+
+    /// Supplies the desktop volume's exclusive free-name publication.
+    #[must_use]
+    pub fn with_new_local_file(mut self, publish: PublishNewLocal) -> Self {
+        self.publish_new = Some(publish);
         self
     }
 
@@ -337,6 +356,7 @@ impl ProjectFiles {
             codec: Arc::clone(&self.codec),
             nonce: AtomicU64::new(0),
             publish_replacement: self.publish_replacement,
+            publish_new: self.publish_new,
         }
     }
 
@@ -864,6 +884,7 @@ impl ProjectFiles {
             }
             output.flush().await.map_err(|e| e.to_string())?;
             let file = output.into_std().await;
+            let mut publication_mode = None;
             if scope.host == HostRef::Local {
                 if let Some(stamp) = stat.entry.modified {
                     let time = std::time::UNIX_EPOCH
@@ -877,21 +898,28 @@ impl ProjectFiles {
                     let mode = existing
                         .as_ref()
                         .map_or(mode, |existing| mode & existing.permissions().mode());
-                    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
-                        .map_err(|e| e.to_string())?;
+                    if self.publish_new.is_some() && approval.is_none() {
+                        publication_mode = Some(mode & 0o777);
+                    } else {
+                        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
             }
             if cancel.has_changed().unwrap_or(true) {
                 return Err("Transfer stopped".to_owned());
             }
             let staged = file.metadata().map_err(|e| e.to_string())?;
-            Ok((stage, staged))
+            Ok((stage, staged, file, publication_mode))
         }
         .await;
         let closed = handle.close().await;
-        let (mut stage, staged) = result?;
+        let (mut stage, staged, original_handle, publication_mode) = result?;
+        #[cfg(not(unix))]
+        drop(original_handle);
         closed.map_err(|e| e.to_string())?;
         let publish_replacement = self.publish_replacement;
+        let publish_new = self.publish_new;
         let destination = destination.to_owned();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
@@ -907,6 +935,29 @@ impl ProjectFiles {
                         error => error.to_string().into(),
                     },
                 )?;
+            } else if let Some(publish) = publish_new {
+                match publish(&stage, &destination, &staged, publication_mode, &|| {
+                    cancel.has_changed().unwrap_or(true)
+                }) {
+                    Ok(moved) => {
+                        stage.disable_cleanup(true);
+                        #[cfg(unix)]
+                        if moved && let Some(mode) = publication_mode {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            original_handle
+                                .set_permissions(std::fs::Permissions::from_mode(mode))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        #[cfg(not(unix))]
+                        let _ = moved;
+                    }
+                    Err(crate::ports::SftpError::Exists(_)) => return Err(DownloadError::Exists),
+                    Err(crate::ports::SftpError::PublicationIncomplete(note)) => {
+                        stage.disable_cleanup(true);
+                        return Err(DownloadError::PublicationIncomplete(note));
+                    }
+                    Err(error) => return Err(error.to_string().into()),
+                }
             } else {
                 stage.persist_noclobber(&destination).map_err(|error| {
                     if error.error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -1288,6 +1339,8 @@ fn publish_target(stat: &FsStat) -> PublishTarget {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DownloadError {
+    #[error("{0}")]
+    PublicationIncomplete(String),
     #[error("The destination already exists or changed during the copy")]
     Exists,
     #[error("{0}")]

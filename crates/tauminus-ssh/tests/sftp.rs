@@ -1481,6 +1481,7 @@ async fn sftp_only_folder_copies_publish_nested_bytes_and_refuse_exclusive_stagi
     else {
         return;
     };
+    assert!(!setup.sftp.replacement_supported(&setup.remote("")).await);
     let root = setup.remote("free");
     let stage = setup
         .sftp

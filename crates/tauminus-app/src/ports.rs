@@ -1983,6 +1983,12 @@ pub struct RemoteMetadata {
 
 #[derive(Debug, Error)]
 pub enum SftpError {
+    /// The destination was exclusively created. Recovery paths must survive cancellation.
+    #[error("{0}")]
+    PublicationIncomplete(String),
+    /// The destination is occupied; an unconfirmed close left the staged file for recovery.
+    #[error("{0}")]
+    ConflictWithStage(String),
     /// The server refused, with its own words.
     #[error("the server said: {0}")]
     Server(String),
@@ -2148,6 +2154,14 @@ pub trait RemoteWrite: Send + Sync + 'static {
     /// Sets mode and time, closes the file and puts it in place. It ends the
     /// copy: a later [`RemoteWrite::abort`] does nothing.
     fn finish(&self, meta: CopyMeta) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// Long free-name fallback copies may stop between writes. Atomic swaps finish once started.
+    fn finish_until(
+        &self,
+        meta: CopyMeta,
+        _stop: Option<watch::Receiver<()>>,
+    ) -> BoxFuture<'_, Result<(), SftpError>> {
+        self.finish(meta)
+    }
     /// Closes the file. `keep` leaves the partial copy and its record for a
     /// resume; otherwise both go.
     fn abort(&self, keep: bool) -> BoxFuture<'_, ()>;
@@ -2255,6 +2269,11 @@ pub enum CopyPublication {
 
 /// Files on one server, over the SFTP subsystem of a connection.
 pub trait SftpPort: Send + Sync + 'static {
+    /// Whether this destination directory supports the capture and restore used for Replace.
+    fn replacement_supported<'a>(&'a self, _parent: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
     /// At most 100 000 entries, without `.` and `..`.
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>>;
     /// As [`Self::list`], but a folder with more entries than the cap gives

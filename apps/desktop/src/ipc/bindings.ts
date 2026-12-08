@@ -1615,6 +1615,7 @@ export type EntryView_Deserialize = {
 	/**  Seconds since the epoch. */
 	modified: number | null,
 	digest: string | null,
+	canReplace: boolean | null,
 	mode: number | null,
 };
 
@@ -1628,6 +1629,7 @@ export type EntryView_Serialize = {
 	/**  Seconds since the epoch. */
 	modified: number | null,
 	digest?: string | null,
+	canReplace?: boolean | null,
 	mode: number | null,
 };
 

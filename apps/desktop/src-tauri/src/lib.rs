@@ -589,7 +589,8 @@ fn manage_projects_unavailable<R: tauri::Runtime>(app: &tauri::App<R>, reason: &
             Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
             Arc::new(fs::CharsetFileCodec),
         )
-        .with_local_replacement(tauminus_pty::publish_local_replacement),
+        .with_local_replacement(tauminus_pty::publish_local_replacement)
+        .with_new_local_file(tauminus_pty::publish_new_local_file),
     ));
     app.manage(Arc::new(tauminus_app::GitChanges::new(Arc::new(
         LocalHost::new(),
@@ -645,7 +646,8 @@ fn manage_projects<R: tauri::Runtime>(
             Arc::clone(&host_fs) as Arc<dyn tauminus_app::ports::HostFs>,
             Arc::new(fs::CharsetFileCodec),
         )
-        .with_local_replacement(tauminus_pty::publish_local_replacement),
+        .with_local_replacement(tauminus_pty::publish_local_replacement)
+        .with_new_local_file(tauminus_pty::publish_new_local_file),
     ));
     let saved = Arc::new(tauminus_app::SshHosts::new(logins, connections));
     app.manage(Arc::clone(&saved));
@@ -1090,7 +1092,10 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         .try_state::<Arc<dyn tauminus_app::ports::SshConnector>>()
         .map_or(connector, |injected| Arc::clone(&injected));
     let connections = Arc::new(tauminus_app::Connections::new(Arc::clone(&connector)));
-    app.manage(Arc::new(tauminus_app::Files::new(Arc::clone(&connections))));
+    app.manage(Arc::new(tauminus_app::Files::with_local_replacement_check(
+        Arc::clone(&connections),
+        tauminus_pty::local_replacement_supported,
+    )));
     app.manage(files::UploadState(config_dir.join("transfers")));
     app.manage(files::Home(home.clone()));
     drops::install(app);

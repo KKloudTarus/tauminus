@@ -57,7 +57,7 @@ test("copies a folder and files in one group", async ({ page }) => {
   await expect(page.getByText(/4 items .*\/home\/ops\/deploy/)).toBeVisible();
   await expect(row(page, "Destination", "app.log")).toBeVisible();
   await expect(row(page, "Destination", "notes.txt")).toBeVisible();
-  await expect(to.getByRole("row").filter({ hasText: "photos" })).toBeVisible();
+  await expect(row(page, "Destination", "photos")).toBeVisible();
   await row(page, "Destination", "photos").dblclick();
   await expect(row(page, "Destination", "cat.jpg")).toBeVisible();
   await expect(from.getByLabel("Source path")).toHaveValue("/home/me");

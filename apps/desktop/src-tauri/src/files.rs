@@ -73,6 +73,8 @@ pub(crate) struct EntryView {
     pub(crate) modified: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) can_replace: Option<bool>,
     pub(crate) mode: Option<u32>,
 }
 
@@ -88,6 +90,7 @@ impl From<RemoteEntry> for EntryView {
     fn from(entry: RemoteEntry) -> Self {
         Self {
             digest: None,
+            can_replace: None,
             name: entry.name,
             kind: entry.kind.into(),
             size: as_number(entry.size),
@@ -497,6 +500,7 @@ pub(crate) async fn transfer_existing_entries(
     }
     let sftp = id.map(|id| files.sftp(session(id))).transpose()?;
     let mut existing = Vec::new();
+    let mut supported = None;
     for name in names {
         let entry = if let Some(sftp) = &sftp {
             let path = tauminus_domain::remote_join(folder, &name);
@@ -505,6 +509,7 @@ pub(crate) async fn transfer_existing_entries(
                 .map_err(sftp_failed)?
                 .map(|metadata| EntryView {
                     digest: None,
+                    can_replace: None,
                     name,
                     kind: if metadata.kind == EntryKind::File && metadata.len.is_none() {
                         EntryKindSpec::Unknown
@@ -523,7 +528,28 @@ pub(crate) async fn transfer_existing_entries(
             }
         };
         if let Some(mut entry) = entry {
-            if fingerprint && matches!(entry.kind, EntryKindSpec::File) {
+            let replaceable = if matches!(entry.kind, EntryKindSpec::File) {
+                if let Some(known) = supported {
+                    known
+                } else {
+                    let known = if let Some(session) = &sftp {
+                        session.replacement_supported(folder).await
+                    } else {
+                        let folder = PathBuf::from(folder);
+                        tokio::task::spawn_blocking(move || {
+                            tauminus_pty::local_replacement_supported(&folder)
+                        })
+                        .await
+                        .map_err(invalid)?
+                    };
+                    supported = Some(known);
+                    known
+                }
+            } else {
+                false
+            };
+            entry.can_replace = Some(replaceable);
+            if fingerprint && replaceable {
                 let version = if let Some(sftp) = &sftp {
                     FileVersion::remote(
                         sftp.as_ref(),
@@ -596,6 +622,7 @@ fn local_entry_view(name: String, metadata: &std::fs::Metadata) -> EntryView {
         .map(|d| as_number(d.as_secs()));
     EntryView {
         digest: None,
+        can_replace: None,
         name,
         kind,
         size: as_number(metadata.len()),

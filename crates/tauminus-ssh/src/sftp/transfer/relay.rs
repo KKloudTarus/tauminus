@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::watch;
 
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -263,7 +264,7 @@ pub(in crate::sftp) async fn open_write(
     if (!job.overwrite && existing.is_some()) || !approval_matches(approval, existing.as_ref()) {
         return Err(SftpError::Exists(job.to.clone()));
     }
-    if interactive && (job.overwrite || !sftp.hardlink) {
+    if interactive && job.overwrite {
         sftp.require_exclusive_move().await?;
     }
     let now = Source {
@@ -571,13 +572,22 @@ impl Writer {
         mode: u32,
         meta: &CopyMeta,
         old: Option<&str>,
+        stop: Option<&watch::Receiver<()>>,
     ) -> (Result<(), SftpError>, Option<Proof>) {
+        let stage_read = if self.interactive && !self.job.overwrite && mode & 0o400 == 0 {
+            match super::stage_reader(&self.sftp, part).await {
+                Ok(opened) => Some(opened),
+                Err(error) => return (Err(error), None),
+            }
+        } else {
+            None
+        };
         let attrs = match self.prepare(handle, mode, meta).await {
             Ok(attrs) => attrs,
             Err(error) => return (Err(error), None),
         };
         let Some(old) = old else {
-            return (self.place(part, handle).await, None);
+            return (self.place(part, handle, stop, stage_read).await, None);
         };
         // The part file is final: its bytes, and its type, mode, owner,
         // time and size as the server reports them. The record says so
@@ -603,7 +613,7 @@ impl Writer {
         if let Err(error) = recorded {
             return (Err(error), None);
         }
-        (self.place(part, handle).await, proof)
+        (self.place(part, handle, stop, stage_read).await, proof)
     }
 
     /// Sets and verifies the open part file's mode and time. Returns its
@@ -638,12 +648,26 @@ impl Writer {
 
     /// Closes the part file and moves it to the target with a rename that
     /// fails if anything is there: [`SftpError::Exists`] then.
-    async fn place(&self, part: &str, handle: &str) -> Result<(), SftpError> {
+    async fn place(
+        &self,
+        part: &str,
+        handle: &str,
+        stop: Option<&watch::Receiver<()>>,
+        source: Option<(String, OpenGuard)>,
+    ) -> Result<(), SftpError> {
         self.sftp.raw.close(handle).await.map_err(server_error)?;
-        if self.interactive && !self.job.overwrite && self.sftp.hardlink {
+        if self.interactive && !self.job.overwrite {
             // No abort or retry may re-create a writable receipt for this path.
             self.ended.store(true, Ordering::Relaxed);
-            return super::publish_link(&self.sftp, part, &self.job.to, &self.part_record).await;
+            return super::publish_new(
+                &self.sftp,
+                part,
+                &self.job.to,
+                &self.part_record,
+                stop,
+                source,
+            )
+            .await;
         }
         if self.interactive {
             return self.sftp.move_exclusive(part, &self.job.to).await;
@@ -765,6 +789,14 @@ impl RemoteWrite for Writer {
     }
 
     fn finish(&self, meta: CopyMeta) -> BoxFuture<'_, Result<(), SftpError>> {
+        self.finish_until(meta, None)
+    }
+
+    fn finish_until(
+        &self,
+        meta: CopyMeta,
+        stop: Option<watch::Receiver<()>>,
+    ) -> BoxFuture<'_, Result<(), SftpError>> {
         Box::pin(async move {
             let (part, handle) = {
                 let slot = self.slot();
@@ -844,7 +876,7 @@ impl RemoteWrite for Writer {
             }
             let mode = copy_mode(meta.mode, judged_by);
             let (published, proof) = self
-                .publish(&part, &handle, mode, &meta, aside.as_deref())
+                .publish(&part, &handle, mode, &meta, aside.as_deref(), stop.as_ref())
                 .await;
             match (published, aside) {
                 (Ok(()), None) => {
@@ -852,6 +884,11 @@ impl RemoteWrite for Writer {
                     Ok(())
                 }
                 (Ok(()), Some(old)) => self.finish_swap(&old, proof).await,
+                (Err(error @ SftpError::Exists(_)), None)
+                    if self.interactive && !self.job.overwrite =>
+                {
+                    Err(error)
+                }
                 (Err(SftpError::Exists(_)), None) if !self.job.overwrite => {
                     self.conflict(&part, &handle).await
                 }

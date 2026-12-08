@@ -16,7 +16,10 @@ fn files() -> (Arc<FakeConnector>, Files) {
     let connections = Arc::new(Connections::new(
         Arc::clone(&connector) as Arc<dyn SshConnector>
     ));
-    (connector, Files::new(connections))
+    (
+        connector,
+        Files::with_local_replacement_check(connections, |_| true),
+    )
 }
 
 fn sftp(connector: &FakeConnector) -> Arc<FakeSftp> {
@@ -1667,6 +1670,44 @@ mod host_to_host {
     }
 
     #[tokio::test]
+    async fn an_unavailable_destination_move_keeps_replace_disabled_on_queue_conflicts() {
+        let (connector, files, from, to) = two_hosts(8).await;
+        let dst = side(&connector, 1);
+        dst.sftp
+            .replacement_unavailable
+            .store(true, Ordering::SeqCst);
+        dst.sftp.store.files.lock().unwrap().insert(
+            "/out/a.bin".into(),
+            FakeFile {
+                data: b"original".to_vec(),
+                ..FakeFile::default()
+            },
+        );
+        let id = files
+            .copy_as(
+                (from, "/srv/a.bin"),
+                (to, "/out"),
+                false,
+                "/tmp/s".into(),
+                Some(("a.bin", None)),
+            )
+            .unwrap();
+        let row = until(&files, id, |row| row.status == TransferStatus::Conflict).await;
+        assert!(row.conflict_version.is_none());
+        assert!(
+            files
+                .resolve_conflict(id, row.revision, ConflictChoice::Replace, prompter())
+                .await
+                .is_err()
+        );
+        assert!(dst.sftp.store.reads.lock().unwrap().is_empty());
+        assert_eq!(
+            dst.sftp.store.files.lock().unwrap()["/out/a.bin"].data,
+            b"original"
+        );
+    }
+
+    #[tokio::test]
     async fn a_stalled_conflict_fingerprint_frees_the_worker_and_closes_when_skipped() {
         let (connector, files, from, to) = two_hosts(1000).await;
         files.set_limits(limits(1));
@@ -2514,6 +2555,36 @@ async fn pause_resume_cancel_and_retry_never_run_more_than_the_limit() {
         )),
         "{states:?}"
     );
+}
+
+#[tokio::test]
+async fn cancelling_during_visible_publication_preserves_the_receipt_and_stage() {
+    let (connector, files) = files();
+    let id = open(&files).await;
+    let fake = sftp(&connector);
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join("ready");
+    let target = dir.path().join("download");
+    let note = format!(
+        "Incomplete {}. The complete file is at {}",
+        target.display(),
+        stage.display()
+    );
+    *fake.incomplete_on_stop.lock().unwrap() = Some((stage.clone(), target.clone()));
+    *fake.delay.lock().unwrap() = Duration::from_secs(12);
+    let transfer = download(&files, id, "download");
+    until(&files, transfer, |row| row.progress.done > 0).await;
+    assert!(files.cancel(transfer));
+    until(&files, transfer, |row| row.status == TransferStatus::Failed).await;
+    let row = files
+        .transfers()
+        .into_iter()
+        .find(|r| r.id == transfer)
+        .unwrap();
+    assert_eq!(row.cause.as_deref(), Some(note.as_str()));
+    assert_eq!(fake.discard_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(stage).unwrap(), b"complete contents");
+    assert_eq!(std::fs::read(target).unwrap(), b"complete");
 }
 
 /// Starts a download that has run, then cancels it while `discard` is slow.

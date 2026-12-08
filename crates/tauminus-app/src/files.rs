@@ -500,6 +500,7 @@ struct State {
 }
 
 struct Inner {
+    local_replacement_supported: fn(&Path) -> bool,
     fingerprints: Arc<tokio::sync::Semaphore>,
     retirements: watch::Sender<()>,
     connections: Arc<Connections>,
@@ -564,8 +565,17 @@ impl Inner {
 
 impl Files {
     pub fn new(connections: Arc<Connections>) -> Self {
+        Self::with_local_replacement_check(connections, |_| false)
+    }
+
+    /// Supplies the native destination-volume check used before offering Replace.
+    pub fn with_local_replacement_check(
+        connections: Arc<Connections>,
+        local_replacement_supported: fn(&Path) -> bool,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                local_replacement_supported,
                 retirements: watch::channel(()).0,
                 connections,
                 state: Mutex::default(),
@@ -2392,6 +2402,9 @@ fn start_project_download(
             let mut state = inner.lock();
             let outcome = match result {
                 Ok(Ok(())) => TransferOutcome::Done,
+                Ok(Err(crate::project_files::DownloadError::PublicationIncomplete(note))) => {
+                    TransferOutcome::Failed(note)
+                }
                 _ if state.machine.stop_of(id).is_some() => TransferOutcome::Stopped,
                 Ok(Err(crate::project_files::DownloadError::Exists)) if conflicts => {
                     TransferOutcome::Conflict("The destination already exists".to_owned())
@@ -2470,10 +2483,14 @@ async fn work(inner: Arc<Inner>, run: Run) {
         let progress = *run.progress.borrow();
         progress.done >= progress.total
     };
+    let keep_publication = matches!(&ended, Ended::Ran(Err(SftpError::PublicationIncomplete(_))));
     let mut outcome = match ended {
         Ended::Ran(Ok(_)) if finished_ok => TransferOutcome::Done,
         Ended::Ran(Ok(_)) => TransferOutcome::Failed("the file arrived incomplete".to_owned()),
         Ended::Ran(Err(SftpError::Cancelled)) => TransferOutcome::Stopped,
+        Ended::Ran(Err(SftpError::ConflictWithStage(note))) if run.target.conflicts => {
+            TransferOutcome::Conflict(note)
+        }
         Ended::Ran(Err(error @ SftpError::Exists(_))) if run.target.conflicts => {
             TransferOutcome::Conflict(error.to_string())
         }
@@ -2501,7 +2518,9 @@ async fn work(inner: Arc<Inner>, run: Run) {
     let clean = matches!(outcome, TransferOutcome::Done);
     let (status, discard, fingerprint) = {
         let mut state = inner.lock();
-        if matches!(outcome, TransferOutcome::Failed(_)) && state.machine.stop_of(run.id).is_some()
+        if !keep_publication
+            && matches!(outcome, TransferOutcome::Failed(_))
+            && state.machine.stop_of(run.id).is_some()
         {
             outcome = TransferOutcome::Stopped;
         }

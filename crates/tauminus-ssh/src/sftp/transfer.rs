@@ -146,14 +146,13 @@ pub(super) async fn download(
     if let Some(seconds) = remote.modified {
         file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))?;
     }
-    let staged = approval.map(|_| file.metadata()).transpose()?;
+    let staged = file.metadata()?;
     #[cfg(not(unix))]
     drop(file);
     if cancel.has_changed().unwrap_or(true) {
         return Err(SftpError::Cancelled);
     }
-    let fresh = if let (Some(approval), Some(baseline), Some(staged)) = (approval, baseline, staged)
-    {
+    let fresh = if let (Some(approval), Some(baseline)) = (approval, baseline) {
         let stage = part.clone();
         let destination = job.local.clone();
         tokio::task::spawn_blocking(move || {
@@ -172,7 +171,16 @@ pub(super) async fn download(
         .map_err(std::io::Error::other)??;
         false
     } else {
-        commit(&part, &job.local, job.overwrite, interactive).await?
+        commit(
+            &part,
+            &job.local,
+            job.overwrite,
+            interactive,
+            staged,
+            remote.mode,
+            cancel,
+        )
+        .await?
     };
     #[cfg(unix)]
     if fresh && let Some(mode) = remote.mode {
@@ -473,21 +481,20 @@ async fn commit(
     local: &Path,
     overwrite: bool,
     interactive: bool,
+    staged: std::fs::Metadata,
+    mode: Option<u32>,
+    cancel: watch::Receiver<()>,
 ) -> Result<bool, SftpError> {
     if interactive && !overwrite {
         let from = part.to_owned();
         let to = local.to_owned();
-        return tokio::task::spawn_blocking(move || tauminus_pty::move_local_exclusive(&from, &to))
-            .await
-            .map_err(std::io::Error::other)?
-            .map(|()| true)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    SftpError::Exists(local.display().to_string())
-                } else {
-                    error.into()
-                }
-            });
+        return tokio::task::spawn_blocking(move || {
+            tauminus_pty::publish_new_local_file(&from, &to, &staged, mode, &|| {
+                cancel.has_changed().unwrap_or(true)
+            })
+        })
+        .await
+        .map_err(std::io::Error::other)?;
     }
     match tokio::fs::hard_link(part, local).await {
         Ok(()) => {
@@ -762,7 +769,7 @@ pub(super) async fn upload(
             return Err(SftpError::Exists(job.remote.clone()));
         }
     }
-    if interactive && (job.overwrite || !sftp.hardlink) {
+    if interactive && job.overwrite {
         sftp.require_exclusive_move().await?;
     }
     let now = Source {
@@ -849,10 +856,25 @@ pub(super) async fn upload(
         .await?;
         return Ok(copied);
     }
+    // A source with an owner-unreadable final mode can still be transferred.
+    // Open the read handle while the private stage is readable; keep it through publication.
+    let stage_read = if interactive && !job.overwrite && local_mode(&local) & 0o400 == 0 {
+        Some(stage_reader(sftp, &part).await?)
+    } else {
+        None
+    };
     finish_upload(sftp, &handle, existing.as_ref(), &local).await?;
     if interactive {
-        if !job.overwrite && sftp.hardlink {
-            publish_link(sftp, &part, &job.remote, &part_record).await?;
+        if !job.overwrite {
+            publish_new(
+                sftp,
+                &part,
+                &job.remote,
+                &part_record,
+                Some(&cancel),
+                stage_read,
+            )
+            .await?;
         } else {
             sftp.move_exclusive(&part, &job.remote).await?;
         }
@@ -870,58 +892,230 @@ pub(super) async fn upload(
     Ok(copied)
 }
 
-/// Publish a closed partial file using the advertised no-clobber link operation.
-/// Retire its writable resume receipt before sending the request: a lost reply
-/// may leave the partial and the public name referring to the same file.
-async fn publish_link(
+async fn stage_reader(sftp: &Sftp, part: &str) -> Result<(String, OpenGuard), SftpError> {
+    let handle = sftp
+        .raw
+        .open(part, OpenFlags::READ, FileAttributes::default())
+        .await
+        .map_err(server_error)?
+        .handle;
+    let guard = OpenGuard::new(sftp, None);
+    guard.set_handle(&handle);
+    Ok((handle, guard))
+}
+
+/// Copy an already completed stage using two open handles. A v3 RENAME
+/// failure does not identify why it refused an occupied probe name. EXCL
+/// establishes the no-replace contract on the actual destination instead.
+async fn publish_free_copy(
+    sftp: &Sftp,
+    part: &str,
+    target: &str,
+    stop: Option<&watch::Receiver<()>>,
+    reader: &mut Option<(String, OpenGuard)>,
+) -> Result<bool, SftpError> {
+    let cancelled = || stop.is_some_and(|s| s.has_changed().unwrap_or(true));
+    if cancelled() {
+        return Err(SftpError::Cancelled);
+    }
+    match sftp.try_move_exclusive(part, target).await {
+        Ok(true) => return Ok(false),
+        Ok(false) => {}
+        Err(e @ SftpError::Exists(_)) => return Err(e),
+        Err(error) => {
+            return Err(SftpError::PublicationIncomplete(format!(
+                "The server did not confirm the move from {part} to {target} ({error}). Check both names before retrying."
+            )));
+        }
+    }
+    if reader.is_none() {
+        *reader = Some(stage_reader(sftp, part).await?);
+    }
+    let source = reader.as_ref().ok_or(SftpError::Changed)?.0.as_str();
+    let attrs = sftp.raw.fstat(source).await.map_err(server_error)?.attrs;
+    let size = attrs.size.ok_or(SftpError::Changed)?;
+    if !attrs.is_regular() {
+        return Err(SftpError::Changed);
+    }
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    let permissions = Some(attrs.permissions.unwrap_or(0o600) & 0o777);
+    if cancelled() {
+        return Err(SftpError::Cancelled);
+    }
+    let create = sftp
+        .raw
+        .open(
+            target,
+            flags,
+            FileAttributes {
+                permissions: Some(0o600),
+                ..FileAttributes::default()
+            },
+        )
+        .await;
+    let output = match create {
+        Ok(opened) => opened.handle,
+        Err(error @ RawError::Status(_)) => {
+            if sftp.raw.lstat(target).await.is_ok() {
+                return Err(SftpError::Exists(target.to_owned()));
+            }
+            return Err(server_error(error));
+        }
+        Err(error) => {
+            return Err(SftpError::PublicationIncomplete(format!(
+                "The server did not confirm creation of {target} ({error}). Check the destination; the completed file is at {part}"
+            )));
+        }
+    };
+    let output_guard = OpenGuard::new(sftp, None);
+    output_guard.set_handle(&output);
+    let copied = async {
+        let opened = sftp
+            .raw
+            .fstat(output.as_str())
+            .await
+            .map_err(server_error)?
+            .attrs;
+        if !opened.is_regular()
+            || opened.size != Some(0)
+            || opened.permissions.is_none_or(|mode| mode & 0o7177 != 0)
+        {
+            return Err(SftpError::Changed);
+        }
+        let chunk = sftp.read_len.min(sftp.write_len);
+        let mut offset = 0;
+        while offset < size {
+            if cancelled() {
+                return Err(SftpError::Cancelled);
+            }
+            let count = u32::try_from((size - offset).min(u64::from(chunk))).unwrap_or(chunk);
+            let data = sftp
+                .raw
+                .read(source, offset, count)
+                .await
+                .map_err(server_error)?
+                .data;
+            if data.is_empty() || data.len() > count as usize {
+                return Err(SftpError::Changed);
+            }
+            if cancelled() {
+                return Err(SftpError::Cancelled);
+            }
+            let bytes = data.len() as u64;
+            sftp.raw
+                .write(output.as_str(), offset, data)
+                .await
+                .map_err(server_error)?;
+            offset += bytes;
+        }
+        let meta = FileAttributes {
+            permissions,
+            atime: attrs.atime.zip(attrs.mtime).map(|t| t.0),
+            mtime: attrs.atime.zip(attrs.mtime).map(|t| t.1),
+            ..FileAttributes::default()
+        };
+        // Some servers refuse SETSTAT on a newly created private file.
+        // The mode and size on the open handle decide whether it is usable.
+        let _ = sftp.raw.fsetstat(output.as_str(), meta).await;
+        let received = sftp
+            .raw
+            .fstat(output.as_str())
+            .await
+            .map_err(server_error)?
+            .attrs;
+        if received.size != Some(size)
+            || !received.is_regular()
+            || received
+                .permissions
+                .is_none_or(|mode| mode & 0o7777 & !permissions.unwrap_or(0o600) != 0)
+        {
+            return Err(SftpError::Changed);
+        }
+        sftp.raw
+            .close(output.as_str())
+            .await
+            .map_err(server_error)?;
+        output_guard.disarm();
+        if received.permissions.map(|p| p & 0o777) != permissions || received.mtime != attrs.mtime {
+            tracing::warn!(%target, requested_mode=?permissions, actual_mode=?received.permissions,
+                requested_time=?attrs.mtime, actual_time=?received.mtime, "published with server-provided metadata");
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = copied {
+        // The public name may now refer to somebody else's file. Do not
+        // reopen or unlink it; the completed stage remains available.
+        return Err(SftpError::PublicationIncomplete(format!(
+            "Could not finish {target} ({error}). The destination may be incomplete; the completed file is at {part}"
+        )));
+    }
+    Ok(true)
+}
+
+/// Retire the writable receipt before publication: a lost link reply may
+/// leave a public alias to the stage. Close any private reader before cleanup
+/// because some servers refuse to remove an open file.
+async fn publish_new(
     sftp: &Sftp,
     part: &str,
     target: &str,
     part_record: &Path,
+    stop: Option<&watch::Receiver<()>>,
+    mut reader: Option<(String, OpenGuard)>,
 ) -> Result<(), SftpError> {
     remove_if_file(part_record).await?;
-    match sftp.hardlink(part, target).await {
-        Ok(()) => {
-            if let Err(error) = sftp.raw.remove(part).await
-                && !relay::is_absent(&error)
-            {
-                return Err(SftpError::Server(format!(
-                    "The file was published at {target}. Its staging name {part} could not be removed: {error}"
-                )));
-            }
-            Ok(())
-        }
-        Err(error @ RawError::Status(_)) => {
-            // A volume can reject hard links even when the server advertises
-            // the extension. Only try a native no-replace move at an absent target.
-            match sftp.raw.lstat(target).await {
-                Ok(_) => {
-                    remove_part(sftp, part).await?;
-                    return Err(SftpError::Exists(target.to_owned()));
-                }
-                Err(missing) if relay::is_absent(&missing) => {}
-                Err(lookup) => {
-                    remove_part(sftp, part).await?;
-                    return Err(server_error(lookup));
-                }
-            }
-            match sftp.move_exclusive(part, target).await {
-                Ok(()) => Ok(()),
-                Err(failure @ SftpError::Exists(_)) => {
-                    remove_part(sftp, part).await?;
-                    Err(failure)
-                }
-                Err(failure) => {
-                    remove_part(sftp, part).await?;
-                    Err(SftpError::Server(format!(
-                        "Could not publish {target} by link ({error}) or exclusive move ({failure})"
-                    )))
-                }
+    let result = async {
+        if sftp.hardlink {
+            match sftp.hardlink(part, target).await {
+                Ok(()) => return Ok(true),
+                Err(RawError::Status(_)) => match sftp.raw.lstat(target).await {
+                    Ok(_) => return Err(SftpError::Exists(target.to_owned())),
+                    Err(missing) if relay::is_absent(&missing) => {}
+                    Err(lookup) => return Err(SftpError::PublicationIncomplete(format!(
+                        "Could not establish whether {target} exists ({lookup}). The staging name is at {part}"
+                    ))),
+                },
+                Err(error) => return Err(SftpError::PublicationIncomplete(format!(
+                    "The server did not confirm whether {target} was published ({error}). Check the destination and staging name {part}."
+                ))),
             }
         }
-        Err(error) => Err(SftpError::Server(format!(
-            "The server did not confirm whether {target} was published ({error}). Check it before removing the staging name {part}."
-        ))),
+        publish_free_copy(sftp, part, target, stop, &mut reader).await
+    }.await;
+    if let Some((handle, guard)) = reader {
+        match sftp.raw.close(handle.as_str()).await {
+            Ok(_) => guard.disarm(),
+            Err(error) => {
+                // The guard retries CLOSE without unlinking the staged name.
+                return match result {
+                    Err(SftpError::Exists(_)) => Err(SftpError::ConflictWithStage(format!(
+                        "{target} already exists. The server did not confirm closing {part} ({error}); the staged file is kept."
+                    ))),
+                    Err(previous) => Err(SftpError::PublicationIncomplete(format!(
+                        "{previous}. The close of {part} was not confirmed ({error}); check {target} and {part}."
+                    ))),
+                    Ok(_) => Err(SftpError::PublicationIncomplete(format!(
+                        "Published {target}, but the server did not confirm closing {part} ({error}). Check both names."
+                    ))),
+                };
+            }
+        }
+    }
+    match result {
+        Ok(true) => match sftp.raw.remove(part).await {
+            Ok(_) => Ok(()),
+            Err(e) if relay::is_absent(&e) => Ok(()),
+            Err(e) => Err(SftpError::PublicationIncomplete(format!(
+                "The file was published at {target}. Its staging name {part} could not be removed: {e}"
+            ))),
+        },
+        Ok(false) => Ok(()),
+        Err(e @ SftpError::Exists(_)) => {
+            remove_part(sftp, part).await?;
+            Err(e)
+        }
+        Err(e) => Err(e),
     }
 }
 

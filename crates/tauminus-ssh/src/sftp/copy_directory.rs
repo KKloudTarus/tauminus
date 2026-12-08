@@ -132,6 +132,31 @@ fn an_incomplete_move_reply_reconnects_only_when_transport_closed() {
     assert!(matches!(directory_reply(&done, || true), Ok("OK")));
 }
 
+async fn cached_helper(
+    cell: &tokio::sync::OnceCell<bool>,
+    probe: impl Future<Output = Result<bool, String>>,
+) -> bool {
+    cell.get_or_try_init(|| probe)
+        .await
+        .copied()
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_helper_probe_timeout_is_retried_without_reconnecting() {
+    let cell = tokio::sync::OnceCell::new();
+    assert!(!cached_helper(&cell, async { Err("remote command timed out".into()) }).await);
+    assert!(cell.get().is_none());
+    assert!(cached_helper(&cell, async { Ok(true) }).await);
+    assert!(
+        cached_helper(&cell, async {
+            panic!("confirmed capability was probed again")
+        })
+        .await
+    );
+}
+
 impl Sftp {
     fn transfer_transport_closed(&self) -> bool {
         *self.closed_rx.borrow()
@@ -142,25 +167,20 @@ impl Sftp {
     }
 
     async fn has_directory_helper(&self) -> bool {
-        *self
-            .directory_helper
-            .get_or_init(|| async {
-                let Some(connection) = &self.connection else {
-                    return false;
-                };
-                let Ok(result) = connection
-                    .exec_capture(
-                        &python_command(&HEXLOWER.encode(PROBE.as_bytes()), &[]),
-                        Duration::from_secs(5),
-                        2048,
-                    )
-                    .await
-                else {
-                    return false;
-                };
-                framed_token(&result, "__TAUMINUS_DIR_BEGIN__", "__TAUMINUS_DIR_END__") == Ok("OK")
-            })
-            .await
+        cached_helper(&self.directory_helper, async {
+            let Some(connection) = &self.connection else {
+                return Ok(false);
+            };
+            let result = connection
+                .exec_capture(
+                    &python_command(&HEXLOWER.encode(PROBE.as_bytes()), &[]),
+                    Duration::from_secs(5),
+                    2048,
+                )
+                .await?;
+            Ok(framed_token(&result, "__TAUMINUS_DIR_BEGIN__", "__TAUMINUS_DIR_END__") == Ok("OK"))
+        })
+        .await
     }
 
     pub(super) async fn directory_request(
@@ -170,6 +190,7 @@ impl Sftp {
     ) -> Result<String, SftpError> {
         let connection = self.connection.as_ref().ok_or(SftpError::Closed)?;
         let destination = args[1];
+        let checking_move = matches!(args[0], "move-file" | "probe-file");
         let encoded: Vec<_> = args.iter().map(|s| HEXLOWER.encode(s.as_bytes())).collect();
         let args: Vec<_> = encoded.iter().map(String::as_str).collect();
         let command = python_command(&HEXLOWER.encode(HELPER.as_bytes()), &args);
@@ -207,6 +228,7 @@ impl Sftp {
             "DENIED" => Err(SftpError::Server(
                 "Permission denied when writing the destination".into(),
             )),
+            "UNSUPPORTED" if checking_move => Ok(reply.into()),
             "UNSUPPORTED" => Err(SftpError::Server(
                 "The server does not support an exclusive move at this destination".into(),
             )),
@@ -246,15 +268,56 @@ impl Sftp {
     /// Both names are beside a fresh SFTP marker. The helper verifies that
     /// marker through its pinned parent before calling the OS no-replace move.
     pub(super) async fn move_exclusive(&self, from: &str, to: &str) -> Result<(), SftpError> {
+        if self.try_move_exclusive(from, to).await? {
+            Ok(())
+        } else {
+            Err(SftpError::Server(
+                "The server cannot move the file exclusively at this destination".into(),
+            ))
+        }
+    }
+
+    pub(super) async fn try_move_exclusive(&self, from: &str, to: &str) -> Result<bool, SftpError> {
+        if !self.has_directory_helper().await {
+            return if self.transfer_transport_closed() {
+                Err(SftpError::Closed)
+            } else {
+                Ok(false)
+            };
+        }
+        let source = from.rsplit('/').next().ok_or(SftpError::Changed)?;
+        if tauminus_domain::remote_parent(from) != tauminus_domain::remote_parent(to)
+            || !from.starts_with('/')
+        {
+            return Err(SftpError::Changed);
+        }
+        self.file_move_request("move-file", to, source).await
+    }
+
+    pub(super) async fn can_replace_in(&self, parent: &str) -> bool {
+        if !self.has_directory_helper().await {
+            return false;
+        }
+        let target = tauminus_domain::remote_join(parent, ".tauminus-probe");
+        self.file_move_request("probe-file", &target, "")
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn file_move_request(
+        &self,
+        action: &str,
+        to: &str,
+        source: &str,
+    ) -> Result<bool, SftpError> {
         use rand::RngExt;
         use russh_sftp::protocol::{FileAttributes, OpenFlags};
         use tauminus_domain::{remote_join, remote_parent};
 
         let parent = remote_parent(to).ok_or(SftpError::Changed)?;
-        if remote_parent(from) != Some(parent) || !to.starts_with('/') || !from.starts_with('/') {
+        if !to.starts_with('/') {
             return Err(SftpError::Changed);
         }
-        self.require_exclusive_move().await?;
         let marker_name = format!(".tauminus-move-{:032x}", rand::rng().random::<u128>());
         let marker = remote_join(parent, &marker_name);
         let nonce = format!("{:032x}", rand::rng().random::<u128>());
@@ -280,9 +343,8 @@ impl Sftp {
             .close(file.handle.as_str())
             .await
             .map_err(super::server_error)?;
-        let source = from.rsplit('/').next().ok_or(SftpError::Changed)?;
         let result = self
-            .directory_request(&["move-file", to, source, &marker_name, &nonce], None)
+            .directory_request(&[action, to, source, &marker_name, &nonce], None)
             .await;
         let cleanup = self.raw.remove(marker.as_str()).await;
         guard.disarm();
@@ -290,7 +352,8 @@ impl Sftp {
             tracing::warn!(%marker, ?error, "could not remove the exclusive move marker");
         }
         match result?.as_str() {
-            "OK" => Ok(()),
+            "OK" => Ok(true),
+            "UNSUPPORTED" => Ok(false),
             _ => Err(SftpError::Changed),
         }
     }

@@ -49,6 +49,130 @@ pub fn move_local_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Checks the local volume with disposable files in the destination directory.
+#[must_use]
+pub fn local_replacement_supported(parent: &Path) -> bool {
+    let probe = || -> std::io::Result<()> {
+        let dir = tempfile::Builder::new()
+            .prefix(".tauminus-probe-")
+            .tempdir_in(parent)?;
+        let source = dir.path().join("source");
+        std::fs::File::create_new(&source)?;
+        move_local_exclusive(&source, &dir.path().join("published"))
+    };
+    probe().is_ok()
+}
+
+/// Publishes a free name on volumes without exclusive rename or hard links.
+/// The exclusive-create fallback writes only to the handle it opened. A failed
+/// copy retains the stage and reports the possibly incomplete visible name.
+///
+/// # Errors
+/// The name is occupied, the staging file changed, or the volume refused a write.
+pub fn publish_new_local_file(
+    stage: &Path,
+    destination: &Path,
+    staged: &std::fs::Metadata,
+    mode: Option<u32>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<bool, SftpError> {
+    publish_new_local_with(
+        stage,
+        destination,
+        staged,
+        mode,
+        stopped,
+        move_local_exclusive,
+    )
+}
+
+fn publish_new_local_with(
+    stage: &Path,
+    destination: &Path,
+    staged: &std::fs::Metadata,
+    mode: Option<u32>,
+    stopped: &dyn Fn() -> bool,
+    exclusive: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<bool, SftpError> {
+    use std::{fs, io};
+    match exclusive(stage, destination) {
+        Ok(()) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(SftpError::Exists(destination.display().to_string()));
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Unsupported
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+            ) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut input = fs::File::open(stage)?;
+    if !FileVersion::same_local_file(staged, &input.metadata()?) {
+        return Err(SftpError::Changed);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    if stopped() {
+        return Err(SftpError::Cancelled);
+    }
+    let mut output = options.open(destination).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            SftpError::Exists(destination.display().to_string())
+        } else {
+            e.into()
+        }
+    })?;
+    let mut copy = || -> io::Result<()> {
+        use std::io::{Read as _, Write as _};
+        let mut count = 0;
+        let mut bytes = vec![0; 64 * 1024];
+        loop {
+            if stopped() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let read = input.read(&mut bytes)?;
+            if read == 0 {
+                break;
+            }
+            output.write_all(&bytes[..read])?;
+            count += read as u64;
+        }
+        if count != staged.len() || !FileVersion::same_local_file(staged, &input.metadata()?) {
+            return Err(io::Error::other(
+                "The staged file changed during publication",
+            ));
+        }
+        output.set_modified(staged.modified()?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            output.set_permissions(fs::Permissions::from_mode(
+                mode.unwrap_or_else(|| staged.permissions().mode()) & 0o777,
+            ))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        output.sync_all()
+    };
+    copy().map_err(|error| SftpError::PublicationIncomplete(format!(
+        "Could not finish {} ({error}). The destination may be incomplete; the staged file is at {}",
+        destination.display(), stage.display()
+    )))?;
+    drop(input);
+    if FileVersion::same_local_file(staged, &fs::symlink_metadata(stage)?) {
+        fs::remove_file(stage)?;
+    }
+    Ok(false)
+}
+
 /// Publishes a staged local file after checking the object actually moved
 /// out of the destination. Both publication and restoration preserve an entry
 /// that appears at the destination while the original is held for verification.
@@ -229,6 +353,49 @@ fn publish_local_replacement_with(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_volume_without_exclusive_moves_publishes_free_names_and_keeps_late_arrivals() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let target = dir.path().join("target");
+        let unsupported = |_: &Path, _: &Path| Err(std::io::ErrorKind::Unsupported.into());
+        fs::write(&stage, b"incoming").unwrap();
+        let info = fs::metadata(&stage).unwrap();
+        assert!(
+            !publish_new_local_with(&stage, &target, &info, Some(0o640), &|| false, unsupported)
+                .unwrap()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"incoming");
+        assert!(!stage.exists());
+        fs::write(&stage, b"next").unwrap();
+        let info = fs::metadata(&stage).unwrap();
+        assert!(matches!(
+            publish_new_local_with(&stage, &target, &info, None, &|| false, unsupported),
+            Err(SftpError::Exists(_))
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"incoming");
+        assert_eq!(fs::read(&stage).unwrap(), b"next");
+        assert!(local_replacement_supported(dir.path()));
+    }
+
+    #[test]
+    fn an_interrupted_fallback_keeps_the_stage_and_a_bounded_visible_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let target = dir.path().join("target");
+        let data = vec![0x52; 193_000];
+        fs::write(&stage, &data).unwrap();
+        let info = fs::metadata(&stage).unwrap();
+        let stopped = || fs::metadata(&target).is_ok_and(|m| m.len() > 0);
+        let error = publish_new_local_with(&stage, &target, &info, None, &stopped, |_, _| {
+            Err(std::io::ErrorKind::Unsupported.into())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("may be incomplete"));
+        assert_eq!(fs::read(&stage).unwrap(), data);
+        assert_eq!(fs::read(&target).unwrap(), &data[..64 * 1024]);
+    }
 
     fn stage_in(folder: &Path) -> tempfile::TempPath {
         tempfile::NamedTempFile::new_in(folder)

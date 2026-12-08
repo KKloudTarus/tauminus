@@ -11,8 +11,8 @@ export interface Location {
   path: string;
 }
 export type Picked = Pick<EntryView, "name" | "kind"> &
-  Partial<Pick<EntryView, "mode" | "modified" | "size" | "digest">>;
-export async function listAt(client: FilesClient, loc: Location): Promise<Listing> {
+  Partial<Pick<EntryView, "mode" | "modified" | "size" | "digest" | "canReplace">>;
+async function listAt(client: FilesClient, loc: Location): Promise<Listing> {
   return loc.host ? client.list(handle(loc), loc.path) : client.localList(loc.path);
 }
 function handle(loc: Location): number {
@@ -203,6 +203,7 @@ export async function copyWithConflicts(
         existing,
         canReplace:
           existing.kind === "file" &&
+          existing.canReplace === true &&
           existing.size != null &&
           entry.kind === "file" &&
           !planned.has(name) &&
@@ -226,6 +227,7 @@ export async function copyWithConflicts(
     if (
       !canQueue() ||
       !found?.digest ||
+      found.canReplace !== true ||
       found.kind !== "file" ||
       found.name !== expected.name ||
       found.size !== expected.size ||

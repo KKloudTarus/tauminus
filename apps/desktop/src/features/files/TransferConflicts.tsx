@@ -97,7 +97,7 @@ export function TransferConflicts({
         </>
       }
     >
-      <div className="sftp-actions" aria-label="Apply to all conflicts">
+      <div className="sftp-actions" role="group" aria-label="Apply to all conflicts">
         {choices.map(([choice, label]) => (
           <Button
             key={choice}
@@ -146,7 +146,9 @@ export function TransferConflicts({
                               ? "Replace requires two regular files."
                               : unavailable.has(index) || existing.size == null
                                 ? "The destination file's contents could not be verified."
-                                : "Another selected file already uses this destination.",
+                                : existing.canReplace !== true
+                                  ? "Replace is unavailable at this destination."
+                                  : "Another selected file already uses this destination.",
                         }
                       : {})}
                     onChange={() => void choose([index], choice)}
