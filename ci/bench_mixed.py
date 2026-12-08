@@ -50,12 +50,16 @@ def check(report):
     # in the elapsed count even though the user observed the stall.
     slots = max(1, math.floor((end - start) * 60 / 1000 + 0.5))
     missing = max(0, slots - shown)
-    effective = max(missing / slots, frames or 0)
+    stalled = lost / slots
+    effective = max(missing / slots, stalled, frames or 0)
     report["frameBudget"] = {"expectedAt60Hz": slots, "observed": shown,
                              "elapsedMissing": missing, "gapDroppedShare": frames,
+                             "stalledShareAt60Hz": stalled,
                              "droppedShare": effective}
     if missing / slots >= .05:
         failures.append(f"missing {missing}/{slots} elapsed 60 Hz frames, budget <5%")
+    if stalled >= .05:
+        failures.append(f"stalls lost {lost}/{slots} fixed 60 Hz frames, budget <5%")
     # Each refresh gap rounds to the nearest 60 Hz period in FrameCounter.
     # It therefore accounts for at most (1.5 + its dropped frames) periods.
     if (shown <= 0 or lost < 0 or not math.isclose(frames or 0, lost / (shown + lost))

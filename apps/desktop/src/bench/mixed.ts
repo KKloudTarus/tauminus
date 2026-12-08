@@ -68,7 +68,9 @@ export async function mixedLoad<T>(
           return true;
         const rect = element.getBoundingClientRect();
         return (
-          rect.width <= 0 || rect.height <= 0 || getComputedStyle(element).visibility !== "visible"
+          rect.width <= 0 ||
+          rect.height <= 0 ||
+          !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })
         );
       })
     )

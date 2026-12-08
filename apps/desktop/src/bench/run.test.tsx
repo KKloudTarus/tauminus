@@ -3,7 +3,7 @@
 
 import { Terminal } from "@xterm/xterm";
 import { TerminalController } from "@/features/terminal/controller.ts";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { Workbench } from "@/app/workbench.ts";
 import { openSettingsStorage } from "@/app/settings-storage.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
@@ -330,6 +330,10 @@ it("excludes a finished flood pane even while its old y lines remain on screen",
   expect(mixedFlooding(panes)).toBe(true);
   const host = panes[1].terminal.element!.parentElement!;
   const parent = host.parentElement!;
+  host.style.opacity = "0";
+  expect(mixedFlooding(panes)).toBe(false);
+  host.style.opacity = "";
+  expect(mixedFlooding(panes)).toBe(true);
   host.remove();
   expect(mixedFlooding(panes)).toBe(false);
   parent.append(host);
@@ -370,6 +374,32 @@ it("records when the quiet pane receives each input throughout a mixed scenario"
   expect(result.droppedShare).toBe(
     coverage.droppedFrames / (result.frames + coverage.droppedFrames),
   );
+});
+
+it("bounds the mixed frame window by delivered callbacks when the display clock lags", async () => {
+  const nativeFrame = window.requestAnimationFrame.bind(window);
+  const frames = vi
+    .spyOn(window, "requestAnimationFrame")
+    .mockImplementation((callback) => nativeFrame((at) => callback(at - 2000)));
+  try {
+    const before = performance.timeOrigin + performance.now();
+    let observations = 0;
+    const measured = await scenario(
+      "lagging display clock",
+      undefined,
+      undefined,
+      () => {},
+      () => ++observations === 2,
+      3000,
+      true,
+    );
+    expect(measured.completed).toBe(true);
+    expect(measured.startedAt).toBeGreaterThanOrEqual(before);
+    expect(measured.endedAt - measured.startedAt).toBeGreaterThanOrEqual(250);
+    expect(measured.endedAt - measured.startedAt).toBeLessThan(1500);
+  } finally {
+    frames.mockRestore();
+  }
 });
 
 it.each(["start", "end"])(

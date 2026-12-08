@@ -232,10 +232,17 @@ export async function scenario(
 ): Promise<ScenarioResult> {
   const counter = new FrameCounter();
   let workFinished = Number.POSITIVE_INFINITY;
-  const firstFrame = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+  // Mixed workload evidence is timestamped on delivery with performance.now().
+  // WebKit's nominal display timestamp can lag that clock. Using it to decide
+  // whether work has ended would include quiet frames after the flood.
+  const deliveredAt = (displayAt: number) => (captureCoverage ? performance.now() : displayAt);
+  const firstFrame = await new Promise<number>((resolve) =>
+    requestAnimationFrame((at) => resolve(deliveredAt(at))),
+  );
   counter.tick(firstFrame);
   const finalFrame = new Promise<number>((resolve) => {
-    const frame = (at: number) => {
+    const frame = (displayAt: number) => {
+      const at = deliveredAt(displayAt);
       counter.tick(at);
       if (at >= workFinished) resolve(at);
       else requestAnimationFrame(frame);
@@ -421,6 +428,7 @@ export function mixedFlooding(floods: readonly Pick<TerminalController, "termina
     floods.every(
       (p) =>
         p.terminal.element?.isConnected &&
+        p.terminal.element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
         isVisible(p.terminal.element) &&
         !floodFinished(p, "mixed") &&
         tail(p).split("\n").includes("y"),

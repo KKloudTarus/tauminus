@@ -92,6 +92,13 @@ class MixedBudgetTest(unittest.TestCase):
                 self.assertEqual(report["frameBudget"]["elapsedMissing"], lost)
                 self.assertAlmostEqual(report["frameBudget"]["droppedShare"], lost / 3600)
 
+    def test_fast_callbacks_cannot_hide_stalls_against_the_fixed_60_hz_budget(self):
+        scenario = self.report["scenario"]
+        scenario.update(frames=4254, maxGapMs=1100, droppedShare=195 / (4254 + 195))
+        scenario["coverage"]["droppedFrames"] = 195
+        self.assertTrue(check(self.report))
+        self.assertAlmostEqual(self.report["frameBudget"]["stalledShareAt60Hz"], 195 / 3600)
+
 
 if __name__ == "__main__":
     unittest.main()
