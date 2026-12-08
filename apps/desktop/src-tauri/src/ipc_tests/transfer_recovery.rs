@@ -5,7 +5,7 @@ use super::{app_with_config, call};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
-use tauminus_app::transfer_recovery::LocalJournal;
+use tauminus_pty::transfer_recovery::LocalJournal;
 
 const REMOTE: &str = "407ad04012f2f657cb0c8e677c447a9badbdf13c6b6b32a89036cc7b44339138.copy.swap";
 const DESTINATION: &str = "/srv/report";
@@ -63,14 +63,72 @@ fn offline_recovery_reports_the_startup_generation_and_preserves_newer_bytes() {
     );
     fs::remove_file(state.join(REMOTE)).unwrap();
     remote(&state, "/srv/report.tauminus-old-0000000000000002", "moved");
+    let local_record = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "local-swap"))
+        .unwrap();
     let remaining = read();
     assert_eq!(
         remaining,
-        json!([{"kind":"local","destination":destination,"original":original,"published":false}])
+        json!([{"kind":"local","record":local_record,"destination":destination,"original":original,"published":false}])
     );
     assert_eq!(fs::read(&destination).unwrap(), b"new arrival");
     assert_eq!(fs::read(&original).unwrap(), b"approved original");
     assert!(state.join(REMOTE).is_file());
+}
+
+#[test]
+fn a_manual_recovery_hides_the_missing_original_while_leaving_the_occupied_destination_alone() {
+    let (app, scratch) = app_with_config("transfer-recovery-manual-restore", |config| {
+        let state = config.join("transfers");
+        for (name, tag) in [("first", "one"), ("second", "two"), ("third", "three")] {
+            let original = config.join(format!(".tauminus-replace-{tag}/original/{name}"));
+            fs::create_dir_all(original.parent().unwrap()).unwrap();
+            LocalJournal::begin(&state, &config.join(name), &original).unwrap();
+            fs::write(&original, format!("{name} original")).unwrap();
+            fs::write(config.join(name), format!("{name} arrival")).unwrap();
+            if name == "third" {
+                fs::rename(original, config.join("third-recovered")).unwrap();
+            }
+        }
+    });
+    let config = scratch.0.join("config");
+    let read = || call(&app, "transfer_recovery", json!({})).unwrap();
+    let initial = read();
+    let rows = initial.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let first = config.join(".tauminus-replace-one/original/first");
+    let second = config.join(".tauminus-replace-two/original/second");
+    let row = |original: &Path| {
+        rows.iter()
+            .find(|r| r["original"] == json!(original))
+            .unwrap()
+    };
+    let first_row = row(&first);
+    let second_row = row(&second);
+    let journals = [first_row, second_row].map(|r| {
+        let journal = Path::new(r["record"].as_str().unwrap());
+        (journal, fs::read(journal).unwrap())
+    });
+    fs::rename(&first, config.join("first-recovered")).unwrap();
+    assert_eq!(read(), json!([second_row]));
+    assert_eq!(fs::read(&second).unwrap(), b"second original");
+    for (journal, evidence) in journals {
+        assert_eq!(fs::read(journal).unwrap(), evidence);
+    }
+    for name in ["first", "second", "third"] {
+        assert_eq!(
+            fs::read(config.join(name)).unwrap(),
+            format!("{name} arrival").as_bytes()
+        );
+    }
+    for name in ["first", "third"] {
+        assert_eq!(
+            fs::read(config.join(format!("{name}-recovered"))).unwrap(),
+            format!("{name} original").as_bytes()
+        );
+    }
 }
 
 #[test]

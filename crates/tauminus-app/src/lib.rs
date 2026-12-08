@@ -53,7 +53,6 @@ pub mod state;
 pub mod sync;
 mod telnet;
 mod tmux;
-pub mod transfer_recovery;
 mod triggers;
 pub mod trust;
 pub mod vault;

@@ -17,6 +17,7 @@ export function TransferRecovery({
 }) {
   const [records, setRecords] = useState<TransferRecoveryView[]>([]);
   const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
   useEffect(() => {
     let live = true;
     void store.transferRecovery().then(
@@ -33,13 +34,16 @@ export function TransferRecovery({
     return () => {
       live = false;
     };
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Queue cleanup can settle a journal and host edits can change its attribution while this store stays mounted.
-  }, [store, queueState, hostNames]);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Refresh after a manual recovery, queue cleanup or saved host edit.
+  }, [store, queueState, hostNames, refresh]);
   if (error) return <p role="alert">Could not read transfer recovery records. {error}</p>;
   if (!records.length) return null;
   return (
     <section aria-label="Interrupted replacements">
       <h3>Interrupted replacements</h3>
+      <button type="button" className="tm-btn" onClick={() => setRefresh((n) => n + 1)}>
+        Refresh recovery records
+      </button>
       <ul>
         {records.map((item) => {
           if (item.kind === "more")
@@ -76,7 +80,8 @@ export function TransferRecovery({
           return (
             <li key={JSON.stringify([host, item.original])}>
               <strong>{host}</strong> {status} Destination <code>{item.destination}</code>. Recorded
-              original location <code>{item.original}</code>.
+              original location <code>{item.original}</code>. Recovery record at{" "}
+              <code>{item.record}</code>.
             </li>
           );
         })}

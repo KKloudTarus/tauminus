@@ -27,9 +27,22 @@ it("shows the recorded original on the standalone phone transfer queue while off
   const saved = await hosts.saveHost({ label: "Archive", address: "archive.test" });
   const host = saved.hosts[0]!.id;
   const original = "/srv/report.tauminus-old-0000000000000001";
-  vi.spyOn(files, "transferRecovery").mockResolvedValue([
-    { kind: "remote", host, destination: "/srv/report", original, published: false },
-  ]);
+  const localRow = {
+    kind: "local" as const,
+    record: "/state/old.local-swap",
+    destination: "/saved/report",
+    original: "/saved/.tauminus-replace-abc/original/report",
+    published: false,
+  };
+  const remoteRow = {
+    kind: "remote" as const,
+    record: "/state/remote.copy.swap",
+    host,
+    destination: "/srv/report",
+    original,
+    published: false,
+  };
+  const report = vi.spyOn(files, "transferRecovery").mockResolvedValue([remoteRow, localRow]);
   const shell = new Workbench({
     sessions: fakeSessions,
     hosts,
@@ -46,6 +59,14 @@ it("shows the recorded original on the standalone phone transfer queue while off
     const recovery = phone.getByRole("region", { name: "Interrupted replacements" });
     await expect.element(recovery.getByText(original, { exact: true })).toBeVisible();
     await expect.element(recovery.getByText("/srv/report", { exact: true })).toBeVisible();
+    await expect.element(recovery.getByText(remoteRow.record, { exact: true })).toBeVisible();
+    await expect.element(recovery.getByText(localRow.original, { exact: true })).toBeVisible();
+    report.mockResolvedValue([remoteRow]);
+    await recovery.getByRole("button", { name: "Refresh recovery records" }).click();
+    await expect
+      .element(recovery.getByText(localRow.original, { exact: true }))
+      .not.toBeInTheDocument();
+    await expect.element(recovery.getByText(original, { exact: true })).toBeVisible();
     expect(recovery.element().textContent).toContain("Archive");
     expect(recovery.element().textContent).toContain("Publication was not confirmed.");
     await expect.element(phone.getByRole("button", { name: "New transfer" })).toBeVisible();

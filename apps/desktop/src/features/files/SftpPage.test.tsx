@@ -47,27 +47,30 @@ it("shows interrupted replacements after reopening transfers with both hosts off
   const transfers = vi.spyOn(client, "transfers").mockResolvedValue([cleaning]);
   const remoteRecord = {
     kind: "remote" as const,
+    record: "/state/report.copy.swap",
     host: "db",
     destination: "/srv/result",
     original: "/srv/result.tauminus-old-1234567890abcdef",
     published: true,
   };
+  const unavailableRecord = {
+    kind: "unavailableHost" as const,
+    host: "old-host",
+    destination: "/srv/before",
+    original: "/srv/before.tauminus-old-0000000000000001",
+    record: "/state/old.copy.swap",
+    published: false,
+  };
   const report = vi.spyOn(client, "transferRecovery").mockResolvedValue([
     {
       kind: "local",
+      record: "/state/report.local-swap",
       destination: "/home/me/report",
       original: "/home/me/.tauminus-replace-abc/original/report",
       published: false,
     },
     remoteRecord,
-    {
-      kind: "unavailableHost",
-      host: "old-host",
-      destination: "/srv/before",
-      original: "/srv/before.tauminus-old-0000000000000001",
-      record: "/state/old.copy.swap",
-      published: false,
-    },
+    unavailableRecord,
   ]);
   const view = await render(
     <SftpPage
@@ -102,14 +105,23 @@ it("shows interrupted replacements after reopening transfers with both hosts off
   await expect
     .element(unavailable.getByText("/srv/before.tauminus-old-0000000000000001", { exact: true }))
     .toBeVisible();
+  await expect.element(local.getByText("/state/report.local-swap", { exact: true })).toBeVisible();
+  await expect.element(remote.getByText(remoteRecord.record, { exact: true })).toBeVisible();
+  expect(rows.elements()).toHaveLength(3);
   const queue = view.getByRole("region", { name: "Transfer queue", exact: true });
   const toggle = queue.getByRole("button", { name: /Transfers/ });
   await toggle.click();
   await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-  report.mockResolvedValue([remoteRecord]);
+  // The user moves the saved local original by hand while the queue is closed.
+  report.mockResolvedValue([remoteRecord, unavailableRecord]);
   await toggle.click();
-  await expect.element(local).not.toBeInTheDocument();
   await expect.element(remote).toBeVisible();
+  await expect.element(local).not.toBeInTheDocument();
+  await expect.element(remote.getByText(remoteRecord.original, { exact: true })).toBeVisible();
+  await expect
+    .element(unavailable.getByText(unavailableRecord.original, { exact: true }))
+    .toBeVisible();
+  expect(rows.elements()).toHaveLength(2);
   const cancelled = queue.getByRole("list", { name: "Transfers" }).getByRole("listitem");
   await expect.element(cancelled).toBeVisible();
   expect(cancelled.element().textContent).toContain("Cancelled");

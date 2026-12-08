@@ -5546,7 +5546,6 @@ name = "tauminus-app"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
- "nix 0.28.0",
  "rand",
  "serde",
  "serde_json",
@@ -5737,6 +5736,9 @@ dependencies = [
  "filedescriptor",
  "nix 0.28.0",
  "portable-pty",
+ "serde",
+ "serde_json",
+ "sha2",
  "tauminus-app",
  "tauminus-domain",
  "tempfile",

@@ -8,7 +8,7 @@ use specta::Type;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauminus_app::transfer_recovery::LocalSwap;
+use tauminus_pty::transfer_recovery::LocalSwap;
 use tauminus_ssh::RemoteSwapInfo;
 use tauri::State;
 
@@ -76,11 +76,13 @@ impl Record {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum TransferRecoveryView {
     Local {
+        record: String,
         destination: String,
         original: String,
         published: bool,
     },
     Remote {
+        record: String,
         host: String,
         destination: String,
         original: String,
@@ -168,6 +170,7 @@ pub(crate) async fn transfer_recovery(
         for entry in records.iter() {
             if let Some(record) = Record::read(&entry.path, &names)
                 && (matches!(&record, Record::Unreadable) || record.original() == entry.original)
+                && !matches!(&record, Record::Local(swap) if swap.original_missing())
             {
                 current.push((entry.path.display().to_string(), record));
             }
@@ -184,6 +187,7 @@ pub(crate) async fn transfer_recovery(
         let item = match record {
             Record::Unreadable => TransferRecoveryView::Unreadable { record: journal },
             Record::Local(swap) => TransferRecoveryView::Local {
+                record: journal,
                 destination: swap.destination.display().to_string(),
                 original: swap.original.display().to_string(),
                 published: swap.published,
@@ -205,6 +209,7 @@ pub(crate) async fn transfer_recovery(
                 };
                 match swap.host {
                     Some(host) if account => TransferRecoveryView::Remote {
+                        record: journal,
                         host,
                         destination: swap.destination,
                         original: swap.original,

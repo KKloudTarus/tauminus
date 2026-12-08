@@ -4159,7 +4159,7 @@ export type TransferProtocolView = "zmodem" |
 /**  trzsz (ADR 0031). */
 "trzsz";
 
-export type TransferRecoveryView = { kind: "local"; destination: string; original: string; published: boolean } | { kind: "remote"; host: string; destination: string; original: string; published: boolean } | { kind: "unavailableHost"; host: string | null; destination: string; original: string; record: string; published: boolean } | { kind: "unreadable"; record: string } | { kind: "more"; directory: string };
+export type TransferRecoveryView = { kind: "local"; record: string; destination: string; original: string; published: boolean } | { kind: "remote"; record: string; host: string; destination: string; original: string; published: boolean } | { kind: "unavailableHost"; host: string | null; destination: string; original: string; record: string; published: boolean } | { kind: "unreadable"; record: string } | { kind: "more"; directory: string };
 
 export type TransferStatusSpec = { kind: "queued" } | { kind: "transferring" } | { kind: "paused" } | { kind: "completed" } | { kind: "cancelled" } | { kind: "skipped" } | { kind: "conflict"; reason: string; can_replace: boolean } | 
 /**  With the cause, for the row and its tooltip. */

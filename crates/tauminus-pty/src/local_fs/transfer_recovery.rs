@@ -65,6 +65,12 @@ impl LocalSwap {
         sync_directory(parent)
     }
 
+    /// Hide a settled notice only when the recorded original is confirmed absent.
+    /// Permission errors and other uncertain lookups keep its recovery information available.
+    pub fn original_missing(&self) -> bool {
+        matches!(fs::symlink_metadata(&self.original), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    }
+
     /// Decode an existing local journal without reading or changing the destination.
     pub fn read(path: &Path) -> io::Result<Self> {
         let bytes = read_journal(path)?;

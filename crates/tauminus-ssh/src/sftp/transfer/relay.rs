@@ -24,9 +24,9 @@ use tauminus_domain::{Source, Start, copy_mode, plan, remote_join, remote_parent
 
 use super::{
     OpenGuard, PartRecord, Recorded, approval_matches, copy_hosts, copy_record_name,
-    create_private, fresh_part, is_part_name, may_discard, open_resumable,
-    owner_path, read_owner, read_part_record, read_record, read_remote, remove_if_file,
-    remove_part, resumable, target_state, with_suffix, write_owner,
+    create_private, fresh_part, is_part_name, may_discard, open_resumable, owner_path, read_owner,
+    read_part_record, read_record, read_remote, remove_if_file, remove_part, resumable,
+    target_state, with_suffix, write_owner,
 };
 use crate::sftp::{Sftp, base_name, is_eof, server_error};
 
@@ -1099,7 +1099,7 @@ async fn write_swap(path: &Path, swap: &Swap) -> Result<(), SftpError> {
     drop(file);
     tokio::fs::rename(&next, path).await?;
     let dir = path.parent().ok_or(SftpError::Changed)?.to_owned();
-    tokio::task::spawn_blocking(move || tauminus_app::transfer_recovery::sync_directory(&dir))
+    tokio::task::spawn_blocking(move || tauminus_pty::transfer_recovery::sync_directory(&dir))
         .await
         .map_err(std::io::Error::other)??;
     Ok(())
@@ -1208,7 +1208,7 @@ async fn read_swap(path: &Path) -> Result<Option<Swap>, SftpError> {
 }
 
 fn read_swap_file(path: &Path) -> Result<Option<Swap>, SftpError> {
-    let bytes = match tauminus_app::transfer_recovery::read_journal(path) {
+    let bytes = match tauminus_pty::transfer_recovery::read_journal(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(bad_swap(path, &format!("cannot be read ({e})"))),

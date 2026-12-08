@@ -287,9 +287,7 @@ fn publish_local_replacement_with(
             }
         }
         journal = state
-            .map(|dir| {
-                tauminus_app::transfer_recovery::LocalJournal::begin(dir, destination, &original)
-            })
+            .map(|dir| crate::transfer_recovery::LocalJournal::begin(dir, destination, &original))
             .transpose()?;
         fs::rename(destination, &original).map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
@@ -341,12 +339,12 @@ fn publish_local_replacement_with(
         }
         published = true;
         if let Some(journal) = &mut journal {
-            tauminus_app::transfer_recovery::sync_directory(parent)?;
+            crate::transfer_recovery::sync_directory(parent)?;
             journal.confirm()?;
         }
         fs::remove_file(&original)?;
         if journal.is_some() {
-            tauminus_app::transfer_recovery::sync_directory(&backup)?;
+            crate::transfer_recovery::sync_directory(&backup)?;
         }
         Ok(())
     };
@@ -378,7 +376,7 @@ fn publish_local_replacement_with(
     if let Some(journal) = journal
         && matches!(fs::symlink_metadata(&original), Err(ref error) if error.kind() == ErrorKind::NotFound)
     {
-        tauminus_app::transfer_recovery::sync_directory(parent)?;
+        crate::transfer_recovery::sync_directory(parent)?;
         journal.clear()?;
     }
     let _ = fs::remove_dir(&backup);
@@ -521,12 +519,12 @@ mod tests {
             .unwrap()
             .unwrap()
             .path();
-        let first = tauminus_app::transfer_recovery::LocalSwap::read(&journal).unwrap();
+        let first = crate::transfer_recovery::LocalSwap::read(&journal).unwrap();
         assert_eq!(first.destination, destination);
         assert!(!first.published);
         assert_eq!(fs::read(&first.original).unwrap(), b"original");
         fs::write(&destination, b"new arrival").unwrap();
-        let again = tauminus_app::transfer_recovery::LocalSwap::read(&journal).unwrap();
+        let again = crate::transfer_recovery::LocalSwap::read(&journal).unwrap();
         assert_eq!(fs::read(&again.original).unwrap(), b"original");
         assert_eq!(fs::read(&destination).unwrap(), b"new arrival");
     }

@@ -36,6 +36,7 @@ mod platform;
 mod platform;
 
 mod replacement;
+pub mod transfer_recovery;
 pub use platform::LocalCopyStage;
 use platform::{Located, Root};
 pub use replacement::{
