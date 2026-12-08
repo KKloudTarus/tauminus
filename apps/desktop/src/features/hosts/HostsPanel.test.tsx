@@ -583,7 +583,6 @@ describe("HostsPanel", () => {
           <PhoneScreenHeader
             screen="Hosts"
             shell={app}
-            title=""
             onBack={() => {}}
             onSearch={() => {}}
           />
