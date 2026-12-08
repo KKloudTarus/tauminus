@@ -25,9 +25,9 @@ test("the project keeps its tmux session through a guard review, commit, transfe
   );
   await page.context().routeWebSocket(
     (url) => url.origin.replace(/^ws/u, "http") !== origin,
-    (socket) => {
+    async (socket) => {
       external.push(new URL(socket.url()).origin);
-      socket.close();
+      await socket.close();
     },
   );
 
