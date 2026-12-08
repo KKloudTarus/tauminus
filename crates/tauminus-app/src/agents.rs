@@ -329,7 +329,7 @@ struct AttentionObservation {
     activity: tauminus_domain::agent_status::Activity,
     serial: u64,
     input: Option<tauminus_domain::agent_status::InputKind>,
-    question: Option<(HostTime, String)>,
+    question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
 }
 
 impl From<&AgentRow> for AttentionObservation {

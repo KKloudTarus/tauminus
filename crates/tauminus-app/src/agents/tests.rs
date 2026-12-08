@@ -2161,7 +2161,7 @@ fn refusal_with(world: &World, id: SessionId, offer: &InputConfirmation) -> Refu
         .refusal
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     let world = world();
     let web = host("web");
@@ -2374,7 +2374,15 @@ async fn a_question_changed_at_the_same_host_time_has_a_new_attention_edge() {
     attach(&world.agents, &key, 1);
     let mut list = world.agents.subscribe();
     assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
-    for (seq, text) in [(1, "First?"), (2, "Second?")] {
+    for (seq, text, keys) in [
+        (1, "First?", vec![]),
+        (2, "Second?", vec![]),
+        (3, "Second?", vec![('y', "Yes".into())]),
+    ] {
+        let question = tauminus_domain::osc_status::AgentQuestion {
+            text: text.into(),
+            keys,
+        };
         world
             .agents
             .pane(
@@ -2385,16 +2393,16 @@ async fn a_question_changed_at_the_same_host_time_has_a_new_attention_edge() {
                             seq,
                             at: HostTime(100),
                         },
-                        StatusState::Blocked(None),
+                        StatusState::Blocked(Some(InputKind::Question)),
                     ),
-                    text: text.into(),
+                    question: question.clone(),
                 },
             )
             .unwrap();
         let Some(ListEvent::Change(AgentChange::Row(row, edge))) = list.next().await else {
             panic!("expected question change");
         };
-        assert_eq!(row.question, Some((HostTime(100), text.to_owned())));
+        assert_eq!(row.question, Some((HostTime(100), question)));
         assert_eq!(edge, Some(Notice::NeedsInput));
     }
 }
@@ -5487,7 +5495,7 @@ mod follower_identity {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_first_write_that_fails_or_takes_nothing_is_reported_as_failed() {
     for first in [Err(()), Ok(0_usize)] {
         let world = world();
@@ -5514,7 +5522,7 @@ async fn a_first_write_that_fails_or_takes_nothing_is_reported_as_failed() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports_sent() {
     for fails in [true, false] {
         let world = world();
