@@ -25,6 +25,14 @@ export class FrameCounter {
     this.#last = at;
   }
 
+  /** Count refresh deadlines missed before work stopped, without inventing a paint. */
+  finish(at: number): void {
+    if (this.#last === undefined) return;
+    const gap = at - this.#last;
+    this.dropped += Math.floor(gap / FRAME_MS);
+    this.maxGapMs = Math.max(this.maxGapMs, gap);
+  }
+
   /** Dropped frames as a share of the frames the display showed or should have. */
   get droppedShare(): number {
     const expected = this.frames + this.dropped;

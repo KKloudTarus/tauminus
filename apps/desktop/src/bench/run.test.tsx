@@ -402,6 +402,42 @@ it("bounds the mixed frame window by delivered callbacks when the display clock 
   }
 });
 
+it("stops counting mixed frames at flood completion when the next callback arrives late", async () => {
+  const nativeFrame = window.requestAnimationFrame.bind(window);
+  let pending: FrameRequestCallback | undefined;
+  const frame = vi
+    .spyOn(window, "requestAnimationFrame")
+    .mockImplementationOnce(nativeFrame)
+    .mockImplementation((callback) => {
+      pending = callback;
+      return 1;
+    });
+  let observations = 0;
+  try {
+    const measured = await scenario(
+      "late post-flood frame",
+      undefined,
+      undefined,
+      () => {},
+      () => {
+        if (++observations < 2) return false;
+        // Release the withheld callback after the workload, if it is still needed.
+        window.setTimeout(() => pending?.(performance.now()), 100);
+        return true;
+      },
+      2000,
+      true,
+    );
+    expect(measured.completed).toBe(true);
+    expect(measured.frames).toBe(0);
+    expect(measured.coverage!.droppedFrames).toBeGreaterThanOrEqual(10);
+    expect(measured.maxGapMs).toBeCloseTo(measured.endedAt - measured.startedAt, 0);
+  } finally {
+    pending = undefined;
+    frame.mockRestore();
+  }
+});
+
 it.each(["start", "end"])(
   "counts a stalled frame at the %s of a measured scenario",
   async (boundary) => {

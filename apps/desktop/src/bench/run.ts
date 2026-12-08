@@ -44,6 +44,7 @@ interface ScenarioResult {
   completed: boolean;
   coverage?: {
     droppedFrames: number;
+    frameTailMs: number;
     observedInputs: number;
     firstInputAt: number | null;
     lastInputAt: number | null;
@@ -240,15 +241,15 @@ export async function scenario(
     requestAnimationFrame((at) => resolve(deliveredAt(at))),
   );
   counter.tick(firstFrame);
-  const finalFrame = new Promise<number>((resolve) => {
-    const frame = (displayAt: number) => {
-      const at = deliveredAt(displayAt);
-      counter.tick(at);
-      if (at >= workFinished) resolve(at);
-      else requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
-  });
+  let lastDelivered = firstFrame;
+  let finishAfterPaint: ((at: number) => void) | undefined;
+  const frame = (displayAt: number) => {
+    lastDelivered = deliveredAt(displayAt);
+    counter.tick(lastDelivered);
+    if (finishAfterPaint && lastDelivered >= workFinished) finishAfterPaint(lastDelivered);
+    else pendingFrame = requestAnimationFrame(frame);
+  };
+  let pendingFrame = requestAnimationFrame(frame);
   const startedAt = performance.timeOrigin + firstFrame;
   start();
   const probes: (ProbeTiming & { index: number })[] = [];
@@ -273,15 +274,25 @@ export async function scenario(
     // oxlint-disable-next-line no-await-in-loop -- paces the probes
     await sleep(250);
   }
-  // A frame already queued before completion can carry an earlier timestamp.
   workFinished = performance.now();
-  const lastFrame = await finalFrame;
+  let end = workFinished;
+  if (captureCoverage) {
+    // The last flood marker ends the mixed workload. A callback delivered later
+    // belongs to the quiet period, even if the display is still catching up.
+    cancelAnimationFrame(pendingFrame);
+    counter.finish(end);
+  } else {
+    end = await new Promise<number>((resolve) => {
+      finishAfterPaint = resolve;
+    });
+  }
   const { latencyMs, p99Probe, lastProbe } = summarizeProbes(probes);
-  const endedAt = performance.timeOrigin + lastFrame;
+  const endedAt = performance.timeOrigin + end;
   if (quiet && probes.length) {
     const timing = {
       completionObservedAt: completed ? performance.timeOrigin + workFinished : null,
-      lastFrameAt: endedAt,
+      lastFrameAt: performance.timeOrigin + lastDelivered,
+      endedAt,
       p99Probe,
       lastProbe,
     };
@@ -299,6 +310,7 @@ export async function scenario(
     ...(captureCoverage && {
       coverage: {
         droppedFrames: counter.dropped,
+        frameTailMs: end - lastDelivered,
         observedInputs: probes.length,
         firstInputAt: probes[0]?.inputAt ?? null,
         lastInputAt: probes.at(-1)?.inputAt ?? null,

@@ -61,10 +61,13 @@ def check(report):
     if stalled >= .05:
         failures.append(f"stalls lost {lost}/{slots} fixed 60 Hz frames, budget <5%")
     # Each refresh gap rounds to the nearest 60 Hz period in FrameCounter.
-    # It therefore accounts for at most (1.5 + its dropped frames) periods.
-    if (shown <= 0 or lost < 0 or not math.isclose(frames or 0, lost / (shown + lost))
-            or end - start > (1.5 * shown + lost) * 1000 / 60 + 1
-            or end - start > shown * scenario["maxGapMs"] + 1):
+    # The final partial gap has no delivered frame and counts full missed deadlines.
+    tail = coverage["frameTailMs"]
+    tail_drops = math.floor(tail / (1000 / 60))
+    if (shown <= 0 or not 0 <= tail <= scenario["maxGapMs"] or lost < tail_drops
+            or not math.isclose(frames or 0, lost / (shown + lost))
+            or end - start - tail > (1.5 * shown + lost - tail_drops) * 1000 / 60 + 1
+            or end - start - tail > shown * scenario["maxGapMs"] + 1):
         failures.append("frame observations cannot cover the timed flood")
     n = scenario["latencyMs"]["n"]
     first, last = coverage["firstInputAt"], coverage["lastInputAt"]
