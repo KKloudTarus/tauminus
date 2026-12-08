@@ -7,7 +7,11 @@ import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from 
 import { Button } from "@/design/Button.tsx";
 import type { GitClient } from "@/ipc/git.ts";
 import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
-import { PhoneTerminalHeader, PhoneTerminalBody } from "@/features/mobile/PhoneTerminal.tsx";
+import {
+  PhoneTerminalHeader,
+  PhoneTerminalBody,
+  usePhoneComposer,
+} from "@/features/mobile/PhoneTerminal.tsx";
 import { Launcher } from "@/features/workspace/Launcher.tsx";
 import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
@@ -77,7 +81,9 @@ function PhoneWorkspace({
 }) {
   const [tab, setTab] = useState<PhoneTab>("Terminal");
   const active = frame.navSheet ? "Hosts" : tab === "Hosts" ? "Terminal" : tab;
+  const composer = usePhoneComposer(shell);
   const go = (next: PhoneTab) => {
+    composer.compose(false);
     if (shell.getState().tabLauncher) shell.closeTabLauncher(false);
     if (next !== "Terminal") shell.setPhoneTerminalVisible(false);
     frame.onNavSheetChange(next === "Hosts");
@@ -111,7 +117,11 @@ function PhoneWorkspace({
   else if (screen === "New tab" && launcher)
     body = <Launcher shell={shell} launcher={launcher} screen />;
   else if (screen === "Terminal")
-    body = <PhoneTerminalBody shell={shell}>{frame.children}</PhoneTerminalBody>;
+    body = (
+      <PhoneTerminalBody shell={shell} git={git} composer={composer}>
+        {frame.children}
+      </PhoneTerminalBody>
+    );
   else if (active === "Hosts") body = hosts;
   else if (active === "Agents")
     body = shell.agentSessions ? (
@@ -147,7 +157,14 @@ function PhoneWorkspace({
         needsInput={needsInput}
         onNavigate={go}
         header={
-          screen === "Terminal" ? (
+          screen === "Terminal" && composer.composing ? (
+            <PhoneScreenHeader
+              screen="Compose"
+              shell={shell}
+              onSearch={frame.onSearch}
+              onBack={() => composer.compose(false)}
+            />
+          ) : screen === "Terminal" ? (
             <PhoneTerminalHeader shell={shell} git={git} onSearch={frame.onSearch} />
           ) : (
             <PhoneScreenHeader

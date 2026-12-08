@@ -15,6 +15,49 @@ async function enter(page: Page, command: string) {
   await page.keyboard.press("Enter");
 }
 
+test("composition candidates leave Ctrl armed until a direct keystroke", async ({ page }) => {
+  await page.setViewportSize(phone);
+  await page.goto("/");
+  const ctrl = page.getByRole("button", { name: /^Ctrl/u });
+  const command = page.getByRole("textbox", { name: "Command" });
+  await ctrl.click();
+  const ime = await page.context().newCDPSession(page);
+  await ime.send("Input.imeSetComposition", { text: "c", selectionStart: 1, selectionEnd: 1 });
+  await expect(command).toHaveValue("c");
+  await expect(ctrl).toHaveAttribute("aria-pressed", "mixed");
+  await ime.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  await expect(command).toHaveValue("");
+  await expect(ctrl).toHaveAttribute("aria-pressed", "mixed");
+  await ime.send("Input.imeSetComposition", { text: "c", selectionStart: 1, selectionEnd: 1 });
+  await ime.send("Input.insertText", { text: "ch" });
+  await expect(command).toHaveValue("ch");
+  await expect(ctrl).toHaveAttribute("aria-pressed", "mixed");
+  await command.press("c");
+  await expect(ctrl).toHaveAttribute("aria-pressed", "false");
+  await expect(command).toHaveValue("");
+});
+
+test("a focused arrow scrolls into its own touch target beside Expand", async ({ page }) => {
+  await page.setViewportSize({ width: 348, height: 700 });
+  await page.goto("/");
+  const left = page.getByRole("button", { name: "Left", exact: true });
+  const right = page.getByRole("button", { name: "Right", exact: true });
+  await left.focus();
+  await page.keyboard.press("Tab");
+  await expect(right).toBeFocused();
+  await expect
+    .poll(() =>
+      right.evaluate((key) => {
+        const { left: x, top: y, width, height } = key.getBoundingClientRect();
+        return [1, width / 2, width - 1].every((offset) =>
+          key.contains(document.elementFromPoint(x + offset, y + height / 2)),
+        );
+      }),
+    )
+    .toBe(true);
+  await expect(page.getByRole("button", { name: "Expand input" })).toBeInViewport();
+});
+
 async function rename(page: Page, title: string) {
   await frame(page).tab({ selected: true }).dblclick();
   const name = page.getByRole("textbox", { name: "Tab name" });
@@ -115,6 +158,12 @@ test("an empty project keeps its path, branch and launcher target on the phone",
     .click();
   await expect(header.getByRole("button", { name: "Show 1 tab" })).toBeVisible();
   await expect(ui.focusedScreen).toContainText("$");
+  await page.getByRole("button", { name: "Expand input" }).click();
+  await expect(
+    page.getByRole("textbox", { name: "Phone demo on This computer, main" }),
+  ).toBeFocused();
+  await page.getByRole("button", { name: "Back to Terminal" }).click();
+  await expect(page.getByRole("textbox", { name: "Command" })).toBeFocused();
 });
 
 test("the phone launcher exposes the desktop groups, returns to Terminal and opens the selected shell", async ({

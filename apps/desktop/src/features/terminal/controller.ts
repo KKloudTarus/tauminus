@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type Activity, ACTIVITY_RANK } from "./activity.ts";
+import { agentKeyId, type AgentKeyView } from "@/ipc/agents.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import { MAX_PATH_BYTES } from "@/ipc/projects.ts";
 import { FitAddon } from "@xterm/addon-fit";
@@ -297,6 +298,65 @@ export class TerminalController {
   benchmarkOutput:
     | { received: (data: Uint8Array) => void; parsed: (chunk: Uint8Array) => void }
     | undefined;
+  #singlePaneInput = false;
+  #phoneAccepted: (() => void) | undefined;
+  #answeredQuestion: { session: number; agent: string; revision: string } | undefined;
+
+  /** Phone controls name a single recipient, including when broadcast is active. */
+  inputToPane(data: string, paste = false, accepted?: () => void): void {
+    if (this.#status.kind !== "running" || this.#inputLocked()) return;
+    this.#singlePaneInput = true;
+    this.#phoneAccepted = accepted;
+    try {
+      if (paste) this.terminal.paste(data);
+      else this.terminal.input(data, true);
+    } finally {
+      this.#singlePaneInput = false;
+      this.#phoneAccepted = undefined;
+    }
+  }
+  hasAnsweredQuestion(key: AgentKeyView, revision: string): boolean {
+    const answered = this.#answeredQuestion;
+    return (
+      !!answered &&
+      answered.session === this.sessionId &&
+      answered.revision === revision &&
+      answered.agent === agentKeyId(key)
+    );
+  }
+
+  /** Remember pending and accepted answers across phone navigation. A refusal permits retry. */
+  answerQuestion(key: AgentKeyView, revision: string, hotkey: string): Promise<boolean> {
+    const session = this.#session;
+    if (
+      !session?.answerQuestion ||
+      this.#status.kind !== "running" ||
+      this.#inputLocked() ||
+      this.hasAnsweredQuestion(key, revision)
+    )
+      return Promise.resolve(false);
+    const question = { session: session.id, agent: agentKeyId(key), revision };
+    this.#answeredQuestion = question;
+    this.#notify();
+    return new Promise((resolve) =>
+      this.#input.push({
+        kind: "automatic",
+        write: async () => {
+          if (this.#session !== session || this.#inputLocked() || !session.answerQuestion)
+            return false;
+          await session.answerQuestion(key, revision, hotkey);
+          return true;
+        },
+        finish: (sent) => {
+          if (!sent && this.#answeredQuestion === question) {
+            this.#answeredQuestion = undefined;
+            this.#notify();
+          }
+          resolve(sent);
+        },
+      }),
+    );
+  }
   /** What the session opens: the runtime spec of a created session once it is attached. */
   #spec: SessionSpec;
   readonly #sessions: SessionClient;
@@ -923,7 +983,7 @@ export class TerminalController {
       // pane's screen; they mean nothing in another. Pastes that require
       // confirmation — and any input typed behind them while pending — hold
       // broadcast delivery until confirmed or dropped so peers stay in order.
-      const broadcast = !this.#fromPointer;
+      const broadcast = !this.#fromPointer && !this.#singlePaneInput;
       const holdBroadcast =
         broadcast &&
         data !== "\u0003" &&
@@ -936,7 +996,8 @@ export class TerminalController {
             isMultiLinePaste(data)));
       if (broadcast && !holdBroadcast) this.#onInput?.(data);
       if (data === "\u0003") this.interrupt();
-      else this.type(data, { paste: true, broadcast: holdBroadcast });
+      else
+        this.type(data, { paste: true, broadcast: holdBroadcast, accepted: this.#phoneAccepted });
     });
     this.terminal.onBinary((data) => {
       if (!this.#inputLocked()) {
@@ -2059,6 +2120,7 @@ export class TerminalController {
     options?: {
       paste?: boolean;
       broadcast?: boolean;
+      accepted?: (() => void) | undefined;
       snippetAsk?: (request: GuardRequest) => Promise<boolean>;
     },
   ): void {
@@ -2086,7 +2148,8 @@ export class TerminalController {
       this.#checkFill();
     }
     const fromPaste = options?.paste === true;
-    const broadcast = options?.broadcast === true ? () => this.#onInput?.(data) : undefined;
+    const broadcast =
+      options?.accepted ?? (options?.broadcast === true ? () => this.#onInput?.(data) : undefined);
     if (
       options?.snippetAsk &&
       this.#guard &&
@@ -2119,7 +2182,8 @@ export class TerminalController {
     if (this.#guard && this.#guardSource?.active()) {
       const defer =
         broadcast !== undefined &&
-        (this.#guard.pending ||
+        (options?.accepted !== undefined ||
+          this.#guard.pending ||
           (fromPaste && (isMultiLinePaste(data) || pastedText(data) !== undefined)));
       if (defer) {
         this.#guard.input(data, broadcast, delivery);

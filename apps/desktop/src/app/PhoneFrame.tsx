@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { AgentMark, More, Server, TerminalMark } from "@/design/icons.tsx";
 
 const destinations = [
@@ -76,8 +76,21 @@ export function PhoneFrame({
   needsInput,
   onNavigate,
 }: PhoneFrameProps) {
+  const frame = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return undefined;
+    const fit = () => {
+      if (viewport.scale === 1)
+        frame.current?.style.setProperty("--tm-visible-height", viewport.height + "px");
+      else frame.current?.style.removeProperty("--tm-visible-height");
+    };
+    fit();
+    viewport.addEventListener("resize", fit);
+    return () => viewport.removeEventListener("resize", fit);
+  }, []);
   return (
-    <div className="tm-phone-frame">
+    <div className="tm-phone-frame" ref={frame}>
       <PhoneContent key={screen} screen={screen} header={header}>
         {children}
       </PhoneContent>

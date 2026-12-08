@@ -2890,6 +2890,70 @@ mod streams {
     }
 
     #[tokio::test]
+    async fn smart_answer_rechecks_the_question_at_the_receiving_writer_and_spends_it_once() {
+        use tauminus_domain::osc_status::{AgentQuestion, StatusState};
+        let world = world();
+        let host = HostRef::Local;
+        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token, None)
+            .unwrap();
+        let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
+        world.agents.attach(slot, session).unwrap();
+        let ask = |seq, label: &str| {
+            world
+                .agents
+                .pane(
+                    session,
+                    &PaneSignal::Question {
+                        evidence: Evidence::Osc7501(
+                            Stamp {
+                                seq,
+                                at: HostTime(seq),
+                            },
+                            StatusState::Blocked(Some(InputKind::Question)),
+                        ),
+                        question: AgentQuestion {
+                            text: "Choose".into(),
+                            keys: vec![('y', label.to_owned())],
+                        },
+                    },
+                )
+                .unwrap();
+            row(&world.agents, &key).state.prompt_revision()
+        };
+        let first = ask(1, "First");
+        let (old, next) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, first, 'y'),
+            async {
+                let pending = receiver.recv().await.unwrap();
+                let next = ask(2, "Second");
+                assert!(pending.at_writer().is_none());
+                next
+            }
+        );
+        assert!(old.is_err());
+        let (sent, data) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, next, 'y'),
+            async { receiver.recv().await.unwrap().at_writer().unwrap().0 }
+        );
+        sent.unwrap();
+        assert_eq!(data, crate::ports::TerminalInput::Text("y".into()));
+        let (duplicate, ()) = tokio::join!(
+            world.agents.answer_question(key, session, next, 'y'),
+            async {
+                assert!(receiver.recv().await.unwrap().at_writer().is_none());
+            }
+        );
+        assert!(duplicate.is_err());
+    }
+
+    #[tokio::test]
     async fn plain_cancel_refuses_a_replaced_stream_before_its_writer_takes_the_key() {
         let world = world();
         let host = HostRef::Local;
@@ -4841,7 +4905,11 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     let key = world.agents.start(request(&web)).await.unwrap();
     attach(&world.agents, &key, 1);
     let stream = SessionId::new(1);
-    let ask = |seq, text: &str| {
+    let prompt = |text: &str| tauminus_domain::osc_status::AgentQuestion {
+        text: text.into(),
+        keys: vec![],
+    };
+    let ask_with = |seq, question| {
         world
             .agents
             .pane(
@@ -4854,18 +4922,19 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
                         },
                         StatusState::Blocked(None),
                     ),
-                    text: text.into(),
+                    question,
                 },
             )
             .unwrap();
     };
+    let ask = |seq, text| ask_with(seq, prompt(text));
     ask(1, "First?");
     let first = row(&world.agents, &key).state.prompt_revision();
     ask(2, "First?");
     assert_eq!(row(&world.agents, &key).state.prompt_revision(), first);
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(101), "First?".into()))
+        Some((HostTime(101), prompt("First?")))
     );
     world
         .agents
@@ -4876,14 +4945,14 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     world.agents.set_guard_permissions(HashSet::new());
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(101), "First?".into()))
+        Some((HostTime(101), prompt("First?")))
     );
     ask(3, "Second?");
     assert_ne!(row(&world.agents, &key).state.prompt_revision(), first);
     ask(1, "Old?");
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(103), "Second?".into()))
+        Some((HostTime(103), prompt("Second?")))
     );
     world.agents.pane(stream, &PaneSignal::Gap).unwrap();
     assert_eq!(row(&world.agents, &key).question, None);
@@ -4892,9 +4961,40 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     ask(4, "Second?");
     assert_eq!(
         row(&world.agents, &key).question,
-        Some((HostTime(104), "Second?".into()))
+        Some((HostTime(104), prompt("Second?")))
     );
+    let revision = row(&world.agents, &key).state.prompt_revision();
+    ask_with(
+        5,
+        tauminus_domain::osc_status::AgentQuestion {
+            text: "Second?".into(),
+            keys: vec![('a', "Accept".into())],
+        },
+    );
+    let updated = row(&world.agents, &key);
+    assert_ne!(updated.state.prompt_revision(), revision);
+    assert_eq!(
+        updated.question.unwrap().1.keys,
+        vec![('a', "Accept".into())]
+    );
+    attach(&world.agents, &key, 2);
+    assert!(row(&world.agents, &key).question.is_none());
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
-    ask(5, "Outranked?");
+    world
+        .agents
+        .pane(
+            SessionId::new(2),
+            &PaneSignal::Question {
+                evidence: Evidence::Osc7501(
+                    Stamp {
+                        seq: 6,
+                        at: HostTime(106),
+                    },
+                    StatusState::Blocked(None),
+                ),
+                question: prompt("Outranked?"),
+            },
+        )
+        .unwrap();
     assert_eq!(row(&world.agents, &key).question, None);
 }

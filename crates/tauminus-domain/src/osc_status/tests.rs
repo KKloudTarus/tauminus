@@ -486,10 +486,40 @@ fn only_a_blocked_named_root_report_carries_its_question() {
         let Some(OscSignal::Status(report)) = report(&format!("{fields}:msg=Q29udGludWU/")) else {
             panic!("expected a status report");
         };
-        assert_eq!(report.question.as_deref(), expected);
+        assert_eq!(report.question.as_ref().map(|q| q.text.as_str()), expected);
     }
     let Some(OscSignal::Status(root)) = report("app=codex:state=blocked:title=Q29udGludWU/") else {
         panic!("expected a root report with a title");
     };
-    assert_eq!(root.question.as_deref(), Some("Continue?"));
+    assert_eq!(
+        root.question.as_ref().map(|q| q.text.as_str()),
+        Some("Continue?")
+    );
+}
+
+#[test]
+fn only_explicit_keys_of_a_named_root_question_are_available() {
+    let parse = |pairs: &str| {
+        let Some(OscSignal::Status(report)) = report(pairs) else {
+            panic!("missing report")
+        };
+        report.question.unwrap().keys
+    };
+    let question = "app=codex:state=blocked:kind=question:msg=Q29udGludWU/";
+    assert_eq!(
+        parse(&format!("{question}:tauminuskeys=y.WWVz,n.Tm8,3.TGF0ZXI")),
+        vec![
+            ('y', "Yes".into()),
+            ('n', "No".into()),
+            ('3', "Later".into())
+        ]
+    );
+    for keys in ["", "y.WWVz,y.Tm8", "y.WWVz,!.Tm8", "ab.WWVz", "q.Cg", "a."] {
+        assert!(
+            parse(&format!("{question}:tauminuskeys={keys}")).is_empty(),
+            "{keys}"
+        );
+    }
+    assert!(parse(question).is_empty());
+    assert!(parse(&question.replace("question", "auth")).is_empty());
 }
