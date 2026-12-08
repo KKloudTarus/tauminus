@@ -549,6 +549,26 @@ fn upload(setup: &Setup, local: &str, remote: &str) -> Upload {
 }
 
 #[tokio::test]
+async fn a_new_interactive_upload_preserves_a_file_created_while_it_runs() {
+    let Some(setup) = setup().await else { return };
+    let mut job = upload(&setup, "incoming", "notes (1).txt");
+    job.overwrite = false;
+    job.destination_login = Some("test-login".into());
+    std::fs::write(&job.local, b"first transfer").unwrap();
+    let (report, mut updates) = progress();
+    let (result, ()) = tokio::join!(
+        setup.sftp.upload_interactive(&job, report, never(), None),
+        async {
+            updates.changed().await.unwrap();
+            assert!(updates.borrow().total > 0);
+            std::fs::write(&job.remote, b"second transfer").unwrap();
+        },
+    );
+    assert!(matches!(result, Err(SftpError::Exists(_))));
+    assert_eq!(std::fs::read(&job.remote).unwrap(), b"second transfer");
+}
+
+#[tokio::test]
 async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
     let Some(setup) = setup().await else { return };
     let mut job = upload(&setup, "incoming", "target");

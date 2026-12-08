@@ -735,7 +735,7 @@ export const commands = {
 	sftpOpen: (host: string, onPrompt: Channel<PromptRequest>, onClosed: Channel<null>) => typedError<SftpHandle, CommandError>(__TAURI_INVOKE("sftp_open", { host, onPrompt, onClosed })),
 	sftpClose: (id: number) => __TAURI_INVOKE<void>("sftp_close", { id }),
 	/**  A remote folder's entries, at most 100 000. */
-	sftpList: (id: number, path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
+	sftpList: (id: number, path: string) => typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
 	/**  One change to the server's files. */
 	sftpChange: (id: number, change: ChangeSpec) => typedError<{
 	id: number,
@@ -751,11 +751,11 @@ export const commands = {
 	/**  Queues a local file through the same anchored reader used for project downloads. */
 	transferLocal: (path: string, into: string) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into })),
 	/**  A folder on this machine. Links are listed as links, not followed. */
-	localList: (path: string) => typedError<Listing, CommandError>(__TAURI_INVOKE("local_list", { path })),
+	localList: (path: string) => typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("local_list", { path })),
 	/**  Checks candidate basenames using the destination's own lookup rules. */
-	transferExistingEntries: (id: number | null, folder: string, names: string[]) => typedError<EntryView[], CommandError>(__TAURI_INVOKE("transfer_existing_entries", { id, folder, names })),
+	transferExistingEntries: (id: number | null, folder: string, names: string[]) => typedError<EntryView_Serialize[], CommandError>(__TAURI_INVOKE("transfer_existing_entries", { id, folder, names })),
 	/**  Inspects only the selected local path without following its final symlink. */
-	localEntry: (path: string) => typedError<EntryView, CommandError>(__TAURI_INVOKE("local_entry", { path })),
+	localEntry: (path: string) => typedError<EntryView_Serialize, CommandError>(__TAURI_INVOKE("local_entry", { path })),
 	/**  The user's home folder, where the local side starts. */
 	localHome: () => typedError<string, CommandError>(__TAURI_INVOKE("local_home")),
 	/**  Copies a remote file into a local folder under its checked name. */
@@ -1590,8 +1590,10 @@ export type EntryKindSpec = "file" | "dir" | "link" | "other" | "noAccess" |
 "unknown";
 
 /**  One entry of a folder, here or on the server. */
-export type EntryView = {
-	digest?: string | null,
+export type EntryView = EntryView_Serialize | EntryView_Deserialize;
+
+/**  One entry of a folder, here or on the server. */
+export type EntryView_Deserialize = {
 	/**  As the system or the server named it; shown as text only. */
 	name: string,
 	kind: EntryKindSpec,
@@ -1599,6 +1601,20 @@ export type EntryView = {
 	size: number | null,
 	/**  Seconds since the epoch. */
 	modified: number | null,
+	digest: string | null,
+	mode: number | null,
+};
+
+/**  One entry of a folder, here or on the server. */
+export type EntryView_Serialize = {
+	/**  As the system or the server named it; shown as text only. */
+	name: string,
+	kind: EntryKindSpec,
+	/**  Bytes; a JS number is exact up to 8 PiB. */
+	size: number | null,
+	/**  Seconds since the epoch. */
+	modified: number | null,
+	digest?: string | null,
 	mode: number | null,
 };
 
@@ -2796,10 +2812,20 @@ export type ListeningService = {
 };
 
 /**  A folder's entries and where it is, so the view can go up. */
-export type Listing = {
+export type Listing = Listing_Serialize | Listing_Deserialize;
+
+/**  A folder's entries and where it is, so the view can go up. */
+export type Listing_Deserialize = {
 	path: string,
 	parent: string | null,
-	entries: EntryView[],
+	entries: EntryView_Deserialize[],
+};
+
+/**  A folder's entries and where it is, so the view can go up. */
+export type Listing_Serialize = {
+	path: string,
+	parent: string | null,
+	entries: EntryView_Serialize[],
 };
 
 export type LoadedWorkspaceView = LoadedWorkspaceView_Serialize | LoadedWorkspaceView_Deserialize;

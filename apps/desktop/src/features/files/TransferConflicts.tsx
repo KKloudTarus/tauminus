@@ -94,7 +94,14 @@ export function TransferConflicts({
                     checked={selected.get(index) === choice}
                     disabled={choice === "replace" && !canReplace}
                     {...(choice === "replace" && !canReplace
-                      ? { reason: "Only an existing regular file can be replaced." }
+                      ? {
+                          reason:
+                            existing.kind !== "file" || incoming.kind !== "file"
+                              ? "Replace requires two regular files."
+                              : !existing.digest || existing.size == null
+                                ? "The destination file's contents could not be verified."
+                                : "Another selected file already uses this destination.",
+                        }
                       : {})}
                     onChange={() => setSelected((previous) => new Map(previous).set(index, choice))}
                   />

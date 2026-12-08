@@ -122,6 +122,13 @@ export function SftpPage({
     resolve: (choices?: ReadonlyMap<number, ConflictChoice>) => void;
   }>();
   const [notice, setNotice] = useState("");
+  const hostNames = useMemo(() => {
+    const names = new Map<string, number>([["This computer", 1]]);
+    for (const host of hosts) names.set(host.label, (names.get(host.label) ?? 0) + 1);
+    return new Map(
+      hosts.map(({ id, label }) => [id, (names.get(label) ?? 0) > 1 ? `${label} (${id})` : label]),
+    );
+  }, [hosts]);
   useEffect(() => () => pending?.resolve(), [pending]);
   const finishConflicts = (choices?: ReadonlyMap<number, ConflictChoice>) => {
     pending?.resolve(choices);
@@ -155,9 +162,7 @@ export function SftpPage({
             });
             setPending({
               conflicts,
-              host: to.host
-                ? (hosts.find((host) => host.id === to.host)?.label ?? to.host)
-                : "This computer",
+              host: to.host ? (hostNames.get(to.host) ?? to.host) : "This computer",
               path: to.path,
               resolve: (decisions) => {
                 unwatch();
@@ -195,7 +200,6 @@ export function SftpPage({
     };
   }, [queue]);
   useEffect(() => (expanded ? queue.watchQueue(true) : undefined), [queue, expanded]);
-  const hostNames = useMemo(() => new Map(hosts.map((host) => [host.id, host.label])), [hosts]);
   const [reveal, setReveal] = useState<{ host: string; folder: string; name: string }>();
   const showDestination = (row: TransferView) => {
     const { host, path } = transferDestination(row);

@@ -848,6 +848,10 @@ pub(super) async fn upload(
         return Ok(copied);
     }
     finish_upload(sftp, &handle, existing.as_ref(), &local).await?;
+    if interactive {
+        sftp.require_exclusive_publication(&job.remote, EntryKind::File)
+            .await?;
+    }
     if !interactive && job.overwrite {
         sftp.rename_over(&part, &job.remote).await?;
     } else if let Err(error) = sftp.raw.rename(part.as_str(), job.remote.as_str()).await {

@@ -319,6 +319,8 @@ impl Sftp {
         if self.copy_lstat(&dir.destination).await?.is_some() {
             return Err(SftpError::Exists(dir.destination.clone()));
         }
+        self.require_exclusive_publication(&dir.destination, tauminus_app::ports::EntryKind::Dir)
+            .await?;
         let handle = match self
             .raw
             .open(&dir.work_path, OpenFlags::READ, FileAttributes::default())

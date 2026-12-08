@@ -4,6 +4,9 @@
 use super::*;
 use tauminus_domain::remote_parent;
 
+#[cfg(windows)]
+mod windows;
+
 /// What to do with the destination of a waiting file transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -62,6 +65,7 @@ impl FileVersion {
     /// # Errors
     /// The server could not read the file's contents or metadata.
     pub async fn remote(session: &dyn SftpPort, path: &str) -> Result<Option<Self>, SftpError> {
+        use futures_util::{StreamExt as _, stream};
         use sha2::{Digest as _, Sha256};
         let Some(attrs) = session.snapshot_metadata(path).await? else {
             return Ok(None);
@@ -78,16 +82,24 @@ impl FileVersion {
                 return Ok(None);
             }
             let mut hash = Sha256::new();
-            let mut offset = 0;
             let chunk = file.chunk().clamp(1, 256 * 1024);
-            while offset < size {
-                let len = u32::try_from((size - offset).min(u64::from(chunk))).unwrap_or(chunk);
-                let bytes = file.read(offset, len).await?;
+            // Keep at most 2 MiB of reads in flight. buffered yields them in
+            // offset order even when the server answers a later request first.
+            let reads = stream::iter(0..size.div_ceil(u64::from(chunk)))
+                .map(|index| {
+                    let offset = index * u64::from(chunk);
+                    let len = u32::try_from((size - offset).min(u64::from(chunk))).unwrap_or(chunk);
+                    let read = file.read(offset, len);
+                    async move { (len, read.await) }
+                })
+                .buffered(8);
+            futures_util::pin_mut!(reads);
+            while let Some((len, result)) = reads.next().await {
+                let bytes = result?;
                 if bytes.len() != len as usize {
                     return Ok(None);
                 }
                 hash.update(bytes);
-                offset += u64::from(len);
             }
             if file.snapshot_metadata().await? != attrs
                 || session.snapshot_metadata(path).await? != Some(attrs)
@@ -272,6 +284,8 @@ fn publish_local_replacement_with(
             if !approved(&moved) || FileVersion::read_local(&original)? != Some(approval) {
                 return Err(exists());
             }
+            #[cfg(windows)]
+            windows::preserve_dacl(&original, &replacement)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};

@@ -29,7 +29,10 @@ it("opens the configured local folder and requires confirmation before queuing a
     <SftpPage
       client={client}
       shell={{ settings, unlockVaultThen: () => {} }}
-      hosts={[{ id: "db", label: "Database", protocol: "ssh" }]}
+      hosts={[
+        { id: "db", label: "Build", protocol: "ssh" },
+        { id: "ci", label: "Build", protocol: "ssh" },
+      ]}
       target="db"
       links={new Map()}
       compact={false}
@@ -45,12 +48,21 @@ it("opens the configured local folder and requires confirmation before queuing a
   await view.getByRole("button", { name: "Copy selected to Destination" }).click();
   const confirm = view.getByRole("dialog", { name: "Resolve name conflicts" });
   await expect.element(confirm).toBeVisible();
-  expect(confirm.element().textContent).toContain("Database");
+  expect(confirm.element().textContent).toContain("Build (db)");
   expect(confirm.element().textContent).toContain("/home/ops");
   expect(upload).not.toHaveBeenCalled();
   await confirm.getByRole("button", { name: "Cancel" }).click();
   expect(upload).not.toHaveBeenCalled();
   settings.take(await prefs.set("files.confirmDuplicate", false));
+  const existing = client.existingEntries.bind(client);
+  vi.spyOn(client, "existingEntries").mockImplementationOnce(async (...args) =>
+    (await existing(...args)).map((entry) => ({ ...entry, digest: null })),
+  );
+  await view.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await expect
+    .element(confirm.getByRole("radio", { name: "Replace", exact: true }))
+    .toHaveAccessibleDescription("The destination file's contents could not be verified.");
+  await confirm.getByRole("button", { name: "Cancel" }).click();
   await view.getByRole("button", { name: "Copy selected to Destination" }).click();
   await confirm.getByRole("radio", { name: "Replace", exact: true }).click();
   await confirm.getByRole("button", { name: "Continue" }).click();
@@ -213,7 +225,8 @@ it("holds a group until every conflict is decided, then replaces and skips the c
 
 it("identifies the destination beside each queued Replace and resolves the selected host's row", async () => {
   const client = fakeFiles();
-  const waiting = hosts.map((host, index) => ({
+  const duplicateLabels = hosts.map((host) => ({ ...host, label: "Build" }));
+  const waiting = duplicateLabels.map((host, index) => ({
     id: index + 21,
     revision: index + 4,
     session: index + 1,
@@ -241,7 +254,7 @@ it("identifies the destination beside each queued Replace and resolves the selec
     <SftpPage
       client={client}
       shell={shell}
-      hosts={hosts}
+      hosts={duplicateLabels}
       target="db"
       links={new Map()}
       compact={false}
@@ -251,13 +264,13 @@ it("identifies the destination beside each queued Replace and resolves the selec
   await expect.element(summary).toHaveAttribute("aria-expanded", "false");
   await summary.click();
   const rows = page.getByRole("list", { name: "Transfers" }).getByRole("listitem");
-  const db = rows.filter({ hasText: "db: /home/ops/app.log" });
-  const idle = rows.filter({ hasText: "Idle test host: /home/ops/app.log" });
+  const db = rows.filter({ hasText: "Build (db): /home/ops/app.log" });
+  const idle = rows.filter({ hasText: "Build (idle): /home/ops/app.log" });
   await expect.element(db.getByRole("button", { name: "Replace app.log" })).toBeVisible();
   const replace = idle.getByRole("button", { name: "Replace app.log" });
   await expect
     .element(replace)
-    .toHaveAccessibleDescription(/Idle test host: \/home\/ops\/app\.log/);
+    .toHaveAccessibleDescription(/Build \(idle\): \/home\/ops\/app\.log/);
   await replace.click();
   expect(resolve).toHaveBeenCalledExactlyOnceWith(22, 5, "replace", expect.any(Function));
 });
