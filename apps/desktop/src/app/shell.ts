@@ -94,6 +94,7 @@ import type {
   ConnectionView,
   FilesClient,
   ForwardsClient,
+  PreviewClient,
   HistoryClient,
   HostView,
   HostLinkClient,
@@ -413,6 +414,10 @@ export class AppShell {
   readonly files: FilesClient | undefined;
   /** Port forwarding, when this window has a backend for it. */
   readonly forwards: ForwardsStore | undefined;
+  readonly preview: PreviewClient | undefined;
+  /** Production destinations confirmed during this run. Writes are scoped to one open view. */
+  readonly confirmedPreviewDestinations = new Set<string>();
+  readonly links: LinkOpener | undefined;
   /** Saved snippets, when this window has a backend for them. */
   readonly snippets: SnippetsStore | undefined;
   /** Highlight sets, when this window has a backend for them. */
@@ -544,6 +549,7 @@ export class AppShell {
     /** Window lifecycle and system tray; without it Close/Quit run in-page only. */
     lifecycle?: LifecycleClient;
     forwards?: ForwardsClient;
+    preview?: PreviewClient;
     files?: FilesClient;
     snippets?: SnippetsClient;
     sync?: SyncClient;
@@ -569,6 +575,8 @@ export class AppShell {
     this.#layout = options.layout;
     this.#layoutClass = options.initialLayoutClass ?? "desktop";
     this.#clipboard = options.clipboard;
+    this.preview = options.preview;
+    this.links = options.links;
     this.#history = options.history;
     this.#projects = options.projects;
     this.#sessions = options.sessions;
@@ -2537,7 +2545,7 @@ export class AppShell {
    */
   #roomForSaved(held: HeldWorkspace, loaded: LoadedWorkspaceView): string | undefined {
     const need = loaded.workspace.tabs
-      .map((tab) => (tab.kind === "diff" ? 0 : paneCountOf(tab.tree)))
+      .map((tab) => (tab.kind === "diff" || tab.kind === "preview" ? 0 : paneCountOf(tab.tree)))
       .filter((count) => count <= MAX_PANES_PER_TAB)
       .reduce((sum, count) => sum + count, 0);
     const tab = this.workspace.getSnapshot().tabs.find((t) => t.id === held.launched);
@@ -2599,6 +2607,8 @@ export class AppShell {
       tabFolder: string | null | undefined,
     ): SessionSpec => {
       switch (launch.kind) {
+        case "preview":
+          return unavailablePane("Web preview", "A preview opens in its own tab.", launch);
         case "diff":
           return unavailablePane("Diff", "A diff opens in its own tab.", launch);
         case "local": {
@@ -2729,6 +2739,24 @@ export class AppShell {
       const placement: Placement = { host: tab.hostId, project: tab.projectId, kind: tab.kind };
       if (!this.#restoredProjects.has(tab.projectId)) {
         this.#restoredProjects.set(tab.projectId, { host: tab.hostId, tmux: new Map() });
+      }
+      if (tab.kind === "preview") {
+        const rule =
+          tab.tree.kind === "pane" && tab.tree.launch.kind === "preview"
+            ? tab.tree.launch.rule
+            : undefined;
+        const id = this.workspace.openPreview(placement, rule ?? undefined, {
+          restored: true,
+          savedId: tab.id,
+          name: tab.title,
+        });
+        if (id) {
+          restoredIds.set(tab.id, id);
+          opened.push(id);
+          usable.push(id);
+          if (tab.id === loaded?.workspace.activeTab) active = id;
+        }
+        continue;
       }
       if (tab.kind === "diff") {
         if (tab.tree.kind !== "pane" || tab.tree.launch.kind !== "diff") {
@@ -3040,7 +3068,8 @@ export class AppShell {
       }
       reuse.set(device, existing.id);
     };
-    for (const tab of loaded.workspace.tabs) if (tab.kind !== "diff") visit(tab.tree);
+    for (const tab of loaded.workspace.tabs)
+      if (tab.kind !== "diff" && tab.kind !== "preview") visit(tab.tree);
     if (need - reuse.size + this.workspace.retainedCount(keepTerminalOnSwitch) > MAX_PANES) {
       throw new Error(
         "The saved workspace and the running terminals exceed the pane limit. Close a terminal before opening this workspace.",
@@ -3274,6 +3303,17 @@ export class AppShell {
   requestCloseTab(tabId: string): void {
     const tab = this.workspace.getSnapshot().tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    if (tab.kind === "preview") {
+      const active = !!(
+        tab.host &&
+        tab.previewRule &&
+        this.forwards?.isRunning(tab.host, tab.previewRule)
+      );
+      this.workspace.closeTab(tabId);
+      this.toast(active ? "Preview closed. The tunnel is still running." : "Preview closed.");
+      this.focusActivePane();
+      return;
+    }
     const impact = this.tabCloseImpact(tab);
     if (!impact.ask) {
       this.workspace.closeTab(tabId);
@@ -3791,6 +3831,14 @@ export class AppShell {
   /** Opens Settings on the Terminal group, scoped to a saved host; App for This computer. */
   openHostSettings(hostId: string | null): void {
     this.settings.open({ group: "terminal", ...(hostId === null ? {} : { host: hostId }) });
+  }
+
+  openPreview(project: Pick<ProjectView, "id" | "host">, rule?: string): void {
+    const id = this.workspace.openPreview({ project: project.id, host: project.host }, rule);
+    if (id) {
+      this.closeStart(false);
+      this.showTab(id);
+    }
   }
 
   /** Where New tab opens. O(H + P). */
