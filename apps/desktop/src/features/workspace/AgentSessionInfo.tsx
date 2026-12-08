@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useCallback, useSyncExternalStore } from "react";
-import type { AppShell } from "@/app/shell.ts";
+import type { Workbench } from "@/app/workbench.ts";
 import { inputKindText, type ListedAgent } from "@/features/agents/agents-list.ts";
 import { tabAgentStatus } from "./AgentTabStatus.tsx";
 import { paneIds } from "./layout.ts";
@@ -59,7 +59,7 @@ function Evidence({ report }: { report: Report }) {
   );
 }
 
-export function AgentSessionInfo({ shell, tab }: { shell: AppShell; tab: Tab }) {
+export function AgentSessionInfo({ shell, tab }: { shell: Workbench; tab: Tab }) {
   const subscribe = useCallback(
     (listener: () => void) => {
       const stops = [

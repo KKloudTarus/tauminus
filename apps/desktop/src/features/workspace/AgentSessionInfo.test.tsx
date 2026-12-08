@@ -6,7 +6,7 @@ import { expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { Root } from "@/app/Root.tsx";
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
@@ -14,7 +14,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 
 it("explains the agent in the open tab as reports arrive and the connection goes stale", async () => {
   fakeAgents.reset();
-  const shell = new AppShell({
+  const shell = new Workbench({
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
@@ -33,7 +33,7 @@ it("explains the agent in the open tab as reports arrive and the connection goes
       executable: null,
       args: [],
     };
-    shell.openPlainAgent(req, "Codex", "This computer");
+    shell.tabs.openPlainAgent(req, "Codex", "This computer");
     await render(
       <div style={{ width: 1400, height: 700 }}>
         <Root shell={shell} />
