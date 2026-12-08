@@ -291,6 +291,9 @@ pub struct AgentRow {
     pub guard_held: bool,
     /// `None` for a session found without a launch of Tauminus.
     pub cli: Option<AgentCli>,
+    /// The CLI of a start this device observed, including an acknowledged retry.
+    /// Rediscovery of a session on the host cannot establish its launch options.
+    pub launch_cli: Option<AgentCli>,
     pub project: Option<ProjectId>,
     pub state: AgentState,
     pub confirmed_rule: Option<crate::ports::RuleRef>,
@@ -563,6 +566,7 @@ struct Record {
     /// goes.
     pane: Option<LaunchPane>,
     cli: Option<AgentCli>,
+    launch_cli: Option<AgentCli>,
     project: Option<ProjectId>,
     folder: Option<String>,
     state: AgentState,
@@ -881,6 +885,7 @@ impl Book {
             key: key.clone(),
             agent: record.agent.clone(),
             cli: record.cli,
+            launch_cli: record.launch_cli,
             project: record.project.clone(),
             guard_held: permission.is_some(),
             state: permission.map_or(record.state, |since| record.state.awaiting_guard(*since)),
@@ -1096,6 +1101,7 @@ impl AgentSessions {
                 agent: Some(started.agent),
                 pane: started.pane,
                 cli: Some(request.cli),
+                launch_cli: Some(request.cli),
                 project: request.project,
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
@@ -1136,6 +1142,7 @@ impl AgentSessions {
                             agent: Some(found.started.agent),
                             pane: found.started.pane,
                             cli: Some(found.cli),
+                            launch_cli: Some(found.cli),
                             project: found.project,
                             folder: found.folder,
                             state: AgentState::launched(HostTime::default()),
@@ -1213,6 +1220,7 @@ impl AgentSessions {
                 agent: Some(started.agent),
                 pane: started.pane,
                 cli: Some(start.cli),
+                launch_cli: Some(start.cli),
                 project,
                 folder: start.folder,
                 state: AgentState::launched(HostTime::default()),
@@ -1252,6 +1260,7 @@ impl AgentSessions {
                 agent,
                 pane: None,
                 cli,
+                launch_cli: None,
                 project,
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
@@ -1299,6 +1308,7 @@ impl AgentSessions {
                 agent: Some(agent),
                 pane: Some(pane),
                 cli,
+                launch_cli: None,
                 project: None,
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
@@ -1361,6 +1371,7 @@ impl AgentSessions {
             existing.pane = existing.pane.or(record.pane);
             let cli_before = existing.cli;
             existing.cli = existing.cli.or(record.cli);
+            existing.launch_cli = record.launch_cli;
             // A pane attached while its agent was unknown reads its screen
             // with the rules of "unknown": the model is told the CLI now, in
             // place. The stream, the attached state, the status and the
@@ -1410,6 +1421,7 @@ impl AgentSessions {
                 existing.pane = existing.pane.or(record.pane);
                 let cli_before = existing.cli;
                 existing.cli = existing.cli.or(record.cli);
+                existing.launch_cli = record.launch_cli;
                 // As above: a pane attached while the CLI was unknown is told.
                 if cli_before.is_none()
                     && let (Some(cli), Some(session)) = (existing.cli, existing.attached)
@@ -2272,6 +2284,7 @@ impl AgentSessions {
                 agent: Some(token),
                 pane: None,
                 cli: Some(request.cli),
+                launch_cli: Some(request.cli),
                 project: request.project,
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
