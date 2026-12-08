@@ -126,8 +126,8 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
   await expect(ui.focusedScreen).toContainText(fileName);
 
   await agentTab.tap();
-  const waiting = page.getByRole("region", { name: "Needs input" });
-  const review = waiting.getByRole("button", { name: /release-review|\$20/u });
+  const waiting = page.getByRole("region", { name: /^Need attention \(\d+\)$/u });
+  const review = waiting.getByRole("button", { name: /^release-review\./u });
   await expect(review).toBeVisible();
   await capture?.("agents");
   await review.tap();
@@ -140,7 +140,7 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
   await expect(ui.focusedScreen).toContainText("Answer received: Use short notes");
   await expect(agentTab).toHaveAccessibleName("Agents, 1 need input");
   await agentTab.tap();
-  await expect(waiting.getByRole("button", { name: /docs-review|\$21/u })).toBeVisible();
+  await expect(waiting.getByRole("button", { name: /^docs-review\./u })).toBeVisible();
   await expect(review).toHaveCount(0);
 
   await nav.getByRole("button", { name: "More" }).tap();
