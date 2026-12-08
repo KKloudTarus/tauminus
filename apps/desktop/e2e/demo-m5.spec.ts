@@ -8,6 +8,7 @@ import type { AgentKeyView, AgentRowView, AgentStartView } from "../src/ipc/agen
 interface FixtureAgents {
   readonly starts: readonly AgentStartView[];
   rows(): AgentRowView[];
+  restore(key: AgentKeyView, cli: AgentRowView["cli"]): void;
   trackHooks(host: string): void;
   report(key: AgentKeyView, update: Partial<AgentRowView>): void;
 }
@@ -71,22 +72,38 @@ test("M5 keeps the agent across detach, answers its question and opens its compl
   await report({ activity: "working", source: "hook" });
   await expect(region.getByRole("button", { name: /Codex.*Working/u })).toBeVisible();
   await report({ activity: "needsInput", inputKind: "permission", source: "hook" });
+  await page.evaluate(
+    async ({ path, key: launched }) => {
+      const { fakeAgents }: { fakeAgents: FixtureAgents } = await import(path);
+      const waiting = { ...launched, runtimeId: "$201" };
+      const working = { ...launched, runtimeId: "$202" };
+      fakeAgents.restore(waiting, "claude-code");
+      fakeAgents.restore(working, "gemini-cli");
+      fakeAgents.report(waiting, {
+        activity: "needsInput",
+        inputKind: "permission",
+        source: "hook",
+      });
+      fakeAgents.report(working, { activity: "working", source: "hook" });
+    },
+    { path: fixturePath, key },
+  );
   const waiting = region.getByRole("button", { name: /Codex.*Needs input/u });
   await expect(waiting).toHaveCount(1);
-  await expect(region.getByRole("heading", { name: /^Agents 1 needs? input$/u })).toBeVisible();
+  await expect(region.getByRole("heading", { name: /^Agents 2 needs? input$/u })).toBeVisible();
   await expect(
     page
       .getByRole("contentinfo", { name: "Status bar" })
-      .getByRole("button", { name: /^1 needs? input$/u }),
+      .getByRole("button", { name: /^2 needs? input$/u }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Collapse sidebar", exact: true }).click();
-  await expect(page.getByRole("button", { name: /^Agents, 1 needs? input$/u })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Agents, 2 needs? input$/u })).toBeVisible();
   await page
     .getByRole("banner")
     .getByRole("button", { name: "Search commands", exact: true })
     .click();
   await page.getByRole("combobox").fill("Needs input");
-  await expect(page.getByRole("option", { name: /Needs input 1 needs? input/iu })).toBeVisible();
+  await expect(page.getByRole("option", { name: /Needs input 2 needs? input/iu })).toBeVisible();
   await page.keyboard.press("Escape");
   await page
     .getByRole("banner")
@@ -120,6 +137,7 @@ test("M5 keeps the agent across detach, answers its question and opens its compl
     unseen: true,
     source: "hook",
   });
+  await expect(region.getByRole("heading", { name: /^Agents 1 needs? input$/u })).toBeVisible();
   const completed = region.getByRole("button", { name: /Codex.*Completed/u });
   await expect(completed).toHaveAccessibleName(/Not opened yet/u);
   await completed.click();

@@ -55,6 +55,10 @@ async fn a_quiet_screen_keeps_working_and_a_screen_only_finish_is_unconfirmed() 
         if activity == Activity::Working {
             tokio::time::advance(Duration::from_secs(600)).await;
             let later = Instant::now();
+            assert_eq!(
+                (state.activity(), state.result()),
+                (Activity::Working, None)
+            );
             assert_eq!(pane.due(later), None);
             assert!(
                 pane.evaluate(later, HostTime(600_000), Some(&rules))

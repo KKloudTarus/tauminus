@@ -10,8 +10,9 @@ if [ -n "${SSH_AUTH_SOCK:-}" ] || env | grep -Fq 'm5-vault-fixture-42'; then
 else
     echo clean > environment
 fi
+helper=$1
 emit() {
-    printf '{"hook_event_name":"%s"}\n' "$1" | "$HOME/helper" status
+    printf '{"hook_event_name":"%s"}\n' "$1" | "$helper" status
 }
 emit UserPromptSubmit
 printf '\033]7501;state=working:app=codex\033\\* Working (esc to interrupt)\n'

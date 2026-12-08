@@ -5,6 +5,7 @@
 
 #![cfg(unix)]
 
+// The guard fixture shares the SSH integration tests' loopback servers and cuttable proxy.
 #[path = "../../tauminus-ssh/tests/support/cut.rs"]
 mod cut;
 #[path = "../../tauminus-ssh/tests/support/mod.rs"]
@@ -18,17 +19,18 @@ use std::time::Duration;
 
 use cut::CuttableProxy;
 use support::*;
-use tauminus_agents::journal::{Decoder, Watched};
+use tauminus_agents::journal::{JournalReader, Watched};
 use tauminus_app::ports::{
     AdmissionFence, AgentAdmission, AgentRuntimeError, AgentTmux, AgentTmuxStart, Answer,
-    BoxFuture, Credentials, JournalItem, SshConnection, TerminalEvent,
+    BoxFuture, Credentials, JournalItem, SshConnection,
 };
 use tauminus_app::{Connections, LiveKey, Login, LoginSource, SshHosts};
+use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER, HELPER_VERSION};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::{Activity, AgentState, Evidence, HostTime, TurnResult};
 use tauminus_domain::{HostId, HostRef, Route, SessionName};
 use tauminus_ssh::{AgentSource, HostKeyStore, RusshConnector};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout};
 
 struct DemoHost {
@@ -83,40 +85,28 @@ async fn connect(
     (access, connection)
 }
 
-/// Keep the decoder and its acknowledged offset when the SSH channel changes.
-async fn read_until_caught_up(
-    connection: &Arc<dyn SshConnection>,
-    decoder: &mut Decoder,
-) -> Vec<JournalItem> {
-    let mut command = String::from("exec \"$HOME/helper\" journal");
-    if let Some(position) = decoder.position() {
-        use std::fmt::Write as _;
-        write!(
-            command,
-            " --generation {} --offset {}",
-            position.generation, position.offset
-        )
-        .unwrap();
-    }
-    let mut stream = connection.open_stdout_control(&command).await.unwrap();
-    decoder.begin();
-    let mut events = Vec::new();
+async fn read_until_caught_up(access: &SshHosts, reader: &mut JournalReader) -> Vec<JournalItem> {
+    let (to, mut events) = mpsc::channel(16);
+    let read = reader.read(access, &to);
+    tokio::pin!(read);
     timeout(Duration::from_secs(15), async {
+        let mut items = Vec::new();
         loop {
-            match stream.events.recv().await {
-                Some(TerminalEvent::Output(bytes)) => {
-                    decoder.feed(&bytes, &mut events);
-                    if matches!(events.last(), Some(JournalItem::CaughtUp { .. })) {
-                        break;
+            tokio::select! {
+                end = &mut read => panic!("journal ended before catch-up: {end:?}"),
+                item = events.recv() => {
+                    let item = item.expect("the reader holds the sender");
+                    let caught_up = matches!(item, JournalItem::CaughtUp { .. });
+                    items.push(item);
+                    if caught_up {
+                        return items;
                     }
                 }
-                other => panic!("journal ended before catch-up: {other:?}"),
             }
         }
     })
     .await
-    .unwrap();
-    events
+    .expect("the journal caught up")
 }
 
 async fn wait_for(path: &Path) {
@@ -164,7 +154,7 @@ async fn private_host() -> Option<Fixture> {
         None,
         SshdOptions {
             extra: vec![
-                "Subsystem sftp internal-sftp".to_owned(),
+                format!("Subsystem sftp internal-sftp -d {isolated}"),
                 format!(
                     "SetEnv HOME={isolated} TMUX_TMPDIR={isolated} SSH_AUTH_SOCK={isolated}/fixture-agent.sock PATH={}:/usr/bin:/bin",
                     tmux.parent().unwrap().display()
@@ -181,6 +171,7 @@ async fn private_host() -> Option<Fixture> {
     );
     target.session.forward_agent = true;
     let host_id = HostId::parse("m5-demo").unwrap();
+    // The synthetic vault password is a canary. All three SSH servers use key authentication.
     let credentials = Credentials {
         password: Some(String::from("m5-vault-fixture-42").into()),
         ..Credentials::default()
@@ -195,7 +186,11 @@ async fn private_host() -> Option<Fixture> {
         Some(home.0.clone()),
         AgentSource::None,
     );
-    fs::copy(env!("CARGO_BIN_EXE_tauminus-guard"), home.path("helper")).unwrap();
+    let helper_dir = home.path(HELPER_FOLDER).join(HELPER_VERSION);
+    fs::create_dir_all(&helper_dir).unwrap();
+    let helper = helper_dir.join(HELPER_FILE);
+    fs::copy(env!("CARGO_BIN_EXE_tauminus-guard"), &helper).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     let executable = home.path("agent");
     fs::write(&executable, include_str!("fixtures/m5-agent.sh")).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -205,7 +200,10 @@ async fn private_host() -> Option<Fixture> {
         session: LaunchToken::parse("fedcba9876543210fedcba9876543210").unwrap(),
         agent: LaunchToken::parse("0123456789abcdef0123456789abcdef").unwrap(),
         cli: AgentCli::Codex,
-        argv: vec![executable.to_str().unwrap().to_owned()],
+        argv: vec![
+            executable.to_str().unwrap().to_owned(),
+            helper.to_str().unwrap().to_owned(),
+        ],
     };
     Some(Fixture {
         home,
@@ -244,7 +242,7 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
     assert_eq!(fs::read(home.path("environment")).unwrap(), b"clean\n");
     let watched = Watched::default();
     watched.watch(start.agent.clone());
-    let mut decoder = Decoder::new(host.clone(), watched, None);
+    let mut reader = JournalReader::new(host.clone(), watched, None);
     let mut state = AgentState::launched(HostTime(0));
     let mut observed = Vec::new();
     let mut first_hook = None;
@@ -262,12 +260,17 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
                     state = state.apply(evidence);
                     Some((stamp.seq, state.activity(), state.result()))
                 }
-                JournalItem::CaughtUp { .. } | JournalItem::Restarted { .. } => None,
+                JournalItem::CaughtUp { .. } => None,
                 other => panic!("unexpected journal event {other:?}"),
             })
             .collect()
     };
-    observed.extend(observe(read_until_caught_up(&first, &mut decoder).await));
+    let initial = read_until_caught_up(&access, &mut reader).await;
+    assert!(matches!(
+        initial.first(),
+        Some(JournalItem::Restarted { .. })
+    ));
+    observed.extend(observe(initial.into_iter().skip(1).collect()));
     assert_eq!(observed, [(1, Activity::Working, None)]);
     proxy.set_cut(true);
     let cut = Instant::now();
@@ -282,7 +285,7 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
     drop(access);
     tokio::time::sleep_until(cut + Duration::from_secs(30)).await;
     proxy.set_cut(false);
-    let (access, reconnected) = connect(&source, &connector).await;
+    let (access, _reconnected) = connect(&source, &connector).await;
     let found = access
         .find(&host, None, &start.session, &start.agent)
         .await
@@ -292,9 +295,7 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
         (&found.key, found.witness, found.pane),
         (&created.key, created.witness, created.pane)
     );
-    observed.extend(observe(
-        read_until_caught_up(&reconnected, &mut decoder).await,
-    ));
+    observed.extend(observe(read_until_caught_up(&access, &mut reader).await));
     assert_eq!(
         observed,
         [
@@ -304,7 +305,7 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
         ]
     );
     assert_eq!(
-        observe(read_until_caught_up(&reconnected, &mut decoder).await),
+        observe(read_until_caught_up(&access, &mut reader).await),
         []
     );
     assert_eq!(
