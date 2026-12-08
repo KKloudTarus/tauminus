@@ -11,7 +11,7 @@ import type { UserSendOutcome } from "@/features/terminal/auto-input.ts";
 import { visibleText } from "@/features/terminal/visible-text.ts";
 import type { AgentInputConfirmationView } from "@/ipc/index.ts";
 
-export interface SendNotesDialogProps {
+interface SendNotesDialogProps {
   noteCount?: number;
   title?: string;
   formatted: string;
