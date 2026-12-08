@@ -121,6 +121,25 @@ it("writes the selected control key once and uses the pane's current cursor mode
   ).toBeLessThanOrEqual(320);
 });
 
+it("exposes the full Left key for touch after tabbing from Down at 320 pixels", async () => {
+  const { view, received } = await phone();
+  const down = view.getByRole("button", { name: "Down", exact: true }).element();
+  if (!(down instanceof HTMLButtonElement)) throw new Error("Expected the Down key");
+  down.focus();
+  await userEvent.keyboard("{Tab}");
+  const left = view.getByRole("button", { name: "Left", exact: true });
+  await expect.element(left).toHaveFocus();
+  const rect = left.element().getBoundingClientRect();
+  const y = rect.top + rect.height / 2;
+  for (const offset of [1, rect.width / 2, rect.width - 1]) {
+    expect(document.elementFromPoint(rect.left + offset, y)).toBe(left.element());
+  }
+  const touched = document.elementFromPoint(rect.left + rect.width / 2, y);
+  if (!(touched instanceof HTMLElement)) throw new Error("Expected a touch target");
+  await userEvent.click(touched);
+  await expect.poll(() => received).toEqual(["\u001b[D"]);
+});
+
 it("keeps provisional IME text out of the receiving pane while Ctrl is held", async () => {
   const { view, command, received } = await phone();
   const ctrl = view.getByRole("button", { name: /^Ctrl/u });

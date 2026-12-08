@@ -205,7 +205,12 @@ export function PhoneInput({
   return (
     <>
       <div className="tm-phone-keys" role="toolbar" aria-label="Terminal keys">
-        <div className="tm-phone-key-scroll">
+        <div
+          className="tm-phone-key-scroll"
+          onFocus={(event) => {
+            event.target.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }}
+        >
           <button type="button" disabled={disabled} onClick={() => key("\u001b")}>
             Esc
           </button>
