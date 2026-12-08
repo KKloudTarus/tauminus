@@ -18,6 +18,7 @@ use crate::{Paths, install, specta_builder};
 mod identity_delete;
 mod oversized_inputs;
 mod path_confinement;
+mod project_vault;
 mod status_subscriptions;
 mod transfer_recovery;
 
