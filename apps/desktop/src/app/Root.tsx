@@ -94,7 +94,6 @@ export function Root({
   editor?: EditorStore;
 }) {
   const { workspace } = shell;
-  const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const serialOpen = useSyncExternalStore(
     shell.serialPicker.subscribe,
     shell.serialPicker.getSnapshot,
