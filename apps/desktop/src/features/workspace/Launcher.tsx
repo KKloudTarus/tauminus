@@ -419,7 +419,14 @@ export function Launcher({
         ? helper.capabilities?.find((entry) => entry.id === cliId(group))
         : undefined;
     if (!row) return "Guarded launch support has not been verified for this host.";
-    return row.guardedLaunch.state === "available" ? undefined : row.guardedLaunch.reason;
+    if (row.guardedLaunch.state !== "available") return row.guardedLaunch.reason;
+    if (group === "codex" && inventory?.host === hostId) {
+      const version = inventory.value.probes.find((p) => p.group === "codex")?.data[0]?.version;
+      if (version !== "0.172.0") {
+        return "Guarded Codex requires the verified Codex CLI version 0.172.0.";
+      }
+    }
+    return undefined;
   };
   const items = launcherEntries(
     place,

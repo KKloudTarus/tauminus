@@ -154,3 +154,26 @@ fn guarded_codex_refuses_full_access_mode() {
         Err(LaunchError::NoRevocableMode)
     );
 }
+
+#[test]
+fn guarded_codex_refuses_unallowlisted_args_at_plan_time() {
+    let agent = FoundAgent {
+        executable: "/bin/codex".into(),
+        version: Some("0.172.0".into()),
+    };
+    let launch = request(AgentCli::Codex, &["--add-dir", "/srv"]);
+    assert_eq!(
+        plan_guarded_codex(&agent, &launch, "/bin/guard", "/tmp/socket", "/tmp/spool"),
+        Err(LaunchError::Reserved {
+            cli: AgentCli::Codex,
+            flag: "--add-dir".into(),
+        })
+    );
+    let allowed = request(
+        AgentCli::Codex,
+        &["--no-alt-screen", "--", "--add-dir", "/srv"],
+    );
+    assert!(
+        plan_guarded_codex(&agent, &allowed, "/bin/guard", "/tmp/socket", "/tmp/spool").is_ok()
+    );
+}

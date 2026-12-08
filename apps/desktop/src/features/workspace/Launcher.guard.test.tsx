@@ -55,7 +55,9 @@ async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"]
   if (custom) await settings.override(hostId, "agents.customExecutable", custom);
   // The host's agents are found, so only the guard can make them unavailable.
   const inventory = await preflight.run(hostId);
-  const installedAgent = inventory.probes.find((p) => p.group === "codex")!.data[0]!;
+  const codexProbe = inventory.probes.find((p) => p.group === "codex")!;
+  const installedAgent = codexProbe.data[0]!;
+  codexProbe.data = [{ ...installedAgent, version: "0.172.0" }];
   for (const name of ["claude", "gemini"]) {
     const probe = inventory.probes.find((p) => p.group === name)!;
     probe.status = "found";
@@ -242,6 +244,22 @@ it.each([
     ).toHaveLength(0);
   },
 );
+
+it("disables Codex on a guarded host when an unverified version is installed", async () => {
+  const { shell, hostId, view, open } = await launcherOn(install);
+  await view.unmount();
+  const inventory = await shell.preflight!.get(hostId);
+  const codexProbe = inventory.probes.find((p) => p.group === "codex")!;
+  codexProbe.data = [{ ...codexProbe.data[0]!, version: "0.174.0" }];
+  const reopened = await open();
+  await expect
+    .element(codex(reopened))
+    .toHaveAttribute(
+      "data-reason",
+      "Guarded Codex requires the verified Codex CLI version 0.172.0.",
+    );
+  await expect.element(codex(reopened)).toHaveAttribute("aria-disabled", "true");
+});
 
 it("offers the configured custom command on an ordinary host", async () => {
   const { view } = await launcherOn(() => {}, [], "/tools/test agent");

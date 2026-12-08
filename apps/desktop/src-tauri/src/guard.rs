@@ -95,8 +95,8 @@ impl PolicySource for BookPolicy {
     }
 }
 
-/// The other CLIs have no guarded launch plan. Claude Code has its own
-/// refusal even when a plan carries a hook (ADR 0045).
+/// Only Codex (`0.172.0`) carries a guarded launch plan; every other CLI is
+/// refused on guarded hosts (ADR 0045).
 pub(crate) const fn hook_in_plan(cli: tauminus_domain::agent_launch::AgentCli) -> bool {
     matches!(cli, tauminus_domain::agent_launch::AgentCli::Codex)
 }

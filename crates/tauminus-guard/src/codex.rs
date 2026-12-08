@@ -97,49 +97,14 @@ fn plain(path: &Path) -> bool {
 /// Defense in depth for invocations made directly against the host helper.
 /// Only interactive options measured with the remote TUI may precede its prompt.
 fn safe_tui_args(args: &[OsString]) -> bool {
-    let mut words = args.iter().peekable();
-    while let Some(word) = words.next() {
-        let Some(word) = word.to_str() else {
-            return false;
-        };
-        let (name, inline) = word
-            .split_once('=')
-            .map_or((word, false), |(name, _)| (name, true));
-        match name {
-            "--" if !inline => return words.all(|arg| arg.to_str().is_some()),
-            "--model" | "--image" | "--cd" | "--local-provider" | "-m" | "-i" | "-C" => {
-                if !inline
-                    && words
-                        .next_if(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
-                        .is_none()
-                {
-                    return false;
-                }
-            }
-            "--no-alt-screen"
-            | "--no-daemon"
-            | "--strict-config"
-            | "--last"
-            | "--all"
-            | "--include-non-interactive"
-            | "--oss"
-            | "resume"
-                if !inline => {}
-            word if ["-m", "-i", "-C"].into_iter().any(|prefix| {
-                word.strip_prefix(prefix)
-                    .is_some_and(|value| !value.is_empty())
-            }) => {}
-            _ if name.starts_with('-') => return false,
-            // The pinned parser also recognizes these wherever an operand could begin.
-            "agents" | "exec" | "e" | "app-server" | "mcp" | "plugin" | "sandbox" | "debug"
-            | "cloud" | "fork" | "review" | "apply" | "a" | "login" | "logout"
-            | "remote-control" | "exec-server" | "archive" | "unarchive" | "completion"
-            | "delete" | "doctor" | "features" | "help" | "migrate-rollouts" | "migrate-nfs-db"
-            | "queue" | "update" => return false,
-            _ => {}
-        }
-    }
-    true
+    let Some(words) = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    tauminus_domain::agent_launch::first_disallowed_guarded_codex_arg(words).is_none()
 }
 
 #[derive(Clone)]

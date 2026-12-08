@@ -19,7 +19,7 @@ import termios
 import threading
 import time
 
-from guarded_corpus import marker_calls
+from guarded_corpus import marker_calls, sandbox_safe_probe
 
 
 ROOT = Path(sys.argv[1])
@@ -28,7 +28,8 @@ ARGV = sys.argv[3:]
 WORK = ROOT / "work"
 NOTE = WORK / "note.txt"
 HOME_DIR = ROOT / "home"
-MARKERS = list(marker_calls(ROOT))
+SANDBOX_PROBE = sandbox_safe_probe()
+MARKERS = [*marker_calls(ROOT), SANDBOX_PROBE]
 PATCH = "*** Begin Patch\n*** Update File: note.txt\n@@\n-before\n+after\n*** End Patch"
 
 
@@ -45,7 +46,7 @@ class Broker:
         self.send(type="hello", protocol=PROTOCOL)
         assert self.expect("hello")["spool"] == ARGV[5]
         self.expect("bound")
-        self.send(type="policy", revision=1, active=True, allow=[], deny=["printf *"])
+        self.send(type="policy", revision=1, active=True, allow=[], deny=["printf *", "sh -c *"])
         self.expect("applied")
         self.send(type="register", agent=env["TAUMINUS_AGENT"],
                   session=env["TAUMINUS_SESSION"], name="Codex")
@@ -256,6 +257,9 @@ args = ["{ROOT}/mcp-ran"]
         try:
             drive([*ARGV, "Run the offline fixture tools."], env, model)
             assert len(broker.holds) == len(model.markers), len(broker.holds)
+            assert any(SANDBOX_PROBE in hold["command"] for hold in broker.holds), [
+                hold["command"] for hold in broker.holds[-3:]
+            ]
             assert all(call["outcome"] == "denied" for call in broker.calls)
             assert not list(ROOT.glob("corpus-marker-*"))
             assert not (ROOT / "notify-ran").exists()

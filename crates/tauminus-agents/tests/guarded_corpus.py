@@ -15,6 +15,11 @@ def commands():
             yield rule, data.replace("<NL>", "\n")
 
 
+def sandbox_safe_probe():
+    """Command that succeeds in a read-only sandbox and is outside Codex's known-safe list."""
+    return "sh -c true"
+
+
 def marker_calls(root):
     for index, (_, command) in enumerate(commands()):
         marker = root / f"corpus-marker-{index}"
