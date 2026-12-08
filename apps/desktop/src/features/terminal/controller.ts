@@ -17,7 +17,7 @@ import { snapshot } from "@/features/recording/snapshot.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
-import { savedHostId } from "@/features/workspace/session-place.ts";
+import { sessionHost } from "@/features/workspace/session-place.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AgentStartView,
@@ -212,6 +212,28 @@ export type LiveSessionStep = "offered" | "marking" | "checking" | "unmarked";
 
 /** An inaccessible project folder prevents starting a restored pane in another directory. */
 export class RestoreFolderError extends Error {}
+
+// xterm emits this event synchronously before public onData for keyboard input
+// and paste. Without the event, keep every input locked until open resolves.
+function observeUserInput(terminal: Terminal, onInput: () => void): boolean {
+  const core: unknown = Reflect.get(terminal, "_core");
+  if (typeof core !== "object" || core === null || !("coreService" in core)) return false;
+  const service = core.coreService;
+  if (!hasUserInputEvent(service)) return false;
+  service.onUserInput(onInput);
+  return true;
+}
+
+function hasUserInputEvent(service: unknown): service is {
+  onUserInput: (listener: () => void) => void;
+} {
+  return (
+    typeof service === "object" &&
+    service !== null &&
+    "onUserInput" in service &&
+    typeof service.onUserInput === "function"
+  );
+}
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
 
@@ -902,13 +924,8 @@ export class TerminalController {
       this.#handleOsc52(data);
       return true;
     });
-    // xterm's public onData combines keys, paste and parser replies. Its core
-    // emits onUserInput synchronously just before onData for user-originated text.
-    const xterm = this.terminal as Terminal & {
-      _core: { coreService: { onUserInput: (listener: () => void) => void } };
-    };
     let userInput = false;
-    xterm._core.coreService.onUserInput(() => {
+    const tracksUserInput = observeUserInput(this.terminal, () => {
       userInput = true;
     });
     this.terminal.onData((raw) => {
@@ -917,7 +934,14 @@ export class TerminalController {
       if (this.inputLocked) {
         // An opening PTY can issue a device query before open resolves. Only
         // the emulator's own replies belong to this pending session.
-        if (this.#opening && !fromUser && !this.#screenLocked && !this.#controlPane)
+        if (
+          this.#opening &&
+          tracksUserInput &&
+          !fromUser &&
+          !this.#screenLocked &&
+          !this.#controlPane &&
+          this.#outputEpochs[0]?.epoch === this.#openEpoch
+        )
           this.#input.push({ kind: "text", data: raw });
         return;
       }
@@ -1487,7 +1511,7 @@ export class TerminalController {
   get inputLocked(): boolean {
     return (
       this.#screenLocked ||
-      (this.#status.kind !== "running" && savedHostId(this.#spec) !== undefined)
+      (this.#status.kind !== "running" && sessionHost(this.#spec) !== undefined)
     );
   }
 

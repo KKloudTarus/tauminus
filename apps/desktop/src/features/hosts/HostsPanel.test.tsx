@@ -412,6 +412,28 @@ describe("phone terminal with a saved host", () => {
     }
   });
 
+  it("keeps the phone input locked when a restored saved host cannot open", async () => {
+    const { app, api, web } = await setup({ tabs: false });
+    app.workspace.newTab(
+      { host: web.id, project: api.id, kind: "terminal" },
+      {
+        kind: "unavailable",
+        label: web.label,
+        message: "The saved host cannot open.",
+        saved: { kind: "host", hostId: web.id, transport: "ssh" },
+      },
+    );
+    const pane = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    try {
+      await page.viewport(390, 844);
+      const view = await render(<Root shell={app} />);
+      await expect.poll(() => pane.getStatus().kind).toBe("failed");
+      await expect.element(view.getByRole("textbox", { name: /^Input locked:/u })).toBeDisabled();
+    } finally {
+      await page.viewport(1200, 760);
+    }
+  });
+
   it("drops phone typing during the first saved-host open and preserves the terminal's startup reply", async () => {
     const writes: string[] = [];
     let startup: SessionEvents | undefined;
