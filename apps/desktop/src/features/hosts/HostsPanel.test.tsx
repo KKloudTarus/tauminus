@@ -378,12 +378,10 @@ describe("HostsPanel", () => {
       const form = page.getByRole("dialog", { name: "Add host" });
       // oxlint-disable-next-line no-await-in-loop -- each entry point opens and dismisses the same modal
       await expect.element(form).toBeVisible();
-      expect((form.element() as HTMLElement).offsetWidth).toBe(
-        document.documentElement.clientWidth,
-      );
-      expect((form.element() as HTMLElement).offsetHeight).toBe(
-        document.documentElement.clientHeight,
-      );
+      const element = form.element();
+      if (!(element instanceof HTMLElement)) throw new Error("Expected full-screen host form");
+      expect(element.offsetWidth).toBe(document.documentElement.clientWidth);
+      expect(element.offsetHeight).toBe(document.documentElement.clientHeight);
       // oxlint-disable-next-line no-await-in-loop -- the next entry point needs the modal closed
       await form.getByRole("button", { name: "Back to Hosts" }).click();
     }
