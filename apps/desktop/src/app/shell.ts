@@ -94,6 +94,7 @@ import type {
   ConnectionView,
   FilesClient,
   ForwardsClient,
+  PreviewClient,
   HistoryClient,
   HostView,
   HostLinkClient,
@@ -247,6 +248,7 @@ interface ShellState {
   /** Offscreen session tabs whose agent window currently has no pane controller. */
   unshownWindowActivity: ReadonlyMap<string, Activity>;
   needsInputOpen: boolean;
+  notificationTarget?: AgentKeyView;
   paletteOpen: boolean;
   paletteScope: PaletteScope;
   tabLauncher: TabLauncher | undefined;
@@ -409,6 +411,10 @@ export class AppShell {
   readonly files: FilesClient | undefined;
   /** Port forwarding, when this window has a backend for it. */
   readonly forwards: ForwardsStore | undefined;
+  readonly preview: PreviewClient | undefined;
+  /** Production destinations confirmed during this run. Writes are scoped to one open view. */
+  readonly confirmedPreviewDestinations = new Set<string>();
+  readonly links: LinkOpener | undefined;
   /** Saved snippets, when this window has a backend for them. */
   readonly snippets: SnippetsStore | undefined;
   /** Highlight sets, when this window has a backend for them. */
@@ -539,6 +545,7 @@ export class AppShell {
     /** Window lifecycle and system tray; without it Close/Quit run in-page only. */
     lifecycle?: LifecycleClient;
     forwards?: ForwardsClient;
+    preview?: PreviewClient;
     files?: FilesClient;
     snippets?: SnippetsClient;
     sync?: SyncClient;
@@ -563,6 +570,8 @@ export class AppShell {
     this.platform = detectPlatform(options.userAgent);
     this.#layout = options.layout;
     this.#clipboard = options.clipboard;
+    this.preview = options.preview;
+    this.links = options.links;
     this.#history = options.history;
     this.#projects = options.projects;
     this.#sessions = options.sessions;
@@ -703,7 +712,10 @@ export class AppShell {
     );
     if (options.lifecycle) {
       this.#stopLifecycle = options.lifecycle.watch((event) => {
-        if (event.kind === "quitRequested") {
+        if (event.kind === "agentNoticeOpened") {
+          if (this.#state.notificationTarget) this.#pendingNotices.push(event.key);
+          else this.#set({ ...this.#state, notificationTarget: event.key });
+        } else if (event.kind === "quitRequested") {
           this.openQuitDialog();
         } else if (event.kind === "maximizedChanged") {
           if (this.#state.windowMaximized !== event.maximized) {
@@ -2515,7 +2527,7 @@ export class AppShell {
    */
   #roomForSaved(held: HeldWorkspace, loaded: LoadedWorkspaceView): string | undefined {
     const need = loaded.workspace.tabs
-      .map((tab) => (tab.kind === "diff" ? 0 : paneCountOf(tab.tree)))
+      .map((tab) => (tab.kind === "diff" || tab.kind === "preview" ? 0 : paneCountOf(tab.tree)))
       .filter((count) => count <= MAX_PANES_PER_TAB)
       .reduce((sum, count) => sum + count, 0);
     const tab = this.workspace.getSnapshot().tabs.find((t) => t.id === held.launched);
@@ -2577,6 +2589,8 @@ export class AppShell {
       tabFolder: string | null | undefined,
     ): SessionSpec => {
       switch (launch.kind) {
+        case "preview":
+          return unavailablePane("Web preview", "A preview opens in its own tab.", launch);
         case "diff":
           return unavailablePane("Diff", "A diff opens in its own tab.", launch);
         case "local": {
@@ -2707,6 +2721,24 @@ export class AppShell {
       const placement: Placement = { host: tab.hostId, project: tab.projectId, kind: tab.kind };
       if (!this.#restoredProjects.has(tab.projectId)) {
         this.#restoredProjects.set(tab.projectId, { host: tab.hostId, tmux: new Map() });
+      }
+      if (tab.kind === "preview") {
+        const rule =
+          tab.tree.kind === "pane" && tab.tree.launch.kind === "preview"
+            ? tab.tree.launch.rule
+            : undefined;
+        const id = this.workspace.openPreview(placement, rule ?? undefined, {
+          restored: true,
+          savedId: tab.id,
+          name: tab.title,
+        });
+        if (id) {
+          restoredIds.set(tab.id, id);
+          opened.push(id);
+          usable.push(id);
+          if (tab.id === loaded?.workspace.activeTab) active = id;
+        }
+        continue;
       }
       if (tab.kind === "diff") {
         if (tab.tree.kind !== "pane" || tab.tree.launch.kind !== "diff") {
@@ -3018,7 +3050,8 @@ export class AppShell {
       }
       reuse.set(device, existing.id);
     };
-    for (const tab of loaded.workspace.tabs) if (tab.kind !== "diff") visit(tab.tree);
+    for (const tab of loaded.workspace.tabs)
+      if (tab.kind !== "diff" && tab.kind !== "preview") visit(tab.tree);
     if (need - reuse.size + this.workspace.retainedCount(keepTerminalOnSwitch) > MAX_PANES) {
       throw new Error(
         "The saved workspace and the running terminals exceed the pane limit. Close a terminal before opening this workspace.",
@@ -3252,6 +3285,17 @@ export class AppShell {
   requestCloseTab(tabId: string): void {
     const tab = this.workspace.getSnapshot().tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    if (tab.kind === "preview") {
+      const active = !!(
+        tab.host &&
+        tab.previewRule &&
+        this.forwards?.isRunning(tab.host, tab.previewRule)
+      );
+      this.workspace.closeTab(tabId);
+      this.toast(active ? "Preview closed. The tunnel is still running." : "Preview closed.");
+      this.focusActivePane();
+      return;
+    }
     const impact = this.tabCloseImpact(tab);
     if (!impact.ask) {
       this.workspace.closeTab(tabId);
@@ -3765,6 +3809,14 @@ export class AppShell {
   /** Opens Settings on the Terminal group, scoped to a saved host; App for This computer. */
   openHostSettings(hostId: string | null): void {
     this.settings.open({ group: "terminal", ...(hostId === null ? {} : { host: hostId }) });
+  }
+
+  openPreview(project: Pick<ProjectView, "id" | "host">, rule?: string): void {
+    const id = this.workspace.openPreview({ project: project.id, host: project.host }, rule);
+    if (id) {
+      this.closeStart(false);
+      this.showTab(id);
+    }
   }
 
   /** Where New tab opens. O(H + P). */
@@ -4429,6 +4481,16 @@ export class AppShell {
     }
   }
 
+  #pendingNotices: AgentKeyView[] = [];
+
+  takeNotificationTarget(expected: AgentKeyView): boolean {
+    if (this.#state.notificationTarget !== expected) return false;
+    const { notificationTarget: _target, ...rest } = this.#state;
+    const next = this.#pendingNotices.shift();
+    this.#set(next ? { ...rest, notificationTarget: next } : rest);
+    return true;
+  }
+
   /**
    * Marks a finished result seen once the user is shown it: its tab is the
    * active tab with a live attached client and the window is visible. One
@@ -4443,17 +4505,18 @@ export class AppShell {
     const terminalSubs = new Map<TerminalController, () => void>();
     /** Guards against re-entry when a terminal notifies at subscribe time. */
     let checking = false;
+    let noticePane: string | null | undefined = null;
+    let focusUpdate = Promise.resolve();
     /** The canonical key text of the live session the active tab shows, or `undefined`. */
-    const shownKey = (): string | undefined => {
+    const shownKey = (focusedOnly = false): AgentKeyView | undefined => {
       const tab = this.workspace.activeTab;
       if (!tab) return undefined;
-      const liveKey = (pane: PaneId): string | undefined => {
+      const liveKey = (pane: PaneId): AgentKeyView | undefined => {
         const plain = this.#livePlainAgentKey(pane);
-        if (plain) return agentKeyId(plain);
+        if (plain) return plain;
         const runtime = this.runtimeTabs.runtimeInfo(pane);
         if (runtime?.attachState !== "Attached") return undefined;
-        if (runtime.path !== "control")
-          return agentKeyId({ hostId: runtime.hostId, ...runtime.key });
+        if (runtime.path !== "control") return { hostId: runtime.hostId, ...runtime.key };
         const tmuxPane = this.workspace.terminal(pane)?.tmuxPane;
         if (tmuxPane === undefined) return undefined;
         // A pane can move between sessions on the same tmux server.
@@ -4461,17 +4524,18 @@ export class AppShell {
         for (const row of agents.backendRows()) {
           if (row.key.hostId !== runtime.hostId || row.key.instance !== runtime.key.instance)
             continue;
-          if (row.pane === tmuxPane) return agentKeyId(row.key);
+          if (row.pane === tmuxPane) return row.key;
           if (row.pane === null && row.key.runtimeId === runtime.key.runtimeId)
             sessionKey = row.key;
         }
-        return sessionKey && agentKeyId(sessionKey);
+        return sessionKey;
       };
       // The focused pane first; a tab that shows several panes falls back to
       // the others when the focused one holds no session.
       const focused = tab.focused;
       const focusedKey = liveKey(focused);
-      if (focusedKey !== undefined || this.#state.maximized === tab.id) return focusedKey;
+      if (focusedOnly || focusedKey !== undefined || this.#state.maximized === tab.id)
+        return focusedKey;
       for (const pane of paneIds(tab.root)) {
         if (pane === focused) continue;
         const text = liveKey(pane);
@@ -4512,7 +4576,21 @@ export class AppShell {
         followTerminals();
         const visible =
           !this.start.getSnapshot().open && !(typeof document !== "undefined" && document.hidden);
-        const text = visible ? shownKey() : undefined;
+        const selected = visible ? shownKey(true) : undefined;
+        const selectedId = selected && agentKeyId(selected);
+        if (selectedId !== noticePane) {
+          noticePane = selectedId;
+          focusUpdate = focusUpdate
+            .then(() => agents.client.noticePane?.(selected ?? null))
+            .catch((error: unknown) =>
+              console.warn("Agent notification focus update failed", error),
+            );
+        }
+        const shown =
+          visible && (typeof document === "undefined" || document.hasFocus())
+            ? (selected ?? shownKey())
+            : undefined;
+        const text = shown && agentKeyId(shown);
         // A different session became the shown one: retry blocked results, and
         // drop the memory-only unread override for the session now shown.
         if (text !== this.#watchShownKey) {
@@ -4584,6 +4662,7 @@ export class AppShell {
     const unsubTabs = this.runtimeTabs.subscribe(check);
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibility);
+      window.addEventListener("focus", onVisibility);
     }
     this.#stopSeenWatch = () => {
       unsubStart();
@@ -4595,6 +4674,7 @@ export class AppShell {
       terminalSubs.clear();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
+        window.removeEventListener("focus", onVisibility);
       }
     };
     check();
