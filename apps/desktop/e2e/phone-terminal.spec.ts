@@ -124,12 +124,18 @@ test("the phone launcher exposes the desktop groups, returns to Terminal and ope
   const header = page.getByRole("banner");
   await header.getByRole("button", { name: "New tab" }).click();
   const launcher = page.getByRole("main", { name: "New tab" });
+  await expect(header).toHaveCount(1);
+  await expect(page.getByRole("main")).toHaveCount(1);
+  await header.getByRole("button", { name: "Search commands" }).click();
+  await expect(palette(page).input).toBeFocused();
+  await page.keyboard.press("Escape");
   await expect(launcher.getByRole("heading")).toHaveText([
     "Terminal",
     "Coding agents",
     "Preview & settings",
   ]);
   await header.getByRole("button", { name: "Back to Terminal" }).click();
+  await expect(header.getByRole("button", { name: "New tab" })).toBeFocused();
   await expect(ui.focusedScreen).toContainText("$");
   await header.getByRole("button", { name: "New tab" }).click();
   await launcher

@@ -11,7 +11,9 @@ import { AppShell } from "@/app/shell.ts";
 import { Root } from "@/app/Root.tsx";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
-import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
+import { PhoneTerminalHeader } from "@/features/mobile/PhoneTerminal.tsx";
+import { PhoneFrame } from "@/app/PhoneFrame.tsx";
+import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import { SyncStore } from "@/features/sync/sync-store.ts";
 import { FAKE_FINGERPRINT, fakeSessionsOver } from "@/ipc/fake.ts";
@@ -273,9 +275,14 @@ describe("phone terminal with a saved host", () => {
       branch: { ...snapshot.branch, name },
     }));
     const view = await render(
-      <PhoneScreen screen="Terminal" shell={app} git={git} onBack={() => {}} onSearch={() => {}}>
+      <PhoneFrame
+        active="Terminal"
+        onNavigate={() => {}}
+        needsInput={undefined}
+        header={<PhoneTerminalHeader shell={app} git={git} onSearch={() => {}} />}
+      >
         <div />
-      </PhoneScreen>,
+      </PhoneFrame>,
     );
     const header = view.getByRole("banner");
     await expect.element(header.getByText("main", { exact: true })).toBeVisible();
@@ -298,6 +305,45 @@ describe("phone terminal with a saved host", () => {
     resolveOlder(snapshot);
     await frames(2);
     await expect.element(header.getByText("latest", { exact: true })).toBeVisible();
+  });
+
+  it("keeps a covered pane's activity unseen until Terminal is visible again", async () => {
+    const { app } = await setup({ tabs: false });
+    app.workspace.newTab({ host: null, project: "home", kind: "terminal" });
+    try {
+      await page.viewport(390, 844);
+      const view = await render(<Root shell={app} />);
+      const pane = app.workspace.activeTab!.focused;
+      const terminal = app.workspace.terminal(pane)!;
+      await expect.poll(() => terminal.getStatus().kind).toBe("running");
+      const header = view.getByRole("banner");
+      await header.getByRole("button", { name: "New tab" }).click();
+      await expect.element(view.getByRole("main", { name: "New tab" })).toBeVisible();
+      terminal.markAgentActivity("waiting");
+      expect(terminal.getActivity()).toBe("waiting");
+      const nav = view.getByRole("navigation", { name: "Workspace views" });
+      await nav.getByRole("button", { name: "More" }).click();
+      await view.getByRole("main", { name: "More" }).getByRole("button", { name: "Start" }).click();
+      await expect.element(view.getByRole("main", { name: "Start" })).toBeVisible();
+      expect(terminal.getActivity()).toBe("waiting");
+      await header.getByRole("button", { name: "Back to More" }).click();
+      expect(terminal.getActivity()).toBe("waiting");
+      await nav.getByRole("button", { name: "Terminal" }).click();
+      await expect.element(view.getByRole("main", { name: "Terminal" })).toBeVisible();
+      expect(terminal.getActivity()).toBe("idle");
+      app.openStart();
+      await expect.element(view.getByRole("main", { name: "Start" })).toBeVisible();
+      terminal.markAgentActivity("error");
+      expect(terminal.getActivity()).toBe("error");
+      await header.getByRole("button", { name: "Back to More" }).click();
+      expect(terminal.getActivity()).toBe("error");
+      await nav.getByRole("button", { name: "Terminal" }).click();
+      await expect.element(view.getByRole("main", { name: "Terminal" })).toBeVisible();
+      expect(app.workspace.activeTab?.focused).toBe(pane);
+      expect(terminal.getActivity()).toBe("idle");
+    } finally {
+      await page.viewport(1200, 760);
+    }
   });
 
   it("sends from a local split even when the tab's saved host is disabled", async () => {
@@ -362,9 +408,16 @@ describe("HostsPanel", () => {
     const links = new DrivenLinks();
     const { app } = await setup({ links });
     await render(
-      <PhoneScreen screen="Hosts" shell={app} onBack={() => {}} onSearch={() => {}}>
+      <PhoneFrame
+        active="Hosts"
+        onNavigate={() => {}}
+        needsInput={undefined}
+        header={
+          <PhoneScreenHeader screen="Hosts" shell={app} onBack={() => {}} onSearch={() => {}} />
+        }
+      >
         <HostsPanel shell={app} onConnect={() => {}} />
-      </PhoneScreen>,
+      </PhoneFrame>,
     );
     const banner = page.getByRole("banner");
     await expect.element(item("This computer")).toBeVisible();

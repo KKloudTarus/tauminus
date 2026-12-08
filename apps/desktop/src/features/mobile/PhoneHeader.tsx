@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ReactNode, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { ArrowLeft, Plus } from "@/design/icons.tsx";
 import type { AgentGroupRows } from "@/features/agents/agents-list.ts";
 import type { MainScreen, SubScreen } from "./phone-routes.ts";
@@ -24,7 +24,7 @@ const parentOf = {
   Start: "More",
 } as const satisfies Record<SubScreen, MainScreen>;
 
-export type ListHeaderProps =
+type ListHeaderProps =
   | { screen: "Agents"; groups: readonly AgentGroupRows[] | undefined }
   | { screen: "Hosts"; hosts: number | undefined; connected: number | undefined; onAdd: () => void }
   | { screen: "More" };
@@ -35,47 +35,13 @@ type HeaderProps =
       title: string;
       trailing?: ReactNode;
     }
-  | (ListHeaderProps & { collapsed: boolean })
+  | ListHeaderProps
   | {
       screen: SubScreen;
       onBack: (parent: MainScreen) => void;
       title?: string;
       trailing?: ReactNode;
     };
-
-/** The list and its sticky header share one scroll position. Key by screen on navigation. */
-export function PhoneListScreen({
-  header,
-  children,
-}: {
-  header: ListHeaderProps;
-  children: ReactNode;
-}) {
-  const [reserve, setReserve] = useState<number | null>(null);
-  const banner = useRef<HTMLElement>(null);
-  return (
-    <div
-      className="tm-phone-list-screen"
-      onScroll={(event) => {
-        if (event.currentTarget.scrollTop <= 40) {
-          if (reserve !== null) setReserve(null);
-        } else if (reserve === null) {
-          // Keep the list at its original offset. Shrinking its scroll range at the
-          // threshold would send short lists back across it and reopen the header.
-          const expanded = banner.current?.firstElementChild?.getBoundingClientRect().height ?? 52;
-          setReserve(Math.max(0, expanded - 52));
-        }
-      }}
-    >
-      <header className="tm-phone-list-banner" ref={banner}>
-        <PhoneHeader {...header} collapsed={reserve !== null} />
-      </header>
-      <main aria-label={header.screen} style={{ paddingTop: reserve ?? 0 }}>
-        {children}
-      </main>
-    </div>
-  );
-}
 
 function AgentSummary({ groups }: { groups: readonly AgentGroupRows[] }) {
   const attention = groups.find((group) => group.id === "attention")?.rows.length ?? 0;
@@ -126,10 +92,10 @@ export function PhoneHeader(props: HeaderProps) {
       `${props.hosts} ${props.hosts === 1 ? "host" : "hosts"}${props.connected === undefined ? "" : `, ${props.connected} connected`}`
     ) : undefined;
   return (
-    <div className="tm-screen-head large" data-collapsed={props.collapsed}>
+    <div className="tm-screen-head large">
       <div className="tm-screen-titles">
         <h1>{props.screen}</h1>
-        {summary && <p aria-hidden={props.collapsed}>{summary}</p>}
+        {summary && <p>{summary}</p>}
       </div>
       {props.screen === "Hosts" && (
         <button
