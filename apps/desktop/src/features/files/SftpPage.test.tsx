@@ -636,28 +636,69 @@ it("saves a delayed destination rejection across a same-folder refresh", async (
   reject.resolve();
   await expect.element(dest.getByRole("alert")).toHaveTextContent("Write refused here");
 });
-it("shows Send only beside the selected compact destination", async () => {
-  const page = await render(
+async function transferForm(compact: boolean) {
+  const client = fakeFiles();
+  const upload = vi.spyOn(client, "upload");
+  const view = await render(
     <SftpPage
       shell={shell}
-      client={fakeFiles()}
+      client={client}
       target="db"
       hosts={hosts}
       links={new Map()}
-      compact
+      compact={compact}
     />,
   );
-  await page.getByRole("row").filter({ hasText: "notes.txt" }).click();
-  await page.getByRole("button", { name: "Choose destination" }).click();
-  await page.getByRole("combobox", { name: "Destination host" }).selectOptions("idle");
-  await page.getByRole("button", { name: "Connect to browse" }).click();
+  const button = (name: string) => view.getByRole("button", { name, exact: true });
+  const selectFile = () =>
+    view
+      .getByRole("region", { name: "Source", exact: true })
+      .getByRole("row")
+      .filter({ hasText: "notes.txt" })
+      .click();
+  const jobs = async () => {
+    await expect.poll(async () => (await client.transfers()).length).toBe(1);
+    return (await client.transfers()).map(({ name, direction, source, destination }) => ({
+      name,
+      direction,
+      source,
+      destination,
+    }));
+  };
+  return { button, selectFile, upload, view, jobs, client };
+}
+
+it("enqueues the same reviewed files and destination through compact steps and desktop panes", async () => {
+  const phone = await transferForm(true);
+  await phone.button("Next: destination").click();
+  await phone.button("Connect to browse").click();
+  await phone.button("New folder").click();
+  const folder = phone.view.getByRole("dialog", { name: "New folder" });
+  await folder.getByRole("textbox", { name: "New folder name" }).fill("notes-folder");
+  await userEvent.keyboard("{Escape}");
+  await folder.getByRole("button", { name: "Keep editing" }).click();
   await expect
-    .element(page.getByRole("button", { name: "Copy selected to Destination" }))
-    .toBeEnabled();
-  await page.getByRole("button", { name: "Choose source" }).click();
-  await expect
-    .element(page.getByRole("button", { name: "Copy selected to Destination" }))
-    .not.toBeInTheDocument();
+    .element(folder.getByRole("textbox", { name: "New folder name" }))
+    .toHaveValue("notes-folder");
+  await userEvent.keyboard("{Escape}");
+  await folder.getByRole("button", { name: "Discard", exact: true }).click();
+  await phone.button("Next: files").click();
+  await phone.selectFile();
+  await phone.button("Next: review").click();
+  await expect.element(phone.view.getByText("This computer · /home/me")).toBeVisible();
+  await expect.element(phone.view.getByText("db · /home/ops")).toBeVisible();
+  await expect.element(phone.view.getByText("notes.txt", { exact: true })).toBeVisible();
+  expect(phone.upload).not.toHaveBeenCalled();
+  expect(await phone.client.transfers()).toEqual([]);
+  await phone.button("Start transfer").click();
+  const reviewedJobs = await phone.jobs();
+  await phone.view.unmount();
+  const desktop = await transferForm(false);
+  await desktop.button("Connect to browse").click();
+  await desktop.selectFile();
+  await desktop.button("Copy selected to Destination").click();
+  expect(await desktop.jobs()).toEqual(reviewedJobs);
+  expect(desktop.upload.mock.calls).toEqual(phone.upload.mock.calls);
 });
 
 it("restarts the original selection in a fresh folder after reopening Host tools", async () => {
