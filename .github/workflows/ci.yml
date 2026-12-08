@@ -201,6 +201,10 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Test the benchmark build
+        env:
+          VITE_TAUMINUS_BENCH: "1"
+        run: pnpm test src/bench
       - run: pnpm e2e
       - run: pnpm exec vite build
 
@@ -208,6 +212,33 @@ jobs:
       - name: Check the production bundle has no test shell
         run: "! grep -rl 'command not found' dist/assets"
 
+
+  # Run the exit gate independently of the full frontend suite and its lint checks.
+  m9-demo:
+    name: M9 demo (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm e2e demo-m9.spec.ts
 
   policy:
     name: Licenses, advisories, spelling
@@ -218,6 +249,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Check retired desktop and backend APIs
+        run: |
+          python ci/check_retired_test.py
+          python ci/check_retired.py
 
       - name: cargo-deny
         uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4

@@ -7,8 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
-import { AppShell } from "@/app/shell.ts";
 import { PhoneFrame } from "@/app/PhoneFrame.tsx";
+import { Workbench } from "@/app/workbench.ts";
 import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import { SyncStore } from "@/features/sync/sync-store.ts";
@@ -45,14 +45,14 @@ const KEPT = "tauminus.e2e.workspace";
 /** A 1 px PNG. */
 const PNG =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-const shells: AppShell[] = [];
+const shells: Workbench[] = [];
 afterEach(() => {
   for (const made of shells.splice(0)) made.dispose();
   localStorage.removeItem(KEPT);
 });
 
 interface Setup {
-  app: AppShell;
+  app: Workbench;
   layout: FakeLayout;
   projects: FakeProjects;
   api: ProjectView;
@@ -114,7 +114,7 @@ async function setup(options: Options = {}): Promise<Setup> {
   const { added: api } = await projects.add({ host: saved.id, path: "/srv/api", name: "api" });
   const layout = options.layout ?? fakeLayout();
   const sessions = fakeSessionsOver(projects);
-  const app = new AppShell({
+  const app = new Workbench({
     sessions: options.sessions ? options.sessions(sessions) : sessions,
     projects: {
       ...projects,
@@ -137,14 +137,14 @@ async function setup(options: Options = {}): Promise<Setup> {
   shells.push(app);
   if (options.repo) await app.settings.load();
   await app.hosts.load();
-  if (options.tabs !== false) await app.restoreWorkspace(fakeWorkspace());
+  if (options.tabs !== false) await app.savedWorkspaces.restoreWorkspace(fakeWorkspace());
   await Promise.all([app.projects.load(), app.tree.load()]);
   const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
   if (!web) throw new Error("no host");
   return { app, layout, projects, api, web };
 }
 
-async function show(app: AppShell, connected: HostView[] = []) {
+async function show(app: Workbench, connected: HostView[] = []) {
   return render(
     <div style={{ width: 280, height: 700, display: "flex", flexDirection: "column" }}>
       <HostsPanel shell={app} onConnect={(host) => connected.push(host)} />
@@ -287,7 +287,7 @@ describe("HostsPanel", () => {
     await expect.element(banner.getByText("3 hosts", { exact: true })).toBeVisible();
     links.emit(linkStatus({ kind: "connected" }));
     await expect.element(banner.getByText("3 hosts, 3 connected")).toBeVisible();
-    app.connectHost(web);
+    app.tabs.connectHost(web);
     await app.hosts.deleteHost(web.id);
     const deletedHost = page.getByRole("treeitem", { name: "web", exact: true, level: 1 });
     await expect.element(deletedHost).toHaveAccessibleDescription("This saved host was deleted");
@@ -320,7 +320,7 @@ describe("HostsPanel", () => {
   it("reveals exactly the active tab's host and project", async () => {
     const { app, api } = await setup();
     // A project of This computer that stays closed.
-    expect(app.newTerminalIn(api).ok).toBe(true);
+    expect(app.tabs.newTerminalIn(api).ok).toBe(true);
     await show(app);
     await page.getByRole("button", { name: "Collapse all hosts and projects" }).click();
     await page.getByRole("button", { name: "More host actions" }).click();
@@ -400,7 +400,7 @@ describe("HostsPanel", () => {
   it("selects Home over a connection the tree lists under its saved host", async () => {
     const { app, web } = await setup();
     const home = app.workspace.activeTab?.id;
-    app.connectHost(web);
+    app.tabs.connectHost(web);
     const ssh = app.workspace.activeTab?.id;
     expect(ssh).not.toBe(home);
     await show(app);
@@ -411,7 +411,7 @@ describe("HostsPanel", () => {
 
   it("marks Home picked without showing a connection when Home has no tab of its own", async () => {
     const { app, web } = await setup({ tabs: false });
-    app.connectHost(web);
+    app.tabs.connectHost(web);
     const ssh = app.workspace.activeTab?.id;
     expect(app.workspace.activeTab).toMatchObject({ host: null, project: "home" });
     await show(app);
@@ -472,7 +472,7 @@ describe("HostsPanel", () => {
     expect(app.getState().hostTools).toEqual({ host: null, edit: false, group: staging.id });
     // Host tools holds the form; this panel opens no dialog of its own.
     expect(page.getByRole("dialog").elements()).toHaveLength(0);
-    app.closeHostTools();
+    app.hostActions.closeHostTools();
     await page.getByRole("button", { name: "More sidebar actions" }).click();
     await page.getByRole("menuitem", { name: "New group" }).click();
     expect(app.getState().hostTools).toEqual({ host: null, edit: false, group: null });
@@ -517,7 +517,7 @@ describe("HostsPanel", () => {
     const web = item("web");
     web.element().focus();
     await expect.element(web).toHaveFocus();
-    app.addHost();
+    app.hostActions.addHost();
     await expect.element(dialog).toBeVisible();
     await userEvent.keyboard("{Escape}");
     await expect.element(dialog).not.toBeInTheDocument();
@@ -528,7 +528,7 @@ describe("HostsPanel", () => {
     const palette = document.createElement("input");
     document.body.append(palette);
     palette.focus();
-    app.addHost();
+    app.hostActions.addHost();
     await expect.element(dialog).toBeVisible();
     palette.remove();
     await userEvent.keyboard("{Escape}");
@@ -568,7 +568,7 @@ describe("HostsPanel", () => {
   it("removes a remote project without running commands on the host", async () => {
     const { app, projects, api } = await setup();
     const home = app.workspace.activeTab?.id;
-    expect(app.newTerminalIn(api).ok).toBe(true);
+    expect(app.tabs.newTerminalIn(api).ok).toBe(true);
     const remote = app.workspace.activeTab?.id;
     if (!remote) throw new Error("no remote tab");
     app.workspace.renameTab(remote, "build");
@@ -628,7 +628,7 @@ describe("HostsPanel", () => {
     const { app, api } = await setup({
       remove: () => Promise.reject(new Error("Workspace could not be saved")),
     });
-    expect(app.newTerminalIn(api).ok).toBe(true);
+    expect(app.tabs.newTerminalIn(api).ok).toBe(true);
     const before = app.workspace.getSnapshot().tabs;
     await show(app);
 
@@ -651,7 +651,7 @@ describe("HostsPanel", () => {
       list: () => (fail ? Promise.reject(new Error("state.db is locked")) : projects.list()),
     });
     // A tab in web's project api, which the failed list does not hold.
-    expect(app.newTerminalIn(api).ok).toBe(true);
+    expect(app.tabs.newTerminalIn(api).ok).toBe(true);
     await show(app);
     await expect
       .element(page.getByRole("alert"))
@@ -681,7 +681,7 @@ describe("HostsPanel", () => {
 
   it("shows a connection to a saved host under that host, with its prod tag", async () => {
     const { app, web } = await setup({ prod: true });
-    app.connectHost(web);
+    app.tabs.connectHost(web);
     const tab = app.workspace.activeTab;
     // The tab model needs a project; Home keeps it until web has projects.
     expect(tab).toMatchObject({ host: null, project: "home" });

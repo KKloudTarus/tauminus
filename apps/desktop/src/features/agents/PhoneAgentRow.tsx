@@ -18,10 +18,11 @@ interface Press {
 
 interface PhoneAgentRowProps {
   session: string;
-  open: MenuItem;
+  items: ReadonlyArray<MenuItem | "sep">;
+  sheetOpen: boolean;
+  onSheetChange: (open: boolean) => void;
   read: MenuItem;
   readSwipeLabel: "Read" | "Unread";
-  info: MenuItem;
   cancel: MenuItem;
   children: ReactNode;
 }
@@ -29,14 +30,14 @@ interface PhoneAgentRowProps {
 /** The phone list uses the same actions and disabled reasons as the desktop row. */
 export function PhoneAgentRow({
   session,
-  open,
+  items,
+  sheetOpen,
+  onSheetChange,
   read,
   readSwipeLabel,
-  info,
   cancel,
   children,
 }: PhoneAgentRowProps) {
-  const [sheet, setSheet] = useState(false);
   const [offset, setOffset] = useState(0);
   const press = useRef<Press | null>(null);
   const suppressClick = useRef(false);
@@ -67,7 +68,7 @@ export function PhoneAgentRow({
       timer: window.setTimeout(() => {
         suppressClick.current = true;
         reset();
-        setSheet(true);
+        onSheetChange(true);
       }, 400),
     };
   }
@@ -140,7 +141,7 @@ export function PhoneAgentRow({
             event.preventDefault();
             reset();
             suppressClick.current = true;
-            setSheet(true);
+            onSheetChange(true);
           }}
           onClickCapture={(event) => {
             if (event.detail !== 0 && suppressClick.current) {
@@ -156,18 +157,18 @@ export function PhoneAgentRow({
           label={`Actions for ${session}`}
           icon={<More />}
           aria-haspopup="dialog"
-          aria-expanded={sheet}
-          onClick={() => setSheet(true)}
+          aria-expanded={sheetOpen}
+          onClick={() => onSheetChange(true)}
         />
       </div>
-      {sheet && (
+      {sheetOpen && (
         <Sheet
           label={`Actions for ${session}`}
           className="tm-agent-action-sheet"
-          onClose={() => setSheet(false)}
+          onClose={() => onSheetChange(false)}
         >
           <h2>{session}</h2>
-          {([open, read, info, "sep", cancel] as const).map((item) =>
+          {items.map((item) =>
             item === "sep" ? (
               <hr key="sep" />
             ) : (
@@ -178,7 +179,7 @@ export function PhoneAgentRow({
                 aria-disabled={!item.run || undefined}
                 onClick={() => {
                   if (item.run) {
-                    setSheet(false);
+                    onSheetChange(false);
                     item.run();
                   }
                 }}

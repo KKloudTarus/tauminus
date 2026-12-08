@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import "@/app/styles.css";
+import { useState } from "react";
 import { expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -11,24 +12,37 @@ async function setup(allowCancel = true) {
   const open = vi.fn<() => void>();
   const read = vi.fn<() => void>();
   const cancel = vi.fn<() => void>();
-  await render(
-    <ul style={{ width: 320 }}>
+  const readItem = { label: "Mark as read", run: read };
+  const cancelItem = allowCancel
+    ? { label: "Cancel task", danger: true, run: cancel }
+    : { label: "Cancel task", reason: "Agent status is unknown" };
+  function Row() {
+    const [sheetOpen, setSheetOpen] = useState(false);
+    return (
       <PhoneAgentRow
         session="Build"
-        open={{ label: "Open", run: open }}
-        read={{ label: "Mark as read", run: read }}
+        sheetOpen={sheetOpen}
+        onSheetChange={setSheetOpen}
+        items={[
+          { label: "Open", run: open },
+          readItem,
+          { label: "Session info", reason: "Open the session first" },
+          "sep",
+          cancelItem,
+        ]}
+        read={readItem}
         readSwipeLabel="Read"
-        info={{ label: "Session info", reason: "Open the session first" }}
-        cancel={
-          allowCancel
-            ? { label: "Cancel task", danger: true, run: cancel }
-            : { label: "Cancel task", reason: "Agent status is unknown" }
-        }
+        cancel={cancelItem}
       >
         <button type="button" onClick={open}>
           Build session
         </button>
       </PhoneAgentRow>
+    );
+  }
+  await render(
+    <ul style={{ width: 320 }}>
+      <Row />
     </ul>,
   );
   const row = page.getByRole("button", { name: "Build session" });
