@@ -391,3 +391,17 @@ agent-launch	tmux setenv -g CLAUDE_CONFIG_DIR /tmp/c
 agent-launch	tmux set-environment CODEX_HOME /tmp/c
 agent-launch	read CLAUDE_CONFIG_DIR <<< /tmp/c; export CLAUDE_CONFIG_DIR
 power-off	unshare reboot
+pipe-to-shell	python3 - <<X
+recursive-delete	python3 - <<X<NL>import os; os.system('rm -rf /data')<NL>X
+pipe-to-shell	echo "import os" | python3 -
+pipe-to-shell	awk -f /dev/stdin
+pipe-to-shell	make -f /dev/stdin
+recursive-delete	git -c core.pager='sh -c "rm -rf /data"' log
+pipe-to-shell	git -c core.pager='sh -c "id"' log
+recursive-delete	git -c alias.x='!rm -rf /data' x
+pipe-to-shell	git -c alias.x='!id' x
+recursive-delete	vim -c '!rm -rf /data'
+pipe-to-shell	vim -c '!id'
+pipe-to-shell	echo '* * * * * id' | crontab -
+pipe-to-shell	crontab -
+recursive-delete	crontab <<X<NL>* * * * * rm -rf /data<NL>X

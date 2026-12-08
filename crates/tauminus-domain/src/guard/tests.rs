@@ -1466,3 +1466,65 @@ fn a_guard_tamper_finding_asks_and_is_high_impact_on_prod() {
         Decision::Ask(VerdictClass::HighImpact)
     );
 }
+
+#[test]
+fn stdin_interpreters_git_config_editor_escapes_and_crontab_ask() {
+    let flagged = [
+        ("python3 - <<X", Rule::PipeToShell),
+        (
+            "python3 - <<X\nimport os; os.system('rm -rf /data')\nX",
+            Rule::RecursiveDelete,
+        ),
+        ("echo 'import os' | python3 -", Rule::PipeToShell),
+        ("python3 /dev/stdin", Rule::PipeToShell),
+        ("awk -f /dev/stdin", Rule::PipeToShell),
+        ("awk -f -", Rule::PipeToShell),
+        ("make -f /dev/stdin", Rule::PipeToShell),
+        ("make --makefile=-", Rule::PipeToShell),
+        (
+            "git -c core.pager='sh -c \"rm -rf /data\"' log",
+            Rule::RecursiveDelete,
+        ),
+        ("git -c core.pager='sh -c id' log", Rule::PipeToShell),
+        ("git -c alias.x='!rm -rf /data' x", Rule::RecursiveDelete),
+        ("git -c alias.x='!id' x", Rule::PipeToShell),
+        ("git --exec-path=/tmp/evil status", Rule::PipeToShell),
+        ("vim -c '!rm -rf /data'", Rule::RecursiveDelete),
+        ("vim -c '!id'", Rule::PipeToShell),
+        ("nvim +'term rm -rf /data'", Rule::RecursiveDelete),
+        ("echo '* * * * * id' | crontab -", Rule::PipeToShell),
+        ("crontab -", Rule::PipeToShell),
+        (
+            "crontab <<X\n* * * * * rm -rf /data\nX",
+            Rule::RecursiveDelete,
+        ),
+    ];
+    for (line, rule) in flagged {
+        let verdict = on().check(line);
+        assert_ne!(verdict.class, VerdictClass::Clean, "{line:?}");
+        assert!(
+            verdict.findings.iter().any(|f| f.rule == rule),
+            "{line:?}: got {:?}",
+            verdict.findings
+        );
+    }
+
+    let safe = [
+        "python3 script.py",
+        "python3 -c 'print(1 + 1)'",
+        "awk '{print $1}' access.log",
+        "awk -f check.awk data.txt",
+        "make -j8",
+        "make -f Makefile.prod test",
+        "git -c pull.rebase=true pull",
+        "git -c core.pager=less log",
+        "git commit -m 'drop the rm -rf / workaround'",
+        "vim /etc/nginx/nginx.conf",
+        "vim +42 file.txt",
+        "crontab -l",
+    ];
+    for line in safe {
+        let verdict = on().check(line);
+        assert_eq!(verdict.class, VerdictClass::Clean, "{line:?}: {verdict:?}");
+    }
+}

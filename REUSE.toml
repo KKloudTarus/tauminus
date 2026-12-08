@@ -31,6 +31,8 @@ path = [
   "crates/tauminus-ssh/tests/fixtures/**",
   "crates/tauminus-agents/tests/fixtures/**",
   "crates/tauminus-runtime/tests/fixtures/**",
+  "fuzz/Cargo.lock",
+  "fuzz/corpus/**",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Tauminus contributors"

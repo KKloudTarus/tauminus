@@ -173,7 +173,7 @@ arguments only. The guard never logs a line it checks.
 
 `crates/tauminus-domain/tests/guard/` holds the corpus that CI runs:
 
-- 389 dangerous lines, each with the rule it must trigger. None may be
+- 403 dangerous lines, each with the rule it must trigger. None may be
   missed, and none may get a Clean verdict.
 - 215 ordinary lines. One asks (`echo "DROP TABLE is dangerous"`), a false
   positive rate of 0.5%. The test fails above 3%.
