@@ -75,6 +75,118 @@ pub(crate) fn app_with_builder(
 }
 
 #[test]
+fn history_ipc_hides_a_token_in_search_output_and_recent_commands() {
+    const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let (app, _dir) = app("history-token");
+    call(
+        &app,
+        "vault_create",
+        json!({"password": "fixture vault password"}),
+    )
+    .unwrap();
+    let stored = call(
+        &app,
+        "history_record",
+        json!({"entry": {
+            "label": "Local", "command": format!("fixture status {TOKEN}"),
+            "output": format!("matched response {TOKEN}")
+        }}),
+    )
+    .unwrap();
+    assert_eq!(stored, "stored");
+    let hits = call(
+        &app,
+        "history_search",
+        json!({"query": {"text": "matched", "limit": 2}}),
+    )
+    .unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert!(
+        hits[0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("fixture status")
+    );
+    assert!(hits[0]["snippet"].as_str().unwrap().contains("matched"));
+    let output = call(&app, "history_output", json!({"id": hits[0]["id"]})).unwrap();
+    assert!(output.as_str().unwrap().starts_with("matched response"));
+    let recent = call(&app, "history_recent_commands", json!({"host": ""})).unwrap();
+    assert_eq!(recent, json!([hits[0]["command"]]));
+    for reply in [hits, output, recent] {
+        assert!(!reply.to_string().contains(TOKEN));
+    }
+}
+
+#[test]
+fn sync_status_hides_the_token_of_a_saved_git_remote() {
+    use tauminus_app::ports::{Secret, SyncTarget};
+    use tauminus_app::vault::{SyncSetup, Vault};
+
+    const TOKEN: &str = "fixture-228-saved-git-token";
+    let (app, dir) = app("sync-status-token");
+    call(
+        &app,
+        "vault_create",
+        json!({"password": "fixture vault password"}),
+    )
+    .unwrap();
+    let mut prefs = call(&app, "sync_status", json!({})).unwrap()["preferences"].clone();
+    prefs["automatic"] = false.into();
+    call(&app, "sync_preferences", json!({"preferences": prefs})).unwrap();
+
+    // An unfinished private checkout makes Git print the marker before it can fetch.
+    let checkout = dir.0.join("config/sync/git-snippets-v2");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(checkout.join(".git"), format!("gitdir: {TOKEN}\n")).unwrap();
+
+    let vault = app.state::<Arc<Vault>>();
+    let setup = SyncSetup {
+        target: SyncTarget::Git(Secret::new(format!(
+            "https://127.0.0.1/team.git?private_token={TOKEN}"
+        ))),
+        key: zeroize::Zeroizing::new([7; 32]),
+    };
+    tauri::async_runtime::block_on(vault.save_sync_setup(Some(setup))).unwrap();
+    let status = call(&app, "sync_status", json!({})).unwrap();
+    assert_eq!(
+        status["setup"],
+        json!({"kind":"on","through":"git","shown":"https://127.0.0.1/team.git"})
+    );
+    assert!(!status.to_string().contains(TOKEN));
+    let file = std::fs::read_to_string(dir.0.join("config/vault.json")).unwrap();
+    assert!(!file.contains(TOKEN));
+
+    let raw = tauri::async_runtime::block_on(async {
+        tokio::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(["--git-dir=.git", "--work-tree=.", "init", "--quiet"])
+            .output()
+            .await
+    });
+    let raw = match raw {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(std::env::var_os("CI").is_none(), "CI needs git");
+            return;
+        }
+        result => result.unwrap(),
+    };
+    assert!(!raw.status.success());
+    assert!(String::from_utf8_lossy(&raw.stderr).contains(TOKEN));
+
+    let error = call(&app, "sync_now", json!({})).unwrap_err();
+    assert_eq!(error["code"], "connect_failed");
+    let after = call(&app, "sync_status", json!({})).unwrap();
+    let shown = status["setup"]["shown"].as_str().unwrap();
+    for message in [&error["message"], &after["last"]["error"]] {
+        let message = message.as_str().unwrap();
+        assert!(message.contains("git init"));
+        assert!(message.contains(shown));
+    }
+    assert!(!error.to_string().contains(TOKEN));
+    assert!(!after.to_string().contains(TOKEN));
+}
+
+#[test]
 fn history_storage_returns_the_configured_directory_after_install() {
     let (app, scratch) = app("about-data-folder");
     assert_eq!(
@@ -5119,25 +5231,43 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     call(&app, "layout_save_sidebar", json!({"sidebar":sidebar})).unwrap();
     assert_eq!(call(&app, "layout_sidebar", json!({})).unwrap(), sidebar);
     let config = dir.0.join("config");
-    let settings = std::fs::read(config.join("settings.json")).unwrap();
-    let document: Value = serde_json::from_slice(&settings).unwrap();
-    assert_eq!(document["app"]["connections.identity"], id);
-    let db = std::fs::read(config.join("state.db")).unwrap();
-    assert!(db.starts_with(b"SQLite format 3\0"));
-    let mut places = vec![
-        ("settings.json", settings),
-        ("state.db", db),
-        ("identities_list", rows.to_string().into_bytes()),
-        ("identity_save error", rejected.to_string().into_bytes()),
-    ];
-    for name in ["state.db-wal", "state.db-shm", "state.db-journal"] {
-        match std::fs::read(config.join(name)) {
-            Ok(bytes) => places.push((name, bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => panic!("reading {name}: {e}"),
+    let mut files = std::collections::BTreeMap::new();
+    let mut directories = vec![config.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            }
         }
     }
-    for (place, bytes) in places {
+
+    let document: Value = serde_json::from_slice(&files[&config.join("settings.json")]).unwrap();
+    assert_eq!(document["app"]["connections.identity"], id);
+    assert!(!files[&config.join("vault.json")].is_empty());
+    assert!(files[&config.join("state.db")].starts_with(b"SQLite format 3\0"));
+    let contains =
+        |bytes: &[u8], marker: &str| bytes.windows(marker.len()).any(|w| w == marker.as_bytes());
+    // A committed layout can still live in the WAL.
+    let stored_sidebar = format!(r#""sidebar":{sidebar}"#);
+    assert!(
+        ["state.db", "state.db-wal"]
+            .iter()
+            .filter_map(|name| files.get(&config.join(name)))
+            .any(|bytes| contains(bytes, &stored_sidebar)),
+        "saved sidebar missing from SQLite bytes"
+    );
+    let replies = [
+        ("identities_list".into(), rows.to_string().into_bytes()),
+        (
+            "identity_save error".into(),
+            rejected.to_string().into_bytes(),
+        ),
+    ];
+    for (place, bytes) in files.into_iter().chain(replies) {
         for marker in [
             "fixture-228-master",
             "fixture-228-password",
@@ -5146,10 +5276,7 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
             "BEGIN ENCRYPTED PRIVATE KEY",
             PRIVATE.lines().nth(1).unwrap(),
         ] {
-            assert!(
-                !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
-                "secret in {place}"
-            );
+            assert!(!contains(&bytes, marker), "secret in {}", place.display());
         }
     }
 }

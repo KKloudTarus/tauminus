@@ -2108,6 +2108,14 @@ pub struct TransferProgress {
     pub resumed_from: u64,
 }
 
+/// Result after a download has reached its local destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadReceipt {
+    pub bytes: u64,
+    /// Outstanding durability or cleanup work after publication.
+    pub warning: Option<String>,
+}
+
 /// A file to copy from the server. `local` is the final path; a partial
 /// copy waits beside it until it is complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2499,8 +2507,14 @@ pub trait SftpPort: Send + Sync + 'static {
         progress: watch::Sender<TransferProgress>,
         cancel: watch::Receiver<()>,
         _approval: Option<crate::FileVersion>,
-    ) -> BoxFuture<'a, Result<u64, SftpError>> {
-        self.download(job, progress, cancel)
+    ) -> BoxFuture<'a, Result<DownloadReceipt, SftpError>> {
+        Box::pin(async move {
+            let bytes = self.download(job, progress, cancel).await?;
+            Ok(DownloadReceipt {
+                bytes,
+                warning: None,
+            })
+        })
     }
 
     /// An upload whose destination is managed by the conflict queue.
@@ -3890,9 +3904,17 @@ impl PartialEq for AgentLink {
 
 impl Eq for AgentLink {}
 
+/// The broker paths for this guarded launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardSession {
+    pub socket: String,
+    pub spool: String,
+}
+
 /// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStart {
+    pub guard: Option<GuardSession>,
     pub host: HostRef,
     /// The saved link this request was made on, when managed by the host monitor.
     pub link: Option<AgentLink>,
@@ -3919,6 +3941,8 @@ pub struct AgentStart {
 pub struct AgentStarted {
     /// The approval mode carried by the launched process's arguments.
     pub mode: Option<tauminus_domain::agent_launch::AgentMode>,
+    /// The runtime launch token exported as `TAUMINUS_SESSION`.
+    pub session: Option<tauminus_domain::agent_launch::LaunchToken>,
     /// The new runtime session: the record's identity.
     pub key: tauminus_domain::SessionKey,
     /// The launch's key, as `TAUMINUS_AGENT`: the journal names the launch

@@ -287,7 +287,7 @@ pub trait LocalDownloadStage: Send {
     fn disarm(&mut self);
     /// Publish a free destination without overwriting an existing entry.
     fn persist_new(self: Box<Self>, destination: &std::path::Path) -> std::io::Result<()>;
-    /// Publish after verifying the captured original, preserving its recovery record.
+    /// Return any recovery warning after the approved replacement reaches its destination.
     fn replace(
         &mut self,
         staged: &std::fs::Metadata,
@@ -295,7 +295,7 @@ pub trait LocalDownloadStage: Send {
         approval: crate::FileVersion,
         baseline: &std::fs::Metadata,
         recovery: Option<&std::path::Path>,
-    ) -> Result<(), crate::ports::SftpError>;
+    ) -> Result<Option<String>, crate::ports::SftpError>;
 }
 
 /// Creates a private staging file in the supplied local directory. The handle
@@ -808,6 +808,7 @@ impl ProjectFiles {
     ) -> Result<(), String> {
         self.download_to_with_options(scope, path, destination, None, None, progress, cancel)
             .await
+            .map(drop)
             .map_err(|error| error.to_string())
     }
 
@@ -820,7 +821,7 @@ impl ProjectFiles {
         recovery: Option<&std::path::Path>,
         progress: &tokio::sync::watch::Sender<crate::ports::TransferProgress>,
         cancel: &mut tokio::sync::watch::Receiver<()>,
-    ) -> Result<(), DownloadError> {
+    ) -> Result<Option<String>, DownloadError> {
         use tokio::io::AsyncWriteExt;
         let fs = self.open_root(scope).await.map_err(|e| e.to_string())?;
         let (original, resolved) = confine_existing(fs.as_ref(), &scope.root, path)
@@ -977,7 +978,7 @@ impl ProjectFiles {
                 if !allow_replacement {
                     return Err("Local replacement is unavailable".to_owned().into());
                 }
-                stage
+                return stage
                     .replace(
                         &staged,
                         &destination,
@@ -988,7 +989,7 @@ impl ProjectFiles {
                     .map_err(|error| match error {
                         crate::ports::SftpError::Exists(_) => DownloadError::Exists,
                         error => error.to_string().into(),
-                    })?;
+                    });
             } else if let Some(publish) = publish_new {
                 match publish(
                     stage.path(),
@@ -1025,7 +1026,7 @@ impl ProjectFiles {
                     }
                 })?;
             }
-            Ok(())
+            Ok(None)
         })
         .await
         .map_err(|e| e.to_string())?

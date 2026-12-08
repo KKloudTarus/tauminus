@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use russh_sftp::client::error::Error as RawError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tauminus_app::ports::{
-    Download, EntryKind, HostCopy, OWNER_ID_BITS, SftpError, TransferJob, TransferProgress, Upload,
+    Download, DownloadReceipt, EntryKind, HostCopy, OWNER_ID_BITS, SftpError, TransferJob,
+    TransferProgress, Upload,
 };
 use tauminus_domain::{Source, Start, plan, tail_start};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -28,6 +29,7 @@ use tokio::sync::watch;
 
 use super::{InFlight, Sftp, is_eof, server_error};
 
+mod exclusive_copy;
 mod relay;
 pub use relay::{RemoteSwapInfo, read_remote_swap_info};
 
@@ -43,7 +45,7 @@ pub(super) async fn download(
     mut cancel: watch::Receiver<()>,
     interactive: bool,
     approval: Option<tauminus_app::FileVersion>,
-) -> Result<u64, SftpError> {
+) -> Result<DownloadReceipt, SftpError> {
     // One stat: the size it reports is the most this copies.
     let remote = sftp.stat_path(&job.remote).await?;
     if remote.kind != EntryKind::File {
@@ -153,11 +155,12 @@ pub(super) async fn download(
     if cancel.has_changed().unwrap_or(true) {
         return Err(SftpError::Cancelled);
     }
+    let mut warning = None;
     let fresh = if let (Some(approval), Some(baseline)) = (approval, baseline) {
         let recovery = job.recovery.clone();
         let stage = part.clone();
         let destination = job.local.clone();
-        tokio::task::spawn_blocking(move || {
+        warning = tokio::task::spawn_blocking(move || {
             if cancel.has_changed().unwrap_or(true) {
                 return Err(SftpError::Cancelled);
             }
@@ -193,9 +196,36 @@ pub(super) async fn download(
     }
     #[cfg(not(unix))]
     let _ = fresh;
-    let _ = tokio::fs::remove_file(&record).await;
-    let _ = tokio::fs::remove_file(owner_path(&record)).await;
-    Ok(copied)
+    remove_download_records(&record, approval.map(|_| job.local.as_path()), &mut warning).await;
+    Ok(DownloadReceipt {
+        bytes: copied,
+        warning,
+    })
+}
+
+/// A replacement has already reached its destination. Attempt both removals
+/// and keep any earlier recovery warning when a resume record remains.
+async fn remove_download_records(
+    record: &Path,
+    replacement: Option<&Path>,
+    warning: &mut Option<String>,
+) {
+    use std::fmt::Write as _;
+    let owner = owner_path(record);
+    for path in [record, &owner] {
+        if let Err(error) = tokio::fs::remove_file(path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+            && let Some(destination) = replacement
+        {
+            let note = warning
+                .get_or_insert_with(|| format!("Replacement reached {}.", destination.display()));
+            let _ = write!(
+                note,
+                " Could not remove download record {} ({error}).",
+                path.display()
+            );
+        }
+    }
 }
 
 /// What [`download`] or [`upload`] would do for `job` now, without moving
@@ -985,32 +1015,7 @@ async fn publish_free_copy(
         {
             return Err(SftpError::Changed);
         }
-        let chunk = sftp.read_len.min(sftp.write_len);
-        let mut offset = 0;
-        while offset < size {
-            if cancelled() {
-                return Err(SftpError::Cancelled);
-            }
-            let count = u32::try_from((size - offset).min(u64::from(chunk))).unwrap_or(chunk);
-            let data = sftp
-                .raw
-                .read(source, offset, count)
-                .await
-                .map_err(server_error)?
-                .data;
-            if data.is_empty() || data.len() > count as usize {
-                return Err(SftpError::Changed);
-            }
-            if cancelled() {
-                return Err(SftpError::Cancelled);
-            }
-            let bytes = data.len() as u64;
-            sftp.raw
-                .write(output.as_str(), offset, data)
-                .await
-                .map_err(server_error)?;
-            offset += bytes;
-        }
+        exclusive_copy::copy(sftp, source, &output, size, &cancelled).await?;
         let meta = FileAttributes {
             permissions,
             atime: attrs.atime.zip(attrs.mtime).map(|t| t.0),
@@ -1059,7 +1064,7 @@ async fn publish_free_copy(
 /// Retire the writable receipt before publication: a lost link reply may
 /// leave a public alias to the stage. Close any private reader before cleanup
 /// because some servers refuse to remove an open file.
-async fn publish_new(
+pub(super) async fn publish_new(
     sftp: &Sftp,
     part: &str,
     target: &str,
@@ -1746,6 +1751,35 @@ async fn remove_if_file(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn published_download_attempts_both_record_removals_and_preserves_earlier_warnings() {
+        let root = std::env::temp_dir().join(format!(
+            "tauminus-replacement-records-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let destination = root.join("report");
+        std::fs::write(&destination, b"incoming").unwrap();
+        let record = root.join("report.tauminus-part.info");
+        let owner = owner_path(&record);
+        std::fs::create_dir(&record).unwrap();
+        std::fs::write(&owner, b"previous owner").unwrap();
+        let mut warning = Some("Earlier journal warning.".to_owned());
+        remove_download_records(&record, Some(&destination), &mut warning).await;
+        let note = warning.as_deref().unwrap();
+        assert!(note.starts_with("Earlier journal warning."), "{note}");
+        assert!(note.contains(&record.display().to_string()), "{note}");
+        assert!(record.is_dir());
+        assert!(!owner.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"incoming");
+        std::fs::remove_dir(&record).unwrap();
+        let mut warning = None;
+        remove_download_records(&record, Some(&destination), &mut warning).await;
+        assert!(warning.is_none());
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn a_record_of_another_source_is_not_this_jobs() {

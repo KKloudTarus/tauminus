@@ -41,7 +41,7 @@ impl super::LocalDownloadStage for TestStage {
         _: crate::FileVersion,
         _: &std::fs::Metadata,
         _: Option<&std::path::Path>,
-    ) -> Result<(), crate::ports::SftpError> {
+    ) -> Result<Option<String>, crate::ports::SftpError> {
         Err(std::io::Error::other("Local replacement is unavailable").into())
     }
 }
