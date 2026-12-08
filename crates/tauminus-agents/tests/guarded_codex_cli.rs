@@ -9,7 +9,7 @@ use tauminus_agents::launch::{LaunchRequest, plan_guarded_codex};
 use tauminus_app::ports::FoundAgent;
 use tauminus_domain::{
     OsFamily,
-    agent_launch::{AgentCli, LaunchToken},
+    agent_launch::{AgentCli, AgentMode, LaunchToken},
 };
 
 #[test]
@@ -54,6 +54,7 @@ fn vendor_codex_holds_file_edits_and_sends_shell_commands_to_the_guard() {
         },
         &LaunchRequest {
             cli: AgentCli::Codex,
+            mode: AgentMode::Supervised,
             args: vec!["--no-alt-screen".into()],
             agent: LaunchToken::from_bytes([1; 16]),
             session: Some(LaunchToken::from_bytes([2; 16])),

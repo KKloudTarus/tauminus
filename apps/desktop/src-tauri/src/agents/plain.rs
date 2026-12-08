@@ -142,7 +142,7 @@ pub(crate) async fn agent_open_plain(
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
-    let request: StartRequest = request.try_into()?;
+    let mut request: StartRequest = request.try_into()?;
     let size = TerminalSize::try_from(size)?;
     let host = request.host.clone();
     let link = super::launch_link(&hosts, &links, &host).await?;
@@ -169,6 +169,7 @@ pub(crate) async fn agent_open_plain(
         }
         return Err(AgentError::Runtime(guarded_start()).into());
     }
+    request.mode = super::resolved_host_mode(agents.state_store.as_ref(), &host).await;
     let (preflight_book, folders) = preflight
         .0
         .as_ref()
@@ -189,6 +190,7 @@ pub(crate) async fn agent_open_plain(
             },
             &LaunchRequest {
                 cli: request.cli,
+                mode: request.mode,
                 args: request.args.clone(),
                 agent: token.clone(),
                 session: None,
@@ -201,6 +203,7 @@ pub(crate) async fn agent_open_plain(
         .await
         .map_err(launch_error)?;
     // Every size limit is checked before a session slot is taken.
+    let launch_mode = plan.mode;
     let launch = start_of(plan, &host, family, request.folder.as_deref())?;
     let session_slot = sessions.reserve()?;
     if link
@@ -246,9 +249,10 @@ pub(crate) async fn agent_open_plain(
         key: (&key).into(),
         conversation: conversation.as_ref().map(|id| id.as_str().to_owned()),
     };
-    if let Err(error) = agents
-        .sessions
-        .record_plain(request, key.clone(), token, conversation)
+    if let Err(error) =
+        agents
+            .sessions
+            .record_plain(request, key.clone(), token, conversation, launch_mode)
     {
         let _ = sessions.close(session);
         return Err(error.into());
@@ -293,6 +297,7 @@ mod tests {
             "/bin/echo",
             &LaunchRequest {
                 cli,
+                mode: tauminus_domain::agent_launch::AgentMode::Supervised,
                 args,
                 agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
                 session: None,
@@ -337,6 +342,7 @@ mod tests {
         let arg = "two words ' \" $(echo wrong) ; $x";
         let plan = LaunchPlan {
             cli: AgentCli::Custom,
+            mode: None,
             argv: vec!["/usr/bin/printf".into(), "%s".into(), arg.into()],
             env: vec![],
             status: Source::Screen,

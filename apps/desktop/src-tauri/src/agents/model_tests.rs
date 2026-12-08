@@ -84,6 +84,7 @@ impl AgentRuntime for Fixed {
     ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
         Box::pin(async {
             Ok(AgentStarted {
+                mode: None,
                 session: None,
                 key: key_b(),
                 agent: token_b(),
@@ -652,6 +653,7 @@ impl Run {
                     .start(StartRequest {
                         host: web(),
                         cli: AgentCli::ClaudeCode,
+                        mode: AgentMode::Supervised,
                         args: Vec::new(),
                         project: None,
                         folder: None,

@@ -168,6 +168,9 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         hook_entries::agent_hook_entries,
         hook_entries::agent_hook_remove,
         agents::agent_start,
+        agents::agent_host_mode,
+        agents::agent_set_host_mode,
+        agents::agent_set_session_mode,
         agents::plain::agent_open_plain,
         agents::agent_list,
         agents::agent_cancel,
@@ -267,6 +270,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         files::transfer_sftp_file,
         files::transfer_resolve,
         files::transfers_status,
+        files::recovery::transfer_recovery,
         files::transfer_cancel,
         files::transfer_cancel_group,
         files::transfer_pause,
@@ -599,7 +603,7 @@ fn manage_projects_unavailable<R: tauri::Runtime>(app: &tauri::App<R>, reason: &
             Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
             Arc::new(fs::CharsetFileCodec),
         )
-        .with_local_replacement(tauminus_pty::publish_local_replacement)
+        .with_local_replacement(tauminus_pty::publish_recorded_local_replacement)
         .with_new_local_file(tauminus_pty::publish_new_local_file),
     ));
     app.manage(Arc::new(tauminus_app::GitChanges::new(Arc::new(
@@ -656,7 +660,7 @@ fn manage_projects<R: tauri::Runtime>(
             Arc::clone(&host_fs) as Arc<dyn tauminus_app::ports::HostFs>,
             Arc::new(fs::CharsetFileCodec),
         )
-        .with_local_replacement(tauminus_pty::publish_local_replacement)
+        .with_local_replacement(tauminus_pty::publish_recorded_local_replacement)
         .with_new_local_file(tauminus_pty::publish_new_local_file),
     ));
     let saved = Arc::new(tauminus_app::SshHosts::new(logins, connections));
@@ -1017,14 +1021,85 @@ fn manage_agents<R: tauri::Runtime>(
     }
     // The broker of a host stops with the last session that used it.
     if let Some(launch) = &launch {
-        tauri::async_runtime::spawn(Arc::clone(launch).follow(agent_sessions.subscribe()));
+        tauri::async_runtime::spawn(
+            Arc::clone(launch).follow(agent_sessions.subscribe(), Arc::downgrade(&agent_sessions)),
+        );
     }
-    app.manage(agents::AgentsState::new(
-        agent_sessions,
-        screens,
-        sources,
-        launch,
-    ));
+    // Watch host edits so tagging a host guarded (e.g. `prod`) while a
+    // full-access session runs immediately marks it and unregisters its guard
+    // token.
+    if let hosts::Hosts::Ready(book) = &*app.state::<hosts::Hosts>() {
+        let mut changes = book.changes();
+        let book = Arc::clone(book);
+        let watched_sessions = Arc::downgrade(&agent_sessions);
+        let broker = app
+            .state::<guard::GuardState>()
+            .0
+            .as_ref()
+            .map(|guard| Arc::clone(&guard.broker));
+        tauri::async_runtime::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let Some(sessions) = watched_sessions.upgrade() else {
+                    break;
+                };
+                let saved_hosts: std::collections::HashSet<tauminus_domain::HostId> = sessions
+                    .rows()
+                    .into_iter()
+                    .filter_map(|row| match row.key.host {
+                        tauminus_domain::HostRef::Saved(id) => Some(id),
+                        tauminus_domain::HostRef::Local => None,
+                    })
+                    .collect();
+                if saved_hosts.is_empty() {
+                    continue;
+                }
+                let guarded_ids: Vec<tauminus_domain::HostId> = {
+                    let reading = book.reading().await;
+                    saved_hosts
+                        .into_iter()
+                        .filter(|id| reading.guarded(id).unwrap_or(true))
+                        .collect()
+                };
+                for id in guarded_ids {
+                    let tokens =
+                        sessions.host_became_guarded(&tauminus_domain::HostRef::Saved(id.clone()));
+                    if let Some(broker) = &broker {
+                        for token in tokens {
+                            broker.unregister(&id, token.as_str());
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let consent: Arc<dyn agents::FullAccessConsent> = {
+        #[cfg(test)]
+        {
+            app.try_state::<Arc<dyn agents::FullAccessConsent>>()
+                .map_or_else(
+                    || {
+                        Arc::new(agents::DialogFullAccessConsent(app.handle().clone()))
+                            as Arc<dyn agents::FullAccessConsent>
+                    },
+                    |c| Arc::clone(&c),
+                )
+        }
+        #[cfg(not(test))]
+        {
+            Arc::new(agents::DialogFullAccessConsent(app.handle().clone()))
+        }
+    };
+    let state_store = app
+        .state::<settings::StateDb>()
+        .store
+        .as_ref()
+        .ok()
+        .cloned();
+    app.manage(
+        agents::AgentsState::new(agent_sessions, screens, sources, launch)
+            .with_consent(consent)
+            .with_state_store(state_store),
+    );
 }
 
 /// What a launch on a guarded host asks of the guard broker. `None` for a build
@@ -1102,10 +1177,16 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         .try_state::<Arc<dyn tauminus_app::ports::SshConnector>>()
         .map_or(connector, |injected| Arc::clone(&injected));
     let connections = Arc::new(tauminus_app::Connections::new(Arc::clone(&connector)));
-    app.manage(Arc::new(tauminus_app::Files::with_local_replacement_check(
-        Arc::clone(&connections),
-        tauminus_pty::local_replacement_supported,
-    )));
+    app.manage(Arc::new(
+        tauminus_app::Files::with_local_replacement_check(
+            Arc::clone(&connections),
+            tauminus_pty::local_replacement_supported,
+        )
+        .with_recovery_directory(config_dir.join("transfers")),
+    ));
+    app.manage(files::recovery::AtStartup::capture(
+        config_dir.join("transfers"),
+    ));
     app.manage::<inspector::AgentUploadPicker<R>>(Box::new(inspector::pick_upload_file::<R>));
     app.manage(files::UploadState(config_dir.join("transfers")));
     app.manage(files::Home(home.clone()));

@@ -345,6 +345,19 @@ export const commands = {
 	 */
 	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
 	/**
+	 *  Returns the effective default agent launch mode for a host (device-local,
+	 *  fail-closed to `supervised` on guarded or unknown hosts).
+	 */
+	agentHostMode: (hostId: string | null) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_host_mode", { hostId })),
+	/**
+	 *  Sets the device-local default agent launch mode for a host. Enabling
+	 *  `fullAccess` is refused on guarded or unknown hosts and requires an explicit
+	 *  native confirmation dialog naming the host.
+	 */
+	agentSetHostMode: (hostId: string | null, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_host_mode", { hostId, mode })),
+	/**  The current process's approval arguments are fixed at spawn. */
+	agentSetSessionMode: (key: AgentKeyView, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_session_mode", { key, mode })),
+	/**
 	 *  Opens a foreground agent on its own PTY. Its process belongs to this
 	 *  stream; no detached terminal or persistent runtime identity is created.
 	 */
@@ -384,7 +397,10 @@ export const commands = {
 	/**  Checks a live agent before a user-requested send. */
 	agentGateUserSend: (session: SessionHandle, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session, offerConfirmation })),
 	/**  Writes an explicit send only while the target and pane guards still hold. */
-	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[], confirmed: AgentInputConfirmationView | null, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards, confirmed, offerConfirmation })),
+	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[], confirmed: {
+	key: AgentKeyView,
+	stamp: string,
+} | null, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards, confirmed, offerConfirmation })),
 	/**
 	 *  The pane of `session` left or joined a broadcast, or its sign-in state
 	 *  changed: an automatic write the view decided before `epoch` is refused
@@ -785,6 +801,11 @@ export const commands = {
 	transferSftpFile: (spec: SftpCopySpec) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_sftp_file", { spec })),
 	transferResolve: (id: number, revision: number, choice: ConflictChoiceSpec, prompts: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resolve", { id, revision, choice, prompts })),
 	transfersStatus: () => __TAURI_INVOKE<TransferView[]>("transfers_status"),
+	/**
+	 *  Lists device-local evidence after a restart. Opening the transfer queue never
+	 *  logs in to a host, restores a file, removes a backup or modifies a journal.
+	 */
+	transferRecovery: () => typedError<TransferRecoveryView[], CommandError>(__TAURI_INVOKE("transfer_recovery")),
 	/**
 	 *  Stops a transfer for good and removes its part files. False when it
 	 *  had ended already.
@@ -1200,6 +1221,9 @@ export type AgentRowView_Deserialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
+	guardedFullAccess?: boolean,
+	/**  The helper acknowledged this exact launch on its original broker run. */
+	guardRegistrationConfirmed?: boolean | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1254,6 +1278,9 @@ export type AgentRowView_Serialize = {
 	agent?: string | null,
 	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
+	guardedFullAccess?: boolean,
+	/**  The helper acknowledged this exact launch on its original broker run. */
+	guardRegistrationConfirmed?: boolean | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -2783,7 +2810,7 @@ export type KnownHostView = {
 export type KnownView = "yes" | "no" | "unknown";
 
 /**  Mode requested by the native launch planner. */
-export type LaunchModeView = "supervised";
+export type LaunchModeView = "supervised" | "fullAccess";
 
 /**
  *  A connection typed in by hand that became an unavailable pane. The
@@ -4154,6 +4181,8 @@ export type TopologyView = {
 export type TransferProtocolView = "zmodem" | 
 /**  trzsz (ADR 0031). */
 "trzsz";
+
+export type TransferRecoveryView = { kind: "local"; record: string; destination: string; original: string; published: boolean } | { kind: "remote"; record: string; host: string; destination: string; original: string; published: boolean } | { kind: "unavailableHost"; host: string | null; destination: string; original: string; record: string; published: boolean } | { kind: "unreadable"; record: string } | { kind: "more"; directory: string };
 
 export type TransferStatusSpec = { kind: "queued" } | { kind: "transferring" } | { kind: "paused" } | { kind: "completed" } | { kind: "cancelled" } | { kind: "skipped" } | { kind: "conflict"; reason: string; can_replace: boolean } | 
 /**  With the cause, for the row and its tooltip. */

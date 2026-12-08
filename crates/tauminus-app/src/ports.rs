@@ -2112,6 +2112,8 @@ pub struct TransferProgress {
 /// copy waits beside it until it is complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
+    /// App-private directory for reporting an interrupted approved replacement.
+    pub recovery: Option<std::path::PathBuf>,
     pub remote: String,
     pub local: std::path::PathBuf,
     /// The saved host, recorded with a partial copy so it only resumes
@@ -3903,6 +3905,8 @@ pub struct AgentStart {
     /// The saved link this request was made on, when managed by the host monitor.
     pub link: Option<AgentLink>,
     pub cli: tauminus_domain::agent_launch::AgentCli,
+    /// How the agent handles tool approvals (spec 27-R1, 27-R2, 27-R3).
+    pub mode: tauminus_domain::agent_launch::AgentMode,
     /// The user's arguments, as words. The adapter plans the launch and
     /// refuses arguments that turn approvals off (27-R7).
     pub args: Vec<String>,
@@ -3921,6 +3925,8 @@ pub struct AgentStart {
 /// A started agent session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStarted {
+    /// The approval mode carried by the launched process's arguments.
+    pub mode: Option<tauminus_domain::agent_launch::AgentMode>,
     /// The runtime launch token exported as `TAUMINUS_SESSION`.
     pub session: Option<tauminus_domain::agent_launch::LaunchToken>,
     /// The new runtime session: the record's identity.

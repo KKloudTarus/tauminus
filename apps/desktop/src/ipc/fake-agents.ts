@@ -17,9 +17,10 @@ import {
   type AgentRowView,
   type AgentsClient,
   type AgentStartView,
+  type LaunchModeView,
   agentKeyId,
 } from "./agents.ts";
-import type { AgentCapabilitiesView, ErrorCode, HostFamilyView } from "./bindings.ts";
+import type { AgentCapabilitiesView, ErrorCode, HostFamilyView, SupportView } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 import { createFakeAgentSession } from "./fake-runtime.ts";
 import { readSeed, type SeedAgentQuestion } from "./fake-seed.ts";
@@ -41,6 +42,84 @@ function failure(code: ErrorCode, message: string): SessionCommandError {
 
 function skipUserSend(reason: string): AgentInputGateView {
   return { kind: "skipped", reason, confirmation: null, busy: false };
+}
+
+function unavailable(reason: string): SupportView {
+  return { state: "unavailable", reason };
+}
+
+function defaultCapabilities(family?: HostFamilyView): AgentCapabilitiesView[] {
+  const available: SupportView = { state: "available" };
+  const notMeasured = unavailable("not measured for this agent yet");
+  const custom = unavailable("a custom command is not a known agent");
+  const codexGuardReason = "Guarded Codex launch requires a POSIX host.";
+  const codexGuard: SupportView = family
+    ? family === "posix"
+      ? available
+      : unavailable(codexGuardReason)
+    : { state: "limited", reason: codexGuardReason };
+  const claudeHook: SupportView = family
+    ? family === "posix"
+      ? available
+      : unavailable("not measured on a Windows host yet")
+    : { state: "limited", reason: "POSIX hosts only; not measured on a Windows host yet" };
+  return [
+    {
+      id: "claude-code",
+      name: "Claude Code",
+      launch: available,
+      guardedLaunch: unavailable(
+        "Claude Code is unavailable on guarded hosts. A signal can interrupt its check, managed settings can disable its hooks, and an installed mod can override a denial.",
+      ),
+      status: family === "windows" ? "osc7501" : "hook",
+      statusNote:
+        family === "windows"
+          ? "hooks on a Windows host are not measured yet, so OSC 7501 and screen rules report"
+          : "hooks report on a POSIX host only, once the status hook is installed there; otherwise OSC 7501 and screen rules",
+      structured: available,
+      resume: available,
+      preToolHook: claudeHook,
+    },
+    {
+      id: "codex",
+      name: "Codex",
+      launch: available,
+      guardedLaunch: codexGuard,
+      status: "osc7501",
+      statusNote:
+        "Codex runs per-run hooks only with a flag that needs your yes for this host and folder",
+      structured: available,
+      resume: available,
+      preToolHook: { state: "needsConsent", reason: "Codex per-run hooks require your consent." },
+    },
+    ...(
+      [
+        ["opencode", "OpenCode"],
+        ["gemini-cli", "Gemini CLI"],
+      ] as const
+    ).map(([id, name]): AgentCapabilitiesView => ({
+      id,
+      name,
+      launch: available,
+      guardedLaunch: unavailable(name + " has no verified tool-call guard integration."),
+      status: "process",
+      statusNote: "no hook, status report or screen rule is known for this agent yet",
+      structured: notMeasured,
+      resume: notMeasured,
+      preToolHook: notMeasured,
+    })),
+    {
+      id: "custom",
+      name: "Custom command",
+      launch: available,
+      guardedLaunch: unavailable("A custom command cannot enforce the host's guard policy."),
+      status: "process",
+      statusNote: "a custom command reports nothing but its process",
+      structured: custom,
+      resume: custom,
+      preToolHook: custom,
+    },
+  ];
 }
 
 export class FakeAgents implements AgentsClient {
@@ -69,7 +148,11 @@ export class FakeAgents implements AgentsClient {
   readonly #awaitingReport = new Set<string>();
   /** Every key this device was told it showed, in order. */
   readonly seenCalls: AgentKeyView[] = [];
-  capabilityRows: AgentCapabilitiesView[] = [];
+  capabilityRows?: AgentCapabilitiesView[];
+  readonly #hostModes = new Map<string | null, LaunchModeView>();
+  readonly #guardedHosts = new Set<string>();
+  /** Optional test hook for native full-access consent; defaults to approved. */
+  confirmFullAccess: ((hostId: string | null) => boolean | Promise<boolean>) | undefined;
 
   gateInput(session?: number, confirmed?: AgentInputConfirmationView | null): AgentInputGateView {
     if (!confirmed || session === undefined) return { kind: "allowed" };
@@ -154,15 +237,59 @@ export class FakeAgents implements AgentsClient {
     this.cancels.length = 0;
     this.#awaitingReport.clear();
     this.seenCalls.length = 0;
+    this.#hostModes.clear();
+    this.#guardedHosts.clear();
+    this.confirmFullAccess = undefined;
   }
 
-  capabilities(_family?: HostFamilyView): Promise<AgentCapabilitiesView[]> {
-    return Promise.resolve(this.capabilityRows);
+  /** Marks `hostId` as guarded or unguarded for fake mode checks. */
+  setHostGuarded(hostId: string, guarded: boolean): void {
+    if (guarded) {
+      this.#guardedHosts.add(hostId);
+      this.#hostModes.set(hostId, "supervised");
+    } else {
+      this.#guardedHosts.delete(hostId);
+    }
   }
 
-  start(request: AgentStartView): Promise<AgentKeyView> {
+  hostMode(hostId: string | null): Promise<LaunchModeView> {
+    if (hostId !== null && this.#guardedHosts.has(hostId)) {
+      return Promise.resolve("supervised");
+    }
+    return Promise.resolve(this.#hostModes.get(hostId) ?? "supervised");
+  }
+
+  async setHostMode(hostId: string | null, mode: LaunchModeView): Promise<LaunchModeView> {
+    if (mode === "fullAccess") {
+      if (hostId !== null && this.#guardedHosts.has(hostId)) {
+        throw failure("not_allowed", "Guarded hosts can only run supervised.");
+      }
+      if (hostId !== null) {
+        throw failure(
+          "not_allowed",
+          "This adapter cannot enforce guard changes on a running agent.",
+        );
+      }
+      if (this.confirmFullAccess && !(await this.confirmFullAccess(hostId))) {
+        throw failure("cancelled", "Full access confirmation was cancelled.");
+      }
+    }
+    this.#hostModes.set(hostId, mode);
+    return mode;
+  }
+
+  async setSessionMode(key: AgentKeyView, mode: LaunchModeView): Promise<LaunchModeView> {
+    if (this.#row(key).launchMode === mode) return mode;
+    throw failure("not_allowed", "The running process's launch mode is fixed.");
+  }
+
+  capabilities(family?: HostFamilyView): Promise<AgentCapabilitiesView[]> {
+    return Promise.resolve(this.capabilityRows ?? defaultCapabilities(family));
+  }
+
+  async start(request: AgentStartView): Promise<AgentKeyView> {
     this.starts.push(request);
-    return Promise.resolve(this.#add(request, null));
+    return this.#add(request, null);
   }
 
   openPlain(request: AgentStartView): AgentKeyView {
@@ -185,7 +312,7 @@ export class FakeAgents implements AgentsClient {
     return Promise.resolve();
   }
 
-  resume(key: AgentKeyView): Promise<AgentKeyView> {
+  async resume(key: AgentKeyView): Promise<AgentKeyView> {
     const row = this.#row(key);
     if (row.cli === null || row.conversation === null) {
       return Promise.reject(failure("not_allowed", "this session has no conversation to resume"));
@@ -199,7 +326,8 @@ export class FakeAgents implements AgentsClient {
       executable: null,
     };
     this.starts.push(request);
-    return Promise.resolve(this.#add(request, row.conversation));
+    const mode = row.guardedFullAccess ? "supervised" : (row.launchMode ?? "supervised");
+    return this.#add(request, row.conversation, false, mode);
   }
 
   seen(key: AgentKeyView, device: "desktop" | "phone" = "desktop", serial?: string): Promise<void> {
@@ -308,7 +436,22 @@ export class FakeAgents implements AgentsClient {
     this.#emit({ kind: "row", row });
   }
 
-  #add(request: AgentStartView, conversation: string | null, plain = false): AgentKeyView {
+  #add(
+    request: AgentStartView,
+    conversation: string | null,
+    plain = false,
+    resumeMode?: LaunchModeView,
+  ): AgentKeyView {
+    const mode =
+      resumeMode ??
+      (request.hostId === null ? (this.#hostModes.get(null) ?? "supervised") : "supervised");
+    if (mode === "fullAccess" && request.hostId !== null) {
+      throw failure("not_allowed", "This adapter cannot enforce guard changes on a running agent.");
+    }
+    const hasApprovalMode = ["claude-code", "codex", "gemini-cli"].includes(request.cli);
+    if (mode === "fullAccess" && !hasApprovalMode) {
+      throw failure("not_allowed", "This CLI has no approval-mode arguments.");
+    }
     this.#next += 1;
     const made = plain
       ? {
@@ -329,7 +472,7 @@ export class FakeAgents implements AgentsClient {
       made.pane,
       plain,
     );
-    if (["claude-code", "codex", "gemini-cli"].includes(request.cli)) row.launchMode = "supervised";
+    if (hasApprovalMode) row.launchMode = mode;
     this.#rows.set(agentKeyId(made.key), row);
     this.#emit({ kind: "row", row });
     return made.key;

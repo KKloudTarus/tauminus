@@ -79,6 +79,22 @@ and split diffs in 65.2 and 151.8 ms. Key latency was 18.2 ms at p95 across
 64.04 fps while typing and 64.00 fps during the local PTY flood, with 0%
 dropped in both windows. [Windows measurements](https://github.com/hofang42/tauminus/actions/runs/48050246435/job/147421855182)
 
+### Windows key-to-render timing
+
+A WebView2 release build at `9223e73d` measured **18.5 ms p95** over 100 text
+insertions in the 50,000-line editor. The Windows budget is **under 16 ms**.
+All 100 edits matched in the CodeMirror document and the visible line's DOM text
+by the first microtask after insertion. For the edit at p95, insertion returned
+at 0.4 ms, both texts matched at 1.3 ms, the first animation-frame callback
+ran at 16.2 ms, and the post-frame timer ran at 18.5 ms. All four times start
+at the same insertion. [Windows job](https://github.com/hofang42/tauminus/actions/runs/48077726565/job/147517065293)
+
+Changing a visible span outside CodeMirror 100 times at the same cadence took
+18.2 ms p95 with the same post-frame check. A `MessageChannel` task posted from
+the first frame of each editor input measured 18.4 ms p95. These observations
+time JavaScript callbacks. The time at which the display presented the glyph
+remains unmeasured. [Native report and samples](https://github.com/hofang42/tauminus/actions/runs/48077726565/artifacts/16178567751)
+
 ### Release measurements on the hosted runners
 
 All four jobs at `b131262d` built the release application and published seven terminal scenarios plus editor measurements. Each job used the standard hosted runner selected by the Bench workflow. [Native matrix 47991569395](https://github.com/hofang42/tauminus/actions/runs/47991569395)
@@ -129,12 +145,15 @@ already loaded at startup and, for languages, by the editor.
 
 | First use | Uncached gzip bytes | Budget | Result |
 | --- | ---: | ---: | --- |
-| Editor | 109,844 | < 110,000 | Passed |
-| Markdown with its automatic preview, after editor startup | 97,817 | < 75,000 | Missed |
-| Largest other language (HTML) | 69,991 | < 75,000 | Passed |
+| Editor | 109,837 | < 110,000 | Passed |
+| Plain Markdown with its automatic preview | 64,828 | < 75,000 | Passed |
+| Markdown with its automatic preview and embedded JavaScript | 98,216 | < 75,000 | Missed (#224) |
+| HTML without embedded JavaScript | 33,396 | < 75,000 | Passed |
+| HTML with embedded JavaScript | 70,390 | < 75,000 | Passed |
 
-On 8 December 2026 the build at `7d7bbf30` left 156 B of editor headroom.
-Markdown exceeded its budget by 22,817 B. [Production bundle results](https://github.com/hofang42/tauminus/actions/runs/48053832248)
+These measurements are from `bf6ff4f7`. The earlier build at `7d7bbf30`
+left 156 B of editor headroom and exceeded the plain Markdown budget by
+22,817 B. [Earlier production bundle results](https://github.com/hofang42/tauminus/actions/runs/48053832248)
 
 Run `pnpm exec vitest run --project build src/features/editor/bundle.test.ts`
 from `apps/desktop` to reproduce the totals. Opening Find or selecting text
@@ -533,3 +552,22 @@ within 50 MiB between successive rounds. macOS DOM exceeded the 50 ms input
 p99 limit in the plain flood (55 ms), round two (69 ms) and round three (93 ms).
 Round three also dropped 6.280% of frames, above the 5% limit. The macOS
 performance investigation remains open. [Issue #429](https://github.com/KKloudTarus/tauminus/issues/429)
+
+The DOM trace splits each over-budget p99 input sample at the arrival of
+its matching echo in the webview, the xterm write callback and the matching
+row render. Both renderers ran with an animated spinner and reduced motion
+requested. DOM used a 31 × 13 grid and auto used 35 × 13.
+
+| macOS DOM scenario | Probe index | Input to echo arrival | Arrival to parse | Parse to render | Total |
+|---|---:|---:|---:|---:|---:|
+| Plain 500 MiB | 9 | 24 ms | 1 ms | 30 ms | 55 ms |
+| Three panes, round 2 | 196 | 49 ms | 0 ms | 20 ms | 69 ms |
+| Three panes, round 3 | 122 | 90 ms | 0 ms | 3 ms | 93 ms |
+
+Each row is the single rendered probe at the scenario's nearest-rank p99.
+In round three, 90 of 93 ms had elapsed by the first webview output
+callback, which also carried the matching echo. That interval includes
+the trip through the PTY and scheduling the webview callback. The trace
+cannot separate those costs. The blank-page callbacks ran at about 60 Hz
+on both runners. Their power reports omit the physical refresh rate.
+[DOM trace](https://github.com/hofang42/tauminus/actions/runs/47991569395/artifacts/16138667020) · [Auto trace](https://github.com/hofang42/tauminus/actions/runs/47991569395/artifacts/16139130221)

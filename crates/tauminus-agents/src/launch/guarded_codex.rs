@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{AgentCli, FoundAgent, LaunchError, LaunchPlan, LaunchRequest, OsFamily, build_plan};
-use tauminus_domain::{HostPath, agent_launch::is_plain_path};
+use tauminus_domain::{
+    HostPath,
+    agent_launch::{AgentMode, is_plain_path},
+};
 
 /// Plans the app-server proxy for the measured Codex CLI release.
 ///
@@ -17,6 +20,9 @@ pub fn plan_guarded_codex(
 ) -> Result<LaunchPlan, LaunchError> {
     if request.cli != AgentCli::Codex || request.family != OsFamily::Posix {
         return Err(LaunchError::NotPosixCodex);
+    }
+    if request.mode != AgentMode::Supervised {
+        return Err(LaunchError::NoRevocableMode);
     }
     if found.version.as_deref() != Some("0.172.0") {
         return Err(LaunchError::UnsupportedCodexVersion);

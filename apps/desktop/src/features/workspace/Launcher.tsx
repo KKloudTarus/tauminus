@@ -248,7 +248,8 @@ export function Launcher({
         if (!active) return;
         setHelper({ host: hostId, helper: status });
         if (status.state !== "installed") return;
-        const capabilities = await (await shell.agents()).capabilities();
+        // The guard helper is only available on POSIX hosts.
+        const capabilities = await (await shell.agents()).capabilities("posix");
         if (active) setHelper({ host: hostId, helper: status, capabilities });
       })
       .catch(() => {
