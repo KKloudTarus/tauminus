@@ -177,7 +177,8 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
   await capture?.("agents");
   await review.tap();
   const answers = page.getByRole("toolbar", { name: "Agent answers" });
-  const yes = answers.getByRole("button", { name: "Answer y: Use short notes" });
+  await expect(answers.getByText(agents[0].question, { exact: true })).toBeVisible();
+  const yes = answers.getByRole("button", { name: "y Use short notes, answer", exact: true });
   await expect(yes).toBeEnabled();
   await expect(agentTab).toHaveAccessibleName("Agents, 2 need input");
   await capture?.("agent-smart-keys");

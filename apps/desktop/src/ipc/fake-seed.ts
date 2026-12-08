@@ -7,7 +7,12 @@
 // empty start every spec had before.
 
 import type { HostInput, GroupInput } from "./hosts.ts";
-import type { AgentKeyView, AgentRowView, AgentStartView, SessionInventoryView } from "./bindings.ts";
+import type {
+  AgentKeyView,
+  AgentRowView,
+  AgentStartView,
+  SessionInventoryView,
+} from "./bindings.ts";
 import type { FakeProjects } from "./fake-projects.ts";
 
 export interface FakeWindow {
