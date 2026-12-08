@@ -587,6 +587,7 @@ fn a_silent_broker_denies_at_the_total_deadline() {
         protocol: Num(PROTOCOL),
         agent: Key::new(AGENT).unwrap(),
         session: None,
+        expected_revision: None,
     };
     let start = Instant::now();
     let outcome = ask(
@@ -745,4 +746,49 @@ fn a_probe_sends_no_command_and_is_never_spooled() {
     assert_eq!(run(&args, Cursor::new(Vec::new()), &env()), Outcome::Allow);
     assert!(matches!(read.recv().unwrap(), Ok(Request::Probe { .. })));
     drop(setup.dir);
+}
+
+#[test]
+fn a_revision_recheck_probe_verifies_revision_and_spools_denials() {
+    let allow_setup = Setup::new();
+    let allow_args = Args {
+        probe: true,
+        revision: Some(Num(3)),
+        ..allow_setup.args.clone()
+    };
+    let read = allow_setup.broker(Some(Reply::allow().at_revision(Some(Num(3)))));
+    assert_eq!(
+        run(
+            &allow_args,
+            Cursor::new(input("git status").into_bytes()),
+            &env()
+        ),
+        Outcome::AllowAt(3)
+    );
+    assert!(matches!(
+        read.recv().unwrap(),
+        Ok(Request::Probe {
+            expected_revision: Some(Num(3)),
+            ..
+        })
+    ));
+    drop(allow_setup.dir);
+
+    let deny_setup = Setup::new();
+    let deny_args = Args {
+        probe: true,
+        revision: Some(Num(3)),
+        ..deny_setup.args.clone()
+    };
+    let _read = deny_setup.broker(Some(Reply::deny(Reason::PolicyChanged)));
+    assert_eq!(
+        run(
+            &deny_args,
+            Cursor::new(input("git status").into_bytes()),
+            &env()
+        ),
+        Outcome::Deny(Reason::PolicyChanged)
+    );
+    assert_eq!(deny_setup.spooled().len(), 1);
+    drop(deny_setup.dir);
 }

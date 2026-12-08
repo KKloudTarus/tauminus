@@ -52,12 +52,11 @@ function defaultCapabilities(family?: HostFamilyView): AgentCapabilitiesView[] {
   const available: SupportView = { state: "available" };
   const notMeasured = unavailable("not measured for this agent yet");
   const custom = unavailable("a custom command is not a known agent");
-  const codexGuardReason = "Guarded Codex launch requires a POSIX host.";
   const codexGuard: SupportView = family
     ? family === "posix"
       ? available
-      : unavailable(codexGuardReason)
-    : { state: "limited", reason: codexGuardReason };
+      : unavailable("Codex guarded launch is not supported on Windows hosts yet.")
+    : { state: "limited", reason: "POSIX guarded hosts only; not measured on Windows hosts yet." };
   const claudeHook: SupportView = family
     ? family === "posix"
       ? available

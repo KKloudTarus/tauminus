@@ -203,19 +203,28 @@ impl Rules {
 }
 
 fn rules_absent(folder: &Path) -> io::Result<()> {
-    let entries = match fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return match fs::symlink_metadata(folder) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                _ => Err(invalid()),
-            };
-        }
+    rules_absent_depth(folder, 16)
+}
+
+fn rules_absent_depth(folder: &Path, remaining: usize) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(folder) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    for entry in entries {
-        if entry?
-            .path()
+    if !metadata.is_dir() || remaining == 0 {
+        return Err(invalid());
+    }
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(invalid());
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            rules_absent_depth(&path, remaining - 1)?;
+        } else if path
             .extension()
             .is_some_and(|extension| extension == "rules")
         {

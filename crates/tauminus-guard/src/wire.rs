@@ -485,6 +485,8 @@ pub(crate) enum Request {
         agent: Key,
         #[serde(deserialize_with = "nullable")]
         session: Option<Key>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<Num>,
     },
 }
 

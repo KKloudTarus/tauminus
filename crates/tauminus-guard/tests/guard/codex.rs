@@ -151,10 +151,11 @@ fn guarded_codex_rechecks_after_the_tui_wait_and_spools_refusals() {
         }
     }
     fs::write(root.join("respond-4"), []).unwrap();
-    let changed = receive(&broker, &["call"], &mut 0);
-    assert_eq!(changed["reason"], "policy-changed");
-    assert_eq!(changed["outcome"], "denied");
     offered(root, 5);
+    assert_eq!(
+        receive(&broker, &["held", "call"], &mut 0)["outcome"],
+        "allowed"
+    );
     let spool = broker.spool.clone();
     let (output, dir) = broker.finish();
     assert!(output.status.success());
@@ -186,10 +187,44 @@ fn guarded_codex_refuses_managed_requirements_and_execpolicy_files() {
     .unwrap();
     let refusal = output_within(spawn(&broker, "corpus"), Duration::from_secs(10));
     assert_eq!(refusal.status.code(), Some(2));
+    fs::remove_file(rules.join("local.rules")).unwrap();
+    fs::create_dir_all(rules.join("nested")).unwrap();
+    fs::write(
+        rules.join("nested/sub.rules"),
+        "# nested rules also fail closed\n",
+    )
+    .unwrap();
+    let nested_refusal = output_within(spawn(&broker, "corpus"), Duration::from_secs(10));
+    assert_eq!(nested_refusal.status.code(), Some(2));
     assert_eq!(
         fs::read_to_string(root.join("app-server-count")).unwrap(),
         "started\n"
     );
+    assert!(broker.finish().0.status.success());
+}
+
+#[test]
+fn guarded_codex_holds_flagged_command_once_without_duplicate_events() {
+    let broker = Broker::start(0);
+    let root = &broker.dir.0;
+    broker.beat();
+    register(&broker);
+    let child = spawn(&broker, "flagged");
+    broker.expect("probe");
+    let mut spooled = 0;
+    let held = receive(&broker, &["held", "call"], &mut spooled);
+    assert_eq!(held["type"], "held");
+    assert_eq!(held["command"], "rm -rf build");
+    broker.send(&json!({"type":"answer","id":held["id"],"revision":1,"decision":"allow"}));
+    let allowed = receive(&broker, &["held", "call"], &mut spooled);
+    assert_eq!(allowed["type"], "call");
+    assert_eq!(allowed["id"], held["id"]);
+    assert_eq!(allowed["outcome"], "allowed");
+    let next = receive(&broker, &["held", "call"], &mut spooled);
+    assert_eq!(next["type"], "call");
+    assert_eq!(next["command"], "git status");
+    assert_eq!(next["outcome"], "allowed");
+    finish(child, root);
     assert!(broker.finish().0.status.success());
 }
 

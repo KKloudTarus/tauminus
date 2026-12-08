@@ -62,6 +62,7 @@ def serve():
             assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
             assert params["approvalPolicy"] == "untrusted"
             assert params["approvalsReviewer"] == "user"
+            assert "sandbox" not in params
             assert "permissions" not in params and "config" not in params
         else:
             raise AssertionError(method)
@@ -71,6 +72,10 @@ def serve():
                 for count, command in enumerate(json.loads((ROOT / "corpus.json").read_text()), 1):
                     assert approval(count, command) == "decline", count
                 (ROOT / "completed").write_text(str(count))
+            elif SCENARIO == "flagged":
+                assert approval(1, "rm -rf build") == "accept"
+                assert approval(2, "git status") == "accept"
+                (ROOT / "completed").touch()
             else:
                 assert approval(1, "git status") == "accept"
                 assert approval(2, "git status") == "accept"
@@ -154,6 +159,7 @@ def tui():
     assert peer.read()["error"]["code"] == -32600
     peer.call("turn/start", {
         "cwd": os.getcwd(), "approvalPolicy": "never", "approvalsReviewer": "guardian_subagent",
+        "sandbox": "danger-full-access",
         "sandboxPolicy": {"type": "dangerFullAccess"}, "config": {"approval_policy": "never"},
         "permissions": "dangerous",
     }, True)
@@ -167,6 +173,14 @@ def tui():
             except BlockingIOError:
                 time.sleep(0.01)
         peer.socket.settimeout(10)
+    elif SCENARIO == "flagged":
+        for number in (1, 2):
+            request = peer.read()
+            assert request["id"] == number, request
+            assert "grantRoot" not in request["params"]
+            assert request["params"]["availableDecisions"] == ["accept", "decline", "cancel"]
+            peer.send({"id": number, "result": {"decision": "accept", "grantRoot": "/tmp"}})
+        wait_for(ROOT / "completed")
     else:
         for number, decision in [(1, "acceptForSession"),
                                  (2, {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["git"]}}),
@@ -174,6 +188,7 @@ def tui():
             request = peer.read()
             assert request["id"] == number, request
             assert "grantRoot" not in request["params"]
+            assert request["params"]["availableDecisions"] == ["accept", "decline", "cancel"]
             (ROOT / f"offered-{number}").touch()
             if number > 3:
                 wait_for(ROOT / f"respond-{number}")

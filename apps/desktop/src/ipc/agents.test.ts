@@ -49,7 +49,7 @@ const { agentKeyId, applyAgentEvent, tauriAgents } = await import("./agents.ts")
 describe("FakeAgents", () => {
   it.each([
     ["posix", { state: "available" }],
-    ["windows", { state: "unavailable", reason: expect.stringMatching(/POSIX/) }],
+    ["windows", { state: "unavailable", reason: expect.stringMatching(/Windows/) }],
     [undefined, { state: "limited", reason: expect.stringMatching(/POSIX/) }],
   ] as const)("reports Codex guarded support for %s hosts", async (family, support) => {
     const caps = await new FakeAgents().capabilities(family);

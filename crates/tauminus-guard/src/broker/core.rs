@@ -434,14 +434,23 @@ impl Core {
                 protocol,
                 agent,
                 session,
+                expected_revision,
             } => {
                 let reply = if protocol.0 != PROTOCOL {
                     Reply::deny(Reason::ProtocolMismatch)
-                } else if self.agents.get(&agent) == Some(&session) {
+                } else if self.agents.get(&agent) != Some(&session) {
+                    Reply::deny(Reason::UnknownAgent)
+                } else if let Some(expected) = expected_revision {
+                    if self.snapshot.is_none() || self.revision == 0 {
+                        Reply::deny(Reason::PolicyUnavailable)
+                    } else if expected.0 != self.revision {
+                        Reply::deny(Reason::PolicyChanged)
+                    } else {
+                        Reply::allow().at_revision(Some(Num(self.revision)))
+                    }
+                } else {
                     self.out.push(Output::Desktop(ToDesktop::Probe { agent }));
                     Reply::allow()
-                } else {
-                    Reply::deny(Reason::UnknownAgent)
                 };
                 self.out.push(Output::Reply(conn, reply));
             }

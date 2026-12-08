@@ -237,8 +237,10 @@ impl Proxy<'_> {
         params.insert("approvalPolicy".into(), json!("untrusted"));
         params.insert("approvalsReviewer".into(), json!("user"));
         if sandbox == "sandbox" {
+            params.remove("sandboxPolicy");
             params.insert("sandbox".into(), json!("read-only"));
         } else {
+            params.remove("sandbox");
             params.insert(
                 "sandboxPolicy".into(),
                 json!({"type":"readOnly","networkAccess":false}),
@@ -313,14 +315,12 @@ impl Proxy<'_> {
             ] {
                 params.remove(key);
             }
-            if command {
-                // Accept once or refuse. Codex may omit the list for legacy approvals.
-                if params.contains_key("availableDecisions") {
-                    params.insert(
-                        "availableDecisions".into(),
-                        json!(["accept", "decline", "cancel"]),
-                    );
-                }
+            // Accept once or refuse on both command and fileChange requests.
+            if params.contains_key("availableDecisions") {
+                params.insert(
+                    "availableDecisions".into(),
+                    json!(["accept", "decline", "cancel"]),
+                );
             }
         }
         let phase = if command {
@@ -328,7 +328,7 @@ impl Proxy<'_> {
                 return self.send_server(&decision(&message["id"], dialect, false));
             }
             let call = CommandCall::from_params(&message["params"]);
-            let sequence = self.check(id.clone(), call.clone(), 0)?;
+            let sequence = self.check(id.clone(), call.clone(), 0, false)?;
             Phase::Checking {
                 sequence,
                 call,
@@ -365,7 +365,7 @@ impl Proxy<'_> {
             if self.checks >= MAX_CHECKS {
                 return self.send_server(&decision(&approval.id, approval.dialect, false));
             }
-            let sequence = self.check(id.to_owned(), call, revision)?;
+            let sequence = self.check(id.to_owned(), call, revision, true)?;
             approval.phase = Phase::Rechecking { sequence, revision };
             self.approvals.insert(id.to_owned(), approval);
             return Ok(());
@@ -373,9 +373,15 @@ impl Proxy<'_> {
         self.send_server(&decision(&approval.id, approval.dialect, accepted))
     }
 
-    fn check(&mut self, id: String, call: CommandCall, expected: u64) -> io::Result<u64> {
+    fn check(
+        &mut self,
+        id: String,
+        call: CommandCall,
+        expected: u64,
+        probe: bool,
+    ) -> io::Result<u64> {
         let mut guard = self.guard.clone();
-        guard.args.probe = false;
+        guard.args.probe = probe;
         guard.args.revision = Some(Num(expected));
         self.sequence += 1;
         let sequence = self.sequence;
