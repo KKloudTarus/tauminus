@@ -133,6 +133,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         hosts::host_save,
         hosts::host_edit_forward,
         hosts::host_set_favourite,
+        hosts::host_set_highlight_sets,
         hosts::host_set_startup_snippet,
         hosts::host_test,
         hosts::host_login,
@@ -304,6 +305,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         sync::sync_create,
         sync::sync_join,
         sync::sync_now,
+        sync::sync_preferences,
+        sync::sync_resolve,
         sync::sync_leave,
         sync::sync_reviews,
         sync::sync_review_accept,
@@ -365,6 +368,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
 }
 
 /// Where the app keeps its files and finds the user's.
+#[derive(Clone)]
 pub(crate) struct Paths {
     pub(crate) config_dir: std::path::PathBuf,
     /// Data that belongs to this machine and run, such as the preview
@@ -460,13 +464,6 @@ fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pat
         Ok(book) => {
             let book = Arc::new(book);
             if let hosts::Hosts::Ready(hosts) = &*app.state::<hosts::Hosts>() {
-                // Overrides of hosts that no longer exist are dropped.
-                let inventory = tauri::async_runtime::block_on(hosts.snapshot());
-                if let Err(error) = tauri::async_runtime::block_on(
-                    book.retain_hosts(move |h| inventory.host(h).is_some()),
-                ) {
-                    tracing::warn!(%error, "could not drop overrides of deleted hosts");
-                }
                 // The next connect of a host reads the Connections settings here.
                 hosts.set_link_settings(Arc::clone(&book) as _);
             }
@@ -630,7 +627,7 @@ fn manage_projects<R: tauri::Runtime>(
     let logins = Arc::new(projects::GatedLogins {
         logins: tauminus_app::BookLogins {
             book: Arc::clone(&hosts),
-            vault,
+            vault: Arc::clone(&vault),
             local_user: ssh::local_user()
                 .ok()
                 .and_then(|name| tauminus_domain::UserName::parse(&name).ok()),
@@ -675,7 +672,17 @@ fn manage_projects<R: tauri::Runtime>(
         ),
     )));
     manage_host_discovery(app, &access, &saved, &store, &hosts);
-    manage_guard(app, &saved, &hosts);
+    manage_guard(
+        app,
+        &saved,
+        &hosts,
+        tauminus_store::SealedGuardAudit::new(
+            vault,
+            Arc::new(tauminus_store::FileGuardEventStore::new(
+                config_dir.join("guard-events"),
+            )),
+        ),
+    );
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -717,6 +724,7 @@ fn manage_guard<R: tauri::Runtime>(
     app: &tauri::App<R>,
     saved: &Arc<tauminus_app::SshHosts>,
     hosts: &Arc<HostBook>,
+    audit: tauminus_store::SealedGuardAudit,
 ) {
     // A test's saved hosts, when it manages them, carry the guard too: the
     // helper status, the install and the broker read them as the agents do.
@@ -755,6 +763,7 @@ fn manage_guard<R: tauri::Runtime>(
             tauminus_app::guard_broker::GuardDeps {
                 transport: Arc::new(tauminus_app::SshBroker::new(Arc::clone(saved), &device)),
                 policy: Arc::new(guard::BookPolicy(Arc::clone(hosts))),
+                audit: Arc::new(audit),
                 helper: Arc::clone(&helpers) as Arc<dyn tauminus_app::guard_broker::ExpectedHelper>,
                 jitter: Arc::new(guard::jitter),
                 stable: tauminus_app::guard_broker::STABLE_RUN,
@@ -990,6 +999,9 @@ fn manage_agents<R: tauri::Runtime>(
         Arc::clone(sessions),
         agents::now,
     ));
+    if let Some(guard) = &app.state::<guard::GuardState>().0 {
+        tauri::async_runtime::spawn(guard.broker.follow_permissions(&agent_sessions));
+    }
     // The broker of a host stops with the last session that used it.
     if let Some(launch) = launch {
         tauri::async_runtime::spawn(launch.follow(agent_sessions.subscribe()));
@@ -1028,6 +1040,7 @@ fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<S
 /// app and the IPC tests share it, so a command never asks for state the
 /// app does not manage.
 pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
+    app.manage(paths.clone());
     let Paths {
         config_dir,
         local_data_dir,
@@ -1073,7 +1086,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(Arc::new(tauminus_app::Files::new(Arc::clone(&connections))));
     app.manage(files::UploadState(config_dir.join("transfers")));
     app.manage(files::Home(home.clone()));
-    app.manage(drops::Drops::default());
+    drops::install(app);
     let forwards = Arc::new(tauminus_app::Forwards::new(
         Arc::clone(&connections),
         Arc::new(tauminus_ssh::OsPorts),
@@ -1170,12 +1183,12 @@ fn open_vault<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Pa
     {
         presence.set_window(hwnd.0 as isize);
     }
+    let idle = app
+        .state::<settings::Settings>()
+        .book()
+        .map_or(tauminus_app::vault::DEFAULT_IDLE, vault::idle_duration);
     let vault = tauri::async_runtime::block_on(async {
-        Vault::with_presence(
-            Arc::new(backend),
-            tauminus_app::vault::DEFAULT_IDLE,
-            presence,
-        )
+        Vault::with_presence(Arc::new(backend), idle, presence)
     });
     // Secrets from password managers (ADR 0035): read through their own
     // CLIs, and a new reference only once the user allows it. A consent
@@ -1240,8 +1253,8 @@ fn manage_sync<R: tauri::Runtime>(
         projects::ProjectsState::Unavailable(reason) => Err(reason.clone()),
     };
     let service = match (&*app.state::<hosts::Hosts>(), &snippets, trust) {
-        (hosts::Hosts::Ready(hosts), Some(snippets), Ok(trust)) => {
-            Ok(Arc::new(tauminus_app::SyncService::new(
+        (hosts::Hosts::Ready(hosts), Some(snippets), Ok(trust)) => Ok(Arc::new(
+            tauminus_app::SyncService::new(
                 Arc::clone(vault),
                 Arc::clone(hosts),
                 Arc::clone(snippets),
@@ -1251,8 +1264,12 @@ fn manage_sync<R: tauri::Runtime>(
                     config_dir.join("sync"),
                 )),
                 Arc::new(sync::SshKeys),
-            )))
-        }
+            )
+            .with_settings(match &*app.state::<settings::Settings>() {
+                settings::Settings::Ready(book) => Ok(Arc::clone(book)),
+                settings::Settings::Unavailable(why) => Err(why.clone()),
+            }),
+        )),
         (hosts::Hosts::Unavailable(reason), _, _) => Err(reason.clone()),
         (_, None, _) => Err("the saved snippets could not be read".to_owned()),
         (_, _, Err(reason)) => Err(reason.clone()),
@@ -1369,19 +1386,6 @@ pub fn run() -> anyhow::Result<()> {
                         handle
                             .state::<Arc<host_links::SavedLinks>>()
                             .focus(*focused);
-                    }
-                    if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
-                        paths,
-                        position,
-                    }) = event
-                    {
-                        // Per drop: the window may have moved to another screen.
-                        let scale = this.scale_factor().unwrap_or(1.0);
-                        handle.state::<drops::Drops>().dropped(
-                            paths,
-                            position.x / scale,
-                            position.y / scale,
-                        );
                     }
                 });
             }

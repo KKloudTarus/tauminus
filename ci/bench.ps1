@@ -22,7 +22,7 @@ $Out = (Resolve-Path $Out).Path
 if (-not $env:TAUMINUS_LOG) { $env:TAUMINUS_LOG = 'debug,russh=info' }
 $report = Join-Path $Out 'report.json'
 $samples = Join-Path $Out 'samples.csv'
-Remove-Item -ErrorAction Ignore $report, $samples
+Remove-Item -ErrorAction Ignore $report, "$report.log", $samples
 
 function Now-Ms { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
 
@@ -92,3 +92,4 @@ if (-not ((Test-Path $report) -and (Get-Item $report).Length -gt 0)) {
   throw 'the benchmark wrote no report'
 }
 python (Join-Path $PSScriptRoot 'bench_summary.py') $Out
+exit $LASTEXITCODE

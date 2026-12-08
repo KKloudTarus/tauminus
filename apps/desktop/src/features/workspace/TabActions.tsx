@@ -9,6 +9,8 @@ import type { MenuEntry } from "@/design/Menu.tsx";
 import { type Action, type Keymap, displayChord } from "@/features/keymap/keymap.ts";
 import type { AppShell } from "@/app/shell.ts";
 
+import { paneAgent } from "./AgentTabStatus.tsx";
+import { cancelAgentAction, cancelReason } from "@/features/agents/cancel-action.tsx";
 import { MAX_TAB_NAME_BYTES, type Tab } from "./workspace.ts";
 
 /** Why Share session is unavailable (D23). */
@@ -18,13 +20,29 @@ export const ONE_PANE_CLOSE = "Only one pane; close the tab instead";
 
 const withHint = (hint: string | undefined) => (hint ? { hint } : {});
 
+export function tabCancelReason(
+  shell: AppShell,
+  tab: Tab,
+  agent = paneAgent(shell, tab.focused, true),
+) {
+  return agent && !paneAgent(shell, tab.focused)
+    ? "The agent's terminal is no longer attached"
+    : cancelReason(shell, agent);
+}
+
 export function tabActions(
   shell: AppShell,
   keymap: Keymap,
   tab: Tab,
   maximized: boolean,
   onRename: () => void,
+  agent = paneAgent(shell, tab.focused, true),
+  unavailable = tabCancelReason(shell, tab, agent),
 ): MenuEntry[] {
+  const currentAgent = () => {
+    const current = shell.workspace.getSnapshot().tabs.find((item) => item.id === tab.id);
+    return current && paneAgent(shell, current.focused);
+  };
   const split = tab.root.kind === "split";
   const chord = (action: Action) => {
     const first = keymap.chords(action)[0];
@@ -64,7 +82,22 @@ export function tabActions(
           },
         ]
       : []),
+    ...(tab.kind !== "diff" && tab.kind !== "preview"
+      ? [{ label: "Captured lines", run: showFirst(() => shell.openCaptures()) }]
+      : []),
     { label: "Session info", icon: <Info />, run: () => shell.showSessionInfo(tab.id) },
+    ...(agent || shell.workspace.terminal(tab.focused)?.spec.kind === "plain-agent"
+      ? [
+          cancelAgentAction(
+            shell,
+            agent,
+            "Cancel agent task",
+            shell.tabNames.nameOf(tab.id) || "agent",
+            unavailable,
+            currentAgent,
+          ),
+        ]
+      : []),
     { label: "Rename tab", icon: <Pencil />, hint: "F2", run: onRename },
     "sep",
     {

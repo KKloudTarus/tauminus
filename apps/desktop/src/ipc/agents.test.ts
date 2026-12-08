@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   AgentCapabilitiesView,
   AgentListEventView,
-  AgentRowView,
+  AgentRowView_Deserialize,
   HostFamilyView,
   commands as wireCommands,
 } from "./bindings.ts";
@@ -16,6 +16,7 @@ const rows = vi.hoisted((): AgentCapabilitiesView[] => [
     id: "custom",
     name: "Custom command",
     launch: { state: "available" },
+    guardedLaunch: { state: "unavailable", reason: "Custom commands cannot be guarded." },
     status: "process",
     statusNote: "a custom command reports nothing but its process",
     structured: { state: "unavailable", reason: "a custom command is not a known agent" },
@@ -46,13 +47,20 @@ const { agentKeyId, applyAgentEvent, tauriAgents } = await import("./agents.ts")
 
 const key = { hostId: "web", instance: "tmux:4242:1700000000", runtimeId: "$1" };
 
-function row(runtimeId: string, patch: Partial<AgentRowView> = {}): AgentRowView {
+function row(
+  runtimeId: string,
+  patch: Partial<AgentRowView_Deserialize> = {},
+): AgentRowView_Deserialize {
   return {
+    agent: null,
+    guardHeld: null,
     key: { ...key, runtimeId },
     cli: "claude-code",
     projectId: null,
     activity: "idle",
     inputKind: null,
+    question: null,
+    askedMs: null,
     result: null,
     source: "hook",
     stale: false,
@@ -60,6 +68,7 @@ function row(runtimeId: string, patch: Partial<AgentRowView> = {}): AgentRowView
     confirmedMs: 0,
     attached: false,
     unseen: false,
+    resultSerial: "0",
     cancelReport: 0,
     conversation: null,
     tracked: "Hook events report status on this host",
@@ -89,7 +98,7 @@ describe("tauriAgents", () => {
     });
     const events: AgentListEventView[] = [];
     const stop = await tauriAgents.list((event) => events.push(event));
-    const first: AgentListEventView = { kind: "rows", rows: [row("$1")] };
+    const first = { kind: "rows", rows: [row("$1")] } satisfies AgentListEventView;
     channel.onmessage(first);
     expect(events).toEqual([first]);
 
@@ -99,7 +108,10 @@ describe("tauriAgents", () => {
     expect(late).toEqual([first]);
 
     stop();
-    const change: AgentListEventView = { kind: "row", row: row("$1", { activity: "working" }) };
+    const change = {
+      kind: "row",
+      row: row("$1", { activity: "working" }),
+    } satisfies AgentListEventView;
     channel.onmessage(change);
     expect(events).toEqual([first]);
     expect(late).toEqual([first, change]);

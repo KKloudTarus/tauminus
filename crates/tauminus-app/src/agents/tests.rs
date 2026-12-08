@@ -287,6 +287,48 @@ async fn idle_agent(world: &World, on: &HostRef, id: u64) -> SessionKey {
 }
 
 #[tokio::test]
+async fn registered_guard_permissions_overlay_reports_until_the_last_call_is_gone() {
+    let world = world();
+    let web = host("web");
+    let other = host("other");
+    world.agents.set_tracking(&web, HOOKS);
+    let first = world.agents.start(request(&web)).await.unwrap();
+    let second = world.agents.start(request(&web)).await.unwrap();
+    world
+        .agents
+        .set_guard_permissions([(other, token(1))].into_iter().collect());
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::Starting
+    );
+    world.agents.cancel(&first).await.unwrap();
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    let waiting = row(&world.agents, &first);
+    assert!(waiting.guard_held);
+    assert_eq!(waiting.cancel_report, 0);
+    assert_eq!(waiting.state.activity(), Activity::NeedsInput);
+    assert_eq!(waiting.state.input_kind(), Some(InputKind::Permission));
+    assert_eq!(
+        row(&world.agents, &second).state.activity(),
+        Activity::Starting
+    );
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(row(&world.agents, &first).cancel_report, 1);
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::NeedsInput
+    );
+    world.agents.set_guard_permissions(HashSet::new());
+    assert!(!row(&world.agents, &first).guard_held);
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::Working
+    );
+}
+
+#[tokio::test]
 async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merge() {
     let world = world();
     let web = host("web");
@@ -295,6 +337,9 @@ async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merg
     let second = world.agents.start(request(&web)).await.unwrap();
     assert_ne!(first, second);
     assert_eq!(world.agents.rows().len(), 2);
+
+    assert_eq!(row(&world.agents, &first).agent, Some(token(1)));
+    assert_eq!(row(&world.agents, &second).agent, Some(token(2)));
 
     // Evidence of one launch changes its own record only.
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
@@ -2413,7 +2458,7 @@ async fn two_starts_completed_in_reverse_order_sort_by_their_creation() {
         RuntimeId::parse("pty").unwrap(),
     );
     agents
-        .record_plain(request(&local), plain.clone(), plain_token)
+        .record_plain(request(&local), plain.clone(), plain_token, None)
         .unwrap();
     let second_start = tokio::spawn({
         let agents = Arc::clone(&agents);
@@ -2968,11 +3013,20 @@ mod streams {
         let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
         world
             .agents
-            .record_plain(request(&host), key.clone(), token)
+            .record_plain(
+                request(&host),
+                key.clone(),
+                token,
+                Some(AgentRef::parse("known-thread").unwrap()),
+            )
             .unwrap();
         assert_eq!(
             row(&world.agents, &key).state.activity(),
             Activity::Starting
+        );
+        assert_eq!(
+            row(&world.agents, &key).conversation.unwrap().as_str(),
+            "known-thread"
         );
         let session = open(&world);
         world
@@ -2982,6 +3036,73 @@ mod streams {
         assert_eq!(row(&world.agents, &key).attached, Some(session));
         world.agents.stream_ended(session);
         assert_eq!(world.agents.rows().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn plain_cancel_writes_escape_only_to_the_requested_pty_and_waits_for_evidence() {
+        use tauminus_domain::agent_status::TurnResult;
+        let world = world();
+        let host = HostRef::Local;
+        let screens = Screens::default();
+        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token.clone(), None)
+            .unwrap();
+        let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
+        let (_, _other_stream, mut other) = gate_stream_with_input(&world, true);
+        world
+            .agents
+            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+            .unwrap();
+        let evidence = |seq, report| {
+            let mut item = hook(1, seq, report);
+            if let JournalItem::Evidence { agent, .. } = &mut item {
+                *agent = token.clone();
+            }
+            world.agents.journal(&host, item);
+        };
+        evidence(1, HookReport::Working);
+        let (sent, input) = tokio::join!(world.agents.cancel(&key), async {
+            receiver.recv().await.unwrap().at_writer().unwrap().0
+        });
+        sent.unwrap();
+        assert_eq!(input, crate::ports::TerminalInput::Text("\u{1b}".into()));
+        assert!(other.try_recv().is_err());
+        assert!(world.runtime.cancels.lock().unwrap().is_empty());
+        assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+        assert_eq!(row(&world.agents, &key).cancel_report, 0);
+        evidence(2, HookReport::Cancelled);
+        assert_eq!(
+            row(&world.agents, &key).state.result(),
+            Some(TurnResult::Cancelled)
+        );
+        assert_eq!(row(&world.agents, &key).cancel_report, 1);
+    }
+
+    #[tokio::test]
+    async fn plain_cancel_refuses_a_replaced_stream_before_its_writer_takes_the_key() {
+        let world = world();
+        let host = HostRef::Local;
+        let (token, key, slot) = world.agents.reserve_plain(&host).unwrap();
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token, None)
+            .unwrap();
+        let (session, _stream, mut original) = gate_stream_with_input(&world, true);
+        let (replacement, _other, mut receiver) = gate_stream_with_input(&world, true);
+        world.agents.attach(slot, session).unwrap();
+        let (sent, ()) = tokio::join!(world.agents.cancel(&key), async {
+            let queued = original.recv().await.unwrap();
+            world
+                .agents
+                .attach(world.agents.reserve(&key).unwrap(), replacement)
+                .unwrap();
+            assert!(queued.at_writer().is_none());
+        });
+        assert!(sent.is_err());
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(row(&world.agents, &key).cancel_report, 0);
     }
 
     /// A saved host's connection drops under a plain agent: the process may
@@ -2995,7 +3116,7 @@ mod streams {
         let (token, key, slot) = world.agents.reserve_plain(&web).unwrap();
         world
             .agents
-            .record_plain(request(&web), key.clone(), token)
+            .record_plain(request(&web), key.clone(), token, None)
             .unwrap();
         let session = open(&world);
         let (sink, id) = world.agents.sink(Quiet);
@@ -3035,7 +3156,7 @@ mod streams {
         let (token, ended, slot) = world.agents.reserve_plain(&web).unwrap();
         world
             .agents
-            .record_plain(request(&web), ended.clone(), token)
+            .record_plain(request(&web), ended.clone(), token, None)
             .unwrap();
         let session = open(&world);
         let (sink, id) = world.agents.sink(Quiet);
@@ -4147,6 +4268,7 @@ mod discovered_then_started {
         world.agents.journal(&web, hook(1, 1, HookReport::Working));
         let before = row(&world.agents, &key);
         assert_eq!(before.cli, None);
+        assert_eq!(before.launch_cli, None);
         assert_eq!(before.state.activity(), Activity::Working);
 
         let started = world.agents.start(request(&web)).await.unwrap();
@@ -4154,6 +4276,7 @@ mod discovered_then_started {
         assert_eq!(started, key);
         let after = row(&world.agents, &key);
         assert_eq!(after.cli, Some(AgentCli::ClaudeCode));
+        assert_eq!(after.launch_cli, Some(AgentCli::ClaudeCode));
         assert_eq!(after.project, Some(project()));
         assert!(after.conversation.is_some());
         assert_eq!(after.attached, Some(SessionId::new(7)), "its stream stays");
@@ -4899,4 +5022,70 @@ async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports
             assert_eq!(result, Ok(()));
         }
     }
+}
+
+#[tokio::test]
+async fn current_question_text_and_time_follow_the_accepted_request() {
+    use tauminus_domain::osc_status::StatusState;
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    attach(&world.agents, &key, 1);
+    let stream = SessionId::new(1);
+    let ask = |seq, text: &str| {
+        world
+            .agents
+            .pane(
+                stream,
+                &PaneSignal::Question {
+                    evidence: Evidence::Osc7501(
+                        Stamp {
+                            seq,
+                            at: HostTime(100 + seq),
+                        },
+                        StatusState::Blocked(None),
+                    ),
+                    text: text.into(),
+                },
+            )
+            .unwrap();
+    };
+    ask(1, "First?");
+    let first = row(&world.agents, &key).state.prompt_revision();
+    ask(2, "First?");
+    assert_eq!(row(&world.agents, &key).state.prompt_revision(), first);
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(101), "First?".into()))
+    );
+    world
+        .agents
+        .set_guard_permissions([(web.clone(), token(1))].into_iter().collect());
+    let held = row(&world.agents, &key);
+    assert!(held.guard_held);
+    assert_eq!(held.question, None);
+    world.agents.set_guard_permissions(HashSet::new());
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(101), "First?".into()))
+    );
+    ask(3, "Second?");
+    assert_ne!(row(&world.agents, &key).state.prompt_revision(), first);
+    ask(1, "Old?");
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(103), "Second?".into()))
+    );
+    world.agents.pane(stream, &PaneSignal::Gap).unwrap();
+    assert_eq!(row(&world.agents, &key).question, None);
+    world.agents.link_lost(&web);
+    world.agents.link_regained(&web);
+    ask(4, "Second?");
+    assert_eq!(
+        row(&world.agents, &key).question,
+        Some((HostTime(104), "Second?".into()))
+    );
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    ask(5, "Outranked?");
+    assert_eq!(row(&world.agents, &key).question, None);
 }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_app::ports::{
-    BoxFuture, Secret, SyncConnector, SyncError, SyncKeyBytes, SyncRemote, SyncTarget,
+    BoxFuture, Secret, SyncConnector, SyncData, SyncError, SyncKeyBytes, SyncRemote, SyncTarget,
 };
 use zeroize::Zeroizing;
 
@@ -59,6 +59,21 @@ impl Connector {
     }
 
     fn target(&self, spec: &SyncTarget) -> Result<Arc<dyn Target>, SyncError> {
+        if let SyncTarget::Folder(name) = spec {
+            let path = std::path::Path::new(name);
+            if !path.is_absolute() || path.is_file() {
+                return Err(SyncError::Target(format!(
+                    "{} is not a folder here",
+                    path.display()
+                )));
+            }
+            if !path.is_dir() {
+                return Err(SyncError::Offline(format!(
+                    "{} is not available here",
+                    path.display()
+                )));
+            }
+        }
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((kept, target)) = open.as_ref()
             && kept == spec
@@ -66,18 +81,7 @@ impl Connector {
             return Ok(Arc::clone(target));
         }
         let target: Arc<dyn Target> = match spec {
-            SyncTarget::Folder(path) => {
-                let path = PathBuf::from(path);
-                // A share not mounted yet looks like an empty folder, or
-                // none: refuse rather than start sync afresh in it.
-                if !path.is_absolute() || !path.is_dir() {
-                    return Err(SyncError::Target(format!(
-                        "{} is not a folder here",
-                        path.display()
-                    )));
-                }
-                Arc::new(Folder::new(path))
-            }
+            SyncTarget::Folder(path) => Arc::new(Folder::new(PathBuf::from(path))),
             SyncTarget::S3(s3) => Arc::new(
                 S3::new(&S3Config {
                     endpoint: s3.endpoint.clone(),
@@ -137,6 +141,20 @@ impl SyncConnector for Connector {
         Box::pin(self.blocking(target, move |target| {
             join(target, &passphrase).map(|key| key_bytes(&key))
         }))
+    }
+
+    fn history(
+        &self,
+        key: &SyncKeyBytes,
+        local: SyncData,
+    ) -> BoxFuture<'_, Result<tauminus_app::ports::SyncHistory, SyncError>> {
+        let path = Remote::profile_path(&self.dir.join("state"));
+        let key = SyncKey::from_bytes(**key);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || Remote::local_history(&path, &key, Some(&local)))
+                .await
+                .map_err(|e| SyncError::Target(e.to_string()))?
+        })
     }
 
     fn open(

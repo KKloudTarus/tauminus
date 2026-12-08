@@ -4,6 +4,51 @@
 use super::*;
 
 #[test]
+fn separate_failed_turns_reach_the_view_with_distinct_result_serials() {
+    use tauminus_domain::agent_status::{AgentState, Evidence, Stamp};
+    use tauminus_domain::osc_status::StatusState;
+
+    let mut row = AgentRow {
+        key: SessionKey::new(
+            HostRef::Local,
+            RuntimeInstance::tmux(1, 1),
+            RuntimeId::parse("$1").unwrap(),
+        ),
+        agent: None,
+        guard_held: false,
+        cli: None,
+        launch_cli: None,
+        project: None,
+        state: AgentState::launched(HostTime(1)),
+        question: None,
+        attached: None,
+        unseen: false,
+        cancel_report: 0,
+        conversation: None,
+        tracking: Default::default(),
+        pane: None,
+        order: String::new(),
+    };
+    // Even at one host timestamp the three observations can be distinguished.
+    for (seq, status, serial) in [
+        (1, StatusState::Error, "1"),
+        (2, StatusState::Working, "1"),
+        (3, StatusState::Error, "2"),
+    ] {
+        row.state = row.state.apply(Evidence::Osc7501(
+            Stamp {
+                seq,
+                at: HostTime(1),
+            },
+            status,
+        ));
+        let json = serde_json::to_value(AgentRowView::from(&row)).unwrap();
+        assert_eq!(json["result"], "failed");
+        assert_eq!(json["resultSerial"], serial);
+    }
+}
+
+#[test]
 fn the_matrix_serialises_to_the_ipc_type_the_launcher_and_settings_read() {
     let json = serde_json::to_value(agent_capabilities(Some(HostFamilyView::Posix))).unwrap();
     let rows = json.as_array().unwrap();
@@ -24,6 +69,13 @@ fn the_matrix_serialises_to_the_ipc_type_the_launcher_and_settings_read() {
     assert_eq!(claude["preToolHook"]["state"], "available");
 
     let codex = &rows[1];
+    assert_eq!(codex["guardedLaunch"]["state"], "unavailable");
+    assert!(
+        codex["guardedLaunch"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Codex")
+    );
     assert_eq!(codex["status"], "osc7501");
     assert_eq!(codex["preToolHook"]["state"], "needsConsent");
     assert_ne!(codex["preToolHook"]["reason"].as_str().unwrap(), "");
@@ -514,6 +566,7 @@ mod runtime {
         for key in [&first, &second] {
             let listed = rows.iter().find(|row| &row["key"] == key).unwrap();
             assert_eq!(listed["cli"], "claude-code");
+            assert_eq!(listed["launchMode"], "supervised");
             assert_eq!(listed["projectId"], "web-app");
             assert_eq!(listed["attached"], false);
         }
@@ -531,6 +584,7 @@ mod runtime {
             .find(|event| event["kind"] == "row" && event["row"]["key"] == third)
             .unwrap();
         assert_eq!(changed["row"]["cli"], "codex");
+        assert_eq!(changed["row"]["launchMode"], "supervised");
 
         // The host saw the plan as words, with the two launch tokens, and
         // each session its own.
@@ -551,6 +605,52 @@ mod runtime {
         assert_ne!(starts[0].1.session, starts[1].1.session);
         assert_ne!(starts[0].1.agent, starts[1].1.agent);
         assert_eq!(starts[0].1.folder.as_deref(), Some("/srv/web"));
+    }
+
+    #[test]
+    fn discovered_cli_metadata_alone_cannot_supply_a_launch_mode() {
+        let (app, _scratch, _, _) = app("agent-restored-mode");
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let key = SessionKey::new(
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            RuntimeInstance::tmux(41, 23),
+            RuntimeId::parse("$1").unwrap(),
+        );
+        state
+            .sessions
+            .discovered(key, None, Some(AgentCli::Codex), None)
+            .unwrap();
+        let rows = state.sessions.rows();
+        let row = serde_json::to_value(AgentRowView::from(&rows[0])).unwrap();
+        assert_eq!(row["cli"], "codex");
+        assert!(row.get("launchMode").is_none());
+    }
+
+    #[test]
+    fn a_renderer_cannot_select_a_launch_mode_on_either_start_path() {
+        let (app, _scratch, tmux, _) = app("agent-start-mode");
+        for host in ["web", "prod"] {
+            for command in ["agent_start", "agent_open_plain"] {
+                let mut input = start_request("codex", "web-app");
+                input["request"]["hostId"] = json!(host);
+                input["request"]["mode"] = json!("fullAccess");
+                input["size"] = json!({"cols": 80, "rows": 24});
+                input["onOutput"] = json!("__CHANNEL__:1");
+                input["onExit"] = json!("__CHANNEL__:2");
+                let error = call(&app, command, input).unwrap_err();
+                assert!(
+                    error.to_string().contains("unknown field `mode`"),
+                    "{error}"
+                );
+            }
+        }
+        assert!(tmux.starts.lock().unwrap().is_empty());
+        assert!(
+            tauri::Manager::state::<AgentsState>(&app)
+                .sessions
+                .rows()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -897,6 +997,16 @@ mod runtime {
             OpenError, Opened, PolicyError, PolicySource, Snapshot, Unavailable,
         };
         struct Guarded;
+        struct NoAudit;
+        impl tauminus_app::guard_broker::audit::GuardAudit for NoAudit {
+            fn append(
+                &self,
+                _: tauminus_app::guard_broker::audit::GuardBatch,
+            ) -> BoxFuture<'_, Result<(), tauminus_app::guard_broker::audit::AuditError>>
+            {
+                panic!("a refused launch cannot produce an audit event")
+            }
+        }
         impl HostGuards for Guarded {
             fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
                 Box::pin(async { Ok(true) })
@@ -937,6 +1047,7 @@ mod runtime {
             GuardDeps {
                 transport: Arc::new(Transport),
                 policy: Arc::new(Policy),
+                audit: Arc::new(NoAudit),
                 helper: Arc::new(NoHelper),
                 jitter: Arc::new(|| 0.5),
                 stable: std::time::Duration::from_secs(10),
@@ -1981,7 +2092,7 @@ mod runtime {
     fn a_host_with_no_usable_helper_has_no_hook_no_journal_and_says_why() {
         for (name, say) in [
             ("absent", None),
-            ("another version", Some("tauminus-guard 9.9.9 protocol 1\n")),
+            ("another version", Some("tauminus-guard 9.9.9 protocol 2\n")),
             (
                 "another protocol",
                 Some("tauminus-guard 0.0.0 protocol 7\n"),

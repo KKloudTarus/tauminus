@@ -28,6 +28,8 @@ pub enum SyncRunError {
     #[error(transparent)]
     Projects(#[from] ProjectsError),
     #[error(transparent)]
+    Settings(#[from] crate::settings::SettingsBookError),
+    #[error(transparent)]
     Snippets(#[from] SnippetBookError),
     #[error("the lists kept changing while syncing; try again")]
     Busy,
@@ -61,9 +63,46 @@ impl std::fmt::Debug for SharedIdentities<'_> {
 #[derive(Debug, Default)]
 pub struct Syncer {
     running: Mutex<()>,
+    pub(super) settings: Option<Arc<crate::settings::SettingsBook>>,
 }
 
 impl Syncer {
+    async fn snapshot(
+        &self,
+        hosts: &HostBook,
+        snippets: &SnippetBook,
+        projects: Option<&Projects>,
+        credentials: Option<&Vault>,
+        preferences: crate::ports::SyncPreferences,
+    ) -> Result<(SyncData, Option<String>), crate::vault::VaultError> {
+        let mut notice = None;
+        let settings = match self.settings.as_ref().filter(|_| preferences.settings) {
+            Some(book) => match book.saved_snapshot().await {
+                Ok(doc) => Some(doc),
+                Err(error) => {
+                    notice = Some(format!("settings could not be synced: {error}"));
+                    None
+                }
+            },
+            None => None,
+        };
+        Ok((
+            SyncData {
+                preferences,
+                settings,
+                hosts: hosts.snapshot().await,
+                snippets: snippets.snapshot().await,
+                projects: projects.map_or_else(Default::default, |book| (*book.snapshot()).clone()),
+                projects_unavailable: projects.is_none(),
+                identities: match credentials.filter(|_| preferences.credentials) {
+                    Some(vault) => vault.synced_identities().await?,
+                    None => Vec::new(),
+                },
+            },
+            notice,
+        ))
+    }
+
     /// Merges, notes what the merge changes for `trust`, saves, publishes.
     /// A list edited while the merge ran is merged again, at most three
     /// times. The identities go first, then hosts, projects and snippets,
@@ -82,19 +121,30 @@ impl Syncer {
         remote: &dyn SyncRemote,
     ) -> Result<Merged, SyncRunError> {
         let _one = self.running.lock().await;
+        let preferences = match identities {
+            Some(shared) => shared.vault.sync_preferences().await?,
+            None => Default::default(),
+        };
+        let sharing = identities.filter(|_| preferences.credentials);
+        let settings = self.settings.as_ref().filter(|_| preferences.settings);
         for _ in 0..ATTEMPTS {
-            let local = SyncData {
-                hosts: hosts.snapshot().await,
-                snippets: snippets.snapshot().await,
-                projects: projects.map_or_else(Default::default, |book| (*book.snapshot()).clone()),
-                projects_unavailable: projects.is_none(),
-                identities: match identities {
-                    Some(shared) => shared.vault.synced_identities().await?,
-                    None => Vec::new(),
-                },
-            };
+            let (local, settings_notice) = self
+                .snapshot(
+                    hosts,
+                    snippets,
+                    projects,
+                    identities.map(|shared| shared.vault),
+                    preferences,
+                )
+                .await?;
             let mut merged = remote.merge(local.clone()).await?;
             let (before, after) = match identities {
+                Some(shared) if !preferences.credentials => {
+                    // Opting out changes no local identity. A missing fingerprint
+                    // would tell the review list that the identity was deleted.
+                    let prints = shared.vault.identity_prints(None).await?;
+                    (prints.clone(), prints)
+                }
                 Some(shared) => {
                     // Read under one lock with the check that the shared
                     // identities are still what the merge began with.
@@ -118,7 +168,7 @@ impl Syncer {
             // Each part saved is adopted at once: a sync that stops after
             // this compares against what this device holds, so it never
             // takes another device's values for edits of its own.
-            if let Some(shared) = identities {
+            if let Some(shared) = sharing {
                 match shared
                     .vault
                     .apply_synced(
@@ -176,7 +226,15 @@ impl Syncer {
                 continue;
             }
             remote.adopt(SyncPart::Snippets).await?;
+            if let (Some(book), Some(expected), Some(next)) =
+                (settings, local.settings, &merged.data.settings)
+                && !book.replace_synced_if(expected, next.clone()).await?
+            {
+                continue;
+            }
+            remote.adopt(SyncPart::Settings).await?;
             remote.publish().await?;
+            merged.notices.extend(settings_notice);
             return Ok(merged);
         }
         Err(SyncRunError::Busy)

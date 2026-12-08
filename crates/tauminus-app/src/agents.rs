@@ -117,8 +117,8 @@ use tokio::time::Instant;
 
 use crate::host_links::LinkStatus;
 use crate::ports::{
-    AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, OutputSink, PaneSignal, ProcessCheck,
-    ProcessTarget, ProcessVerdict, Replay, ScreenModel, SinkClosed,
+    AgentRuntime, AgentRuntimeError, AgentStart, CancelKey, JournalItem, OutputSink, PaneSignal,
+    ProcessCheck, ProcessTarget, ProcessVerdict, Replay, ScreenModel, SinkClosed,
 };
 use crate::session::{SessionManager, TapKind};
 
@@ -159,6 +159,30 @@ pub enum AgentError {
     NoConversation,
     #[error(transparent)]
     Runtime(#[from] AgentRuntimeError),
+}
+
+/// The key that stops a turn. Cancel is a key and not an End of the session:
+/// the user asked to stop the turn the agent runs, and ending the session
+/// would end the process and the conversation with it. Escape is what Claude
+/// Code and Codex stop on (spike `M5-01`, ADR 0037) and is assumed the same
+/// for the CLIs not measured yet; it never ends a process. A custom command
+/// or an unknown agent has no known cancel key, and a key sent blind could
+/// end it.
+///
+/// # Errors
+/// An unavailable runtime when the CLI has no known interrupt.
+pub fn cancel_key(cli: Option<AgentCli>) -> Result<CancelKey, AgentRuntimeError> {
+    match cli {
+        Some(AgentCli::ClaudeCode | AgentCli::Codex | AgentCli::OpenCode | AgentCli::GeminiCli) => {
+            Ok(CancelKey::Escape)
+        }
+        Some(AgentCli::Custom) => Err(AgentRuntimeError::Unavailable(
+            "this agent has no known cancel key".into(),
+        )),
+        None => Err(AgentRuntimeError::Unavailable(
+            "the agent CLI of this session is not known (an earlier version started it and did not record it), so no cancel key is sent".into(),
+        )),
+    }
 }
 
 /// What the link watcher does about the link's state in one pass.
@@ -261,10 +285,19 @@ pub enum Applied {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRow {
     pub key: SessionKey,
+    /// The launch token the guard broker registered, if this session has one.
+    pub agent: Option<LaunchToken>,
+    /// An active broker request supplies the displayed permission status.
+    pub guard_held: bool,
     /// `None` for a session found without a launch of Tauminus.
     pub cli: Option<AgentCli>,
+    /// The CLI of a start this device observed, including an acknowledged retry.
+    /// Rediscovery of a session on the host cannot establish its launch options.
+    pub launch_cli: Option<AgentCli>,
     pub project: Option<ProjectId>,
     pub state: AgentState,
+    /// The current request's text and first observation, held only in memory.
+    pub question: Option<(HostTime, String)>,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
     /// The result is Completed or Failed and this device has not shown it.
@@ -537,11 +570,15 @@ struct Record {
     /// goes.
     pane: Option<LaunchPane>,
     cli: Option<AgentCli>,
+    launch_cli: Option<AgentCli>,
     project: Option<ProjectId>,
     folder: Option<String>,
     state: AgentState,
     attached: Option<SessionId>,
     seen_serial: u64,
+    // Bind display text to the exact observed prompt; gaps, detach and status
+    // transitions invalidate it even when another question has the same kind.
+    question: Option<(u64, HostTime, String)>,
     report_after_cancel: bool,
     cancel_report: u32,
     /// The creation second the host's runtime reported for the session, `0`
@@ -685,6 +722,7 @@ struct Book {
     /// Within one server and second, session numbers bound the local time of a new row.
     tmux_starts: HashMap<(HostRef, tauminus_domain::RuntimeInstance, u64), BTreeMap<u64, u32>>,
     by_agent: HashMap<LaunchToken, SessionKey>,
+    guard_permissions: HashMap<(HostRef, LaunchToken), HostTime>,
     by_stream: HashMap<SessionId, SessionKey>,
     prompt_tickets: HashMap<SessionId, PromptTicket>,
     next_ticket: u64,
@@ -842,11 +880,27 @@ impl Book {
     }
 
     fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
+        let permission = record.agent.as_ref().and_then(|token| {
+            self.guard_permissions
+                .get(&(key.host.clone(), token.clone()))
+        });
         AgentRow {
             key: key.clone(),
+            agent: record.agent.clone(),
             cli: record.cli,
+            launch_cli: record.launch_cli,
             project: record.project.clone(),
-            state: record.state,
+            guard_held: permission.is_some(),
+            state: permission.map_or(record.state, |since| record.state.awaiting_guard(*since)),
+            question: record
+                .question
+                .as_ref()
+                .and_then(|(revision, asked, text)| {
+                    (permission.is_none()
+                        && record.state.prompt_revision() == *revision
+                        && !record.state.is_stale())
+                    .then(|| (*asked, text.clone()))
+                }),
             attached: record.attached,
             unseen: record.state.is_unseen(record.seen_serial),
             cancel_report: record.cancel_report,
@@ -920,6 +974,35 @@ impl AgentSessions {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Updates permissions from the broker's authoritative pending set. Multiple
+    /// calls from one agent are a single status until its last call is gone.
+    pub fn set_guard_permissions(&self, waiting: HashSet<(HostRef, LaunchToken)>) {
+        let mut book = self.book();
+        let now = (self.clock)();
+        let old = std::mem::take(&mut book.guard_permissions);
+        let changed: Vec<_> = old
+            .keys()
+            .filter(|id| !waiting.contains(*id))
+            .chain(waiting.iter().filter(|id| !old.contains_key(*id)))
+            .filter_map(|(host, token)| {
+                book.by_agent
+                    .get(token)
+                    .filter(|key| &key.host == host)
+                    .cloned()
+            })
+            .collect();
+        book.guard_permissions = waiting
+            .into_iter()
+            .map(|id| {
+                let since = old.get(&id).copied().unwrap_or(now);
+                (id, since)
+            })
+            .collect();
+        for key in changed {
+            self.publish(&book, &key);
+        }
+    }
+
     /// Sends the row of `key` to subscribers, if it has a record. Called
     /// with the book locked, so changes go out in the order they happened.
     fn publish(&self, book: &Book, key: &SessionKey) {
@@ -975,11 +1058,13 @@ impl AgentSessions {
                 agent: Some(started.agent),
                 pane: started.pane,
                 cli: Some(request.cli),
+                launch_cli: Some(request.cli),
                 project: request.project,
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
@@ -1012,11 +1097,13 @@ impl AgentSessions {
                             agent: Some(found.started.agent),
                             pane: found.started.pane,
                             cli: Some(found.cli),
+                            launch_cli: Some(found.cli),
                             project: found.project,
                             folder: found.folder,
                             state: AgentState::launched(HostTime::default()),
                             attached: None,
                             seen_serial: 0,
+                            question: None,
                             report_after_cancel: false,
                             cancel_report: 0,
                             witness: found.started.witness,
@@ -1086,11 +1173,13 @@ impl AgentSessions {
                 agent: Some(started.agent),
                 pane: started.pane,
                 cli: Some(start.cli),
+                launch_cli: Some(start.cli),
                 project,
                 folder: start.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: started.witness,
@@ -1122,11 +1211,13 @@ impl AgentSessions {
                 agent,
                 pane: None,
                 cli,
+                launch_cli: None,
                 project,
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
@@ -1166,11 +1257,13 @@ impl AgentSessions {
                 agent: Some(agent),
                 pane: Some(pane),
                 cli,
+                launch_cli: None,
                 project: None,
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness,
@@ -1225,6 +1318,7 @@ impl AgentSessions {
             existing.pane = existing.pane.or(record.pane);
             let cli_before = existing.cli;
             existing.cli = existing.cli.or(record.cli);
+            existing.launch_cli = record.launch_cli;
             // A pane attached while its agent was unknown reads its screen
             // with the rules of "unknown": the model is told the CLI now, in
             // place. The stream, the attached state, the status and the
@@ -1274,6 +1368,7 @@ impl AgentSessions {
                 existing.pane = existing.pane.or(record.pane);
                 let cli_before = existing.cli;
                 existing.cli = existing.cli.or(record.cli);
+                existing.launch_cli = record.launch_cli;
                 // As above: a pane attached while the CLI was unknown is told.
                 if cli_before.is_none()
                     && let (Some(cli), Some(session)) = (existing.cli, existing.attached)
@@ -1984,10 +2079,40 @@ impl AgentSessions {
             return Ok(());
         }
         if let Some(record) = book.records.get_mut(&key) {
-            let state = match signal {
-                PaneSignal::Evidence { evidence, .. } => record.state.apply(*evidence),
+            let mut state = match signal {
+                PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
+                    record.state.apply(*evidence)
+                }
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
             };
+            if record
+                .question
+                .as_ref()
+                .is_some_and(|(revision, _, _)| *revision != state.prompt_revision())
+            {
+                record.question = None;
+            }
+            if state.confirmation_revision() != record.state.confirmation_revision()
+                && state.source() == Some(Source::Osc7501)
+            {
+                let text = match signal {
+                    PaneSignal::Question { text, .. }
+                        if state.activity()
+                            == tauminus_domain::agent_status::Activity::NeedsInput =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                };
+                let previous = record.question.as_ref().map(|(_, _, text)| text);
+                if previous != text {
+                    if state.prompt_revision() == record.state.prompt_revision() {
+                        state = state.question_changed();
+                    }
+                    record.question = text
+                        .map(|text| (state.prompt_revision(), state.confirmed_at(), text.clone()));
+                }
+            }
             record.accept_evidence(state);
         }
         self.publish(&book, &key);
@@ -2092,6 +2217,7 @@ impl AgentSessions {
         request: StartRequest,
         key: SessionKey,
         token: LaunchToken,
+        conversation: Option<AgentRef>,
     ) -> Result<SessionKey, AgentError> {
         self.record_started(
             key,
@@ -2099,18 +2225,20 @@ impl AgentSessions {
                 agent: Some(token),
                 pane: None,
                 cli: Some(request.cli),
+                launch_cli: Some(request.cli),
                 project: request.project,
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
                 witness: 0,
                 created_millis: 0,
                 order: String::new(),
                 applied_restart: 0,
-                conversation: None,
+                conversation,
             },
         )
     }
@@ -2583,6 +2711,9 @@ impl AgentSessions {
     /// # Errors
     /// [`AgentError::NotFound`] and the runtime's.
     pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
+        if key.kind() == tauminus_domain::RuntimeKind::Plain {
+            return self.cancel_plain(key).await;
+        }
         let (cli, mut pane, launch) = {
             let mut book = self.book();
             let record = book.records.get_mut(key).ok_or(AgentError::NotFound)?;
@@ -2605,6 +2736,71 @@ impl AgentSessions {
             pane = Some(found);
         }
         Ok(self.runtime.cancel(key, cli, pane, launch.as_ref()).await?)
+    }
+
+    /// The foreground PTY belongs to the launch. Check that it still belongs
+    /// to this row when the writer takes the key, including after a disconnect.
+    async fn cancel_plain(&self, key: &SessionKey) -> Result<(), AgentError> {
+        let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
+        let (id, interrupt) = {
+            let book = self.book();
+            let record = book.records.get(key).ok_or(AgentError::NotFound)?;
+            let id = record
+                .attached
+                .ok_or_else(|| unavailable("the agent's terminal is no longer attached"))?;
+            (id, cancel_key(record.cli)?)
+        };
+        let busy = || unavailable("the agent's terminal is busy or has changed");
+        let failed = |error: crate::session::SessionError| unavailable(&error.to_string());
+        let permit = self
+            .sessions
+            .try_reserve_input(id)
+            .map_err(failed)?
+            .ok_or_else(busy)?;
+        let key = key.clone();
+        let book = Arc::clone(&self.book);
+        let admitted = Instant::now();
+        let (report, written) = tokio::sync::oneshot::channel();
+        let check: crate::ports::BeginWrite = Box::new(move |write| {
+            let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(record) = book.records.get_mut(&key) else {
+                return false;
+            };
+            if record.attached != Some(id)
+                || record.state.is_stale()
+                || matches!(
+                    record.state.activity(),
+                    tauminus_domain::agent_status::Activity::Idle
+                        | tauminus_domain::agent_status::Activity::Unknown
+                )
+                || admitted.elapsed() > HANDOFF
+            {
+                return false;
+            }
+            if write() == std::task::Poll::Ready(true) {
+                record.report_after_cancel = true;
+                return true;
+            }
+            false
+        });
+        let report = Box::new(move |sent| {
+            let _ = report.send(sent);
+        });
+        let byte = match interrupt {
+            CancelKey::Escape => '\u{1b}',
+            CancelKey::CtrlC => '\u{3}',
+        };
+        if !self
+            .sessions
+            .admit_text(id, permit, byte.to_string(), true, (check, report), None)
+            .map_err(failed)?
+        {
+            return Err(busy().into());
+        }
+        match tokio::time::timeout(HANDOFF, written).await {
+            Ok(Ok(true)) => Ok(()),
+            _ => Err(busy().into()),
+        }
     }
 
     /// This device showed `key`'s result to the user.

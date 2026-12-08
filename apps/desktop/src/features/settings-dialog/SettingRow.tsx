@@ -76,6 +76,21 @@ export function SettingRow({
     entry.font && typeof shown === "string" && !fontAvailable(shown) ? shown : undefined;
   const control = (() => {
     const kind = view.kind;
+    if (kind.type === "bool" && entry.id === "files.autoSave") {
+      return (
+        <Select
+          id={controlId}
+          value={shown ? "after" : "off"}
+          options={[
+            { value: "after", label: "After a short delay" },
+            { value: "off", label: "Off" },
+          ]}
+          disabled={inherited}
+          aria-describedby={noteId}
+          onChange={(choice) => onChange(choice === "after")}
+        />
+      );
+    }
     if (kind.type === "bool") {
       return (
         <Switch
@@ -128,7 +143,7 @@ export function SettingRow({
         <p className="tm-set-desc">{entry.description}</p>
         <p id={noteId} className="tm-set-meta">
           <span>{sourceNote(view, host?.name)}</span>
-          <span>{view.device ? "This device only" : "Synced"}</span>
+          <span>{view.device || view.localOnly ? "This device only" : "Syncs"}</span>
           <span>{EFFECT[view.apply]}</span>
           {pending !== undefined ? <span className="tm-set-pending">Not applied yet</span> : null}
           {missing ? (

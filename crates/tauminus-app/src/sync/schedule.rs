@@ -22,11 +22,16 @@ impl SyncService {
     /// at once, as after setup. `report` hears each run's status. A sync
     /// already running is not run again. The vault locking drops the
     /// target kept open.
-    pub async fn keep_in_sync(self: Arc<Self>, kick: Arc<Notify>, report: impl Fn(Status) + Send) {
+    pub async fn keep_in_sync(
+        self: Arc<Self>,
+        kick: Arc<Notify>,
+        report: impl Fn(Status) + Send + Sync,
+    ) {
         let mut open = self.vault.watch().await;
         let mut hosts = self.hosts.changes();
         let mut snippets = self.snippets.changes();
         let mut projects = self.projects.as_ref().ok().map(|book| book.changes());
+        let mut settings = self.settings_changes();
         let mut every = tokio::time::interval_at(Instant::now() + EVERY, EVERY);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut due: Option<Instant> = None;
@@ -37,15 +42,16 @@ impl SyncService {
                     None => std::future::pending().await,
                 }
             };
-            tokio::select! {
-                _ = every.tick() => {}
-                () = kick.notified() => {}
+            let edited = tokio::select! {
+                _ = every.tick() => false,
+                () = kick.notified() => false,
                 () = settle => {
                     // A run since the edit, as Sync now, took it.
                     if self.revisions() == *self.settled.lock().unwrap_or_else(PoisonError::into_inner) {
                         due = None;
                         continue;
                     }
+                    false
                 }
                 changed = open.changed() => {
                     if changed.is_err() {
@@ -55,26 +61,30 @@ impl SyncService {
                         self.close();
                         continue;
                     }
+                    false
                 }
                 changed = hosts.changed() => {
                     if changed.is_err() {
                         return;
                     }
                     hosts.borrow_and_update();
-                    if self.revisions() != *self.settled.lock().unwrap_or_else(PoisonError::into_inner) {
-                        due = Some(Instant::now() + SETTLE);
-                    }
-                    continue;
+                    true
                 }
                 changed = snippets.changed() => {
                     if changed.is_err() {
                         return;
                     }
                     snippets.borrow_and_update();
-                    if self.revisions() != *self.settled.lock().unwrap_or_else(PoisonError::into_inner) {
-                        due = Some(Instant::now() + SETTLE);
+                    true
+                }
+                changed = async {
+                    match &mut settings {
+                        Some(revision) => revision.changed().await,
+                        None => std::future::pending().await,
                     }
-                    continue;
+                } => {
+                    if changed.is_err() { return; }
+                    true
                 }
                 changed = async {
                     match &mut projects {
@@ -85,14 +95,30 @@ impl SyncService {
                     if changed.is_err() {
                         return;
                     }
-                    if self.revisions() != *self.settled.lock().unwrap_or_else(PoisonError::into_inner) {
-                        due = Some(Instant::now() + SETTLE);
-                    }
-                    continue;
+                    true
                 }
+            };
+            if edited {
+                if self.revisions() != *self.settled.lock().unwrap_or_else(PoisonError::into_inner)
+                {
+                    due = Some(Instant::now() + SETTLE);
+                    // Manual sync still shows edits while they wait for the user's next run.
+                    if *open.borrow() {
+                        report(self.status().await);
+                    }
+                }
+                continue;
             }
             due = None;
-            let result = self.run().await;
+            if !self
+                .vault
+                .sync_preferences()
+                .await
+                .is_ok_and(|prefs| prefs.automatic)
+            {
+                continue;
+            }
+            let result = self.run_notifying(Some(&report)).await;
             // Nothing to do, or nothing new to tell.
             if matches!(
                 result,

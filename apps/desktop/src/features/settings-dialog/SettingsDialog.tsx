@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { AboutDiagnostics } from "./AboutDiagnostics.tsx";
+import {
+  HighlightSettings,
+  type HighlightDraft,
+  hasHighlightEdits,
+} from "@/features/triggers/HighlightSettings.tsx";
 import { HistoryStorage } from "./HistoryStorage.tsx";
+import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import type { AppShell } from "@/app/shell.ts";
 import { HookEntries } from "./HookEntries.tsx";
 import type { AgentsClient } from "@/ipc/agents.ts";
@@ -181,6 +188,8 @@ export function SettingsDialog({
   const [group, setGroup] = useState<GroupId>(initialGroup ?? "appearance");
   const [hostId, setHostId] = useState<string | undefined>(initialHost);
   const [query, setQuery] = useState("");
+  const [highlightDraft, setHighlightDraft] = useState<HighlightDraft>();
+  const highlightDirty = hasHighlightEdits(highlightDraft);
   const [loaded, setLoaded] = useState<{ host: string | undefined; list: SettingView[] }>();
   const [failed, setFailed] = useState<{ host: string | undefined; why: string }>();
   const [pending, setPending] = useState<Record<string, Pend>>({});
@@ -684,6 +693,7 @@ export function SettingsDialog({
     const meta = GROUPS.find((g) => g.id === group);
     const all = entriesOf(group);
     const listed = all.filter(scopable);
+    const showHighlights = group === "notifications" && Boolean(historyShell?.triggers);
     const n = changedIn(group);
     const what =
       hostId === undefined
@@ -723,6 +733,47 @@ export function SettingsDialog({
             )
           ) : null}
         </div>
+        {group === "about" && historyShell && <AboutDiagnostics shell={historyShell} />}
+        {group === "security" && historyShell && (
+          <section aria-label="Vault tools">
+            <h3>Secret sources</h3>
+            <p>
+              Identities can store secrets in the local vault or refer to a password manager. Manage
+              their sources in Keys &amp; vaults.
+            </p>
+            <Button size="sm" onClick={() => leave.current?.(() => historyShell.openVault())}>
+              Keys &amp; vaults
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => leave.current?.(() => historyShell.openVault("Known hosts"))}
+            >
+              Known hosts
+            </Button>
+          </section>
+        )}
+        {group === "security" && historyShell?.sync && (
+          <SyncSettings
+            store={historyShell.sync}
+            shell={historyShell}
+            onOpenVault={() => leave.current?.(() => historyShell.openVault())}
+            onReviewed={(ids) => historyShell.syncReviewed(ids)}
+          />
+        )}
+        {group === "notifications" && historyShell?.triggers && (
+          <HighlightSettings
+            key={hostId ?? ""}
+            store={historyShell.triggers}
+            hosts={historyShell.hosts}
+            hostId={hostId}
+            draft={highlightDraft}
+            setDraft={setHighlightDraft}
+            leaveEditor={(then) => {
+              if (highlightDirty) leave.current?.(then);
+              else then();
+            }}
+          />
+        )}
         {group === "history" && historyShell && (
           <HistoryStorage key={hostId ?? ""} shell={historyShell} hostId={hostId} />
         )}
@@ -787,6 +838,8 @@ export function SettingsDialog({
         ) : null}
         {all.length === 0 &&
         group !== "agents" &&
+        !(group === "about" && historyShell) &&
+        !showHighlights &&
         !(group === "terminal" && preflight) &&
         !(group === "updates" && (updates || dependencies)) ? (
           <p className="tm-set-note">
@@ -796,7 +849,12 @@ export function SettingsDialog({
           </p>
         ) : all.length === 0 ? null : listed.length === 0 ? (
           <div className="tm-set-note">
-            <p>{groupLabel(group)} settings are app-wide. Switch to App scope to change them.</p>
+            <p>
+              {showHighlights
+                ? "Other Notifications settings are app-wide."
+                : `${groupLabel(group)} settings are app-wide.`}{" "}
+              Switch to App scope to change them.
+            </p>
             {switchToApp}
           </div>
         ) : (
@@ -833,7 +891,7 @@ export function SettingsDialog({
       size="lg"
       title="Settings"
       className="tm-settings"
-      dirty={dirty}
+      dirty={dirty || highlightDirty}
       leaveRef={leave}
       onClose={onClose}
       footer={

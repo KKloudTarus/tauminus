@@ -202,9 +202,31 @@ export class FakeAgents implements AgentsClient {
     }
   }
 
+  /** A broker reservation updates the displayed row without confirming a pending cancel. */
+  publishHeldPermission(key: AgentKeyView): void {
+    this.#change(key, {
+      guardHeld: true,
+      activity: "needsInput",
+      inputKind: "permission",
+      question: null,
+      askedMs: null,
+      source: "hook",
+      changedMs: this.now,
+      confirmedMs: this.now,
+      stale: false,
+    });
+  }
+
   /** Evidence arrived for `key`: the fields it changed. */
   report(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+    const old = this.#row(key);
+    const ended =
+      patch.result != null &&
+      (patch.result !== old.result ||
+        (patch.activity !== undefined && patch.activity !== old.activity) ||
+        old.stale);
     this.#change(key, {
+      resultSerial: ended ? (BigInt(old.resultSerial) + 1n).toString() : old.resultSerial,
       stale: false,
       changedMs: this.now,
       confirmedMs: this.now,
@@ -286,6 +308,7 @@ export class FakeAgents implements AgentsClient {
       made.pane,
       plain,
     );
+    if (["claude-code", "codex", "gemini-cli"].includes(request.cli)) row.launchMode = "supervised";
     this.#rows.set(agentKeyId(made.key), row);
     this.#emit({ kind: "row", row });
     return made.key;
@@ -307,6 +330,8 @@ export class FakeAgents implements AgentsClient {
       projectId,
       activity: plain || hooks ? "starting" : "unknown",
       inputKind: null,
+      question: null,
+      askedMs: null,
       result: null,
       source: null,
       stale: false,
@@ -314,6 +339,7 @@ export class FakeAgents implements AgentsClient {
       confirmedMs: this.now,
       attached: plain,
       unseen: false,
+      resultSerial: "0",
       cancelReport: 0,
       conversation,
       tracked: hooks ? HOOKS_TRACKED : NOTHING_TRACKED,
