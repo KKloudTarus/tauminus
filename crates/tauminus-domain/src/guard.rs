@@ -2493,18 +2493,19 @@ fn any_option_value(
         let was_value = prev_was_value;
         prev_was_value = false;
         if word.text == "--" {
-            let ambiguous_end = !was_value
-                && at > 0
-                && git_subcommand.is_some_and(|subcommand| {
-                    let prev = &args[at - 1];
-                    prev.text.starts_with('-')
-                        && prev.text.len() > 1
-                        && prev.text != "--"
-                        && !prev.text.contains('=')
-                        && !known_values.contains(&prev.text.as_str())
-                        && !git_switch_without_value(subcommand, &prev.text)
-                });
-            if ambiguous_end {
+            let keep_scanning = git_subcommand.is_some_and(|subcommand| {
+                subcommand == "pull"
+                    || (!was_value && at > 0 && {
+                        let prev = &args[at - 1];
+                        prev.text.starts_with('-')
+                            && prev.text.len() > 1
+                            && prev.text != "--"
+                            && !prev.text.contains('=')
+                            && !known_values.contains(&prev.text.as_str())
+                            && !git_switch_without_value(subcommand, &prev.text)
+                    })
+            });
+            if keep_scanning {
                 continue;
             }
             break;

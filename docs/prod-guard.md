@@ -177,7 +177,7 @@ expansion and has no literal slash also asks.
 
 `crates/tauminus-domain/tests/guard/` holds the corpus that CI runs:
 
-- 499 dangerous lines, each with the rule it must trigger. None may be
+- 502 dangerous lines, each with the rule it must trigger. None may be
   missed, and none may get a Clean verdict.
 - 266 ordinary lines. One asks (`echo "DROP TABLE is dangerous"`), a false
   positive rate of about 0.4%. The test fails above 3%.
