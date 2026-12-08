@@ -32,6 +32,10 @@ export const HOOKS_TRACKED = "Hook events report status on this host";
 
 const INSTANCE = "tmux:4242:1700000000";
 
+type FixtureAgentRow = AgentRowView & {
+  answers?: { revision: string; session: string; keys: SeedAgentQuestion["keys"] } | null;
+};
+
 function failure(code: ErrorCode, message: string): SessionCommandError {
   return new SessionCommandError({ code, message });
 }
@@ -47,7 +51,7 @@ export class FakeAgents implements AgentsClient {
   constructor(createSession?: typeof createFakeAgentSession) {
     this.#createSession = createSession;
   }
-  readonly #rows = new Map<string, AgentRowView>();
+  readonly #rows = new Map<string, FixtureAgentRow>();
   readonly #listeners = new Set<(event: AgentListEventView) => void>();
   /** Hosts whose hooks report; `null` is this computer. */
   readonly #hooks = new Set<string | null>();
@@ -153,7 +157,7 @@ export class FakeAgents implements AgentsClient {
   }
 
   /** Evidence arrived for `key`: the fields it changed. */
-  report(key: AgentKeyView, patch: Partial<AgentRowView>): void {
+  report(key: AgentKeyView, patch: Partial<FixtureAgentRow>): void {
     const old = this.#row(key);
     const ended =
       patch.result != null &&
@@ -205,7 +209,7 @@ export class FakeAgents implements AgentsClient {
     this.#emit({ kind: "removed", key });
   }
 
-  rows(): AgentRowView[] {
+  rows(): FixtureAgentRow[] {
     return [...this.#rows.values()];
   }
 
@@ -318,34 +322,50 @@ for (const question of readSeed()?.agentQuestions ?? []) {
   });
 }
 
-/** The fixture agent accepts its advertised single key only on its attached terminal. */
+/** Advertise one question on this stream and acknowledge an answer after its write succeeds. */
 export function connectFakeQuestion(
   question: SeedAgentQuestion,
-  terminal: TerminalSession,
+  terminal: Pick<TerminalSession, "id" | "write">,
   output: (bytes: Uint8Array) => void,
-): void {
+): (key: AgentKeyView, revision: string, hotkey: string) => Promise<void> {
+  const target = agentKeyId(question.key);
   const waiting = () =>
     fakeAgents
       .rows()
-      .some(
-        (row) => agentKeyId(row.key) === agentKeyId(question.key) && row.activity === "needsInput",
-      );
-  if (!waiting()) return;
-  fakeAgents.report(question.key, {
-    attached: true,
-    answers: { revision: "1", session: String(terminal.id), keys: question.keys },
-  });
-  const write = terminal.write.bind(terminal);
-  terminal.write = async (input) => {
-    await write(input);
-    const answer = question.keys.find(([key]) => key === input);
-    if (!answer || !waiting()) return;
-    fakeAgents.report(question.key, {
-      activity: "working",
-      inputKind: null,
-      question: null,
-      answers: null,
-    });
-    output(new TextEncoder().encode(`\r\nAnswer received: ${answer[1]}\r\n`));
+      .find((row) => agentKeyId(row.key) === target && row.activity === "needsInput" && !row.stale);
+  const offer = { revision: "1", session: String(terminal.id), keys: question.keys };
+  if (waiting()) {
+    fakeAgents.report(question.key, { attached: true, answers: offer });
+  }
+  const offeredHere = () => {
+    const row = waiting();
+    return row?.attached && row.answers === offer;
+  };
+  let writing = false;
+  return async (key, revision, hotkey) => {
+    const answer = offer.keys.find(([offeredKey]) => offeredKey === hotkey);
+    if (
+      writing ||
+      !answer ||
+      agentKeyId(key) !== target ||
+      revision !== offer.revision ||
+      !offeredHere()
+    ) {
+      throw failure("not_allowed", "This stream has no matching question or answer.");
+    }
+    writing = true;
+    try {
+      await terminal.write(hotkey);
+      if (!offeredHere()) return;
+      fakeAgents.report(question.key, {
+        activity: "working",
+        inputKind: null,
+        question: null,
+        answers: null,
+      });
+      output(new TextEncoder().encode(`\r\nAnswer received: ${answer[1]}\r\n`));
+    } finally {
+      writing = false;
+    }
   };
 }
