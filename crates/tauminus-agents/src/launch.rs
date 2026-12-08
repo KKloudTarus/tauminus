@@ -196,6 +196,23 @@ pub struct LaunchPlan {
     pub status: Source,
 }
 
+/// Approval arguments this adapter supplies at launch. An empty slice means
+/// that Tauminus passes no approval setting to this CLI.
+#[must_use]
+pub fn supervised_args(cli: AgentCli) -> &'static [&'static str] {
+    match cli {
+        AgentCli::ClaudeCode => &["--permission-mode", "default"],
+        AgentCli::Codex => &[
+            "--ask-for-approval",
+            "untrusted",
+            "--sandbox",
+            "workspace-write",
+        ],
+        AgentCli::GeminiCli => &["--approval-mode", "default"],
+        AgentCli::OpenCode | AgentCli::Custom => &[],
+    }
+}
+
 /// Builds the plan for an agent found at `executable`. Pure; O(n) in the
 /// arguments.
 ///
@@ -223,31 +240,26 @@ fn build_plan(
     }
     let mut argv = vec![executable.to_owned()];
     let mut status = capabilities(request.cli, Some(request.family)).status;
-    match request.cli {
-        AgentCli::ClaudeCode => {
-            argv.extend(["--permission-mode".into(), "default".into()]);
-            if let Some(id) = &request.conversation {
-                argv.extend(["--session-id".into(), id.clone()]);
-            }
-            let journal = request
-                .hook
-                .as_ref()
-                .filter(|_| request.family == OsFamily::Posix);
-            if journal.is_none() {
-                status = Source::Osc7501;
-            }
-            if journal.is_some() || guard.is_some() {
-                argv.extend(["--settings".into(), claude_settings(journal, guard)]);
-            }
+    argv.extend(
+        supervised_args(request.cli)
+            .iter()
+            .copied()
+            .map(str::to_owned),
+    );
+    if request.cli == AgentCli::ClaudeCode {
+        if let Some(id) = &request.conversation {
+            argv.extend(["--session-id".into(), id.clone()]);
         }
-        AgentCli::Codex => argv.extend([
-            "--ask-for-approval".into(),
-            "untrusted".into(),
-            "--sandbox".into(),
-            "workspace-write".into(),
-        ]),
-        AgentCli::GeminiCli => argv.extend(["--approval-mode".into(), "default".into()]),
-        AgentCli::OpenCode | AgentCli::Custom => {}
+        let journal = request
+            .hook
+            .as_ref()
+            .filter(|_| request.family == OsFamily::Posix);
+        if journal.is_none() {
+            status = Source::Osc7501;
+        }
+        if journal.is_some() || guard.is_some() {
+            argv.extend(["--settings".into(), claude_settings(journal, guard)]);
+        }
     }
     argv.extend(request.args.iter().cloned());
     let mut env = vec![("TAUMINUS_AGENT", request.agent.to_string())];
