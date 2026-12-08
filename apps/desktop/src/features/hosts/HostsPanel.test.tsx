@@ -8,11 +8,15 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { AppShell } from "@/app/shell.ts";
-import { fakeSessionsOver } from "@/ipc/fake.ts";
+import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
+import { SyncStore } from "@/features/sync/sync-store.ts";
+import { FAKE_FINGERPRINT, fakeSessionsOver } from "@/ipc/fake.ts";
+import { FAKE_NEW_FINGERPRINT } from "@/ipc/fake-host-test.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { type FakeLayout, fakeLayout } from "@/ipc/fake-layout.ts";
 import { type FakeProjects, type FakeRepo, fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
+import { fakeSync } from "@/ipc/fake-sync.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type {
@@ -762,32 +766,49 @@ describe("HostsPanel", () => {
       ]);
   });
 
+  it("removes a waiting synced project only after confirmation", async () => {
+    let known = ["peer"];
+    const projects = fakeProjects({
+      hosts: () => known,
+      folders: [{ host: "peer", path: "/srv/notes" }],
+    });
+    await projects.add({ host: "peer", path: "/srv/notes", name: "notes" });
+    known = [];
+    const { app } = await setup({
+      list: () => projects.list(),
+      remove: (id) => projects.remove(id),
+    });
+    const base = fakeSync();
+    const status = await base.status();
+    const store = new SyncStore({
+      ...base,
+      status: async () => ({ ...status, setup: { kind: "on", through: "folder", shown: "/sync" } }),
+    });
+    await render(<SyncSettings store={store} shell={app} onOpenVault={() => {}} />);
+    const remove = page.getByRole("button", { name: "Remove notes" });
+    await remove.click();
+    const dialog = page.getByRole("dialog", { name: "Remove notes from the workspace?" });
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(remove).toBeVisible();
+    await remove.click();
+    await dialog.getByRole("button", { name: "Remove project" }).click();
+    await expect.element(remove).not.toBeInTheDocument();
+    expect((await projects.list()).some((p) => p.name === "notes")).toBe(false);
+  });
+
   it("refreshes the sidebar project order without a restart when sync brings changes", async () => {
     let pushStatus: ((status: SyncStatusView) => void) | undefined;
+    const base = fakeSync();
+    const initial: SyncStatusView = {
+      ...(await base.status()),
+      setup: { kind: "on", through: "folder", shown: "/sync" },
+    };
     const sync: SyncClient = {
-      status: async () => ({
-        setup: { kind: "on", through: "folder", shown: "/sync" },
-        running: false,
-        last: null,
-      }),
+      ...base,
+      status: async () => initial,
       listen: async (handler) => {
         pushStatus = handler;
       },
-      create: async () => {
-        throw new Error("unused");
-      },
-      join: async () => {
-        throw new Error("unused");
-      },
-      now: async () => {
-        throw new Error("unused");
-      },
-      leave: async () => {
-        throw new Error("unused");
-      },
-      reviews: async () => ({ reviews: [], noted: 0 }),
-      accept: async () => [],
-      chooseFolder: async () => null,
     };
 
     const { app, projects, web } = await setup({ sync });
@@ -801,8 +822,7 @@ describe("HostsPanel", () => {
     // Simulate a peer's project reorder landing in projects.json and sync reporting changed: true.
     await projects.move(ui.id, 0);
     pushStatus?.({
-      setup: { kind: "on", through: "folder", shown: "/sync" },
-      running: false,
+      ...initial,
       last: {
         at: 1000,
         changed: true,
@@ -844,33 +864,43 @@ describe("HostsPanel", () => {
     await expect.element(live.getByText("Live")).toBeVisible();
   });
 
-  it("verifies a changed key from Needs attention, then reconnects the host's link", async () => {
-    const links = new DrivenLinks();
-    const { app } = await setup({ links, address: "changed.test" });
-    await show(app);
-    links.emit(
-      linkStatus({
-        kind: "needsAttention",
-        reason: "the host key for changed.test:22 has changed",
-        retryAtMs: null,
-        class: "hostKey",
-      }),
-    );
-    await page.getByRole("button", { name: "More actions for web" }).click();
-    await page.getByRole("menuitem", { name: "Connection details…" }).click();
-    const review = page.getByRole("dialog", { name: "Review host key: web" });
-    await review.getByRole("button", { name: "Verify identity" }).click();
-    // The check connects at once and shows both keys; nothing reconnects
-    // until the person accepts the new one.
-    await expect.element(page.getByText("Host key changed for changed.test")).toBeVisible();
-    expect(links.reconnected).toEqual([]);
-    await page.getByRole("button", { name: "Replace saved key and continue" }).click();
-    const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
-    await expect.poll(() => links.reconnected).toEqual([web?.id]);
-    // The supervised link comes back, and the row says so.
-    links.emit(linkStatus({ kind: "connected" }));
-    await expect.element(page.getByText("Connected", { exact: true })).toBeInTheDocument();
-  });
+  it.each(["Connection details…", "Review and connect"])(
+    "verifies a changed key from %s, then reconnects the reviewed host",
+    async (entry) => {
+      const links = new DrivenLinks();
+      const { app, web } = await setup({ links, address: "changed.test" });
+      await show(app);
+      links.emit(
+        linkStatus({
+          kind: "needsAttention",
+          reason: "the host key for changed.test:22 has changed",
+          retryAtMs: null,
+          class: "hostKey",
+        }),
+      );
+      await page.getByRole("button", { name: "More actions for web" }).click();
+      await page.getByRole("menuitem", { name: entry, exact: true }).click();
+      if (entry === "Connection details…") {
+        const review = page.getByRole("dialog", { name: "Review host key: web" });
+        await review.getByRole("button", { name: "Verify identity" }).click();
+      }
+      await expect
+        .element(page.getByTestId("saved-host-key"))
+        .toHaveTextContent(`ssh-ed25519 ${FAKE_FINGERPRINT}`);
+      await expect
+        .element(page.getByTestId("presented-host-key"))
+        .toHaveTextContent(`ssh-ed25519 ${FAKE_NEW_FINGERPRINT}`);
+      await expect.element(page.getByRole("button", { name: "Cancel" })).toHaveFocus();
+      expect(links.reconnected).toEqual([]);
+      const replace = page.getByRole("button", { name: "Replace saved key and continue" });
+      await expect.element(replace).toHaveClass(/tm-btn-danger/u);
+      await replace.click();
+      await expect.poll(() => links.reconnected).toEqual([web.id]);
+      // The supervised link comes back, and the row says so.
+      links.emit(linkStatus({ kind: "connected" }));
+      await expect.element(page.getByText("Connected", { exact: true })).toBeInTheDocument();
+    },
+  );
 
   it("opens Updates and dependencies for the host from a runtime that needs an update", async () => {
     const links = new DrivenLinks();

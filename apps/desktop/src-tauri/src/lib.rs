@@ -305,6 +305,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         sync::sync_create,
         sync::sync_join,
         sync::sync_now,
+        sync::sync_preferences,
+        sync::sync_resolve,
         sync::sync_leave,
         sync::sync_reviews,
         sync::sync_review_accept,
@@ -463,13 +465,6 @@ fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pat
         Ok(book) => {
             let book = Arc::new(book);
             if let hosts::Hosts::Ready(hosts) = &*app.state::<hosts::Hosts>() {
-                // Overrides of hosts that no longer exist are dropped.
-                let inventory = tauri::async_runtime::block_on(hosts.snapshot());
-                if let Err(error) = tauri::async_runtime::block_on(
-                    book.retain_hosts(move |h| inventory.host(h).is_some()),
-                ) {
-                    tracing::warn!(%error, "could not drop overrides of deleted hosts");
-                }
                 // The next connect of a host reads the Connections settings here.
                 hosts.set_link_settings(Arc::clone(&book) as _);
             }
@@ -633,7 +628,7 @@ fn manage_projects<R: tauri::Runtime>(
     let logins = Arc::new(projects::GatedLogins {
         logins: tauminus_app::BookLogins {
             book: Arc::clone(&hosts),
-            vault,
+            vault: Arc::clone(&vault),
             local_user: ssh::local_user()
                 .ok()
                 .and_then(|name| tauminus_domain::UserName::parse(&name).ok()),
@@ -678,7 +673,17 @@ fn manage_projects<R: tauri::Runtime>(
         ),
     )));
     manage_host_discovery(app, &access, &saved, &store, &hosts);
-    manage_guard(app, &saved, &hosts);
+    manage_guard(
+        app,
+        &saved,
+        &hosts,
+        tauminus_store::SealedGuardAudit::new(
+            vault,
+            Arc::new(tauminus_store::FileGuardEventStore::new(
+                config_dir.join("guard-events"),
+            )),
+        ),
+    );
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -720,6 +725,7 @@ fn manage_guard<R: tauri::Runtime>(
     app: &tauri::App<R>,
     saved: &Arc<tauminus_app::SshHosts>,
     hosts: &Arc<HostBook>,
+    audit: tauminus_store::SealedGuardAudit,
 ) {
     // A test's saved hosts, when it manages them, carry the guard too: the
     // helper status, the install and the broker read them as the agents do.
@@ -758,6 +764,7 @@ fn manage_guard<R: tauri::Runtime>(
             tauminus_app::guard_broker::GuardDeps {
                 transport: Arc::new(tauminus_app::SshBroker::new(Arc::clone(saved), &device)),
                 policy: Arc::new(guard::BookPolicy(Arc::clone(hosts))),
+                audit: Arc::new(audit),
                 helper: Arc::clone(&helpers) as Arc<dyn tauminus_app::guard_broker::ExpectedHelper>,
                 jitter: Arc::new(guard::jitter),
                 stable: tauminus_app::guard_broker::STABLE_RUN,
@@ -1248,8 +1255,8 @@ fn manage_sync<R: tauri::Runtime>(
         projects::ProjectsState::Unavailable(reason) => Err(reason.clone()),
     };
     let service = match (&*app.state::<hosts::Hosts>(), &snippets, trust) {
-        (hosts::Hosts::Ready(hosts), Some(snippets), Ok(trust)) => {
-            Ok(Arc::new(tauminus_app::SyncService::new(
+        (hosts::Hosts::Ready(hosts), Some(snippets), Ok(trust)) => Ok(Arc::new(
+            tauminus_app::SyncService::new(
                 Arc::clone(vault),
                 Arc::clone(hosts),
                 Arc::clone(snippets),
@@ -1259,8 +1266,12 @@ fn manage_sync<R: tauri::Runtime>(
                     config_dir.join("sync"),
                 )),
                 Arc::new(sync::SshKeys),
-            )))
-        }
+            )
+            .with_settings(match &*app.state::<settings::Settings>() {
+                settings::Settings::Ready(book) => Ok(Arc::clone(book)),
+                settings::Settings::Unavailable(why) => Err(why.clone()),
+            }),
+        )),
         (hosts::Hosts::Unavailable(reason), _, _) => Err(reason.clone()),
         (_, None, _) => Err("the saved snippets could not be read".to_owned()),
         (_, _, Err(reason)) => Err(reason.clone()),
