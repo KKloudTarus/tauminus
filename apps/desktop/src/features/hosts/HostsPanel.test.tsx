@@ -7,6 +7,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
+import { InspectorStore } from "@/features/inspector/inspector-store.ts";
+import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
+import { FakeGitClient } from "@/ipc/fake-git.ts";
+import type { InspectorClient } from "@/ipc/inspector.ts";
 import { AppShell } from "@/app/shell.ts";
 import { PhoneScreen } from "@/features/mobile/PhoneScreen.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
@@ -259,6 +263,175 @@ const scanning = () => page.getByRole("treeitem", { name: "Scanning sessions" })
 const deleteItem = () => page.getByRole("menuitem", { name: "Delete host…" });
 
 describe("HostsPanel", () => {
+  it("uses the same host commands for a phone menu button and long press, while allowing accessible reordering", async () => {
+    const { app } = await setup({ alpha: true });
+    const view = await show(app);
+    const desktop = item("web");
+    await desktop.getByRole("button", { name: "More actions for web" }).click();
+    const rows = page
+      .getByRole("menuitem")
+      .elements()
+      .map((el) => ({
+        label:
+          el.querySelector("[id$='-l0']")?.textContent ?? el.querySelector("span[id]")?.textContent,
+        reason: el.getAttribute("data-reason"),
+      }));
+    expect(rows.length).toBeGreaterThan(8);
+    await userEvent.keyboard("{Escape}");
+    await view.rerender(<HostsPanel shell={app} phone onConnect={() => {}} />);
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    const sheet = page.getByRole("dialog", { name: "Actions for web" });
+    for (const { label, reason } of rows) {
+      const button = sheet.getByRole("button", {
+        name: label + (reason ? " " + reason : ""),
+        exact: true,
+      });
+      expect(button.elements()).toHaveLength(1);
+      expect(button.element().getAttribute("aria-disabled")).toBe(reason ? "true" : null);
+    }
+    const labels = sheet
+      .getByRole("button")
+      .elements()
+      .map((el) => el.textContent);
+    await sheet.getByRole("button", { name: "Close" }).click();
+    const toggle = page.getByRole("button", { name: "Hide projects on web" });
+    toggle.element().dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        button: 0,
+        pointerType: "touch",
+        isPrimary: true,
+      }),
+    );
+    await expect.element(sheet).toBeVisible();
+    expect(
+      sheet
+        .getByRole("button")
+        .elements()
+        .map((el) => el.textContent),
+    ).toEqual(labels);
+    await sheet.getByRole("button", { name: "Move up", exact: true }).click();
+    await expect
+      .poll(() => app.hosts.getSnapshot().view.order[0])
+      .toBe(app.hosts.getSnapshot().view.hosts.find((h) => h.label === "web")?.id);
+  });
+
+  it("shows touch-sized host, project and tab rows, connection actions and the full-screen Add host form", async () => {
+    const links = new DrivenLinks();
+    const { app, web, api } = await setup({ alpha: true, links });
+    const done = vi.fn<() => void>();
+    await render(
+      <PhoneScreen screen="Hosts" shell={app} title="" onSearch={() => {}} onBack={() => {}}>
+        <HostsPanel phone shell={app} onDone={done} onConnect={() => {}} />
+      </PhoneScreen>,
+    );
+    const webToggle = page.getByRole("button", { name: "Hide projects on web" });
+    expect(webToggle.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(60);
+    const pick = page.getByRole("button", { name: "api", exact: true });
+    expect(pick.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(48);
+    await pick.click();
+    expect(app.getState().pickedProject).toBe(api.id);
+    expect(done).toHaveBeenCalledOnce();
+    await page.getByRole("button", { name: "Show tabs in Home" }).click();
+    const tab = document.querySelector<HTMLButtonElement>(".tm-phone-host-tab")!;
+    expect(tab.getBoundingClientRect().height).toBeGreaterThanOrEqual(40);
+    tab.click();
+    expect(app.workspace.activeTab?.id).toBeDefined();
+    expect(done).toHaveBeenCalledTimes(2);
+    const card = page.getByRole("region", { name: "web", exact: true });
+    links.emit(linkStatus({ kind: "connected" }));
+    await expect.element(card.getByText("Connected", { exact: true })).toBeInTheDocument();
+    links.emit(linkStatus({ kind: "disabled" }));
+    await expect.element(card.getByText("Disabled", { exact: true })).toBeVisible();
+    links.emit(
+      linkStatus({ kind: "unreachable", sinceMs: null, reason: "Test link down", class: "networkOrDns" }),
+    );
+    await card.getByRole("button", { name: /Reconnect web/ }).click();
+    expect(links.reconnected).toEqual([web.id]);
+    links.emit(
+      linkStatus({
+        kind: "needsAttention",
+        reason: "changed key",
+        class: "hostKey",
+        retryAtMs: null,
+      }),
+    );
+    await card.getByRole("button", { name: /Needs attention/ }).click();
+    await expect.element(page.getByRole("dialog", { name: "Review host key: web" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByText("No projects on alpha", { exact: false })).toBeVisible();
+    await page
+      .getByRole("region", { name: "alpha", exact: true })
+      .getByRole("button", { name: "Add project" })
+      .click();
+    await expect.element(page.getByRole("dialog", { name: "Add project" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    const addButtons = page.getByRole("button", { name: "Add host", exact: true });
+    expect(addButtons.elements()).toHaveLength(2);
+    for (const add of addButtons.elements()) {
+      if (!(add instanceof HTMLButtonElement)) throw new Error("Expected Add host button");
+      add.click();
+      const form = page.getByRole("dialog", { name: "Add host" });
+      // oxlint-disable-next-line no-await-in-loop -- each entry point opens and dismisses the same modal
+      await expect.element(form).toBeVisible();
+      expect(form.element().getBoundingClientRect().width).toBeCloseTo(innerWidth, 0);
+      expect(form.element().getBoundingClientRect().height).toBeCloseTo(innerHeight, 0);
+      // oxlint-disable-next-line no-await-in-loop -- the next entry point needs the modal closed
+      await form.getByRole("button", { name: "Back to Hosts" }).click();
+    }
+  });
+
+  it("opens the selected project's Files and Changes and gives its ID to each data source", async () => {
+    const { app, api } = await setup();
+    const files = new FakeProjectFilesClient();
+    await files.create(api.id, "phone-only.txt", "file");
+    const client: InspectorClient = {
+      context: vi.fn<InspectorClient["context"]>(async (id) => id),
+      list: vi.fn<InspectorClient["list"]>((id, path) => files.list(id, path)),
+      read: (id, path) => files.read(id, path),
+      readRange: (id, path, offset, length) => files.readRange(id, path, offset, length),
+      mutate: (id, scope, action) => files.mutate(id, scope, action),
+      write: (id, _scope, path, text, options) => files.save(id, path, text, options.expected),
+      status: async () => ({ branch: "main", changes: [], skipped: 0 }),
+      diff: async () => new Uint8Array(),
+      branches: async () => ({
+        paths: [],
+        maxCount: 512,
+        maxPathBytes: 4096,
+        maxPathsBytes: 16000,
+      }),
+      saveBranches: async () => {},
+      linkTarget: async (_id, path) => ({ path, directory: false }),
+      reveal: async () => {},
+    };
+    const git = new FakeGitClient();
+    const status = vi.spyOn(git, "status");
+    await render(
+      <HostsPanel
+        phone
+        shell={app}
+        inspector={new InspectorStore(client, git)}
+        onConnect={() => {}}
+      />,
+    );
+    const open = async (name: "Files" | "Changes") => {
+      await page.getByRole("button", { name: `More actions for ${api.name}` }).click();
+      await page
+        .getByRole("dialog", { name: `Actions for ${api.name}` })
+        .getByRole("button", { name, exact: true })
+        .click();
+      return page.getByRole("dialog", { name, exact: true });
+    };
+    const listing = await open("Files");
+    await expect.element(listing.getByText("phone-only.txt", { exact: true })).toBeVisible();
+    expect(client.list).toHaveBeenCalledWith(api.id, "");
+    await listing.getByRole("button", { name: "Back to Hosts" }).click();
+    status.mockClear();
+    const changes = await open("Changes");
+    await expect.element(changes.getByRole("tabpanel", { name: "Changes" })).toBeVisible();
+    await expect.poll(() => status.mock.calls.some(([id]) => id === api.id)).toBe(true);
+  });
+
   it("updates the phone summary when a saved host's connection changes", async () => {
     const links = new DrivenLinks();
     const { app } = await setup({ links });
@@ -555,7 +728,7 @@ describe("HostsPanel", () => {
     await show(app);
 
     const before = projects.commandsRun();
-    await page.getByRole("button", { name: "More actions for api" }).click();
+    await page.getByRole("button", { name: `More actions for ${api.name}` }).click();
     await page.getByRole("menuitem", { name: "Remove from workspace…" }).click();
     const dialog = page.getByRole("dialog", { name: "Remove api from the workspace?" });
     await expect.element(dialog).toHaveAccessibleDescription("/srv/api on web is not deleted.");
@@ -581,7 +754,7 @@ describe("HostsPanel", () => {
       .toBe("loaded");
     expect(row.element().querySelector("img")?.getAttribute("src")).toBe(PNG);
     expect(projects.avatarRequests()).toEqual(["octo"]);
-    await page.getByRole("button", { name: "More actions for api" }).click();
+    await page.getByRole("button", { name: `More actions for ${api.name}` }).click();
     await expect
       .element(page.getByRole("menuitem", { name: "Remove from workspace…" }))
       .toBeVisible();
@@ -612,7 +785,7 @@ describe("HostsPanel", () => {
     const before = app.workspace.getSnapshot().tabs;
     await show(app);
 
-    await page.getByRole("button", { name: "More actions for api" }).click();
+    await page.getByRole("button", { name: `More actions for ${api.name}` }).click();
     await page.getByRole("menuitem", { name: "Remove from workspace…" }).click();
     const dialog = page.getByRole("dialog", { name: "Remove api from the workspace?" });
     await dialog.getByRole("button", { name: "Remove project" }).click();

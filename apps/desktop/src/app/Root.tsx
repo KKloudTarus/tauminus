@@ -349,7 +349,7 @@ export function Root({
         }
         banner={<>{shell.migration && <MigrationBanner store={shell.migration} />}</>}
         cover={startOpen ? <Start shell={shell} /> : undefined}
-        sidebar={<HostSidebar shell={shell} />}
+        sidebar={<HostSidebar shell={shell} inspector={inspector} editor={editor} />}
         rail={
           <Rail
             shell={shell}
@@ -594,7 +594,15 @@ export function Root({
 const noSubscribe = (): (() => void) => () => {};
 
 /** The saved hosts, in the frame's sidebar slot. */
-function HostSidebar({ shell }: { shell: AppShell }) {
+function HostSidebar({
+  shell,
+  inspector,
+  editor,
+}: {
+  shell: AppShell;
+  inspector: InspectorStore | undefined;
+  editor: EditorStore | undefined;
+}) {
   const { dismiss, phone } = useFrame();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const reason = shell.commands.unavailableReason("app.settings");
@@ -659,6 +667,9 @@ function HostSidebar({ shell }: { shell: AppShell }) {
   const panel = (
     <HostsPanel
       shell={shell}
+      phone={phone === true}
+      {...(inspector && { inspector })}
+      {...(editor && { editor })}
       onConnect={(host: HostView) => {
         shell.connectHost(host);
         // A sheet covers the terminal, so connecting puts it away.

@@ -7,7 +7,7 @@ import { createPortal } from "react-dom";
 import { IconButton, Button } from "./Button.tsx";
 import { cx } from "./cx.ts";
 import { initialFocusTarget, LAYER_ATTR, useModalFocus } from "./focus.ts";
-import { Close } from "./icons.tsx";
+import { ArrowLeft, Close } from "./icons.tsx";
 
 /** Widths in px: sm 440, md 540, lg 900, palette 600. The sizes live in primitives.css. */
 export type DialogSize = "sm" | "md" | "lg" | "palette";
@@ -15,6 +15,8 @@ export type DialogSize = "sm" | "md" | "lg" | "palette";
 export interface DialogProps {
   /** Mount inside the invoking native dialog when it owns the browser top layer. */
   portalRoot?: HTMLElement | undefined;
+  /** A phone sub-screen returns through the same dirty-form guard as Escape. */
+  backLabel?: string;
   title?: ReactNode;
   description?: ReactNode;
   size?: DialogSize;
@@ -55,6 +57,7 @@ export interface DialogProps {
  */
 export function Dialog({
   portalRoot,
+  backLabel,
   title,
   description,
   size = "md",
@@ -200,8 +203,8 @@ export function Dialog({
                 {description ? <p id={descId}>{description}</p> : null}
               </div>
               <IconButton
-                label="Close"
-                icon={<Close />}
+                label={backLabel ?? "Close"}
+                icon={backLabel ? <ArrowLeft /> : <Close />}
                 disabled={!dirty && Boolean(dismissBlocked)}
                 {...(dismissBlocked && { reason: dismissBlocked })}
                 onClick={tryClose}

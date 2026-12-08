@@ -47,6 +47,11 @@ import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 import type { HostView, LinkView, IdentityView, ProjectView } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 
+import { PhoneHostCards } from "@/features/mobile/PhoneHostCards.tsx";
+import { Inspector } from "@/features/inspector/Inspector.tsx";
+import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
+import type { EditorStore } from "@/features/editor/editor-store.ts";
+import { Dialog } from "@/design/Dialog.tsx";
 import { AddHostDialog } from "./AddHostDialog.tsx";
 import type { AddHostMode } from "./add-host.ts";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
@@ -101,6 +106,9 @@ const END_SESSION_LATER = "Ending a discovered session is unavailable";
 export const SPACE_NOT_KEPT = "Keep this Herdr space as a project to open tabs in it";
 
 interface HostsPanelProps {
+  phone?: boolean;
+  inspector?: InspectorStore;
+  editor?: EditorStore;
   shell: AppShell;
   /** Connects to a saved host. */
   onConnect: (host: HostView) => void;
@@ -122,6 +130,9 @@ interface HostsPanelProps {
 }
 
 export function HostsPanel({
+  phone = false,
+  inspector,
+  editor,
   shell,
   onConnect,
   onDone = noop,
@@ -207,7 +218,7 @@ export function HostsPanel({
     projects.status === "failed" ? "Projects are unavailable" : "The projects are loading";
   const deferred = useDeferredValue(query);
   // Clearing the search shows every host at once, so a reveal finds its row.
-  const deferredQuery = query.trim() ? deferred : "";
+  const deferredQuery = phone ? "" : query.trim() ? deferred : "";
   const { hosts: saved, order: hostOrder } = state.view;
   const canReorder = query.trim() === "";
 
@@ -256,6 +267,13 @@ export function HostsPanel({
   // The mode Add host shows, while it is open.
   const [adding, setAdding] = useState<AddHostMode>();
   // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
+  const [phoneView, setPhoneView] = useState<{
+    id: string;
+    host: string | null;
+    screen: "Files" | "Changes";
+  }>();
+  const phoneProject =
+    phoneView && projects.projects.find((p) => p.id === phoneView.id && p.host === phoneView.host);
   const [checking, setChecking] = useState<HostView>();
   // A host whose changed key is verified: its Check dialog connects at once.
   const [verifying, setVerifying] = useState<HostView>();
@@ -417,8 +435,8 @@ export function HostsPanel({
     const reason = sessionAttachReason(session);
     return [
       reason === undefined
-        ? { label: "Attach…", icon: <TerminalMark />, run: () => attachSession(session, project) }
-        : { label: "Attach…", icon: <TerminalMark />, reason },
+        ? { label: "Attachâ€¦", icon: <TerminalMark />, run: () => attachSession(session, project) }
+        : { label: "Attachâ€¦", icon: <TerminalMark />, reason },
       // Which name the host has is not known here: both are offered.
       ...HERDR_CLIENTS.map((client): MenuEntry => ({
         label: `Copy ${client} attach command`,
@@ -502,7 +520,7 @@ export function HostsPanel({
     };
     const entries: MenuEntry[] = [
       {
-        label: "Add project…",
+        label: "Add projectâ€¦",
         icon: <FolderPlus />,
         ...(projectsReady
           ? { run: () => setProjectDialog({ kind: "add", host: host.id }) }
@@ -526,7 +544,7 @@ export function HostsPanel({
     entries.push(
       { label: "Reconnect", icon: <RemoteMark />, reason: NEEDS_HOST_LINK },
       {
-        label: "Connection details…",
+        label: "Connection detailsâ€¦",
         ...(link?.kind === "status"
           ? { run: () => setFixing({ host: view, status: link }) }
           : { reason: "The connection status is not known yet" }),
@@ -562,7 +580,7 @@ export function HostsPanel({
           : { reason: "Available for saved SSH hosts" }),
       },
       {
-        label: "Delete host…",
+        label: "Delete hostâ€¦",
         icon: <Trash />,
         danger: true,
         ...(state.pendingDeletes.has(view.id)
@@ -582,7 +600,7 @@ export function HostsPanel({
     }
     if (view.protocol !== "telnet") {
       entries.push({
-        label: "Check environment…",
+        label: "Check environmentâ€¦",
         ...(disabled ? { reason: "This host is disabled" } : { run: () => setChecking(view) }),
       });
     }
@@ -634,12 +652,8 @@ export function HostsPanel({
   // O(H log H), once per Enter.
   const bestMatch = (text: string) => searchHosts(saved, text, store.groupName)[0]?.host;
 
-  return (
-    <aside
-      ref={aside}
-      aria-label="Hosts"
-      className="flex min-h-0 w-full flex-1 shrink-0 flex-col border-r border-line bg-surface-1 text-[13px]"
-    >
+  const renderDesktop = () => (
+    <>
       <div ref={containerRef} className="flex min-h-0 flex-1 flex-col">
         <div
           {...(hostsFlex ? { style: { flex: hostsFlex } } : {})}
@@ -711,7 +725,7 @@ export function HostsPanel({
               />
             </output>
           )}
-          {state.status === "loading" && <p className="px-4 text-faint">Loading…</p>}
+          {state.status === "loading" && <p className="px-4 text-faint">Loadingâ€¦</p>}
           {state.status === "failed" && (
             <p role="alert" className="px-4 text-error">
               Saved hosts are unavailable: {state.error}. The file is left as it is.
@@ -877,7 +891,7 @@ export function HostsPanel({
       </div>
       <div className="flex shrink-0 items-center gap-0.5 border-t border-line p-1.5">
         {/* The footer takes the room left and gives way first, so the sidebar's own
-            actions stay inside it. Its content can size itself by that room. */}
+        actions stay inside it. Its content can size itself by that room. */}
         <div className="@container flex min-w-0 flex-1 items-center gap-0.5">{footer}</div>
         <div className="flex shrink-0 items-center gap-0.5">
           <IconButton
@@ -904,6 +918,76 @@ export function HostsPanel({
           )}
         </div>
       </div>
+    </>
+  );
+
+  return (
+    <aside
+      ref={aside}
+      aria-label="Hosts"
+      className="flex min-h-0 w-full flex-1 shrink-0 flex-col border-r border-line bg-surface-1 text-[13px]"
+    >
+      {phone ? (
+        <>
+          {state.status === "failed" && (
+            <p role="alert">Saved hosts are unavailable: {state.error}</p>
+          )}
+          {state.status === "loading" && <p>Loading hosts...</p>}
+          {projects.status === "failed" && (
+            <p role="alert">
+              Projects are unavailable: {projects.error}{" "}
+              <Button onClick={() => void shell.projects.load()}>Retry</Button>
+            </p>
+          )}
+          {state.notice && <output>{state.notice}</output>}
+          <PhoneHostCards
+            shell={shell}
+            hosts={hosts}
+            projects={treeProjects}
+            tabs={tabRefs}
+            sessionTabs={sessionTabs}
+            projectsReady={projectsReady}
+            inspectorAvailable={inspector !== undefined}
+            onDone={onDone}
+            onHostMenu={hostMenuEntries}
+            onAddProject={(host) => setProjectDialog({ kind: "add", host: host.id })}
+            onAttention={(host, status) => setFixing({ host, status })}
+            onReconnect={(host) => void reconnectHost(host)}
+            openProjectScreen={(project, screen) => {
+              shell.selectProject(project);
+              setPhoneView({ id: project.id, host: project.host, screen });
+            }}
+          />
+        </>
+      ) : (
+        renderDesktop()
+      )}
+      {phone && phoneView && inspector && (
+        <Dialog
+          title={phoneView.screen}
+          className="tm-phone-host-page"
+          backLabel="Back to Hosts"
+          onClose={() => setPhoneView(undefined)}
+        >
+          {phoneProject ? (
+            <Inspector
+              key={phoneProject.id}
+              store={inspector}
+              project={phoneProject}
+              shell={shell}
+              visible
+              {...(editor && { editor })}
+              screenTab={phoneView.screen === "Files" ? "files" : "changes"}
+              onOpenFile={() => {
+                setPhoneView(undefined);
+                onDone();
+              }}
+            />
+          ) : (
+            <p>This project is no longer available.</p>
+          )}
+        </Dialog>
+      )}
       {fixing && fixingStatus && (
         <HostFixDialog
           name={fixing.host.label}
@@ -981,7 +1065,13 @@ export function HostsPanel({
         />
       )}
       {adding && (
-        <AddHostDialog shell={shell} identities={identities} mode={adding} onClose={closeAdd} />
+        <AddHostDialog
+          phone={phone}
+          shell={shell}
+          identities={identities}
+          mode={adding}
+          onClose={closeAdd}
+        />
       )}
       {checking && (
         <AddHostDialog

@@ -46,7 +46,9 @@ export function Inspector({
   visible,
   editor,
   onOpenFile,
+  screenTab,
 }: {
+  screenTab?: "files" | "changes";
   onOpenFile?: () => void;
   store: InspectorStore;
   project: ProjectView | undefined;
@@ -56,7 +58,7 @@ export function Inspector({
   editor?: EditorStore;
 }) {
   const frame = useFrame();
-  const active = visible && (frame.inspectorVisible ?? true);
+  const active = visible && (screenTab !== undefined || (frame.inspectorVisible ?? true));
   const [adding, setAdding] = useState(false);
   const hostSnapshot = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const vaultSnapshot = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
@@ -122,6 +124,7 @@ export function Inspector({
       ) : (
         <TreePane
           key={JSON.stringify([project.id, project.host, project.path, context])}
+          {...(screenTab && { screenTab })}
           gitClient={store.git}
           tree={tree}
           portsSelected={portsProject === project.id}
@@ -147,6 +150,7 @@ export function Inspector({
 
 function TreePane({
   portScan,
+  screenTab,
   portsSelected,
   selectPorts,
   gitClient,
@@ -159,6 +163,7 @@ function TreePane({
 }: {
   onOpenFile?: () => void;
   gitClient: GitClient | undefined;
+  screenTab?: "files" | "changes";
   portsSelected: boolean;
   portScan: ReturnType<typeof usePortScan>;
   selectPorts: (selected: boolean) => void;
@@ -170,7 +175,7 @@ function TreePane({
 }) {
   const frame = useFrame();
   const [fileTab, setFileTab] = useState<"files" | "changes">("files");
-  const tab = portsSelected ? "ports" : fileTab;
+  const tab = screenTab ?? (portsSelected ? "ports" : fileTab);
   const setTab = (next: "files" | "changes" | "ports") => {
     selectPorts(next === "ports");
     if (next !== "ports") setFileTab(next);
@@ -588,6 +593,7 @@ function TreePane({
   return (
     <>
       <div
+        hidden={screenTab !== undefined}
         className="inspector-tabs"
         role="tablist"
         tabIndex={-1}
