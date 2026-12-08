@@ -816,7 +816,17 @@ impl SftpPort for Sftp {
         mode: u32,
         modified: Option<u64>,
     ) -> BoxFuture<'a, Result<RemoteCopyDirectory, SftpError>> {
-        Box::pin(self.prepare_directory(path, mode, modified))
+        self.copy_directory_for_choice(path, mode, modified, false)
+    }
+
+    fn copy_directory_for_choice<'a>(
+        &'a self,
+        path: &'a str,
+        mode: u32,
+        modified: Option<u64>,
+        interactive: bool,
+    ) -> BoxFuture<'a, Result<RemoteCopyDirectory, SftpError>> {
+        Box::pin(self.prepare_directory(path, mode, modified, interactive))
     }
 
     fn publish_directory_until<'a>(

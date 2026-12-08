@@ -1472,6 +1472,67 @@ async fn a_new_file_keeps_the_local_files_permissions() {
 }
 
 #[tokio::test]
+async fn sftp_only_folder_copies_publish_nested_bytes_and_refuse_exclusive_staging_early() {
+    let Some(setup) = setup_with_config(vec![
+        "Subsystem sftp internal-sftp".into(),
+        "ForceCommand internal-sftp".into(),
+    ])
+    .await
+    else {
+        return;
+    };
+    let root = setup.remote("free");
+    let stage = setup
+        .sftp
+        .copy_directory_for_choice(&root, 0o755, None, false)
+        .await
+        .unwrap();
+    let nested_path = format!("{}/nested", stage.work_path);
+    let nested = setup
+        .sftp
+        .copy_directory_for_choice(&nested_path, 0o755, None, false)
+        .await
+        .unwrap();
+    let mut job = upload(&setup, "source", "unused");
+    std::fs::write(&job.local, b"folder payload").unwrap();
+    job.remote = format!("{}/file", nested.work_path);
+    job.overwrite = false;
+    job.destination_login = Some("fixture".into());
+    setup
+        .sftp
+        .upload_interactive(&job, progress().0, never(), None)
+        .await
+        .unwrap();
+    setup.sftp.publish_directory(&nested).await.unwrap();
+    setup.sftp.publish_directory(&stage).await.unwrap();
+    assert_eq!(
+        std::fs::read(setup.scratch.path("free/nested/file")).unwrap(),
+        b"folder payload"
+    );
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(&setup.scratch.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let refused = setup
+        .sftp
+        .copy_directory_for_choice(&setup.remote("free (1)"), 0o755, None, true)
+        .await;
+    assert!(
+        matches!(refused, Err(SftpError::Server(ref message)) if message.contains("cannot publish a folder"))
+    );
+    assert_eq!(names(), before);
+    assert_eq!(
+        std::fs::read(setup.scratch.path("free/nested/file")).unwrap(),
+        b"folder payload"
+    );
+}
+
+#[tokio::test]
 async fn fresh_folder_children_preserve_safe_modes_and_times_in_both_directions() {
     use std::os::unix::fs::PermissionsExt as _;
     let Some(setup) = setup().await else { return };

@@ -2318,6 +2318,20 @@ pub trait SftpPort: Send + Sync + 'static {
             ))
         })
     }
+    /// Stages a folder and checks the publication rule before its children start.
+    fn copy_directory_for_choice<'a>(
+        &'a self,
+        path: &'a str,
+        mode: u32,
+        modified: Option<u64>,
+        interactive: bool,
+    ) -> BoxFuture<'a, Result<RemoteCopyDirectory, SftpError>> {
+        Box::pin(async move {
+            let mut dir = self.copy_directory(path, mode, modified).await?;
+            dir.interactive = interactive;
+            Ok(dir)
+        })
+    }
     /// Applies the metadata to the staged directory and publishes without replacing a name.
     fn publish_directory<'a>(
         &'a self,

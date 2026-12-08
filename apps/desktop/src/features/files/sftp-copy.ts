@@ -359,7 +359,7 @@ async function queuePlan(
       }
       const mkdir = {
         kind: "transferMkdir" as const,
-        ...(choices && { interactive: true }),
+        ...(depth === 0 && choice && { interactive: true }),
         parent: into,
         name,
         local_source: !source.host,

@@ -205,6 +205,75 @@ describe("case-only destination names", () => {
   });
 });
 
+async function sftpOnlyFolderCopy() {
+  const client = fakeFiles({ tickMs: 1, steps: 1 });
+  const session = (await client.open("db", cancelPrompt)).id;
+  await client.localChange({ kind: "mkdir", path: "/home/me/photos/nested" });
+  await client.localChange({
+    kind: "rename",
+    from: "/home/me/photos/cat.jpg",
+    to: "/home/me/photos/nested/cat.jpg",
+  });
+  const original = client.change.bind(client);
+  const mkdir = vi.spyOn(client, "change").mockImplementation((id, change) => {
+    if (change.kind === "transferMkdir" && change.interactive) {
+      return Promise.reject(new Error("Exclusive folder publication unavailable"));
+    }
+    return original(id, change);
+  });
+  const roots = [
+    { source: { host: "", path: "/home/me" }, entry: { name: "photos", kind: "dir" as const } },
+  ];
+  const to = { host: "db", session, path: "/home/ops" };
+  return { client, session, mkdir, roots, to };
+}
+
+describe("folder publication on an SFTP-only destination", () => {
+  it("publishes free root and nested folders with their file through copyWithConflicts", async () => {
+    const { client, session, mkdir, roots, to } = await sftpOnlyFolderCopy();
+    const choose = vi.fn<ChooseConflicts>();
+    const ids: number[] = [];
+    await copyWithConflicts(client, roots, to, choose, ids, vi.fn(), () => true, vi.fn());
+    expect(choose).not.toHaveBeenCalled();
+    expect(
+      mkdir.mock.calls.map(
+        ([, change]) => change.kind === "transferMkdir" && [change.name, !!change.interactive],
+      ),
+    ).toEqual([
+      ["photos", false],
+      ["nested", false],
+    ]);
+    await expect
+      .poll(
+        async () =>
+          (await client.transfers()).filter(
+            (row) => ids.includes(row.id) && row.status.kind === "completed",
+          ).length,
+      )
+      .toBe(ids.length);
+    expect((await client.list(session, "/home/ops/photos/nested")).entries).toEqual([
+      expect.objectContaining({ name: "cat.jpg", size: 48000 }),
+    ]);
+  });
+
+  it("rejects a conflicting root before queueing its children", async () => {
+    const { client, session, mkdir, roots, to } = await sftpOnlyFolderCopy();
+    await client.change(session, { kind: "mkdir", path: "/home/ops/photos" });
+    mkdir.mockClear();
+    const copy = vi.spyOn(client, "copyFile");
+    const ids: number[] = [];
+    await expect(
+      copyWithConflicts(client, roots, to, keepBoth, ids, vi.fn(), () => true, vi.fn()),
+    ).rejects.toThrow("Exclusive folder publication unavailable");
+    expect(mkdir).toHaveBeenCalledExactlyOnceWith(
+      session,
+      expect.objectContaining({ kind: "transferMkdir", name: "photos (1)", interactive: true }),
+    );
+    expect(copy).not.toHaveBeenCalled();
+    expect(ids).toEqual([]);
+  });
+});
+
 describe("copySelection", () => {
   it("enqueues two files and all the files in a folder in a single group", async () => {
     const client = fakeFiles();

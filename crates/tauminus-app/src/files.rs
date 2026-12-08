@@ -814,9 +814,12 @@ impl Files {
                 DirectoryAdmission(gates),
             )
         };
-        let mut directory = admission
+        let directory = admission
             .while_current(&self.inner, async {
-                match sftp.copy_directory(path, mode, modified).await {
+                match sftp
+                    .copy_directory_for_choice(path, mode, modified, interactive)
+                    .await
+                {
                     Err(SftpError::Exists(_)) if interactive => {
                         // Stage privately under an unused sibling. A guarded
                         // publication still targets the originally chosen name.
@@ -825,7 +828,9 @@ impl Files {
                             parent,
                             &format!(".tauminus-copy-{:016x}", rand::random::<u64>()),
                         );
-                        let mut directory = sftp.copy_directory(&spare, mode, modified).await?;
+                        let mut directory = sftp
+                            .copy_directory_for_choice(&spare, mode, modified, true)
+                            .await?;
                         directory.destination = path.to_owned();
                         Ok(directory)
                     }
@@ -833,7 +838,6 @@ impl Files {
                 }
             })
             .await?;
-        directory.interactive = interactive;
         let work_path = directory.work_path.clone();
         let job = DirectoryPublication {
             queue: Arc::downgrade(&self.inner),

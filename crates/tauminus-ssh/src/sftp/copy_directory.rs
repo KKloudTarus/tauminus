@@ -300,8 +300,15 @@ impl Sftp {
         destination: &str,
         mode: u32,
         modified: Option<u64>,
+        interactive: bool,
     ) -> Result<RemoteCopyDirectory, SftpError> {
         if !self.has_directory_helper().await {
+            if interactive {
+                if self.transfer_transport_closed() {
+                    return Err(SftpError::Closed);
+                }
+                return Err(SftpError::Server("This server cannot publish a folder without replacing an existing name. Choose another destination or skip this folder.".into()));
+            }
             return self
                 .prepare_sftp_directory(destination, mode, modified)
                 .await;
@@ -330,7 +337,7 @@ impl Sftp {
         }
         // Refuse incompatible shell and SFTP namespaces before returning a path for child uploads.
         let receipt = RemoteCopyDirectory {
-            interactive: false,
+            interactive,
             destination: destination.into(),
             work_path,
             identity: tauminus_app::ports::DirectoryIdentity::Native(identity.into()),
