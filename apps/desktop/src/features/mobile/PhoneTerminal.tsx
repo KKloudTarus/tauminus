@@ -77,6 +77,10 @@ function usePhoneTerminalPlace(shell: Workbench) {
     terminal?.subscribe ?? noSubscribe,
     () => terminal?.hostLink,
   );
+  const inputLocked = useSyncExternalStore(
+    terminal?.subscribe ?? noSubscribe,
+    () => terminal?.inputLocked ?? false,
+  );
   // A tab retains its placement while its focused pane can belong to a different host.
   const inputLink = target && connectionOf(hostLinks.get(target.id) ?? paneLink);
   const tabLink =
@@ -88,9 +92,14 @@ function usePhoneTerminalPlace(shell: Workbench) {
     : tabHost === null || (target?.id === tabHost && status?.kind === "running")
       ? "Connected"
       : "Connection unknown";
-  const locked =
-    !!target && (inputLink ? inputLink.kind !== "connected" : status?.kind !== "running");
-  return { active, tabs, project, host, tabHost, state, locked, inputHost };
+  let lockReason: string | undefined;
+  if (target && (inputLocked || status?.kind !== "running")) {
+    if (inputLink?.kind !== "connected") lockReason = `Input locked: ${inputHost} is not connected`;
+    else if (terminal?.awaitingFreshScreen)
+      lockReason = `Input locked: waiting for a fresh screen from ${inputHost}`;
+    else lockReason = `Input locked: the session on ${inputHost} is not ready`;
+  }
+  return { active, tabs, project, host, tabHost, state, lockReason };
 }
 
 export function PhoneTerminalHeader({
@@ -225,6 +234,7 @@ export function PhoneTerminalHeader({
           type="button"
           aria-label={`Show ${visibleTabs.length} ${visibleTabs.length === 1 ? "tab" : "tabs"}`}
           aria-haspopup="dialog"
+          aria-expanded={sheet}
           disabled={!active}
           onClick={() => setSheet(true)}
         >
@@ -292,16 +302,16 @@ export function PhoneTerminalHeader({
 }
 
 export function PhoneTerminalBody({ shell, children }: { shell: Workbench; children: ReactNode }) {
-  const { locked, inputHost } = usePhoneTerminalPlace(shell);
+  const { lockReason } = usePhoneTerminalPlace(shell);
   return (
     <>
       <div className="tm-phone-pane-slot">{children}</div>
-      {locked && (
+      {lockReason && (
         <input
-          aria-label="Terminal input locked"
+          aria-label={lockReason}
           className="tm-phone-input-locked"
           disabled
-          placeholder={`Input locked: ${inputHost} is not connected`}
+          placeholder={lockReason}
         />
       )}
     </>

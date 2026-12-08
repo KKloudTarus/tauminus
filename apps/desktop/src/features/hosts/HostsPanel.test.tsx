@@ -35,6 +35,7 @@ import type {
   ProjectView,
   ProjectsClient,
   SessionClient,
+  SessionEvents,
   SessionInventoryClient,
   SessionInventoryView,
   SyncClient,
@@ -393,10 +394,86 @@ describe("phone terminal with a saved host", () => {
           .map((event) => event.text)
           .join(""),
       ).not.toContain("mixed-receiver");
-      const lock = view.getByPlaceholder("Input locked: web is not connected");
+      const lock = view.getByRole("textbox", { name: "Input locked: web is not connected" });
       await expect.element(lock).not.toBeInTheDocument();
       app.workspace.focusPane(remotePane);
+      const remote = app.workspace.terminal(remotePane)!;
+      await expect.poll(() => remote.getStatus().kind).toBe("running");
+      await expect.element(lock).not.toBeInTheDocument();
+      remote.terminal.input("drop\r", true);
+      await expect.poll(() => remote.getStatus().kind).toBe("failed");
       await expect.element(lock).toBeDisabled();
+    } finally {
+      await page.viewport(1200, 760);
+    }
+  });
+
+  it("keeps phone input locked after reconnect until the focused pane receives its fresh screen", async () => {
+    const links = new DrivenLinks();
+    const streams: SessionEvents[] = [];
+    const writes: string[][] = [];
+    const { app, api, web } = await setup({
+      tabs: false,
+      links,
+      sessions: (client) => ({
+        ...client,
+        async open(spec, size, events) {
+          if (spec.kind !== "runtime") return client.open(spec, size, events);
+          streams.push(events);
+          const received: string[] = [];
+          writes.push(received);
+          return {
+            id: streams.length,
+            async write(data) {
+              received.push(data);
+            },
+            async writeBytes() {},
+            async resize() {},
+            async acknowledge() {},
+            async close() {},
+          };
+        },
+      }),
+    });
+    app.workspace.newTab(
+      { host: web.id, project: api.id, kind: "terminal" },
+      {
+        kind: "runtime",
+        hostId: web.id,
+        label: web.label,
+        key: { instance: "tmux:1:2", runtimeId: "$0" },
+        witness: 3,
+      },
+    );
+    const pane = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    try {
+      await page.viewport(390, 844);
+      const view = await render(<Root shell={app} />);
+      await expect.poll(() => pane.getStatus().kind).toBe("running");
+      links.emit(linkStatus({ kind: "connected" }));
+      pane.terminal.input("before", true);
+      await expect.poll(() => writes[0]?.join("")).toBe("before");
+      links.emit(linkStatus({ kind: "disabled" }));
+      streams[0]!.onExit(null, true);
+      await expect
+        .element(view.getByRole("textbox", { name: "Input locked: web is not connected" }))
+        .toBeDisabled();
+
+      links.emit(linkStatus({ kind: "connected" }));
+      await expect.poll(() => pane.sessionId).toBe(2);
+      const waiting = view.getByRole("textbox", {
+        name: "Input locked: waiting for a fresh screen from web",
+      });
+      await expect.element(waiting).toBeDisabled();
+      streams[1]!.onOutput(new TextEncoder().encode("Restored session"));
+      pane.terminal.input("before redraw", true);
+      expect(writes).toEqual([["before"], []]);
+      await expect.element(waiting).toBeDisabled();
+      streams[1]!.onOutput(new Uint8Array(0));
+      await expect.element(waiting).not.toBeInTheDocument();
+      pane.terminal.input("after redraw", true);
+      await expect.poll(() => writes[1]?.join("")).toBe("after redraw");
+      expect(writes[0]).toEqual(["before"]);
     } finally {
       await page.viewport(1200, 760);
     }
