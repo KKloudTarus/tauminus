@@ -15,6 +15,10 @@ import {
   TerminalMark,
 } from "@/design/icons.tsx";
 import type { MenuEntry } from "@/design/Menu.tsx";
+import { Dialog } from "@/design/Dialog.tsx";
+import { Inspector } from "@/features/inspector/Inspector.tsx";
+import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
+import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { Sheet } from "@/design/Sheet.tsx";
 import { OsMark, PLACE_LABEL } from "@/features/hosts/HostTree.tsx";
 import { HostLinkStatus, useHostLink } from "@/features/hosts/HostLinkStatus.tsx";
@@ -362,13 +366,31 @@ export function PhoneHostCards({
   projects,
   tabs,
   sessionTabs,
+  inspector,
+  editor,
   ...actions
-}: Actions & {
+}: Omit<Actions, "openProjectScreen" | "inspectorAvailable"> & {
+  inspector: InspectorStore | undefined;
+  editor: EditorStore | undefined;
   hosts: readonly HostNode[];
   projects: readonly ProjectView[];
   tabs: readonly TabRef[];
   sessionTabs: ReadonlySet<string>;
 }) {
+  const [phoneView, setPhoneView] = useState<{
+    id: string;
+    host: string | null;
+    screen: ProjectScreen;
+  }>();
+  const phoneProject =
+    phoneView &&
+    projects.find((project) => project.id === phoneView.id && project.host === phoneView.host);
+  const cardActions: Actions = {
+    ...actions,
+    inspectorAvailable: inspector !== undefined,
+    openProjectScreen: (project, screen) =>
+      setPhoneView({ id: project.id, host: project.host, screen }),
+  };
   const index = useMemo(() => indexTree(projects, tabs), [projects, tabs]);
   const saved = hosts.filter((host) => host.saved);
   return (
@@ -379,7 +401,7 @@ export function PhoneHostCards({
           host={host}
           index={index}
           sessionTabs={sessionTabs}
-          actions={actions}
+          actions={cardActions}
           moveUp={host !== saved[0]}
           moveDown={host !== saved.at(-1)}
         />
@@ -392,6 +414,33 @@ export function PhoneHostCards({
         <Plus />
         Add host
       </button>
+      {phoneView && inspector && (
+        <Dialog
+          title={phoneView.screen}
+          className="tm-phone-host-page"
+          backLabel="Back to Hosts"
+          onClose={() => setPhoneView(undefined)}
+        >
+          {phoneProject ? (
+            <Inspector
+              key={phoneProject.id}
+              store={inspector}
+              project={phoneProject}
+              shell={actions.shell}
+              visible
+              {...(editor && { editor })}
+              screenTab={phoneView.screen === "Files" ? "files" : "changes"}
+              onOpenFile={() => {
+                actions.shell.tabs.selectProject(phoneProject);
+                setPhoneView(undefined);
+                actions.onDone();
+              }}
+            />
+          ) : (
+            <p>This project is no longer available.</p>
+          )}
+        </Dialog>
+      )}
     </div>
   );
 }

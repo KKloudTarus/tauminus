@@ -56,6 +56,27 @@ test("opens project screens and both Add host entry points from the phone frame"
   );
 });
 
+test("leaving the phone frame closes the project Files page", async ({ page }) => {
+  await page.goto("/");
+  const views = page.getByRole("navigation", { name: "Workspace views" });
+  const hosts = views.getByRole("button", { name: "Hosts", exact: true });
+  await hosts.click();
+  await page.getByRole("button", { name: "More actions for Home" }).click();
+  await page
+    .getByRole("dialog", { name: "Actions for Home" })
+    .getByRole("button", { name: "Files", exact: true })
+    .click();
+  const files = page.getByRole("dialog", { name: "Files", exact: true });
+  await expect(files).toBeVisible();
+  await page.setViewportSize({ width: 1200, height: 844 });
+  await expect(views).toHaveCount(0);
+  await expect(files).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await hosts.click();
+  await expect(page.getByRole("main", { name: "Hosts" })).toBeVisible();
+  await expect(files).toHaveCount(0);
+});
+
 test("keeps the Add host draft when Back is followed by Keep editing", async ({ page }) => {
   await page.goto("/");
   await page

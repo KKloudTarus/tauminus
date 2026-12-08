@@ -48,10 +48,8 @@ import type { HostView, LinkView, IdentityView, ProjectView } from "@/ipc/index.
 import type { Workbench } from "@/app/workbench.ts";
 
 import { PhoneHostCards } from "@/features/mobile/PhoneHostCards.tsx";
-import { Inspector } from "@/features/inspector/Inspector.tsx";
 import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
-import { Dialog } from "@/design/Dialog.tsx";
 import { AddHostDialog } from "./AddHostDialog.tsx";
 import type { AddHostMode } from "./add-host.ts";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
@@ -267,13 +265,6 @@ export function HostsPanel({
   // The mode Add host shows, while it is open.
   const [adding, setAdding] = useState<AddHostMode>();
   // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
-  const [phoneView, setPhoneView] = useState<{
-    id: string;
-    host: string | null;
-    screen: "Files" | "Changes";
-  }>();
-  const phoneProject =
-    phoneView && projects.projects.find((p) => p.id === phoneView.id && p.host === phoneView.host);
   const [checking, setChecking] = useState<HostView>();
   // A host whose changed key is verified: its Check dialog connects at once.
   const [verifying, setVerifying] = useState<HostView>();
@@ -966,7 +957,8 @@ export function HostsPanel({
             tabs={tabRefs}
             sessionTabs={sessionTabs}
             projectsReady={projectsReady}
-            inspectorAvailable={inspector !== undefined}
+            inspector={inspector}
+            editor={editor}
             reorderAvailable={canReorder}
             onStepHost={stepHost}
             onDone={onDone}
@@ -974,40 +966,10 @@ export function HostsPanel({
             onAddProject={(host) => setProjectDialog({ kind: "add", host: host.id })}
             onAttention={(host, status) => setFixing({ host, status })}
             onReconnect={(host) => void reconnectHost(host)}
-            openProjectScreen={(project, screen) => {
-              setPhoneView({ id: project.id, host: project.host, screen });
-            }}
           />
         </>
       ) : (
         renderDesktop()
-      )}
-      {phone && phoneView && inspector && (
-        <Dialog
-          title={phoneView.screen}
-          className="tm-phone-host-page"
-          backLabel="Back to Hosts"
-          onClose={() => setPhoneView(undefined)}
-        >
-          {phoneProject ? (
-            <Inspector
-              key={phoneProject.id}
-              store={inspector}
-              project={phoneProject}
-              shell={shell}
-              visible
-              {...(editor && { editor })}
-              screenTab={phoneView.screen === "Files" ? "files" : "changes"}
-              onOpenFile={() => {
-                shell.tabs.selectProject(phoneProject);
-                setPhoneView(undefined);
-                onDone();
-              }}
-            />
-          ) : (
-            <p>This project is no longer available.</p>
-          )}
-        </Dialog>
       )}
       {fixing && fixingStatus && (
         <HostFixDialog
