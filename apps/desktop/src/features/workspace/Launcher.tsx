@@ -8,7 +8,7 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
-import type { AgentKeyView, SupportView } from "@/ipc/agents.ts";
+import type { AgentCapabilitiesView, AgentKeyView } from "@/ipc/agents.ts";
 import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
 import { HOME_PROJECT } from "./workspace.ts";
 import { tauriLinks } from "@/ipc/links.ts";
@@ -112,6 +112,10 @@ const agentTools = [
   ["opencode", "OpenCode", "https://opencode.ai/docs/"],
   ["gemini", "Gemini CLI", "https://geminicli.com/docs/get-started/installation/"],
 ] as const;
+
+function cliId(group: string): string {
+  return group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group;
+}
 
 export function agentRows(
   inventory: InventoryView,
@@ -221,7 +225,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
   const [helper, setHelper] = useState<{
     host: string;
     helper: HelperState;
-    claudeGuard?: SupportView;
+    capabilities?: AgentCapabilitiesView[];
   }>();
   useEffect(() => {
     if (!guarded || hostId === null) return undefined;
@@ -233,11 +237,8 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
         if (!active) return;
         setHelper({ host: hostId, helper: status });
         if (status.state !== "installed") return;
-        // The helper is built for POSIX hosts. Its installation alone cannot
-        // establish that the installed CLI can enforce its hook.
-        const rows = await (await shell.agents()).capabilities("posix");
-        const hook = rows.find((row) => row.id === "claude-code")?.preToolHook;
-        if (active && hook) setHelper({ host: hostId, helper: status, claudeGuard: hook });
+        const capabilities = await (await shell.agents()).capabilities("posix");
+        if (active) setHelper({ host: hostId, helper: status, capabilities });
       })
       .catch(() => {});
     return () => {
@@ -283,7 +284,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
         hostId,
         projectId: project,
         folder: current.path ?? null,
-        cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
+        cli: cliId(group),
         executable: executable ?? null,
         args,
       };
@@ -381,12 +382,16 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     settings: shell.settings.available,
   };
   // Why no agent row runs: the place, or the host's guard helper.
-  const blocked = place.unavailable ?? guard.reason;
-  const claudeGuard = helper?.host === hostId ? helper.claudeGuard : undefined;
-  const claudeReason =
-    guarded && claudeGuard?.state !== "available"
-      ? (claudeGuard?.reason ?? "Claude Code’s guard support has not been verified for this host.")
-      : undefined;
+  const reasonForAgent = (group: string) => {
+    if (place.unavailable || !guarded) return place.unavailable;
+    if (guard.reason) return guard.reason;
+    const row =
+      helper?.host === hostId
+        ? helper.capabilities?.find((entry) => entry.id === cliId(group))
+        : undefined;
+    if (!row) return "Guarded launch support has not been verified for this host.";
+    return row.guardedLaunch.state === "available" ? undefined : row.guardedLaunch.reason;
+  };
   return (
     <Menu
       {...(menuId === undefined ? {} : { id: menuId })}
@@ -414,18 +419,19 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
                 (url) => {
                   void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
                 },
-                (group) => blocked ?? (group === "claude" ? claudeReason : undefined),
+                reasonForAgent,
                 (group) => void launch(group),
               )
             : [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
-          ...(customExecutable
+          ...(!guarded && customExecutable
             ? [
                 {
                   label: "Custom command",
                   hint: customExecutable,
                   icon: <AgentMark />,
-                  // A custom command is an agent: the guard gates it as well.
-                  ...(blocked ? { reason: blocked } : { run: () => void launch("custom") }),
+                  ...(place.unavailable
+                    ? { reason: place.unavailable }
+                    : { run: () => void launch("custom") }),
                 },
               ]
             : []),

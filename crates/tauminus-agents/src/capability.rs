@@ -88,21 +88,24 @@ pub fn capabilities(cli: AgentCli, family: Option<OsFamily>) -> Capabilities {
     }
 }
 
-/// Status hooks on POSIX are independent of the enforced shell checks required
-/// for guarded hosts (ADR 0045).
+/// Claude Code takes its hooks through `--settings` on a POSIX host only:
+/// on a Windows host they are not measured, so a launch there plans none.
 fn claude_code(family: Option<OsFamily>) -> Capabilities {
-    let (status, status_note) = match family {
+    let (status, status_note, pre_tool_hook) = match family {
         Some(OsFamily::Posix) => (
             Source::Hook,
             "hooks report only once the status hook is installed on the host; until then, OSC 7501 and screen rules",
+            Support::Available,
         ),
         Some(OsFamily::Windows) => (
             Source::Osc7501,
             "hooks on a Windows host are not measured yet, so OSC 7501 and screen rules report",
+            Support::Unavailable("not measured on a Windows host yet"),
         ),
         None => (
             Source::Hook,
             "hooks report on a POSIX host only, once the status hook is installed there; otherwise OSC 7501 and screen rules",
+            Support::Limited("POSIX hosts only; not measured on a Windows host yet"),
         ),
     };
     Capabilities {
@@ -112,12 +115,21 @@ fn claude_code(family: Option<OsFamily>) -> Capabilities {
         status_note: Some(status_note),
         structured: Support::Available,
         resume: Support::Available,
-        pre_tool_hook: Support::Unavailable(if family == Some(OsFamily::Windows) {
-            "The guard helper has no Windows build."
-        } else {
-            tauminus_app::guard_broker::launch::CLAUDE_GUARD_UNAVAILABLE
-        }),
+        pre_tool_hook,
     }
+}
+
+/// Whether this build can enforce a complete guarded launch (ADR 0045).
+/// A status or command hook by itself does not establish that all tools are held.
+#[must_use]
+pub fn guarded_launch(cli: AgentCli) -> Support {
+    Support::Unavailable(match cli {
+        AgentCli::ClaudeCode => tauminus_app::guard_broker::launch::CLAUDE_GUARD_UNAVAILABLE,
+        AgentCli::Codex => "Codex approval requests do not reach the Tauminus guard.",
+        AgentCli::OpenCode => "OpenCode has no verified tool-call guard integration.",
+        AgentCli::GeminiCli => "Gemini CLI has no verified tool-call guard integration.",
+        AgentCli::Custom => "A custom command cannot enforce the host's guard policy.",
+    })
 }
 
 /// Every agent's capabilities on a host of `family`, in [`AgentCli::ALL`]

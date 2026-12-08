@@ -535,6 +535,31 @@ fn generated_bash_hook_denies_the_entire_corpus_without_approval() {
     let plan = guarded_claude_plan(&broker);
     let settings = hook_settings(&plan);
     let corpus = include_str!("../../tauminus-domain/tests/guard/dangerous.txt");
+    // The helper also spools denial receipts. Replay can arrive between any
+    // two call frames while this long batch is running.
+    let receive = |kinds: &[&str]| {
+        let mut accepted = kinds.to_vec();
+        accepted.push("spooled");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let frame = broker.expect_one_of(
+                &accepted,
+                deadline.saturating_duration_since(Instant::now()),
+            );
+            if frame["type"] != "spooled" {
+                break frame;
+            }
+            assert_eq!(frame["dropped"], 0);
+            for record in frame["records"].as_array().unwrap() {
+                assert_eq!(record["a"], key(1));
+                assert!(matches!(
+                    record["r"].as_str(),
+                    Some("denied-by-user" | "incomplete")
+                ));
+            }
+            broker.send(&json!({"type":"spool-ack","epoch":frame["epoch"],"upto":frame["upto"]}));
+        }
+    };
     let mut count = 0;
     for entry in corpus
         .lines()
@@ -549,7 +574,7 @@ fn generated_bash_hook_denies_the_entire_corpus_without_approval() {
             "cwd": "/srv", "tool_input": {"command": command}
         });
         let mut child = run_planned_hook(&plan, &settings, &input);
-        let response = broker.expect_one_of(&["held", "call"], Duration::from_secs(10));
+        let response = receive(&["held", "call"]);
         assert_eq!(response["command"], command);
         assert!(
             response["findings"]
@@ -565,8 +590,8 @@ fn generated_bash_hook_denies_the_entire_corpus_without_approval() {
             broker.send(&json!({
                 "type": "answer", "id": response["id"], "revision": 1, "decision": "deny"
             }));
-            assert_eq!(broker.expect("cancelled")["id"], response["id"]);
-            let call = broker.expect("call");
+            assert_eq!(receive(&["cancelled"])["id"], response["id"]);
+            let call = receive(&["call"]);
             assert_eq!(call["id"], response["id"]);
             assert_eq!(call["reason"], "denied-by-user");
             call

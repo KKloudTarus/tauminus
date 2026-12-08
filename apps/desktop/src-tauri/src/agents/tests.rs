@@ -74,6 +74,13 @@ fn the_matrix_serialises_to_the_ipc_type_the_launcher_and_settings_read() {
     );
 
     let codex = &rows[1];
+    assert_eq!(codex["guardedLaunch"]["state"], "unavailable");
+    assert!(
+        codex["guardedLaunch"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Codex")
+    );
     assert_eq!(codex["status"], "osc7501");
     assert_eq!(codex["preToolHook"]["state"], "needsConsent");
     assert_ne!(codex["preToolHook"]["reason"].as_str().unwrap(), "");

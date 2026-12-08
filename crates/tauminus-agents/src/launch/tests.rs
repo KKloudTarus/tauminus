@@ -81,6 +81,20 @@ fn each_agent_launches_with_its_supervised_flags_before_the_users_arguments() {
 }
 
 #[test]
+fn guarded_support_requires_a_reviewed_golden_launch_for_that_cli() {
+    // No production CLI currently has a verified guarded invocation (ADR 0045).
+    // Adding one requires its argv fixture and an end-to-end guard check.
+    let guarded_golden: &[AgentCli] = &[];
+    for cli in AgentCli::ALL {
+        assert_eq!(
+            crate::capability::guarded_launch(cli) == Support::Available,
+            guarded_golden.contains(&cli),
+            "{cli}: update the guarded argv fixtures when launch support changes"
+        );
+    }
+}
+
+#[test]
 fn claude_code_gets_its_hooks_as_inline_settings_with_each_word_quoted() {
     let mut request = request(AgentCli::ClaudeCode, &["fix it"]);
     request.hook = Some(HookCommand::new("/home/me/.local/bin/hook", &["it's", "status"]).unwrap());
@@ -356,23 +370,24 @@ fn the_matrix_marks_what_each_agent_lacks_with_a_reason() {
 
 #[test]
 fn the_matrix_follows_the_host_os_for_claude_code_hooks() {
+    assert_eq!(
+        crate::capability::guarded_launch(AgentCli::ClaudeCode),
+        Support::Unavailable(tauminus_app::guard_broker::launch::CLAUDE_GUARD_UNAVAILABLE)
+    );
     let posix = capabilities(AgentCli::ClaudeCode, Some(OsFamily::Posix));
     assert_eq!(posix.status, Source::Hook);
-    let Support::Unavailable(why) = posix.pre_tool_hook else {
-        panic!("Claude Code must stay unavailable on guarded hosts");
-    };
-    assert!(why.contains("managed settings"));
+    assert_eq!(posix.pre_tool_hook, Support::Available);
     // A Windows host gets no hook in its plan, so the matrix shows none.
     let windows = capabilities(AgentCli::ClaudeCode, Some(OsFamily::Windows));
     assert_eq!(windows.status, Source::Osc7501);
-    assert!(matches!(windows.pre_tool_hook, Support::Unavailable(why) if why.contains("Windows")));
+    assert!(matches!(windows.pre_tool_hook, Support::Unavailable(_)));
     let mut request = request(AgentCli::ClaudeCode, &[]);
     request.family = OsFamily::Windows;
     request.hook = Some(HookCommand::new("/usr/bin/hook", &[]).unwrap());
     assert_eq!(plan("claude.exe", &request).unwrap().status, windows.status);
-    // Knowing the OS can explain an additional limitation, but cannot enable the guard.
+    // Before the host's OS is known, the hook is limited to POSIX hosts.
     let unknown = capabilities(AgentCli::ClaudeCode, None);
-    assert_eq!(unknown.pre_tool_hook, posix.pre_tool_hook);
+    assert!(matches!(unknown.pre_tool_hook, Support::Limited(_)));
     assert!(unknown.status_note.unwrap().contains("POSIX"));
     // The other agents do not depend on the host's OS.
     for cli in AgentCli::ALL
