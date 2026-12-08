@@ -105,6 +105,10 @@ export function Root({
   );
   const { tabs, activeTabId } = useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
   const active = tabs.find((tab) => tab.id === activeTabId);
+  const agentSnapshot = useSyncExternalStore(
+    active?.diff ? (shell.agentSessions?.subscribe ?? noSubscribe) : noSubscribe,
+    () => (active?.diff ? shell.agentSessions?.getSnapshot() : undefined),
+  );
   const focusedController = active ? workspace.terminal(active.focused) : undefined;
   // The compiler owns memoization; subscribing does not create or close a terminal.
   const subscribeFocused = (listener: () => void) =>
@@ -437,7 +441,7 @@ export function Root({
                     git={inspector.git}
                     project={active.project}
                     path={active.diff.path}
-                    diffNotes={shell.agentContext.diffNotes}
+                    diffNotes={shell.diffNotes.client}
                     sendSelection={(text) =>
                       shell.agentContext.showAgentContext(
                         active.project,
@@ -445,9 +449,9 @@ export function Root({
                         text,
                       )
                     }
-                    agentTargets={() => shell.agentContext.projectAgentTargets(active.project)}
+                    agentTargets={() => shell.diffNotes.targets(active.project, agentSnapshot)}
                     sendNotes={(paneId, payload, sentNotes) =>
-                      shell.agentContext.sendDiffNotes(active.project, paneId, payload, sentNotes)
+                      shell.diffNotes.send(active.project, paneId, payload, sentNotes)
                     }
                     location={
                       (diffProject.host === null

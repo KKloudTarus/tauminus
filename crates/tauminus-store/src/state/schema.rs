@@ -226,7 +226,10 @@ CREATE INDEX diff_notes_by_project
 /// The largest file the store lets SQLite grow to. The bounds of ADR 0042 and
 /// this port put the worst case near 250 MiB (2 000 tabs of 64 KiB pane trees
 /// and their fields, 64 MiB of inventory cache, settings, sessions, marks);
-/// twice that leaves room for free pages and indexes.
+/// the rest accommodates free pages and indexes. Diff notes share the same
+/// file ceiling. The per-project maximum (200 notes of 4 KiB) across 2,000
+/// projects exceeds the ceiling, so SQLite can refuse a write before an
+/// individual project reaches its limit.
 pub(super) const MAX_DB_BYTES: i64 = 512 * 1024 * 1024;
 
 /// The version `MIGRATIONS` brings a file to.

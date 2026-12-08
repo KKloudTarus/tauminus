@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Workbench } from "@/app/workbench.ts";
-import type { ProjectAgentTarget } from "@/features/agents/agent-context.ts";
+import type { ProjectAgentTarget } from "@/features/inspector/diff-note-delivery.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { visibleText } from "@/features/terminal/visible-text.ts";

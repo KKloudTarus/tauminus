@@ -29,6 +29,7 @@ mod mosh;
 pub mod notify_gate;
 pub mod osc_status;
 mod output;
+pub mod pane_paste;
 mod password_prompt;
 mod placement;
 pub mod preflight;

@@ -44,8 +44,8 @@ export function tabActions(
     return current && paneAgent(shell, current.focused);
   };
   const split = tab.root.kind === "split";
-  const uploadTarget = shell.agentContext
-    .projectAgentTargets(tab.project)
+  const uploadTarget = shell.diffNotes
+    .targets(tab.project)
     .find((target) => target.paneId === tab.focused);
   const chord = (action: Action) => {
     const first = keymap.chords(action)[0];

@@ -3,8 +3,8 @@
 
 import type {
   AgentKeyView,
-  DiffNotesClient,
   AgentsClient,
+  DiffNotesClient,
   GuardClient,
   AnswerSpec,
   FilesClient,
@@ -40,7 +40,7 @@ import type {
   VaultClient,
   SettingsClient,
 } from "@/ipc/index.ts";
-import type { ProjectAgentTarget } from "@/features/agents/agent-context.ts";
+import type { ProjectAgentTarget } from "@/features/inspector/diff-note-delivery.ts";
 import type { Keymap } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import type { Activity } from "@/features/terminal/activity.ts";

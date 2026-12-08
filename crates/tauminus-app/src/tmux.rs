@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
+use tauminus_domain::pane_paste::CapturePaste;
 use tauminus_domain::{
     Acted, AttachPath, ControlEvent, ControlParser, Encoding, GuardRefusal, HostRef,
     MAX_NAME_CHARS, MAX_WINDOWS, PaneCursor, PaneId, SavedHost, SessionId, SessionKey, SessionKind,
@@ -642,7 +643,7 @@ struct PaneState {
     /// Its cursor, read just before its screen.
     cursor: Option<PaneCursor>,
     /// Fresh mode declarations from this pane while its screen capture is pending.
-    capture_paste: Option<Box<capture_paste::CapturePaste>>,
+    capture_paste: Option<Box<CapturePaste>>,
     capture_paused: bool,
     /// The showing's first guarded capture was answered: tmux holds the pane
     /// in the window the showing is for. No input is sent before.
@@ -1631,10 +1632,8 @@ impl Control {
         let mut cursor = state.cursor.take();
         let observed = state.capture_paste.take();
         if let (Some(c), Some(paste)) = (&mut cursor, observed) {
-            // A later reset or unfinished sequence also invalidates a native ON.
-            if c.bracket_paste != Some(false) {
-                c.bracket_paste = paste.observed();
-            }
+            // The observer includes the cursor reply and any pane output received after it.
+            c.bracket_paste = paste.observed();
         }
         let mut installed = false;
         // A failed read (the pane gone) is no screen.
@@ -2180,7 +2179,7 @@ impl Reader {
                         state
                             .capture_paste
                             .get_or_insert_with(|| {
-                                let mut paste = Box::<capture_paste::CapturePaste>::default();
+                                let mut paste = Box::<CapturePaste>::default();
                                 if let Some(on) = native_mode {
                                     paste.native_mode(on);
                                 }
@@ -2813,7 +2812,6 @@ impl Terminator for PaneTerminator {
 }
 
 mod attach;
-mod capture_paste;
 pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;

@@ -1195,10 +1195,11 @@ async fn project_notes_reach_a_fake_agent_in_one_paste_without_enter() {
             }
         };
         let text = notes
-            .format_for_agent("project".into())
+            .prepare_send("project")
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .payload;
         let writing =
             world
                 .agents

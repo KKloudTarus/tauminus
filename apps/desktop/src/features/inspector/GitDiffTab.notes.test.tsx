@@ -6,6 +6,9 @@ import "./inspector.css";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
+import { userEvent } from "vitest/browser";
+import { InspectorStore } from "./inspector-store.ts";
+import { tauriInspector } from "@/ipc/inspector.ts";
 import { Root } from "@/app/Root.tsx";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import type { FilesClient, TransferView } from "@/ipc/files.ts";
@@ -440,7 +443,7 @@ describe("GitDiffTab diff line notes", () => {
     await expect.element(send.getByText("src/main.rs")).toBeVisible();
     await send.getByRole("button", { name: "Send to agent" }).click();
     await vi.waitFor(() => expect(writes()).toEqual(["\u001b[200~src/main.rs\u001b[201~"]));
-    const [target] = shell.agentContext.projectAgentTargets(added.id);
+    const [target] = shell.diffNotes.targets(added.id);
     await view.getByRole("button", { name: "More actions for Claude Code" }).click();
     await view.getByRole("menuitem", { name: "Upload file for agent" }).click();
     const dialog = view.getByRole("dialog", { name: "Upload file for agent" });
@@ -467,6 +470,39 @@ describe("GitDiffTab diff line notes", () => {
       (await shell.agentContext.sendAgentContext(added.id, replacement, "src/main.rs")).ok,
     ).toBe(false);
     expect(writes()).toHaveLength(2);
+  });
+
+  it("focuses the note editor from the gutter and returns focus after Save, Cancel and Delete", async () => {
+    const git = new FakeGitClient();
+    mockPatch(git, SAMPLE_HUNKS);
+    const view = await render(
+      <GitDiffTab git={git} project="app" path="src/api.ts" diffNotes={fakeDiffNotes()} />,
+    );
+    const gutter = view.getByRole("button", { name: "Add note on line 4" });
+    const note = view.getByRole("textbox", { name: "Note" });
+    await expect.element(gutter).toBeVisible();
+    gutter.element().focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(note).toHaveFocus();
+    await userEvent.keyboard("Check the retry count{Tab}{Tab}{Enter}");
+    await expect.element(gutter).toHaveFocus();
+
+    const edit = view.getByRole("button", { name: "Edit note on src/api.ts:L4" });
+    await expect.element(edit).toBeVisible();
+    edit.element().focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(note).toHaveFocus();
+    await expect.element(note).toHaveValue("Check the retry count");
+    await userEvent.keyboard("{Tab}{Enter}");
+    await expect.element(edit).toHaveFocus();
+    await userEvent.keyboard("{Tab}");
+    await expect
+      .element(view.getByRole("button", { name: "Delete note on src/api.ts:L4" }))
+      .toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    const count = view.getByTestId("diff-note-count");
+    await expect.element(count).toHaveTextContent("0 notes");
+    await expect.element(count).toHaveFocus();
   });
 
   it("sends a note to the project agent in one paste with path and line and no trailing newline (AC #1, AC #6)", async () => {
@@ -501,9 +537,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectId)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectId)}
           sendNotes={(paneId, payload, sentNoteIds) =>
-            harness.shell.agentContext.sendDiffNotes(projectId, paneId, payload, sentNoteIds)
+            harness.shell.diffNotes.send(projectId, paneId, payload, sentNoteIds)
           }
         />
       </div>,
@@ -527,7 +563,7 @@ describe("GitDiffTab diff line notes", () => {
     await expect.element(targetInfo.getByText("app", { exact: true })).toBeVisible();
     await expect
       .element(dialog.getByRole("button", { name: "Target session" }))
-      .toHaveTextContent("Claude Code (Idle)");
+      .toHaveTextContent("Claude Code (No result)");
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
 
     // Confirming delivers in ONE bracketed paste with NO trailing \r or \n, and clears project notes.
@@ -577,9 +613,9 @@ describe("GitDiffTab diff line notes", () => {
           path={filePath}
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectId)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectId)}
           sendNotes={(paneId, payload, sentNoteIds) =>
-            harness.shell.agentContext.sendDiffNotes(projectId, paneId, payload, sentNoteIds)
+            harness.shell.diffNotes.send(projectId, paneId, payload, sentNoteIds)
           }
         />
       </div>
@@ -717,9 +753,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectId)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectId)}
           sendNotes={(paneId, payload, sentNoteIds) =>
-            harness.shell.agentContext.sendDiffNotes(projectId, paneId, payload, sentNoteIds)
+            harness.shell.diffNotes.send(projectId, paneId, payload, sentNoteIds)
           }
         />
       </div>,
@@ -795,12 +831,12 @@ describe("GitDiffTab diff line notes", () => {
       activity: "idle",
     });
 
-    const targets = harness.shell.agentContext.projectAgentTargets(projectA.id);
+    const targets = harness.shell.diffNotes.targets(projectA.id);
     expect(targets.map((t) => t.title)).toEqual(["App Claude"]);
     expect(targets.map((t) => t.paneId)).toEqual([sameProjectAgent.paneId]);
 
     // Direct call attempting to target the other project's agent pane is also refused.
-    const crossProjectAttempt = await harness.shell.agentContext.sendDiffNotes(
+    const crossProjectAttempt = await harness.shell.diffNotes.send(
       projectA.id,
       otherAgent.paneId,
       "src/auth.ts:L10\nNote",
@@ -823,15 +859,16 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectA.id)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectA.id)}
           sendNotes={(paneId, payload, sentNoteIds) =>
-            harness.shell.agentContext.sendDiffNotes(projectA.id, paneId, payload, sentNoteIds)
+            harness.shell.diffNotes.send(projectA.id, paneId, payload, sentNoteIds)
           }
         />
       </div>,
     );
 
     await view.getByRole("button", { name: "Add note on line 10" }).click();
+    harness.agents.report(sameProjectAgent.getKey(), { activity: "idle", result: "failed" });
     await view.getByRole("textbox", { name: "Note" }).fill("Scoped to project A.");
     await view.getByRole("button", { name: "Save note" }).click();
 
@@ -841,10 +878,10 @@ describe("GitDiffTab diff line notes", () => {
     const options = [...document.querySelectorAll('[role="option"]')].map(
       (option) => option.textContent ?? "",
     );
-    expect(options).toEqual(["App Claude (Idle)"]);
+    expect(options).toEqual(["App Claude (Failed)"]);
   });
 
-  it("routes through CommandGuard as a multi-line paste on a guarded host: denying keeps notes, allowing delivers (AC #7)", async () => {
+  it("guards notes sent from the active diff to a background pane: denying retains the note and allowing delivers it once (AC #7)", async () => {
     const harness = createHarness();
     const savedView = await harness.hosts.saveHost({
       label: "staging-box",
@@ -874,27 +911,14 @@ describe("GitDiffTab diff line notes", () => {
     });
     const controller = harness.shell.workspace.terminal(agent.paneId)!;
 
-    const view = await render(
-      <div style={{ width: 680, height: 620 }}>
-        <div style={{ height: 120 }}>
-          <TerminalView controller={controller} className="h-full w-full" />
-        </div>
-        <GitDiffTab
-          git={harness.git}
-          project={remoteProject.id}
-          path="src/auth.ts"
-          location="staging-box / remote-app"
-          diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(remoteProject.id)}
-          sendNotes={(paneId, payload, sentNoteIds) =>
-            harness.shell.agentContext.sendDiffNotes(remoteProject.id, paneId, payload, sentNoteIds)
-          }
-        />
-      </div>,
+    const inspector = new InspectorStore(
+      { ...tauriInspector, context: async () => "test" },
+      harness.git,
     );
-
+    const view = await render(<Root shell={harness.shell} inspector={inspector} />);
     await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
     await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+    harness.shell.workspace.openDiff(remoteProject, "src/auth.ts");
     expect(controller.guarded).toBe(true);
     await view.getByRole("button", { name: "Add note on line 10" }).click();
     await view.getByRole("textbox", { name: "Note" }).fill("Check guarded paste behavior.");
@@ -908,6 +932,8 @@ describe("GitDiffTab diff line notes", () => {
     await vi.waitFor(() => expect(controller.getGuardRequest()?.kind).toBe("paste"));
     const guardDialog = view.getByTestId("guard-dialog");
     await expect.element(guardDialog).toBeVisible();
+    expect(guardDialog.elements()).toHaveLength(1);
+    expect(harness.shell.workspace.activeTab?.diff?.path).toBe("src/auth.ts");
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
 
     // 1. Deny the guard prompt -> nothing written, notes kept!
@@ -1118,9 +1144,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectId)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectId)}
           sendNotes={(paneId, payload, sentNoteIds) =>
-            harness.shell.agentContext.sendDiffNotes(projectId, paneId, payload, sentNoteIds)
+            harness.shell.diffNotes.send(projectId, paneId, payload, sentNoteIds)
           }
         />
       </div>,
@@ -1205,9 +1231,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="staging-box / remote-app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(project.id)}
+          agentTargets={() => harness.shell.diffNotes.targets(project.id)}
           sendNotes={(paneId, payload, sentNoteIds) =>
-            harness.shell.agentContext.sendDiffNotes(project.id, paneId, payload, sentNoteIds)
+            harness.shell.diffNotes.send(project.id, paneId, payload, sentNoteIds)
           }
         />
       </div>,
@@ -1321,11 +1347,11 @@ describe("GitDiffTab diff line notes", () => {
     });
 
     // Only the agent pane is offered as a target, not the non-agent sibling pane.
-    const targets = harness.shell.agentContext.projectAgentTargets(project.id);
+    const targets = harness.shell.diffNotes.targets(project.id);
     expect(targets.map((t) => t.paneId)).toEqual([agent.paneId]);
 
     // Sending directly to the non-agent sibling pane is rejected without writing anything.
-    const siblingAttempt = await harness.shell.agentContext.sendDiffNotes(
+    const siblingAttempt = await harness.shell.diffNotes.send(
       project.id,
       plainSiblingPaneId,
       "src/auth.ts:L10\nMust not reach plain shell",
@@ -1340,8 +1366,8 @@ describe("GitDiffTab diff line notes", () => {
     // Removing the non-Home project rejects offering targets and rejects sending even to the agent pane.
     await harness.projects.remove(project.id);
     await harness.shell.projects.load();
-    expect(harness.shell.agentContext.projectAgentTargets(project.id)).toEqual([]);
-    const vanishedAttempt = await harness.shell.agentContext.sendDiffNotes(
+    expect(harness.shell.diffNotes.targets(project.id)).toEqual([]);
+    const vanishedAttempt = await harness.shell.diffNotes.send(
       project.id,
       agent.paneId,
       "src/auth.ts:L10\nVanished project",
@@ -1394,7 +1420,7 @@ describe("GitDiffTab diff line notes", () => {
     expect(controller.guarded).toBe(true);
 
     // 1-line explicit paste through sendDiffNotes -> must still trigger CommandGuard kind: "paste".
-    const sendPromise = harness.shell.agentContext.sendDiffNotes(
+    const sendPromise = harness.shell.diffNotes.send(
       remoteProject.id,
       agent.paneId,
       "src/auth.ts:L10 check token",
@@ -1550,9 +1576,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectId)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectId)}
           sendNotes={(paneId, payload, sentNotes) =>
-            harness.shell.agentContext.sendDiffNotes(projectId, paneId, payload, sentNotes)
+            harness.shell.diffNotes.send(projectId, paneId, payload, sentNotes)
           }
         />
       </div>,
@@ -1621,9 +1647,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="staging-box / remote-app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(project.id)}
+          agentTargets={() => harness.shell.diffNotes.targets(project.id)}
           sendNotes={(paneId, payload, sentNotes) =>
-            harness.shell.agentContext.sendDiffNotes(project.id, paneId, payload, sentNotes)
+            harness.shell.diffNotes.send(project.id, paneId, payload, sentNotes)
           }
         />
       </div>,
@@ -1701,9 +1727,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="staging-box / remote-app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(project.id)}
+          agentTargets={() => harness.shell.diffNotes.targets(project.id)}
           sendNotes={(paneId, payload, sentNotes) =>
-            harness.shell.agentContext.sendDiffNotes(project.id, paneId, payload, sentNotes)
+            harness.shell.diffNotes.send(project.id, paneId, payload, sentNotes)
           }
         />
       </div>,
@@ -1793,9 +1819,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectId)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectId)}
           sendNotes={(paneId, payload, sentNotes) =>
-            harness.shell.agentContext.sendDiffNotes(projectId, paneId, payload, sentNotes)
+            harness.shell.diffNotes.send(projectId, paneId, payload, sentNotes)
           }
         />
       </div>,
@@ -1826,9 +1852,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectId)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectId)}
           sendNotes={(paneId, payload, sentNotes) =>
-            harness.shell.agentContext.sendDiffNotes(projectId, paneId, payload, sentNotes)
+            harness.shell.diffNotes.send(projectId, paneId, payload, sentNotes)
           }
         />
       </div>,
@@ -1919,9 +1945,9 @@ describe("GitDiffTab diff line notes", () => {
           path="src/auth.ts"
           location="This computer / app"
           diffNotes={harness.diffNotes}
-          agentTargets={() => harness.shell.agentContext.projectAgentTargets(projectId)}
+          agentTargets={() => harness.shell.diffNotes.targets(projectId)}
           sendNotes={(paneId, payload, sentNotes) =>
-            harness.shell.agentContext.sendDiffNotes(projectId, paneId, payload, sentNotes)
+            harness.shell.diffNotes.send(projectId, paneId, payload, sentNotes)
           }
         />
       </div>,

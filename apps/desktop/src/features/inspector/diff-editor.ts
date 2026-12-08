@@ -22,6 +22,8 @@ export interface DiffSelection extends DiffNoteAnchor {
   readonly context: string;
 }
 
+type AddNote = (anchor: DiffNoteAnchor, trigger: HTMLButtonElement) => void;
+
 function cleanQuotedLine(text: string): string {
   return text.replaceAll("\r\n", "\n").replaceAll("\r", "");
 }
@@ -48,10 +50,7 @@ function exposeNoteGutters(root: HTMLElement): void {
   }
 }
 
-function createNoteTrigger(
-  anchor: DiffNoteAnchor,
-  onAddNote: (anchor: DiffNoteAnchor) => void,
-): HTMLButtonElement {
+function createNoteTrigger(anchor: DiffNoteAnchor, onAddNote: AddNote): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "diff-note-trigger";
@@ -65,15 +64,15 @@ function createNoteTrigger(
   button.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    onAddNote(anchor);
+    onAddNote(anchor, button);
   });
   return button;
 }
 
 class NoteMarker extends GutterMarker {
   readonly anchor: DiffNoteAnchor;
-  readonly onAddNote: (anchor: DiffNoteAnchor) => void;
-  constructor(anchor: DiffNoteAnchor, onAddNote: (anchor: DiffNoteAnchor) => void) {
+  readonly onAddNote: AddNote;
+  constructor(anchor: DiffNoteAnchor, onAddNote: AddNote) {
     super();
     this.anchor = anchor;
     this.onAddNote = onAddNote;
@@ -88,8 +87,8 @@ class NoteMarker extends GutterMarker {
 
 class NoteGroupMarker extends GutterMarker {
   readonly anchors: readonly DiffNoteAnchor[];
-  readonly onAddNote: (anchor: DiffNoteAnchor) => void;
-  constructor(anchors: readonly DiffNoteAnchor[], onAddNote: (anchor: DiffNoteAnchor) => void) {
+  readonly onAddNote: AddNote;
+  constructor(anchors: readonly DiffNoteAnchor[], onAddNote: AddNote) {
     super();
     this.anchors = anchors;
     this.onAddNote = onAddNote;
@@ -165,7 +164,7 @@ export async function mountDiff(
   wide: boolean,
   signal: AbortSignal,
   options?: {
-    readonly onAddNote?: ((anchor: DiffNoteAnchor) => void) | undefined;
+    readonly onAddNote?: AddNote | undefined;
     readonly onSelectRange?: ((anchor: DiffSelection | null) => void) | undefined;
   },
 ) {

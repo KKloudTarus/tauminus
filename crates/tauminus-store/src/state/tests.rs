@@ -149,7 +149,6 @@ fn plaintext_state_schema_has_only_reviewed_fields() {
         ("mappings", "session_id project_id"),
         ("inventory_cache", "host_id payload fetched_ms"),
         ("recents", "kind item used_ms"),
-        // User-selected source and authored review text are stored locally in plaintext (ADR 0042).
         (
             "diff_notes",
             "project_id id path side start_line end_line quoted body created_ms revision",

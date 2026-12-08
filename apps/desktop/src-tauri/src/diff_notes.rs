@@ -100,7 +100,7 @@ impl From<DiffNoteRecord> for DiffNoteView {
     }
 }
 
-fn service(db: &StateDb) -> Result<DiffNotes, CommandError> {
+pub(crate) fn service(db: &StateDb) -> Result<DiffNotes, CommandError> {
     db.store
         .as_ref()
         .map(|store| DiffNotes::new(Arc::clone(store)))
@@ -108,6 +108,10 @@ fn service(db: &StateDb) -> Result<DiffNotes, CommandError> {
 }
 
 fn state_error(error: StateError) -> CommandError {
+    state_error_ref(&error)
+}
+
+pub(crate) fn state_error_ref(error: &StateError) -> CommandError {
     let code = match error {
         StateError::Invalid { .. } => ErrorCode::InvalidArgument,
         StateError::Limit { .. } => ErrorCode::LimitReached,
@@ -137,23 +141,28 @@ pub(crate) async fn git_diff_notes_list(
 #[specta::specta]
 pub(crate) async fn git_diff_notes_save(
     db: State<'_, StateDb>,
+    projects: State<'_, crate::projects::ProjectsState>,
     note: SaveDiffNoteSpec,
 ) -> Result<DiffNoteView, CommandError> {
     validate_project_id(&note.project_id)?;
-    service(&db)?
-        .save(SaveDiffNote {
-            id: note.id,
-            project_id: note.project_id,
-            path: note.path,
-            side: note.side.into(),
-            start_line: note.start_line,
-            end_line: note.end_line,
-            quoted: note.quoted,
-            body: note.body,
-        })
+    projects
+        .projects()?
+        .save_diff_note(
+            &service(&db)?,
+            SaveDiffNote {
+                id: note.id,
+                project_id: note.project_id,
+                path: note.path,
+                side: note.side.into(),
+                start_line: note.start_line,
+                end_line: note.end_line,
+                quoted: note.quoted,
+                body: note.body,
+            },
+        )
         .await
         .map(Into::into)
-        .map_err(state_error)
+        .map_err(Into::into)
 }
 
 #[tauri::command]

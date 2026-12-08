@@ -203,7 +203,12 @@ Limits:
   `bracket_paste_flag`. During a control-mode capture, an older server can also forward a live
   paste-mode change from that pane before its screen snapshot arrives. An
   unobserved mode remains unknown after an output gap. The ordinary tmux PTY represents the outer client only.
-  When the pane's mode is unknown or disabled, the notes stay saved.
+  On stock 3.6, a private receiver that had already enabled mode 2004 received
+  zero note bytes on cold attach, as did a receiver with the mode disabled. A
+  receiver that enabled it during capture received one bracketed paste without
+  Enter. The 3.2 through 3.6 format tables expose no pane-specific mode query.
+  With the mode disabled, stock 3.6a's `paste-buffer -p` writes the payload as
+  ordinary input. Notes stay saved whenever the pane's mode is unknown or off.
 - Control mode (path A) needs tmux 3.2 (`TmuxVersion::MIN`: `pause-after` and
   `%extended-output`). Path B uses tmux's ordinary client and does not call for
   3.2, but the formats above were run only on 3.4. A host with tmux below 3.2

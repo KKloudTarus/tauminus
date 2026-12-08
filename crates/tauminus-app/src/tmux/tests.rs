@@ -3348,11 +3348,26 @@ mod real {
                         .any(|s| s == b"#{cursor_x}")
                         && note_gate.join("hold-note-snapshot").exists()
                     {
+                        // Split the two snapshot commands at the fixture transport so a real
+                        // pane can change mode after the cursor reply and before capture-pane.
+                        let line = std::str::from_utf8(&bytes).unwrap();
+                        let (cursor, rest) = line.split_once(" ; capture-pane ").unwrap();
+                        let (screen, refusal) = rest.split_once('"').unwrap();
+                        let cursor = format!("{cursor}\"{refusal}");
+                        stdin.write_all(cursor.as_bytes()).await.unwrap();
                         std::fs::write(note_gate.join("snapshot-waiting"), []).unwrap();
                         until("test released the gated snapshot", || {
                             note_gate.join("release-snapshot").exists()
                         })
                         .await;
+                        stdin
+                            .write_all(format!("capture-pane {screen}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        if let Some(delivery) = delivery {
+                            delivery.finished();
+                        }
+                        continue;
                     }
                     if stdin.write_all(&bytes).await.is_err() {
                         if let Some(delivery) = delivery {
@@ -3665,14 +3680,19 @@ mod real {
         const RECEIVER: &str = r#"import os, pathlib, select, sys, time, tty
 root = pathlib.Path(sys.argv[1])
 tty.setraw(0)
+def set_mode(flag, receipt):
+    os.write(1, b"note receiver" + b"\x1b[?2004" + flag + b"\x1b[?2004$p")
+    reply = b""
+    while not reply.endswith(b"$y"):
+        reply += os.read(0, 64)
+    (root / receipt).write_bytes(reply)
+
+final_flag = sys.argv[2].encode()
 if sys.argv[3] == "during":
+    set_mode(b"l" if final_flag == b"h" else b"h", "initial-mode")
     while not (root / "set-mode").exists():
         time.sleep(0.01)
-os.write(1, b"note receiver" + b"\x1b[?2004" + sys.argv[2].encode() + b"\x1b[?2004$p")
-reply = b""
-while not reply.endswith(b"$y"):
-    reply += os.read(0, 64)
-(root / "mode").write_bytes(reply)
+set_mode(final_flag, "mode")
 received = bytearray()
 while True:
     if select.select([0], [], [], 0.03)[0]:
@@ -3711,7 +3731,17 @@ time.sleep(10)
             };
             let receiver_confirmed =
                 || std::fs::read(dir.join("mode")).is_ok_and(|reply| reply == mode);
-            if !during {
+            if during {
+                let initial = if enabled {
+                    b"\x1b[?2004;2$y"
+                } else {
+                    b"\x1b[?2004;1$y"
+                };
+                until("receiver confirmed its initial mode", || {
+                    std::fs::read(dir.join("initial-mode")).is_ok_and(|reply| reply == initial)
+                })
+                .await;
+            } else {
                 until("receiver confirmed its own mode", receiver_confirmed).await;
             }
             let version = rig
@@ -3744,15 +3774,21 @@ time.sleep(10)
                     dir.join("snapshot-waiting").exists()
                 })
                 .await;
-                std::fs::write(dir.join("set-mode"), []).unwrap();
-                until("receiver confirmed its own mode", receiver_confirmed).await;
                 let control = Arc::clone(&lock(&rig.tmuxes.controls)[&opened.control]);
                 let pane = Arc::clone(&lock(&control.panes)[&window.pane]);
+                until("the app received the initial cursor snapshot", || {
+                    lock(&pane.state)
+                        .cursor
+                        .is_some_and(|cursor| cursor.bracket_paste == reports.then_some(!enabled))
+                })
+                .await;
+                std::fs::write(dir.join("set-mode"), []).unwrap();
+                until("receiver confirmed its own mode", receiver_confirmed).await;
                 until("pane output reached the pending capture", || {
                     lock(&pane.state)
                         .capture_paste
                         .as_ref()
-                        .is_some_and(|p| p.enabled() == enabled)
+                        .is_some_and(|p| p.observed() == Some(enabled))
                 })
                 .await;
                 std::fs::write(dir.join("release-snapshot"), []).unwrap();

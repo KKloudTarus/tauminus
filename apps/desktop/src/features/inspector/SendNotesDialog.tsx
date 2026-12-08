@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useState } from "react";
-import type { ProjectAgentTarget } from "@/features/agents/agent-context.ts";
+import type { ProjectAgentTarget } from "./diff-note-delivery.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field } from "@/design/Field.tsx";

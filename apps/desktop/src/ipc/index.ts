@@ -88,12 +88,9 @@ export {
   type SaveDiffNoteSpec,
   MAX_DIFF_NOTE_BYTES,
   MAX_DIFF_NOTES_PER_PROJECT,
-  compareDiffNotes,
   diffNoteByteLength,
-  formatDiffNotes,
   isBlankDiffNoteBody,
   isValidDiffNotePath,
-  sanitizeDiffNoteText,
   tauriDiffNotes,
 } from "./diff-notes.ts";
 export {
