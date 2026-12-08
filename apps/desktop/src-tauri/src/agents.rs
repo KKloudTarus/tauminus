@@ -1379,6 +1379,13 @@ pub(crate) enum EvidenceSourceView {
     Process,
 }
 
+/// Mode requested by the native launch planner.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LaunchModeView {
+    Supervised,
+}
+
 /// One agent session of the Agents list.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -1387,6 +1394,8 @@ pub(crate) struct AgentRowView {
     agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guard_held: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_mode: Option<LaunchModeView>,
     pub(crate) key: AgentKeyView,
     /// The agent CLI's id; `null` for a session found without a launch.
     pub(crate) cli: Option<String>,
@@ -1442,6 +1451,10 @@ impl From<&AgentRow> for AgentRowView {
         );
         Self {
             guard_held: row.guard_held.then_some(true),
+            launch_mode: row.launch_cli.and_then(|cli| {
+                (!tauminus_agents::launch::supervised_args(cli).is_empty())
+                    .then_some(LaunchModeView::Supervised)
+            }),
             agent: row.agent.as_ref().map(|token| token.as_str().to_owned()),
             key: (&row.key).into(),
             cli: row.cli.map(|cli| cli.id().to_owned()),
@@ -1516,7 +1529,7 @@ impl From<ListEvent> for AgentListEventView {
 
 /// What to start.
 #[derive(Debug, Clone, Deserialize, Type)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AgentStartView {
     /// The saved host; `null` for this computer.
     pub(crate) host_id: Option<String>,
@@ -1653,10 +1666,15 @@ pub(crate) fn agent_list(
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_cancel(
+    notices: State<'_, crate::notices::agents::AgentNotices>,
     agents: State<'_, AgentsState>,
     key: AgentKeyView,
 ) -> Result<(), CommandError> {
-    Ok(agents.sessions.cancel(&key.try_into()?).await?)
+    let key = key.try_into()?;
+    if agents.sessions.is_agent(&key) {
+        notices.cancel(&key);
+    }
+    Ok(agents.sessions.cancel(&key).await?)
 }
 
 /// Starts the session's conversation again in a new session; the old row
@@ -1840,6 +1858,7 @@ fn input_verdict(
 #[specta::specta]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
 pub(crate) fn agent_seen(
+    notices: State<'_, crate::notices::agents::AgentNotices>,
     agents: State<'_, AgentsState>,
     key: AgentKeyView,
     device: Option<crate::layout::PaneLayoutClass>,
@@ -1855,13 +1874,23 @@ pub(crate) fn agent_seen(
             })
         })
         .transpose()?;
-    Ok(agents.sessions.seen_on(
-        &key.try_into()?,
+    let key = key.try_into()?;
+    agents.sessions.seen_on(
+        &key,
         device
             .unwrap_or(crate::layout::PaneLayoutClass::Desktop)
             .into(),
         serial,
-    )?)
+    )?;
+    notices.seen_if(&key, || {
+        serial.is_none_or(|observed| {
+            agents
+                .sessions
+                .row(&key)
+                .is_some_and(|row| row.state.result_serial() == observed)
+        })
+    });
+    Ok(())
 }
 
 /// This computer's time, for when a record starts. It never decides a
