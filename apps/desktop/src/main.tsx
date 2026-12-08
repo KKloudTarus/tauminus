@@ -10,9 +10,10 @@ import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { inspectorClient, gitClient } from "@/ipc/index.ts";
 
 import { Root } from "@/app/Root.tsx";
+import { phoneLayout, watchPhoneLayout } from "@/app/phone-layout.ts";
 import { openSettingsStorage } from "@/app/settings-storage.ts";
 import { importLegacyWorkspaces } from "@/features/workspace/persist.ts";
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
 import {
   type ForwardSpec,
   agentsClient,
@@ -20,6 +21,7 @@ import {
   runtimeClient,
   migrationNoticeClient,
   forwardsClient,
+  previewClient,
   historyClient,
   hostsClient,
   hostLinksClient,
@@ -72,7 +74,7 @@ const storage = await openSettingsStorage(safeLocalStorage(), settingsStore);
 
 // Created outside React so StrictMode's double mount cannot open or close sessions.
 const inspector = new InspectorStore(await inspectorClient(), await gitClient());
-const shell = new AppShell({
+const shell: Workbench = new Workbench({
   sessions: await sessionClient(),
   gateInput: (await agentsClient()).gateInput,
   preflight: await preflightClient(),
@@ -86,12 +88,14 @@ const shell = new AppShell({
   history: await historyClient(),
   projects: await projectsClient(),
   layout: await layoutClient(),
+  initialLayoutClass: phoneLayout() ? "phone" : "desktop",
   lifecycle: await lifecycleClient(),
   recents: await recentsClient(),
   forwards: await forwardsClient((host, rule) => ruleLabel(host, rule), {
     list: (host) => shell.hosts.getSnapshot().view.hosts.find((h) => h.id === host)?.forwards ?? [],
     save: (host, forwards) => saveRules(host, forwards),
   }),
+  preview: await previewClient((rule, project) => shell.preview.sourceFor(rule, project)),
   files: await filesClient(),
   serial: await serialClient(),
   recordings: await recordingsClient(),
@@ -119,6 +123,23 @@ const shell = new AppShell({
 // auto save setting and each host's policy when a save would start, and
 // watches both.
 const editor = new EditorStore(undefined, editorPolicy(shell));
+let desktopPanels: Promise<unknown> | undefined;
+function selectDeviceLayout() {
+  const phone = phoneLayout();
+  shell.windowLayout.selectDeviceLayout(phone ? "phone" : "desktop");
+  if (!phone)
+    desktopPanels ??= Promise.all([
+      shell.windowLayout.loadSidebar(),
+      shell.windowLayout.loadInspector(),
+    ]);
+  return desktopPanels;
+}
+// Choose the class before restoring split tabs. A phone first reads desktop
+// panel widths only if its window later grows into the desktop frame.
+watchPhoneLayout(() => {
+  void selectDeviceLayout();
+});
+await selectDeviceLayout();
 // The theme and the other appearance settings apply before the first paint.
 await shell.settings.load();
 // The old saved workspaces move into `state.db` once. Then the tabs the
@@ -129,14 +150,9 @@ const workspaces = await workspacesClient();
 void importLegacyWorkspaces(safeLocalStorage(), workspaces).then((notice) => {
   if (notice) shell.hosts.notify(notice);
 });
-await shell.restoreWorkspace(workspaces, shell.settings.launchMode === "restore");
+await shell.savedWorkspaces.restoreWorkspace(workspaces, shell.settings.launchMode === "restore");
 // The sidebar, its tree and the Inspector open as they were left, with the projects in.
-await Promise.all([
-  shell.projects.load(),
-  shell.tree.load(),
-  shell.loadSidebar(),
-  shell.loadInspector(),
-]);
+await Promise.all([shell.projects.load(), shell.windowLayout.loadDeviceTree()]);
 void shell.snippets?.load();
 void shell.sync?.listen().catch((error: unknown) => console.warn("sync listen failed", error));
 void shell.triggers?.load();

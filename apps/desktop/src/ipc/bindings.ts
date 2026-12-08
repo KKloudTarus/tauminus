@@ -386,7 +386,16 @@ export const commands = {
 	 */
 	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
-	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
+	agentSeen: (key: AgentKeyView, device: "desktop" | "phone" | null, serial: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key, device, serial })),
+	/**  The live agent pane currently selected on this device, if any. */
+	agentNoticePane: (key: {
+	/**  The saved host; `null` for this computer. */
+	hostId: string | null,
+	instance: string,
+	runtimeId: string,
+} | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+	/**  Read this session's mute state, optionally changing it on this device. */
+	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
 	 *  What the host has of the guard helper and of its broker. Reads the host and
 	 *  changes nothing on it.
@@ -450,12 +459,12 @@ export const commands = {
 	 *  The open branches of the sidebar tree on this device. Hosts open and
 	 *  tab lists closed when nothing was saved or the save cannot be read.
 	 */
-	layoutOpenBranches: () => typedError<OpenBranchesSpec, CommandError>(__TAURI_INVOKE("layout_open_branches")),
+	layoutOpenBranches: (device: "desktop" | "phone" | null) => typedError<OpenBranchesSpec, CommandError>(__TAURI_INVOKE("layout_open_branches", { device })),
 	/**
 	 *  Saves the open branches of the sidebar tree on this device. At most 512
 	 *  nodes in `flipped`, none twice.
 	 */
-	layoutSaveOpenBranches: (branches: OpenBranchesSpec) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_open_branches", { branches })),
+	layoutSaveOpenBranches: (branches: OpenBranchesSpec, device: "desktop" | "phone" | null) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_open_branches", { branches, device })),
 	/**
 	 *  The sidebar saved on this device, clamped to its bounds, or `null` when
 	 *  none was saved or the save cannot be read.
@@ -1190,6 +1199,8 @@ export type AgentRowView_Deserialize = {
 	attached: boolean,
 	/**  A Completed or Failed result this device has not shown. */
 	unseen: boolean,
+	/**  Present for a result the phone has not shown. */
+	phoneUnseen?: boolean | null,
 	/**  Changes on fresh status evidence after a local cancel request. */
 	cancelReport: number,
 	/**  The agent CLI's conversation id, to resume it; never the identity. */
@@ -1240,6 +1251,8 @@ export type AgentRowView_Serialize = {
 	attached: boolean,
 	/**  A Completed or Failed result this device has not shown. */
 	unseen: boolean,
+	/**  Present for a result the phone has not shown. */
+	phoneUnseen?: boolean | null,
 	/**  Changes on fresh status evidence after a local cancel request. */
 	cancelReport: number,
 	/**  The agent CLI's conversation id, to resume it; never the identity. */
@@ -2741,6 +2754,8 @@ export type LegacySkipView = {
 export type LifecycleEvent = 
 /**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
 { kind: "quitRequested" } | 
+/**  The user clicked the native notification for this agent session. */
+{ kind: "agentNoticeOpened"; key: AgentKeyView } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */
@@ -2942,31 +2957,31 @@ export type PaneLaunchSpec = PaneLaunchSpec_Serialize | PaneLaunchSpec_Deseriali
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec_Deserialize = ({ kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; witness?: never } | 
+export type PaneLaunchSpec_Deserialize = ({ kind: "preview"; rule: string | null }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; rule?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; witness?: never } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.
  */
 ({ kind: "session"; hostId: string; instance: string; runtimeId: string; witness: number | null; 
 /**  The person detached the tab: a restore shows it detached. */
-detached?: boolean; conversation?: ConversationSpec_Deserialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
+detached?: boolean; conversation?: ConversationSpec_Deserialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
 /**  Shown in an error state; opens nothing. */
-({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation?: ConversationSpec_Deserialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
+({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation?: ConversationSpec_Deserialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
 
 /**
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec_Serialize = ({ kind: "diff"; path: string; root: string; scope: string | null; opener: string | null; editorPath: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; witness?: never } | 
+export type PaneLaunchSpec_Serialize = ({ kind: "preview"; rule: string | null }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "diff"; path: string; root: string; scope: string | null; opener: string | null; editorPath: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; rule?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; witness?: never } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.
  */
 ({ kind: "session"; hostId: string; instance: string; runtimeId: string; witness: number | null; 
 /**  The person detached the tab: a restore shows it detached. */
-detached: boolean; conversation: ConversationSpec_Serialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
+detached: boolean; conversation: ConversationSpec_Serialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
 /**  Shown in an error state; opens nothing. */
-({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation: ConversationSpec_Serialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
+({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation: ConversationSpec_Serialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
 
 export type PaneLayoutClass = "desktop" | "phone";
 
@@ -3067,6 +3082,8 @@ export type PreviewBounds = {
 
 /**  What the tab hears from the view. */
 export type PreviewEventSpec = 
+/**  A load on the checked loopback origin. Only a finished address within the path limit is sent. */
+{ kind: "page"; address: string | null; loading: boolean } | 
 /**
  *  A navigation, popup or download the view refused. `url` is cleaned,
  *  has no query, fragment or user part, and is cut to 200 bytes.

@@ -15,8 +15,12 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
-import { AppShell } from "@/app/shell.ts";
+import { Workbench } from "@/app/workbench.ts";
+import type { WorkbenchOptions } from "@/app/window-state.ts";
+import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
+import { FakeAgents } from "@/ipc/fake-agents.ts";
+import { fakeFiles } from "@/ipc/fake-files.ts";
 import { FakeSessionMappings } from "@/ipc/fake-inventory.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
@@ -67,7 +71,7 @@ class ScriptedInventory implements SessionInventoryClient {
   }
 }
 
-const shells: AppShell[] = [];
+const shells: Workbench[] = [];
 beforeEach(() => fakeRuntimeControls.reset());
 afterEach(async () => {
   // An attach the fake host is still answering would log into the next test:
@@ -103,7 +107,7 @@ function listed(hostId: string, id: string, placement: Listed["placement"]): Lis
 }
 
 /** Host dev with the project ops; the fake host holds sessions build, logs and ops. */
-async function setup() {
+async function setup(clients: Partial<Pick<WorkbenchOptions, "agentSessions" | "files">> = {}) {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "dev", address: "dev.test", tags: [] });
   const [dev] = await hosts.list().then((list) => list.hosts);
@@ -123,8 +127,9 @@ async function setup() {
   const { added: ops } = await projects.add({ host: dev.id, path: "/srv/ops", name: "ops" });
   await projects.add({ host: "foreign", path: "/srv/ops", name: "Foreign project" });
   const inventory = new ScriptedInventory();
-  const app = new AppShell({
+  const app = new Workbench({
     sessions: fakeSessions,
+    ...clients,
     runtime: fakeRuntimeClient,
     projects,
     hosts,
@@ -137,7 +142,7 @@ async function setup() {
   });
   shells.push(app);
   await app.hosts.load();
-  await app.restoreWorkspace(fakeWorkspace());
+  await app.savedWorkspaces.restoreWorkspace(fakeWorkspace());
   await Promise.all([app.projects.load(), app.tree.load()]);
   const host = app.hosts.getSnapshot().view.hosts.find((h) => h.id === dev.id);
   if (!host) throw new Error("host not listed");
@@ -149,7 +154,7 @@ async function setup() {
   return { app, inventory, host, ops };
 }
 
-async function show(app: AppShell, host: HostView) {
+async function show(app: Workbench, host: HostView) {
   const screen = await render(
     <div style={{ width: 1200, height: 700 }}>
       <Root shell={app} />
@@ -195,7 +200,8 @@ const waitingRows = () => rowNames("tmux session").filter((l) => l.includes(", w
 const entry = (name: string) => page.getByRole("menuitem", { name });
 const item = (name: string | RegExp) => page.getByRole("treeitem", { name });
 const attach = (name: string) => page.getByRole("button", { name: `Attach tmux session ${name}` });
-const tabs = (app: AppShell) => app.workspace.getSnapshot().tabs;
+const receivedWrites = () => window.tauminusSentToHost ?? [];
+const tabs = (app: Workbench) => app.workspace.getSnapshot().tabs;
 const herdrCommands = () => fakeRuntimeControls.commands().filter((c) => c.startsWith("herdr"));
 const herdrAttach = (name: string) =>
   page.getByRole("button", { name: `Attach herdr session ${name}` });
@@ -204,6 +210,60 @@ const labels = () =>
     .getByRole("treeitem")
     .elements()
     .map((el) => el.getAttribute("aria-label"));
+
+it("displays Unicode session names, transfer paths and agent questions without writing to the terminal", async () => {
+  const agents = new FakeAgents();
+  const files = fakeFiles();
+  const { app, host, inventory } = await setup({ agentSessions: agents, files });
+  app.workspace.newTab(HOME_TERMINAL);
+  await show(app, host);
+  const tab = app.workspace.activeTab!;
+  const terminal = app.workspace.terminal(tab.focused)!;
+  await vi.waitFor(() => expect(terminal.getStatus().kind).toBe("running"));
+  const before = [...receivedWrites()];
+
+  const sessionName = "Café & Thé — 早番";
+  inventory.sessions = [
+    { ...listed(host.id, "$1", { kind: "unassigned", reason: OUTSIDE }), name: sessionName },
+  ];
+  await app.inventory!.scan(host.id);
+  const row = item(`tmux session ${sessionName}, 1 window, waiting: ${OUTSIDE}`);
+  await expect.element(row.getByText(sessionName, { exact: true })).toBeVisible();
+
+  const question = "Choisir « Été & 秋 » ?";
+  agents.trackHooks(host.id);
+  const agent = await agents.start({
+    cli: "codex",
+    hostId: host.id,
+    projectId: null,
+    folder: null,
+    executable: null,
+    args: [],
+  });
+  agents.report(agent, { activity: "needsInput", inputKind: "question", question });
+  await page.getByRole("button", { name: "1 need input", exact: true }).click();
+  const attention = page.getByRole("dialog", { name: "Needs input" });
+  await expect.element(attention.getByTitle(question)).toBeVisible();
+  expect(attention.getByTitle(question).element().textContent).toContain(question);
+  await userEvent.keyboard("{Escape}");
+
+  const file = "résumé 研究 & notes.txt";
+  const source = `/home/ops/${file}`;
+  const sftp = await files.open(host.id, async () => {
+    throw new Error("unexpected SFTP prompt");
+  });
+  await files.change(sftp.id, { kind: "rename", from: "/home/ops/app.log", to: source });
+  await files.download(sftp.id, source, "/home/me", false);
+  await files.close(sftp.id);
+  app.hostActions.openTransferQueue();
+  const queue = page.getByRole("list", { name: "Transfers" });
+  await expect.element(queue.getByText(file, { exact: true })).toBeVisible();
+  await expect.element(queue.getByText(source, { exact: false })).toBeVisible();
+  expect(receivedWrites()).toEqual(before);
+
+  terminal.type("display check");
+  await expect.poll(() => receivedWrites().slice(before.length).join("")).toBe("display check");
+});
 
 describe("a session a project takes", () => {
   it("shows under its project as proposed and becomes a tab on Attach", async () => {
@@ -238,7 +298,7 @@ describe("a session a project takes", () => {
     await expect.element(button).not.toBeInTheDocument();
     await expect.poll(() => tabs(app).length).toBe(before + 1);
     // The tab's key selects when it is attached again from elsewhere.
-    app.attachRuntimeSession(
+    app.tabs.attachRuntimeSession(
       host.id,
       { instance: fakeRuntimeControls.instance(host.id), runtimeId: "$2" },
       fakeRuntimeControls.sessions(host.id).find((s) => s.id === "$2")?.witness ?? 0,
@@ -293,7 +353,7 @@ describe("the Unassigned list", () => {
     const tab = app.workspace.activeTab;
     if (!tab) throw new Error("no tab");
     // It lists under the host with no project there (the host's place row).
-    expect(app.tabPlace(tab)).toMatchObject({ host: host.id, project: null });
+    expect(app.tabs.tabPlace(tab)).toMatchObject({ host: host.id, project: null });
     // Nothing about it was stored: the projects are as they were, and the only
     // calls were the scan and the attach.
     expect(app.projects.getSnapshot().projects.map((p) => p.id)).toEqual(projectsBefore);
@@ -516,7 +576,7 @@ describe("Assign session", () => {
     expect(app.workspace.activeTab?.project).toBe(ops.id);
     const tab = app.workspace.activeTab;
     if (!tab) throw new Error("the attached session has no tab");
-    app.showSessionInfo(tab.id);
+    app.tabs.showSessionInfo(tab.id);
     const info = page.getByRole("dialog", { name: "build", exact: true });
     await info.getByRole("button", { name: "Remove mapping" }).click();
     await expect
@@ -551,14 +611,14 @@ describe("Assign session", () => {
     });
     await command.click();
     const tab = app.workspace.activeTab!;
-    expect(app.tabPlace(tab)).toMatchObject({ host: host.id, project: null });
+    expect(app.tabs.tabPlace(tab)).toMatchObject({ host: host.id, project: null });
     const key = { instance: fakeRuntimeControls.instance(host.id), runtimeId: "$0" };
     // The real placement source ignores mappings whose project has been deleted.
     inventory.mappings.set(host.id, key, null);
     await app.inventory!.scan(host.id);
     expect(listedBuild()?.placement.kind).toBe("unassigned");
     expect(app.workspace.activeTab?.id).toBe(tab.id);
-    expect(app.tabPlace(tab)).toMatchObject({ host: host.id, project: null });
+    expect(app.tabs.tabPlace(tab)).toMatchObject({ host: host.id, project: null });
   });
 
   it("removes a mapping from Session info when the attached tab lives in Home", async () => {
@@ -566,11 +626,11 @@ describe("Assign session", () => {
     await show(app, host);
     const session = inventory.sessions.find((s) => s.id === "$0")!;
     const key = { instance: session.instance, runtimeId: session.id };
-    app.attachRuntimeSession(host.id, key, session.witness ?? 0);
+    app.tabs.attachRuntimeSession(host.id, key, session.witness ?? 0);
     const tab = app.workspace.activeTab!;
     expect(tab.host).toBeNull();
     await app.inventory!.setMapping(host.id, key, ops.id);
-    app.showSessionInfo(tab.id);
+    app.tabs.showSessionInfo(tab.id);
     const info = page.getByRole("dialog", { name: "build", exact: true });
     await info.getByRole("button", { name: "Remove mapping" }).click();
     await expect

@@ -3,6 +3,103 @@
 Measurements that back performance claims. Each entry records the build, the
 machine, and the exact command, so it can be repeated.
 
+## Large-list budgets
+
+The List performance job runs one Chromium worker against a production build of the desktop
+shell with the in-memory E2E adapters. Each case gets a fresh browser context.
+
+| Interaction | Fixture and measurement | Budget |
+| --- | --- | --- |
+| Host search | 10,000 hosts and 2,000 projects, p95 of 24 searches from input to layout of the matching row | < 60 ms |
+| Host tree scroll | The same tree, 180 animation-frame intervals while scrolling, dropped share at 60 Hz | < 5% |
+| Palette keystroke | Exactly 2,000 commands, p95 of 24 one-character edits alternating broad and narrow matches, through layout of the active option | < 16 ms |
+| Agents regroup | 500 sessions, p95 from delivery of each of 50 status changes scheduled 20 ms apart to the updated group in the DOM | < 16 ms |
+| File tree open | 5,000 entries, from delivery of the directory listing to layout of the first file | < 100 ms |
+| Changes open | 5,000 modified files, from delivery of Git status to layout of the first change | < 100 ms |
+
+The Changes panel uses the file tree's open budget. The checks also exercise the last host,
+file and change, wrap keyboard selection in the palette, and check session identity and order
+during the burst. The Playwright log prints each measured value.
+
+The commands run from `apps/desktop` with the pinned dependencies and Playwright Chromium installed.
+
+```sh
+export TAUMINUS_LIST_BENCH=1
+pnpm exec vite build --mode e2e --config e2e/list-bench.config.ts
+pnpm exec playwright test --workers=1
+```
+
+## Editor and diff budgets
+
+The native Bench workflow opens 50,000 generated lines through the editor store,
+inserts 100 characters into CodeMirror, and opens 5,000 changed Git lines in
+each layout. Timers start when the file or diff reply arrives, or when text
+input is sent. A task posted from the first frame containing the expected
+text samples the time after that rendering update. The editor occupies one
+terminal pane's rectangle. The other pane receives `xtask flood text 100 editor`
+through its local shell. Each platform
+writes its measurements and budget verdicts to `bench-out/editor.md`.
+
+### Release measurements on the hosted runners
+
+All four jobs at `b131262d` built the release application and published seven terminal scenarios plus editor measurements. Each job used the standard hosted runner selected by the Bench workflow. [Native matrix 47991569395](https://github.com/hofang42/tauminus/actions/runs/47991569395)
+
+| Runner | Open 50k lines (ms) | Key p95 (ms) | Unified / split diff (ms) | Typing fps / dropped | 100 MiB fps / dropped |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linux, WebKitGTK | 98.0 | 5.0 | 117.0 / 182.0 | 111.75 / 0.00% | 65.81 / 0.00% |
+| Windows, WebView2 | 55.8 | 17.5 | 50.3 / 80.9 | 64.00 / 0.00% | 63.95 / 0.08% |
+| macOS, auto | 231.0 | 25.0 | 187.0 / 159.0 | 59.91 / 1.38% | 60.01 / 1.09% |
+| macOS, DOM | 305.0 | 25.0 | 211.0 / 252.0 | 59.88 / 1.06% | 58.64 / 7.14% |
+
+Linux passed every editor and terminal runtime gate. Windows missed the editor key p95 budget of under 16 ms. Both macOS renderers missed the editor open and key p95 budgets. The DOM renderer also dropped 7.14% of frames during the neighbouring 100 MiB flood, above the 5% limit, and missed separate terminal frame and latency budgets in the 500 MiB flood and simultaneous flood rounds. All four jobs failed the cold JavaScript gate. The previous run at `bf0a891c` also produced all four native reports. [Previous run 47988392655](https://github.com/hofang42/tauminus/actions/runs/47988392655)
+
+### Earlier release measurements on Linux, Windows and Intel macOS
+
+Linux and Windows ran commit `7352b919`. GitHub could not allocate either hosted macOS arm64 runner. The macOS 26 Intel build used the same application code at `23c9657d`, with a change to the runner matrix. [Linux and Windows run](https://github.com/hofang42/tauminus/actions/runs/47955106713) / [macOS Intel run](https://github.com/hofang42/tauminus/actions/runs/47958169429)
+
+| Runner | Open 50k lines (ms) | Key p95 (ms) | Unified / split diff (ms) | Typing fps / dropped | 100 MiB fps / dropped |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linux, WebKitGTK | 163.0 | 9.0 | 170.0 / 188.0 | 107.21 / 0.00% | 61.82 / 0.65% |
+| Windows, WebView2 | 68.6 | 18.0 | 72.5 / 84.1 | 64.01 / 0.00% | 64.00 / 0.00% |
+| macOS Intel, auto | 1437.0 | 32.0 | 508.0 / 474.0 | 29.98 / 50.37% | 29.58 / 50.70% |
+| macOS Intel, DOM | 476.0 | 29.0 | 188.0 / 439.0 | 29.60 / 50.86% | 30.00 / 50.00% |
+
+Linux met every editor runtime budget. Windows missed only the key p95 target of under 16 ms. The Intel auto renderer missed every editor runtime budget. The Intel DOM renderer met the unified diff budget and missed the others. Linux, Windows and macOS DOM published downloadable artifacts. The Intel auto job printed the measurements before its artifact upload failed with `ENOTFOUND`. These runs establish the missed budgets. The native cause of the latency remains open. [macOS auto job log](https://github.com/hofang42/tauminus/actions/runs/47958169429/job/147113354782)
+
+Local comparison on Windows build 26300, Ryzen 5 6600H, Playwright 1.65.1
+headless Chromium, using the development frontend and a 32 × 12 xterm.
+The browser fixture sent the 100 MiB directly to xterm in 54,272-byte writes.
+
+| Measurement | Windows Chromium | Budget |
+| --- | ---: | ---: |
+| First text in a 50,000-line file | 118.2 ms | < 200 ms |
+| Input to rendered text, p95 of 100 | 19.3 ms | < 16 ms |
+| Frames while typing | 60.0 fps, 0.0% dropped | ≥ 57 fps, ≤ 5% dropped |
+| Frames during 100 MiB of output | 60.0 fps, 0.0% dropped | ≥ 57 fps, ≤ 5% dropped |
+| First changed line, unified / side by side | 216.5 / 125.8 ms | < 300 ms each |
+
+The local p95 exceeded the budget by 3.3 ms. WebView2, WKWebView and
+WebKitGTK measurements use the release build and the native terminal path.
+
+### Cold JavaScript downloads
+
+The production bundle test starts at the dynamic import used to open the editor
+or select a language. It sums the gzip level 9 sizes of the files reached by
+static imports, including any facade. It counts each file once, excluding files
+already loaded at startup and, for languages, by the editor.
+
+| First use | Uncached gzip bytes | Budget | Result |
+| --- | ---: | ---: | --- |
+| Editor | 114,218 | < 110,000 | Missed |
+| Markdown after editor startup | 85,254 | < 75,000 | Missed |
+| Largest other language (HTML) | 69,960 | < 75,000 | Passed |
+
+Run `pnpm exec vitest run --project build src/features/editor/bundle.test.ts`
+from `apps/desktop` to reproduce the totals. The default suite reports the two
+known misses tracked in #224 and enforces every other language budget and
+the lazy-loading checks. The Bench workflow sets `TAUMINUS_BENCH_BUNDLE=1`
+to enforce every budget after collecting the native runtime measurements.
+
 ## 2026-10-21: local shell output through the full pipeline
 
 - Build: debug (`tauri build --debug --no-bundle`), commit of the skeleton.
@@ -330,3 +427,51 @@ The hidden-root baseline on Intel macOS ran at 30.0 fps (auto) and 30.2 fps
 the input-latency limit in all three simultaneous flood rounds. Post-round RSS
 stayed within 50 MiB on all four jobs. The macOS result blocks the M11-11
 sign-off. [Performance follow-up #429](https://github.com/KKloudTarus/tauminus/issues/429)
+
+For a repeat macOS run, `display-power.txt` records the display mode reported
+by macOS and the active power policies. A runner can omit the display refresh
+rate. The blank-page frame count measures WebKit's actual callback cadence.
+
+Each flood logs the last probe and the actual nearest-rank p99 sample, with
+zero-based input indices. Equal durations retain input order. Stage times use
+the page's `performance.timeOrigin + performance.now()` clock. Frame times
+use the same origin and the animation frame's timestamp.
+
+`firstOutputAt` is the first nonempty IPC message on the quiet pane after
+input. It can belong to an earlier key or its backspace. `echoOutputAt` is the
+arrival of the IPC message that wrote the expected key into the target cell.
+`echoParsedAt` records the write callback that changed that cell. The probe
+confirms the echo when the cursor is just past the key, even if a later
+write moved it there. A missing stage is null. `finishedAt` is the matching
+row render when `rendered` is true, or the timeout callback otherwise. Both
+outcomes count toward p99.
+The completion timestamp is when the benchmark observes the flood marker.
+
+Probes alternate two ASCII letters and erase each with a backspace. A
+delayed echo of one letter cannot satisfy a probe for the other. If both
+letters are outstanding, the probe repeats the latest one, records
+`ambiguous: true` and counts a timeout. Seeing that repeat allows the next
+probe to use the other letter again because the quiet shell processes input
+in order. After a log note, the next probe waits for the note's completion
+marker and the new shell prompt before it starts the input clock.
+
+## 2026-12-08: full-shell terminal budgets on the standard hosted runners
+
+Each job at `b131262d` ran four panes with Hosts, Agents and the Inspector open.
+All four jobs verified that the busy spinner turned. Windows and both macOS jobs
+requested reduced motion. Each row below is one native run. Drops and p99 in the
+last three rounds show the largest value of each metric independently. The RSS
+limit applies to the change from the preceding round. [Native run 47991569395](https://github.com/hofang42/tauminus/actions/runs/47991569395)
+
+| Platform | Blank / idle dropped | Plain 500 MiB dropped / p99 | Spinner 500 MiB dropped / p99 | Three rounds, worst dropped / p99 | Post-round webview RSS (MiB) | Terminal gate |
+|---|---:|---:|---:|---:|---:|---|
+| Linux, auto | 0% / 0% | 0% / 25 ms | 0% / 17 ms | 0.237% / 25 ms | 387, 394, 357 | Passed |
+| Windows, auto | 0% / 0% | 0% / 17.8 ms | 0% / 17.9 ms | 0.052% / 39.1 ms | 359, 330, 310 | Passed |
+| macOS, auto | 0.327% / 0% | 2.613% / 40 ms | 0.476% / 23 ms | 3.315% / 38 ms | 402, 402, 403 | Passed |
+| macOS, DOM | 0.654% / 0.818% | 2.509% / 55 ms | 1.959% / 32 ms | 6.28% / 93 ms | 368, 369, 369 | Missed |
+
+Linux and Windows dropped zero frames at full-shell idle. All four jobs stayed
+within 50 MiB between successive rounds. macOS DOM exceeded the 50 ms input
+p99 limit in the plain flood (55 ms), round two (69 ms) and round three (93 ms).
+Round three also dropped 6.280% of frames, above the 5% limit. The macOS
+performance investigation remains open. [Issue #429](https://github.com/KKloudTarus/tauminus/issues/429)

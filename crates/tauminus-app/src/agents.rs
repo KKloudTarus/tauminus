@@ -304,6 +304,8 @@ pub struct AgentRow {
     pub attached: Option<SessionId>,
     /// The result is Completed or Failed and this device has not shown it.
     pub unseen: bool,
+    /// The same result against the phone layout's seen mark.
+    pub phone_unseen: bool,
     /// Changes on the first status confirmation after a cancel request on this device.
     pub cancel_report: u32,
     /// Stored beside the record to resume it, never its identity (1-R15).
@@ -573,7 +575,7 @@ struct Record {
     confirmed_rule: Option<(Evidence, crate::ports::RuleRef)>,
     outranked_rule: Option<(Evidence, crate::ports::RuleRef)>,
     attached: Option<SessionId>,
-    seen_serial: u64,
+    seen_serial: [u64; 2],
     // Bind display text to the exact observed prompt; gaps, detach and status
     // transitions invalidate it even when another question has the same kind.
     question: Option<(u64, HostTime, String)>,
@@ -909,7 +911,8 @@ impl Book {
                     .then(|| (*asked, text.clone()))
                 }),
             attached: record.attached,
-            unseen: record.state.is_unseen(record.seen_serial),
+            unseen: record.state.is_unseen(record.seen_serial[0]),
+            phone_unseen: record.state.is_unseen(record.seen_serial[1]),
             cancel_report: record.cancel_report,
             conversation: record.conversation.clone(),
             tracking: self.tracking_of(key, record),
@@ -1106,7 +1109,7 @@ impl AgentSessions {
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
-                seen_serial: 0,
+                seen_serial: [0; 2],
                 question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
@@ -1147,7 +1150,7 @@ impl AgentSessions {
                             folder: found.folder,
                             state: AgentState::launched(HostTime::default()),
                             attached: None,
-                            seen_serial: 0,
+                            seen_serial: [0; 2],
                             question: None,
                             report_after_cancel: false,
                             cancel_report: 0,
@@ -1225,7 +1228,7 @@ impl AgentSessions {
                 folder: start.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
-                seen_serial: 0,
+                seen_serial: [0; 2],
                 question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
@@ -1265,7 +1268,7 @@ impl AgentSessions {
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
-                seen_serial: 0,
+                seen_serial: [0; 2],
                 question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
@@ -1313,7 +1316,7 @@ impl AgentSessions {
                 folder: None,
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
-                seen_serial: 0,
+                seen_serial: [0; 2],
                 question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
@@ -2289,7 +2292,7 @@ impl AgentSessions {
                 folder: request.folder,
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
-                seen_serial: 0,
+                seen_serial: [0; 2],
                 question: None,
                 report_after_cancel: false,
                 cancel_report: 0,
@@ -2807,9 +2810,33 @@ impl AgentSessions {
     /// # Errors
     /// [`AgentError::NotFound`].
     pub fn seen(&self, key: &SessionKey) -> Result<(), AgentError> {
+        self.seen_on(key, crate::state::DeviceClass::Desktop, None)
+            .map(|_| ())
+    }
+
+    /// Marks only the observed result on the device class that displayed it.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`].
+    pub fn seen_on(
+        &self,
+        key: &SessionKey,
+        device: crate::state::DeviceClass,
+        observed: Option<u64>,
+    ) -> Result<bool, AgentError> {
+        let mut matched = false;
         self.update(key, |record| {
-            record.seen_serial = record.state.result_serial();
-        })
+            let serial = record.state.result_serial();
+            if observed.is_none_or(|seen| seen == serial) {
+                let index = match device {
+                    crate::state::DeviceClass::Desktop => 0,
+                    crate::state::DeviceClass::Phone => 1,
+                };
+                record.seen_serial[index] = serial;
+                matched = true;
+            }
+        })?;
+        Ok(matched)
     }
 
     /// The record some launch pane of `launches` belongs to, on `key`'s host and
@@ -2958,6 +2985,13 @@ impl AgentSessions {
     /// a session flags it, so no password or agent forwarding goes to it.
     pub fn is_agent(&self, key: &SessionKey) -> bool {
         self.book().records.contains_key(key)
+    }
+
+    /// Current row for one exact identity, including whether its result has been seen.
+    #[must_use]
+    pub fn row(&self, key: &SessionKey) -> Option<AgentRow> {
+        let book = self.book();
+        book.records.get(key).map(|record| book.row(key, record))
     }
 
     /// Follows the link to `host`: every time it stops being usable the

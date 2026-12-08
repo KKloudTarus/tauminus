@@ -16,6 +16,7 @@ use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 use crate::{Paths, install, specta_builder};
 
 mod identity_delete;
+mod status_subscriptions;
 
 pub(crate) struct Scratch(std::path::PathBuf);
 
@@ -1216,7 +1217,7 @@ fn triggers_fire_on_lines_and_notify_only_from_the_backend_s_own_text() {
     let shown = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
     let notices = tauri::Manager::state::<crate::notices::Notices>(&app);
     let seen = Arc::clone(&shown);
-    notices.set_show(Box::new(move |title, body| {
+    notices.set_show(Box::new(move |title, body, _sound| {
         seen.lock().unwrap().push((title, body));
         Ok(())
     }));
@@ -4639,6 +4640,9 @@ fn named_workspaces_round_trip_through_state_db() {
             "id": "t1", "hostId": "removed", "projectId": "api", "kind": "agent", "title": "Watch",
             "tree": {"kind":"pane", "launch":{"kind":"session", "hostId":"removed",
                 "instance":"tmux:21:100", "runtimeId":"$7", "witness":123.0, "detached":false}}
+        }, {
+            "id": "t2", "hostId": "removed", "projectId": "api", "kind": "preview", "title": "Web preview",
+            "tree": {"kind":"pane", "launch":{"kind":"preview", "rule":"web"}}
         }],
         "activeTab":"t1", "selections":[{"projectId":"api","tabId":"t1"}]
     });
@@ -4657,7 +4661,11 @@ fn named_workspaces_round_trip_through_state_db() {
     let copy = &loaded["workspace"];
     let tab = &copy["tabs"][0];
     assert_ne!(tab["id"], "t1");
-    assert_eq!(tab["tree"], workspace["tabs"][0]["tree"]);
+    let mut session = workspace["tabs"][0]["tree"].clone();
+    session["launch"]["conversation"] = Value::Null;
+    assert_eq!(tab["tree"], session);
+    assert_eq!(copy["tabs"][1]["tree"], workspace["tabs"][1]["tree"]);
+    assert_eq!(copy["tabs"][1]["kind"], "preview");
     assert_eq!(tab["kind"], "agent");
     assert_eq!(tab["hostId"], "removed");
     assert_eq!(tab["projectId"], "api");

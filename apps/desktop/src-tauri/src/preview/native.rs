@@ -34,7 +34,10 @@
 //! 5. A native file drop reaches the preview page without reaching the app's drop handler.
 //! 6. Closing the view removes the webview and its data directory.
 //!
-//! One test: the engine starts once per process. It makes a private 0700
+//! The M8 demo also checks that a click inside the preview reaches the
+//! heading of the page used in the SFTP transfer test.
+//!
+//! Each engine test starts once per process. It makes a private 0700
 //! directory with `mkdir` (never a predictable name, never a removal first),
 //! refuses a symlink or a directory another user owns, and runs itself again
 //! as a child whose HOME and XDG directories are inside it.
@@ -269,6 +272,22 @@ fn serve(
             ("200 OK", String::new())
         }
         (_, "/probe") => ("200 OK", page(&format!("probe{}", probe_script(names)))),
+        (_, "/index.html") => (
+            "200 OK",
+            format!(
+                "{}{}",
+                include_str!("../../../../../crates/tauminus-ssh/tests/fixtures/m8-index.html"),
+                r"<script>
+const report = (who, data) => fetch('/report?who=' + who, {
+  method: 'POST', body: JSON.stringify(data)
+});
+addEventListener('click', e => report('m8-click', {
+  trusted: e.isTrusted, title: document.title, tag: e.target.tagName, text: e.target.innerText
+}));
+report('m8-ready', true);
+</script>"
+            ),
+        ),
         (_, "/action") => ("200 OK", action_page()),
         (_, "/main") => (
             "200 OK",
@@ -581,13 +600,11 @@ fn verify_private(dir: &Path) {
 /// the engine reads those variables when it starts. The profile the engine
 /// keeps for the shipped identifier then lands in the directory and not
 /// in the developer's home (the check is in the module docs).
-#[test]
-#[ignore = "needs WebKitGTK, Xvfb and native input tools: see the module docs"]
-fn the_native_engine_keeps_the_preview_apart_from_the_app() {
+fn on_private_display(test: &str, run: fn(&Path)) {
     if let Some(dir) = std::env::var_os(CHILD_DIR) {
         let dir = PathBuf::from(dir);
         verify_private(&dir);
-        run_native(&dir);
+        run(&dir);
         return;
     }
     let dir = private_dir();
@@ -611,7 +628,7 @@ fn the_native_engine_keeps_the_preview_apart_from_the_app() {
         .arg("-a")
         .arg(std::env::current_exe().unwrap())
         .args([
-            "preview::native::the_native_engine_keeps_the_preview_apart_from_the_app",
+            test,
             "--exact",
             "--ignored",
             "--test-threads=1",
@@ -655,14 +672,7 @@ fn profile_files(dir: &Path) -> Vec<String> {
     found
 }
 
-/// The checks, in the child, below `dir`.
-fn run_native(dir: &Path) {
-    use webkit2gtk::{SettingsExt as _, WebViewExt as _};
-
-    let mut names: Vec<&'static str> = COMMANDS.to_vec();
-    names.extend(PLUGIN_COMMANDS);
-    let fixture = Fixture::start(names.clone());
-
+fn native_app(dir: &Path) -> App<Wry> {
     let paths = Paths {
         config_dir: dir.join("config"),
         local_data_dir: dir.join("local"),
@@ -680,6 +690,62 @@ fn run_native(dir: &Path) {
         .build(tauri::generate_context!(test = true))
         .expect("the app builds with the shipped context");
     pump(&mut app, 500);
+    app
+}
+
+#[test]
+#[ignore = "needs WebKitGTK, Xvfb and xdotool"]
+fn m8_preview_shows_the_transferred_fixture_page() {
+    on_private_display(
+        "preview::native::m8_preview_shows_the_transferred_fixture_page",
+        |dir| {
+            let mut app = native_app(dir);
+            let fixture = Fixture::start(vec![]);
+            let host = TauriPreviewHost::new(app.handle().clone(), dir.join("local/preview"));
+            let label = "preview-1";
+            host.create(label, fixture.port, bounds(), Arc::new(|_| {}))
+                .unwrap();
+            host.place(label, bounds()).unwrap();
+            host.navigate(
+                label,
+                &format!("http://127.0.0.1:{}/index.html", fixture.port),
+            )
+            .unwrap();
+            assert_eq!(next_report(&mut app, &fixture, "m8-ready", 10), true);
+            let [x, y] = screen_point(&app, bounds().x + 50.0, bounds().y + 35.0);
+            assert!(
+                Command::new("xdotool")
+                    .args(["mousemove", &x, &y, "click", "1"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                next_report(&mut app, &fixture, "m8-click", 10),
+                json!({"trusted": true, "title": "M8 demo", "tag": "H1", "text": "Copied over SFTP"})
+            );
+            host.close(label).unwrap();
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs WebKitGTK, Xvfb and native input tools: see the module docs"]
+fn the_native_engine_keeps_the_preview_apart_from_the_app() {
+    on_private_display(
+        "preview::native::the_native_engine_keeps_the_preview_apart_from_the_app",
+        run_native,
+    );
+}
+
+/// The isolation checks, in the child, below `dir`.
+fn run_native(dir: &Path) {
+    use webkit2gtk::{SettingsExt as _, WebViewExt as _};
+
+    let mut names = COMMANDS.to_vec();
+    names.extend(PLUGIN_COMMANDS);
+    let fixture = Fixture::start(names.clone());
+    let mut app = native_app(dir);
     let main = app
         .get_webview("main")
         .expect("the main window of the shipped configuration has its webview");
@@ -693,7 +759,11 @@ fn run_native(dir: &Path) {
     host.create(
         "preview-1",
         fixture.port,
-        bounds(),
+        Bounds {
+            width: 0.0,
+            height: 0.0,
+            ..bounds()
+        },
         Arc::new(move |event| sink.lock().unwrap().push(event)),
     )
     .expect("add_child works on the main window of the shipped configuration");
@@ -707,6 +777,10 @@ fn run_native(dir: &Path) {
     println!("engine: the page runs: {hello}");
     let probe = next_report(&mut app, &fixture, "preview", 30);
     println!("engine: probe {probe}");
+    host.place("preview-1", bounds()).unwrap();
+    assert!(events.lock().unwrap().iter().any(|event| {
+        matches!(event, PreviewEvent::Page { address: Some(address), loading: false } if address == &format!("{origin}/probe"))
+    }), "the checked tab did not receive its loaded address");
     assert_eq!(probe["cookie"], "pv=1", "preview could not set its cookie");
     assert_eq!(probe["storage"], "1");
     assert_eq!(probe["tauri"], json!("undefined"), "window.__TAURI__");
@@ -775,9 +849,20 @@ fn run_native(dir: &Path) {
 
     // 3. Navigation off the origin, popups and downloads.
     for path in ["/redirect", "/redirect-tauri", "/assign", "/meta"] {
+        let first = events.lock().unwrap().len();
         host.navigate("preview-1", &format!("{origin}{path}"))
             .unwrap();
         pump(&mut app, 2500);
+        if path == "/redirect" {
+            let events = events.lock().unwrap();
+            let recent = &events[first..];
+            let refused = recent.iter().position(|event| {
+                matches!(event, PreviewEvent::Blocked { url, .. } if url.ends_with("/blocked-redirect"))
+            }).expect("the 302 target must be refused");
+            assert!(recent[refused + 1..].iter().any(|event| {
+                matches!(event, PreviewEvent::Page { address: Some(url), loading: false } if url == &format!("{origin}/after"))
+            }), "WebKitGTK did not finish on the previous checked page: {recent:?}");
+        }
     }
     host.navigate("preview-1", &format!("{origin}/resources"))
         .unwrap();
@@ -808,7 +893,7 @@ fn run_native(dir: &Path) {
         .iter()
         .filter_map(|e| match e {
             PreviewEvent::Blocked { url, .. } => Some(url.clone()),
-            PreviewEvent::Failed(_) => None,
+            PreviewEvent::Failed(_) | PreviewEvent::Page { .. } => None,
         })
         .collect();
     println!("engine: blocked and reported {blocked:?}");
