@@ -331,6 +331,7 @@ impl LaunchGuard {
     pub async fn start_guarded<F>(
         self: &Arc<Self>,
         host: &HostId,
+        project: Option<&tauminus_domain::ProjectId>,
         cli: AgentCli,
         start: impl FnOnce() -> F,
     ) -> Result<AgentStarted, AgentRuntimeError>
@@ -343,11 +344,12 @@ impl LaunchGuard {
             .map_err(AgentRuntimeError::Unavailable)?;
         let started = start().await?;
         let _ = self
-            .launched(
+            .launched_scoped(
                 admission,
                 started.key.clone(),
                 started.agent.as_str(),
                 cli.name(),
+                project,
             )
             .await;
         Ok(started)
@@ -362,11 +364,33 @@ impl LaunchGuard {
     /// [`RegisterError`] when the broker did not take the agent.
     pub async fn launched(
         &self,
-        mut admission: Admission,
+        admission: Admission,
         session: SessionKey,
         agent: &str,
         name: &str,
     ) -> Result<(), RegisterError> {
+        self.launched_scoped(admission, session, agent, name, None)
+            .await
+    }
+
+    async fn launched_scoped(
+        &self,
+        mut admission: Admission,
+        session: SessionKey,
+        agent: &str,
+        name: &str,
+        project: Option<&tauminus_domain::ProjectId>,
+    ) -> Result<(), RegisterError> {
+        let scope = super::run::Scope {
+            token: None,
+            session: format!(
+                "{}/{}/{}",
+                admission.host.as_str(),
+                session.instance.as_str(),
+                session.runtime_id.as_str()
+            ),
+            project: project.map(ToString::to_string),
+        };
         {
             let mut ledger = self.ledger();
             ledger.give_back(&admission.host);
@@ -382,7 +406,7 @@ impl LaunchGuard {
         }
         admission.open = false;
         self.broker
-            .register(&admission.host, agent, None, name)
+            .register_scoped(&admission.host, agent, None, name, Some(scope))
             .await
     }
 

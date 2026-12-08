@@ -20,6 +20,7 @@ import type { MenuAnchor } from "@/design/Menu.tsx";
 import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ringBell } from "@/features/terminal/bell.ts";
 import { connectionOf, linkReason, liveState } from "@/features/hosts/host-status.ts";
+import { ACTIVITY_RANK, type Activity } from "@/features/terminal/activity.ts";
 import { RestoreFolderError, TerminalController } from "@/features/terminal/controller.ts";
 import type { RecordedCommand } from "@/features/terminal/recorder.ts";
 import { ZmodemHub } from "@/features/terminal/zmodem.ts";
@@ -60,9 +61,12 @@ import { type HostSessions, type LiveSnapshot, snapshotOf } from "@/features/hos
 import type { AddHostMode } from "@/features/hosts/add-host.ts";
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
+import { type HostImpact, computeHostImpact } from "@/features/hosts/host-impact.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
 import { InventoryStore } from "@/features/hosts/inventory-store.ts";
-import { agentKeyId } from "@/ipc/agents.ts";
+import { plainAgentSpec, rememberPaneConversation, resumeLostPane } from "./agent-conversation.ts";
+import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
+import { HeldCalls } from "@/features/agents/held-calls.ts";
 import { AgentsStore } from "@/features/agents/agents-store.ts";
 import { AvatarStore } from "@/features/hosts/avatar-store.ts";
 import { ProjectsStore } from "@/features/hosts/projects-store.ts";
@@ -78,6 +82,7 @@ import { VaultStore } from "@/features/vault/vault-store.ts";
 import { SyncStore } from "@/features/sync/sync-store.ts";
 import { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ForwardsStore } from "@/features/forwards/forwards-store.ts";
+import { describeRule } from "@/features/forwards/rules.ts";
 import { SnippetsStore, editableInput } from "@/features/snippets/snippets-store.ts";
 import { TriggersStore } from "@/features/triggers/triggers-store.ts";
 import { type Capture, CapturesStore, SendLimiter } from "@/features/triggers/captures-store.ts";
@@ -228,13 +233,20 @@ interface ShellState {
         section?: "SFTP" | "Keys & vaults" | "Tunnels" | "Terminal tools";
         snippet?: { id: string; target: SnippetTarget };
         terminalTab?: "History" | "Session logs";
+        vaultTab?: "Identities" | "Known hosts";
         tunnelProject?: string;
+        queueExpanded?: boolean;
       }
     | undefined;
+  /** The saved host whose delete question is open (spec 4.1-R6). */
+  deletingHost?: string | undefined;
   /** The guard helper dialog, on this saved host: Install helper or Update helper. */
   guardHelper?: string | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
+  /** Offscreen session tabs whose agent window currently has no pane controller. */
+  unshownWindowActivity: ReadonlyMap<string, Activity>;
+  needsInputOpen: boolean;
   paletteOpen: boolean;
   paletteScope: PaletteScope;
   tabLauncher: TabLauncher | undefined;
@@ -242,6 +254,7 @@ interface ShellState {
   sidebar: SidebarLayout;
   /** The Inspector's width, saved per device in `state.db`. */
   inspectorWidth: number;
+  capturesOpen: boolean;
   /** The layout the frame is in; a narrow window shows the rail and the tree as a sheet. */
   frameMode: FrameMode;
   /** Whether the narrow window's tree sheet is open. Never saved. */
@@ -375,6 +388,7 @@ export class AppShell {
    * the tab strip reads a tab's live status through.
    */
   readonly agentSessions: AgentsStore | undefined;
+  readonly heldCalls: HeldCalls;
   /** The projects the host tree shows. */
   readonly projects: ProjectsStore;
   /** Each project row's forge mark and GitHub owner avatar. */
@@ -567,7 +581,30 @@ export class AppShell {
         )
       : undefined;
     this.agentSessions = options.agentSessions ? new AgentsStore(options.agentSessions) : undefined;
-    this.agentSessions?.start();
+    this.heldCalls = new HeldCalls(
+      this.guard,
+      (reason) => this.toast(reason),
+      (call) => {
+        const row = this.agentSessions
+          ?.backendRows()
+          .find((agent) => agent.key.hostId === call.hostId && agent.agent === call.agent);
+        const key = row && agentKeyId(row.key);
+        if (key && (this.#watchShownKey === key || this.agentSessions?.isCancelling(key))) return;
+        const scope = JSON.stringify([
+          "held tool call",
+          call.hostId,
+          row?.projectId ?? key ?? call.agent,
+        ]);
+        if (this.#notices.allow(scope, Date.now()) === true)
+          this.toast("An agent needs permission to run a tool call.");
+      },
+    );
+    if (this.agentSessions) {
+      const agents = this.agentSessions;
+      this.heldCalls.subscribe(() => agents.setHeldCalls(this.heldCalls.getSnapshot()));
+      this.heldCalls.start();
+      agents.start();
+    }
     this.projects = new ProjectsStore(options.projects);
     this.avatars = new AvatarStore(options.projects);
     // Each list the backend sends drops the avatars of projects and paths
@@ -578,7 +615,17 @@ export class AppShell {
     });
     this.tree = new TreeState(options.layout, (message) => this.hosts.notify(message));
     this.localOs = localOsOf(options.userAgent);
-    this.vault = new VaultStore(options.vault, undefined, options.storage);
+    this.vault = new VaultStore(
+      options.vault,
+      undefined,
+      options.settings ? undefined : options.storage,
+      options.settings
+        ? async (minutes) => {
+            const views = await options.settings!.set("vault.idleMinutes", minutes);
+            this.settings.take(views);
+          }
+        : undefined,
+    );
     this.files = options.files;
     this.forwards = options.forwards
       ? new ForwardsStore(options.forwards, (retry) => this.unlockVaultThen(retry))
@@ -590,6 +637,7 @@ export class AppShell {
           void this.hosts.load();
           void this.projects.load();
           void this.snippets?.load();
+          void this.settings.load();
         })
       : undefined;
     this.triggers = options.triggers
@@ -613,11 +661,14 @@ export class AppShell {
     this.runtime = options.runtime;
     this.#defaultRuntime = options.defaultRuntime ?? (() => "plain");
     this.#state = {
+      unshownWindowActivity: new Map(),
+      needsInputOpen: false,
       paletteOpen: false,
       paletteScope: "all",
       tabLauncher: undefined,
       sidebar: legacySidebar(options.storage),
       inspectorWidth: INSPECTOR_WIDTH,
+      capturesOpen: false,
       frameMode: "wide",
       navSheet: false,
       addingHost: false,
@@ -679,12 +730,8 @@ export class AppShell {
       this.#syncHostLinks();
     });
     this.legacy = new LegacyBridge(() => this.focusActivePane());
-    this.legacy.whenClosed("sync", () => {
-      this.#afterReview = undefined;
-    });
-    // Loaded at start and kept current by each change; a failed load retries.
-    this.legacy.whenOpened("triggers", () => {
-      if (!this.triggers?.getSnapshot().loaded) void this.triggers?.load();
+    this.settings.controller.subscribe(() => {
+      if (this.settings.controller.request?.group !== "security") this.#afterReview = undefined;
     });
     // Under "system" the OS can switch light and dark at any time; the
     // terminals re-read their colors then, as they do for a chosen theme.
@@ -729,6 +776,7 @@ export class AppShell {
               }
             : undefined;
         const controller = new TerminalController(options.sessions, {
+          resumeConversation: () => resumeLostPane(this, paneId),
           restoredLocal: this.#openingSaved && spec?.kind === "local",
           ...(chooseProjectFolder ? { chooseFolder: chooseProjectFolder } : {}),
           ...((spec?.kind === "host" && (spec.folder !== undefined || spec.restoreProjectFolder)) ||
@@ -889,6 +937,7 @@ export class AppShell {
         // A secret typed into a session that went away ends with it: the next
         // session starts at its own prompt.
         controller.subscribe(() => {
+          rememberPaneConversation(this, paneId, controller);
           if (controller.getStatus().kind !== "running") this.#forget(paneId);
           this.#surface(paneId);
           if (spec?.kind === "runtime") this.#alreadyOpen(paneId, spec, controller);
@@ -928,6 +977,11 @@ export class AppShell {
     void this.migration?.load();
     this.tabNames = new TabNames(this.workspace);
     this.#startSeenWatch();
+    this.#stopConversations = this.agentSessions?.subscribe(() => {
+      this.workspace.forEachTerminal((terminal, pane) =>
+        rememberPaneConversation(this, pane, terminal),
+      );
+    });
     this.workspace.subscribe(() => this.#syncWatched());
     const discardDisabled = () =>
       this.workspace.forEachTerminal((pane) => {
@@ -1032,6 +1086,16 @@ export class AppShell {
       }
     });
     registerCommands(this);
+  }
+
+  openCaptures(): void {
+    this.closeStart(false);
+    this.#set({ ...this.#state, capturesOpen: true });
+  }
+
+  closeCaptures(): void {
+    this.#set({ ...this.#state, capturesOpen: false });
+    this.focusActivePane();
   }
 
   /**
@@ -1216,12 +1280,13 @@ export class AppShell {
   readonly #linkUnsubs = new Map<string, () => void>();
   readonly #clipboard: TextClipboard | undefined;
   readonly #history: HistoryClient | undefined;
+  #stopConversations: (() => void) | undefined;
   /** Stops the Agents seen watcher. */
   #stopSeenWatch: (() => void) | undefined;
   /** The result keys a `seen` call is already in flight for, so none repeats. */
   readonly #seenPending = new Set<string>();
-  /** Keys whose `seen` was rejected, with the `changedMs` it was blocked at: not retried until the next tab change, visibility change or new result. */
-  readonly #seenBlocked = new Map<string, number | null>();
+  /** Keys whose `seen` was rejected, with the result serial it was blocked at: not retried until the next tab change, visibility change or new result. */
+  readonly #seenBlocked = new Map<string, string>();
   /** The shown session key the watcher last saw, so the session becoming shown clears the override once. */
   #watchShownKey: string | undefined;
 
@@ -1260,6 +1325,10 @@ export class AppShell {
     return true;
   }
 
+  setNeedsInputOpen(open: boolean): void {
+    if (this.#state.needsInputOpen !== open) this.#set({ ...this.#state, needsInputOpen: open });
+  }
+
   setPaletteOpen(open: boolean, scope: PaletteScope = "all"): void {
     if (this.#state.paletteOpen !== open || this.#state.paletteScope !== scope) {
       this.#set({ ...this.#state, paletteOpen: open, paletteScope: scope });
@@ -1270,7 +1339,7 @@ export class AppShell {
    * user accepts `host`, or any host when it is not known. */
   reviewSyncThen(retry: () => void, host?: string): void {
     this.#afterReview = { retry, host };
-    this.legacy.open("sync");
+    this.settings.open({ group: "security" });
   }
 
   /** The sync dialog accepted `hosts`: run what waited for one of them. */
@@ -1278,7 +1347,8 @@ export class AppShell {
     const after = this.#afterReview;
     if (!after || hosts.length === 0) return;
     if (after.host !== undefined && !hosts.includes(after.host)) return;
-    this.legacy.close("sync");
+    this.#afterReview = undefined;
+    this.settings.controller.close();
     after.retry();
   }
 
@@ -1484,22 +1554,11 @@ export class AppShell {
   }
 
   openPlainAgent(request: AgentStartView, label: string, hostLabel: string): Opened {
-    // Pane splits and retries can copy this spec. Only the first open may start a process.
-    let pending: AgentStartView | undefined = request;
     return this.#opened(
       this.workspace.newTab(
         { host: request.hostId, project: request.projectId ?? HOME_PROJECT, kind: "agent" },
-        {
-          kind: "plain-agent",
-          hostId: request.hostId,
-          hostLabel,
-          label,
-          takeRequest() {
-            const first = pending;
-            pending = undefined;
-            return first;
-          },
-        },
+        plainAgentSpec(request, label, hostLabel),
+        request.folder ? { folder: request.folder } : undefined,
       ),
     );
   }
@@ -1724,6 +1783,7 @@ export class AppShell {
     }
     let declined = false;
     let confirmedHost: string | undefined;
+    let confirmedPrompt: object | undefined;
     const guard = target.host ? this.hosts.guardFor(target.host) : undefined;
     const unknownLine = () => !paste && guard?.prod() && controller.snippetLineUnknown;
     const clearLine = "Clear the current input with Ctrl+C before running a production snippet";
@@ -1733,6 +1793,7 @@ export class AppShell {
     }
     const confirm = async (request: GuardRequest) => {
       if (!live()) return false;
+      confirmedPrompt = controller.snippetPrompt;
       const accepted = await ask(request);
       declined = !accepted;
       if (accepted && request.typed) confirmedHost = request.host;
@@ -1757,6 +1818,8 @@ export class AppShell {
       observe,
       () => {
         if (unknownLine()) return clearLine;
+        if (!paste && guard?.prod() && confirmedPrompt !== controller.snippetPrompt)
+          return "The shell prompt changed. Run the snippet again to confirm.";
         return !paste && guard?.prod() && confirmedHost !== guard.name()
           ? "Production confirmation required"
           : undefined;
@@ -2529,9 +2592,15 @@ export class AppShell {
         case "unavailable":
           return unavailablePane(
             launch.label,
-            launch.reason === "connectionNotSaved"
-              ? "This pane was opened over a connection typed in by hand, which is not kept. Choose a saved host to open it."
-              : "This pane could not be opened again.",
+            launch.reason === "plainAgentExited"
+              ? "The previous agent terminal has ended."
+              : launch.reason === "plainAgent"
+                ? launch.conversation?.hostId === null
+                  ? "The previous local agent terminal has ended."
+                  : "The previous agent terminal cannot be reattached. The remote process is unverified."
+                : launch.reason === "connectionNotSaved"
+                  ? "This pane was opened over a connection typed in by hand, which is not kept. Choose a saved host to open it."
+                  : "This pane could not be opened again.",
             launch,
           );
         default: {
@@ -2579,6 +2648,7 @@ export class AppShell {
               label: host.label,
               key: { instance: launch.instance, runtimeId: launch.runtimeId },
               witness: launch.witness ?? 0,
+              ...(launch.conversation ? { conversation: launch.conversation } : {}),
               ...(launch.detached === true ? { detached: true } : {}),
               // A Herdr tab waits for the person's Rescan or Start core: a
               // restore runs no Herdr command, which could start a stopped core.
@@ -3095,6 +3165,34 @@ export class AppShell {
     return spec?.kind === "plain-agent" && isLive(terminal?.getStatus().kind)
       ? spec.key
       : undefined;
+  }
+
+  /** Route each report to its live pane, or to its session tab while another tmux window is shown. */
+  #markAgentActivity(row: AgentRowView, activity: "waiting" | "error"): void {
+    const plain = this.plainAgentPane(row.key);
+    if (plain) {
+      this.workspace.terminal(plain.pane)?.markAgentActivity(activity);
+      return;
+    }
+    const host = row.key.hostId;
+    if (host === null) return;
+    const key = this.runtimeTabs.keyForAgentPane(host, row.key, row.pane);
+    const tab = this.runtimeTabs.openTab(host, key);
+    if (!tab) return;
+    const pane =
+      row.pane === null || this.runtimeTabs.runtimeInfo(tab.focused)?.path === "pty"
+        ? this.workspace.terminal(tab.focused)
+        : paneIds(tab.root)
+            .map((id) => this.workspace.terminal(id))
+            .find((terminal) => terminal?.tmuxPane === row.pane);
+    if (pane) {
+      pane.markAgentActivity(activity);
+      return;
+    }
+    if (this.workspace.activeTab?.id === tab.id) return;
+    const marks = this.#state.unshownWindowActivity;
+    if (ACTIVITY_RANK[activity] <= ACTIVITY_RANK[marks.get(tab.id) ?? "idle"]) return;
+    this.#set({ ...this.#state, unshownWindowActivity: new Map(marks).set(tab.id, activity) });
   }
 
   /**
@@ -3886,6 +3984,14 @@ export class AppShell {
     });
   }
 
+  openTransferQueue(): void {
+    this.settings.controller.close();
+    this.#set({
+      ...this.#state,
+      hostTools: { host: null, edit: false, section: "SFTP", queueExpanded: true },
+    });
+  }
+
   openHostTools(
     id: string | null,
     edit = false,
@@ -3917,7 +4023,7 @@ export class AppShell {
     this.#set({ ...this.#state, hostTools: { host, edit: false, group: id } });
   }
 
-  openVault(): void {
+  openVault(vaultTab: "Identities" | "Known hosts" = "Identities"): void {
     this.settings.controller.close();
     this.#set({
       ...this.#state,
@@ -3925,6 +4031,7 @@ export class AppShell {
         host: this.#state.hostTools?.host ?? null,
         edit: false,
         section: "Keys & vaults",
+        vaultTab,
       },
     });
   }
@@ -3950,6 +4057,156 @@ export class AppShell {
 
   closeGuardHelper(): void {
     this.#set({ ...this.#state, guardHelper: undefined });
+  }
+
+  /**
+   * Opens the question that comes before a saved host is deleted: what is
+   * open on it, and whether to detach or end that. A host already gone, or
+   * with a delete pending, asks nothing.
+   */
+  askDeleteHost(id: string): void {
+    const { view, pendingDeletes } = this.hosts.getSnapshot();
+    if (!view.hosts.some((host) => host.id === id) || pendingDeletes.has(id)) return;
+    this.#set({ ...this.#state, deletingHost: id });
+  }
+
+  /** Closes the delete question and deletes nothing. */
+  cancelDeleteHost(): void {
+    if (this.#state.deletingHost === undefined) return;
+    this.#set({ ...this.#state, deletingHost: undefined });
+  }
+
+  /** Panes that belong to the host, including those in a shared tab under Home. */
+  #hostPanes(id: string): { tab: Tab; panes: PaneId[]; closes: boolean }[] {
+    return this.workspace.getSnapshot().tabs.flatMap((tab) => {
+      const all = paneIds(tab.root);
+      const panes = all.filter((pane) => {
+        const spec = this.workspace.terminal(pane)?.spec;
+        return (sessionHost(spec)?.id ?? (spec ? undefined : tab.host)) === id;
+      });
+      return panes.length ? [{ tab, panes, closes: panes.length === all.length }] : [];
+    });
+  }
+
+  /**
+   * What deleting host `id` touches now: its tabs, the live sessions in
+   * them, the tunnels that listen and the transfers that are not finished.
+   * `transfers` is what the last read of them said. O(T + P) for T tabs and
+   * P panes.
+   */
+  hostImpact(id: string, transfers: QuitTransfersState): HostImpact {
+    const names = this.tabNames.getSnapshot();
+    const tabs = this.#hostPanes(id).map(({ tab, panes, closes }) => ({
+      id: tab.id,
+      name: names.get(tab.id) || "Terminal",
+      closes,
+      panes: panes.map((paneId) => {
+        const pane = this.#closingPane(paneId);
+        return { spec: pane.spec, live: pane.live, detached: pane.detached === true };
+      }),
+    }));
+    const rules = this.hosts.getSnapshot().view.hosts.find((host) => host.id === id)?.forwards;
+    const tunnels: string[] = [];
+    for (const forward of this.forwards?.getSnapshot().running.values() ?? []) {
+      if (forward.host !== id || forward.port === null) continue;
+      const rule = rules?.find((item) => item.id === forward.rule);
+      tunnels.push(rule ? rule.label || describeRule(rule, forward.port) : forward.rule);
+    }
+    return computeHostImpact({
+      host: id,
+      tabs,
+      hostOf: (spec) => sessionHost(spec)?.id,
+      tunnels,
+      transfers,
+    });
+  }
+
+  /**
+   * Deletes saved host `id` after the question was answered: `end` ends
+   * the host's tmux and Herdr sessions first, `detach` leaves them running.
+   * Its other sessions end with their tabs, which close, and the host's
+   * tunnels and transfers stop with it (the backend does that with the
+   * delete). Rejects with the reason, and keeps the host and its tabs, when
+   * a session could not be ended or the delete failed. Nothing on the host's
+   * machine is deleted.
+   */
+  async deleteHost(id: string, how: "detach" | "end"): Promise<void> {
+    if (!this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) {
+      throw new Error("this host was already deleted");
+    }
+    const selected = this.#selectionIsOn(id);
+    const label = this.hosts.getSnapshot().view.hosts.find((host) => host.id === id)?.label ?? id;
+    if (how === "end")
+      await this.#endHostSessions(this.#hostPanes(id).flatMap(({ panes }) => panes));
+    let failure: unknown;
+    try {
+      await this.hosts.deleteHost(id);
+    } catch (error) {
+      // A list read after the failure that still holds the host means it
+      // stays, with its tabs. One that does not means it is gone, and its
+      // tabs have nothing left to run against: they close, and the failure
+      // is said once the dialog is gone.
+      if (this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) throw error;
+      failure = error;
+    }
+    for (const { tab, panes, closes } of this.#hostPanes(id)) {
+      if (closes) this.workspace.closeTab(tab.id);
+      else for (const pane of panes) this.workspace.closePane(pane);
+    }
+    this.workspace.rehomeTerminals(id);
+    if (this.#state.deletingHost === id) this.#set({ ...this.#state, deletingHost: undefined });
+    if (selected) this.#fallBackToHome();
+    if (failure !== undefined) this.#toast(`${label}: ${messageOf(failure)}`);
+  }
+
+  /**
+   * Ends each distinct live runtime session of the selected panes, one after the other
+   * so no two sign-in questions overlap. Throws at the first one it could
+   * not end.
+   */
+  async #endHostSessions(panes: readonly PaneId[]): Promise<void> {
+    const seen = new Set<string>();
+    for (const paneId of this.#runtimeEndPanes(panes)) {
+      const terminal = this.workspace.terminal(paneId);
+      if (terminal?.spec.kind === "runtime-new") {
+        const { label } = terminal.spec;
+        // oxlint-disable-next-line no-await-in-loop -- a create may already own a host session
+        await terminal.waitForOpenOrPrompt();
+        if (terminal.spec.kind === "runtime-new") {
+          throw new Error(`${label}: could not confirm the session ended; the host is kept`);
+        }
+      }
+      const key = this.runtimeTabs.sessionKeyOf(paneId);
+      if (key === undefined || seen.has(key)) continue;
+      seen.add(key);
+      // oxlint-disable-next-line no-await-in-loop -- one session at a time
+      const outcome = await this.runtimeTabs.end(paneId);
+      if (outcome.kind === "failed") throw new Error(`${outcome.message}; the host is kept`);
+      if (outcome.kind === "cancelled") {
+        throw new Error("A session needs you to sign in to end it; the host is kept");
+      }
+    }
+  }
+
+  /** Whether what the person looks at belongs to saved host `id`. */
+  #selectionIsOn(id: string): boolean {
+    const active = this.workspace.activeTab;
+    if (active && this.tabPlace(active).host === id) return true;
+    const { pickedProject, pickedHost } = this.#state;
+    if (pickedHost?.id === id) return true;
+    return (
+      pickedProject !== undefined &&
+      this.projects.getSnapshot().projects.some((p) => p.id === pickedProject && p.host === id)
+    );
+  }
+
+  /** Shows Home once the host that was shown is gone. */
+  #fallBackToHome(): void {
+    const home = this.projects
+      .getSnapshot()
+      .projects.find((p) => p.host === null && p.id === HOME_PROJECT);
+    this.#set({ ...this.#state, pickedProject: undefined, pickedHost: undefined });
+    if (home) this.selectProject(home);
   }
 
   /** The editor that `addHost` opened closed. */
@@ -4042,7 +4299,14 @@ export class AppShell {
    */
   #syncWatched(): void {
     const { tabs, activeTabId } = this.workspace.getSnapshot();
-    const { maximized } = this.#state;
+    const { maximized, unshownWindowActivity } = this.#state;
+    if (unshownWindowActivity.size) {
+      const retained = new Map(
+        [...unshownWindowActivity].filter(([id]) => id !== activeTabId && this.workspace.tab(id)),
+      );
+      if (retained.size !== unshownWindowActivity.size)
+        this.#set({ ...this.#state, unshownWindowActivity: retained });
+    }
     for (const tab of tabs) {
       for (const pane of paneIds(tab.root)) {
         this.workspace
@@ -4115,7 +4379,9 @@ export class AppShell {
     for (const unsub of this.#linkUnsubs.values()) unsub();
     this.#linkUnsubs.clear();
     this.inventory?.dispose();
+    this.#stopConversations?.();
     this.#stopSeenWatch?.();
+    this.heldCalls.dispose();
     this.agentSessions?.dispose();
     this.tabNames.dispose();
     this.workspace.dispose();
@@ -4264,10 +4530,10 @@ export class AppShell {
           if (id !== text) continue;
           if (
             this.#seenPending.has(id) ||
-            (this.#seenBlocked.has(id) && this.#seenBlocked.get(id) === row.changedMs)
+            (this.#seenBlocked.has(id) && this.#seenBlocked.get(id) === row.resultSerial)
           )
             continue;
-          const sent = row.changedMs;
+          const sent = row.resultSerial;
           this.#seenPending.add(id);
           void agents.client
             .seen(row.key)
@@ -4279,10 +4545,10 @@ export class AppShell {
               this.#seenPending.delete(id);
               // A new result that arrived while this `seen` was in flight was
               // skipped above, so check again. Only check when the row's
-              // changedMs moved on from the one sent, so it does not loop
+              // result serial moved on from the one sent, so it does not loop
               // when nothing changed.
               const now = agents.backendRows().find((r) => agentKeyId(r.key) === id);
-              if (now && now.changedMs !== sent) check();
+              if (now && now.resultSerial !== sent) check();
             });
         }
       } finally {
@@ -4294,7 +4560,25 @@ export class AppShell {
       check();
     };
     const unsubStart = this.start.subscribe(check);
-    const unsubStore = agents.subscribe(check);
+    let previous = new Map(agents.backendRows().map((row) => [agentKeyId(row.key), row]));
+    const unsubStore = agents.subscribe(() => {
+      const current = new Map(agents.backendRows().map((row) => [agentKeyId(row.key), row]));
+      const before = previous;
+      previous = current;
+      for (const [id, row] of current) {
+        if (row.stale) continue;
+        const last = before.get(id);
+        const asked =
+          row.activity === "needsInput" &&
+          (last?.activity !== "needsInput" ||
+            last.inputKind !== row.inputKind ||
+            last.askedMs !== row.askedMs ||
+            last.question !== row.question);
+        const failed = row.result === "failed" && row.resultSerial !== last?.resultSerial;
+        if (asked || failed) this.#markAgentActivity(row, asked ? "waiting" : "error");
+      }
+      check();
+    });
     const unsubWorkspace = this.workspace.subscribe(check);
     const unsubShell = this.subscribe(check);
     const unsubTabs = this.runtimeTabs.subscribe(check);
@@ -4735,6 +5019,11 @@ export class AppShell {
   }
 
   /** Puts `text` on the system clipboard. */
+  async writeClipboardText(text: string): Promise<void> {
+    if (!this.#clipboard) throw new Error("Clipboard unavailable");
+    await this.#clipboard.writeText(text);
+  }
+
   copyText(text: string): void {
     this.#clipboard?.writeText(text).catch((error: unknown) => console.warn("copy failed", error));
   }
@@ -4912,6 +5201,14 @@ export function sessionHost(
   if (id !== undefined && spec && "label" in spec) return { id, label: spec.label };
   if (spec?.kind === "unavailable" && spec.saved.kind === "host") {
     return { id: spec.saved.hostId, label: spec.label };
+  }
+  if (
+    spec?.kind === "unavailable" &&
+    spec.saved.kind === "unavailable" &&
+    (spec.saved.reason === "plainAgent" || spec.saved.reason === "plainAgentExited") &&
+    spec.saved.conversation?.hostId
+  ) {
+    return { id: spec.saved.conversation.hostId, label: spec.label };
   }
   return undefined;
 }

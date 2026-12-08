@@ -1163,7 +1163,9 @@ impl AgentRuntime for GuardedHostGate {
                 Ok(true) => match &self.launch {
                     Some(launch) => {
                         launch
-                            .start_guarded(id, start.cli, || self.inner.start(start))
+                            .start_guarded(id, start.project.as_ref(), start.cli, || {
+                                self.inner.start(start)
+                            })
                             .await
                     }
                     None => Err(guarded_start()),
@@ -1374,13 +1376,23 @@ pub(crate) enum EvidenceSourceView {
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentRowView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_held: Option<bool>,
     pub(crate) key: AgentKeyView,
     /// The agent CLI's id; `null` for a session found without a launch.
     pub(crate) cli: Option<String>,
     pub(crate) project_id: Option<String>,
     pub(crate) activity: ActivityView,
     pub(crate) input_kind: Option<InputKindView>,
+    /// Display text supplied by the current request, when available.
+    pub(crate) question: Option<String>,
+    /// When this question text first appeared, on the host's clock.
+    pub(crate) asked_ms: Option<f64>,
     pub(crate) result: Option<TurnResultView>,
+    /// The exact turn-end serial, encoded as decimal for JavaScript.
+    pub(crate) result_serial: String,
     pub(crate) source: Option<EvidenceSourceView>,
     /// Evidence may have been missed: a lost link, a detach or a journal
     /// gap. The status may be cached.
@@ -1413,9 +1425,14 @@ impl From<&AgentRow> for AgentRowView {
             clippy::cast_precision_loss,
             reason = "Unix milliseconds fit JavaScript Date's numeric representation"
         )]
-        let (changed_ms, confirmed_ms) =
-            (state.changed_at().0 as f64, state.confirmed_at().0 as f64);
+        let (changed_ms, confirmed_ms, asked_ms) = (
+            state.changed_at().0 as f64,
+            state.confirmed_at().0 as f64,
+            row.question.as_ref().map(|(at, _)| at.0 as f64),
+        );
         Self {
+            guard_held: row.guard_held.then_some(true),
+            agent: row.agent.as_ref().map(|token| token.as_str().to_owned()),
             key: (&row.key).into(),
             cli: row.cli.map(|cli| cli.id().to_owned()),
             project_id: row.project.as_ref().map(|id| id.as_str().to_owned()),
@@ -1426,11 +1443,14 @@ impl From<&AgentRow> for AgentRowView {
                 Activity::Idle => ActivityView::Idle,
                 Activity::Unknown => ActivityView::Unknown,
             },
+            question: row.question.as_ref().map(|(_, text)| text.clone()),
+            asked_ms,
             input_kind: state.input_kind().map(|kind| match kind {
                 InputKind::Permission => InputKindView::Permission,
                 InputKind::Question => InputKindView::Question,
                 InputKind::SignIn => InputKindView::SignIn,
             }),
+            result_serial: state.result_serial().to_string(),
             result: state.result().map(|result| match result {
                 TurnResult::Completed => TurnResultView::Completed,
                 TurnResult::Failed => TurnResultView::Failed,

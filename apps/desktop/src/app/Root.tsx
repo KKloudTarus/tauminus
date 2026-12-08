@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { HeldCallNotice } from "@/features/agents/HeldCallNotice.tsx";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
+import { CapturesPanel } from "@/features/triggers/CapturesPanel.tsx";
 import { Inspector } from "@/features/inspector/Inspector.tsx";
 import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 
@@ -15,7 +17,9 @@ import { layerOpen } from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
+import { DeleteHostQuestion } from "@/features/hosts/DeleteHostDialog.tsx";
 import { HostGuardHelperDialog, loginWatch } from "@/features/hosts/GuardHelper.tsx";
+import { WorkStatus } from "@/features/files/WorkStatus.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import {
@@ -54,6 +58,7 @@ import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
 import { LegacyDialogs } from "./LegacyDialogs.tsx";
 import { type AppShell, paneProjectPath, sessionHost } from "./shell.ts";
+import { NeedsInputButton } from "@/features/agents/NeedsInput.tsx";
 import { ConnectionCounts } from "@/features/hosts/ConnectionCounts.tsx";
 
 /**
@@ -90,6 +95,7 @@ export function Root({
     sidebar,
     restorePath,
     inspectorWidth,
+    capturesOpen,
     addingHost,
     navSheet,
     maximized,
@@ -240,7 +246,10 @@ export function Root({
                 onOpenUpdates={() => shell.settings.open({ group: "updates" })}
               />
             )}
+            <WorkStatus shell={shell} />
+            <HeldCallNotice shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
+            <NeedsInputButton shell={shell} />
             {clipboardSkipped && (
               <output>
                 Skipped {clipboardSkipped.count} older clipboard
@@ -283,7 +292,7 @@ export function Root({
                   className="hover:text-foreground"
                   onClick={() => focusedController.dismissClipboardNotice()}
                 >
-                  ×
+                  Ã—
                 </button>
               </span>
             ) : undefined}
@@ -300,6 +309,16 @@ export function Root({
         menu={menu}
         onSearch={() => shell.commands.run("palette.open")}
         onDismiss={() => shell.focusActivePane()}
+        inspectorOverlay={
+          capturesOpen ? (
+            <CapturesPanel
+              store={shell.captures}
+              onCopy={(text) => shell.copyText(text)}
+              onClose={() => shell.closeCaptures()}
+            />
+          ) : undefined
+        }
+        onCloseInspectorOverlay={() => shell.closeCaptures()}
         inspector={
           inspector ? (
             <Inspector
@@ -522,14 +541,17 @@ export function Root({
           key={hostTools.section ?? "Hosts"}
           initialHost={hostTools.host}
           initialSection={hostTools.section}
+          initialQueueOpen={hostTools.queueExpanded}
           initialEdit={hostTools.edit}
           initialGroup={hostTools.group}
           initialTerminalTab={hostTools.terminalTab}
+          initialVaultTab={hostTools.vaultTab}
           initialSnippet={hostTools.snippet}
           tunnelProject={hostTools.tunnelProject}
           onClose={() => shell.closeHostTools()}
         />
       )}
+      <DeleteHostQuestion shell={shell} />
       {guardHelper && (
         <HostGuardHelperDialog
           key={guardHelper}
@@ -642,7 +664,7 @@ function HostSidebar({ shell }: { shell: AppShell }) {
       }}
       onDone={dismiss}
       onOpenVault={() => shell.openVault()}
-      {...(shell.sync ? { onOpenSync: () => shell.legacy.open("sync") } : {})}
+      {...(shell.sync ? { onOpenSync: () => shell.settings.open({ group: "security" }) } : {})}
       {...(shell.files ? { onFiles: (host: HostView) => shell.openFiles(host) } : {})}
       identities={vault.identities}
       footer={
@@ -765,7 +787,7 @@ function EmptyState({
       <div className="w-full max-w-sm">
         <div className="mb-5 flex items-center gap-3">
           <span className="flex size-10 items-center justify-center rounded-xl border border-line-strong bg-surface-2 font-mono text-lg font-semibold text-accent">
-            τ
+            Ï„
           </span>
           <div>
             <p className="font-semibold">No open terminals.</p>

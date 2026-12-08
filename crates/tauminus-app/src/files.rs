@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_domain::{
-    HostId, LocalOs, Start, TransferLimits, TransferMachine, TransferOutcome, TransferStop,
-    TransferTransitionError, local_name, remote_join,
+    HostId, HostRef, LocalOs, Start, TransferLimits, TransferMachine, TransferOutcome,
+    TransferStop, TransferTransitionError, local_name, remote_join,
 };
 pub use tauminus_domain::{MAX_LIVE_TRANSFERS as MAX_QUEUED, TransferEffect, TransferStatus};
 use thiserror::Error;
@@ -101,8 +101,12 @@ pub struct TransferState {
     pub name: String,
     /// Where the bytes come from: a path on this machine or on the host.
     pub source: String,
-    /// Where they go.
+    /// Destination after all enclosing directories are published.
     pub destination: String,
+    pub publication_pending: bool,
+    /// The saved hosts it reaches: its own and, for a host-to-host copy, the
+    /// source's. None for a project download that stays on this machine.
+    pub hosts: Vec<HostId>,
     pub progress: TransferProgress,
     pub status: TransferStatus,
     /// Why it failed.
@@ -147,8 +151,45 @@ struct Side {
     prompter: Arc<dyn Prompter>,
 }
 
+/// The saved hosts that admitted this directory operation, including any copy sources.
+#[derive(Clone)]
+struct DirectoryAdmission(Vec<(HostId, Arc<tokio::sync::Mutex<()>>)>);
+
+impl DirectoryAdmission {
+    /// A delayed SFTP operation may issue multiple requests. Check each poll
+    /// under the same lock as retirement before letting it reach the adapter.
+    async fn while_current<T>(
+        &self,
+        inner: &Inner,
+        operation: impl Future<Output = Result<T, SftpError>>,
+    ) -> Result<T, SftpError> {
+        let mut changes = inner.retirements.subscribe();
+        let mut operation = std::pin::pin!(operation);
+        loop {
+            let current = std::future::poll_fn(|cx| {
+                let state = inner.lock();
+                if self.0.iter().any(|(host, original)| {
+                    !state
+                        .gates
+                        .get(host)
+                        .is_some_and(|gate| Arc::ptr_eq(original, gate))
+                }) {
+                    return std::task::Poll::Ready(Err(SftpError::Cancelled));
+                }
+                operation.as_mut().poll(cx)
+            });
+            tokio::select! {
+                biased;
+                result = current => return result,
+                _ = changes.changed() => {}
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DirectoryPublication {
+    admission: DirectoryAdmission,
     queue: std::sync::Weak<Inner>,
     side: Side,
     directory: crate::ports::RemoteCopyDirectory,
@@ -172,7 +213,9 @@ impl crate::ports::CopyDirectory for DirectoryPublication {
                 .open_sftp()
                 .await
                 .map_err(|e| SftpError::Server(e.to_string()))?;
-            port.discard_empty_directory(&self.directory).await
+            self.admission
+                .while_current(&queue, port.discard_empty_directory(&self.directory))
+                .await
         })
     }
 
@@ -203,8 +246,11 @@ impl crate::ports::CopyDirectory for DirectoryPublication {
             .map_err(|reason| match reason {
                 Opened::Refused(message) | Opened::Later(message) => SftpError::Server(message),
             })?;
-            session
-                .publish_directory_until(&self.directory, Some(&stop))
+            self.admission
+                .while_current(
+                    &queue,
+                    session.publish_directory_until(&self.directory, Some(&stop)),
+                )
                 .await
         })
     }
@@ -278,11 +324,16 @@ struct Pending {
 const DISCARD_TRIES: u8 = 5;
 
 struct Item {
+    hosts: Vec<HostId>,
+    /// Host removal stops work without issuing commands to clean up remote files.
+    retired: bool,
     session: u64,
     direction: Direction,
     name: String,
     source: String,
     destination: String,
+    /// The outermost enclosing staged directory that has yet to publish.
+    publication: Option<u64>,
     target: QueuedTarget,
     progress_tx: watch::Sender<TransferProgress>,
     progress: watch::Receiver<TransferProgress>,
@@ -346,6 +397,8 @@ struct State {
     items: HashMap<u64, Item>,
     /// None while the tree is enumerated, then descendants still able to write.
     directories: HashMap<u64, Option<Vec<u64>>>,
+    /// A detail view saw the child before its outer directory published or was abandoned.
+    staged_acks: HashMap<u64, (u64, u64)>,
     limits: TransferLimits,
     /// Files a transfer is writing: local paths, and `host/remote path` on
     /// a server, so two never share a partial copy or race to rename.
@@ -376,6 +429,7 @@ struct State {
 }
 
 struct Inner {
+    retirements: watch::Sender<()>,
     connections: Arc<Connections>,
     state: Mutex<State>,
     started: tokio::time::Instant,
@@ -409,6 +463,7 @@ impl Files {
     pub fn new(connections: Arc<Connections>) -> Self {
         Self {
             inner: Arc::new(Inner {
+                retirements: watch::channel(()).0,
                 connections,
                 state: Mutex::default(),
                 started: tokio::time::Instant::now(),
@@ -464,9 +519,13 @@ impl Files {
         prompter: Arc<dyn Prompter>,
         on_closed: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<u64, FilesError> {
-        if self.inner.lock().sessions.len() >= MAX_SESSIONS {
-            return Err(FilesError::TooManySessions);
-        }
+        let admission = {
+            let mut state = self.inner.lock();
+            if state.sessions.len() >= MAX_SESSIONS {
+                return Err(FilesError::TooManySessions);
+            }
+            Arc::clone(state.gates.entry(login.host.clone()).or_default())
+        };
         let connection = self
             .inner
             .connections
@@ -474,6 +533,13 @@ impl Files {
             .await?;
         let sftp = connection.open_sftp().await?;
         let mut state = self.inner.lock();
+        if !state
+            .gates
+            .get(&login.host)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &admission))
+        {
+            return Err(FilesError::NoSession);
+        }
         if state.sessions.len() >= MAX_SESSIONS {
             return Err(FilesError::TooManySessions);
         }
@@ -518,7 +584,7 @@ impl Files {
         into: &Path,
     ) -> Result<u64, FilesError> {
         let base = path.rsplit('/').next().unwrap_or(path);
-        let validate = if scope.host == tauminus_domain::HostRef::Local {
+        let validate = if scope.host == HostRef::Local {
             tauminus_domain::native_transfer_name
         } else {
             local_name
@@ -530,6 +596,7 @@ impl Files {
         let label = destination.display().to_string();
         self.queue(
             0,
+            &[],
             Direction::Download,
             name,
             format!("{}/{}", scope.root.as_str().trim_end_matches('/'), path),
@@ -548,12 +615,14 @@ impl Files {
     pub fn directory(
         &self,
         session: u64,
+        source_sessions: &[u64],
         path: &str,
         name: &str,
         handle: Arc<dyn crate::ports::CopyDirectory>,
     ) -> Result<u64, FilesError> {
         self.queue(
             session,
+            source_sessions,
             Direction::Copy,
             name.to_owned(),
             path.to_owned(),
@@ -563,25 +632,64 @@ impl Files {
         )
     }
 
-    /// Enqueues publication on an authorized connection to the original destination host.
-    pub fn remote_directory(
+    /// Stages a directory and queues its publication on the original destination.
+    pub async fn stage_remote_directory(
         &self,
         session: u64,
+        source_sessions: &[u64],
         name: &str,
-        directory: crate::ports::RemoteCopyDirectory,
-    ) -> Result<u64, FilesError> {
-        let (host, login, prompter) = self.session_parts(session)?;
-        let path = directory.destination.clone();
+        path: &str,
+        mode: u32,
+        modified: Option<u64>,
+    ) -> Result<(u64, String), FilesError> {
+        let (side, sftp, admission) = {
+            let state = self.inner.lock();
+            let destination = state.sessions.get(&session).ok_or(FilesError::NoSession)?;
+            let mut gates = Vec::new();
+            for id in std::iter::once(&session).chain(source_sessions) {
+                let host = &state.sessions.get(id).ok_or(FilesError::NoSession)?.host;
+                if !gates.iter().any(|(h, _)| h == host) {
+                    let gate = state.gates.get(host).ok_or(FilesError::NoSession)?;
+                    gates.push((host.clone(), Arc::clone(gate)));
+                }
+            }
+            let side = Side {
+                host: destination.host.clone(),
+                login: destination.login.clone(),
+                prompter: Arc::clone(&destination.prompter),
+            };
+            (
+                side,
+                Arc::clone(&destination.sftp),
+                DirectoryAdmission(gates),
+            )
+        };
+        let directory = admission
+            .while_current(&self.inner, sftp.copy_directory(path, mode, modified))
+            .await?;
+        let work_path = directory.work_path.clone();
         let job = DirectoryPublication {
             queue: Arc::downgrade(&self.inner),
-            side: Side {
-                host,
-                login,
-                prompter,
-            },
+            side,
             directory,
+            admission,
         };
-        self.directory(session, &path, name, Arc::new(job))
+        let job = Arc::new(job);
+        match self.directory(session, source_sessions, path, name, job.clone()) {
+            Ok(row) => Ok((row, work_path)),
+            Err(error) => {
+                // An ordinary queue rejection cleans up the receipt. A retired
+                // participant leaves the staging directory on its original host.
+                match job
+                    .admission
+                    .while_current(&self.inner, sftp.discard_empty_directory(&job.directory))
+                    .await
+                {
+                    Ok(()) | Err(SftpError::Cancelled) => Err(error),
+                    Err(discard) => Err(discard.into()),
+                }
+            }
+        }
     }
 
     /// Releases the directory once every descendant has stopped writing or retrying.
@@ -656,6 +764,7 @@ impl Files {
         };
         self.queue(
             id,
+            &[],
             Direction::Download,
             name,
             remote.to_owned(),
@@ -702,6 +811,7 @@ impl Files {
         };
         self.queue(
             id,
+            &[],
             Direction::Upload,
             name,
             local.display().to_string(),
@@ -767,6 +877,7 @@ impl Files {
         };
         self.queue(
             destination,
+            &[source],
             Direction::Copy,
             name,
             format!("{from_host}:{from}"),
@@ -852,6 +963,9 @@ impl Files {
         {
             let mut state = self.inner.lock();
             let item = state.items.get(&transfer).ok_or(FilesError::NoTransfer)?;
+            if item.retired {
+                return Err(FilesError::NoSession);
+            }
             let hosts = match &item.target {
                 QueuedTarget::Remote(target) => Some((
                     target.host.clone(),
@@ -936,6 +1050,58 @@ impl Files {
         cancelled
     }
 
+    /// Cancels every transfer of `host` that has not finished, waiting, running
+    /// or paused, on either side of a copy, and lets go of the host's file
+    /// sessions and idle connections. Finished rows stay as they are. Returns
+    /// how many transfers it cancelled.
+    pub fn cancel_host(&self, host: &HostId) -> usize {
+        let mut state = self.inner.lock();
+        state.sessions.retain(|_, session| session.host != *host);
+        state.idle.remove(host);
+        if state.gates.remove(host).is_some() {
+            self.inner.retirements.send_replace(());
+        }
+        state.pending.retain(|pending| {
+            &pending.target.host != host
+                && pending
+                    .target
+                    .origin
+                    .as_ref()
+                    .is_none_or(|side| &side.host != host)
+        });
+        let mut cancelled = 0;
+        let rows = state.machine.list();
+        for row in rows {
+            let Some(item) = state.items.get_mut(&row.id) else {
+                continue;
+            };
+            if !item.hosts.contains(host) {
+                continue;
+            }
+            item.retired = true;
+            item.last = None;
+            if let QueuedTarget::Directory(handle) = &mut item.target {
+                *handle = None;
+            }
+            if matches!(
+                row.status,
+                TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused
+            ) && let Ok(effect) = state.machine.cancel(row.id)
+            {
+                match effect {
+                    TransferEffect::Signal => signal(&mut state, row.id),
+                    TransferEffect::Discard => release(&mut state, row.id),
+                    TransferEffect::None => {}
+                }
+                cancelled += 1;
+            }
+        }
+        prune(&mut state);
+        drop(state);
+        pump(&self.inner);
+        cancelled
+    }
+
     /// Removes the finished rows: Completed, Failed and Cancelled. It
     /// names no file and deletes none, so what was transferred stays. A
     /// part file a Failed item left stays too, and adding the same file
@@ -946,6 +1112,7 @@ impl Files {
         let gone = state.machine.clear_history_except(&held);
         for id in &gone {
             state.items.remove(id);
+            state.staged_acks.remove(id);
         }
         let count = gone.len();
         drop(state);
@@ -976,6 +1143,8 @@ impl Files {
                     name: item.name.clone(),
                     source: item.source.clone(),
                     destination: item.destination.clone(),
+                    publication_pending: item.publication.is_some(),
+                    hosts: item.hosts.clone(),
                     progress,
                     status: shown.status,
                     cause: shown.cause,
@@ -1012,13 +1181,22 @@ impl Files {
     /// the oldest going first.
     pub fn acknowledge(&self, acks: &[(u64, u64)]) {
         let mut state = self.inner.lock();
-        let acks: Vec<(u64, u64)> = acks
-            .iter()
-            .take(2 * MAX_QUEUED)
-            .filter(|(id, _)| !state.cleaning.contains(id))
-            .copied()
-            .collect();
-        state.machine.acknowledge(&acks);
+        for &(id, revision) in acks.iter().take(2 * MAX_QUEUED) {
+            if state.cleaning.contains(&id) {
+                continue;
+            }
+            if let Some(owner) = state.items.get(&id).and_then(|item| item.publication)
+                && state.machine.status(id) == Some(TransferStatus::Completed)
+            {
+                // A newer publication revision will need its own acknowledgement. If the
+                // owner is cancelled instead, this still describes the unpublished child.
+                if state.machine.revision(id) == Some(revision) {
+                    state.staged_acks.insert(id, (owner, revision));
+                }
+            } else {
+                state.machine.acknowledge(&[(id, revision)]);
+            }
+        }
         prune(&mut state);
     }
 
@@ -1039,6 +1217,7 @@ impl Files {
     fn queue(
         &self,
         session: u64,
+        source_sessions: &[u64],
         direction: Direction,
         name: String,
         source: String,
@@ -1049,6 +1228,20 @@ impl Files {
         let (progress_tx, progress) = watch::channel(TransferProgress::default());
         let id = {
             let mut state = self.inner.lock();
+            if session != 0 && !state.sessions.contains_key(&session) {
+                return Err(FilesError::NoSession);
+            }
+            let mut hosts = hosts_of(&target);
+            for source in source_sessions {
+                let host = &state
+                    .sessions
+                    .get(source)
+                    .ok_or(FilesError::NoSession)?
+                    .host;
+                if !hosts.contains(host) {
+                    hosts.push(host.clone());
+                }
+            }
             if state.writing.contains_key(&key) {
                 return Err(FilesError::Busy(key));
             }
@@ -1084,14 +1277,19 @@ impl Files {
             // A new transfer of the file resumes or replaces what a
             // cancelled one could not remove.
             supersede(&mut state, &key, id);
+            let (destination, publication) =
+                published_destination(&state, session, direction, &target, destination);
             state.items.insert(
                 id,
                 Item {
+                    hosts,
+                    retired: false,
                     session,
                     direction,
                     name,
                     source,
                     destination,
+                    publication,
                     target,
                     progress_tx,
                     progress,
@@ -1109,6 +1307,49 @@ impl Files {
         };
         pump(&self.inner);
         Ok(id)
+    }
+}
+
+/// Resolve a private directory receipt to the path and publication its descendants share.
+fn published_destination(
+    state: &State,
+    session: u64,
+    direction: Direction,
+    target: &QueuedTarget,
+    destination: String,
+) -> (String, Option<u64>) {
+    let local = session == 0 || direction == Direction::Download;
+    let path = match target.remote().map(|remote| &remote.job) {
+        Some(TransferJob::Copy(job)) => job.to.as_str(),
+        _ => destination.as_str(),
+    };
+    // The most specific receipt already carries its outermost publication and final path.
+    let parent = state
+        .directories
+        .keys()
+        .filter_map(|id| {
+            let dir = state.items.get(id)?;
+            if (local && dir.session != 0) || (!local && dir.session != session) {
+                return None;
+            }
+            let QueuedTarget::Directory(Some(handle)) = &dir.target else {
+                return None;
+            };
+            let work = handle.unpublished()?;
+            let suffix = path.strip_prefix(work)?;
+            if !(suffix.starts_with('/') || (local && cfg!(windows) && suffix.starts_with('\\'))) {
+                return None;
+            }
+            Some((work.len(), dir, *id, suffix))
+        })
+        .max_by_key(|(length, ..)| *length);
+    if let Some((_, dir, id, suffix)) = parent {
+        (
+            format!("{}{suffix}", dir.destination),
+            Some(dir.publication.unwrap_or(id)),
+        )
+    } else {
+        (destination, None)
     }
 }
 
@@ -1263,11 +1504,29 @@ fn prune(state: &mut State) {
         machine,
         cleaning,
         items,
+        staged_acks,
         ..
     } = state;
+    staged_acks.retain(|id, (owner, revision)| {
+        if !items
+            .get(id)
+            .is_some_and(|item| item.publication == Some(*owner))
+        {
+            return false;
+        }
+        if matches!(
+            machine.status(*owner),
+            None | Some(TransferStatus::Cancelled)
+        ) {
+            machine.acknowledge(&[(*id, *revision)]);
+            return false;
+        }
+        true
+    });
     held.extend(cleaning.iter().copied());
     for id in machine.prune_history(keep, &held) {
         items.remove(&id);
+        staged_acks.remove(&id);
     }
 }
 
@@ -1294,6 +1553,31 @@ fn discard_directory(inner: &Arc<Inner>, id: u64, directory: Arc<dyn crate::port
         }
         pump(&inner);
     });
+}
+
+/// The saved hosts a queued transfer reaches, its own first.
+fn hosts_of(target: &QueuedTarget) -> Vec<HostId> {
+    match target {
+        QueuedTarget::Remote(target) => {
+            let mut hosts = vec![target.host.clone()];
+            if let Some(origin) = &target.origin
+                && origin.host != target.host
+            {
+                hosts.push(origin.host.clone());
+            }
+            hosts
+        }
+        QueuedTarget::Directory(handle) => handle
+            .as_ref()
+            .and_then(|directory| directory.destination_host())
+            .cloned()
+            .into_iter()
+            .collect(),
+        QueuedTarget::Project(download) => match &download.scope.host {
+            HostRef::Saved(host) => vec![host.clone()],
+            HostRef::Local => Vec::new(),
+        },
+    }
 }
 
 /// Cancels one item. A running one stops and discards on its way out; one
@@ -1352,7 +1636,7 @@ type Discard = (Target, String, Option<Arc<dyn SftpPort>>);
 fn take_for_discard(state: &mut State, id: u64) -> Option<Discard> {
     let item = state.items.get_mut(&id)?;
     item.note = None;
-    let (ran, key) = (item.ran, item.key.clone());
+    let (ran, key) = (item.ran && !item.retired, item.key.clone());
     let Some(remote) = item.target.remote().cloned() else {
         release_key(state, &key, id);
         return None;
@@ -1689,6 +1973,7 @@ fn release_ready_directories(state: &mut State) -> Vec<u64> {
         directories,
         machine,
         cleaning,
+        items,
         ..
     } = state;
     directories.retain(|id, waiting| {
@@ -1700,6 +1985,16 @@ fn release_ready_directories(state: &mut State) -> Vec<u64> {
                 .iter()
                 .any(|child| matches!(machine.status(*child), Some(TransferStatus::Cancelled)))
             {
+                if children
+                    .iter()
+                    .any(|child| items.get(child).is_some_and(|item| item.retired))
+                    && let Some(parent) = items.get_mut(id)
+                {
+                    parent.retired = true;
+                    if let QueuedTarget::Directory(handle) = &mut parent.target {
+                        *handle = None;
+                    }
+                }
                 abandoned_directories.push(*id);
                 return false;
             }
@@ -1740,6 +2035,15 @@ fn start_directory_publication(
                 Err(e) => TransferOutcome::Failed(e.to_string()),
             };
             let status = state.machine.finish(id, outcome);
+            if status == Ok(TransferStatus::Completed) {
+                let State { items, machine, .. } = &mut *state;
+                for (child, item) in items {
+                    if item.publication == Some(id) {
+                        item.publication = None;
+                        machine.touch(*child);
+                    }
+                }
+            }
             let mut cleanup = None;
             if let Some(item) = state.items.get_mut(&id) {
                 item.stop = None;
@@ -1874,14 +2178,16 @@ async fn work(inner: Arc<Inner>, run: Run) {
     // while this runs is seen. A stop was asked and something else went
     // wrong meanwhile: the user wanted it stopped.
     let clean = matches!(outcome, TransferOutcome::Done);
-    let status = {
+    let (status, discard) = {
         let mut state = inner.lock();
         if matches!(outcome, TransferOutcome::Failed(_)) && state.machine.stop_of(run.id).is_some()
         {
             outcome = TransferOutcome::Stopped;
         }
         let status = state.machine.finish(run.id, outcome);
-        if status == Ok(TransferStatus::Cancelled) {
+        let discard = status == Ok(TransferStatus::Cancelled)
+            && state.items.get(&run.id).is_some_and(|item| !item.retired);
+        if discard {
             // Its part files go next: the row says so from the first read.
             state.cleaning.insert(run.id);
         }
@@ -1893,21 +2199,20 @@ async fn work(inner: Arc<Inner>, run: Run) {
             // serves a discard. An upload's session is let go.
             item.last = last
                 .clone()
-                .filter(|_| item.direction == Direction::Download);
+                .filter(|_| !item.retired && item.direction == Direction::Download);
         }
-        status.ok()
+        // Pool a completed transfer's session under the same lock as host removal.
+        if clean
+            && state.items.get(&run.id).is_some_and(|item| !item.retired)
+            && let Some(session) = sftp.take()
+        {
+            keep_idle(&inner, &mut state, &run.target.login, session);
+        }
+        (status.ok(), discard)
     };
-    // Only a session that carried a transfer to its end serves the next
-    // one. One cut by a pause or a cancel, or that ended with an error,
-    // is not handed on.
-    if let Some(session) = sftp
-        && clean
-    {
-        keep_idle(&inner, &run.target.login, session);
-    }
     // The slot is free. A cancelled item still holds its target while its
     // part files go.
-    if status == Some(TransferStatus::Cancelled) {
+    if discard {
         discard_and_report(&inner, run.id, &run.target, &run.key, last.as_ref()).await;
     }
     {
@@ -1947,10 +2252,9 @@ const IDLE_AFTER: Duration = Duration::from_millis(200);
 /// and closes it by dropping it after [`IDLE_AFTER`]. Each stay has its own
 /// number, so the expiry of an earlier stay never evicts a session that was
 /// taken and left again.
-fn keep_idle(inner: &Arc<Inner>, login: &Login, session: Arc<dyn SftpPort>) {
+fn keep_idle(inner: &Arc<Inner>, state: &mut State, login: &Login, session: Arc<dyn SftpPort>) {
     let host = &login.host;
     let stay = {
-        let mut state = inner.lock();
         state.idle_seq += 1;
         let stay = state.idle_seq;
         let pool = state.idle.entry(host.clone()).or_default();

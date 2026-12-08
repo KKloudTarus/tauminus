@@ -68,6 +68,15 @@ pub(crate) fn app_with_builder(
     (app, Scratch(dir))
 }
 
+#[test]
+fn history_storage_returns_the_configured_directory_after_install() {
+    let (app, scratch) = app("about-data-folder");
+    assert_eq!(
+        call(&app, "history_storage", json!({})).unwrap(),
+        json!(scratch.0.join("config"))
+    );
+}
+
 /// Answers the password-manager dialog with `allow`, and keeps what it
 /// was asked.
 #[derive(Default)]
@@ -1777,6 +1786,63 @@ fn setting<'a>(list: &'a Value, id: &str) -> &'a Value {
         .iter()
         .find(|s| s["id"] == id)
         .unwrap()
+}
+
+#[test]
+fn shared_settings_syncs_through_the_vault_and_holds_clipboard_access_for_review() {
+    let (a, _a_dir, b, _b_dir) = synced_project_pair("settings-merge");
+    let preferences = json!({"hosts":true, "snippets":true, "projects":true, "settings":true, "credentials":false, "automatic":false});
+    for device in [&a, &b] {
+        let status = call(
+            device,
+            "sync_preferences",
+            json!({"preferences": preferences}),
+        )
+        .unwrap();
+        assert_eq!(status["preferences"], preferences);
+    }
+    for (id, value) in [("appearance.theme", "dark"), ("terminal.clipboard", "both")] {
+        call(
+            &a,
+            "settings_set",
+            json!({"id": id, "value": {"text": value}}),
+        )
+        .unwrap();
+    }
+    call(
+        &a,
+        "layout_save_sidebar",
+        json!({"sidebar":{"form":"rail","width":333}}),
+    )
+    .unwrap();
+    sync_now(&a);
+    let status = sync_now(&b);
+    assert!(status["lastSuccess"].is_number());
+    let list = call(&b, "settings_list", json!({})).unwrap();
+    assert_eq!(
+        setting(&list, "appearance.theme")["value"],
+        json!({"text":"dark"})
+    );
+    assert_eq!(
+        setting(&list, "terminal.clipboard")["value"],
+        json!({"text":"deny"})
+    );
+    assert!(call(&b, "layout_sidebar", json!({})).unwrap().is_null());
+    let conflict = status["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["field"] == "terminal.clipboard")
+        .unwrap();
+    let answer = json!({"id": conflict["id"], "useRemote": true});
+    let after = call(&b, "sync_resolve", answer.clone()).unwrap();
+    assert!(after["conflicts"].as_array().unwrap().is_empty());
+    assert!(call(&b, "sync_resolve", answer).is_err());
+    let list = call(&b, "settings_list", json!({})).unwrap();
+    assert_eq!(
+        setting(&list, "terminal.clipboard")["value"],
+        json!({"text":"both"})
+    );
 }
 
 #[test]

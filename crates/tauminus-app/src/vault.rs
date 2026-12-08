@@ -417,6 +417,13 @@ pub trait OpenVault: Send {
     /// just made and the vault must be saved. It outlives password changes:
     /// a recording is sealed to it for good.
     fn recording_keys(&mut self) -> Result<(RecordingKeys, bool), VaultError>;
+    /// Reads the existing key pair without generating one.
+    fn existing_recording_keys(&self) -> Result<Option<RecordingKeys>, VaultError>;
+    fn sync_preferences(&self) -> Result<crate::ports::SyncPreferences, VaultError>;
+    fn set_sync_preferences(
+        &mut self,
+        preferences: crate::ports::SyncPreferences,
+    ) -> Result<(), VaultError>;
     /// Where this device syncs, and the sync key, if sync is set up.
     fn sync_setup(&self) -> Result<Option<SyncSetup>, VaultError>;
     /// Saves where this device syncs and its key, or removes them.
@@ -897,6 +904,23 @@ impl Vault {
         let _ = self.secrets.set(source);
     }
 
+    pub async fn sync_preferences(&self) -> Result<crate::ports::SyncPreferences, VaultError> {
+        self.with_open_as(false, |vault| Ok(vault.sync_preferences()?))
+            .await
+    }
+
+    pub async fn save_sync_preferences(
+        &self,
+        preferences: crate::ports::SyncPreferences,
+    ) -> Result<(), VaultError> {
+        self.with_open(move |vault| {
+            vault.set_sync_preferences(preferences)?;
+            saved(vault)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Where this device syncs and the sync key. Needs the vault unlocked,
     /// and is no use of it: a sync in the background must not keep it open.
     pub async fn sync_setup(&self) -> Result<Option<SyncSetup>, VaultError> {
@@ -1016,6 +1040,34 @@ impl Vault {
             Ok(keys)
         })
         .await
+    }
+
+    /// Reads an existing pair for a passive verifier without extending the idle timeout.
+    pub async fn recording_keys_if_open(&self) -> Result<RecordingKeys, VaultError> {
+        self.with_open_as(false, |vault| {
+            Ok(vault
+                .existing_recording_keys()?
+                .ok_or(VaultError::Missing)?)
+        })
+        .await
+    }
+
+    /// Supplies the recordings public key for passive sealed writers. An open
+    /// vault can initialize and authenticate it without extending the idle timeout.
+    pub async fn recording_public_key(&self) -> Result<[u8; 32], VaultError> {
+        match self
+            .with_open_as(false, |vault| {
+                let (keys, made) = vault.recording_keys()?;
+                if made {
+                    saved(vault)?;
+                }
+                Ok(keys.public)
+            })
+            .await
+        {
+            Err(VaultError::Locked) => self.recordings_public().await.ok_or(VaultError::Locked),
+            result => result,
+        }
     }
 
     /// The recordings' public key, while locked too.

@@ -519,6 +519,8 @@ export function HostsPanel({
     ];
     if (!view) return [...entries, settings];
 
+    const connection = connectionOf(link);
+    const disabled = connection?.kind === "disabled";
     const user = view.target?.destination.user || view.settings.user;
     const address = user ? `${user}@${view.address}` : view.address;
     entries.push(
@@ -545,13 +547,13 @@ export function HostsPanel({
         },
       },
       {
-        label: connectionOf(link)?.kind === "disabled" ? "Enable host" : "Disable host",
+        label: disabled ? "Enable host" : "Disable host",
         icon: <Power />,
         ...(shell.hostLinks && view.protocol === "ssh"
           ? {
               run: () => {
                 void shell.hostLinks
-                  ?.disable(view.id, connectionOf(link)?.kind !== "disabled")
+                  ?.disable(view.id, !disabled)
                   .catch((error: unknown) =>
                     store.notify(`Could not change ${view.label}: ${messageOf(error)}`),
                   );
@@ -563,15 +565,17 @@ export function HostsPanel({
         label: "Delete host…",
         icon: <Trash />,
         danger: true,
-        reason: "Available with the delete host dialog",
+        ...(state.pendingDeletes.has(view.id)
+          ? { reason: "Deletion in progress" }
+          : { run: () => shell.askDeleteHost(view.id) }),
       },
       "sep",
-      {
-        label: "Connect",
-        ...(connectionOf(link)?.kind === "disabled"
-          ? { reason: "This host is disabled" }
-          : { run: () => onConnect(view) }),
-      },
+      connection?.kind === "needsAttention" && connection.class === "hostKey"
+        ? { label: "Review and connect", run: () => setVerifying(view) }
+        : {
+            label: "Connect",
+            ...(disabled ? { reason: "This host is disabled" } : { run: () => onConnect(view) }),
+          },
     );
     if (onFiles && view.protocol !== "telnet") {
       entries.push({ label: "Files", run: () => onFiles(view) });
@@ -579,9 +583,7 @@ export function HostsPanel({
     if (view.protocol !== "telnet") {
       entries.push({
         label: "Check environment…",
-        ...(connectionOf(link)?.kind === "disabled"
-          ? { reason: "This host is disabled" }
-          : { run: () => setChecking(view) }),
+        ...(disabled ? { reason: "This host is disabled" } : { run: () => setChecking(view) }),
       });
     }
     entries.push({

@@ -29,6 +29,8 @@ import {
 
 /** What the workspace needs from a terminal; `TerminalController` satisfies it. */
 export interface PaneTerminal {
+  /** An agent pane stays available for an explicit conversation resume. */
+  readonly keepAfterExit?: boolean;
   getStatus(): { kind: string; code?: unknown };
   subscribe(listener: () => void): () => void;
   focus(): void;
@@ -592,6 +594,18 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#disposePane(target);
   }
 
+  /** Keeps surviving terminal panes reachable after their saved host's project is gone. */
+  rehomeTerminals(host: string): void {
+    const tabs = this.#snapshot.tabs;
+    if (!tabs.some((tab) => tab.kind === "terminal" && tab.host === host)) return;
+    this.#update({
+      activeTabId: this.#snapshot.activeTabId,
+      tabs: tabs.map((tab) =>
+        tab.kind === "terminal" && tab.host === host ? Object.assign({}, tab, HOME_TERMINAL) : tab,
+      ),
+    });
+  }
+
   focusPane(paneId: PaneId): void {
     const tab = this.#tabOf(paneId);
     if (!tab) return;
@@ -684,8 +698,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (normalized) void this.#ratios.set(tab, new Map([[splitId, normalized]])).catch(() => {});
   }
 
-  forEachTerminal(visit: (terminal: T) => void): void {
-    for (const { terminal } of this.#terminals.values()) visit(terminal);
+  forEachTerminal(visit: (terminal: T, pane: PaneId) => void): void {
+    for (const [paneId, { terminal }] of this.#terminals) visit(terminal, paneId);
   }
 
   retainedCount(keep: (terminal: T) => boolean): number {
@@ -772,7 +786,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   #watchPane(paneId: PaneId, terminal: T, spec: S | undefined): void {
     const unsubscribe = terminal.subscribe(() => {
       const status = terminal.getStatus();
-      if (status.kind === "exited" && status.code === 0) {
+      if (status.kind === "exited" && status.code === 0 && !terminal.keepAfterExit) {
         // Close after the current notification finishes.
         queueMicrotask(() => this.closePane(paneId));
       }

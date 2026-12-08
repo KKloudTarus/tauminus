@@ -96,6 +96,7 @@ export interface FakeFilesOptions {
 /** A transfer the fake runs: its view and what it needs to land the file. */
 interface Job {
   view: TransferView;
+  publication?: number;
   directory?: { mode: number; modified: number; children?: number[]; publishAs?: string };
   source: Node;
   to: Tree;
@@ -147,7 +148,8 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
   const delivered = new Set<number>();
   const historyKeep = options.historyKeep ?? 200;
   let next = 1;
-  const sessions = new Set<number>();
+  /** Each open file session, with the saved host it browses. */
+  const sessions = new Map<number, string>();
   let drop: ((files: DroppedFiles) => void) | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   if (typeof window !== "undefined") {
@@ -155,6 +157,18 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
   }
 
   const kind = (job: Job) => job.view.status.kind;
+  const pruneHistory = () => {
+    const finished = [...jobs.values()].filter((job) => {
+      if (!delivered.has(job.view.id)) return false;
+      const owner = job.publication === undefined ? undefined : jobs.get(job.publication);
+      return !owner || kind(owner) === "cancelled";
+    });
+    for (const job of finished.slice(0, Math.max(0, finished.length - historyKeep))) {
+      jobs.delete(job.view.id);
+      delivered.delete(job.view.id);
+    }
+  };
+
   const set = (job: Job, patch: Partial<TransferView>) => {
     job.view = { ...job.view, ...patch, revision: job.view.revision + 1 };
   };
@@ -204,6 +218,13 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         modified: job.directory.modified,
       });
       set(job, { status: { kind: "completed" } });
+      for (const child of jobs.values()) {
+        if (child.publication === job.view.id) {
+          delete child.publication;
+          delivered.delete(child.view.id);
+          set(child, { publicationPending: false });
+        }
+      }
       return;
     }
     const total = job.source.size;
@@ -260,8 +281,15 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     into: string,
     overwrite: boolean,
     directory?: Job["directory"],
+    origins: readonly number[] = [],
   ): number => {
-    if (id !== 0 && !sessions.has(id)) throw new Error("no such file session");
+    const host = sessions.get(id);
+    if (id !== 0 && host === undefined) throw new Error("no such file session");
+    const sourceHosts = origins.map((origin) => {
+      const saved = sessions.get(origin);
+      if (saved === undefined) throw new Error("no such file session");
+      return saved;
+    });
     const source = from.get(path);
     if (!source || (source.dir && directory === undefined))
       throw new Error(`${path} is not a file`);
@@ -276,13 +304,22 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     );
     if (taken) throw new Error(`${target} is already being transferred`);
     const transfer = next++;
+    const logical = directory?.publishAs ?? target;
+    const parent = [...jobs.values()]
+      .filter(
+        (job) => job.to === to && job.directory?.publishAs && logical.startsWith(job.target + "/"),
+      )
+      .toSorted((a, b) => b.target.length - a.target.length)[0];
+    const publication = parent && (parent.publication ?? parent.view.id);
     const view: TransferView = {
       id: transfer,
       session: id,
       direction,
-      name,
+      name: nameOf(logical),
       source: path,
-      destination: target,
+      destination: parent ? parent.view.destination + logical.slice(parent.target.length) : logical,
+      publicationPending: publication !== undefined,
+      hosts: [...new Set(host === undefined ? sourceHosts : [host, ...sourceHosts])],
       done: 0,
       total: source.size,
       resumedFrom: 0,
@@ -305,6 +342,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       since: 0,
       doneAtStart: 0,
       ...(directory === undefined ? {} : { directory }),
+      ...(publication === undefined ? {} : { publication }),
     });
     run();
     return transfer;
@@ -348,6 +386,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
         set(job, { cleaning: false, leftover: options.leftoverOnCancel ?? null });
       }, tickMs * 3);
     }
+    pruneHistory();
     schedule();
     return true;
   };
@@ -360,26 +399,25 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     switch (c.kind) {
       case "transferMkdir": {
         const path = join(c.parent, c.name);
-        if (c.mode === 0o700 && c.modified === null) {
-          if (nodes.has(path)) throw new Error(path + " already exists");
-          const workPath = join(c.parent, ".tauminus-copy-" + crypto.randomUUID());
-          nodes.set(workPath, { ...DIR, mode: 0o700 });
-          const id = start(session, "copy", nodes, workPath, nodes, c.parent, true, {
-            mode: 0o700,
-            modified: 0,
-            publishAs: path,
-          });
-          return { id, workPath };
-        }
-        change({ kind: "mkdir", path }, nodes);
-        nodes.set(path, { ...DIR, mode: 0o700 });
-        const mode = c.mode === null ? 0o700 : c.mode & 0o777;
-        if (mode !== 0o700 || c.modified != null)
-          return start(session, "copy", nodes, path, nodes, c.parent, true, {
-            mode,
+        if (nodes.has(path)) throw new Error(path + " already exists");
+        const workPath = join(c.parent, ".tauminus-copy-" + crypto.randomUUID());
+        nodes.set(workPath, { ...DIR, mode: 0o700 });
+        const id = start(
+          session,
+          "copy",
+          nodes,
+          workPath,
+          nodes,
+          c.parent,
+          true,
+          {
+            mode: (c.mode ?? 0o700) & 0o777,
             modified: c.modified ?? 0,
-          });
-        return;
+            publishAs: path,
+          },
+          c.source_sessions,
+        );
+        return { id, workPath };
       }
       case "sealDirectory": {
         const job = jobs.get(c.id);
@@ -415,7 +453,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     open: (host) => {
       if (host === "") return Promise.reject(new Error("no host"));
       const id = next++;
-      sessions.add(id);
+      sessions.set(id, host);
       return Promise.resolve({ id, home: "/home/ops" });
     },
     // Transfers go on: they do not depend on the session that queued them.
@@ -467,7 +505,9 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
     // The fake has one remote tree: a copy goes from it into it.
     copy: (from, path, to, into, overwrite) => {
       if (!sessions.has(from)) return Promise.reject(new Error("no such file session"));
-      return settled(() => start(to, "copy", remote, path, remote, into, overwrite));
+      return settled(() =>
+        start(to, "copy", remote, path, remote, into, overwrite, undefined, [from]),
+      );
     },
     // A read alone delivers nothing: a finished row stays until acknowledged.
     transfers: () => Promise.resolve([...jobs.values()].map((j) => j.view)),
@@ -484,12 +524,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
           delivered.add(id);
         }
       }
-      // What was acknowledged may go, beyond what the setting keeps.
-      const gone = [...jobs.values()].filter((j) => delivered.has(j.view.id));
-      for (const job of gone.slice(0, Math.max(0, gone.length - historyKeep))) {
-        jobs.delete(job.view.id);
-        delivered.delete(job.view.id);
-      }
+      pruneHistory();
       return Promise.resolve();
     },
     cancel: (transfer) => Promise.resolve(cancel(transfer)),

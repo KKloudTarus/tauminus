@@ -517,8 +517,13 @@ export function registerCommands(shell: AppShell): void {
   add("vault.lock", "Lock the vault", "Host tools", ["keys", "passwords"], () => {
     shell.vault.lock().catch((error: unknown) => console.warn("lock failed", error));
   });
-  dialog("sync.open", "Sync hosts and snippets with other devices", ["devices"], "sync", () =>
-    missing(shell.sync, "Sync"),
+  add(
+    "sync.open",
+    "Sync hosts, projects and settings with other devices",
+    "Settings",
+    ["devices", "snippets"],
+    () => shell.settings.open({ group: "security" }),
+    () => missing(shell.sync && shell.settings.available, "Sync"),
   );
   add(
     "history.open",
@@ -555,10 +560,23 @@ export function registerCommands(shell: AppShell): void {
     () => shell.openTerminalTools("Session logs"),
     () => missing(shell.recordings, "Recordings"),
   );
-  dialog("triggers.open", "Highlight sets and triggers", ["highlight", "rules"], "triggers", () =>
-    missing(shell.triggers, "Highlight sets"),
+  add(
+    "triggers.open",
+    "Highlight sets and triggers",
+    "Settings",
+    ["highlight", "rules"],
+    () => shell.settings.open({ group: "notifications" }),
+    () =>
+      missing(shell.triggers, "Highlight sets") ??
+      (shell.settings.available ? undefined : "Settings are not available in this window"),
   );
-  dialog("captures.open", "Captured lines: what trigger rules kept", ["triggers"], "captures");
+  add(
+    "captures.open",
+    "Captured lines: what trigger rules kept",
+    "Terminal & agents",
+    ["triggers"],
+    () => shell.openCaptures(),
+  );
   add(
     "files.open",
     "Files on this host (SFTP)",

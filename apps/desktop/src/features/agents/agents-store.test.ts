@@ -53,6 +53,8 @@ function session(runtimeId: string, startOrder: number): AgentRowView {
     projectId: null,
     activity: "working",
     inputKind: null,
+    question: null,
+    askedMs: null,
     result: null,
     source: "hook",
     stale: false,
@@ -60,6 +62,7 @@ function session(runtimeId: string, startOrder: number): AgentRowView {
     confirmedMs: 1,
     attached: false,
     unseen: false,
+    resultSerial: "0",
     cancelReport: 0,
     conversation: null,
     tracked: "hook",
@@ -95,7 +98,7 @@ describe("AgentsStore", () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(desktop.getSnapshot().groups.map((group) => group.id)).toEqual(["progress"]);
     expect(desktop.isCancelling(id)).toBe(true);
-    expect(desktop.getSnapshot().needsInput).toBe(0);
+    expect(desktop.getSnapshot().needsInput).toBe(1);
     expect(phone.isCancelling(id)).toBe(false);
     expect(phone.getSnapshot().needsInput).toBe(1);
     // A fresh confirmation can repeat the permission prompt at the same timestamp.
@@ -152,7 +155,33 @@ describe("AgentsStore", () => {
       vi.advanceTimersByTime(1);
       expect(store.isCancelling(agentKeyId(key))).toBe(false);
       expect(store.getSnapshot().rows[0]).toMatchObject({ activity: "needsInput", result: null });
-      expect(reason).toHaveBeenCalledWith("No confirmation from the agent within 10 seconds");
+      expect(reason).toHaveBeenCalledWith(
+        "Cancel not confirmed: no response from the agent within 10 seconds",
+      );
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the cancel timeout when the broker publishes a permission", async () => {
+    vi.useFakeTimers();
+    const client = new FakeAgents();
+    const store = new AgentsStore(client);
+    try {
+      store.start();
+      const { key } = session("$1", 1);
+      client.restore(key, "codex");
+      client.report(key, { activity: "working" });
+      const reason = vi.fn<(message: string) => void>();
+      await store.cancel(key, reason);
+      vi.advanceTimersByTime(9_000);
+      client.publishHeldPermission(key);
+      vi.advanceTimersByTime(1_000);
+      expect(reason).toHaveBeenCalledExactlyOnceWith(
+        "Cancel not confirmed: no response from the agent within 10 seconds",
+      );
+      expect(store.getSnapshot().needsInput).toBe(1);
     } finally {
       store.dispose();
       vi.useRealTimers();
@@ -312,6 +341,8 @@ describe("AgentsStore", () => {
       projectId: null,
       activity: "working",
       inputKind: null,
+      question: null,
+      askedMs: null,
       result: null,
       source: null,
       stale: false,
@@ -319,6 +350,7 @@ describe("AgentsStore", () => {
       confirmedMs: 1,
       attached: false,
       unseen: false,
+      resultSerial: "0",
       cancelReport: 0,
       conversation: null,
       tracked: "hook",

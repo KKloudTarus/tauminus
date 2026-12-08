@@ -6,6 +6,8 @@ import type { EntryView } from "@/ipc/index.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { copySelection, restartGroup, type CopyGroup } from "./sftp-copy.ts";
 
+const cancelPrompt = () => Promise.resolve({ kind: "cancel" as const });
+
 describe("copySelection", () => {
   it("enqueues two files and all the files in a folder in a single group", async () => {
     const client = fakeFiles();
@@ -14,7 +16,9 @@ describe("copySelection", () => {
       .mockResolvedValueOnce(1)
       .mockResolvedValueOnce(2)
       .mockResolvedValueOnce(3);
-    const mkdir = vi.spyOn(client, "change");
+    const mkdir = vi
+      .spyOn(client, "change")
+      .mockResolvedValue({ id: 4, workPath: "/staged/photos" });
     const session = (await client.open("db", () => Promise.resolve({ kind: "cancel" }))).id;
     const ids: number[] = [];
     await copySelection(
@@ -29,11 +33,11 @@ describe("copySelection", () => {
       false,
       ids,
     );
-    expect(ids).toEqual([1, 2, 3]);
+    expect(ids).toEqual([1, 2, 4, 3]);
     expect(upload.mock.calls.map((args) => args.slice(1, 3))).toEqual([
       ["/home/me/one", "/home/ops"],
       ["/home/me/two", "/home/ops"],
-      ["/home/me/photos/cat.jpg", "/home/ops/photos"],
+      ["/home/me/photos/cat.jpg", "/staged/photos"],
     ]);
     expect(mkdir).toHaveBeenCalledWith(session, {
       kind: "transferMkdir",
@@ -43,6 +47,23 @@ describe("copySelection", () => {
       mode: null,
       modified: null,
     });
+  });
+  it("records both saved hosts for an empty folder copied from another host", async () => {
+    const client = fakeFiles();
+    const src = await client.open("source", cancelPrompt);
+    const dst = await client.open("destination", cancelPrompt);
+    vi.spyOn(client, "list").mockResolvedValue({ path: "/empty", parent: "/", entries: [] });
+    const ids: number[] = [];
+    await copySelection(
+      client,
+      { host: "source", session: src.id, path: "/" },
+      { host: "destination", session: dst.id, path: "/home/ops" },
+      [{ kind: "dir", name: "empty", mode: 0o700 }],
+      false,
+      ids,
+    );
+    const row = (await client.transfers()).find((item) => item.id === ids[0]);
+    expect(row?.hosts).toEqual(["destination", "source"]);
   });
   it("rejects copying a directory into itself before creating it", async () => {
     const client = fakeFiles();
@@ -190,7 +211,7 @@ it("seals inner and empty folders before their parent and preserves file retries
     ),
   );
   const listing = () => client.list(session, "/home/ops");
-  expect((await listing()).entries.find((row) => row.name === "photos")?.mode).toBe(0o700);
+  expect((await listing()).entries.some((row) => row.name === "photos")).toBe(false);
   const file = (await client.transfers()).find((row) => row.name === "cat.jpg")!;
   await client.clearHistory();
   expect((await client.transfers()).find((row) => row.id === file.id)?.status.kind).toBe("failed");

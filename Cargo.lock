@@ -5634,6 +5634,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "webkit2gtk",
  "x11rb",
  "zeroize",
 ]
@@ -5681,7 +5682,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-guard"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "nix 0.31.3",
  "serde",
@@ -5690,6 +5691,8 @@ dependencies = [
  "tauminus-agents",
  "tauminus-app",
  "tauminus-domain",
+ "tauminus-store",
+ "tokio",
 ]
 
 [[package]]

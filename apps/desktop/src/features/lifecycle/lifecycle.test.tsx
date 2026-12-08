@@ -196,6 +196,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       name: "bundle.tar.gz",
       source: "/tmp/bundle.tar.gz",
       destination: "/srv/bundle.tar.gz",
+      hosts: [],
       done: 50,
       total: 100,
       resumedFrom: null,
@@ -206,6 +207,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       speed: 10,
       secondsLeft: 5,
       leftover: null,
+      publicationPending: false,
       cleaning: false,
       revision: 1,
     };
@@ -453,6 +455,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       name: "release.tar.gz",
       source: "/tmp/release.tar.gz",
       destination: "/srv/release.tar.gz",
+      hosts: [],
       done: 50,
       total: 100,
       resumedFrom: null,
@@ -463,6 +466,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       speed: 10,
       secondsLeft: 5,
       leftover: null,
+      publicationPending: false,
       cleaning: false,
       revision: 1,
     };
@@ -725,6 +729,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       name: "backup.sql",
       source: "/srv/backup.sql",
       destination: "/tmp/backup.sql",
+      hosts: [],
       done: 10,
       total: 100,
       resumedFrom: null,
@@ -735,6 +740,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       speed: 10,
       secondsLeft: 9,
       leftover: null,
+      publicationPending: false,
       cleaning: false,
       revision: 1,
     };

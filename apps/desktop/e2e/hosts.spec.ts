@@ -187,13 +187,42 @@ test.describe("saved hosts", () => {
     await page.keyboard.press("Escape");
   });
 
-  test("deleting a host takes a second click", async ({ page }) => {
+  test("deleting a host asks what is open on it first", async ({ page }) => {
     await newHost(page, { name: "temp", address: "temp.internal" });
     const dialog = await frame(page).editHost("temp");
-    await dialog.getByRole("button", { name: "Delete", exact: true }).click();
-    await expect(dialog.getByRole("button", { name: "Confirm delete" })).toBeVisible();
-    await dialog.getByRole("button", { name: "Confirm delete" }).click();
+    await dialog.getByRole("button", { name: "Delete…", exact: true }).click();
+    const question = page.getByRole("dialog", { name: "Delete temp from Tauminus?" });
+    await expect(question).toBeVisible();
+    // Cancel has the focus, and the host is still saved after it.
+    await expect(question.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await question.getByRole("button", { name: "Cancel" }).click();
+    await expect(frame(page).host("temp")).toBeVisible();
+    await dialog.getByRole("button", { name: "Delete…", exact: true }).click();
+    await question.getByRole("button", { name: "Delete host", exact: true }).click();
     await expect(frame(page).host("temp")).toHaveCount(0);
+  });
+
+  test("detaching a plain SSH host from its menu returns to Home", async ({ page }) => {
+    const app = frame(page);
+    await newHost(page, { name: "qa-host", address: "prompt.test", user: "ops" });
+    await app.connectHost("qa-host");
+    await signIn(page, "ops@prompt.test");
+    await expect(app.focusedScreen).toContainText("Welcome to prompt.test");
+
+    await app.hostAction("qa-host", "Delete host…");
+    const question = dialogs(page).named("Delete qa-host from Tauminus?");
+    await expect(question.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await expect(question.getByRole("list", { name: "Open on qa-host" })).toContainText("1 tab");
+    await expect(question).toContainText("the remote process is unverified");
+    await expect(question.getByRole("button", { name: "End them" })).toBeVisible();
+    await question.getByRole("button", { name: "Cancel" }).click();
+    await expect(app.focusedScreen).toContainText("Welcome to prompt.test");
+
+    await app.hostAction("qa-host", "Delete host…");
+    await question.getByRole("button", { name: "Detach", exact: true }).click();
+    await expect(app.host("qa-host")).toHaveCount(0);
+    await expect(app.project("Home")).toHaveAttribute("aria-selected", "true");
+    await expect(app.focusedScreen).not.toContainText("Welcome to prompt.test");
   });
 
   test("the sidebar toggles and remembers its state", async ({ page }) => {

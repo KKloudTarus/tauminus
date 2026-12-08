@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauminus_app::{Forwards, HostBook, HostBookError, ImportReport};
+use tauminus_app::{Files, Forwards, HostBook, HostBookError, ImportReport};
 use tauminus_domain::{
     Decision, Encoding, EnvError, EnvVar, Group, GroupId, GuardSettings, Hop, Host, HostId,
     HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_HOSTS,
@@ -941,6 +941,37 @@ pub(crate) async fn host_edit_forward(
     Ok(listed(book))
 }
 
+/// Updates a saved host's highlight assignments if the displayed list is still current.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_set_highlight_sets(
+    hosts: State<'_, Hosts>,
+    gate: State<'_, crate::sync::Gate>,
+    id: String,
+    expected: Vec<String>,
+    sets: Vec<String>,
+) -> Result<HostsView, CommandError> {
+    let id = HostId::parse(&id).map_err(invalid)?;
+    let parse = |ids: Vec<String>| {
+        if ids.len() > tauminus_domain::MAX_LEVEL_SETS {
+            return Err(invalid(HostsError::Triggers));
+        }
+        ids.iter()
+            .map(|id| TriggerSetId::parse(id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)
+    };
+    let expected = parse(expected)?;
+    let sets = parse(sets)?;
+    let library = gate.library_before().await;
+    let book = hosts.book()?;
+    let (before, after) = book
+        .edit_both(|inventory| inventory.set_highlight_sets(&id, &expected, sets))
+        .await?;
+    gate.hosts_edited(library, &before, &after).await;
+    Ok(listed(book))
+}
+
 /// Changes a single startup choice on the current saved host.
 #[tauri::command]
 #[specta::specta]
@@ -1291,6 +1322,7 @@ pub(crate) async fn host_duplicate(
 pub(crate) async fn host_delete(
     hosts: State<'_, Hosts>,
     forwards: State<'_, Arc<Forwards>>,
+    files: State<'_, Arc<Files>>,
     settings: State<'_, crate::settings::Settings>,
     installs: State<'_, crate::runtime_install::InstallState>,
     guard: State<'_, crate::guard::GuardState>,
@@ -1298,26 +1330,42 @@ pub(crate) async fn host_delete(
 ) -> Result<HostsView, CommandError> {
     let id = HostId::parse(&id).map_err(invalid)?;
     let book = hosts.book()?;
-    book.edit(|inventory| inventory.remove_host(&id).map(drop))
-        .await?;
-    forwards.stop_host(&id);
-    // The host's install rows and slot go with it (ADR 0042).
-    if let Some(installs) = &installs.0 {
-        installs
-            .forget(&tauminus_domain::HostRef::Saved(id.clone()))
-            .await;
-    }
-    // And the guard helper's noexec mark: a verdict about a host that is gone.
-    if let Some(guard) = &guard.0 {
-        guard.installer.host_removed(&id).await;
-    }
-    // The host is gone; its setting overrides go with it. A failure leaves
-    // them for the next start's cleanup, so it does not fail the delete.
-    if let Ok(book) = settings.book()
-        && let Err(error) = book.prune_host(&id).await
+    let mut audit_cleanup = None;
+    let (removed, saved) = book
+        .remove_host(&id, || {
+            forwards.stop_host(&id);
+            files.cancel_host(&id);
+            if let Some(guard) = &guard.0 {
+                guard.broker.stop(&id, None);
+                audit_cleanup = Some(guard.broker.forget_recording_host(&id));
+            }
+        })
+        .await;
+    if let Some(done) = audit_cleanup
+        && done.await.is_err()
     {
-        tracing::warn!(%error, "could not drop a deleted host's setting overrides");
+        tracing::warn!("could not clear the guard event replay marks of a deleted host");
     }
+    if removed {
+        // The host's install rows and slot go with it (ADR 0042).
+        if let Some(installs) = &installs.0 {
+            installs
+                .forget(&tauminus_domain::HostRef::Saved(id.clone()))
+                .await;
+        }
+        // And the guard helper's noexec mark: a verdict about a host that is gone.
+        if let Some(guard) = &guard.0 {
+            guard.installer.host_removed(&id).await;
+        }
+        // The host is gone; its setting overrides go with it. A failure leaves
+        // them for the next start's cleanup, so it does not fail the delete.
+        if let Ok(book) = settings.book()
+            && let Err(error) = book.prune_host(&id).await
+        {
+            tracing::warn!(%error, "could not drop a deleted host's setting overrides");
+        }
+    }
+    saved?;
     Ok(listed(book))
 }
 
