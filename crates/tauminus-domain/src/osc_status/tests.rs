@@ -521,7 +521,7 @@ fn only_explicit_keys_of_a_named_root_question_are_available() {
         );
     }
     for label in ["Yes\u{202e}No", "A\u{2066}B", "word\u{00ad}break"] {
-        let encoded = data_encoding::BASE64.encode(label.as_bytes());
+        let encoded = BASE64.encode(label.as_bytes());
         assert!(parse(&format!("{question}:tauminuskeys=y.WWVz,n.{encoded}")).is_empty());
     }
     assert!(parse(question).is_empty());
