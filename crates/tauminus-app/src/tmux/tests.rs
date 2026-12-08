@@ -650,7 +650,8 @@ async fn legacy_capture_restores_only_the_current_panes_observed_paste_mode() {
             "%output %1 \\033[?2004h\n%pause %1\n%continue %1\n",
             false,
         ),
-        ("3.7", "%output %1 \\033[?2004h\n", false),
+        // The pane enables paste after the cursor snapshot and before capture finishes.
+        ("3.7", "%output %1 \\033[?2004h\n", true),
         ("3.7a", "%output %1 \\033[?2004l\n", false),
         ("3.7a", "%output %1 ordinary\\015\\012\n", true),
         ("3.6a", "%pause %1\n%output %1 \\033[?2004h\n", false),
