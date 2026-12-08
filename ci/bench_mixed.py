@@ -43,18 +43,39 @@ def check(report):
     if not scenario["latencyMs"]["n"] or p99 is None or not 0 <= p99 < 50:
         failures.append(f"input p99 {p99} ms, budget <50 ms")
 
-    # [wall ms, agent PTY bytes, downloaded bytes, all three terminals showing flood output].
+    coverage = scenario["coverage"]
+    shown, lost = scenario["frames"], coverage["droppedFrames"]
+    # Each refresh gap rounds to the nearest 60 Hz period in FrameCounter.
+    # It therefore accounts for at most (1.5 + its dropped frames) periods.
+    if (shown <= 0 or lost < 0 or not math.isclose(frames or 0, lost / (shown + lost))
+            or end - start > (1.5 * shown + lost) * 1000 / 60 + 1
+            or end - start > shown * scenario["maxGapMs"] + 1):
+        failures.append("frame observations cannot cover the timed flood")
+    n = scenario["latencyMs"]["n"]
+    first, last = coverage["firstInputAt"], coverage["lastInputAt"]
+    gap = coverage["maxInputGapMs"]
+    # At least 100 inputs for p99. Even a 2 s timeout plus the 250 ms pacing
+    # should leave no three-second hole between probes.
+    if (n < 100 or coverage["observedInputs"] != n or first is None or last is None
+            or not (start <= first < last <= end) or first - start > 3000 or end - last > 3000
+            or not 0 < gap <= 3000 or last - first > (n - 1) * gap + 1):
+        failures.append("input observations do not cover the timed flood at the probe cadence")
+
+    # [wall ms, agent PTY bytes, downloaded bytes, three flood screens, parsed writes per pane].
     overlap = [p for p in report["overlap"] if start <= p[0] <= end]
     if (not report["agent"] or report["transfer"] is None
             or not complete_window([p[0] for p in overlap], start, end, 6000)):
         failures.append("missing in-window agent or transfer observations")
-    for field, name in ((1, "agent output"), (2, "download bytes")):
-        # Require repeated joint progress while the three product terminals actually display y output.
-        points = [p for p in overlap if p[3] == 1]
-        advancing = [b[0] for a, b in zip(points, points[1:]) if b[field] > a[field]]
-        if (not complete_window(advancing, start, end, 10_000)
-                or any(b[field] < a[field] for a, b in zip(overlap, overlap[1:]))):
-            failures.append(f"{name} did not advance throughout the concurrent flood")
+    counters = (1, 2, 4, 5, 6)
+    advancing = []
+    for a, b in zip(overlap, overlap[1:]):
+        if len(a) != 7 or len(b) != 7 or any(b[i] < a[i] for i in counters):
+            failures.append("incomplete or regressing mixed-load counters")
+            break
+        if a[3] == b[3] == 1 and all(b[i] > a[i] for i in counters):
+            advancing.append(b[0])
+    if not complete_window(advancing, start, end, 10_000):
+        failures.append("the same intervals must show agent, SFTP and three-pane progress")
 
     samples = report["samples"]
     idle = [p for p in samples if baseline_start <= p[0] <= baseline_end]
@@ -84,7 +105,6 @@ def configure_desktop(home, user, port, identity):
             "settings": {"user": user, "port": port, "methods": ["publicKey"],
                          "identitiesOnly": True, "identityFiles": [str(identity)]}}
     (config / "hosts.json").write_text(json.dumps({"version": 19, "hosts": [host]}))
-    (config / "settings.json").write_text(json.dumps({"version": 1, "app": {"updates.auto": False}}))
 
 
 def measure(binary, xtask, out, scratch, report):

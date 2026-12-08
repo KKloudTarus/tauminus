@@ -4,11 +4,29 @@
 import type { Workbench } from "@/app/workbench.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
+import type { FilesClient } from "@/ipc/files.ts";
+import type { SettingsClient } from "@/ipc/settings.ts";
 import { tauriSessions, type TerminalSession } from "@/ipc/sessions.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 
 const now = () => Math.round(performance.timeOrigin + performance.now());
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function scratchHome(files: Pick<FilesClient, "localHome">) {
+  const home = await files.localHome();
+  if (!/\/tauminus-mixed-[\w-]+\/home$/.test(home))
+    throw new Error("Mixed load requires the runner's private HOME");
+  return home;
+}
+
+/** Set the device-scoped preference before the shell reads it and schedules its update check. */
+export async function prepareMixedProfile(
+  files: Pick<FilesClient, "localHome">,
+  settings: SettingsClient,
+) {
+  await scratchHome(files);
+  await settings.set("updates.auto", false);
+}
 
 /** The Python runner supplies the only host and an inert OSC-reporting child in a scratch HOME. */
 export async function mixedLoad<T>(
@@ -18,9 +36,8 @@ export async function mixedLoad<T>(
   flooding: () => boolean,
 ) {
   const files = shell.files;
-  const home = await files?.localHome();
-  if (!files || !home || !/\/tauminus-mixed-[\w-]+\/home$/.test(home))
-    throw new Error("Mixed load requires the runner's private HOME");
+  if (!files) throw new Error("Mixed load needs the native Files service");
+  const home = await scratchHome(files);
   await shell.hosts.load();
   const hosts = shell.hosts.getSnapshot().view.hosts;
   const [host] = hosts;
@@ -118,6 +135,12 @@ export async function mixedLoad<T>(
     if (!row?.done || row.status.kind !== "transferring")
       throw new Error(`Transfer did not start: ${JSON.stringify(row?.status)}`);
     const overlap: number[][] = [];
+    const writes = [0, 0, 0];
+    const observers = panes.slice(0, 3).map((pane, i) =>
+      pane.terminal.onWriteParsed(() => {
+        writes[i] = writes[i]! + 1;
+      }),
+    );
     const sample = async () => {
       const current = await status();
       verifyPanes();
@@ -125,7 +148,7 @@ export async function mixedLoad<T>(
         throw new Error(
           `Lost Working agent or active transfer: ${JSON.stringify(current?.status)}`,
         );
-      overlap.push([now(), outputBytes, current.done, Number(flooding())]);
+      overlap.push([now(), outputBytes, current.done, Number(flooding()), ...writes]);
     };
     // Keep sampling owned by this workload, including when a flood or an observation fails.
     const observation = new AbortController();
@@ -149,6 +172,7 @@ export async function mixedLoad<T>(
     } finally {
       observation.abort();
       await observing;
+      for (const observer of observers) observer.dispose();
     }
     if (observationError) throw observationError;
     // Allow the same transfer to finish. The runner also verifies the received file's digest.

@@ -11,7 +11,7 @@ from bench_mixed import check, configure_desktop
 
 
 class ScratchDesktopTest(unittest.TestCase):
-    def test_saved_host_and_offline_startup_match_the_issued_endpoint(self):
+    def test_saved_host_matches_the_issued_endpoint(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp) / "home"
             configure_desktop(home, "benchuser", 49173, Path(temp) / "client")
@@ -21,7 +21,6 @@ class ScratchDesktopTest(unittest.TestCase):
             self.assertEqual(host["settings"]["user"], "benchuser")
             self.assertEqual(host["settings"]["port"], 49173)
             self.assertEqual(host["settings"]["identityFiles"], [str(Path(temp) / "client")])
-            self.assertIs(json.loads((config / "settings.json").read_text())["app"]["updates.auto"], False)
 
 
 class MixedBudgetTest(unittest.TestCase):
@@ -30,9 +29,12 @@ class MixedBudgetTest(unittest.TestCase):
         self.report = {
             "baseline": [0, 6000],
             "scenario": {"startedAt": 8000, "endedAt": 68000, "completed": True,
-                         "frames": 3000, "droppedShare": .04999, "latencyMs": {"n": 210, "p99": 49.99}},
+                         "frames": 3421, "droppedShare": 179 / 3600, "maxGapMs": 50,
+                         "coverage": {"droppedFrames": 179, "firstInputAt": 8050, "lastInputAt": 67900,
+                                      "maxInputGapMs": 310, "observedInputs": 210},
+                         "latencyMs": {"n": 210, "p99": 49.99}},
             "panes": self.panes, "agent": "fixture-key", "transfer": 9,
-            "overlap": [[t, t + 1, t * 100, 1] for t in range(8000, 68001, 2000)],
+            "overlap": [[t, t + 1, t * 100, 1, t, t, t] for t in range(8000, 68001, 2000)],
             "samples": [[t, 1024, 2048, "wk/7"] for t in range(0, 68001, 1000)],
             "downloadVerified": True,
         }
@@ -54,12 +56,23 @@ class MixedBudgetTest(unittest.TestCase):
             "missing pane": lambda r: r.update(panes=[1, 2, 3, 3]),
             "only outside interval": lambda r: r.update(overlap=[[7000, 1, 1, 1], [69000, 9, 9, 1]]),
             "corrupt download": lambda r: r.update(downloadVerified=False),
+            "one frame": lambda r: r["scenario"].update(frames=1, droppedShare=0),
+            "one probe": lambda r: r["scenario"]["latencyMs"].update(n=1),
+            "late probes": lambda r: r["scenario"]["coverage"].update(firstInputAt=35000),
+            "missing mid-run probes": lambda r: r["scenario"]["coverage"].update(maxInputGapMs=10000),
+            "frozen second flood": lambda r: [s.__setitem__(5, 22) for s in r["overlap"]],
         }
         for name, change in changes.items():
             with self.subTest(name=name):
                 report = copy.deepcopy(self.report)
                 change(report)
                 self.assertTrue(check(report))
+
+    def test_alternating_agent_and_transfer_progress_is_not_a_shared_interval(self):
+        for i, point in enumerate(self.report["overlap"]):
+            point[1] = 10 + i // 2
+            point[2] = 10 + (i + 1) // 2
+        self.assertTrue(check(self.report))
 
 
 if __name__ == "__main__":

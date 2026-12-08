@@ -42,6 +42,13 @@ interface ScenarioResult {
   maxGapMs: number;
   latencyMs: Summary;
   completed: boolean;
+  coverage?: {
+    droppedFrames: number;
+    observedInputs: number;
+    firstInputAt: number | null;
+    lastInputAt: number | null;
+    maxInputGapMs: number;
+  };
 }
 
 interface ProbeTiming {
@@ -216,11 +223,12 @@ export function note(controller: Pick<TerminalController, "terminal">, text: str
 
 export async function scenario(
   name: string,
-  quiet: TerminalController | undefined,
+  quiet: Pick<TerminalController, "terminal" | "benchmarkOutput"> | undefined,
   watched: TerminalController | undefined,
   start: () => void,
   done: () => boolean,
   timeoutMs: number,
+  captureCoverage = false,
 ): Promise<ScenarioResult> {
   const counter = new FrameCounter();
   let workFinished = Number.POSITIVE_INFINITY;
@@ -281,6 +289,18 @@ export async function scenario(
     maxGapMs: counter.maxGapMs,
     latencyMs,
     completed,
+    ...(captureCoverage && {
+      coverage: {
+        droppedFrames: counter.dropped,
+        observedInputs: probes.length,
+        firstInputAt: probes[0]?.inputAt ?? null,
+        lastInputAt: probes.at(-1)?.inputAt ?? null,
+        maxInputGapMs: probes.reduce(
+          (max, p, i) => Math.max(max, p.inputAt - (probes[i - 1]?.inputAt ?? p.inputAt)),
+          0,
+        ),
+      },
+    }),
   };
 }
 
@@ -389,10 +409,17 @@ export async function withAnimatedSpinner(inspector: Element, workload: () => Pr
   }
 }
 
-function floodFinished(pane: TerminalController, marker: string): boolean {
+function floodFinished(pane: Pick<TerminalController, "terminal">, marker: string): boolean {
   return tail(pane)
     .split("\n")
     .some((line) => line.trim().startsWith(`flood-done ${marker} `));
+}
+
+export function mixedFlooding(floods: readonly Pick<TerminalController, "terminal">[]): boolean {
+  return (
+    floods.length === 3 &&
+    floods.every((p) => !floodFinished(p, "mixed") && tail(p).split("\n").includes("y"))
+  );
 }
 
 async function measure(
@@ -492,8 +519,9 @@ async function measure(
           },
           () => floods.every((p) => floodFinished(p, "mixed")),
           120_000,
+          true,
         ),
-      () => floods.every((p) => tail(p).split("\n").includes("y")),
+      () => mixedFlooding(floods),
     );
     type(quiet, `xtask flood report ${toHex(JSON.stringify(report))}`);
     return;

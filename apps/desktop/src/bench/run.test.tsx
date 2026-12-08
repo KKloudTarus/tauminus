@@ -5,11 +5,15 @@ import { Terminal } from "@xterm/xterm";
 import { TerminalController } from "@/features/terminal/controller.ts";
 import { afterEach, expect, it } from "vitest";
 import { Workbench } from "@/app/workbench.ts";
+import { openSettingsStorage } from "@/app/settings-storage.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
+import { prepareMixedProfile } from "./mixed.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import {
   finishBenchmark,
+  mixedFlooding,
   note,
   probe,
   runBenchmark,
@@ -307,6 +311,62 @@ const stall = () => {
     /* block the frame as a synchronous render would */
   }
 };
+
+it("reads automatic updates as disabled when constructing the mixed shell's settings", async () => {
+  const settings = fakeSettings();
+  await expect(
+    prepareMixedProfile({ localHome: async () => "/home/ordinary" }, settings),
+  ).rejects.toThrow("private HOME");
+  await prepareMixedProfile({ localHome: async () => "/tmp/tauminus-mixed-test/home" }, settings);
+  const loaded = await openSettingsStorage(undefined, settings);
+  expect(loaded?.getItem("tauminus.updates.auto")).toBe("0");
+});
+
+it("excludes a finished flood pane even while its old y lines remain on screen", async () => {
+  const panes = await Promise.all([readyPane(), readyPane(), readyPane()]);
+  await Promise.all(
+    panes.map((p) => new Promise<void>((done) => p.terminal.write("\r\ny\r\ny\r\n", done))),
+  );
+  expect(mixedFlooding(panes)).toBe(true);
+  await new Promise<void>((done) =>
+    panes[0].terminal.write("flood-done mixed 60.000\r\n$ ", done),
+  );
+  expect(mixedFlooding(panes)).toBe(false);
+});
+
+it("records when the quiet pane receives each input throughout a mixed scenario", async () => {
+  const pane = await readyPane();
+  const at: number[] = [];
+  pane.terminal.onData((key) => {
+    if (key === "X" || key === "Y") {
+      at.push(performance.timeOrigin + performance.now());
+      output(pane, key);
+    } else if (key === "\u007f") {
+      output(pane, "\b \b");
+    }
+  });
+  const result = await scenario(
+    "probe coverage",
+    pane,
+    undefined,
+    () => {},
+    () => at.length === 3,
+    8000,
+    true,
+  );
+  const coverage = result.coverage!;
+  expect(result.completed).toBe(true);
+  expect(coverage.observedInputs).toBe(3);
+  expect(result.latencyMs.n).toBe(3);
+  expect(coverage.firstInputAt).toBeGreaterThanOrEqual(result.startedAt);
+  expect(coverage.firstInputAt!).toBeLessThanOrEqual(at[0]!);
+  expect(coverage.lastInputAt!).toBeLessThanOrEqual(at[2]!);
+  expect(coverage.lastInputAt! - coverage.firstInputAt!).toBeGreaterThanOrEqual(500);
+  expect(coverage.maxInputGapMs).toBeGreaterThanOrEqual(250);
+  expect(result.droppedShare).toBe(
+    coverage.droppedFrames / (result.frames + coverage.droppedFrames),
+  );
+});
 
 it.each(["start", "end"])(
   "counts a stalled frame at the %s of a measured scenario",

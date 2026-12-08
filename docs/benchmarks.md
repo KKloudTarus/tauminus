@@ -16,7 +16,10 @@ The runner samples the backend and its WebKit descendants about once per second.
 The RSS budget applies to the sum of WebKit RSS. Every in-flood sample must be
 within 50,000,000 bytes of the four-pane idle median taken before starting the
 agent and download. The process identities must match throughout both windows.
-Dropped frames must stay below 5% and input p99 below 50 ms. The report records
+Dropped frames must stay below 5% and input p99 below 50 ms. At least 100 probes
+must span the timed flood, with gaps no longer than three seconds. Adjacent readings
+must show fresh parsed writes in every flooding pane and simultaneous progress on
+the agent PTY and the download throughout the run. The report records
 the actual values, terminal session IDs, agent key, transfer ID and timed progress
 samples. It also checks that all three flood commands finish and verifies the
 published download against the source. Run the workflow manually or push a
