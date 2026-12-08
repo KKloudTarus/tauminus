@@ -48,26 +48,91 @@ it("opens the configured local folder and requires confirmation before queuing a
   await view.getByRole("button", { name: "Copy selected to Destination" }).click();
   const confirm = view.getByRole("dialog", { name: "Resolve name conflicts" });
   await expect.element(confirm).toBeVisible();
-  expect(confirm.element().textContent).toContain("Build (db)");
+  expect(confirm.element().textContent).toContain("Build [db]");
   expect(confirm.element().textContent).toContain("/home/ops");
   expect(upload).not.toHaveBeenCalled();
   await confirm.getByRole("button", { name: "Cancel" }).click();
   expect(upload).not.toHaveBeenCalled();
   settings.take(await prefs.set("files.confirmDuplicate", false));
   const existing = client.existingEntries.bind(client);
-  vi.spyOn(client, "existingEntries").mockImplementationOnce(async (...args) =>
-    (await existing(...args)).map((entry) => ({ ...entry, digest: null })),
-  );
+  const lookup = vi.spyOn(client, "existingEntries").mockImplementation(async (...args) => {
+    const entries = await existing(...args);
+    return args[3] ? entries.map((entry) => ({ ...entry, digest: null })) : entries;
+  });
   await view.getByRole("button", { name: "Copy selected to Destination" }).click();
+  await confirm.getByRole("radio", { name: "Replace", exact: true }).click();
   await expect
     .element(confirm.getByRole("radio", { name: "Replace", exact: true }))
     .toHaveAccessibleDescription("The destination file's contents could not be verified.");
+  await expect.element(confirm.getByRole("button", { name: "Continue" })).toBeDisabled();
+  expect(upload).not.toHaveBeenCalled();
   await confirm.getByRole("button", { name: "Cancel" }).click();
+  lookup.mockRestore();
   await view.getByRole("button", { name: "Copy selected to Destination" }).click();
   await confirm.getByRole("radio", { name: "Replace", exact: true }).click();
   await confirm.getByRole("button", { name: "Continue" }).click();
   await expect.poll(() => upload.mock.calls.length).toBe(1);
   expect(upload.mock.calls[0]?.[0].replace?.digest).toHaveLength(64);
+});
+
+it("cancels Replace all during verification without reading the next file or copying either", async () => {
+  const client = fakeFiles();
+  await client.localChange({ kind: "rename", from: "/home/me/notes.txt", to: "/home/me/app.log" });
+  await client.localChange({
+    kind: "rename",
+    from: "/home/me/photos/cat.jpg",
+    to: "/home/me/second.log",
+  });
+  const session = (await client.open("db", async () => ({ kind: "cancel" }))).id;
+  await client.change(session, {
+    kind: "rename",
+    from: "/home/ops/deploy/run.sh",
+    to: "/home/ops/second.log",
+  });
+  const existing = client.existingEntries.bind(client);
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const lookup = vi.spyOn(client, "existingEntries").mockImplementation(async (...args) => {
+    if (args[3]) {
+      started.resolve();
+      await release.promise;
+    }
+    return existing(...args);
+  });
+  const copy = vi.spyOn(client, "copyFile");
+  const page = await render(
+    <SftpPage
+      client={client}
+      shell={shell}
+      hosts={hosts}
+      target="db"
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  await page
+    .getByRole("region", { name: "Destination", exact: true })
+    .getByRole("button", { name: "Connect to browse" })
+    .click();
+  const source = page.getByRole("region", { name: "Source", exact: true });
+  await source.getByRole("row").filter({ hasText: "app.log" }).click();
+  await source
+    .getByRole("row")
+    .filter({ hasText: "second.log" })
+    .click({ modifiers: ["Control"] });
+  await page.getByRole("button", { name: "Copy selected to Destination" }).click();
+  const dialog = page.getByRole("dialog", { name: "Resolve name conflicts" });
+  await dialog.getByRole("button", { name: "Replace all" }).click();
+  await started.promise;
+  await expect.element(dialog.getByRole("button", { name: "Continue" })).toBeDisabled();
+  await expect.element(dialog.getByRole("status")).toBeVisible();
+  expect(copy).not.toHaveBeenCalled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  release.resolve();
+  await expect.element(page.getByText("Transfer cancelled. No files were copied.")).toBeVisible();
+  await Promise.all(lookup.mock.results.map((call) => call.value));
+  expect(lookup.mock.calls.filter((call) => call[3])).toHaveLength(1);
+  expect(copy).not.toHaveBeenCalled();
 });
 
 it("shows the destination's original write error at that pane", async () => {
@@ -225,8 +290,11 @@ it("holds a group until every conflict is decided, then replaces and skips the c
 
 it("identifies the destination beside each queued Replace and resolves the selected host's row", async () => {
   const client = fakeFiles();
-  const duplicateLabels = hosts.map((host) => ({ ...host, label: "Build" }));
-  const waiting = duplicateLabels.map((host, index) => ({
+  const duplicateLabels = [
+    ...hosts.map((host) => ({ ...host, label: "Build" })),
+    { id: "third", label: "Build [db]", protocol: "ssh" as const },
+  ];
+  const waiting = [...duplicateLabels, { id: "Build [db]" }].map((host, index) => ({
     id: index + 21,
     revision: index + 4,
     session: index + 1,
@@ -264,13 +332,21 @@ it("identifies the destination beside each queued Replace and resolves the selec
   await expect.element(summary).toHaveAttribute("aria-expanded", "false");
   await summary.click();
   const rows = page.getByRole("list", { name: "Transfers" }).getByRole("listitem");
-  const db = rows.filter({ hasText: "Build (db): /home/ops/app.log" });
-  const idle = rows.filter({ hasText: "Build (idle): /home/ops/app.log" });
+  const db = rows.filter({ hasText: "Build [db]: /home/ops/app.log" });
+  const idle = rows.filter({ hasText: "Build [idle]: /home/ops/app.log" });
+  const third = rows.filter({ hasText: "Build [db] [third]: /home/ops/app.log" });
+  const removed = rows.filter({ hasText: "Saved host [Build%20%5Bdb%5D]: /home/ops/app.log" });
+  await expect
+    .element(removed.getByRole("button", { name: "Replace app.log" }))
+    .toHaveAccessibleDescription(/Saved host \[Build%20%5Bdb%5D\]/);
+  await expect
+    .element(third.getByRole("button", { name: "Replace app.log" }))
+    .toHaveAccessibleDescription(/Build \[db\] \[third\]: \/home\/ops\/app\.log/);
   await expect.element(db.getByRole("button", { name: "Replace app.log" })).toBeVisible();
   const replace = idle.getByRole("button", { name: "Replace app.log" });
   await expect
     .element(replace)
-    .toHaveAccessibleDescription(/Build \(idle\): \/home\/ops\/app\.log/);
+    .toHaveAccessibleDescription(/Build \[idle\]: \/home\/ops\/app\.log/);
   await replace.click();
   expect(resolve).toHaveBeenCalledExactlyOnceWith(22, 5, "replace", expect.any(Function));
 });

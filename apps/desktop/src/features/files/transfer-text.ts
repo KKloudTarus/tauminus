@@ -3,6 +3,11 @@
 
 import type { TransferView } from "@/ipc/index.ts";
 
+export function transferHostName(hosts: ReadonlyMap<string, string>, id: string): string {
+  if (!id) return "This computer";
+  return (hosts.get(id) ?? "Saved host") + " [" + encodeURIComponent(id) + "]";
+}
+
 /** `1.2 MB`, in powers of 1000 as file managers show them. */
 export function sizeText(bytes: number): string {
   if (bytes < 1000) return `${bytes} B`;

@@ -24,7 +24,7 @@ import {
 import { Transfers } from "./TransferQueue.tsx";
 import { TransferConflicts } from "./TransferConflicts.tsx";
 import { sharedQueue } from "./shared-queue.ts";
-import { transferDestination } from "./transfer-text.ts";
+import { transferDestination, transferHostName } from "./transfer-text.ts";
 import type { TransferView } from "@/ipc/index.ts";
 import "./sftp.css";
 
@@ -119,16 +119,11 @@ export function SftpPage({
     conflicts: readonly CopyConflict[];
     host: string;
     path: string;
+    verify: (index: number) => Promise<boolean>;
     resolve: (choices?: ReadonlyMap<number, ConflictChoice>) => void;
   }>();
   const [notice, setNotice] = useState("");
-  const hostNames = useMemo(() => {
-    const names = new Map<string, number>([["This computer", 1]]);
-    for (const host of hosts) names.set(host.label, (names.get(host.label) ?? 0) + 1);
-    return new Map(
-      hosts.map(({ id, label }) => [id, (names.get(label) ?? 0) > 1 ? `${label} (${id})` : label]),
-    );
-  }, [hosts]);
+  const hostNames = useMemo(() => new Map(hosts.map(({ id, label }) => [id, label])), [hosts]);
   useEffect(() => () => pending?.resolve(), [pending]);
   const finishConflicts = (choices?: ReadonlyMap<number, ConflictChoice>) => {
     pending?.resolve(choices);
@@ -148,7 +143,7 @@ export function SftpPage({
       client,
       roots,
       to,
-      async (conflicts) => {
+      async (conflicts, verify) => {
         if (!current()) throw new Error("The destination changed. Start the transfer again.");
         const choices = await new Promise<ReadonlyMap<number, ConflictChoice> | undefined>(
           (resolve) => {
@@ -162,7 +157,8 @@ export function SftpPage({
             });
             setPending({
               conflicts,
-              host: to.host ? (hostNames.get(to.host) ?? to.host) : "This computer",
+              verify,
+              host: transferHostName(hostNames, to.host),
               path: to.path,
               resolve: (decisions) => {
                 unwatch();
@@ -216,7 +212,7 @@ export function SftpPage({
   useEffect(() => {
     if (reveal && reveal.host === destination.host && destination.ready) {
       void destination.store.reveal(destination.which, reveal.folder, reveal.name).then(() => {
-        setReveal((pending) => (pending === reveal ? undefined : pending));
+        setReveal((current) => (current === reveal ? undefined : current));
       });
     }
   }, [reveal, destination.host, destination.ready, destination.store, destination.which]);
@@ -450,6 +446,7 @@ export function SftpPage({
       {notice && <output>{notice}</output>}
       {pending && (
         <TransferConflicts
+          verify={pending.verify}
           conflicts={pending.conflicts}
           host={pending.host}
           path={pending.path}

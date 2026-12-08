@@ -57,6 +57,7 @@ type CopyDecision = {
 
 export type ChooseConflicts = (
   conflicts: readonly CopyConflict[],
+  verify: (index: number) => Promise<boolean>,
 ) => Promise<ReadonlyMap<number, ConflictChoice> | undefined>;
 
 const MAX_ENTRIES = 100_000;
@@ -203,7 +204,6 @@ export async function copyWithConflicts(
         canReplace:
           existing.kind === "file" &&
           existing.size != null &&
-          !!existing.digest &&
           entry.kind === "file" &&
           !planned.has(name) &&
           !(reserveFolded && aliasKeys.has(folded) && plannedFolded.has(folded)),
@@ -215,7 +215,30 @@ export async function copyWithConflicts(
     planned.add(name);
     plannedFolded.add(name.toLowerCase());
   }
-  const choices = conflicts.length ? await choose(conflicts) : new Map<number, ConflictChoice>();
+  const byIndex = new Map(conflicts.map((conflict) => [conflict.index, conflict]));
+  const verified = new Map<number, Picked>();
+  const verify = async (index: number) => {
+    const conflict = byIndex.get(index);
+    if (!conflict?.canReplace || !canQueue()) return false;
+    const expected = conflict.existing;
+    verified.delete(index);
+    const [found] = await client.existingEntries(session, path, [expected.name], true);
+    if (
+      !canQueue() ||
+      !found?.digest ||
+      found.kind !== "file" ||
+      found.name !== expected.name ||
+      found.size !== expected.size ||
+      found.modified !== expected.modified ||
+      found.mode !== expected.mode
+    )
+      return false;
+    verified.set(index, found);
+    return true;
+  };
+  const choices = conflicts.length
+    ? await choose(conflicts, verify)
+    : new Map<number, ConflictChoice>();
   if (!choices || !canQueue()) return;
   const copies = new Map<number, CopyDecision | null>();
   const counters = new Map<string, number>();
@@ -224,8 +247,9 @@ export async function copyWithConflicts(
     if (choice === "skip") {
       copies.set(conflict.index, null);
     } else if (choice === "replace" && conflict.canReplace) {
-      const { name, size, modified, mode, digest } = conflict.existing;
-      if (size == null || !digest) throw new Error("The destination version is unavailable.");
+      const { name, size, modified, mode, digest } = verified.get(conflict.index) ?? {};
+      if (!name || size == null || !digest)
+        throw new Error("The destination version is unavailable.");
       copies.set(conflict.index, {
         name,
         replace: {

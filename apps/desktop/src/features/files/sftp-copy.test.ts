@@ -13,7 +13,10 @@ import {
 } from "./sftp-copy.ts";
 
 const cancelPrompt = () => Promise.resolve({ kind: "cancel" as const });
-const replace = () => Promise.resolve(new Map([[0, "replace" as const]]));
+const replace: ChooseConflicts = async (_conflicts, verify) => {
+  expect(await verify(0)).toBe(true);
+  return new Map([[0, "replace"]]);
+};
 const keepBoth = () => Promise.resolve(new Map([[0, "keepBoth" as const]]));
 
 describe("case-only destination names", () => {
@@ -68,18 +71,37 @@ describe("case-only destination names", () => {
     await copyWithConflicts(client, roots, to, keepBoth, [], vi.fn(), () => true, vi.fn());
 
     expect(lookup).toHaveBeenCalledWith(1, to.path, ["report (1).txt"]);
+    expect(lookup.mock.calls.filter((call) => call[3])).toHaveLength(0);
     expect(queue).toHaveBeenCalledWith(expect.objectContaining({ name: "report (2).txt" }));
   });
 
-  it("offers Skip when the exact destination cannot supply a content digest", async () => {
+  it("skips an existing file without reading its contents", async () => {
     const client = fakeFiles();
     const entry = { ...existing, name: "report.txt" };
     vi.spyOn(client, "list").mockResolvedValue({ path: to.path, parent: "/", entries: [entry] });
-    vi.spyOn(client, "existingEntries").mockResolvedValue([entry]);
+    const lookup = vi.spyOn(client, "existingEntries").mockResolvedValue([entry]);
     const queue = vi.spyOn(client, "copyFile");
     const choose = vi.fn<ChooseConflicts>(() => Promise.resolve(new Map([[0, "skip"]])));
     await copyWithConflicts(client, roots, to, choose, [], vi.fn(), () => true, vi.fn());
-    expect(choose.mock.calls[0]?.[0][0]?.canReplace).toBe(false);
+    expect(lookup.mock.calls.filter((call) => call[3])).toHaveLength(0);
+    expect(queue).not.toHaveBeenCalled();
+  });
+
+  it("refuses to queue a replacement when verification finds different metadata", async () => {
+    const client = fakeFiles();
+    vi.spyOn(client, "list").mockResolvedValue({ path: to.path, parent: "/", entries: [existing] });
+    vi.spyOn(client, "existingEntries").mockImplementation(
+      async (_id, _path, _names, fingerprint) => [fingerprint ? { ...found, modified: 11 } : found],
+    );
+    const queue = vi.spyOn(client, "copyFile");
+    const choose: ChooseConflicts = async (_conflicts, verify) => {
+      expect(await verify(0)).toBe(false);
+      expect(queue).not.toHaveBeenCalled();
+      return new Map([[0, "replace"]]);
+    };
+    await expect(
+      copyWithConflicts(client, roots, to, choose, [], vi.fn(), () => true, vi.fn()),
+    ).rejects.toThrow("destination version is unavailable");
     expect(queue).not.toHaveBeenCalled();
   });
 
@@ -96,6 +118,58 @@ describe("case-only destination names", () => {
         replace: { digest: found.digest, size: "17", modified: "10", mode: 0o600 },
       }),
     );
+  });
+
+  it("verifies only the first of two sources that map to the same destination", async () => {
+    const client = fakeFiles();
+    vi.spyOn(client, "list").mockResolvedValue({ path: to.path, parent: "/", entries: [existing] });
+    const lookup = vi.spyOn(client, "existingEntries").mockResolvedValue([found]);
+    const queue = vi.spyOn(client, "copyFile").mockResolvedValue(1);
+    const choose: ChooseConflicts = async (conflicts, verify) => {
+      expect(conflicts.map(({ canReplace }) => canReplace)).toEqual([true, false]);
+      expect(await verify(1)).toBe(false);
+      expect(lookup.mock.calls.filter((call) => call[3])).toHaveLength(0);
+      expect(await verify(0)).toBe(true);
+      return new Map([
+        [0, "replace"],
+        [1, "skip"],
+      ]);
+    };
+    await copyWithConflicts(
+      client,
+      [...roots, ...roots],
+      to,
+      choose,
+      [],
+      vi.fn(),
+      () => true,
+      vi.fn(),
+    );
+    expect(lookup.mock.calls.filter((call) => call[3])).toEqual([
+      [1, to.path, ["report.txt"], true],
+    ]);
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(queue.mock.calls[0]?.[0].replace?.digest).toBe(found.digest);
+  });
+
+  it("discards verification if the destination changes before the fingerprint arrives", async () => {
+    const client = fakeFiles();
+    let current = true;
+    vi.spyOn(client, "list").mockResolvedValue({ path: to.path, parent: "/", entries: [existing] });
+    vi.spyOn(client, "existingEntries").mockImplementation(
+      async (_id, _path, _names, fingerprint) => {
+        if (fingerprint) current = false;
+        return [found];
+      },
+    );
+    const queue = vi.spyOn(client, "copyFile");
+    const choose: ChooseConflicts = async (_conflicts, verify) => {
+      expect(await verify(0)).toBe(false);
+      expect(current).toBe(false);
+      return new Map([[0, "replace"]]);
+    };
+    await copyWithConflicts(client, roots, to, choose, [], vi.fn(), () => current, vi.fn());
+    expect(queue).not.toHaveBeenCalled();
   });
 
   it("numbers distinct exact spellings independently on a case-sensitive destination", async () => {

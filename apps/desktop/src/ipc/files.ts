@@ -33,7 +33,12 @@ export interface FilesClient {
   change(id: number, change: ChangeSpec): Promise<void | number | { id: number; workPath: string }>;
   localList(path: string): Promise<Listing>;
   localEntry(path: string): Promise<EntryView>;
-  existingEntries(session: number | null, folder: string, names: string[]): Promise<EntryView[]>;
+  existingEntries(
+    session: number | null,
+    folder: string,
+    names: string[],
+    fingerprint?: boolean,
+  ): Promise<EntryView[]>;
   localHome(): Promise<string>;
   localChange(change: ChangeSpec): Promise<void | number | { id: number; workPath: string }>;
   pick(folder: boolean): Promise<string[]>;
@@ -101,8 +106,8 @@ export const tauriFiles: FilesClient = {
   change: (id, change) => unwrap(commands.sftpChange(id, change)).then((row) => row ?? undefined),
   localList: (path) => unwrap(commands.localList(path)),
   localEntry: (path) => unwrap(commands.localEntry(path)),
-  existingEntries: (session, folder, names) =>
-    unwrap(commands.transferExistingEntries(session, folder, names)),
+  existingEntries: (session, folder, names, fingerprint = false) =>
+    unwrap(commands.transferExistingEntries(session, folder, names, fingerprint)),
   localHome: () => unwrap(commands.localHome()),
   localChange: (change) => unwrap(commands.localChange(change)).then((row) => row ?? undefined),
   pick: (folder) => unwrap(commands.transferPick(folder)),

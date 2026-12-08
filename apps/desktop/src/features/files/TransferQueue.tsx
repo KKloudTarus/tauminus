@@ -13,6 +13,7 @@ import {
   sizeText,
   statusText,
   transferDestination,
+  transferHostName,
 } from "./transfer-text.ts";
 
 const CONFLICT_ACTIONS = [
@@ -128,10 +129,9 @@ const TransferRow = memo(function TransferRow({
 }) {
   const routeId = useId();
   const dest = transferDestination(row);
-  const hostName = (id: string) => hostNames.get(id) ?? (id || "This computer");
   const srcHost = row.direction === "download" ? row.hosts[0] : undefined;
-  const source = srcHost ? hostName(srcHost) + ": " + row.source : row.source;
-  const route = `${source} → ${hostName(dest.host)}: ${dest.path}`;
+  const source = srcHost ? transferHostName(hostNames, srcHost) + ": " + row.source : row.source;
+  const route = `${source} → ${transferHostName(hostNames, dest.host)}: ${dest.path}`;
   return (
     <li>
       <strong>{row.name}</strong>

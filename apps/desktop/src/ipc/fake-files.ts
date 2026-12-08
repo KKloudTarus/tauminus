@@ -516,14 +516,16 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
           mode: item.mode,
         };
       }),
-    existingEntries: (session, folder, names) => {
+    existingEntries: (session, folder, names, fingerprint = false) => {
       const nodes = session === null ? local : remote;
       const requested = new Set(names);
-      return settled(() =>
-        listing(nodes, folder)
-          .entries.filter(({ name }) => requested.has(name))
-          .map((entry) => ({ ...entry, digest: entry.kind === "file" ? "00".repeat(32) : null })),
-      );
+      return settled(() => {
+        const matches = listing(nodes, folder).entries.filter(({ name }) => requested.has(name));
+        for (const entry of matches) {
+          entry.digest = fingerprint && entry.kind === "file" ? "00".repeat(32) : null;
+        }
+        return matches;
+      });
     },
     localChange: (c) => settled(() => change(c, local)),
     pick: (folder) => Promise.resolve([folder ? "/home/me/photos" : "/home/me/notes.txt"]),

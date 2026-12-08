@@ -479,6 +479,7 @@ pub(crate) async fn transfer_existing_entries(
     id: Option<u32>,
     folder: String,
     names: Vec<String>,
+    fingerprint: bool,
 ) -> Result<Vec<EntryView>, CommandError> {
     let folder = checked(&folder)?;
     if names.len() > 64 {
@@ -519,7 +520,7 @@ pub(crate) async fn transfer_existing_entries(
             }
         };
         if let Some(mut entry) = entry {
-            if matches!(entry.kind, EntryKindSpec::File) {
+            if fingerprint && matches!(entry.kind, EntryKindSpec::File) {
                 let version = if let Some(sftp) = &sftp {
                     FileVersion::remote(
                         sftp.as_ref(),
