@@ -64,6 +64,8 @@ import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
 import { useKeymap } from "./use-keymap.ts";
 import { useFrame } from "./Frame.tsx";
+import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
+import type { PhoneTab } from "./PhoneFrame.tsx";
 import { ResponsiveFrame } from "./ResponsiveFrame.tsx";
 import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
@@ -96,6 +98,8 @@ export function Root({
     shell.serialPicker.subscribe,
     shell.serialPicker.getSnapshot,
   );
+  const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
+  const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const { tabs, activeTabId } = useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
   const active = tabs.find((tab) => tab.id === activeTabId);
   const focusedController = active ? workspace.terminal(active.focused) : undefined;
@@ -264,6 +268,11 @@ export function Root({
   return (
     <ToastProvider>
       <ResponsiveFrame
+        phoneTab={phoneTab}
+        setPhoneTab={setPhoneTab}
+        project={project}
+        store={inspector}
+        editor={editor}
         shell={shell}
         status={
           active?.kind === "preview"
@@ -552,6 +561,7 @@ export function Root({
       </ResponsiveFrame>
       {shell.settings.client ? (
         <SettingsMount
+          backToMore={phone && phoneTab === "More" && !navSheet && !startOpen}
           controller={shell.settings.controller}
           client={shell.settings.client}
           hosts={settingsHosts}
@@ -582,6 +592,7 @@ export function Root({
       )}
       {hostTools && (
         <HostToolsDialog
+          backToMore={phone && phoneTab === "More" && !navSheet && !startOpen}
           shell={shell}
           key={hostTools.section ?? "Hosts"}
           initialHost={hostTools.host}

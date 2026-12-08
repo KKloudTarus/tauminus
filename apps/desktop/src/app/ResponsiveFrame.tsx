@@ -4,7 +4,7 @@
 import { createPortal } from "react-dom";
 import { type ReactNode, useLayoutEffect, useState, useSyncExternalStore } from "react";
 
-import { Button } from "@/design/Button.tsx";
+import { PhoneMore, type PhoneMoreContext } from "@/features/mobile/PhoneMore.tsx";
 import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import { AgentsList, useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, slotHost, type FrameProps } from "./Frame.tsx";
@@ -12,11 +12,21 @@ import { PhoneFrame, type PhoneTab } from "./PhoneFrame.tsx";
 import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
 import type { Workbench } from "./workbench.ts";
 
-interface ResponsiveFrameProps extends FrameProps {
+interface ResponsiveFrameProps extends FrameProps, PhoneMoreContext {
+  phoneTab: PhoneTab;
+  setPhoneTab: (tab: PhoneTab) => void;
   shell: Workbench;
 }
 
-export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
+export function ResponsiveFrame({
+  shell,
+  phoneTab,
+  setPhoneTab,
+  project,
+  store,
+  editor,
+  ...desktop
+}: ResponsiveFrameProps) {
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const [hostSlot] = useState(slotHost);
   const hostView = (
@@ -32,7 +42,17 @@ export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
   return (
     <>
       {phone ? (
-        <PhoneWorkspace shell={shell} hosts={hostView} hostSlot={hostSlot} frame={desktop} />
+        <PhoneWorkspace
+          tab={phoneTab}
+          setTab={setPhoneTab}
+          project={project}
+          store={store}
+          editor={editor}
+          shell={shell}
+          hosts={hostView}
+          hostSlot={hostSlot}
+          frame={desktop}
+        />
       ) : (
         <Frame {...desktop} sidebar={hostView} />
       )}
@@ -53,6 +73,11 @@ export function ResponsiveFrame({ shell, ...desktop }: ResponsiveFrameProps) {
 }
 
 function PhoneWorkspace({
+  tab,
+  setTab,
+  project,
+  store,
+  editor,
   shell,
   frame,
   hosts,
@@ -62,8 +87,9 @@ function PhoneWorkspace({
   frame: FrameProps;
   hosts: ReactNode;
   hostSlot: HTMLElement;
-}) {
-  const [tab, setTab] = useState<PhoneTab>("Terminal");
+  tab: PhoneTab;
+  setTab: (tab: PhoneTab) => void;
+} & PhoneMoreContext) {
   const active = frame.navSheet ? "Hosts" : tab === "Hosts" ? "Terminal" : tab;
   const go = (next: PhoneTab) => {
     shell.agentActivity.setPhoneTerminalVisible(next === "Terminal");
@@ -115,19 +141,20 @@ function PhoneWorkspace({
       <p className="p-4">Agent sessions unavailable</p>
     );
   else if (active === "More")
-    body = (
-      <div className="flex flex-col items-start gap-2 p-4">
-        <Button
-          onClick={() =>
-            shell.hostActions.openHostTools(shell.hostActions.focusedHost()?.id ?? null)
-          }
-        >
-          Host tools
-        </Button>
-        <Button onClick={() => shell.commands.run("app.settings")}>Settings</Button>
-        <Button onClick={() => shell.commands.run("app.startScreen")}>Start</Button>
-        <Button onClick={frame.onSearch}>Search commands</Button>
-      </div>
+    return (
+      <FrameContext value={{ mode: "narrow", phone: true, dismiss, inspectorVisible: false }}>
+        <PhoneMore
+          shell={shell}
+          project={project}
+          store={store}
+          editor={editor}
+          status={frame.statusExtra}
+          needsInput={needsInput}
+          onNavigate={go}
+          onTerminal={dismiss}
+          banner={frame.banner}
+        />
+      </FrameContext>
     );
   return (
     <FrameContext value={{ mode: "narrow", phone: true, dismiss, inspectorVisible: false }}>
