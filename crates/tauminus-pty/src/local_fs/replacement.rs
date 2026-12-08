@@ -262,9 +262,9 @@ pub fn publish_recorded_local_replacement(
     destination: &Path,
     approval: FileVersion,
     baseline: &std::fs::Metadata,
-    state: Option<&Path>,
+    recovery: Option<&Path>,
 ) -> Result<Option<String>, SftpError> {
-    publish_local_replacement_with(stage, destination, approval, baseline, state, || {})
+    publish_local_replacement_with(stage, destination, approval, baseline, recovery, || {})
 }
 
 /// Publishes a resumable download whose partial path is owned by its transfer record.
@@ -277,11 +277,17 @@ pub fn publish_download_replacement(
     destination: &Path,
     approval: FileVersion,
     baseline: &std::fs::Metadata,
-    state: Option<&Path>,
+    recovery: Option<&Path>,
 ) -> Result<Option<String>, SftpError> {
     let mut path = tempfile::TempPath::try_from_path(stage)?;
     path.disable_cleanup(true);
-    publish_recorded_local_replacement((&mut path, staged), destination, approval, baseline, state)
+    publish_recorded_local_replacement(
+        (&mut path, staged),
+        destination,
+        approval,
+        baseline,
+        recovery,
+    )
 }
 
 pub(super) fn publish_local_replacement_with(
@@ -289,26 +295,14 @@ pub(super) fn publish_local_replacement_with(
     destination: &Path,
     approval: FileVersion,
     baseline: &std::fs::Metadata,
-    state: Option<&Path>,
+    recovery: Option<&Path>,
     after_capture: impl FnOnce(),
 ) -> Result<Option<String>, SftpError> {
     use std::{fs, io::ErrorKind};
 
     let exists = || SftpError::Exists(destination.display().to_string());
-    let lookup = |path| {
-        fs::symlink_metadata(path).map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                exists()
-            } else {
-                error.into()
-            }
-        })
-    };
-    let approved = |metadata: &fs::Metadata| {
-        approval.matches_local_metadata(metadata)
-            && FileVersion::same_local_file(metadata, baseline)
-    };
-    if !approved(&lookup(destination)?) {
+    let current = replacement_metadata(destination, destination)?;
+    if !approved_replacement(&current, baseline, approval) {
         return Err(exists());
     }
     let parent = destination
@@ -338,7 +332,7 @@ pub(super) fn publish_local_replacement_with(
     let publish = || -> Result<(), SftpError> {
         move_local_exclusive(stage, &replacement)?;
         captured = true;
-        let staged_link = lookup(&replacement)?;
+        let staged_link = replacement_metadata(&replacement, destination)?;
         if !staged_link.is_file() || !FileVersion::same_local_file(&staged_link, staged) {
             return Err(SftpError::Changed);
         }
@@ -352,7 +346,7 @@ pub(super) fn publish_local_replacement_with(
                 path.keep().map_err(|error| error.error)?;
             }
         }
-        journal = state
+        journal = recovery
             .map(|dir| crate::transfer_recovery::LocalJournal::begin(dir, destination, &original))
             .transpose()?;
         fs::rename(destination, &original).map_err(|error| {
@@ -363,47 +357,14 @@ pub(super) fn publish_local_replacement_with(
             }
         })?;
         after_capture();
-        let result = (|| {
-            let moved = lookup(&original)?;
-            if !approved(&moved) || FileVersion::read_local(&original)? != Some(approval) {
-                return Err(exists());
-            }
-            #[cfg(windows)]
-            windows::preserve_dacl(&original, &replacement)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-                if staged_link.uid() != moved.uid() {
-                    return Err(
-                        std::io::Error::other("The staged file has a different owner").into(),
-                    );
-                }
-                let mode = staged_link.mode() & moved.mode() & 0o777;
-                let mode = if staged_link.gid() == moved.gid() {
-                    mode
-                } else {
-                    mode & !0o070
-                };
-                fs::set_permissions(&replacement, fs::Permissions::from_mode(mode))?;
-            }
-            move_local_exclusive(&replacement, destination).map_err(|error| {
-                if error.kind() == ErrorKind::AlreadyExists {
-                    exists()
-                } else {
-                    error.into()
-                }
-            })
-        })();
-        if let Err(error) = result {
-            move_local_exclusive(&original, destination).map_err(|restore| {
-                SftpError::Local(std::io::Error::other(format!(
-                    "{error}; could not restore the original ({restore}), kept at {}",
-                    original.display()
-                )))
-            })?;
-            return Err(error);
-        }
-        Ok(())
+        publish_captured_original(
+            &original,
+            &replacement,
+            destination,
+            &staged_link,
+            approval,
+            baseline,
+        )
     };
     let Err(error) = publish() else {
         stage.disable_cleanup(true);
@@ -438,6 +399,82 @@ pub(super) fn publish_local_replacement_with(
     let _ = fs::remove_dir(&backup);
     let _ = fs::remove_dir(&workspace);
     Err(error)
+}
+
+fn replacement_metadata(path: &Path, destination: &Path) -> Result<std::fs::Metadata, SftpError> {
+    std::fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SftpError::Exists(destination.display().to_string())
+        } else {
+            error.into()
+        }
+    })
+}
+
+fn approved_replacement(
+    metadata: &std::fs::Metadata,
+    baseline: &std::fs::Metadata,
+    approval: FileVersion,
+) -> bool {
+    approval.matches_local_metadata(metadata) && FileVersion::same_local_file(metadata, baseline)
+}
+
+/// Install the staged file after verifying the captured original, restoring it on failure.
+fn publish_captured_original(
+    original: &Path,
+    replacement: &Path,
+    destination: &Path,
+    staged_link: &std::fs::Metadata,
+    approval: FileVersion,
+    baseline: &std::fs::Metadata,
+) -> Result<(), SftpError> {
+    #[cfg(unix)]
+    use std::fs;
+    use std::io::ErrorKind;
+    #[cfg(not(unix))]
+    let _ = staged_link;
+    let exists = || SftpError::Exists(destination.display().to_string());
+    let result = (|| {
+        let moved = replacement_metadata(original, destination)?;
+        if !approved_replacement(&moved, baseline, approval)
+            || FileVersion::read_local(original)? != Some(approval)
+        {
+            return Err(exists());
+        }
+        #[cfg(windows)]
+        windows::preserve_dacl(original, replacement)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            if staged_link.uid() != moved.uid() {
+                return Err(std::io::Error::other("The staged file has a different owner").into());
+            }
+            let mode = staged_link.mode() & moved.mode() & 0o777;
+            let mode = if staged_link.gid() == moved.gid() {
+                mode
+            } else {
+                mode & !0o070
+            };
+            fs::set_permissions(replacement, fs::Permissions::from_mode(mode))?;
+        }
+        move_local_exclusive(replacement, destination).map_err(|error| {
+            if error.kind() == ErrorKind::AlreadyExists {
+                exists()
+            } else {
+                error.into()
+            }
+        })
+    })();
+    if let Err(error) = result {
+        move_local_exclusive(original, destination).map_err(|restore| {
+            SftpError::Local(std::io::Error::other(format!(
+                "{error}; could not restore the original ({restore}), kept at {}",
+                original.display()
+            )))
+        })?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The exclusive move has succeeded. A failure here must never trigger

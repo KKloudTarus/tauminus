@@ -376,7 +376,7 @@ fn write_loop(
 }
 
 /// Configure the input transport before the writer is taken. Unix shares
-/// the open file description with the reader. ConPTY changes only the
+/// the open file description with the reader. `ConPTY` changes only the
 /// input pipe's write end. Ordinary writes wait outside the gate.
 #[derive(Clone, Default)]
 struct PtyReadiness {
