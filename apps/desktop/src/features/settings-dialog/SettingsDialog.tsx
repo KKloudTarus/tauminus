@@ -57,7 +57,7 @@ export interface HostChoice {
   endpoint?: string;
 }
 
-export interface SettingsDialogProps {
+interface SettingsDialogProps {
   backToMore?: boolean | undefined;
   client: SettingsClient;
   /** The hosts the Scope picker offers. */
