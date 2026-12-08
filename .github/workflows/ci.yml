@@ -209,12 +209,13 @@ jobs:
         run: "! grep -rl 'command not found' dist/assets"
 
 
+  # Run the exit gate independently of the full frontend suite and its lint checks.
   m9-demo:
     name: M9 demo (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -231,7 +232,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright install chromium
+      - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm e2e demo-m9.spec.ts
 
   policy:
