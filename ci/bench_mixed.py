@@ -45,6 +45,17 @@ def check(report):
 
     coverage = scenario["coverage"]
     shown, lost = scenario["frames"], coverage["droppedFrames"]
+    # Rounding each gap separately can hide a sustained deficit (e.g. 50 Hz).
+    # Keep both witnesses: fast frames can also compensate for a long stall
+    # in the elapsed count even though the user observed the stall.
+    slots = max(1, math.floor((end - start) * 60 / 1000 + 0.5))
+    missing = max(0, slots - shown)
+    effective = max(missing / slots, frames or 0)
+    report["frameBudget"] = {"expectedAt60Hz": slots, "observed": shown,
+                             "elapsedMissing": missing, "gapDroppedShare": frames,
+                             "droppedShare": effective}
+    if missing / slots >= .05:
+        failures.append(f"missing {missing}/{slots} elapsed 60 Hz frames, budget <5%")
     # Each refresh gap rounds to the nearest 60 Hz period in FrameCounter.
     # It therefore accounts for at most (1.5 + its dropped frames) periods.
     if (shown <= 0 or lost < 0 or not math.isclose(frames or 0, lost / (shown + lost))
@@ -61,21 +72,33 @@ def check(report):
             or not 0 < gap <= 3000 or last - first > (n - 1) * gap + 1):
         failures.append("input observations do not cover the timed flood at the probe cadence")
 
-    # [wall ms, agent PTY bytes, downloaded bytes, three flood screens, parsed writes per pane].
+    # [wall ms, agent bytes, download bytes, three visible flood screens, per-pane writes and renders].
     overlap = [p for p in report["overlap"] if start <= p[0] <= end]
     if (not report["agent"] or report["transfer"] is None
             or not complete_window([p[0] for p in overlap], start, end, 6000)):
         failures.append("missing in-window agent or transfer observations")
-    counters = (1, 2, 4, 5, 6)
-    advancing = []
+    counters = (1, 2, 4, 5, 6, 7, 8, 9)
+    since = None
+    longest = (start, start)
+    total = 0
     for a, b in zip(overlap, overlap[1:]):
-        if len(a) != 7 or len(b) != 7 or any(b[i] < a[i] for i in counters):
+        if len(a) != 10 or len(b) != 10 or any(b[i] < a[i] for i in counters):
             failures.append("incomplete or regressing mixed-load counters")
             break
         if a[3] == b[3] == 1 and all(b[i] > a[i] for i in counters):
-            advancing.append(b[0])
-    if not complete_window(advancing, start, end, 10_000):
-        failures.append("the same intervals must show agent, SFTP and three-pane progress")
+            total += b[0] - a[0]
+            if since is None:
+                since = a[0]
+            if b[0] - since > longest[1] - longest[0]:
+                longest = (since, b[0])
+        else:
+            since = None
+    report["jointWindow"] = {"firstMs": longest[0], "lastMs": longest[1],
+                             "longestMs": longest[1] - longest[0], "totalMs": total}
+    # Allow one 2 s sample and 500 ms of scheduling at either edge. Every
+    # intervening pair must show progress on all five producers in that pair.
+    if longest[0] - start > 2500 or end - longest[1] > 2500:
+        failures.append("continuous agent, SFTP and three-pane progress did not span the flood")
 
     samples = report["samples"]
     idle = [p for p in samples if baseline_start <= p[0] <= baseline_end]

@@ -34,7 +34,7 @@ class MixedBudgetTest(unittest.TestCase):
                                       "maxInputGapMs": 310, "observedInputs": 210},
                          "latencyMs": {"n": 210, "p99": 49.99}},
             "panes": self.panes, "agent": "fixture-key", "transfer": 9,
-            "overlap": [[t, t + 1, t * 100, 1, t, t, t] for t in range(8000, 68001, 2000)],
+            "overlap": [[t, t + 1, t * 100, 1, t, t, t, t, t, t] for t in range(8000, 68001, 2000)],
             "samples": [[t, 1024, 2048, "wk/7"] for t in range(0, 68001, 1000)],
             "downloadVerified": True,
         }
@@ -61,6 +61,7 @@ class MixedBudgetTest(unittest.TestCase):
             "late probes": lambda r: r["scenario"]["coverage"].update(firstInputAt=35000),
             "missing mid-run probes": lambda r: r["scenario"]["coverage"].update(maxInputGapMs=10000),
             "frozen second flood": lambda r: [s.__setitem__(5, 22) for s in r["overlap"]],
+            "third flood parsed but never painted": lambda r: [s.__setitem__(9, 0) for s in r["overlap"]],
         }
         for name, change in changes.items():
             with self.subTest(name=name):
@@ -73,6 +74,23 @@ class MixedBudgetTest(unittest.TestCase):
             point[1] = 10 + i // 2
             point[2] = 10 + (i + 1) // 2
         self.assertTrue(check(self.report))
+
+    def test_six_isolated_joint_intervals_do_not_cover_a_minute(self):
+        for i, point in enumerate(self.report["overlap"]):
+            point[5] = i // 5
+        self.assertTrue(check(self.report))
+        self.assertEqual(self.report["jointWindow"]["longestMs"], 2000)
+        self.assertEqual(self.report["jointWindow"]["totalMs"], 12000)
+
+    def test_steady_slow_refreshes_count_the_missing_60_hz_slots(self):
+        for gap, shown, lost in ((20, 3000, 600), (24, 2500, 1100)):
+            with self.subTest(gap=gap):
+                report = copy.deepcopy(self.report)
+                report["scenario"].update(frames=shown, maxGapMs=gap, droppedShare=0)
+                report["scenario"]["coverage"]["droppedFrames"] = 0
+                self.assertTrue(check(report))
+                self.assertEqual(report["frameBudget"]["elapsedMissing"], lost)
+                self.assertAlmostEqual(report["frameBudget"]["droppedShare"], lost / 3600)
 
 
 if __name__ == "__main__":

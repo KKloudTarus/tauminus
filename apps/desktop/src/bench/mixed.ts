@@ -51,6 +51,7 @@ export async function mixedLoad<T>(
   if (shell.updates?.getSnapshot().auto !== false)
     throw new Error("The fixture's offline update setting did not load");
   const original = panes.map((p) => p.sessionId);
+  const elements = panes.map((p) => p.terminal.element);
   const originalTab = shell.workspace.activeTab?.id;
   const verifyPanes = () => {
     const tab = shell.workspace.activeTab;
@@ -61,7 +62,15 @@ export async function mixedLoad<T>(
       new Set(original).size !== 4 ||
       paneIds(tab.root).length !== 4 ||
       paneIds(tab.root).some((id, i) => shell.workspace.terminal(id)?.sessionId !== original[i]) ||
-      panes.some((p) => p.status.kind !== "running")
+      panes.some((p, i) => {
+        const element = elements[i];
+        if (p.status.kind !== "running" || !element?.isConnected || p.terminal.element !== element)
+          return true;
+        const rect = element.getBoundingClientRect();
+        return (
+          rect.width <= 0 || rect.height <= 0 || getComputedStyle(element).visibility !== "visible"
+        );
+      })
     )
       throw new Error("A mixed-load terminal was lost or replaced");
   };
@@ -136,11 +145,15 @@ export async function mixedLoad<T>(
       throw new Error(`Transfer did not start: ${JSON.stringify(row?.status)}`);
     const overlap: number[][] = [];
     const writes = [0, 0, 0];
-    const observers = panes.slice(0, 3).map((pane, i) =>
+    const renders = [0, 0, 0];
+    const observers = panes.slice(0, 3).flatMap((pane, i) => [
       pane.terminal.onWriteParsed(() => {
         writes[i] = writes[i]! + 1;
       }),
-    );
+      pane.terminal.onRender(() => {
+        renders[i] = renders[i]! + 1;
+      }),
+    ]);
     const sample = async () => {
       const current = await status();
       verifyPanes();
@@ -148,7 +161,7 @@ export async function mixedLoad<T>(
         throw new Error(
           `Lost Working agent or active transfer: ${JSON.stringify(current?.status)}`,
         );
-      overlap.push([now(), outputBytes, current.done, Number(flooding()), ...writes]);
+      overlap.push([now(), outputBytes, current.done, Number(flooding()), ...writes, ...renders]);
     };
     // Keep sampling owned by this workload, including when a flood or an observation fails.
     const observation = new AbortController();

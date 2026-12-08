@@ -418,7 +418,13 @@ function floodFinished(pane: Pick<TerminalController, "terminal">, marker: strin
 export function mixedFlooding(floods: readonly Pick<TerminalController, "terminal">[]): boolean {
   return (
     floods.length === 3 &&
-    floods.every((p) => !floodFinished(p, "mixed") && tail(p).split("\n").includes("y"))
+    floods.every(
+      (p) =>
+        p.terminal.element?.isConnected &&
+        isVisible(p.terminal.element) &&
+        !floodFinished(p, "mixed") &&
+        tail(p).split("\n").includes("y"),
+    )
   );
 }
 

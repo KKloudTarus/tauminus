@@ -328,9 +328,13 @@ it("excludes a finished flood pane even while its old y lines remain on screen",
     panes.map((p) => new Promise<void>((done) => p.terminal.write("\r\ny\r\ny\r\n", done))),
   );
   expect(mixedFlooding(panes)).toBe(true);
-  await new Promise<void>((done) =>
-    panes[0].terminal.write("flood-done mixed 60.000\r\n$ ", done),
-  );
+  const host = panes[1].terminal.element!.parentElement!;
+  const parent = host.parentElement!;
+  host.remove();
+  expect(mixedFlooding(panes)).toBe(false);
+  parent.append(host);
+  expect(mixedFlooding(panes)).toBe(true);
+  await new Promise<void>((done) => panes[0].terminal.write("flood-done mixed 60.000\r\n$ ", done));
   expect(mixedFlooding(panes)).toBe(false);
 });
 
