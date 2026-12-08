@@ -196,10 +196,10 @@ fn carry_empty_host_order(flat: &mut Flat, base: &Doc, staged: Option<&Doc>) {
 
 fn scope_has(scope: SyncPreferences, key: &str) -> bool {
     match key.split_once(':').map(|(kind, _)| kind) {
-        Some("host" | "group" | "order") => scope.hosts,
-        Some("snippet") => scope.snippets,
+        Some("host" | "group" | "order") => scope.records.hosts,
+        Some("snippet") => scope.records.snippets,
         Some("identity") => scope.credentials,
-        Some("project") => scope.projects,
+        Some("project") => scope.records.projects,
         Some("setting") => scope.settings,
         _ => false,
     }
@@ -225,8 +225,8 @@ struct PayloadOut<'a> {
 
 impl<'a> PayloadOut<'a> {
     fn of(state: &'a State, now: u64) -> Self {
-        let doc = if state.preferences.hosts
-            && state.preferences.snippets
+        let doc = if state.preferences.records.hosts
+            && state.preferences.records.snippets
             && state.preferences.credentials
         {
             std::borrow::Cow::Borrowed(&state.doc)
@@ -821,11 +821,11 @@ impl Encoded {
     fn print(&self, scope: SyncPreferences) -> String {
         use sha2::Digest as _;
         let mut hash = sha2::Sha256::new();
-        if scope.hosts {
+        if scope.records.hosts {
             hash.update(&self.hosts);
         }
         hash.update([0]);
-        if scope.snippets {
+        if scope.records.snippets {
             hash.update(&self.snippets);
         }
         hash.update([0]);
@@ -974,13 +974,13 @@ fn merge_legacy(
     let deleted = state
         .snippet_fork
         .as_ref()
-        .filter(|_| scope.snippets)
+        .filter(|_| scope.records.snippets)
         .map(|fork| fork.reconcile(&mut flat, &state.doc, staged))
         .transpose()?
         .unwrap_or_default();
     let stamp_base = if state.joined { &state.doc } else { theirs };
     keep_legacy_fields(&mut flat, stamp_base);
-    if scope.hosts {
+    if scope.records.hosts {
         carry_empty_host_order(&mut flat, &state.doc, staged);
     }
     let (mut merged, found, mut edited) = join_docs(
@@ -1331,7 +1331,7 @@ impl Inner {
         )?;
         let mut notices = read.take_notices(lost_base);
         let mut parked = BTreeMap::new();
-        if !preferences.hosts || !preferences.snippets || !preferences.credentials {
+        if !preferences.records.hosts || !preferences.records.snippets || !preferences.credentials {
             parked.extend(
                 state
                     .doc
@@ -1358,10 +1358,10 @@ impl Inner {
         state.doc.records.extend(parked.clone());
         base.records.extend(parked);
         data.preferences = preferences;
-        if !preferences.hosts {
+        if !preferences.records.hosts {
             data.hosts = local.hosts;
         }
-        if !preferences.snippets {
+        if !preferences.records.snippets {
             data.snippets = local.snippets;
         }
         if !preferences.credentials {
@@ -1792,7 +1792,7 @@ impl Inner {
             SyncPart::Snippets => ("snippets", &["snippet:"]),
             SyncPart::Identities => ("identities", &["identity:"]),
         };
-        if part == SyncPart::Snippets && pending.preferences.snippets {
+        if part == SyncPart::Snippets && pending.preferences.records.snippets {
             pending.state.snippet_fork = None;
         }
         let of_part = |key: &String| kinds.iter().any(|k| key.starts_with(k));

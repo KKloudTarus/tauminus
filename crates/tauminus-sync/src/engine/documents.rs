@@ -113,7 +113,7 @@ impl Kind {
 
     pub(super) fn available(self, data: &SyncData) -> bool {
         match self {
-            Self::Projects => data.preferences.projects && !data.projects_unavailable,
+            Self::Projects => data.preferences.records.projects && !data.projects_unavailable,
             Self::Settings => data.preferences.settings && data.settings.is_some(),
         }
     }
@@ -316,7 +316,7 @@ impl<'a> DocumentsOut<'a> {
         let part = |kind: Kind| {
             let doc = &kind.base(state).doc;
             let enabled = match kind {
-                Kind::Projects => state.preferences.projects,
+                Kind::Projects => state.preferences.records.projects,
                 Kind::Settings => state.preferences.settings,
             };
             (enabled && !doc.records.is_empty()).then_some(Document {

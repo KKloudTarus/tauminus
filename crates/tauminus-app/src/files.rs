@@ -123,7 +123,7 @@ pub struct TransferState {
     /// A running transfer's wait reason or a completed replacement's warning.
     pub note: Option<String>,
     /// A pause or a cancel was asked and the worker has not ended yet.
-    pub stopping: bool,
+    pub stop_requested: Option<TransferStop>,
     /// What a resume would do, once known (after a pause or a failure):
     /// `Resume` continues the part file, `Fresh` transfers it all again.
     pub resume: Option<Start>,
@@ -473,13 +473,13 @@ type IdleSession = (Arc<dyn SftpPort>, u64, Login);
 /// [`same_login`], made storable. It changes when the host is edited to
 /// another endpoint, route or identity.
 fn login_fingerprint(login: &Login) -> String {
-    replacement_account(&login.target, &login.identity)
+    replacement_account(&login.target, login.identity.as_ref())
 }
 
 /// Fingerprint for comparing a recovery record with a saved host without reading vault credentials.
 fn replacement_account(
     target: &tauminus_domain::SshTarget,
-    identity: &Option<tauminus_domain::IdentityId>,
+    identity: Option<&tauminus_domain::IdentityId>,
 ) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -508,7 +508,7 @@ pub async fn saved_replacement_account(
     if identity.is_some() {
         return None;
     }
-    Some(replacement_account(&target, &identity))
+    Some(replacement_account(&target, identity.as_ref()))
 }
 
 /// Whether two logins reach the same server as the same account: the same
@@ -909,7 +909,7 @@ impl Files {
                         let mut directory = sftp
                             .copy_directory_for_choice(&spare, mode, modified, true)
                             .await?;
-                        directory.destination = path.to_owned();
+                        path.clone_into(&mut directory.destination);
                         Ok(directory)
                     }
                     other => other,
@@ -1482,7 +1482,7 @@ impl Files {
                         shown.status == TransferStatus::Completed
                             || (shown.status == TransferStatus::Transferring && !shown.stopping)
                     }),
-                    stopping: shown.stopping,
+                    stop_requested: state.machine.stop_of(shown.id),
                     reselect_upload,
                     resume: item.resume.filter(|_| {
                         matches!(
@@ -1854,9 +1854,9 @@ fn prune(state: &mut State) {
         ..
     } = state;
     staged_acks.retain(|id, (owner, revision)| {
-        if !items
+        if items
             .get(id)
-            .is_some_and(|item| item.publication == Some(*owner))
+            .is_none_or(|item| item.publication != Some(*owner))
         {
             return false;
         }
@@ -2508,9 +2508,11 @@ fn start_project_transfer(
                     .download_to_with_options(
                         &project.scope,
                         &project.path,
-                        &project.destination,
-                        project.approval,
-                        recovery.as_deref(),
+                        crate::project_files::DownloadDestination {
+                            path: &project.destination,
+                            approval: project.approval,
+                            recovery: recovery.as_deref(),
+                        },
                         &progress,
                         &mut cancel,
                     )

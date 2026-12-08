@@ -815,7 +815,7 @@ async fn local_history_compares_shared_edits_with_the_last_published_snapshot_af
         settings: Some(SettingsDoc::default()),
         ..project_data("local")
     };
-    data.preferences.hosts = false;
+    data.preferences.records.hosts = false;
     let mut data = sync_projects(&a.remote, data).await.data;
     let a = restarted(a, &root, "a");
     let history = |local: &SyncData| {
@@ -1250,7 +1250,7 @@ async fn turning_scope_off_omits_values_without_tombstoning_them() {
     });
     let mut local = sync_projects(&a.remote, data.clone()).await.data;
     local.preferences.credentials = false;
-    local.preferences.projects = false;
+    local.preferences.records.projects = false;
     local.preferences.settings = false;
     let local = sync_projects(&a.remote, local).await.data;
     let objects = objects(&Folder::new(root.join("target")), &a.remote.inner.key);
@@ -1299,7 +1299,7 @@ async fn hosts_scope_reenabled_merges_edits_from_both_devices() {
     };
     let mut left = sync_projects(&a.remote, initial).await.data;
     let mut right = sync_projects(&b.remote, SyncData::default()).await.data;
-    left.preferences.hosts = false;
+    left.preferences.records.hosts = false;
     left = sync_projects(&a.remote, left).await.data;
 
     left.hosts
@@ -1326,7 +1326,7 @@ async fn hosts_scope_reenabled_merges_edits_from_both_devices() {
         key.starts_with("host:") || key.starts_with("group:") || key == HOST_ORDER_RECORD
     }));
 
-    left.preferences.hosts = true;
+    left.preferences.records.hosts = true;
     let left = sync_projects(&a.remote, left).await.data;
     let expected = hosts("Edited on A", "Edited on B");
     assert!(left.hosts.same_lists(&expected));
@@ -1349,7 +1349,7 @@ async fn snippets_scope_reenabled_merges_edits_from_both_devices() {
     };
     let mut left = sync_projects(&a.remote, initial).await.data;
     let mut right = sync_projects(&b.remote, SyncData::default()).await.data;
-    left.preferences.snippets = false;
+    left.preferences.records.snippets = false;
     left = sync_projects(&a.remote, left).await.data;
 
     left.snippets.put(snippet("s1", "echo A")).unwrap();
@@ -1372,7 +1372,7 @@ async fn snippets_scope_reenabled_merges_edits_from_both_devices() {
             .any(|key| key.starts_with("snippet:"))
     );
 
-    left.preferences.snippets = true;
+    left.preferences.records.snippets = true;
     let left = sync_projects(&a.remote, left).await.data;
     let expected = library("echo A", "echo B");
     assert_eq!(left.snippets, expected);

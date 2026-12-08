@@ -806,22 +806,35 @@ impl ProjectFiles {
         progress: &tokio::sync::watch::Sender<crate::ports::TransferProgress>,
         cancel: &mut tokio::sync::watch::Receiver<()>,
     ) -> Result<(), String> {
-        self.download_to_with_options(scope, path, destination, None, None, progress, cancel)
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string())
+        self.download_to_with_options(
+            scope,
+            path,
+            DownloadDestination {
+                path: destination,
+                approval: None,
+                recovery: None,
+            },
+            progress,
+            cancel,
+        )
+        .await
+        .map(drop)
+        .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn download_to_with_options(
         &self,
         scope: &ProjectScope,
         path: &str,
-        destination: &std::path::Path,
-        approval: Option<crate::FileVersion>,
-        recovery: Option<&std::path::Path>,
+        target: DownloadDestination<'_>,
         progress: &tokio::sync::watch::Sender<crate::ports::TransferProgress>,
         cancel: &mut tokio::sync::watch::Receiver<()>,
     ) -> Result<Option<String>, DownloadError> {
+        let DownloadDestination {
+            path: destination,
+            approval,
+            recovery,
+        } = target;
         let fs = self.open_root(scope).await.map_err(|e| e.to_string())?;
         let (original, resolved) = confine_existing(fs.as_ref(), &scope.root, path)
             .await
@@ -1286,6 +1299,12 @@ pub(crate) enum DownloadError {
     Exists,
     #[error("{0}")]
     Other(String),
+}
+
+pub(crate) struct DownloadDestination<'a> {
+    pub(crate) path: &'a std::path::Path,
+    pub(crate) approval: Option<crate::FileVersion>,
+    pub(crate) recovery: Option<&'a std::path::Path>,
 }
 
 async fn approved_download_destination(
