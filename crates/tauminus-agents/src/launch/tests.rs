@@ -331,7 +331,7 @@ fn plan_or_error(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
 
 #[test]
 fn user_arguments_cannot_set_the_hook_or_approval_flags_again() {
-    let refused: [(AgentCli, &[&str], &str); 23] = [
+    let refused: [(AgentCli, &[&str], &str); 25] = [
         (
             AgentCli::ClaudeCode,
             &["--permission-mode", "bypassPermissions"],
@@ -367,6 +367,12 @@ fn user_arguments_cannot_set_the_hook_or_approval_flags_again() {
             "--dangerously-bypass-approvals-and-sandbox",
         ),
         (AgentCli::Codex, &["-c", "approval_policy=never"], "-c"),
+        (AgentCli::Codex, &["--approve-for-me"], "--approve-for-me"),
+        (
+            AgentCli::Codex,
+            &["-c", "approvals_reviewer=auto_review"],
+            "-c",
+        ),
         // Only the flag is named, never the value it carries.
         (AgentCli::Codex, &["-capproval_policy=never"], "-c"),
         (

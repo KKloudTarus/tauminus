@@ -16,7 +16,7 @@
 //! | Agent | Approval flags | Per-run hooks |
 //! |---|---|---|
 //! | Claude Code | `--permission-mode default`, and `--session-id <uuid>` for a new conversation | `--settings` with inline JSON, on a POSIX host |
-//! | Codex | `--ask-for-approval untrusted --sandbox workspace-write` | none: they need the user's yes (ADR 0037) |
+//! | Codex | `untrusted` and workspace writes on older releases, or human approval and a read-only sandbox on the verified modern releases below | none: they need the user's yes (ADR 0037) |
 //! | Gemini CLI | `--approval-mode default` | none known |
 //! | `OpenCode` | none on the command line | none known |
 //! | Custom | none | none |
@@ -47,7 +47,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tauminus_app::ports::{AgentInventory, FoundAgent, InventoryError};
-use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken, is_plain_path};
+use tauminus_domain::agent_launch::{
+    AgentCli, AgentMode, LaunchToken, is_fresh_codex_launch, is_plain_path,
+};
 use tauminus_domain::agent_status::Source;
 use tauminus_domain::{HostRef, OsFamily};
 use thiserror::Error;
@@ -107,9 +109,13 @@ pub enum LaunchError {
     #[error("guarded Codex requires the verified Codex CLI version 0.172.0")]
     UnsupportedCodexVersion,
     #[error(
-        "The host check found Codex {0}, which does not accept the required supervised approval policy 'untrusted'. Choose another agent, or run the host check again if Codex has changed."
+        "Codex {0} requires a supervised policy that has not been verified for this release. Choose another agent, or run the host check again after updating Codex."
     )]
     UnsupportedCodexApproval(String),
+    #[error(
+        "Codex {0} supports supervision for new interactive conversations. Start a new conversation using interactive options and put any initial prompt after --."
+    )]
+    CodexRequiresNewConversation(String),
     #[error(
         "Full access is unavailable because this adapter cannot enforce later host guard changes."
     )]
@@ -268,13 +274,14 @@ pub fn check_mode(host: &HostRef, cli: AgentCli, mode: AgentMode) -> Result<(), 
 /// flag Tauminus passes, and for an empty executable or one with a control
 /// character.
 pub fn plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
-    build_plan(executable, request, None)
+    build_plan(executable, request, None, None)
 }
 
 fn build_plan(
     executable: &str,
     request: &LaunchRequest,
     guard: Option<GuardCheck<'_>>,
+    installed_version: Option<&str>,
 ) -> Result<LaunchPlan, LaunchError> {
     check_args(request.cli, &request.args)?;
     if let Some(id) = &request.conversation
@@ -287,9 +294,29 @@ fn build_plan(
     }
     let mut argv = vec![executable.to_owned()];
     let mut status = capabilities(request.cli, Some(request.family)).status;
-    let mode_args = match request.mode {
-        AgentMode::Supervised => supervised_args(request.cli),
-        AgentMode::FullAccess => full_access_args(request.cli),
+    let mode_args = match (request.mode, request.cli, installed_version) {
+        (
+            AgentMode::Supervised,
+            AgentCli::Codex,
+            Some(version @ ("0.149.0" | "0.172.0" | "0.174.0")),
+        ) => {
+            if !is_fresh_codex_launch(request.args.iter().map(String::as_str)) {
+                return Err(LaunchError::CodexRequiresNewConversation(
+                    version.to_owned(),
+                ));
+            }
+            if version != "0.149.0" {
+                argv.push("--no-daemon".to_owned());
+            }
+            CODEX_READ_ONLY_APPROVAL
+        }
+        (AgentMode::Supervised, AgentCli::Codex, Some(version))
+            if CODEX_WITHOUT_UNTRUSTED.contains(&version) =>
+        {
+            return Err(LaunchError::UnsupportedCodexApproval(version.to_owned()));
+        }
+        (AgentMode::Supervised, _, _) => supervised_args(request.cli),
+        (AgentMode::FullAccess, _, _) => full_access_args(request.cli),
     };
     argv.extend(mode_args.iter().copied().map(str::to_owned));
     if request.cli == AgentCli::ClaudeCode {
@@ -401,6 +428,7 @@ fn flags(cli: AgentCli) -> Flags {
                 "--ask-for-approval",
                 "--sandbox",
                 "--full-auto",
+                "--approve-for-me",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--dangerously-bypass-hook-trust",
                 "--yolo",
@@ -408,7 +436,13 @@ fn flags(cli: AgentCli) -> Flags {
             ],
             short: &['a', 's', 'p'],
             takes_value: &['a', 's', 'p', 'c', 'm', 'i', 'C'],
-            config: &["approval_policy", "sandbox", "hooks", "profile"],
+            config: &[
+                "approval_policy",
+                "approvals_reviewer",
+                "sandbox",
+                "hooks",
+                "profile",
+            ],
         },
         AgentCli::GeminiCli => Flags {
             long: &[
@@ -525,21 +559,20 @@ const CODEX_WITHOUT_UNTRUSTED: &[&str] = &[
     "0.171.0", "0.172.0", "0.173.0", "0.174.0",
 ];
 
-/// Check the host inventory against the actual policy at the front of the
-/// plan. A different launch mode can ask the same executable for other flags.
+// Use the CLI configuration overrides interpreted by both the interactive
+// client and its session service. The read-only sandbox keeps ordinary model
+// commands from writing by default. Approval requests go to the person.
+const CODEX_READ_ONLY_APPROVAL: &[&str] = &[
+    "-c",
+    "approval_policy=\"on-request\"",
+    "-c",
+    "sandbox_mode=\"read-only\"",
+    "-c",
+    "approvals_reviewer=\"user\"",
+];
+
 fn plan_installed(found: &FoundAgent, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
-    let plan = plan(&found.executable, request)?;
-    if plan.cli == AgentCli::Codex
-        && plan
-            .argv
-            .get(1..3)
-            .is_some_and(|args| args == ["--ask-for-approval", "untrusted"])
-        && let Some(version) = found.version.as_deref()
-        && CODEX_WITHOUT_UNTRUSTED.contains(&version)
-    {
-        return Err(LaunchError::UnsupportedCodexApproval(version.to_owned()));
-    }
-    Ok(plan)
+    build_plan(&found.executable, request, None, found.version.as_deref())
 }
 
 /// Plans launches from the host's inventory.
