@@ -2606,26 +2606,57 @@ enum Ended {
     Refused(String),
 }
 
+impl Ended {
+    fn into_outcome(self, finished_ok: bool, conflicts: bool) -> (TransferOutcome, Option<String>) {
+        let mut completion_note = None;
+        let outcome = match self {
+            Ended::Ran(Ok(note)) if finished_ok => {
+                completion_note = note;
+                TransferOutcome::Done
+            }
+            Ended::Ran(Ok(_)) => TransferOutcome::Failed("the file arrived incomplete".to_owned()),
+            Ended::Ran(Err(SftpError::Cancelled)) => TransferOutcome::Stopped,
+            Ended::Ran(Err(SftpError::ConflictWithStage(note))) if conflicts => {
+                TransferOutcome::Conflict(note)
+            }
+            Ended::Ran(Err(error @ SftpError::Exists(_))) if conflicts => {
+                TransferOutcome::Conflict(error.to_string())
+            }
+            Ended::Ran(Err(error)) => TransferOutcome::Failed(error.to_string()),
+            Ended::Failed(cause) | Ended::Refused(cause) => TransferOutcome::Failed(cause),
+        };
+        (outcome, completion_note)
+    }
+}
+
+async fn attempt_with_progress(
+    inner: &Arc<Inner>,
+    run: &Run,
+    sftp: &mut Option<Arc<dyn SftpPort>>,
+    last: &mut Option<Arc<dyn SftpPort>>,
+    origin: &mut Option<Arc<dyn SftpPort>>,
+) -> Ended {
+    let attempts = attempt(inner, run, sftp, last, origin);
+    tokio::pin!(attempts);
+    let mut tick = tokio::time::interval(SAMPLE_EVERY);
+    loop {
+        tokio::select! {
+            ended = &mut attempts => break ended,
+            _ = tick.tick() => {
+                let done = run.progress.borrow().done;
+                let at = inner.now_ms();
+                inner.lock().machine.sample(run.id, at, done);
+            }
+        }
+    }
+}
+
 /// Runs one transfer: its attempts, then the bookkeeping of how it ended.
 async fn work(inner: Arc<Inner>, run: Run) {
     let mut sftp: Option<Arc<dyn SftpPort>> = None;
     let mut last: Option<Arc<dyn SftpPort>> = None;
     let mut origin: Option<Arc<dyn SftpPort>> = None;
-    let ended = {
-        let attempts = attempt(&inner, &run, &mut sftp, &mut last, &mut origin);
-        tokio::pin!(attempts);
-        let mut tick = tokio::time::interval(SAMPLE_EVERY);
-        loop {
-            tokio::select! {
-                ended = &mut attempts => break ended,
-                _ = tick.tick() => {
-                    let done = run.progress.borrow().done;
-                    let at = inner.now_ms();
-                    inner.lock().machine.sample(run.id, at, done);
-                }
-            }
-        }
-    };
+    let ended = attempt_with_progress(&inner, &run, &mut sftp, &mut last, &mut origin).await;
     let finished_ok = {
         let progress = *run.progress.borrow();
         progress.done >= progress.total
@@ -2635,23 +2666,7 @@ async fn work(inner: Arc<Inner>, run: Run) {
         Ended::Ran(Err(SftpError::UploadSourceChangedWithStage(_)))
     );
     let keep_publication = matches!(&ended, Ended::Ran(Err(SftpError::PublicationIncomplete(_))));
-    let mut completion_note = None;
-    let mut outcome = match ended {
-        Ended::Ran(Ok(note)) if finished_ok => {
-            completion_note = note;
-            TransferOutcome::Done
-        }
-        Ended::Ran(Ok(_)) => TransferOutcome::Failed("the file arrived incomplete".to_owned()),
-        Ended::Ran(Err(SftpError::Cancelled)) => TransferOutcome::Stopped,
-        Ended::Ran(Err(SftpError::ConflictWithStage(note))) if run.target.conflicts => {
-            TransferOutcome::Conflict(note)
-        }
-        Ended::Ran(Err(error @ SftpError::Exists(_))) if run.target.conflicts => {
-            TransferOutcome::Conflict(error.to_string())
-        }
-        Ended::Ran(Err(error)) => TransferOutcome::Failed(error.to_string()),
-        Ended::Failed(cause) | Ended::Refused(cause) => TransferOutcome::Failed(cause),
-    };
+    let (mut outcome, completion_note) = ended.into_outcome(finished_ok, run.target.conflicts);
     // What a resume would do, asked while the session is at hand, unless
     // the item is on its way to be cancelled and has no use for it.
     let cancelling = inner.lock().machine.stop_of(run.id) == Some(TransferStop::Cancel);
@@ -2732,12 +2747,11 @@ async fn work(inner: Arc<Inner>, run: Run) {
     }
     pump(&inner);
     if let Some((revision, stop)) = fingerprint {
-        let target = match &run.target.job {
-            TransferJob::Download(job) => conflicts::PathOrRemote::Local(job.local.clone()),
-            _ => {
-                let Some(session) = last else { return };
-                conflicts::PathOrRemote::Remote(session, conflicts::destination_of(&run.target))
-            }
+        let target = if let TransferJob::Download(job) = &run.target.job {
+            conflicts::PathOrRemote::Local(job.local.clone())
+        } else {
+            let Some(session) = last else { return };
+            conflicts::PathOrRemote::Remote(session, conflicts::destination_of(&run.target))
         };
         conflicts::fingerprint(&inner, run.id, revision, stop, target).await;
     }
@@ -2881,62 +2895,26 @@ async fn attempt(
             }
         };
         if let Some(session) = session {
-            if let Some(approval) = run.target.approval
-                && let TransferJob::Download(download) = &run.target.job
+            if let Some(ended) = transfer_on_session(
+                inner,
+                run,
+                session.as_ref(),
+                origin,
+                &mut upload_attempt,
+                &mut later,
+            )
+            .await
             {
-                match conflicts::local_version(&download.local, run.cancel.clone()).await {
-                    Ok(current) if current == Some(approval) => {}
-                    Ok(_) => {
-                        return Ended::Ran(Err(SftpError::Exists(conflicts::destination_of(
-                            &run.target,
-                        ))));
-                    }
-                    Err(error) => return Ended::Ran(Err(error)),
-                }
+                return ended;
             }
-            let result = match &run.target.job {
-                TransferJob::Download(job) if run.target.conflicts => session
-                    .download_interactive(
-                        job,
-                        run.progress.clone(),
-                        run.cancel.clone(),
-                        run.target.approval,
-                    )
-                    .await
-                    .map(|receipt| receipt.warning),
-                TransferJob::Download(job) => session
-                    .download(job, run.progress.clone(), run.cancel.clone())
-                    .await
-                    .map(|_| None),
-                TransferJob::Upload(job) => session
-                    .upload_attempt(
-                        job,
-                        run.progress.clone(),
-                        run.cancel.clone(),
-                        &mut upload_attempt,
-                    )
-                    .await
-                    .map(|_| None),
-                TransferJob::Copy(job) => {
-                    match copy_job(inner, run, origin, &*session, job, &mut later).await {
-                        Ok(result) => result.map(|_| None),
-                        Err(ended) => return ended,
-                    }
-                }
-            };
-            match result {
-                Err(SftpError::Closed) => {
-                    *sftp = None;
-                    *origin = None;
-                    why = later
-                        .take()
-                        .unwrap_or_else(|| SftpError::Closed.to_string());
-                    if pooled {
-                        pooled = false;
-                        continue;
-                    }
-                }
-                other => return Ended::Ran(other),
+            *sftp = None;
+            *origin = None;
+            why = later
+                .take()
+                .unwrap_or_else(|| SftpError::Closed.to_string());
+            if pooled {
+                pooled = false;
+                continue;
             }
         }
         pooled = false;
@@ -2958,6 +2936,62 @@ async fn attempt(
         }
     }
     Ended::Failed(why)
+}
+
+/// Returns `None` when the transfer lost its session and should reconnect.
+async fn transfer_on_session(
+    inner: &Arc<Inner>,
+    run: &Run,
+    session: &dyn SftpPort,
+    origin: &mut Option<Arc<dyn SftpPort>>,
+    upload_attempt: &mut crate::ports::UploadAttempt,
+    later: &mut Option<String>,
+) -> Option<Ended> {
+    if let Some(approval) = run.target.approval
+        && let TransferJob::Download(download) = &run.target.job
+    {
+        match conflicts::local_version(&download.local, run.cancel.clone()).await {
+            Ok(current) if current == Some(approval) => {}
+            Ok(_) => {
+                return Some(Ended::Ran(Err(SftpError::Exists(
+                    conflicts::destination_of(&run.target),
+                ))));
+            }
+            Err(error) => return Some(Ended::Ran(Err(error))),
+        }
+    }
+    let result = match &run.target.job {
+        TransferJob::Download(job) if run.target.conflicts => session
+            .download_interactive(
+                job,
+                run.progress.clone(),
+                run.cancel.clone(),
+                run.target.approval,
+            )
+            .await
+            .map(|receipt| receipt.warning),
+        TransferJob::Download(job) => session
+            .download(job, run.progress.clone(), run.cancel.clone())
+            .await
+            .map(|_| None),
+        TransferJob::Upload(job) => session
+            .upload_attempt(
+                job,
+                run.progress.clone(),
+                run.cancel.clone(),
+                upload_attempt,
+            )
+            .await
+            .map(|_| None),
+        TransferJob::Copy(job) => match copy_job(inner, run, origin, session, job, later).await {
+            Ok(result) => result.map(|_| None),
+            Err(ended) => return Some(ended),
+        },
+    };
+    match result {
+        Err(SftpError::Closed) => None,
+        other => Some(Ended::Ran(other)),
+    }
 }
 
 /// The error of a refused login on either host of the transfer, if any.
