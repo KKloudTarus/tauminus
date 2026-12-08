@@ -5,7 +5,6 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { SftpPage } from "@/features/files/SftpPage.tsx";
-import { copyRegistry } from "@/features/files/sftp-copy.ts";
 import { sharedQueue } from "@/features/files/shared-queue.ts";
 import { transferHostNames } from "@/features/files/transfer-text.ts";
 import { Transfers } from "@/features/files/TransferQueue.tsx";
@@ -84,7 +83,6 @@ function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench;
         toggle={() => setExpanded(!expanded)}
         reveal={(row) => setBrowse({ row })}
         hostNames={names}
-        onResolved={copyRegistry(client).resolved}
       />
       {error && <p role="alert">{error}</p>}
       <Button ref={newTransfer} onClick={() => setBrowse({})}>

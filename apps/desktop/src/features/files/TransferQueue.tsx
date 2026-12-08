@@ -37,7 +37,6 @@ export function Transfers({
   toggle,
   reveal,
   hostNames,
-  onResolved,
 }: {
   transfers: readonly TransferView[];
   queueRead: FilesState["queueRead"];
@@ -46,7 +45,6 @@ export function Transfers({
   toggle: () => void;
   reveal: (row: TransferView) => void;
   hostNames: ReadonlyMap<string, string>;
-  onResolved: (before: TransferView, after: TransferView) => void;
 }) {
   const listId = useId();
   const summary = queueSummary(transfers);
@@ -105,7 +103,6 @@ export function Transfers({
                 store={store}
                 reveal={reveal}
                 hostNames={hostNames}
-                onResolved={onResolved}
               />
             ))}
         </ul>
@@ -119,13 +116,11 @@ const TransferRow = memo(function TransferRow({
   store,
   reveal,
   hostNames,
-  onResolved,
 }: {
   row: TransferView;
   store: FilesStore;
   reveal: (row: TransferView) => void;
   hostNames: ReadonlyMap<string, string>;
-  onResolved: (before: TransferView, after: TransferView) => void;
 }) {
   const routeId = useId();
   const dest = transferDestination(row);
@@ -168,11 +163,7 @@ const TransferRow = memo(function TransferRow({
             }
             aria-label={label + " " + row.name}
             aria-describedby={routeId}
-            onClick={() =>
-              void store.resolve(row.id, row.revision, choice).then((after) => {
-                if (after) onResolved(row, after);
-              })
-            }
+            onClick={() => void store.resolve(row.id, row.revision, choice)}
           >
             {label}
           </button>

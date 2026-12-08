@@ -44,7 +44,6 @@ it("renders hostile file names and transfer routes as plain text without HTML in
       expanded={true}
       toggle={() => {}}
       reveal={() => {}}
-      onResolved={() => {}}
       hostNames={new Map([["web", "web$(uname)"]])}
     />,
   );

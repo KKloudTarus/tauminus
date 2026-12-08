@@ -4,6 +4,7 @@
 import type { EntryView, FilesClient, Listing, TransferView } from "@/ipc/index.ts";
 import { numberedCopyName } from "@/ipc/file-names.ts";
 import { joinPath } from "./files-store.ts";
+import { transferDestination } from "./transfer-text.ts";
 
 export interface Location {
   host: string;
@@ -454,28 +455,40 @@ class CopyRegistry {
     });
   }
 
-  resolved = (before: TransferView, after: TransferView) => {
-    const skipped = after.status.kind === "skipped";
-    if (!skipped && before.destination === after.destination) return;
-    const { id, destination: path } = after;
-    const groups = this.#state.groups.map((group) => {
-      if (!group.roots.some((root) => root.transfer === id)) return group;
-      const last = /^[a-z]:|^\\\\/i.test(path)
-        ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
-        : path.lastIndexOf("/");
-      const roots = group.roots.flatMap((root) =>
-        root.transfer !== id
-          ? [root]
-          : skipped
-            ? []
-            : [{ ...root, targetName: path.slice(last + 1) }],
-      );
-      return { ...group, roots };
-    });
+  // A conflict can be resolved while a later member of the batch is still queueing.
+  readonly #pendingNames = new Map<number, string | null>();
+
+  resolved = (row: TransferView) => {
+    const path = transferDestination(row).path;
+    const last = /^[a-z]:|^\\\\/i.test(path)
+      ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+      : path.lastIndexOf("/");
+    const name = row.status.kind === "skipped" ? null : path.slice(last + 1);
+    const owner = this.#state.groups.find((group) =>
+      group.roots.some((root) => root.transfer === row.id),
+    );
+    if (!owner) {
+      if (this.#state.working) this.#pendingNames.set(row.id, name);
+      return;
+    }
+    const updated = this.#applyNames(owner, new Map([[row.id, name]]));
+    const groups = this.#state.groups.map((group) => (group === owner ? updated : group));
     this.#publish({ ...this.#state, groups });
   };
 
+  #applyNames(group: CopyGroup, names: ReadonlyMap<number, string | null>): CopyGroup {
+    const roots = group.roots.flatMap((root) => {
+      const name = root.transfer === undefined ? undefined : names.get(root.transfer);
+      return name === undefined ? [root] : name === null ? [] : [{ ...root, targetName: name }];
+    });
+    return { ...group, roots };
+  }
+
   finish(group: CopyGroup, listed: ReadonlySet<number> | undefined) {
+    if (this.#pendingNames.size) {
+      group = this.#applyNames(group, this.#pendingNames);
+      this.#pendingNames.clear();
+    }
     const previous = this.#state.groups;
     const groups = group.ids.length
       ? [...(listed ? previous.filter((g) => g.ids.some((id) => listed.has(id))) : previous), group]

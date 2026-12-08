@@ -19,7 +19,6 @@ import {
   restartGroup,
   type CopyRoot,
   type CopySource,
-  type CopyGroup,
   type ConflictChoice,
   type CopyConflict,
   type Location,
@@ -206,7 +205,8 @@ export function SftpPage({
     registry.subscribe,
     registry.getSnapshot,
   );
-  const [restart, setRestart] = useState<CopyGroup>();
+  const [restartId, setRestart] = useState<number>();
+  const restart = groups.find((group) => group.ids[0] === restartId && group.roots.length);
   const [newFolder, setNewFolder] = useState("");
   const {
     transfers: transferRows,
@@ -586,7 +586,7 @@ export function SftpPage({
                     className="tm-btn"
                     disabled={working}
                     onClick={() => {
-                      setRestart(group);
+                      setRestart(group.ids[0]);
                       setNewFolder("");
                     }}
                   >
@@ -694,11 +694,6 @@ export function SftpPage({
         toggle={() => setExpanded(!expanded)}
         reveal={showDestination}
         hostNames={hostNames}
-        onResolved={(before, after) => {
-          registry.resolved(before, after);
-          void source.store.refreshQueue();
-          void destination.store.refreshQueue();
-        }}
       />
       {queueNotice && <output>{queueNotice}</output>}
       {queuePrompt && (
