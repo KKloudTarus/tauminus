@@ -1631,10 +1631,8 @@ impl Control {
         let mut cursor = state.cursor.take();
         let observed = state.capture_paste.take();
         if let (Some(c), Some(paste)) = (&mut cursor, observed) {
-            // A later reset or unfinished sequence also invalidates a native ON.
-            if c.bracket_paste != Some(false) {
-                c.bracket_paste = paste.observed();
-            }
+            // The observer includes the cursor reply and any pane output received after it.
+            c.bracket_paste = paste.observed();
         }
         let mut installed = false;
         // A failed read (the pane gone) is no screen.

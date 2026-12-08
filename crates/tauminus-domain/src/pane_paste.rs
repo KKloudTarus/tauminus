@@ -3,7 +3,7 @@
 
 //! Bracketed-paste evidence from one pane during a tmux screen capture.
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum State {
     #[default]
     Text,
@@ -20,7 +20,7 @@ enum State {
 
 /// Reads the pane's seven-bit terminal controls, including sequences split across output events.
 /// A partial control or an ambiguous reset cannot establish the current mode.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct CapturePaste {
     state: State,
     mode: Option<bool>,
