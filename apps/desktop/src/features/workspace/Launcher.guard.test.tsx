@@ -93,7 +93,7 @@ async function launcherOn(prepare: Prepare = () => {}, tags: string[] = ["prod"]
 
 it.each(["C:\\work", undefined])("describes the phone launch location for %s", async (path) => {
   const { shell, hostId, view } = await launcherOn();
-  vi.spyOn(shell, "launchPlace").mockReturnValue({
+  vi.spyOn(shell.tabs, "launchPlace").mockReturnValue({
     host: "web",
     hostId,
     path,
