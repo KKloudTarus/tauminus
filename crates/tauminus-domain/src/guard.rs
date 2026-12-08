@@ -1230,6 +1230,11 @@ impl Analysis<'_> {
             if text == "--" {
                 break;
             }
+            // Until option parsing ends, the editor may interpret an expanded
+            // argument as an option. Ask when its value is unknown.
+            if word.opaque() {
+                self.flag(Rule::Opaque, text);
+            }
             let (option, value) = text
                 .split_once('=')
                 .map_or((text, None), |(option, value)| (option, Some(value)));
