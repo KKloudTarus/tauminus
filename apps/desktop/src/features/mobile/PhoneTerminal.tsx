@@ -40,7 +40,7 @@ function PaneName({
   return (
     <>
       Pane {number}
-      {title ? " · " + title : ""}
+      {title ? ", " + title : ""}
     </>
   );
 }
@@ -291,8 +291,8 @@ export function PhoneTerminalHeader({
 }
 
 export function PhoneTerminalBody({ shell, children }: { shell: AppShell; children: ReactNode }) {
-  const { active, project, host, locked, inputHost } = usePhoneTerminalPlace(shell);
-  return active ? (
+  const { locked, inputHost } = usePhoneTerminalPlace(shell);
+  return (
     <>
       <div className="tm-phone-pane-slot">{children}</div>
       {locked && (
@@ -304,20 +304,5 @@ export function PhoneTerminalBody({ shell, children }: { shell: AppShell; childr
         />
       )}
     </>
-  ) : (
-    <section className="tm-phone-empty-project" aria-label="No open tabs">
-      <strong>No open tabs</strong>
-      <span>
-        {project?.path ? project.path + " on " : ""}
-        {host}
-      </span>
-      <button
-        className="btn btn-primary"
-        type="button"
-        onClick={(event) => shell.openTabLauncher(event.currentTarget)}
-      >
-        New tab
-      </button>
-    </section>
   );
 }

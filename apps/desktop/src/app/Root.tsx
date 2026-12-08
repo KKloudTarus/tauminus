@@ -484,7 +484,9 @@ export function Root({
                         "a deleted host")
                   }`}
                   onOpen={() => void shell.newTerminalIn(picked)}
-                  onNewTab={() => void shell.newTabHere()}
+                  onNewTab={(opener) =>
+                    phone ? shell.openTabLauncher(opener, picked) : void shell.newTabHere()
+                  }
                 />
               ) : pickedHost ? (
                 <ProjectEmpty
@@ -739,7 +741,7 @@ function ProjectEmpty({
   message: string;
   place?: string;
   onOpen: () => void;
-  onNewTab?: () => void;
+  onNewTab?: (opener: HTMLElement) => void;
 }) {
   return (
     <section
@@ -753,7 +755,7 @@ function ProjectEmpty({
         <Button variant="primary" icon={<TerminalMark />} onClick={onOpen}>
           Open terminal
         </Button>
-        {onNewTab && <Button onClick={onNewTab}>New tab</Button>}
+        {onNewTab && <Button onClick={(event) => onNewTab(event.currentTarget)}>New tab</Button>}
       </span>
     </section>
   );

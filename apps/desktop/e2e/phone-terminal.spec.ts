@@ -45,7 +45,8 @@ test("the phone tab sheet selects a pane, keeps hidden output, and a 50 px drag 
     "aria-current",
     "page",
   );
-  await expect(sheet.getByRole("button", { name: /^Pane [12]/u })).toHaveCount(2);
+  await expect(sheet.getByRole("button", { name: /^Pane [12], .+/u })).toHaveCount(2);
+  await expect(sheet).not.toContainText(" \u00b7 ");
   await sheet.getByRole("button", { name: /^Pane 1/u }).click();
   await expect(sheet).toHaveCount(0);
   await expect(ui.focusedScreen).toContainText("first-pane-output");
@@ -98,14 +99,16 @@ test("an empty project keeps its path, branch and launcher target on the phone",
   await add.getByRole("button", { name: "Add project", exact: true }).click();
   await expect(ui.project("Phone demo")).toHaveAttribute("aria-selected", "true");
   await page.setViewportSize(phone);
-  const empty = page.getByRole("region", { name: "No open tabs" });
+  const empty = page.getByRole("region", { name: "No open tabs in Phone demo" });
   await expect(empty).toContainText("/work/demo on This computer");
   const header = page.getByRole("banner");
   await expect(header).toContainText("Phone demo on This computer");
   await expect(header.getByText("main", { exact: true })).toBeVisible();
   await empty.getByRole("button", { name: "New tab" }).click();
   const launcher = page.getByRole("main", { name: "New tab" });
-  await expect(launcher).toContainText("/work/demo");
+  await expect(launcher.getByRole("strong").filter({ hasText: /^This computer$/u })).toBeVisible();
+  await expect(launcher.getByText("/work/demo", { exact: true })).toBeVisible();
+  await expect(launcher).not.toContainText(" \u00b7 ");
   await launcher
     .getByRole("button", { name: /default/i })
     .first()
@@ -211,5 +214,7 @@ test("the phone keeps the tmux window bar above the focused pane", async ({ page
   const pane = await ui.focusedPane.boundingBox();
   if (!top || !pane) throw new Error("Missing tmux window bar or pane");
   expect(top.y + top.height).toBeLessThanOrEqual(pane.y + 1);
-  await expect(bar.getByRole("tab")).not.toHaveCount(0);
+  await expect(bar.getByRole("tab")).toHaveCount(6);
+  expect(top.x).toBeGreaterThanOrEqual(0);
+  expect(top.x + top.width).toBeLessThanOrEqual(phone.width);
 });

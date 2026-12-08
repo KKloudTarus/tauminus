@@ -233,7 +233,8 @@ export function Launcher({
     shell.hosts.getSnapshot().view.hosts.some((host) => host.id === hostId && host.guarded);
   const [helper, setHelper] = useState<{
     host: string;
-    helper: HelperState;
+    helper?: HelperState;
+    readFailed?: boolean;
     capabilities?: AgentCapabilitiesView[];
   }>();
   useEffect(() => {
@@ -246,10 +247,12 @@ export function Launcher({
         if (!active) return;
         setHelper({ host: hostId, helper: status });
         if (status.state !== "installed") return;
-        const capabilities = await (await shell.agents()).capabilities("posix");
+        const capabilities = await (await shell.agents()).capabilities();
         if (active) setHelper({ host: hostId, helper: status, capabilities });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setHelper({ host: hostId, readFailed: true });
+      });
     return () => {
       active = false;
     };
@@ -394,6 +397,8 @@ export function Launcher({
   const reasonForAgent = (group: string) => {
     if (place.unavailable || !guarded) return place.unavailable;
     if (guard.reason) return guard.reason;
+    if (helper?.host === hostId && helper.readFailed)
+      return "Could not read guarded launch availability. Reopen New tab to retry.";
     const row =
       helper?.host === hostId
         ? helper.capabilities?.find((entry) => entry.id === cliId(group))
@@ -433,6 +438,13 @@ export function Launcher({
     ],
     guard.rows,
   );
+  const head = (
+    <>
+      <strong>{place.host}</strong>
+      <span>{place.path ?? "No project"}</span>
+      {windowsProject && <span>Terminals start in the host's default folder</span>}
+    </>
+  );
   if (screen) {
     const keys = uniqueKeys(
       items.map((item) =>
@@ -441,10 +453,7 @@ export function Launcher({
     );
     return (
       <section className="tm-phone-launch" aria-label={`New tab on ${place.host}`}>
-        <p>
-          {place.host}
-          {place.path && " · " + place.path}
-        </p>
+        <div className="grid gap-1">{head}</div>
         {items.map((item, index) =>
           item === "sep" ? (
             <hr key={keys[index]} />
@@ -477,13 +486,7 @@ export function Launcher({
       y={at.y}
       opener={at.opener}
       label={`New tab on ${place.host}`}
-      head={
-        <>
-          <strong>{place.host}</strong>
-          <span>{place.path ?? "No project"}</span>
-          {windowsProject && <span>Terminals start in the host's default folder</span>}
-        </>
-      }
+      head={head}
       items={items}
       focusDisabled
       refocusOnOutside
