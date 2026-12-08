@@ -3,6 +3,58 @@
 
 import { expect, test } from "@playwright/test";
 import type { FakeGuard } from "../src/ipc/fake-guard.ts";
+import { frame, palette } from "./pages/index.ts";
+
+test("M6 Session info explains why a running agent cannot use full access on prod", async ({
+  page,
+}) => {
+  test.slow();
+  const host = { id: "host-1", label: "dev-box", address: "reconnect.test" };
+  await page.addInitScript((saved) => {
+    globalThis.tauminusSeed = { groups: [], hosts: [saved], projects: [] };
+  }, host);
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  const ui = frame(page);
+  await ui.connectHost(host.label);
+  await expect(ui.focusedScreen).toContainText("Welcome to reconnect.test");
+  await palette(page).runFromHeader("Check environment on dev-box");
+  await ui.newTabButton.click();
+  await ui.launcher.getByRole("menuitem", { name: "Codex", exact: true }).click();
+  const tab = ui.tabs.filter({ hasText: "Codex" });
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+
+  const info = page
+    .getByRole("dialog")
+    .filter({ has: page.getByRole("radio", { name: "Full access" }) });
+  const openInfo = async () => {
+    await tab.focus();
+    await tab.press("Shift+F10");
+    await page
+      .getByRole("menu", { name: /^Actions for /u })
+      .getByRole("menuitem", { name: "Session info" })
+      .click();
+  };
+  await openInfo();
+  const supervised = info.getByRole("radio", { name: "Supervised", exact: true });
+  const full = info.getByRole("radio", { name: "Full access", exact: true });
+  await expect(supervised).toBeChecked();
+  await expect(full).toHaveAccessibleDescription(
+    "Full access is unavailable for agent launches in this version.",
+  );
+  await page.keyboard.press("Escape");
+  const edit = await ui.editHost(host.label);
+  await edit.getByLabel("Tags (comma-separated)").fill("prod");
+  await edit.getByRole("button", { name: "Save", exact: true }).click();
+  await ui.closeHostTools();
+
+  await openInfo();
+  await expect(supervised).toBeChecked();
+  await expect(full).toBeDisabled();
+  await expect(full).not.toBeChecked();
+  await expect(full).toHaveAccessibleDescription(
+    "dev-box is guarded. Agents can only run supervised here.",
+  );
+});
 
 test("M6 requires the saved production name and withdraws a changed policy's approval", async ({
   page,
