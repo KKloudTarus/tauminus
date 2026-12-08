@@ -102,11 +102,13 @@ describe("AgentsRegion", () => {
     });
     agents.report(a, { activity: "needsInput", inputKind: "permission" });
     await show(app);
+    await expect.element(region().getByRole("button", { name: "Agents" })).toBeVisible();
+    await expect.element(region().getByText("1 need input", { exact: true })).toBeVisible();
     const headings = region()
-      .getByRole("heading")
+      .getByRole("heading", { level: 3 })
       .elements()
       .map((el) => el.textContent);
-    expect(headings).toEqual(["Agents", "Need attention (1)", "In progress (1)"]);
+    expect(headings).toEqual(["Need attention (1)", "In progress (1)"]);
   });
 
   it("shows no search field and no filter", async () => {
