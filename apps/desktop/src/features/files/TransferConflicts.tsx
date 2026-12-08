@@ -97,7 +97,7 @@ export function TransferConflicts({
         </>
       }
     >
-      <div className="sftp-actions" role="group" aria-label="Apply to all conflicts">
+      <fieldset className="sftp-actions" aria-label="Apply to all conflicts">
         {choices.map(([choice, label]) => (
           <Button
             key={choice}
@@ -116,7 +116,7 @@ export function TransferConflicts({
             {label} all
           </Button>
         ))}
-      </div>
+      </fieldset>
       {checking && <output>Verifying the selected destination files…</output>}
       <ul aria-label="Name conflicts" className="grid gap-3">
         {conflicts.map(({ index, incoming, existing, canReplace }) => {

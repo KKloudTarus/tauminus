@@ -55,11 +55,11 @@ it("opens the configured local folder and requires confirmation before queuing a
   expect(upload).not.toHaveBeenCalled();
   settings.take(await prefs.set("files.confirmDuplicate", false));
   const existing = client.existingEntries.bind(client);
-  const limited = vi
-    .spyOn(client, "existingEntries")
-    .mockImplementation(async (...args) =>
-      (await existing(...args)).map((entry) => ({ ...entry, canReplace: false })),
-    );
+  const limited = vi.spyOn(client, "existingEntries").mockImplementation(async (...args) => {
+    const entries = await existing(...args);
+    for (const entry of entries) entry.canReplace = false;
+    return entries;
+  });
   await view.getByRole("button", { name: "Copy selected to Destination" }).click();
   const bulk = confirm.getByRole("group", { name: "Apply to all conflicts" });
   await expect.element(bulk.getByRole("button", { name: "Replace all" })).toBeDisabled();
