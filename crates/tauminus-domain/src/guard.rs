@@ -1050,15 +1050,19 @@ impl Analysis<'_> {
         let key_lower = key.to_ascii_lowercase();
         let alias_bang = key_lower.starts_with("alias.") && val.starts_with('!');
         let is_fsmonitor = key_lower == "core.fsmonitor";
-        if is_fsmonitor
-            && matches!(
-                val.trim().to_ascii_lowercase().as_str(),
-                "" | "false" | "true"
-            )
-        {
+        let is_filter_cmd = key_lower.starts_with("filter.")
+            && (key_lower.ends_with(".clean")
+                || key_lower.ends_with(".smudge")
+                || key_lower.ends_with(".process"));
+        let non_cmd_value = matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "" | "false" | "true"
+        );
+        if (is_fsmonitor || is_filter_cmd) && non_cmd_value {
             return;
         }
         let exec_key = alias_bang
+            || is_filter_cmd
             || matches!(
                 key_lower.as_str(),
                 "core.pager"
@@ -1075,7 +1079,6 @@ impl Analysis<'_> {
                     | "uploadpack.packobjectshook"
             )
             || key_lower.starts_with("pager.")
-            || key_lower.starts_with("filter.")
             || (key_lower.starts_with("diff.") && key_lower.ends_with(".textconv"))
             || (key_lower.starts_with("merge.") && key_lower.ends_with(".driver"));
         if !exec_key {
@@ -1090,6 +1093,7 @@ impl Analysis<'_> {
         let first_cmd = cmd.split_whitespace().next().map_or("", basename);
         let always_exec = alias_bang
             || is_fsmonitor
+            || is_filter_cmd
             || matches!(
                 key_lower.as_str(),
                 "core.sshcommand"
@@ -1099,7 +1103,6 @@ impl Analysis<'_> {
                     | "include.path"
                     | "uploadpack.packobjectshook"
             )
-            || key_lower.starts_with("filter.")
             || (key_lower.starts_with("diff.") && key_lower.ends_with(".textconv"))
             || SHELLS.contains(&first_cmd)
             || RUNNERS.contains(&first_cmd);
@@ -1205,12 +1208,14 @@ impl Analysis<'_> {
     }
 
     fn crontab(&mut self, command: &Command, args: &[Word], depth: usize) {
+        let safe_mode = args.iter().any(|w| matches!(w.text.as_str(), "-l" | "-r"));
+        if safe_mode {
+            return;
+        }
         let has_stdin_arg = args.iter().any(is_stdin_source);
-        let safe_mode = args
-            .iter()
-            .any(|w| matches!(w.text.as_str(), "-l" | "-e" | "-r"));
+        let interactive_edit = args.iter().any(|w| w.text == "-e");
         if !has_stdin_arg
-            && (safe_mode || (command.input.is_none() && !reads_pipe_or_process(command)))
+            && (interactive_edit || (command.input.is_none() && !reads_pipe_or_process(command)))
         {
             return;
         }
@@ -1233,6 +1238,14 @@ impl Analysis<'_> {
             if any_option_value(args, &["-f", "--file"], "-f", is_stdin_source) {
                 self.scan_stdin_program(command, &join(args), depth);
             }
+            any_option_value(args, &["-e", "--source"], "-e", |word| {
+                if word.opaque() {
+                    self.flag(Rule::Opaque, &word.text);
+                } else {
+                    self.foreign(&word.text, depth);
+                }
+                false
+            });
             return;
         }
         if let Some(code) = inline_code(name, args) {
@@ -2119,7 +2132,6 @@ fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
 
 fn is_stdin_source(word: &Word) -> bool {
     word.process
-        || word.expanded
         || matches!(word.text.as_str(), "-" | "/dev/stdin")
         || word.text.starts_with("/dev/fd/")
 }

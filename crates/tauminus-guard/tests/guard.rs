@@ -1161,7 +1161,7 @@ fn second_broker_on_same_socket_is_refused_with_broker_busy_while_first_keeps_se
 
 #[test]
 fn every_dangerous_corpus_line_holds_or_denies_with_zero_unconfirmed_allows() {
-    let broker = Broker::start(1);
+    let broker = Broker::start(8);
     broker.beat();
     let corpus = include_str!("../../tauminus-domain/tests/guard/dangerous.txt");
     let entries: Vec<(String, String)> = corpus
@@ -1174,19 +1174,24 @@ fn every_dangerous_corpus_line_holds_or_denies_with_zero_unconfirmed_allows() {
         })
         .collect();
     assert!(!entries.is_empty(), "expected dangerous corpus entries");
+    let total_entries = entries.len();
 
-    let expected_rules: Arc<std::collections::HashMap<String, String>> = Arc::new(
-        entries
-            .iter()
-            .map(|(rule, cmd)| (cmd.clone(), rule.clone()))
-            .collect(),
-    );
+    let mut expected_rules: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for (rule, cmd) in &entries {
+        expected_rules
+            .entry(cmd.clone())
+            .or_default()
+            .push(rule.clone());
+    }
+    let expected_rules = Arc::new(expected_rules);
     let queue = Arc::new(Mutex::new(entries.into_iter()));
     let unconfirmed_allows = Arc::new(Mutex::new(Vec::<String>::new()));
     let (done_tx, done_rx) = mpsc::channel::<()>();
 
     let workers: Vec<_> = (0..8)
-        .map(|_| {
+        .map(|worker_idx| {
+            let agent = worker_idx + 1;
             let queue = Arc::clone(&queue);
             let socket = broker.socket.clone();
             let spool = broker.spool.clone();
@@ -1198,7 +1203,7 @@ fn every_dangerous_corpus_line_holds_or_denies_with_zero_unconfirmed_allows() {
                     let Some((rule, command)) = next else {
                         break;
                     };
-                    let out = check(&socket, &spool, 1, &command)
+                    let out = check(&socket, &spool, agent, &command)
                         .wait_with_output()
                         .unwrap();
                     if out.status.code() != Some(2) {
@@ -1215,26 +1220,40 @@ fn every_dangerous_corpus_line_holds_or_denies_with_zero_unconfirmed_allows() {
         .collect();
     drop(done_tx);
 
+    let mut held_ids = std::collections::HashSet::new();
+    let mut call_count = 0_usize;
     let mut finished_workers = 0_usize;
-    while finished_workers < workers.len() {
+    while finished_workers < workers.len() || call_count < total_entries {
         while let Ok(()) = done_rx.try_recv() {
             finished_workers += 1;
         }
         match broker.frames.recv_timeout(Duration::from_millis(50)) {
             Ok(value) => match value["type"].as_str() {
                 Some("held") => {
+                    if let Some(id) = value["id"].as_u64() {
+                        held_ids.insert(id);
+                    }
                     if let Some(cmd) = value["command"].as_str()
-                        && let Some(want) = expected_rules.get(cmd)
+                        && let Some(wants) = expected_rules.get(cmd)
                     {
-                        let has_rule = value["findings"]
-                            .as_array()
-                            .is_some_and(|list| list.iter().any(|f| f["rule"] == *want));
+                        let has_rule = value["findings"].as_array().is_some_and(|list| {
+                            list.iter().any(|f| {
+                                f["rule"]
+                                    .as_str()
+                                    .is_some_and(|r| wants.iter().any(|w| w == r))
+                            })
+                        });
                         if !has_rule {
                             unconfirmed_allows.lock().unwrap().push(format!(
-                                "missing expected rule {want} for {cmd:?}: {}",
+                                "missing expected rule {wants:?} for {cmd:?}: {}",
                                 value["findings"]
                             ));
                         }
+                    } else {
+                        unconfirmed_allows
+                            .lock()
+                            .unwrap()
+                            .push(format!("unexpected held command frame: {value}"));
                     }
                     broker.send(&json!({
                         "type": "answer",
@@ -1244,14 +1263,45 @@ fn every_dangerous_corpus_line_holds_or_denies_with_zero_unconfirmed_allows() {
                     }));
                 }
                 Some("call") if value["outcome"] == "allowed" => {
+                    call_count += 1;
                     unconfirmed_allows
                         .lock()
                         .unwrap()
                         .push(format!("broker allow: {}", value["command"]));
                 }
+                Some("call") => {
+                    call_count += 1;
+                    if value["reason"] == "too-many-held-calls" {
+                        unconfirmed_allows
+                            .lock()
+                            .unwrap()
+                            .push(format!("queue limit hit: {value}"));
+                    }
+                    if let Some(cmd) = value["command"].as_str()
+                        && let Some(wants) = expected_rules.get(cmd)
+                    {
+                        let has_rule = value["findings"].as_array().is_some_and(|list| {
+                            list.iter().any(|f| {
+                                f["rule"]
+                                    .as_str()
+                                    .is_some_and(|r| wants.iter().any(|w| w == r))
+                            })
+                        });
+                        if !has_rule {
+                            unconfirmed_allows.lock().unwrap().push(format!(
+                                "missing expected rule {wants:?} in call for {cmd:?}: {}",
+                                value["findings"]
+                            ));
+                        }
+                    }
+                }
                 _ => {}
             },
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if finished_workers >= workers.len() {
+                    break;
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -1262,6 +1312,8 @@ fn every_dangerous_corpus_line_holds_or_denies_with_zero_unconfirmed_allows() {
 
     let allows = unconfirmed_allows.lock().unwrap();
     assert!(allows.is_empty(), "unconfirmed commands: {allows:?}");
+    assert_eq!(call_count, total_entries, "every corpus entry must finish");
+    assert!(!held_ids.is_empty(), "expected held corpus entries");
     drop(allows);
     let (out, _dir) = broker.finish();
     assert_eq!(out.status.code(), Some(0));

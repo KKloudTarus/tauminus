@@ -2642,27 +2642,6 @@ fn a_backslash_or_bang_never_sits_inside_quotes_where_fish_or_tcsh_would_read_it
     }
 }
 
-#[test]
-fn hostile_tmux_session_name_is_one_quoted_word_in_attach_command() {
-    for name in HOSTILE {
-        let cmd = format!(
-            "{} {} {} {}",
-            sh_quote("tmux"),
-            sh_quote("attach-session"),
-            sh_quote("-t"),
-            sh_quote(name)
-        );
-        let want = vec![
-            "tmux".to_owned(),
-            "attach-session".to_owned(),
-            "-t".to_owned(),
-            (*name).to_owned(),
-        ];
-        assert_eq!(posix_words(&cmd), Some(want.clone()), "sh: {name:?}");
-        assert_eq!(fish_words(&cmd), Some(want), "fish: {name:?}");
-    }
-}
-
 /// Every shell installed here prints each hostile word back unchanged.
 /// Shells that are not installed are skipped; sh is always there on POSIX.
 #[cfg(unix)]

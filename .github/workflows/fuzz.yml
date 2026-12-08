@@ -6,7 +6,7 @@ name: Fuzz
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 3 * * 0"
+    - cron: "17 3 * * 0,3"
   pull_request:
     paths:
       - .github/workflows/fuzz.yml
