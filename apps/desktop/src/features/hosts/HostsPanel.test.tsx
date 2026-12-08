@@ -344,7 +344,12 @@ describe("HostsPanel", () => {
     links.emit(linkStatus({ kind: "disabled" }));
     await expect.element(card.getByText("Disabled", { exact: true })).toBeVisible();
     links.emit(
-      linkStatus({ kind: "unreachable", sinceMs: null, reason: "Test link down", class: "networkOrDns" }),
+      linkStatus({
+        kind: "unreachable",
+        sinceMs: null,
+        reason: "Test link down",
+        class: "networkOrDns",
+      }),
     );
     await card.getByRole("button", { name: /Reconnect web/ }).click();
     expect(links.reconnected).toEqual([web.id]);
@@ -728,7 +733,7 @@ describe("HostsPanel", () => {
     await show(app);
 
     const before = projects.commandsRun();
-    await page.getByRole("button", { name: `More actions for ${api.name}` }).click();
+    await page.getByRole("button", { name: "More actions for api" }).click();
     await page.getByRole("menuitem", { name: "Remove from workspace…" }).click();
     const dialog = page.getByRole("dialog", { name: "Remove api from the workspace?" });
     await expect.element(dialog).toHaveAccessibleDescription("/srv/api on web is not deleted.");
@@ -754,7 +759,7 @@ describe("HostsPanel", () => {
       .toBe("loaded");
     expect(row.element().querySelector("img")?.getAttribute("src")).toBe(PNG);
     expect(projects.avatarRequests()).toEqual(["octo"]);
-    await page.getByRole("button", { name: `More actions for ${api.name}` }).click();
+    await page.getByRole("button", { name: "More actions for api" }).click();
     await expect
       .element(page.getByRole("menuitem", { name: "Remove from workspace…" }))
       .toBeVisible();
@@ -785,7 +790,7 @@ describe("HostsPanel", () => {
     const before = app.workspace.getSnapshot().tabs;
     await show(app);
 
-    await page.getByRole("button", { name: `More actions for ${api.name}` }).click();
+    await page.getByRole("button", { name: "More actions for api" }).click();
     await page.getByRole("menuitem", { name: "Remove from workspace…" }).click();
     const dialog = page.getByRole("dialog", { name: "Remove api from the workspace?" });
     await dialog.getByRole("button", { name: "Remove project" }).click();

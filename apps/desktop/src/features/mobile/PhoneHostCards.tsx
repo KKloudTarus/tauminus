@@ -42,6 +42,7 @@ interface Actions {
   onAttention: (host: HostView, status: HostStatusView) => void;
   openProjectScreen: (project: ProjectView, screen: ProjectScreen) => void;
   inspectorAvailable: boolean;
+  reorderAvailable: boolean;
   projectsReady: boolean;
   onDone: () => void;
 }
@@ -148,9 +149,11 @@ function PhoneHostCard({
   };
   const move = (label: string, allowed: boolean, delta: -1 | 1): MenuEntry => ({
     label,
-    ...(allowed
-      ? { run: () => step(delta) }
-      : { reason: delta === -1 ? "Already first" : "Already last" }),
+    ...(!actions.reorderAvailable
+      ? { reason: "Clear the search to reorder hosts" }
+      : allowed
+        ? { run: () => step(delta) }
+        : { reason: delta === -1 ? "Already first" : "Already last" }),
   });
   const currentProject =
     typeof menu === "object" && projects.find((project) => project.id === menu.id);

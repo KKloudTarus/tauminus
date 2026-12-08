@@ -165,3 +165,18 @@
   min-height: 0;
   padding: 0;
 }
+
+.tm-phone-host-search {
+  margin: 10px 16px 0;
+  padding: 0 12px;
+  border: 1px solid var(--tm-line);
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tm-phone-host-search input {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+}

@@ -218,7 +218,7 @@ export function HostsPanel({
     projects.status === "failed" ? "Projects are unavailable" : "The projects are loading";
   const deferred = useDeferredValue(query);
   // Clearing the search shows every host at once, so a reveal finds its row.
-  const deferredQuery = phone ? "" : query.trim() ? deferred : "";
+  const deferredQuery = query.trim() ? deferred : "";
   const { hosts: saved, order: hostOrder } = state.view;
   const canReorder = query.trim() === "";
 
@@ -435,8 +435,12 @@ export function HostsPanel({
     const reason = sessionAttachReason(session);
     return [
       reason === undefined
-        ? { label: "Attachâ€¦", icon: <TerminalMark />, run: () => attachSession(session, project) }
-        : { label: "Attachâ€¦", icon: <TerminalMark />, reason },
+        ? {
+            label: "AttachÃ¢â‚¬Â¦",
+            icon: <TerminalMark />,
+            run: () => attachSession(session, project),
+          }
+        : { label: "AttachÃ¢â‚¬Â¦", icon: <TerminalMark />, reason },
       // Which name the host has is not known here: both are offered.
       ...HERDR_CLIENTS.map((client): MenuEntry => ({
         label: `Copy ${client} attach command`,
@@ -520,7 +524,7 @@ export function HostsPanel({
     };
     const entries: MenuEntry[] = [
       {
-        label: "Add projectâ€¦",
+        label: "Add projectÃ¢â‚¬Â¦",
         icon: <FolderPlus />,
         ...(projectsReady
           ? { run: () => setProjectDialog({ kind: "add", host: host.id }) }
@@ -544,7 +548,7 @@ export function HostsPanel({
     entries.push(
       { label: "Reconnect", icon: <RemoteMark />, reason: NEEDS_HOST_LINK },
       {
-        label: "Connection detailsâ€¦",
+        label: "Connection detailsÃ¢â‚¬Â¦",
         ...(link?.kind === "status"
           ? { run: () => setFixing({ host: view, status: link }) }
           : { reason: "The connection status is not known yet" }),
@@ -580,7 +584,7 @@ export function HostsPanel({
           : { reason: "Available for saved SSH hosts" }),
       },
       {
-        label: "Delete hostâ€¦",
+        label: "Delete hostÃ¢â‚¬Â¦",
         icon: <Trash />,
         danger: true,
         ...(state.pendingDeletes.has(view.id)
@@ -600,7 +604,7 @@ export function HostsPanel({
     }
     if (view.protocol !== "telnet") {
       entries.push({
-        label: "Check environmentâ€¦",
+        label: "Check environmentÃ¢â‚¬Â¦",
         ...(disabled ? { reason: "This host is disabled" } : { run: () => setChecking(view) }),
       });
     }
@@ -725,7 +729,7 @@ export function HostsPanel({
               />
             </output>
           )}
-          {state.status === "loading" && <p className="px-4 text-faint">Loadingâ€¦</p>}
+          {state.status === "loading" && <p className="px-4 text-faint">LoadingÃ¢â‚¬Â¦</p>}
           {state.status === "failed" && (
             <p role="alert" className="px-4 text-error">
               Saved hosts are unavailable: {state.error}. The file is left as it is.
@@ -929,6 +933,18 @@ export function HostsPanel({
     >
       {phone ? (
         <>
+          <label className="tm-phone-host-search">
+            <Search />
+            <input
+              ref={search}
+              type="search"
+              aria-label="Search hosts"
+              placeholder="Search name, address, tag"
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+            />
+          </label>
+          {query.trim() && matches.length === 0 && <p>No host matches.</p>}
           {state.status === "failed" && (
             <p role="alert">Saved hosts are unavailable: {state.error}</p>
           )}
@@ -948,6 +964,7 @@ export function HostsPanel({
             sessionTabs={sessionTabs}
             projectsReady={projectsReady}
             inspectorAvailable={inspector !== undefined}
+            reorderAvailable={canReorder}
             onDone={onDone}
             onHostMenu={hostMenuEntries}
             onAddProject={(host) => setProjectDialog({ kind: "add", host: host.id })}
