@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { AnnotationMode, getDocument, PDFWorker } from "pdfjs-dist";
-// Vite imports the packaged worker URL without executing it in the workbench.
+// Bundle the patched PDF.js worker separately from the workbench.
 // oxlint-disable-next-line import/default
-import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import workerUrl from "pdfjs-dist/build/pdf.worker.mjs?worker&url";
 import type { PDFPageProxy } from "pdfjs-dist/types/src/display/api";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
