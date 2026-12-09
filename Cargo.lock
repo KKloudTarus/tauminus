@@ -5639,6 +5639,8 @@ dependencies = [
 name = "tauminus-cloud"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
+ "serde",
  "serde_json",
  "tauminus-app",
  "tauminus-cli",
@@ -5657,6 +5659,7 @@ dependencies = [
  "flate2",
  "glob",
  "h2",
+ "hmac",
  "minisign-verify",
  "nix 0.28.0",
  "open",
@@ -5694,6 +5697,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-updater",
  "tauri-specta",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",

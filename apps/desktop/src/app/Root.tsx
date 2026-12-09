@@ -33,6 +33,7 @@ import { DeleteHostQuestion } from "@/features/hosts/DeleteHostDialog.tsx";
 import { HostGuardHelperDialog, loginWatch } from "@/features/hosts/GuardHelper.tsx";
 import { WorkStatus } from "@/features/files/WorkStatus.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
+import { TaskWorktreesDialog } from "@/features/hosts/TaskWorktreesDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import {
   AGENTS_DEFAULT,
@@ -130,6 +131,7 @@ export function Root({
   const {
     sidebar,
     restorePath,
+    launcherWorktree,
     inspectorWidth,
     capturesOpen,
     addingHost,
@@ -735,6 +737,14 @@ export function Root({
             onPathConfirmed: () => shell.savedWorkspaces.finishRestorePath(true),
           }}
           onClose={() => shell.savedWorkspaces.finishRestorePath()}
+        />
+      )}
+      {launcherWorktree && (
+        <TaskWorktreesDialog
+          shell={shell}
+          project={launcherWorktree}
+          onClose={() => shell.tabs.closeLauncherWorktree()}
+          revealInTree
         />
       )}
       <Palette shell={shell} />

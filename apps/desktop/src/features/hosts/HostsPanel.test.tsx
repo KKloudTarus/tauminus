@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { Palette } from "@/app/Palette.tsx";
 import "@/app/styles.css";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,7 @@ import { EditorStore } from "@/features/editor/editor-store.ts";
 import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { InspectorClient } from "@/ipc/inspector.ts";
+import type { CloudMachinesClient } from "@/ipc/cloud-machines.ts";
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
@@ -69,6 +71,7 @@ interface Setup {
 }
 
 interface Options {
+  cloudMachines?: CloudMachinesClient;
   layout?: FakeLayout;
   tabs?: boolean;
   /** Tags `prod` on web, which turns its guard on. */
@@ -76,6 +79,7 @@ interface Options {
   /** Replaces the projects list, such as with one that fails. */
   list?: ProjectsClient["list"];
   createWorktree?: ProjectsClient["createWorktree"];
+  removeWorktree?: ProjectsClient["removeWorktree"];
   taskWorktrees?: ProjectsClient["taskWorktrees"];
   remove?: ProjectsClient["remove"];
   /** Wraps the sessions, such as to count the closes. */
@@ -133,10 +137,12 @@ async function setup(options: Options = {}): Promise<Setup> {
       ...projects,
       ...(options.list && { list: options.list }),
       ...(options.createWorktree && { createWorktree: options.createWorktree }),
+      ...(options.removeWorktree && { removeWorktree: options.removeWorktree }),
       ...(options.taskWorktrees && { taskWorktrees: options.taskWorktrees }),
       ...(options.remove && { remove: options.remove }),
     },
     hosts: options.hostsClient ? options.hostsClient(hosts) : hosts,
+    cloudMachines: options.cloudMachines,
     layout,
     vault: fakeVault(),
     ...(options.inventory && { inventory: options.inventory }),
@@ -860,6 +866,33 @@ describe("HostsPanel", () => {
     expect(app.workspace.activeTab?.id).toBe(before[0]);
   });
 
+  it("opens the EC2 worktree machine inventory from the Hosts menu", async () => {
+    const client = {
+      scopes: vi.fn<CloudMachinesClient["scopes"]>(async () => []),
+      forget: vi.fn<CloudMachinesClient["forget"]>(),
+      list: vi.fn<CloudMachinesClient["list"]>(async () => ({ machines: [], incomplete: false })),
+      create: vi.fn<CloudMachinesClient["create"]>(),
+      terminate: vi.fn<CloudMachinesClient["terminate"]>(),
+      ssh: vi.fn<CloudMachinesClient["ssh"]>(),
+    } satisfies CloudMachinesClient;
+    const { app, projects } = await setup({ cloudMachines: client });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await projects.createWorktree(added.id, added.path, "alpha");
+    await projects.createWorktree(added.id, added.path, "beta");
+    await show(app);
+    await page.getByRole("button", { name: "More host actions" }).click();
+    await page.getByRole("menuitem", { name: "Worktree machines" }).click();
+    await expect.element(page.getByRole("dialog", { name: "Worktree machines" })).toBeVisible();
+    await page.getByRole("button", { name: "New EC2 machine" }).click();
+    await page.getByRole("button", { name: "Local project", exact: true }).click();
+    await page.getByRole("option", { name: /Notes/u }).click();
+    await page.getByRole("button", { name: "Checkout", exact: true }).click();
+    await expect.element(page.getByRole("option", { name: /task\/alpha/u })).toBeVisible();
+    await expect.element(page.getByRole("option", { name: /task\/beta/u })).toBeVisible();
+    expect(client.create).not.toHaveBeenCalled();
+    expect(client.terminate).not.toHaveBeenCalled();
+  });
+
   it("expands everything from the header menu", async () => {
     const { app } = await setup();
     await show(app);
@@ -1116,6 +1149,130 @@ describe("HostsPanel", () => {
     await expect.element(dialog).not.toBeInTheDocument();
   });
 
+  it("creates a worktree from the command palette in the selected local project", async () => {
+    const { app, projects } = await setup();
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const { added: other } = await app.projects.add({ path: "/home/me/archive", name: "Archive" });
+    await projects.createWorktree(added.id, added.path, "existing");
+    await render(
+      <>
+        <HostsPanel shell={app} onConnect={() => {}} />
+        <Palette shell={app} />
+      </>,
+    );
+    await page.getByRole("button", { name: "Show tabs in Notes" }).click();
+    await expect.element(item("task/existing")).toBeVisible();
+    await item("Notes").click();
+    app.setPaletteOpen(true);
+    await page.getByRole("combobox", { name: "Search commands" }).fill("create task worktree");
+    await expect.element(page.getByRole("option", { name: /Create task worktree/ })).toBeVisible();
+    await userEvent.keyboard("{Enter}");
+    const dialog = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    await dialog.getByRole("textbox", { name: "Task name" }).fill("from-palette");
+    await dialog.getByRole("button", { name: "Create worktree" }).click();
+    await expect.element(item("task/from-palette")).toBeVisible();
+    await expect.element(item("task/existing")).toBeVisible();
+    expect(await projects.taskWorktrees(added.id)).toContainEqual({
+      branch: "task/from-palette",
+      path: "/home/me/notes-task-from-palette",
+    });
+    expect(await projects.taskWorktrees(other.id)).toEqual([]);
+  });
+
+  it("updates the worktree command when the picked project changes while searching", async () => {
+    const { app, api, projects } = await setup();
+    const { added: notes } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const { added: archive } = await app.projects.add({
+      path: "/home/me/archive",
+      name: "Archive",
+    });
+    app.tabs.selectProject(notes);
+    app.setPaletteOpen(true);
+    await render(<Palette shell={app} />);
+    await page.getByRole("combobox", { name: "Search commands" }).fill("create task worktree");
+    await expect
+      .element(page.getByRole("option", { name: /Create task worktree.*Notes/ }))
+      .toBeVisible();
+    // The selection changes before the palette handles the same Enter event.
+    page
+      .getByRole("combobox", { name: "Search commands" })
+      .element()
+      .addEventListener("keydown", () => app.tabs.selectProject(api), {
+        capture: true,
+        once: true,
+      });
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+    await expect
+      .element(page.getByRole("status"))
+      .toHaveTextContent("Select a local project to create a task worktree.");
+    const home = app.projects.getSnapshot().projects.find((project) => project.home);
+    if (!home) throw new Error("Home project missing");
+    app.tabs.selectProject(home);
+    await expect
+      .element(page.getByRole("option", { name: /Create task worktree.*Home/ }))
+      .toBeVisible();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+    app.tabs.selectProject(archive);
+    await expect
+      .element(page.getByRole("option", { name: /Create task worktree.*Archive/ }))
+      .toBeVisible();
+    expect(page.getByRole("status").element().textContent).toBe("");
+    await userEvent.keyboard("{Enter}");
+    const dialog = page.getByRole("dialog", { name: "Task worktrees for Archive" });
+    await dialog.getByRole("textbox", { name: "Task name" }).fill("current");
+    await dialog.getByRole("button", { name: "Create worktree" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(await projects.taskWorktrees(notes.id)).toEqual([]);
+    expect(await projects.taskWorktrees(archive.id)).toEqual([
+      { branch: "task/current", path: "/home/me/archive-task-current" },
+    ]);
+  });
+
+  it("uses the active tab's project when opening its worktree dialog from the palette", async () => {
+    const { app } = await setup();
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const { added: archive } = await app.projects.add({
+      path: "/home/me/archive",
+      name: "Archive",
+    });
+    expect(app.tabs.newTerminalIn(archive).ok).toBe(true);
+    const archiveTab = app.workspace.activeTab!.id;
+    expect(app.tabs.newTerminalIn(added).ok).toBe(true);
+    expect(app.getState().pickedProject).toBeUndefined();
+    app.setPaletteOpen(true);
+    await render(<Palette shell={app} />);
+    await page.getByRole("combobox", { name: "Search commands" }).fill("create task worktree");
+    await expect
+      .element(page.getByRole("option", { name: /Create task worktree.*Notes/ }))
+      .toBeVisible();
+    app.tabs.showTab(archiveTab);
+    await expect
+      .element(page.getByRole("option", { name: /Create task worktree.*Archive/ }))
+      .toBeVisible();
+    await userEvent.keyboard("{Enter}");
+    await expect
+      .element(page.getByRole("dialog", { name: "Task worktrees for Archive" }))
+      .toBeVisible();
+  });
+
+  it.each(["remote", "home"] as const)(
+    "keeps the worktree palette command unavailable for %s",
+    async (target) => {
+      const { app, api } = await setup();
+      if (target === "remote") app.tabs.selectProject(api);
+      app.setPaletteOpen(true);
+      await render(<Palette shell={app} />);
+      await page.getByRole("combobox", { name: "Search commands" }).fill("create task worktree");
+      await userEvent.keyboard("{Enter}");
+      await expect
+        .element(page.getByRole("status"))
+        .toHaveTextContent("Select a local project to create a task worktree.");
+      await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+    },
+  );
+
   it("shows the requested task branch and checkout under its local project", async () => {
     const { app } = await setup();
     await app.projects.add({ path: "/home/me/notes", name: "Notes" });
@@ -1135,6 +1292,111 @@ describe("HostsPanel", () => {
           .getByText("/home/me/notes-task-release-notes", { exact: true }),
       )
       .toBeVisible();
+  });
+
+  it("cancels worktree removal without changing the checkout list", async () => {
+    const { app, projects } = await setup();
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const task = await projects.createWorktree(added.id, added.path, "review");
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const list = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    await list.getByRole("button", { name: "Remove task/review" }).click();
+    const confirm = page.getByRole("dialog", { name: "Remove task worktree?" });
+    await expect.element(confirm.getByText(task.path, { exact: true })).toBeVisible();
+    await expect.element(confirm.getByText(task.branch, { exact: true })).toBeVisible();
+    await expect.element(confirm.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(list.getByText(task.branch)).toBeVisible();
+    expect(await projects.taskWorktrees(added.id)).toEqual([task]);
+  });
+
+  it("refreshes the dialog and expanded project after confirmed removal from the palette", async () => {
+    const { app, projects } = await setup();
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await projects.createWorktree(added.id, added.path, "review");
+    const remaining = await projects.createWorktree(added.id, added.path, "keep");
+    await render(
+      <>
+        <HostsPanel shell={app} onConnect={() => {}} />
+        <Palette shell={app} />
+      </>,
+    );
+    await page.getByRole("button", { name: "Show tabs in Notes" }).click();
+    await expect.element(item("task/review")).toBeVisible();
+    await item("Notes").click();
+    app.setPaletteOpen(true);
+    await page.getByRole("combobox", { name: "Search commands" }).fill("create task worktree");
+    await userEvent.keyboard("{Enter}");
+    const list = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    await list.getByRole("button", { name: "Remove task/review" }).click();
+    const confirm = page.getByRole("dialog", { name: "Remove task worktree?" });
+    await confirm.getByRole("button", { name: "Remove worktree", exact: true }).click();
+    await expect.element(list.getByText("task/keep")).toBeVisible();
+    await expect.element(list.getByText("task/review")).not.toBeInTheDocument();
+    await expect
+      .element(list.getByText("/home/me/notes-task-review-recovery", { exact: true }))
+      .toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(item("task/review")).not.toBeInTheDocument();
+    await expect.element(item("task/keep")).toBeVisible();
+    expect(await projects.taskWorktrees(added.id)).toEqual([remaining]);
+  });
+
+  it("shows an actionable refusal and preserves the worktree when removal fails", async () => {
+    const refusal = "Move or commit the worktree changes before removing it.";
+    const { app, projects } = await setup({
+      removeWorktree: async () => {
+        throw new Error(refusal);
+      },
+    });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const task = await projects.createWorktree(added.id, added.path, "review");
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const list = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    await list.getByRole("button", { name: "Remove task/review" }).click();
+    const confirm = page.getByRole("dialog", { name: "Remove task worktree?" });
+    await confirm.getByRole("button", { name: "Remove worktree", exact: true }).click();
+    await expect
+      .element(confirm.getByRole("alert").getByText(refusal, { exact: true }))
+      .toBeVisible();
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(list.getByText(task.branch)).toBeVisible();
+    expect(await projects.taskWorktrees(added.id)).toEqual([task]);
+  });
+
+  it("refreshes both lists when Git reports a removal error after relocating the checkout", async () => {
+    const refusal = "Git could not finish removing the worktree.";
+    let relocate!: ProjectsClient["removeWorktree"];
+    const { app, projects } = await setup({
+      removeWorktree: async (...selection) => {
+        await relocate(...selection);
+        throw new Error(refusal);
+      },
+    });
+    relocate = (...selection) => projects.removeWorktree(...selection);
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const task = await projects.createWorktree(added.id, added.path, "review");
+    await show(app);
+    await page.getByRole("button", { name: "Show tabs in Notes" }).click();
+    await expect.element(item(task.branch)).toBeVisible();
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const list = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    await list.getByRole("button", { name: "Remove task/review" }).click();
+    const confirm = page.getByRole("dialog", { name: "Remove task worktree?" });
+    await confirm.getByRole("button", { name: "Remove worktree", exact: true }).click();
+    const error = list.getByRole("alert");
+    await expect.element(error.getByText(refusal, { exact: true })).toBeVisible();
+    await expect.element(error.getByText(task.path, { exact: true })).toBeVisible();
+    await expect
+      .element(list.getByRole("button", { name: "Remove task/review" }))
+      .not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(item(task.branch)).not.toBeInTheDocument();
   });
 
   it("discovers existing worktrees when the project expands after reopening the panel", async () => {

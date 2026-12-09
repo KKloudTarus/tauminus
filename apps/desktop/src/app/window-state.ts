@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { PathSource } from "@/features/complete/path-suggestions.ts";
+import type { CloudMachinesClient } from "@/ipc/cloud-machines.ts";
 import type {
   AgentKeyView,
   AgentsClient,
@@ -112,6 +113,7 @@ export interface WindowState {
   paletteOpen: boolean;
   paletteScope: PaletteScope;
   tabLauncher: TabLauncher | undefined;
+  launcherWorktree?: ProjectView | undefined;
   /** The sidebar's form and the tree's width, saved per device in `state.db`. */
   sidebar: SidebarLayout;
   /** The Inspector's width, saved per device in `state.db`. */
@@ -216,6 +218,7 @@ export interface LaunchPlace {
 }
 
 export interface TabLauncher {
+  readonly worktreeUnavailable?: string;
   readonly at: MenuAnchor;
   readonly target: NewTabTarget;
   readonly menuId: string | undefined;
@@ -233,6 +236,7 @@ export type NewTabTarget =
 
 export interface WorkbenchOptions {
   listCompletionDirectory?: PathSource["list"];
+  cloudMachines?: CloudMachinesClient | undefined;
   diffNotes?: DiffNotesClient | undefined;
   gateUserSend?: AgentsClient["gateUserSend"];
   gateInput?: AgentsClient["gateInput"];
