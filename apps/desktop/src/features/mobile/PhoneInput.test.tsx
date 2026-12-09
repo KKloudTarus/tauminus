@@ -208,6 +208,61 @@ it("submits the composer as a paste to the named pane after confirmation", async
   await expect.poll(() => received.join("")).toBe("\u001b[200~echo first\recho second\u001b[201~");
 });
 
+it("dictates only on device into the draft and discards results after closing", async () => {
+  const start = vi.fn<() => void>();
+  const abort = vi.fn<() => void>();
+  const available = vi
+    .fn<(options: { langs: string[]; processLocally: boolean }) => Promise<string>>()
+    .mockResolvedValue("available");
+  const engines: Speech[] = [];
+  class Speech extends EventTarget {
+    static available = available;
+    processLocally = false;
+    lang = "";
+    start = start;
+    abort = abort;
+    constructor() {
+      super();
+      engines.push(this);
+    }
+  }
+  vi.stubGlobal("SpeechRecognition", Speech);
+  try {
+    const { view, received } = await phone();
+    await view.getByRole("button", { name: "Expand input" }).click();
+    const dictate = view.getByRole("button", { name: "Dictate on device" });
+    await expect.element(dictate).toBeVisible();
+    expect(available).toHaveBeenCalledWith({ langs: [navigator.language], processLocally: true });
+    expect(engines).toHaveLength(0);
+    const draft = view.getByPlaceholder("Type a command");
+    await draft.fill("first");
+    await dictate.click();
+    const engine = engines[0]!;
+    expect(engine.processLocally).toBe(true);
+    expect(engine.lang).toBe(navigator.language);
+    expect(start).toHaveBeenCalledOnce();
+    const result = (transcript: string, isFinal: boolean) =>
+      engine.dispatchEvent(
+        Object.assign(new Event("result"), {
+          resultIndex: 0,
+          results: [{ isFinal, 0: { transcript } }],
+        }),
+      );
+    result("partial", false);
+    result("second", true);
+    await expect.element(draft).toHaveValue("first second");
+    expect(received).toEqual([]);
+    await view.getByRole("button", { name: "Back to Terminal" }).click();
+    expect(abort).toHaveBeenCalledOnce();
+    result("late", true);
+    await view.getByRole("button", { name: "Expand input" }).click();
+    await expect.element(draft).toHaveValue("first second");
+    expect(received).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("takes smart keys only from the live pane's current reported question", async () => {
   const { view, agents, command, received, terminal } = await phone();
   const key = { hostId: null, instance: "plain:1", runtimeId: "pty" };

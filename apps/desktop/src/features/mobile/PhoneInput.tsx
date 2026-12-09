@@ -7,6 +7,7 @@ import { ArrowUp, Maximize } from "@/design/icons.tsx";
 import type { ListedAgent } from "@/features/agents/agents-list.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
+import { PhoneDictation } from "./PhoneDictation.tsx";
 
 const noSubscribe = () => () => {};
 
@@ -160,6 +161,14 @@ export function PhoneInput({
           value={text}
           onChange={(e) => setText(e.target.value)}
         />
+        {!disabled && !secret && (
+          <PhoneDictation
+            append={(words) => {
+              if (live() && !terminal.atSecretPrompt)
+                setText((draft) => draft + (draft && !/\s$/u.test(draft) ? " " : "") + words);
+            }}
+          />
+        )}
         <button type="submit" className="tm-btn tm-btn-primary" disabled={disabled || !text.trim()}>
           Send to terminal <ArrowUp size={18} />
         </button>
