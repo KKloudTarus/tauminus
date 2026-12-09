@@ -9,12 +9,15 @@
   });
   const idle = channel(() => {});
   const size = { cols: 80, rows: 24 };
+  const step = (name) => { window.__admissionStep = name; };
+  step("opening the local terminal");
   const terminal = await invoke("session_open", {
-    project: "admission", folder: window.__admissionFolder, shell: "/bin/sh", size,
+    project: "admission", folder: window.__admissionFolder, shell: null, size,
     onOutput: idle, onExit: idle,
   });
   const hosts = [];
   for (let index = 0; index < 32; index++) {
+    step("saving host " + index);
     const label = "Admission fixture " + index;
     const response = await invoke("host_save", {
       host: { label, address: "fixture-" + index + ".invalid", settings: { user: "fixture" } },
@@ -23,6 +26,7 @@
   }
   const checked = [];
   for (const mode of ["direct", "fallback"]) {
+    step("selecting " + mode);
     if (mode === "fallback") {
       const fetch = window.fetch.bind(window);
       window.fetch = (input, options) => String(input).endsWith("/local_home") && options?.method === "POST"
@@ -34,6 +38,7 @@
     }
     const pending = [];
     for (const id of hosts) {
+      step(mode + " waiting for prompt " + pending.length);
       const attempt = await invoke("host_open_begin", { hostId: id, kind: "shell" });
       let received;
       const prompt = new Promise((resolve) => { received = resolve; });
@@ -47,9 +52,12 @@
       if (request.prompt.kind !== "unknownHostKey") throw new Error("Unexpected prompt");
       pending.push({ id: request.id, opened });
     }
+    step(mode + " reading home with all prompts open");
     if (typeof (await invoke("local_home")) !== "string") throw new Error("Missing home");
+    step(mode + " writing to the open terminal");
     await invoke("session_write", { id: terminal, data: "x" });
     for (const { id, opened } of pending) {
+      step(mode + " answering prompt " + id);
       if (!(await invoke("ssh_prompt_reply", { id, answer: { kind: "cancel" } })))
         throw new Error("Prompt reply did not reach the waiting connect");
       const result = await opened;
@@ -57,6 +65,7 @@
     }
     checked.push(mode);
   }
+  step("closing the local terminal");
   await invoke("session_close", { id: terminal });
   return checked;
 })().then((result) => { window.__admissionResult = result; },
