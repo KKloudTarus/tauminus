@@ -59,7 +59,11 @@ fn slot() -> Result<tokio::sync::SemaphorePermit<'static>, CommandError> {
 
 async fn tool(platform: LocalDeviceViewPlatform) -> Option<PathBuf> {
     if platform == LocalDeviceViewPlatform::Ios {
-        return cfg!(target_os = "macos").then(|| PathBuf::from("/usr/bin/xcrun"));
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let path = PathBuf::from("/usr/bin/xcrun");
+        return simctl_installed(&path).await.then_some(path);
     }
     let name = if cfg!(windows) { "adb.exe" } else { "adb" };
     let mut dirs = Vec::new();
@@ -105,8 +109,16 @@ async fn tool(platform: LocalDeviceViewPlatform) -> Option<PathBuf> {
     None
 }
 
+async fn simctl_installed(path: &Path) -> bool {
+    let mut cmd = tool_command(path);
+    cmd.args(["--find", "simctl"]);
+    output(cmd, 4096, TOOL_TIMEOUT)
+        .await
+        .is_ok_and(|bytes| !bytes.is_empty())
+}
+
 fn command(platform: LocalDeviceViewPlatform, executable: &Path) -> Command {
-    let mut cmd = Command::new(executable);
+    let mut cmd = tool_command(executable);
     if platform == LocalDeviceViewPlatform::Android {
         // Pin both ends of discovery/capture to the default local server, including when
         // Tauminus inherits environment variables for a remote Android lab.
@@ -118,6 +130,11 @@ fn command(platform: LocalDeviceViewPlatform, executable: &Path) -> Command {
     } else {
         cmd.arg("simctl");
     }
+    cmd
+}
+
+fn tool_command(executable: &Path) -> Command {
+    let mut cmd = Command::new(executable);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.stdin(Stdio::null())
@@ -294,7 +311,30 @@ fn png(bytes: &[u8]) -> bool {
     }
     let width = u32::from_be_bytes(bytes[16..20].try_into().expect("IHDR width"));
     let height = u32::from_be_bytes(bytes[20..24].try_into().expect("IHDR height"));
-    width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 32 * 1024 * 1024
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 32 * 1024 * 1024 {
+        return false;
+    }
+    // PNG chunk lengths and CRCs cover the tag and data. An IEND-shaped
+    // suffix inside truncated or misaligned data is not the end of an image.
+    let mut chunks = &bytes[8..];
+    let mut has_pixels = false;
+    while chunks.len() >= 12 {
+        let size = u32::from_be_bytes(chunks[..4].try_into().expect("chunk length")) as usize;
+        if size > chunks.len() - 12 {
+            return false;
+        }
+        let (chunk, rest) = chunks.split_at(size + 12);
+        let checksum = u32::from_be_bytes(chunk[size + 8..].try_into().expect("CRC length"));
+        if crc32fast::hash(&chunk[4..size + 8]) != checksum {
+            return false;
+        }
+        if &chunk[4..8] == b"IEND" {
+            return has_pixels && size == 0 && rest.is_empty();
+        }
+        has_pixels |= &chunk[4..8] == b"IDAT" && size > 0;
+        chunks = rest;
+    }
+    false
 }
 
 async fn capture(

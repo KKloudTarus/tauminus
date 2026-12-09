@@ -59,6 +59,8 @@ fn simctl_offers_only_booted_available_ios_devices_with_udids() {
 fn image_requires_a_complete_png_and_bounded_dimensions() {
     let mut bytes = STANDARD.decode(PIXEL).unwrap();
     assert!(png(&bytes));
+    let bad_crc = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j4wAAAABJRU5ErkJggg==").unwrap();
+    assert!(!png(&bad_crc));
     assert!(!png(&bytes[..bytes.len() - 1]));
     bytes[16..24].fill(0xff);
     assert!(!png(&bytes));
@@ -128,6 +130,15 @@ esac"#,
             fs::read_to_string(fixture.0.join("calls")).unwrap(),
             "capture\n"
         );
+    }
+
+    #[tokio::test]
+    async fn command_line_tools_without_simctl_leave_the_ios_provider_unavailable() {
+        let fixture = Fixture::new();
+        let xcrun = fixture.tool(r#"[ "$*" = "--find simctl" ] && exit 72; exit 2"#);
+        assert!(!simctl_installed(&xcrun).await);
+        let xcrun = fixture.tool(r#"[ "$*" = "--find simctl" ] && echo /fixture/simctl"#);
+        assert!(simctl_installed(&xcrun).await);
     }
 
     #[tokio::test]

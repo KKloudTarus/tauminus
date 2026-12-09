@@ -6,6 +6,7 @@ import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field } from "@/design/Field.tsx";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { SessionCommandError } from "@/ipc/sessions.ts";
 import type { LocalDeviceViewClient, LocalDeviceViewTarget } from "@/ipc/device-view.ts";
 
 function onVisibility(change: () => void) {
@@ -33,9 +34,22 @@ function DeviceScreen({
       try {
         const png = await client.capture(target);
         if (closed) return;
-        setFrame("data:image/png;base64," + png);
+        const src = "data:image/png;base64," + png;
+        const image = new Image();
+        image.src = src;
+        try {
+          await image.decode();
+        } catch {
+          throw new Error("The emulator returned an unreadable screen image.");
+        }
+        if (closed) return;
+        setFrame(src);
         timer = setTimeout(() => void capture(), 1000);
       } catch (failure) {
+        if (!closed && failure instanceof SessionCommandError && failure.code === "busy") {
+          timer = setTimeout(() => void capture(), 1000);
+          return;
+        }
         if (!closed) {
           setFrame(undefined);
           setError(messageOf(failure));

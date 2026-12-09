@@ -29,6 +29,7 @@ sha2 = { version = "=0.11.3", default-features = false }
 tauri-build.workspace = true
 
 [dependencies]
+crc32fast = "1.5"
 anyhow.workspace = true
 # Already in the dependency tree via tauri-plugin-updater; used to reverify
 # persisted Windows updates offline on the next start after Later.
