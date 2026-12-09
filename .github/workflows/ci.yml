@@ -100,6 +100,17 @@ jobs:
         shell: bash
         run: mkdir -p apps/desktop/dist
 
+      - name: Test Wry native IPC bounds
+        shell: bash
+        run: |
+          cargo test --locked -p tauminus-desktop --test wry_protocol -- --color never | tee "$RUNNER_TEMP/wry-protocol.log"
+          for check in response_receipt native_method native_uri uri_terminator utf16_uri; do
+            grep -Fx "test $check ... ok" "$RUNNER_TEMP/wry-protocol.log"
+          done
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            grep -Fx 'test mapped_uri ... ok' "$RUNNER_TEMP/wry-protocol.log"
+          fi
+
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all --check

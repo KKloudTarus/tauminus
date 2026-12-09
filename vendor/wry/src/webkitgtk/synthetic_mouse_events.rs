@@ -6,6 +6,7 @@ use gtk::{
 };
 use webkit2gtk::{SettingsExt, WebView, WebViewExt};
 
+#[allow(deprecated, reason = "Wry also supports WebKitGTK before 2.40")]
 pub fn setup(webview: &WebView) {
   webview.add_events(EventMask::BUTTON1_MOTION_MASK | EventMask::BUTTON_PRESS_MASK);
 

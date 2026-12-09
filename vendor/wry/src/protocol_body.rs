@@ -46,7 +46,7 @@ pub(crate) const MAX_MAPPED_URI_BYTES: usize = MAX_URI_BYTES * 3;
 
 /// The caller supplies a readable, NUL-terminated native string. Read one
 /// unit at a time so even a short allocation is never borrowed past its end.
-#[cfg(any(gtk, target_os = "windows", test))]
+#[cfg(any(gtk, target_os = "windows", test, feature = "protocol-tests"))]
 unsafe fn terminated_len<T: Copy + Default + PartialEq>(
   ptr: *const T,
   limit: usize,
@@ -118,7 +118,7 @@ pub(crate) fn windows_string(
   unsafe { bounded_utf16_string(ptr, limit) }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", test, feature = "protocol-tests"))]
 unsafe fn bounded_utf16_string(ptr: *const u16, limit: usize) -> Option<String> {
   let len = unsafe { terminated_len(ptr, limit) }?;
   let units = unsafe { std::slice::from_raw_parts(ptr, len) };
@@ -233,12 +233,13 @@ pub(crate) fn retain_until_response<T: 'static>(
   }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "protocol-tests"))]
+#[doc(hidden)]
+pub mod tests {
   use super::*;
 
-  #[test]
-  fn response_owns_receipt_through_completion_or_consumer_drop() {
+  #[cfg_attr(test, test)]
+  pub fn response_owns_receipt_through_completion_or_consumer_drop() {
     use std::sync::Arc;
     let retained = Arc::new(());
     for complete in [true, false] {
@@ -256,8 +257,8 @@ mod tests {
   }
 
   #[cfg(any(gtk, target_vendor = "apple", target_os = "windows"))]
-  #[test]
-  fn native_method_limit_preserves_extension_methods_and_the_unbounded_default() {
+  #[cfg_attr(test, test)]
+  pub fn native_method_limit_preserves_extension_methods_and_the_unbounded_default() {
     set_reader(|_, _, _| Err(io::ErrorKind::Unsupported.into()), |_, _| {});
     #[cfg(gtk)]
     let read = |method: &str, limit| {
@@ -286,8 +287,8 @@ mod tests {
   }
 
   #[cfg(any(gtk, target_vendor = "apple", target_os = "windows"))]
-  #[test]
-  fn native_uri_adapter_preserves_the_last_accepted_url_and_refuses_one_more_byte() {
+  #[cfg_attr(test, test)]
+  pub fn native_uri_adapter_preserves_the_last_accepted_url_and_refuses_one_more_byte() {
     set_reader(|_, _, _| Err(io::ErrorKind::Unsupported.into()), |_, _| {});
     #[cfg(gtk)]
     let read = |url: &str| {
@@ -306,8 +307,8 @@ mod tests {
     assert!(read(&url).is_none());
   }
 
-  #[test]
-  fn native_uri_limit_matches_http_and_stops_at_the_terminator() {
+  #[cfg_attr(test, test)]
+  pub fn native_uri_limit_matches_http_and_stops_at_the_terminator() {
     let mut uri = b"ipc://localhost/".to_vec();
     uri.resize(MAX_URI_BYTES, b'a');
     assert!(http::Uri::try_from(&uri[..]).is_ok());
@@ -328,8 +329,8 @@ mod tests {
     );
   }
 
-  #[test]
-  fn native_utf16_uri_checks_utf8_size_before_conversion() {
+  #[cfg_attr(test, test)]
+  pub fn native_utf16_uri_checks_utf8_size_before_conversion() {
     let uri = "https://example.test/🦀";
     let native: Vec<u16> = uri.encode_utf16().chain([0]).collect();
     assert_eq!(
@@ -344,8 +345,8 @@ mod tests {
   }
 
   #[cfg(target_os = "windows")]
-  #[test]
-  fn mapped_uri_limit_preserves_maximum_valid_canonical_paths() {
+  #[cfg_attr(test, test)]
+  pub fn mapped_uri_limit_preserves_maximum_valid_canonical_paths() {
     let mut uri = String::from("a://localhost/");
     while uri.len() + "a://".len() <= MAX_URI_BYTES {
       uri.push_str("a://");

@@ -33,3 +33,11 @@ limit leaves room for extension methods such as `VERSION-CONTROL`.
 The patch can be removed when both the custom protocol and script-message
 APIs expose a pre-allocation hook on all three desktop backends. Preserve the
 application's bounds and transport contract tests when updating Wry.
+
+Run `cargo test --locked -p tauminus-desktop --test wry_protocol` to exercise
+the patched native adapters with the application's locked dependencies. A
+desktop dev-dependency enables the test helpers. The CI matrix checks the
+individual receipt, method and URI results, including Windows URL remapping.
+The manifests register Wry’s existing optional WebKitGTK 2.42 check with
+rustc. GTK keeps its pre-2.40 JavaScript API at the call sites that
+support older installations when CI treats warnings as errors.

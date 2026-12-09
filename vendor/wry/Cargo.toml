@@ -49,6 +49,7 @@ default = [
     "x11",
 ]
 devtools = []
+protocol-tests = []
 linux-body = [
     "webkit2gtk/v2_40",
     "os-webview",
@@ -426,4 +427,5 @@ priority = 0
 check-cfg = [
     "cfg(linux)",
     "cfg(gtk)",
+    'cfg(feature, values("v2_42"))',
 ]

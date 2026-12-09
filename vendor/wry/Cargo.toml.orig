@@ -27,6 +27,7 @@ targets = [
 default = ["os-webview", "x11"]
 serde = ["dpi/serde"]
 devtools = []
+  protocol-tests = []
 linux-body = ["webkit2gtk/v2_40", "os-webview"]
 mac-proxy = []
 os-webview = [
@@ -222,4 +223,4 @@ dom_query = { version = "0.30.0", default-features = false }
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ["cfg(linux)", "cfg(gtk)"]
+check-cfg = ["cfg(linux)", "cfg(gtk)", 'cfg(feature, values("v2_42"))']

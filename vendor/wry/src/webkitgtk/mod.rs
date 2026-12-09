@@ -369,6 +369,7 @@ impl InnerWebView {
         if let Some(pending_scripts) = pending_scripts_.take() {
           let cancellable: Option<&Cancellable> = None;
           for script in pending_scripts {
+            #[allow(deprecated, reason = "Wry also supports WebKitGTK before 2.40")]
             webview.run_javascript(&script, cancellable, |_result| {
               #[cfg(feature = "tracing")]
               if let Err(error) = _result {
@@ -806,6 +807,7 @@ impl InnerWebView {
       #[cfg(feature = "tracing")]
       let span = SendEnteredSpan(tracing::debug_span!("wry::eval").entered());
 
+      #[allow(deprecated, reason = "Wry also supports WebKitGTK before 2.40")]
       self.webview.run_javascript(js, cancellable, |result| {
         #[cfg(feature = "tracing")]
         drop(span);
