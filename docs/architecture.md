@@ -685,6 +685,35 @@ The repeated control had an eight-second gap in compiler observation, and
 the additional mapped run overlapped compilation. All six samples exceeded
 128 MiB backend RSS and 1% idle CPU. The cap stays at 64.
 
+The Linux Bench release also ran the fixture before and after the xterm.js
+scrollback changes in #747. The heap reader reached 188.22 and 193.82 MiB
+of full-load backend RSS on the parent commit. Its adjacent runs on
+`1c0af412` reached 194.05 and 192.92 MiB. The change in backend peak
+went in opposite directions. On that same revision, the mapped PTY reader
+reached 189.63 and 189.69 MiB.
+
+All 64 PTYs measured 86 columns by 34 rows. Replaying a short primary
+line and the fixture's alternate-screen output at that size used 24,566 B
+of screen-model heap per pane. Allocating a row's character buffer on
+first write reduced that to 1,862 B, a saving of 1.39 MiB across 64 panes.
+Scrolling reuses the buffers of previously populated rows.
+
+| Screen rows, in run order | Backend peak RSS, 1 / 64 PTYs | WebKit peak RSS, 64 PTYs | Full-load idle CPU | Status p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Eager allocation | 172.74 / 190.45 MiB | 637.00 MiB | 2.116% | 21.87 ms |
+| Allocation on first write | 172.27 / 188.07 MiB | 639.19 MiB | 2.050% | 18.19 ms |
+| Allocation on first write, repeat | 172.18 / 189.14 MiB | 636.36 MiB | 2.066% | 21.79 ms |
+| Eager allocation, repeat | 172.75 / 190.11 MiB | 639.85 MiB | 2.100% | 16.25 ms |
+
+These four runs used the same #747 frontend and mapped PTY reader. Each
+retained all 64 original terminals, 500 detached records, 20 SSH links and
+20 journal readers. Both 65th-stream requests returned their cap reasons,
+and all 40 status probes completed in each run. The compiler monitor
+recorded zero compiler ticks in the four full-load windows. Allocating
+rows on first write reduced peak backend RSS by 2.38 and 0.97 MiB against
+the adjacent controls. Both new CPU readings stayed above 2% of one core.
+The backend RSS and idle CPU limits remain open. The cap stays at 64.
+
 Exposing the WSL graphics driver on the Ryzen runner gave the X11 display an
 accelerated D3D12 AMD Radeon renderer. Tauminus and WebKit both opened the
 GPU device. The original full fixture used 295.66 MiB of backend RSS and
