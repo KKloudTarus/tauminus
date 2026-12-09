@@ -2633,12 +2633,12 @@ async fn interrupted(act: Act, cause: Revoke, after_send: bool) -> (Result<(), T
                 }
                 Act::Start | Act::Cancel => {
                     drop(dial);
-                    let link = crate::host_access::AgentLink {
-                        host: login.host.clone(),
-                        connection: rig.link().await,
-                        mode: rig.connections.gate(&login.host).mode.subscribe(),
-                        sign_in: Some(LiveKey::of(&login)),
-                    };
+                    let link = crate::host_access::AgentLink::unpinned_fixture(
+                        login.host.clone(),
+                        rig.link().await,
+                        rig.connections.gate(&login.host).mode.subscribe(),
+                        Some(LiveKey::of(&login)),
+                    );
                     if matches!(act, Act::Start) {
                         rig.access
                             .start_on(&link, &agent::start_of(&["/usr/bin/claude"]))
@@ -3763,12 +3763,12 @@ mod agent {
         /// A link as the app takes one: open, with the host's epoch and the
         /// sign-in to race an action against.
         pub(super) async fn agent_link(&self) -> crate::host_access::AgentLink {
-            crate::host_access::AgentLink {
-                host: self.login.host.clone(),
-                connection: self.link().await,
-                mode: self.connections.gate(&self.login.host).mode.subscribe(),
-                sign_in: Some(LiveKey::of(&self.login)),
-            }
+            crate::host_access::AgentLink::unpinned_fixture(
+                self.login.host.clone(),
+                self.link().await,
+                self.connections.gate(&self.login.host).mode.subscribe(),
+                Some(LiveKey::of(&self.login)),
+            )
         }
 
         async fn start_agent(
@@ -4822,12 +4822,12 @@ mod agent {
         assert!(matches!(failed, Err(TmuxError::Unconfirmed)), "{failed:?}");
         assert_eq!(made(&rig), (1, 1), "the session does exist");
         // The link is still down: a look for it settles nothing.
-        let link = crate::host_access::AgentLink {
-            host: rig.login.host.clone(),
-            connection: Arc::new(rig.host.clone()),
-            mode: rig.connections.gate(&rig.login.host).mode.subscribe(),
-            sign_in: None,
-        };
+        let link = crate::host_access::AgentLink::unpinned_fixture(
+            rig.login.host.clone(),
+            Arc::new(rig.host.clone()),
+            rig.connections.gate(&rig.login.host).mode.subscribe(),
+            None,
+        );
         let token = start_of(&["/usr/bin/claude"]).session;
         assert!(
             rig.access
@@ -5228,12 +5228,12 @@ mod agent {
     async fn without_an_admission_no_agent_starts() {
         let rig = rig(Server::new("3.4"));
         let bare = SshHosts::new(Arc::new(NoLogins), Arc::clone(&rig.connections));
-        let link = crate::host_access::AgentLink {
-            host: rig.login.host.clone(),
-            connection: rig.link().await,
-            mode: rig.connections.gate(&rig.login.host).mode.subscribe(),
-            sign_in: None,
-        };
+        let link = crate::host_access::AgentLink::unpinned_fixture(
+            rig.login.host.clone(),
+            rig.link().await,
+            rig.connections.gate(&rig.login.host).mode.subscribe(),
+            None,
+        );
         let refused = bare.start_on(&link, &start_of(&["/usr/bin/claude"])).await;
         assert!(
             matches!(refused, Err(TmuxError::CheckFailed(_))),

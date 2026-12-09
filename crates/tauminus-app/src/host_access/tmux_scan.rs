@@ -866,6 +866,22 @@ pub(crate) struct AgentLink {
 }
 
 impl AgentLink {
+    #[cfg(test)]
+    pub(crate) fn unpinned_fixture(
+        host: HostId,
+        connection: Arc<dyn SshConnection>,
+        mode: watch::Receiver<u64>,
+        sign_in: Option<LiveKey>,
+    ) -> Self {
+        Self {
+            task_checkout: None,
+            host,
+            connection,
+            mode,
+            sign_in,
+        }
+    }
+
     pub(super) fn revoked(&self) -> impl Future<Output = ()> + use<> {
         let mut mode = self.mode.clone();
         async move {
