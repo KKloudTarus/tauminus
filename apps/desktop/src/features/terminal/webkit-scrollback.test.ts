@@ -66,3 +66,24 @@ test("a shared scrollback preserves wrapped cells, styles and scrollback across 
     for (const { terminal } of pair) terminal.dispose();
   }
 });
+
+test("erasing one row preserves the wrap flags of matching history rows", async () => {
+  const options = { cols: 8, rows: 3, scrollback: 30, allowProposedApi: true };
+  const control = new HeadlessTerminal(options);
+  const candidate = new HeadlessTerminal(options);
+  optimizeWebKitScrollback(candidate);
+  try {
+    const terminals = [control, candidate];
+    await Promise.all(terminals.map(write("a".repeat(80) + "\u001b[1;8H\u001b[1J")));
+    const [expected, actual] = terminals.map((terminal) => {
+      const buffer = terminal.buffer.active;
+      return Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i)?.isWrapped);
+    });
+    expect(control.buffer.active.getLine(1)?.isWrapped).toBe(false);
+    expect(control.buffer.active.getLine(2)?.isWrapped).toBe(true);
+    expect(actual).toEqual(expected);
+  } finally {
+    control.dispose();
+    candidate.dispose();
+  }
+});

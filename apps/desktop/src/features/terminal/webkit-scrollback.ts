@@ -11,7 +11,7 @@ type Line = {
   _extendedAttrs: Record<number, unknown>;
   getFg(column: number): number;
   getBg(column: number): number;
-  clone: (this: Line) => Line;
+  clone: (this: Line, cells?: Uint32Array) => Line;
   copyFrom: (this: Line, source: Line) => void;
 };
 
@@ -20,7 +20,6 @@ type Ring = {
   length: number;
   maxLength: number;
   get(index: number): Line | undefined;
-  set(index: number, line: Line): void;
   recycle(): Line;
 };
 
@@ -36,6 +35,7 @@ type Attributes = { fg: number; bg: number };
 
 type BufferService = {
   cols: number;
+  rows: number;
   buffer: Buffer;
   isUserScrolling: boolean;
   _cachedBlankLine?: Line;
@@ -50,6 +50,8 @@ type BufferService = {
 type Viewport = {
   _sync(position?: number): void;
   _renderService: { addRefreshCallback(callback: () => void): number };
+  scrollLines(delta: number): void;
+  scrollToLine(line: number, disableSmoothScroll?: boolean): void;
 };
 
 type DomRowFactory = {
@@ -103,12 +105,16 @@ function empty(metadata: Record<number, unknown>): boolean {
   return true;
 }
 
-function sameCells(a: Line, b: Line): boolean {
-  if (a.isWrapped !== b.isWrapped || a._data.length !== b._data.length) return false;
-  for (let i = 0; i < a._data.length; i += 1) {
-    if (a._data[i] !== b._data[i]) return false;
+function sameCells(a: Uint32Array, b: Uint32Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
   }
   return true;
+}
+
+function cellKey(cells: Uint32Array): number {
+  return cells[0]! ^ cells[1]! ^ cells[2]! ^ cells[cells.length - 3]!;
 }
 
 /** Private xterm.js 6.0.0 integration, applied per terminal. */
@@ -146,32 +152,49 @@ function reuseHistory(service: BufferService, initial: Line): void {
   const stockResize = buffers.resize.bind(buffers);
   const stockReset = buffers.reset.bind(buffers);
   const stockCopy = initial.copyFrom;
-  const immutable = new WeakSet<Line>();
-  const recent = new Map<number, Line>();
+  const shared = new WeakSet<Uint32Array>();
+  const recent = new Map<number, Uint32Array>();
   let activeRing: Ring | undefined;
-  let reusable: Line | undefined;
-  let plainRow: Line | undefined;
+  let reusable: Uint32Array | undefined;
   let blankTemplate: Line | undefined;
   let blankIsPlain = false;
+  let columns = service.cols;
+  let height = service.rows;
 
-  // A completed row can be shared only when all cell data matches and no
-  // combined glyph or extended attribute needs an independent owner.
-  function archive(line: Line): Line {
+  // Only cell storage is shared. Each BufferLine keeps independent wrap
+  // metadata because the parser can change a history row's wrap flag.
+  function archive(line: Line): Uint32Array | undefined {
     const cells = line._data;
-    if (cells.length < 3 || !empty(line._combined) || !empty(line._extendedAttrs)) return line;
-    const key = cells[0]! ^ cells[1]! ^ cells[2]! ^ cells[cells.length - 3]!;
+    if (cells.length < 3 || !empty(line._combined) || !empty(line._extendedAttrs)) return undefined;
+    const key = cellKey(cells);
     const candidate = recent.get(key);
-    if (candidate && sameCells(line, candidate)) return candidate;
+    if (candidate === cells) return undefined;
+    if (candidate && sameCells(cells, candidate)) {
+      line._data = candidate;
+      shared.add(candidate);
+      return cells;
+    }
     if (recent.size === RECENT_ROWS && !recent.has(key)) {
       const oldest = recent.keys().next();
       if (!oldest.done) recent.delete(oldest.value);
     }
-    recent.set(key, line);
-    immutable.add(line);
-    return line;
+    recent.set(key, cells);
+    return undefined;
   }
 
   function copyBlank(this: Line, source: Line): void {
+    const cells = this._data;
+    if (shared.has(cells)) {
+      // A recycled row is again mutable. The previous screen row can
+      // supply its now-unused array without changing the archived cells.
+      if (this.length === source.length) {
+        this._data = reusable?.length === cells.length ? reusable : new Uint32Array(cells.length);
+        reusable = undefined;
+      }
+    } else {
+      const key = cellKey(cells);
+      if (recent.get(key) === cells) recent.delete(key);
+    }
     if (blankTemplate !== source) {
       // BufferService reuses the same blank template until its width or
       // erase attributes change. Only its wrap flag changes in between.
@@ -181,7 +204,8 @@ function reuseHistory(service: BufferService, initial: Line): void {
     if (
       this.length === source.length &&
       blankIsPlain &&
-      (this === plainRow || (empty(this._combined) && empty(this._extendedAttrs)))
+      empty(this._combined) &&
+      empty(this._extendedAttrs)
     ) {
       this._data.set(source._data);
       this.isWrapped = source.isWrapped;
@@ -197,27 +221,26 @@ function reuseHistory(service: BufferService, initial: Line): void {
     const recycle = lines.recycle.bind(lines);
     lines.recycle = () => {
       const retired = recycle();
-      // Let xterm advance the ring and deliver its trim event first. Then give
-      // the parser an exclusively owned bottom row to clear.
-      const next = reusable ?? (immutable.has(retired) ? retired.clone() : retired);
-      reusable = undefined;
-      if (next !== retired) lines.set(lines.length - 1, next);
-      if (next.copyFrom !== copyBlank) next.copyFrom = copyBlank;
-      return next;
+      if (retired.copyFrom !== copyBlank) retired.copyFrom = copyBlank;
+      return retired;
     };
   }
 
   buffers.resize = (cols, rows) => {
     const normal = buffers.normal;
     if (normal.lines === activeRing) {
-      // Reflow can edit old lines, so hand each history entry its own data.
-      for (let i = 0; i < normal.ybase; i += 1) {
+      // Width changes can edit all history cells. At the same width only
+      // the rows that can be promoted into a taller screen need to detach.
+      const first = cols === columns ? Math.max(0, normal.ybase - Math.max(0, rows - height)) : 0;
+      for (let i = first; i < normal.ybase; i += 1) {
         const line = normal.lines.get(i);
-        if (line && immutable.has(line)) normal.lines.set(i, line.clone());
+        if (line && shared.has(line._data)) line._data = line._data.slice();
       }
       recent.clear();
     }
     stockResize(cols, rows);
+    columns = cols;
+    height = rows;
   };
   buffers.reset = () => {
     activeRing = undefined;
@@ -245,12 +268,8 @@ function reuseHistory(service: BufferService, initial: Line): void {
     }
 
     followRing(lines);
-    const stored = archive(leaving);
     const previous = reusable;
-    const previousPlainRow = plainRow;
-    reusable = stored === leaving ? undefined : leaving;
-    plainRow = reusable;
-    if (reusable) lines.set(ybase, stored);
+    reusable = archive(leaving);
     const template = service._cachedBlankLine;
     const stockClone =
       reusable &&
@@ -262,11 +281,9 @@ function reuseHistory(service: BufferService, initial: Line): void {
         : undefined;
     if (template && stockClone) {
       template.clone = function () {
-        if (!reusable) return stockClone.call(this);
-        const next = reusable;
+        const cells = reusable;
         reusable = undefined;
-        copyBlank.call(next, this);
-        return next;
+        return stockClone.call(this, cells);
       };
     }
     try {
@@ -274,7 +291,6 @@ function reuseHistory(service: BufferService, initial: Line): void {
     } finally {
       if (template && stockClone) template.clone = stockClone;
       reusable = previous;
-      plainRow = previousPlainRow;
     }
   };
 }
@@ -303,22 +319,43 @@ function deferViewportSync(core: BrowserCore): void {
   const viewport = core._viewport;
   if (
     typeof viewport?._sync !== "function" ||
-    typeof viewport._renderService?.addRefreshCallback !== "function"
+    typeof viewport._renderService?.addRefreshCallback !== "function" ||
+    typeof viewport.scrollLines !== "function" ||
+    typeof viewport.scrollToLine !== "function"
   )
     return;
   const sync = viewport._sync.bind(viewport);
-  let queued = false;
+  const scrollLines = viewport.scrollLines.bind(viewport);
+  const scrollToLine = viewport.scrollToLine.bind(viewport);
+  let requestPending = false;
+  let callbackQueued = false;
+
+  function flush(): void {
+    if (!requestPending) return;
+    requestPending = false;
+    sync();
+  }
+
   viewport._sync = (position) => {
     if (position !== undefined || service.isUserScrolling || core.options.screenReaderMode) {
       sync(position);
       return;
     }
-    if (queued) return;
-    queued = true;
+    requestPending = true;
+    if (callbackQueued) return;
+    callbackQueued = true;
     viewport._renderService.addRefreshCallback(() => {
-      queued = false;
-      sync();
+      callbackQueued = false;
+      flush();
     });
+  };
+  viewport.scrollLines = (delta) => {
+    flush();
+    scrollLines(delta);
+  };
+  viewport.scrollToLine = (line, disableSmoothScroll) => {
+    flush();
+    scrollToLine(line, disableSmoothScroll);
   };
 }
 
