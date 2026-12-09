@@ -12,8 +12,8 @@ use tauminus_app::ports::AgentRuntimeError;
 use tauminus_app::{LocalShells, PlainStaging, SessionManager};
 use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
-use tauri::{Manager as _, State};
 use tauri::ipc::Channel;
+use tauri::{Manager as _, State};
 
 use super::{
     AgentKeyView, AgentStartView, AgentsState, HostGuards, PreflightInventory, guarded_start,
@@ -188,7 +188,9 @@ impl Start {
                     };
                     #[cfg(not(windows))]
                     let _ = checkout;
-                    local.launch_agent(&process, size).map_err(CommandError::from)
+                    local
+                        .launch_agent(&process, size)
+                        .map_err(CommandError::from)
                 })
                 .await
                 .map_err(launch_error)??;
@@ -277,7 +279,11 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
     let selected = if let Some(selection) = selection {
-        Some(selection.agent_target(&app.state::<crate::projects::ProjectsState>(), &request).await?)
+        Some(
+            selection
+                .agent_target(&app.state::<crate::projects::ProjectsState>(), &request)
+                .await?,
+        )
     } else {
         None
     };
