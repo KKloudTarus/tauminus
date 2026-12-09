@@ -67,6 +67,7 @@ function createHarness(options?: {
   files?: FilesClient;
   clipboard?: TextClipboard;
   bracketedTmuxPane?: number;
+  awaitUserAdmission?: () => Promise<void>;
 }): AgentHarness {
   const agents = new FakeAgents();
   const diffNotes = fakeDiffNotes();
@@ -160,7 +161,10 @@ function createHarness(options?: {
     agents: () => Promise.resolve(agents),
     agentSessions: agents,
     gateInput: () => agents.gateInput(),
-    gateUserSend: (session, offerConfirmation) => agents.gateUserSend(session, offerConfirmation),
+    gateUserSend: async (session, offerConfirmation) => {
+      if (options?.awaitUserAdmission) await options.awaitUserAdmission();
+      return agents.gateUserSend(session, offerConfirmation);
+    },
     diffNotes,
     ...(options?.files ? { files: options.files } : {}),
     hosts,
@@ -447,6 +451,86 @@ describe("GitDiffTab diff line notes", () => {
     expect(firstWrites).toEqual([]);
     await host.unmount();
   });
+  it.each(["changed head", "unchanged", "cancel", "busy retry"])(
+    "rechecks GitHub feedback at write time after delayed admission: %s",
+    async (scenario) => {
+      let allow!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        allow = resolve;
+      });
+      const admission = vi.fn<() => Promise<void>>(() => wait);
+      const harness = createHarness({ awaitUserAdmission: admission });
+      const { shell, projects, sessionsById, writesBySession } = harness;
+      const { added } = await projects.add({
+        host: null,
+        path: "/home/me/app",
+        name: "App",
+        origin: "manual",
+      });
+      await shell.projects.load();
+      const selection = {
+        projectId: added.id,
+        projectPath: added.path,
+        path: "/home/me/app-task-review",
+        identity: "fixture",
+        branch: "task/review",
+      };
+      const place = { hostId: null, hostLabel: "This computer", projectId: added.id };
+      const bystander = harness.openAgent({ ...place, label: "Other" });
+      const root = await render(<Root shell={shell} />);
+      const chosen = harness.openAgent({ ...place, label: "Review agent", folder: selection.path });
+      const controller = shell.workspace.terminal(chosen.paneId)!;
+      await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+      const source = "PR 41\nReview: check alignment";
+      let currentHead = "abc";
+      const read = vi
+        .spyOn(shell.projects, "taskReviewFeedback")
+        .mockImplementation(async (_selection, head) => {
+          if (head !== currentHead) throw new Error("The pull request head changed.");
+          return source;
+        });
+      const send = vi.spyOn(shell.agentContext, "sendAgentContext");
+      const screen = await render(
+        <TaskReviewFeedback shell={shell} selection={selection} head="abc" />,
+      );
+      await screen.getByRole("textbox", { name: "GitHub pull request" }).fill("41");
+      await screen.getByRole("button", { name: "Load review feedback" }).click();
+      const dialog = page.getByRole("dialog", { name: "Send GitHub review feedback" });
+      await expect
+        .element(dialog.getByLabelText("Context preview"))
+        .toHaveTextContent(source.replace("\n", " "));
+      await dialog.getByRole("button", { name: "Target session" }).click();
+      await page.getByRole("option", { name: /Review agent/ }).click();
+      const stream = sessionsById.get(controller.sessionId!)!;
+      const receiver = vi.spyOn(stream, "writeUserSend");
+      if (scenario === "busy retry") {
+        receiver.mockImplementationOnce(async () => {
+          currentHead = "def";
+          return { kind: "skipped", reason: "busy", confirmation: null, busy: true };
+        });
+      }
+      await dialog.getByRole("button", { name: "Send to agent" }).click();
+      await vi.waitFor(() => expect(admission).toHaveBeenCalled());
+      expect(read).toHaveBeenCalledTimes(1);
+      if (scenario === "changed head") currentHead = "def";
+      if (scenario === "cancel") await dialog.getByRole("button", { name: "Cancel" }).click();
+      allow();
+      const outcome = await send.mock.results[0]!.value;
+      expect(outcome.ok).toBe(scenario === "unchanged");
+      expect(writesBySession.get(controller.sessionId!)).toEqual(
+        scenario === "unchanged" ? ["\u001b[200~" + source + "\u001b[201~"] : [],
+      );
+      expect(writesBySession.get(shell.workspace.terminal(bystander.paneId)!.sessionId!)).toEqual(
+        [],
+      );
+      expect(receiver).toHaveBeenCalledTimes(
+        scenario === "unchanged" || scenario === "busy retry" ? 1 : 0,
+      );
+      const reads = scenario === "cancel" ? 1 : scenario === "busy retry" ? 3 : 2;
+      expect(read).toHaveBeenCalledTimes(reads);
+      await root.unmount();
+    },
+  );
   it.each(["admission", "handoff"])(
     "offers the refusing prompt's confirmation at %s and sends only the freshly confirmed path",
     async (boundary) => {

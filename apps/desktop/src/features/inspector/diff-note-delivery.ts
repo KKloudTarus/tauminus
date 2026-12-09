@@ -127,6 +127,7 @@ export class DiffNoteDelivery {
     offerConfirmation = false,
     context?: {
       sourceProblem: () => string | undefined;
+      verifySource: () => Promise<string | undefined>;
       checkout: string;
       target: ProjectAgentTarget;
     },
@@ -202,6 +203,7 @@ export class DiffNoteDelivery {
       guards,
       confirmed,
       offerConfirmation,
+      context?.verifySource,
     );
     if (outcome.ok && this.client && sentNotes.length > 0) {
       try {

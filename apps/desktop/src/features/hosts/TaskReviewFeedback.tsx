@@ -23,6 +23,7 @@ export function TaskReviewFeedback({
   const [input, setInput] = useState("");
   const [preview, setPreview] = useState<{ payload: string; targets: ProjectAgentTarget[] }>();
   const [pending, setPending] = useState(false);
+  const [canCancelPending, setCanCancelPending] = useState(true);
   const [message, setMessage] = useState("");
   const generation = useRef(0);
   useEffect(
@@ -96,6 +97,7 @@ export function TaskReviewFeedback({
         <SendNotesDialog
           title="Send GitHub review feedback"
           formatted={preview.payload}
+          canCancelPending={canCancelPending}
           targets={preview.targets}
           onClose={close}
           onSent={() => {
@@ -111,19 +113,31 @@ export function TaskReviewFeedback({
             const target = preview.targets.find((candidate) => candidate.paneId === pane);
             if (!target || invalid())
               return { ok: false, reason: "The task or agent changed. Load feedback again." };
-            const feedback = await read();
-            if (feedback !== preview.payload || invalid())
-              return {
-                ok: false,
-                reason: "Review feedback changed. Close the preview and load it again.",
-              };
-            return shell.agentContext.sendAgentContext(
-              selection.projectId,
-              target,
-              preview.payload,
-              confirmation,
-              { checkout: selection.path, sourceProblem: invalid },
-            );
+            try {
+              return await shell.agentContext.sendAgentContext(
+                selection.projectId,
+                target,
+                preview.payload,
+                confirmation,
+                {
+                  checkout: selection.path,
+                  sourceProblem: invalid,
+                  verifySource: async () => {
+                    setCanCancelPending(true);
+                    const feedback = await read();
+                    const changed = invalid();
+                    if (changed) return changed;
+                    if (feedback !== preview.payload)
+                      return "Review feedback changed. Close the preview and load it again.";
+                    // The next synchronous target check hands the bytes to the native receiver.
+                    setCanCancelPending(false);
+                    return undefined;
+                  },
+                },
+              );
+            } finally {
+              if (request === generation.current) setCanCancelPending(true);
+            }
           }}
         />
       )}
