@@ -398,6 +398,20 @@ pub(crate) async fn git_commit(
     })
 }
 
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_pull_request_text(
+    projects: State<'_, ProjectsState>,
+    git: State<'_, Arc<GitChanges>>,
+    project_id: String,
+    base: String,
+) -> Result<String, CommandError> {
+    let (id, scope) = resolve_project(&projects, &project_id)?;
+    git.pull_request_text(&id, &scope, &base)
+        .await
+        .map_err(CommandError::from)
+}
+
 fn resolve_project(
     projects: &ProjectsState,
     project_id: &str,

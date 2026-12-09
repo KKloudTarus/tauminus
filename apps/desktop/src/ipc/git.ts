@@ -34,6 +34,7 @@ export interface GitClient {
   stage(projectId: string, paths: readonly string[]): Promise<void>;
   unstage(projectId: string, paths: readonly string[]): Promise<void>;
   commit(projectId: string, message: string): Promise<GitCommitView>;
+  pullRequestText(projectId: string, base: string): Promise<string>;
 }
 
 type Result<T> = Promise<{ status: "ok"; data: T } | { status: "error"; error: CommandError }>;
@@ -51,4 +52,5 @@ export const tauriGit: GitClient = {
   stage: (projectId, paths) => unwrap(commands.gitStage(projectId, [...paths])).then(() => {}),
   unstage: (projectId, paths) => unwrap(commands.gitUnstage(projectId, [...paths])).then(() => {}),
   commit: (projectId, message) => unwrap(commands.gitCommit(projectId, message)),
+  pullRequestText: (projectId, base) => unwrap(commands.gitPullRequestText(projectId, base)),
 };
