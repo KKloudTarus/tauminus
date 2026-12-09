@@ -776,6 +776,116 @@ async fn two_device_views_observe_one_process_and_only_the_holder_drives_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn device_disconnect_reconnect_takeover_and_revocation_reach_the_stream_once() {
+    // The transport would own these connection IDs and their authenticated
+    // bindings. This fixture drives only the host's session receiver.
+    #[derive(Debug, Default)]
+    struct Connections(Mutex<HashMap<(u64, SessionId), DeviceAccess>>);
+    impl DeviceAuthorizer for Connections {
+        fn access(&self, connection: u64, id: SessionId) -> Option<DeviceAccess> {
+            lock(&self.0).get(&(connection, id)).copied()
+        }
+    }
+
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
+    let bindings = Arc::new(Connections::default());
+    h.sessions.set_device_authorizer(bindings.clone()).unwrap();
+    let first_connection = 11;
+    let second_connection = 12;
+    let reconnected = 13;
+    let size = TerminalSize::new(101, 39).unwrap();
+    let next_size = TerminalSize::new(79, 23).unwrap();
+    lock(&bindings.0).insert((first_connection, id), DeviceAccess::MayTakeControl);
+    lock(&bindings.0).insert((second_connection, id), DeviceAccess::MayTakeControl);
+    let (_, mut phone) = h
+        .sessions
+        .attach_authorized_device(first_connection, id)
+        .unwrap();
+    let (_, mut tablet) = h
+        .sessions
+        .attach_authorized_device(second_connection, id)
+        .unwrap();
+
+    phone.take_control().unwrap();
+    phone.write(b"phone".to_vec()).await.unwrap();
+    phone.resize(size).await.unwrap();
+    for expected in [
+        TerminalInput::Data(b"phone".to_vec()),
+        TerminalInput::Resize(size),
+    ] {
+        assert_eq!(
+            remote.input.recv().await.unwrap().at_writer().unwrap().0,
+            expected
+        );
+    }
+    assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
+
+    tablet.take_control().unwrap();
+    assert!(matches!(
+        phone.write(b"still watching".to_vec()).await,
+        Err(DeviceSessionError::Session(SessionError::Watching))
+    ));
+    assert!(matches!(
+        phone.resize(size).await,
+        Err(DeviceSessionError::Session(SessionError::Watching))
+    ));
+    lock(&bindings.0).remove(&(first_connection, id));
+    assert!(matches!(
+        phone.take_control(),
+        Err(DeviceSessionError::NotAuthorized)
+    ));
+    drop(phone);
+
+    lock(&bindings.0).insert((reconnected, id), DeviceAccess::MayTakeControl);
+    let (_, mut phone) = h
+        .sessions
+        .attach_authorized_device(reconnected, id)
+        .unwrap();
+    assert!(matches!(
+        phone.resize(size).await,
+        Err(DeviceSessionError::Session(SessionError::Watching))
+    ));
+    assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
+    phone.take_control().unwrap();
+    assert!(matches!(
+        tablet.write(b"old".to_vec()).await,
+        Err(DeviceSessionError::Session(SessionError::Watching))
+    ));
+    assert!(matches!(
+        tablet.resize(size).await,
+        Err(DeviceSessionError::Session(SessionError::Watching))
+    ));
+    phone.write(b"reconnected".to_vec()).await.unwrap();
+    phone.resize(next_size).await.unwrap();
+    for expected in [
+        TerminalInput::Data(b"reconnected".to_vec()),
+        TerminalInput::Resize(next_size),
+    ] {
+        assert_eq!(
+            remote.input.recv().await.unwrap().at_writer().unwrap().0,
+            expected
+        );
+    }
+
+    lock(&bindings.0).remove(&(reconnected, id));
+    assert!(matches!(
+        phone.write(b"closed".to_vec()).await,
+        Err(DeviceSessionError::NotAuthorized)
+    ));
+    assert!(matches!(
+        phone.resize(size).await,
+        Err(DeviceSessionError::NotAuthorized)
+    ));
+    assert!(matches!(
+        h.sessions.attach_authorized_device(reconnected, id),
+        Err(DeviceSessionError::NotAuthorized)
+    ));
+    assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn operations_on_unknown_session_return_not_found() {
     let h = Harness::new(config());
     let ghost = SessionId::new(999);
