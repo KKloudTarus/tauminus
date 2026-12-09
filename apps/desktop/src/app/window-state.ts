@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import type { PathSource } from "@/features/complete/path-suggestions.ts";
 import type { CloudMachinesClient } from "@/ipc/cloud-machines.ts";
 import type {
@@ -218,7 +219,7 @@ export interface LaunchPlace {
 }
 
 export interface TabLauncher {
-  readonly taskCheckout?: import("@/ipc/projects.ts").TaskCheckoutSelection;
+  readonly taskCheckout?: TaskCheckoutSelection;
   readonly worktreeUnavailable?: string;
   readonly at: MenuAnchor;
   readonly target: NewTabTarget;

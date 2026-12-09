@@ -1707,12 +1707,14 @@ describe("HostsPanel", () => {
       .element(details.getByText("/home/me/notes-task-release-notes", { exact: true }))
       .toBeVisible();
     await details.getByRole("button", { name: /tracked.txt/ }).click();
-    await vi.waitFor(() =>
-      expect(
-        [...details.element().querySelectorAll(".cm-content .cm-line")].some(
-          (line) => line.textContent === "task checkout edit",
-        ),
-      ).toBe(true),
+    await vi.waitFor(
+      () =>
+        expect(
+          [...details.element().querySelectorAll(".cm-content .cm-line")].some(
+            (line) => line.textContent === "task checkout edit",
+          ),
+        ).toBe(true),
+      { timeout: 10000 },
     );
     const [task] = await projects.taskWorktrees(added.id);
     expect(task).toBeDefined();

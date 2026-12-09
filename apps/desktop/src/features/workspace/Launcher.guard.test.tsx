@@ -3,6 +3,7 @@
 
 import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
+import { userEvent } from "vitest/browser";
 
 import { Root } from "@/app/Root.tsx";
 import { Workbench } from "@/app/workbench.ts";
@@ -233,22 +234,28 @@ it("starts only the selected installed agent in the chosen task folder", async (
     identity: "reviewed-checkout",
   };
   const request = vi.spyOn(shell.tabs, "openPlainAgent");
-  const menu = await render(
-    <Launcher
-      shell={shell}
-      launcher={{
-        at: { x: 0, y: 0, opener: document.body },
-        menuId: undefined,
-        fromStrip: false,
-        target: { kind: "project", project },
-        taskCheckout: selection,
-      }}
-    />,
-  );
-  const option = menu.getByRole("menuitem", { name: "OpenCode", exact: true });
-  await expect.element(option).toBeVisible();
+  const showPicker = () =>
+    render(
+      <Launcher
+        shell={shell}
+        launcher={{
+          at: { x: 0, y: 0, opener: document.body },
+          menuId: undefined,
+          fromStrip: false,
+          target: { kind: "project", project },
+          taskCheckout: selection,
+        }}
+      />,
+    );
+  const first = await showPicker();
+  await expect
+    .element(first.getByRole("menuitem", { name: "OpenCode", exact: true }))
+    .toBeVisible();
+  await userEvent.keyboard("{Escape}");
   expect(request).not.toHaveBeenCalled();
-  await option.click();
+  await first.unmount();
+  const reopened = await showPicker();
+  await reopened.getByRole("menuitem", { name: "OpenCode", exact: true }).dblClick();
   await vi.waitFor(() =>
     expect(request.mock.calls.map(([launch]) => launch)).toEqual([
       expect.objectContaining({

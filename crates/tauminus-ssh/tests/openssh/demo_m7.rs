@@ -302,6 +302,8 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .await
             .is_err()
     );
+    let (_, offline) = open(Arc::new(Connections::new(Arc::new(repo.client.connector.clone())))).await;
+    assert!(offline.open_plain_agent(host, Some(&lease), SIZE(), &command, None).await.is_err());
     assert!(!marker.exists());
     let mut stream = access
         .open_plain_agent(host, Some(&lease), SIZE(), &command, None)

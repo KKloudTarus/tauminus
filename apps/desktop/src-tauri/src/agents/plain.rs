@@ -12,7 +12,7 @@ use tauminus_app::ports::AgentRuntimeError;
 use tauminus_app::{LocalShells, PlainStaging, SessionManager};
 use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
-use tauri::State;
+use tauri::{Manager as _, State};
 use tauri::ipc::Channel;
 
 use super::{
@@ -188,7 +188,7 @@ impl Start {
                     };
                     #[cfg(not(windows))]
                     let _ = checkout;
-                    local.launch_agent(&process, size).map_err(launch_error)
+                    local.launch_agent(&process, size).map_err(CommandError::from)
                 })
                 .await
                 .map_err(launch_error)??;
@@ -220,11 +220,10 @@ impl Start {
     clippy::too_many_arguments,
     reason = "Tauri injects separate services and terminal channels"
 )]
-pub(crate) async fn agent_open_plain(
-    projects: State<'_, crate::projects::ProjectsState>,
+pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     agents: State<'_, AgentsState>,
     sessions: State<'_, Arc<SessionManager>>,
-    shells: State<'_, LocalShells>,
     preflight: State<'_, crate::preflight::PreflightState>,
     hosts: State<'_, crate::hosts::Hosts>,
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
@@ -233,6 +232,7 @@ pub(crate) async fn agent_open_plain(
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
+    let shells = app.state::<LocalShells>();
     let selection = request.task_checkout.clone();
     let mut request: StartRequest = request.try_into()?;
     let size = TerminalSize::try_from(size)?;
@@ -277,7 +277,7 @@ pub(crate) async fn agent_open_plain(
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
     let selected = if let Some(selection) = selection {
-        Some(selection.agent_target(&projects, &request).await?)
+        Some(selection.agent_target(&app.state::<crate::projects::ProjectsState>(), &request).await?)
     } else {
         None
     };

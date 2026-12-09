@@ -12,7 +12,7 @@ import type { AgentCapabilitiesView, AgentKeyView } from "@/ipc/agents.ts";
 import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
 import { HOME_PROJECT } from "./workspace.ts";
 import { tauriLinks } from "@/ipc/links.ts";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore, useRef } from "react";
 
 import { type Workbench } from "@/app/workbench.ts";
 import { type LaunchPlace, type TabLauncher } from "@/app/window-state.ts";
@@ -276,6 +276,7 @@ export function Launcher({
     };
   }, [hostId, shell]);
 
+  const submittedTask = useRef<TabLauncher | undefined>(undefined);
   const launch = async (group: string) => {
     const store = shell.inventory;
     const current = shell.tabs.launchPlace(target);
@@ -283,6 +284,10 @@ export function Launcher({
     if (taskCheckout && current.path !== taskCheckout.projectPath) {
       shell.hosts.notify("The selected project changed. Reopen Task worktrees.");
       return;
+    }
+    if (taskCheckout) {
+      if (submittedTask.current === launcher) return;
+      submittedTask.current = launcher;
     }
     const project = target.kind === "project" ? target.project.id : null;
     try {

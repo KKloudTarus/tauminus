@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { TaskWorktreeView } from "@/ipc/projects.ts";
 import type {
   AgentStartView,
   AnswerSpec,
@@ -699,11 +700,7 @@ export class TabController {
     return this.newLocalTerminal(shell);
   }
 
-  openTaskAgentPicker(
-    opener: HTMLElement,
-    project: ProjectView,
-    task: import("@/ipc/projects.ts").TaskWorktreeView,
-  ): void {
+  openTaskAgentPicker(opener: HTMLElement, project: ProjectView, task: TaskWorktreeView): void {
     const current = this.#currentProject(project);
     if (!task.identity || !current || current.path !== project.path) {
       this.#app.hosts.notify("The selected checkout changed. Reopen Task worktrees.");
