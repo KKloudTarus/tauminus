@@ -113,6 +113,39 @@ it("drafts from staged changes, preserves edits and only commits on confirmation
   );
 });
 
+it("prepares an editable PR description from the selected base on a clean checkout", async () => {
+  const git = new FakeGitClient();
+  const status = await git.status("p", "manual");
+  vi.spyOn(git, "status").mockResolvedValue({ ...status, entries: [] });
+  const read = vi
+    .spyOn(git, "pullRequestText")
+    .mockRejectedValueOnce(new Error("Base branch not found in this checkout"))
+    .mockResolvedValueOnce("## Summary\n\nOnly committed changes.");
+  const commit = vi.spyOn(git, "commit");
+  const { view } = await setup(git);
+  await view.getByRole("button", { name: "Draft pull request" }).click();
+  const base = view.getByRole("textbox", { name: "Base branch" });
+  await base.fill("missing");
+  const generate = view.getByRole("button", { name: "Generate from committed changes" });
+  await generate.click();
+  await expect
+    .element(view.getByRole("alert"))
+    .toHaveTextContent("Base branch not found in this checkout");
+  await base.fill("refs/remotes/origin/main");
+  await generate.click();
+  const draft = view.getByRole("textbox", { name: "Pull request description" });
+  await expect.element(draft).toHaveValue("## Summary\n\nOnly committed changes.");
+  await draft.fill("Edited description");
+  await view.getByRole("button", { name: "Draft pull request" }).click();
+  await view.getByRole("button", { name: "Draft pull request" }).click();
+  await expect.element(draft).toHaveValue("Edited description");
+  expect(read.mock.calls).toEqual([
+    ["p", "missing"],
+    ["p", "refs/remotes/origin/main"],
+  ]);
+  expect(commit).not.toHaveBeenCalled();
+});
+
 it("refreshes for a successful project file save and project command end", async () => {
   const { git, view } = await setup();
   await expect.element(view.getByText("Resolve", { exact: true })).toBeVisible();

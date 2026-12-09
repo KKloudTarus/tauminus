@@ -39,6 +39,12 @@ function invalid(message: string): SessionCommandError {
 }
 
 export class FakeGitClient implements GitClient {
+  async pullRequestText(projectId: string, base: string): Promise<string> {
+    const branch = this.#project(projectId).branch.name;
+    if (base === branch || !branch) throw invalid("No branch comparison is available");
+    return `## Summary\n\nCompare ${branch} with ${base}.\n`;
+  }
+
   readonly #projects = new Map<string, GitStatusView>();
   readonly #tracked = new Map<string, Set<string>>();
 

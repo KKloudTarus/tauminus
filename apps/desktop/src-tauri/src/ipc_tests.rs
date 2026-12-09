@@ -4254,6 +4254,66 @@ fn git_ipc_round_trips_unborn_index_diffs_and_commit() {
     );
 }
 
+#[test]
+fn pull_request_text_tracks_only_committed_branch_changes() {
+    let Some((app, scratch)) = app_with_saved_credentials(
+        "git-pr-draft",
+        pull_request_text_tracks_only_committed_branch_changes,
+    ) else {
+        return;
+    };
+    let root = scratch.0.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Tauminus test"],
+        &["config", "user.email", "tauminus@example.test"],
+        &["config", "commit.gpgSign", "false"],
+        &["commit", "--allow-empty", "-m", "base"],
+        &["switch", "-c", "topic"],
+    ] {
+        run_test_git(&root, args);
+    }
+    let id = git_test_project(&app, &root);
+    let draft = |base: &str| {
+        call(
+            &app,
+            "git_pull_request_text",
+            json!({"projectId":id,"base":base}),
+        )
+    };
+    assert!(draft("main").is_err());
+    std::fs::write(root.join("included.txt"), "new line\n").unwrap();
+    run_test_git(&root, &["add", "included.txt"]);
+    run_test_git(&root, &["commit", "-m", "add included"]);
+    run_test_git(&root, &["switch", "main"]);
+    std::fs::write(root.join("base-only.txt"), "unrelated\n").unwrap();
+    run_test_git(&root, &["add", "base-only.txt"]);
+    run_test_git(&root, &["commit", "-m", "advance base"]);
+    run_test_git(&root, &["switch", "topic"]);
+    std::fs::write(root.join("staged-only.txt"), "private\n").unwrap();
+    run_test_git(&root, &["add", "staged-only.txt"]);
+    let before = run_test_git(&root, &["status", "--porcelain"]);
+    let result = draft("main").unwrap();
+    let text = result.as_str().unwrap();
+    assert!(text.contains("included.txt  (+1, -0)"));
+    assert!(
+        !text.contains("staged-only") && !text.contains("base-only") && !text.contains("private")
+    );
+    run_test_git(&root, &["update-ref", "refs/remotes/origin/main", "main"]);
+    run_test_git(&root, &["pack-refs", "--all", "--prune"]);
+    let remote = draft("refs/remotes/origin/main").unwrap();
+    let remote = remote.as_str().unwrap();
+    assert!(remote.contains("Base: refs/remotes/origin/main"));
+    assert!(remote.contains("included.txt  (+1, -0)"));
+    assert!(!remote.contains("staged-only") && !remote.contains("base-only"));
+    assert!(draft("main~1").is_err());
+    assert!(draft("missing").is_err());
+    assert_eq!(before, run_test_git(&root, &["status", "--porcelain"]));
+    run_test_git(&root, &["checkout", "--detach"]);
+    assert!(draft("main").is_err());
+}
+
 fn run_test_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
     let result = tauri::async_runtime::block_on(async {
         tokio::process::Command::new("git")

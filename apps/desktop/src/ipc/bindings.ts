@@ -1095,6 +1095,7 @@ export const commands = {
 	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
 	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
 	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
+	gitPullRequestText: (projectId: string, base: string) => typedError<string, CommandError>(__TAURI_INVOKE("git_pull_request_text", { projectId, base })),
 	appLifecycleStatus: () => __TAURI_INVOKE<LifecycleStatus>("app_lifecycle_status"),
 	appLifecycleWatch: (events: Channel<LifecycleEvent>) => __TAURI_INVOKE<void>("app_lifecycle_watch", { events }),
 	appWindowMinimize: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_minimize")),

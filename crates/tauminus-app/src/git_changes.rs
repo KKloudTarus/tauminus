@@ -28,6 +28,7 @@ use crate::ports::{
     sha256_hex,
 };
 use crate::project_files::ProjectScope;
+mod pull_request;
 
 const SMALL_OUTPUT: usize = 16 * 1024;
 const MAX_BATCH_BYTES: usize = 6 * 1024;

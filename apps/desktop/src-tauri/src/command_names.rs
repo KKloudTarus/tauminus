@@ -309,6 +309,7 @@ const COMMANDS: &[&str] = &[
     "git_stage",
     "git_unstage",
     "git_commit",
+    "git_pull_request_text",
     "app_lifecycle_status",
     "app_lifecycle_watch",
     "app_window_minimize",

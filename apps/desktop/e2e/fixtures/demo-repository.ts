@@ -16,6 +16,7 @@ declare global {
     m7Stage: Repository["stage"];
     m7Unstage: Repository["unstage"];
     m7Commit: Repository["commit"];
+    m7PullRequestText: Repository["pullRequestText"];
     m7Saved: Repository["saved"];
   }
 }
@@ -121,6 +122,11 @@ export async function demoRepository(page: Page, root: string, original: string)
         },
       };
     },
+    pullRequestText: async (project, base) => {
+      verify(project);
+      if (base !== "main") throw Error("Base branch not found in this checkout");
+      throw Error("This branch has no committed changes relative to the base");
+    },
     stage: async (project, paths) => {
       verify(project, paths);
       await git("add", "--", ...paths);
@@ -145,6 +151,7 @@ export async function demoRepository(page: Page, root: string, original: string)
     page.exposeFunction("m7Stage", repo.stage),
     page.exposeFunction("m7Unstage", repo.unstage),
     page.exposeFunction("m7Commit", repo.commit),
+    page.exposeFunction("m7PullRequestText", repo.pullRequestText),
     page.exposeFunction("m7Saved", repo.saved),
   ]);
   await page.addInitScript(() => {
@@ -154,6 +161,7 @@ export async function demoRepository(page: Page, root: string, original: string)
       stage: (...args) => window.m7Stage(...args),
       unstage: (...args) => window.m7Unstage(...args),
       commit: (...args) => window.m7Commit(...args),
+      pullRequestText: (...args) => window.m7PullRequestText(...args),
       saved: (...args) => window.m7Saved(...args),
     };
   });

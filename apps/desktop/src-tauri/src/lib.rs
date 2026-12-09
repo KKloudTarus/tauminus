@@ -383,6 +383,7 @@ macro_rules! registered_commands {
             git::git_stage,
             git::git_unstage,
             git::git_commit,
+            git::git_pull_request_text,
             lifecycle::app_lifecycle_status::<tauri::Wry>,
             lifecycle::app_lifecycle_watch,
             lifecycle::app_window_minimize::<tauri::Wry>,

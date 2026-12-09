@@ -300,6 +300,7 @@
     "allow-git-stage",
     "allow-git-unstage",
     "allow-git-commit",
+    "allow-git-pull-request-text",
     "allow-app-lifecycle-status",
     "allow-app-lifecycle-watch",
     "allow-app-window-minimize",

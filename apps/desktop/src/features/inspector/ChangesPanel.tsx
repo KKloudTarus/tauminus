@@ -14,6 +14,7 @@ import { onGitRefresh, notifyGitRefresh } from "@/ipc/git-refresh.ts";
 
 import { gitRoot } from "./git-root.ts";
 import { stagedMessage } from "./staged-message.ts";
+import { PullRequestDraft } from "./PullRequestDraft.tsx";
 const groups = ["Merge conflicts", "Staged", "Changes", "Unversioned files"] as const;
 const groupOf = (entry: GitStatusEntryView) =>
   entry.state === "conflicted"
@@ -228,6 +229,13 @@ export function ChangesPanel({
           {status.stale && <p>Offline. Showing last known Git status.</p>}
           {status.truncated && <p>Partial status. Git omitted some paths.</p>}
           {!rows.length && !status.stale && !status.truncated && <p>Working tree clean</p>}
+          {status.branch.name && status.branch.oid && !status.stale && (
+            <PullRequestDraft
+              key={JSON.stringify([project, projectRoot, status.branch.name, status.branch.oid])}
+              git={git}
+              project={project}
+            />
+          )}
           {groups.map((group) => {
             const items = rows.filter((e) => groupOf(e) === group);
             if (!items.length) return null;
