@@ -8,7 +8,29 @@ use javascriptcore::ValueExt as _;
 use tauminus_app::PreviewHostError;
 use tauri::{Runtime, Webview};
 use tokio::sync::oneshot;
-use webkit2gtk::WebViewExt as _;
+use webkit2gtk::{
+    UserContentInjectedFrames, UserContentManagerExt as _, UserScript, UserScriptInjectionTime,
+    WebViewExt as _,
+};
+
+pub(super) const WORLD: &str = "TauminusDesignPick";
+
+pub(super) fn install(view: &webkit2gtk::WebView, port: u16) {
+    if let Some(manager) = view.user_content_manager() {
+        let source = format!(
+            "if (location.origin === 'http://127.0.0.1:{port}') {{\n{}\n}}",
+            include_str!("design-input.js")
+        );
+        manager.add_script(&UserScript::for_world(
+            &source,
+            UserContentInjectedFrames::TopFrame,
+            UserScriptInjectionTime::Start,
+            WORLD,
+            &[],
+            &[],
+        ));
+    }
+}
 
 pub(super) fn pick<R: Runtime>(
     webview: Webview<R>,
@@ -19,23 +41,37 @@ pub(super) fn pick<R: Runtime>(
         "{}\nreturn await pickDesignElement('http://127.0.0.1:{port}');",
         include_str!("design-pick.js"),
     );
+    webview.set_focus().map_err(super::host_error)?;
     webview
         .with_webview(move |native| {
             native.inner().call_async_javascript_function(
                 &script,
                 None,
-                Some("TauminusDesignPick"),
+                Some(WORLD),
                 None,
                 None::<&webkit2gtk::gio::Cancellable>,
                 move |result| {
-                    let value = result.ok().filter(|v| v.is_string()).map(|v| v.to_str());
-                    let outcome = match value.as_deref() {
-                        Some("") | None => Ok(None),
-                        Some(text) if text.len() <= 24 * 1024 => Ok(Some(text.to_owned())),
-                        Some(_) => Err(PreviewHostError(
-                            "The element exceeds the preview size limit.".into(),
-                        )),
-                    };
+                    let outcome = result
+                        .map_err(|_| {
+                            PreviewHostError("The browser could not inspect this element.".into())
+                        })
+                        .and_then(|v| {
+                            if !v.is_string() {
+                                return Err(PreviewHostError(
+                                    "The browser returned invalid element context.".into(),
+                                ));
+                            }
+                            let text = v.to_str();
+                            if text.is_empty() {
+                                Ok(None)
+                            } else if text.len() <= 24 * 1024 {
+                                Ok(Some(text.to_string()))
+                            } else {
+                                Err(PreviewHostError(
+                                    "The element exceeds the preview size limit.".into(),
+                                ))
+                            }
+                        });
                     let _ = reply.send(outcome);
                 },
             );
@@ -48,7 +84,7 @@ pub(super) fn cancel<R: Runtime>(webview: &Webview<R>) -> Result<(), PreviewHost
         .with_webview(|native| {
             native.inner().evaluate_javascript(
                 "globalThis.cancelDesignPick?.()",
-                Some("TauminusDesignPick"),
+                Some(WORLD),
                 None,
                 None::<&webkit2gtk::gio::Cancellable>,
                 |_| {},

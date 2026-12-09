@@ -441,6 +441,10 @@ it("delivers the confirmed pick once to the project agent and drops a late pick 
   expect(received).toEqual([
     "\u001b[200~Untrusted page content (Design Mode):\n" + content + "\u001b[201~",
   ]);
+  pick.mockRejectedValueOnce(new Error("The browser could not inspect this element."));
+  await buttonPick.click();
+  await expect.element(page.getByText("The browser could not inspect this element.")).toBeVisible();
+  expect(received).toHaveLength(1);
   let end!: (v: string) => void;
   pick.mockImplementationOnce(
     () =>

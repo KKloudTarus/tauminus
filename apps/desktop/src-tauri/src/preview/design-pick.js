@@ -25,23 +25,20 @@ async function pickDesignElement(expectedOrigin) {
     "OPTION",
   ]);
   const safeTags = new Set(
-    "a abbr article aside b blockquote button code dd details div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header i img label legend li main nav ol p pre section small span strong summary table tbody td th thead tr ul".split(
+    "a abbr article aside b blockquote button code dd details div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header i img label legend li main mark nav ol p pre section small span strong summary table tbody td th thead time tr ul".split(
       " ",
     ),
   );
-  const clean = (s, n) =>
-    s
-      .slice(0, n)
-      .replace(/[\p{Cc}\p{Cf}]/gu, " ")
-      .trim();
+  const fallbackOnly = new Set(["canvas", "video", "audio"]);
+  const printable = (s) => s.replace(/[\p{Cc}\p{Cf}]/gu, " ");
+  const clean = (s, n) => printable(s.slice(0, n)).trim();
   const escape = (s) =>
     s
       .replaceAll("&", "&amp;")
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;")
       .replaceAll('"', "&quot;");
-  function hidden(el) {
-    const css = getComputedStyle(el);
+  function hidden(el, css) {
     const clips = (overflow) => ["hidden", "clip", "scroll", "auto"].includes(overflow);
     return (
       el.isContentEditable ||
@@ -56,11 +53,88 @@ async function pickDesignElement(expectedOrigin) {
       (clips(css.overflowY) && el.clientHeight === 0)
     );
   }
-  function snapshot(el) {
-    if (!(el instanceof HTMLElement) || !safeTags.has(el.localName)) return "";
-    const selector = [];
+  // WebKit can return a hit even for a zero-area circle or polygon on inline
+  // content. Only export descendants when their clipping region is known.
+  // Undefined is unrestricted; null means the shape cannot be established.
+  function paintClip(el, css, inherited) {
+    if (inherited === null) return null;
+    const clipX = css.overflowX !== "visible";
+    const clipY = css.overflowY !== "visible";
+    if (!clipX && !clipY && css.clipPath === "none" && css.clip === "auto") return inherited;
+    if (css.clip !== "auto") return null;
     for (let node = el; node; node = node.parentElement) {
-      if (selector.length === 32 || hidden(node) || skip.has(node.tagName.toUpperCase())) return "";
+      const style = getComputedStyle(node);
+      if (style.transform !== "none" || style.rotate !== "none" || style.scale !== "none" ||
+          (style.zoom && style.zoom !== "1" && style.zoom !== "normal")) return null;
+    }
+    const box = el.getBoundingClientRect();
+    let left = inherited?.left ?? -Infinity;
+    let right = inherited?.right ?? Infinity;
+    let top = inherited?.top ?? -Infinity;
+    let bottom = inherited?.bottom ?? Infinity;
+    if (clipX) {
+      left = Math.max(left, box.left + el.clientLeft);
+      right = Math.min(right, box.left + el.clientLeft + el.clientWidth);
+    }
+    if (clipY) {
+      top = Math.max(top, box.top + el.clientTop);
+      bottom = Math.min(bottom, box.top + el.clientTop + el.clientHeight);
+    }
+    let ellipse = inherited?.ellipse;
+    if (css.clipPath !== "none") {
+      const offset = (value, extent) => {
+        if (!/^-?(?:\d+\.?\d*|\.\d+)(?:%|px)$/.test(value)) return NaN;
+        return value.endsWith("%") ? parseFloat(value) * extent / 100 : parseFloat(value);
+      };
+      const inset = /^inset\(([-.\d%px\s]+)\)(?: border-box)?$/.exec(css.clipPath);
+      if (inset) {
+        const [t, r = t, b = t, l = r] = inset[1].trim().split(/\s+/);
+        left = Math.max(left, box.left + offset(l, box.width));
+        right = Math.min(right, box.right - offset(r, box.width));
+        top = Math.max(top, box.top + offset(t, box.height));
+        bottom = Math.min(bottom, box.bottom - offset(b, box.height));
+      } else {
+        const curve = /^(circle|ellipse)\(([^()]*)\)(?: border-box)?$/.exec(css.clipPath);
+        if (!curve || (ellipse && ellipse.owner !== el)) return null;
+        const [radii, position = "50% 50%"] = curve[2].split(/\s+at\s+/);
+        const [cx, cy] = position.trim().split(/\s+/);
+        const [a, b] = radii.trim().split(/\s+/);
+        const circle = curve[1] === "circle";
+        const rx = offset(a, circle ? Math.hypot(box.width, box.height) / Math.SQRT2 : box.width);
+        const ry = circle ? rx : offset(b, box.height);
+        const x = box.left + offset(cx, box.width);
+        const y = box.top + offset(cy, box.height);
+        if (![x, y, rx, ry].every(Number.isFinite)) return null;
+        ellipse = { owner: el, x, y, rx, ry };
+      }
+    }
+    return { left, right, top, bottom, ellipse };
+  }
+  function visibleInClip(rects, clip) {
+    for (let i = 0; i < Math.min(rects.length, 16); i++) {
+      const box = rects[i];
+      const left = Math.max(box.left, clip.left), right = Math.min(box.right, clip.right);
+      const top = Math.max(box.top, clip.top), bottom = Math.min(box.bottom, clip.bottom);
+      if (!(left < right && top < bottom)) continue;
+      if (!clip.ellipse) return true;
+      const { x, y, rx, ry } = clip.ellipse;
+      if (rx <= 0 || ry <= 0) continue;
+      // The nearest point of this text rectangle must be inside the ellipse.
+      const dx = Math.max(left - x, 0, x - right) / rx;
+      const dy = Math.max(top - y, 0, y - bottom) / ry;
+      if (dx * dx + dy * dy < 1) return true;
+    }
+    return false;
+  }
+  function snapshot(el) {
+    if (!(el instanceof HTMLElement)) return "";
+    const selector = [];
+    let clip;
+    for (let node = el; node; node = node.parentElement) {
+      const css = getComputedStyle(node);
+      if (selector.length === 32 || hidden(node, css) || skip.has(node.tagName.toUpperCase()) ||
+          (node !== el && fallbackOnly.has(node.localName))) return "";
+      clip = paintClip(node, css, clip);
       let index = 1;
       for (
         let sibling = node.previousElementSibling;
@@ -71,17 +145,29 @@ async function pickDesignElement(expectedOrigin) {
       }
       selector.unshift(CSS.escape(node.localName.slice(0, 80)) + ":nth-child(" + index + ")");
     }
+    if (clip && !visibleInClip(el.getClientRects(), clip)) return "";
     let remaining = 4096;
     let nodes = 160;
-    function html(node, depth) {
+    function html(node, depth, clip) {
       if (--nodes < 0 || remaining < 100 || depth > 12) return "";
       if (node.nodeType === Node.TEXT_NODE) {
-        const text = escape(clean(node.substringData(0, 180), 180)).slice(0, remaining);
+        const raw = node.substringData(0, 180);
+        if (clip) {
+          const range = document.createRange();
+          range.setStart(node, 0);
+          range.setEnd(node, raw.length);
+          if (!visibleInClip(range.getClientRects(), clip)) return "";
+        }
+        const text = escape(printable(raw)).slice(0, remaining);
         remaining -= text.length;
         return text;
       }
-      if (!(node instanceof HTMLElement) || skip.has(node.tagName.toUpperCase()) || hidden(node))
-        return "";
+      if (!(node instanceof HTMLElement) || skip.has(node.tagName.toUpperCase())) return "";
+      const css = getComputedStyle(node);
+      if (hidden(node, css)) return "";
+      clip = paintClip(node, css, clip);
+      if (clip === null) return "";
+      if (clip && css.display !== "contents" && !visibleInClip(node.getClientRects(), clip)) return "";
       const tag = safeTags.has(node.localName) ? node.localName : "span";
       const close = tag === "img" ? "" : "</" + tag + ">";
       let open = "<" + tag;
@@ -92,6 +178,7 @@ async function pickDesignElement(expectedOrigin) {
       open += ">";
       if (open.length + close.length > remaining) return "";
       remaining -= open.length + close.length;
+      if (fallbackOnly.has(node.localName)) return open + close;
       let inner = "";
       const collapsed = node instanceof HTMLDetailsElement && !node.open;
       for (
@@ -104,7 +191,7 @@ async function pickDesignElement(expectedOrigin) {
           nodes--;
           continue;
         }
-        inner += html(child, depth + 1);
+        inner += html(child, depth + 1, clip);
         if (collapsed) break;
       }
       return open + inner + close;
@@ -129,39 +216,34 @@ async function pickDesignElement(expectedOrigin) {
     ]) {
       styles[name] = clean(css.getPropertyValue(name), 100);
     }
-    return JSON.stringify({ selector: selector.join(" > "), html: html(el, 0), styles });
+    // A directly picked element under a complex clip still has a selector and
+    // computed styles. Its neutral markup carries no unverified page text.
+    const tag = safeTags.has(el.localName) ? el.localName : "span";
+    const markup = clip === null ? (tag === "img" ? "<img>" : "<" + tag + "></" + tag + ">") : html(el, 0, clip);
+    return JSON.stringify({ selector: selector.join(" > "), html: markup, styles });
   }
-  return await new Promise((resolve) => {
-    function finish(value) {
+  return await new Promise((resolve, reject) => {
+    function cleanup() {
       clearTimeout(timer);
-      window.removeEventListener("click", pick, true);
-      window.removeEventListener("keydown", key, true);
+      release();
       window.removeEventListener("pagehide", cancel, true);
       delete globalThis.cancelDesignPick;
-      resolve(value);
     }
-    const cancel = () => finish("");
-    function pick(event) {
-      if (!event.isTrusted || event.button !== 0) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
+    function cancel() {
+      cleanup();
+      resolve("");
+    }
+    function select(target) {
+      cleanup();
       try {
-        finish(snapshot(event.target));
-      } catch {
-        cancel();
+        resolve(snapshot(target));
+      } catch (error) {
+        reject(error);
       }
     }
-    function key(event) {
-      if (event.isTrusted && event.key === "Escape") {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        cancel();
-      }
-    }
+    const release = globalThis.armDesignInput(select, cancel);
     const timer = setTimeout(cancel, 30000);
     globalThis.cancelDesignPick = cancel;
-    window.addEventListener("click", pick, true);
-    window.addEventListener("keydown", key, true);
     window.addEventListener("pagehide", cancel, true);
   });
 }

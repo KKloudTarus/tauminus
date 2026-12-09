@@ -310,7 +310,21 @@ fn serve(
 <details><summary>Visible summary</summary>collapsed-text<span>collapsed-child</span><summary>extra-summary</summary></details>
 <details open><summary>Expanded</summary>visible-expanded-content</details>
 <div contenteditable="true" role="textbox"><span>editable-sample</span></div>
-<div style="height:0;overflow:hidden">clipped-sample</div></section><script>
+<div style="height:0;overflow:hidden">clipped-sample</div>
+<span style="clip-path:inset(50%)">path-hidden-sample</span><canvas>canvas-fallback-sample</canvas>
+<span style="display:inline-block;clip-path:inset(0 98% 0 0)">narrow-visible-sample</span>
+<span style="display:inline-block;clip-path:inset(0 50%)">one-axis-hidden-sample</span>
+<span style="pointer-events:none">pointer-transparent-sample</span>
+<span style="display:inline-block;pointer-events:none;clip-path:ellipse(90% 100%)">visible-ellipse-label</span>
+<span style="position:relative;display:inline-block;width:100px;height:20px;clip-path:circle(2px at 2px 2px)"><span style="position:absolute;left:70px">unpainted-circle-corner</span></span>
+<p>Hello <strong>world</strong> again</p></section>
+<time style="position:absolute;left:160px;top:5px;width:95px;height:30px">14:30</time>
+<mark style="position:absolute;left:280px;top:5px;width:90px;height:30px">Updated</mark>
+<button id="inspect" data-presses="0" style="position:absolute;left:5px;top:55px">Inspect control</button><script>
+const control = document.getElementById("inspect");
+window.addEventListener("pointerdown", e => {
+  if (e.target === control) { control.dataset.presses = String(Number(control.dataset.presses) + 1); control.textContent = "Activated"; }
+}, true);
 const marker = "script-sample";
 fetch('/report?who=design-ready',{method:'POST',body:'true'});
 </script></main>"##,
@@ -1122,6 +1136,74 @@ mod private {
     }
 }
 
+fn design_value(app: &mut App<Wry>, host: &TauriPreviewHost<Wry>, script: &'static str) -> String {
+    use javascriptcore::ValueExt as _;
+    use webkit2gtk::WebViewExt as _;
+    let (send, result) = channel();
+    host.webview("preview-1")
+        .unwrap()
+        .with_webview(move |view| {
+            view.inner().evaluate_javascript(
+                script,
+                Some(design_pick::WORLD),
+                None,
+                None::<&webkit2gtk::gio::Cancellable>,
+                move |value| {
+                    send.send(value.map(|v| v.to_str().to_string())).unwrap();
+                },
+            );
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pump(app, 15);
+        if let Ok(value) = result.try_recv() {
+            return value.unwrap();
+        }
+        assert!(Instant::now() < deadline, "isolated world did not answer");
+    }
+}
+
+fn design_gesture(
+    app: &mut App<Wry>,
+    host: &TauriPreviewHost<Wry>,
+    port: u16,
+    point: Option<(f64, f64)>,
+) -> Option<String> {
+    let (send, mut receive) = tokio::sync::oneshot::channel();
+    host.pick_element("preview-1", port, send).unwrap();
+    let until = Instant::now() + Duration::from_secs(8);
+    while design_value(
+        app,
+        host,
+        "typeof globalThis.cancelDesignPick === 'function'",
+    ) != "true"
+    {
+        if let Ok(early) = receive.try_recv() {
+            panic!("picker ended before input: {early:?}");
+        }
+        assert!(Instant::now() < until, "picker did not arm");
+    }
+    let mut input = Command::new("xdotool");
+    match point {
+        Some((x, y)) => {
+            let point = screen_point(app, bounds().x + x, bounds().y + y);
+            input.args(["mousemove", &point[0], &point[1], "click", "1"]);
+        }
+        None => {
+            input.args(["key", "Escape"]);
+        }
+    }
+    assert!(input.status().unwrap().success());
+    loop {
+        pump(app, 20);
+        if let Ok(value) = receive.try_recv() {
+            return value.unwrap();
+        }
+        assert!(Instant::now() < until, "gesture did not finish the pick");
+    }
+}
+
 #[test]
 #[ignore = "needs WebKitGTK, Xvfb and xdotool"]
 fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
@@ -1141,24 +1223,7 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
             )
             .unwrap();
             assert_eq!(next_report(&mut app, &fixture, "design-ready", 10), true);
-            let (send, mut receive) = tokio::sync::oneshot::channel();
-            host.pick_element(label, fixture.port, send).unwrap();
-            let point = screen_point(&app, bounds().x + 35.0, bounds().y + 20.0);
-            let until = Instant::now() + Duration::from_secs(10);
-            let data = loop {
-                pump(&mut app, 80);
-                if let Ok(value) = receive.try_recv() {
-                    break value.unwrap().expect("a selected element");
-                }
-                assert!(Instant::now() < until, "no selected element");
-                assert!(
-                    Command::new("xdotool")
-                        .args(["mousemove", &point[0], &point[1], "click", "1"])
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-            };
+            let data = design_gesture(&mut app, &host, fixture.port, Some((35.0, 20.0))).unwrap();
             assert!(data.len() <= 24 * 1024);
             let payload: Value = serde_json::from_str(&data).unwrap();
             assert!(
@@ -1175,7 +1240,13 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
             );
             assert_eq!(payload["styles"]["color"], "rgb(12, 34, 56)");
             let html = payload["html"].as_str().unwrap();
+            assert!(html.contains("visible-ellipse-label"), "{html}");
             assert!(html.contains("Visible summary") && html.contains("visible-expanded-content"));
+            assert!(
+                html.contains("narrow-visible-sample")
+                    && html.contains("pointer-transparent-sample"),
+                "{html}"
+            );
             for omitted in [
                 "hidden-sample",
                 "collapsed-text",
@@ -1183,12 +1254,87 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 "extra-summary",
                 "editable-sample",
                 "clipped-sample",
+                "path-hidden-sample",
+                "one-axis-hidden-sample",
+                "unpainted-circle-corner",
+                "canvas-fallback-sample",
                 "comment-sample",
                 "script-sample",
                 "event-sample",
                 "field-sample",
             ] {
                 assert!(!data.contains(omitted), "{omitted}");
+            }
+            assert!(
+                html.contains("Hello <strong>world</strong> again"),
+                "{html}"
+            );
+            for (x, y, tag, visible) in [
+                (170.0, 15.0, "time", "14:30"),
+                (290.0, 15.0, "mark", "Updated"),
+                (20.0, 65.0, "button", "Inspect control"),
+            ] {
+                let data = design_gesture(&mut app, &host, fixture.port, Some((x, y))).unwrap();
+                let payload: Value = serde_json::from_str(&data).unwrap();
+                assert!(
+                    payload["selector"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{tag}:nth-child(")),
+                    "{payload}"
+                );
+                assert!(
+                    payload["html"].as_str().unwrap().contains(visible),
+                    "{payload}"
+                );
+                assert!(!payload["styles"]["color"].as_str().unwrap().is_empty());
+            }
+            let presses = "document.getElementById('inspect').dataset.presses";
+            assert_eq!(design_value(&mut app, &host, presses), "0");
+            let point = screen_point(&app, bounds().x + 20.0, bounds().y + 65.0);
+            assert!(
+                Command::new("xdotool")
+                    .args(["mousemove", &point[0], &point[1], "click", "1"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                pump(&mut app, 30);
+                let count = design_value(&mut app, &host, presses);
+                if count == "1" {
+                    break;
+                }
+                assert!(
+                    count == "0" && Instant::now() < deadline,
+                    "ordinary press count: {count}"
+                );
+            }
+
+            app.get_webview("main").unwrap().set_focus().unwrap();
+            assert!(design_gesture(&mut app, &host, fixture.port, None).is_none());
+            design_value(
+                &mut app,
+                &host,
+                "globalThis.armDesignInput = () => { throw new Error('test evaluation failure'); }; true",
+            );
+            let (send, mut reply) = tokio::sync::oneshot::channel();
+            host.pick_element(label, fixture.port, send).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                pump(&mut app, 20);
+                if let Ok(outcome) = reply.try_recv() {
+                    assert!(
+                        outcome.is_err(),
+                        "evaluation failure was reported as cancellation"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "evaluation failure was not returned"
+                );
             }
             host.close(label).unwrap();
         },

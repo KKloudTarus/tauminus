@@ -411,7 +411,8 @@ impl<R: Runtime> PreviewHost for TauriPreviewHost<R> {
             use webkit2gtk::{SettingsExt as _, WebViewExt as _};
             // Route script-initiated popups through the same deny-and-report
             // handler as clicked links. Otherwise WebKit silently drops them.
-            if let Err(error) = webview.with_webview(|platform| {
+            if let Err(error) = webview.with_webview(move |platform| {
+                design_pick::install(&platform.inner(), port);
                 if let Some(settings) = platform.inner().settings() {
                     settings.set_javascript_can_open_windows_automatically(true);
                 }
