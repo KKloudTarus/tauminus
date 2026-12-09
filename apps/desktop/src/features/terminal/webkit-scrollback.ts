@@ -269,8 +269,7 @@ function reuseHistory(service: BufferService, initial: Line): void {
     return row;
   }
 
-  function followRing(lines: Ring): void {
-    if (activeRing === lines) return;
+  function attachRing(lines: Ring): void {
     activeRing = lines;
     recent.clear();
     const recycle = lines.recycle.bind(lines);
@@ -328,7 +327,9 @@ function reuseHistory(service: BufferService, initial: Line): void {
       return;
     }
 
-    followRing(lines);
+    // Attaching captures recycle in a closure. Enter that scope only on a
+    // ring change, since a full terminal can scroll once every three bytes.
+    if (activeRing !== lines) attachRing(lines);
     const previous = pendingBlank;
     pendingBlank = archive(leaving, lines, ybase);
     const template = service._cachedBlankLine;

@@ -159,3 +159,27 @@ test("full repeated history retains independent wrap flags and reuses the live r
 });
 
 /* oxlint-enable eslint/no-underscore-dangle */
+
+test("a reset installs recycling on the replacement ring and trims the correct markers", async () => {
+  const options = { cols: 8, rows: 3, scrollback: 12, allowProposedApi: true };
+  const control = new HeadlessTerminal(options);
+  const candidate = new HeadlessTerminal(options);
+  optimizeWebKitScrollback(candidate);
+  const terminals = [control, candidate];
+  const writeBoth = (text: string) => Promise.all(terminals.map(write(text)));
+  try {
+    await writeBoth("a\r\n".repeat(25));
+    for (const term of terminals) term.reset();
+    await writeBoth("123456789\r\n".repeat(8));
+    const marks = terminals.map((term) => term.registerMarker(0));
+    await writeBoth("b\r\n".repeat(6));
+    expect(marks[1]?.line).toBe(marks[0]?.line);
+    expect(marks[1]?.isDisposed).toBe(false);
+    expect(historySnapshot(candidate)).toEqual(historySnapshot(control));
+    await writeBoth("c\r\n".repeat(20));
+    expect(marks.map((mark) => mark?.isDisposed)).toEqual([true, true]);
+    expect(historySnapshot(candidate)).toEqual(historySnapshot(control));
+  } finally {
+    for (const term of terminals) term.dispose();
+  }
+});
