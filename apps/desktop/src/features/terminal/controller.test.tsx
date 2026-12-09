@@ -2075,6 +2075,9 @@ describe("TerminalController completing the command being typed", () => {
 
   it.each([
     "same word",
+    "append after listing",
+    "erase before listing",
+    "erase after listing",
     "different prompt",
     "different project",
     "different folder",
@@ -2110,28 +2113,48 @@ describe("TerminalController completing the command being typed", () => {
         await new Promise<void>((done) => controller.terminal.write("", done));
       };
       const prompt = "\x1b]133;A\x07\x1b]7;file://db.example/work/src\x07$ \x1b]133;B\x07";
-      await show(prompt + "cat n");
+      const erase = change.startsWith("erase");
+      const listingFirst = change.endsWith("after listing");
+      const key = erase ? "\x7f" : "o";
+      await show(prompt + (erase ? "cat no" : "cat n"));
       const first = controller.complete();
       await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
-      controller.type("o");
-      await expect.poll(() => writtenTo(sessions)).toBe("o");
-      const before = scope.mock.calls.length;
-      const latest = controller.complete();
-      await vi.waitFor(() => expect(scope.mock.calls.length).toBeGreaterThan(before + 1));
-      await show("o");
+      controller.type(key);
+      await expect.poll(() => writtenTo(sessions)).toBe(key);
+      let settled = false;
+      const latest = controller.complete().then((opened) => {
+        settled = true;
+        return opened;
+      });
+      const beforeEcho: boolean[] = [];
+      if (listingFirst) {
+        held.resolve();
+        await first;
+        // Drain the completed listing callbacks without delivering any terminal output.
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        beforeEcho.push(controller.getCompletion() === undefined && !settled);
+        // An OSC title changes host output without echoing the edit.
+        await show("\x1b]2;still waiting\x07");
+        beforeEcho.push(controller.getCompletion() === undefined && !settled);
+      }
+      expect(beforeEcho).toEqual(listingFirst ? [true, true] : []);
+      await show(erase ? "\b \b" : "o");
       if (change === "different prompt") await show("\r\n" + prompt + "cat no");
       if (change === "different project") project = "replacement";
       if (change === "different folder") await show("/other");
       if (change === "different argument") await show(" no");
-      held.resolve();
+      if (!listingFirst) held.resolve();
       expect(await first).toBe(false);
-      expect(await latest).toBe(change === "same word");
+      const expected = erase ? ["nine.md", "notes.md"] : ["notes.md"];
+      const opened = change === "same word" || listingFirst || erase;
+      expect(await latest).toBe(opened);
       expect(list.mock.calls).toEqual([["server-project", "src"]]);
       expect(controller.getCompletion()?.items.map((item) => item.name) ?? []).toEqual(
-        change === "same word" ? ["notes.md"] : [],
+        opened ? expected : [],
       );
       controller.acceptCompletion();
-      await expect.poll(() => writtenTo(sessions)).toBe(change === "same word" ? "otes.md " : "o");
+      const suffix = erase ? "ine.md " : "tes.md ";
+      await expect.poll(() => writtenTo(sessions)).toBe(key + (opened ? suffix : ""));
     },
   );
 

@@ -147,6 +147,14 @@ export interface CompletionState {
   row: number;
 }
 
+interface PathEdit {
+  before: string;
+  to: number;
+  shortest: number;
+  longest: number;
+  erased: number;
+}
+
 /** What a pane shows about filling a password; see `TerminalController.getFill`. */
 type FillState =
   /** The login identity's name (`null` while the vault is locked) and `user@address`. */
@@ -562,8 +570,16 @@ export class TerminalController {
   #directoryStartInput = 0;
   #completionRequest = 0;
   #readingDirectory:
-    | { directory: DirectoryReport; key: string; result: ReturnType<PathSource["list"]> }
+    | {
+        directory: DirectoryReport;
+        key: string;
+        current: () => boolean;
+        edit?: PathEdit;
+        result: ReturnType<PathSource["list"]>;
+      }
     | undefined;
+  #checkPathEcho: (() => void) | undefined;
+  #completionErased = 0;
   #pathStillCurrent: (() => boolean) | undefined;
   #stopSuggestions: (() => void) | undefined;
   #suggestRevision = 0;
@@ -938,6 +954,7 @@ export class TerminalController {
     this.terminal.onWriteParsed(() => {
       this.#checkFill();
       this.#parses += 1;
+      this.#checkPathEcho?.();
       for (const waiter of this.#parseWaiters) waiter();
       this.#parseWaiters.clear();
     });
@@ -1776,7 +1793,8 @@ export class TerminalController {
     const scope = paths?.current();
     const session = this.#session;
     let lookup = this.#readingDirectory;
-    const match = await stableSuggestions(() => this.#typedLine(), COMMANDS, loadSpec);
+    const read = () => this.#completionLine(lookup?.current() ? (lookup.edit?.erased ?? 0) : 0);
+    const match = await stableSuggestions(read, COMMANDS, loadSpec);
     if (!match || request !== this.#completionRequest) return false;
     let { line, typed, items } = match;
     let validPath: (() => boolean) | undefined;
@@ -1821,30 +1839,43 @@ export class TerminalController {
             await lookup.result.catch(() => {});
             lookup = undefined;
           }
-          if (request !== this.#completionRequest || !current() || this.#typedLine() === undefined)
+          if (request !== this.#completionRequest || !current() || read() === undefined)
             return false;
           if (!lookup) {
             lookup = {
               directory: dir,
               key,
+              current,
               result: paths.list(scope.project, query.folder).finally(() => {
                 this.#readingDirectory = undefined;
               }),
             };
             this.#readingDirectory = lookup;
           }
-          const result = await lookup.result;
+          const result = await lookup.result.catch(() => undefined);
           if (request !== this.#completionRequest || !current()) return false;
-          if (this.#typedLine() !== line) {
-            // A key sent before the shortcut may only have echoed while the directory
-            // was loading. Reuse these names only for an extension of that same argument.
-            const echoed = await stableSuggestions(() => this.#typedLine(), COMMANDS, loadSpec);
+          if (lookup.edit) {
+            // Another shortcut during the echo wait shares both this result and its pending edit.
+            this.#readingDirectory = lookup;
+            try {
+              const echoed = await this.#waitForPathEcho(
+                lookup.edit,
+                () => request === this.#completionRequest && current(),
+              );
+              if (!echoed || request !== this.#completionRequest || !current()) return false;
+            } finally {
+              if (this.#readingDirectory === lookup) this.#readingDirectory = undefined;
+            }
+          }
+          if (read() !== line) {
+            // Only the current argument may have changed while the directory was loading.
+            const echoed = await stableSuggestions(read, COMMANDS, loadSpec);
             if (
               !echoed ||
               request !== this.#completionRequest ||
               !current() ||
-              !echoed.line.startsWith(line) ||
-              echoed.typed.current !== typed.current + echoed.line.slice(line.length)
+              echoed.line.slice(0, echoed.line.length - echoed.typed.current.length) !==
+                line.slice(0, line.length - typed.current.length)
             )
               return false;
             const next = pathQuery(echoed.line, echoed.typed, dir.path, scope.root);
@@ -1852,13 +1883,15 @@ export class TerminalController {
             query = next;
             ({ line, typed, items } = echoed);
           }
-          const names = new Set(items.map((item) => item.name));
-          items.push(
-            ...pathSuggestions(query, result.entries, MAX_SUGGESTIONS - items.length).filter(
-              (item) => !names.has(item.name),
-            ),
-          );
-          validPath = current;
+          if (result) {
+            const names = new Set(items.map((item) => item.name));
+            items.push(
+              ...pathSuggestions(query, result.entries, MAX_SUGGESTIONS - items.length).filter(
+                (item) => !names.has(item.name),
+              ),
+            );
+            validPath = current;
+          }
         } catch {
           // A closed SFTP link, revoked scope or oversized listing leaves the static entries usable.
         }
@@ -1868,7 +1901,7 @@ export class TerminalController {
     if (
       this.#disposed ||
       this.#marks.promptMarker !== prompt ||
-      this.#typedLine() !== line ||
+      read() !== line ||
       items.length === 0
     ) {
       this.#closeCompletion();
@@ -1877,6 +1910,7 @@ export class TerminalController {
     const buffer = this.terminal.buffer.active;
     this.#clearGhost();
     this.#completionPrompt = prompt;
+    this.#completionErased = lookup?.edit?.erased ?? 0;
     this.#pathStillCurrent = validPath;
     this.#completion = {
       items,
@@ -2077,7 +2111,7 @@ export class TerminalController {
       item.kind === "file" || item.kind === "directory" ? this.#pathStillCurrent : undefined;
     if (
       this.#marks.promptMarker !== this.#completionPrompt ||
-      this.#typedLine() !== open.line ||
+      this.#completionLine() !== open.line ||
       (pathCurrent && !pathCurrent())
     ) {
       this.#closeCompletion();
@@ -2089,12 +2123,13 @@ export class TerminalController {
     // As if typed: panes typing together get it too, as they got the rest
     // of the word.
     const prompt = this.#marks.promptMarker;
+    const erased = this.#completionErased;
     // As for a suggestion: the prompt and the line, whatever closed the list.
     this.#acceptText(
       rest,
       () =>
         this.#marks.promptMarker === prompt &&
-        this.#typedLine() === open.line &&
+        this.#completionLine(erased) === open.line &&
         (!pathCurrent || pathCurrent()),
       () => this.#closeCompletion(),
     );
@@ -2117,6 +2152,29 @@ export class TerminalController {
     promptRevision = this.#snippetMarks.revision,
     original633Prompt = this.#snippetMarks.original633Prompt,
   ): void {
+    if (this.#checkPathEcho) this.#closeCompletion();
+    const listing = this.#readingDirectory;
+    if (listing?.current()) {
+      const line = this.#completionLine(listing.edit?.erased ?? 0);
+      if (line !== undefined && data !== "") {
+        // Compare the already visible line and cursor displacement, without retaining sent keys.
+        const length = Array.from(line).length;
+        const edit = (listing.edit ??= {
+          before: line,
+          to: length,
+          shortest: length,
+          longest: length,
+          erased: 0,
+        });
+        if (data === "\u007f" || data === "\b") {
+          edit.to = Math.max(0, edit.to - 1);
+          edit.erased += 1;
+        } else if (/^[\p{L}\p{N}_./:+@,%= -]+$/u.test(data)) edit.to += Array.from(data).length;
+        else edit.to = Number.NaN;
+        edit.shortest = Math.min(edit.shortest, edit.to);
+        edit.longest = Math.max(edit.longest, edit.to);
+      }
+    }
     if (/[\r\n]/u.test(data)) {
       this.#marks.submitted();
       if (!original633Prompt) this.#snippetMarks.unmarkedSubmission();
@@ -2148,10 +2206,33 @@ export class TerminalController {
 
   #closeCompletion(): void {
     this.#completionRequest++;
+    this.#checkPathEcho?.();
     this.#pathStillCurrent = undefined;
+    this.#completionErased = 0;
     if (!this.#completion) return;
     this.#completion = undefined;
     this.#notify();
+  }
+
+  #waitForPathEcho(edit: PathEdit, current: () => boolean): Promise<boolean> {
+    return new Promise((resolve) => {
+      const finish = (ready: boolean) => {
+        clearTimeout(timer);
+        this.#checkPathEcho = undefined;
+        resolve(ready);
+      };
+      const check = () => {
+        const line = current() ? this.#completionLine(edit.erased) : undefined;
+        if (line === undefined || !Number.isFinite(edit.to)) return finish(false);
+        const length = Array.from(line).length;
+        if (length === edit.to && line !== edit.before) finish(true);
+        else if (length < edit.shortest || length > edit.longest) finish(false);
+      };
+      // Missing echo leaves no safe suffix to offer. Release the observation even on a silent link.
+      const timer = setTimeout(() => finish(false), 3000);
+      this.#checkPathEcho = check;
+      check();
+    });
   }
 
   /** The keys the list takes while it shows; `true` when one was taken. */
@@ -2170,7 +2251,10 @@ export class TerminalController {
     }
     if (plain && (event.key === "Enter" || event.key === "Tab")) {
       // The line moved on since the list opened: the key is the shell's.
-      if (this.#marks.promptMarker !== this.#completionPrompt || this.#typedLine() !== open.line) {
+      if (
+        this.#marks.promptMarker !== this.#completionPrompt ||
+        this.#completionLine() !== open.line
+      ) {
         this.#closeCompletion();
         return false;
       }
@@ -2193,7 +2277,7 @@ export class TerminalController {
    * to the cursor, when the cursor ends it; `undefined` when completing
    * would guess.
    */
-  #typedLine(marks = this.#marks): string | undefined {
+  #typedLine(marks = this.#marks, erased = 0): string | undefined {
     const screen = this.terminal.buffer.active;
     const input = marks.input;
     if (screen.type === "alternate" || !input || this.atSecretPrompt) return undefined;
@@ -2207,14 +2291,19 @@ export class TerminalController {
       if (y > input.line && !line.isWrapped) return undefined;
       const from = y === input.line ? input.x : 0;
       const to = y === row ? screen.cursorX : this.terminal.cols;
-      if (
-        y === row &&
-        (line.translateToString(true, to) !== "" || screen.getLine(y + 1)?.isWrapped)
-      )
-        return undefined;
+      if (y === row) {
+        const tail = line.translateToString(true, to);
+        if (tail.length > erased || /[^ ]/u.test(tail) || screen.getLine(y + 1)?.isWrapped)
+          return undefined;
+      }
       text += line.translateToString(false, from, to);
     }
     return text;
+  }
+
+  #completionLine(erased = this.#completionErased): string | undefined {
+    // A shell can erase with BS, space, BS, leaving an explicit blank beyond the cursor.
+    return this.#typedLine(this.#marks, erased);
   }
 
   /**
@@ -3291,6 +3380,7 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
+    this.#checkPathEcho?.();
     clearTimeout(this.#markTimer);
     clearTimeout(this.#checkTimer);
     this.#accepting = undefined;
