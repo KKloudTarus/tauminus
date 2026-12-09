@@ -1084,5 +1084,11 @@ cat "$dir/response"
     );
     let created = create().unwrap();
     assert_eq!(created["branch"], "task/eng-10");
-    assert!(Path::new(created["path"].as_str().unwrap()).is_dir());
+    let checkout = Path::new(created["path"].as_str().unwrap());
+    assert_eq!(
+        String::from_utf8(run_test_git(checkout, &["branch", "--show-current"]))
+            .unwrap()
+            .trim(),
+        "task/eng-10"
+    );
 }
