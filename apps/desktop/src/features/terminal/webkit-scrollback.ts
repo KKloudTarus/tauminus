@@ -150,6 +150,9 @@ function reuseHistory(service: BufferService, initial: Line): void {
   const recent = new Map<number, Line>();
   let activeRing: Ring | undefined;
   let reusable: Line | undefined;
+  let plainRow: Line | undefined;
+  let blankTemplate: Line | undefined;
+  let blankIsPlain = false;
 
   // A completed row can be shared only when all cell data matches and no
   // combined glyph or extended attribute needs an independent owner.
@@ -169,12 +172,16 @@ function reuseHistory(service: BufferService, initial: Line): void {
   }
 
   function copyBlank(this: Line, source: Line): void {
+    if (blankTemplate !== source) {
+      // BufferService reuses the same blank template until its width or
+      // erase attributes change. Only its wrap flag changes in between.
+      blankTemplate = source;
+      blankIsPlain = empty(source._combined) && empty(source._extendedAttrs);
+    }
     if (
       this.length === source.length &&
-      empty(this._combined) &&
-      empty(this._extendedAttrs) &&
-      empty(source._combined) &&
-      empty(source._extendedAttrs)
+      blankIsPlain &&
+      (this === plainRow || (empty(this._combined) && empty(this._extendedAttrs)))
     ) {
       this._data.set(source._data);
       this.isWrapped = source.isWrapped;
@@ -240,7 +247,9 @@ function reuseHistory(service: BufferService, initial: Line): void {
     followRing(lines);
     const stored = archive(leaving);
     const previous = reusable;
+    const previousPlainRow = plainRow;
     reusable = stored === leaving ? undefined : leaving;
+    plainRow = reusable;
     if (reusable) lines.set(ybase, stored);
     const template = service._cachedBlankLine;
     const stockClone =
@@ -265,6 +274,7 @@ function reuseHistory(service: BufferService, initial: Line): void {
     } finally {
       if (template && stockClone) template.clone = stockClone;
       reusable = previous;
+      plainRow = previousPlainRow;
     }
   };
 }
