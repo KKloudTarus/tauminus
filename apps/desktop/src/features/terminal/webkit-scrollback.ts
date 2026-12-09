@@ -350,11 +350,13 @@ function reuseRenderedRows(core: BrowserCore): void {
       inspected.add(row);
       const replace = row.replaceChildren.bind(row);
       row.replaceChildren = (...nodes) => {
-        if (row.childNodes.length === nodes.length) {
-          let offset = 0;
-          while (offset < nodes.length && row.childNodes[offset] === nodes[offset]) offset += 1;
-          if (offset === nodes.length) return;
+        let child = row.firstChild;
+        let offset = 0;
+        while (child && child === nodes[offset]) {
+          child = child.nextSibling;
+          offset += 1;
         }
+        if (child === null && offset === nodes.length) return;
         replace(...nodes);
       };
     }
