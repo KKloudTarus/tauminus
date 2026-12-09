@@ -51,6 +51,7 @@ import { PhoneHostCards } from "@/features/mobile/PhoneHostCards.tsx";
 import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { AddHostDialog } from "./AddHostDialog.tsx";
+import { CloudMachinesDialog } from "./CloudMachinesDialog.tsx";
 import type { AddHostMode } from "./add-host.ts";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
 import type { HostNode } from "./host-tree.ts";
@@ -79,6 +80,9 @@ import { projectKey } from "./tree-state.ts";
 import { messageOf } from "./hosts-store.ts";
 import { AssignSessionDialog, DiscoveredSessionInfo } from "./AssignSessionDialog.tsx";
 import { HerdrAttachDialog } from "./HerdrAttachDialog.tsx";
+import { useTaskWorktrees } from "./use-task-worktrees.ts";
+import { TaskWorktreeDetails, TaskWorktreesDialog } from "./TaskWorktreesDialog.tsx";
+import type { TaskWorktreeView } from "@/ipc/projects.ts";
 import { ProjectDialog, type ProjectDialogMode } from "./ProjectDialog.tsx";
 import { NEEDS_HOST_LINK, ProjectRowMenu, RemoveProjectDialog } from "./ProjectRowMenu.tsx";
 import { orderHosts } from "./reorder.ts";
@@ -174,6 +178,10 @@ export function HostsPanel({
     shell.runtimeTabs.getWaitingKeys,
   );
   const [query, setQuery] = useState("");
+  const [taskProject, setTaskProject] = useState<ProjectView>();
+  const [selectedTask, setSelectedTask] = useState<TaskWorktreeView>();
+  const taskTrees = useTaskWorktrees(shell, projects.projects);
+  const [showMachines, setShowMachines] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [sessionDialog, setSessionDialog] = useState<{
     kind: "assign" | "info";
@@ -621,6 +629,9 @@ export function HostsPanel({
   const headerMenu = useMenu();
   const active = tabRefs.find((tab) => tab.id === activeTabId);
   const headerEntries: MenuEntry[] = [
+    ...(shell.cloudMachines
+      ? [{ label: "Worktree machines", run: () => setShowMachines(true) }]
+      : []),
     { label: "Expand all", icon: <ExpandAll />, run: () => shell.tree.expandAll() },
     {
       label: "Reveal active tab",
@@ -751,6 +762,8 @@ export function HostsPanel({
             hosts={hosts}
             projects={treeProjects}
             tabs={tabRefs}
+            worktrees={taskTrees}
+            onOpenWorktree={setSelectedTask}
             tree={shell.tree}
             avatars={shell.avatars}
             sessionTabs={sessionTabs}
@@ -828,6 +841,7 @@ export function HostsPanel({
                   menu={props}
                   onOpenTerminal={() => newTerminal(project)}
                   onRename={() => setProjectDialog({ kind: "rename", project })}
+                  onWorktree={() => setTaskProject(project)}
                   onChangePath={() => setProjectDialog({ kind: "path", project })}
                   onRemove={() => setRemoving({ project, host: host.label })}
                 />
@@ -954,6 +968,8 @@ export function HostsPanel({
             hosts={hosts}
             projects={treeProjects}
             tabs={tabRefs}
+            worktrees={taskTrees}
+            onOpenWorktree={setSelectedTask}
             sessionTabs={sessionTabs}
             projectsReady={projectsReady}
             inspector={inspector}
@@ -982,6 +998,26 @@ export function HostsPanel({
         />
       )}
       {hostReconnect.prompt}
+      {selectedTask && (
+        <TaskWorktreeDetails task={selectedTask} onClose={() => setSelectedTask(undefined)} />
+      )}
+      {taskProject && (
+        <TaskWorktreesDialog
+          key={JSON.stringify([taskProject.id, taskProject.path])}
+          project={taskProject}
+          shell={shell}
+          onClose={() => setTaskProject(undefined)}
+          revealInTree
+        />
+      )}
+      {showMachines && shell.cloudMachines && (
+        <CloudMachinesDialog
+          store={shell.cloudMachines}
+          projects={projects.projects}
+          listCheckouts={(id) => shell.projects.taskWorktrees(id)}
+          onClose={() => setShowMachines(false)}
+        />
+      )}
       {removing && (
         <RemoveProjectDialog
           shell={shell}

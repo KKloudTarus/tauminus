@@ -38,6 +38,10 @@ export function createWorkspace(
         spec?.kind === "unavailable"
           ? sessionHost(spec)
           : undefined;
+      const runtimeTarget =
+        spec?.kind === "runtime" || spec?.kind === "runtime-new"
+          ? app.hosts.getSnapshot().view.hosts.find((host) => host.id === spec.hostId)?.target
+          : undefined;
       // Set once the controller exists: triggers fire only after output.
       let created: TerminalController | undefined;
       const restoredProject =
@@ -80,6 +84,47 @@ export function createWorkspace(
             }
           : {}),
         suggestions: app.terminalTools.suggestionsFor(paneId, spec),
+        ...(options.listCompletionDirectory && {
+          paths: {
+            current: () => {
+              const tab = app.workspace.activeTab;
+              const launched = created?.spec;
+              if (
+                tab?.kind !== "terminal" ||
+                tab.focused !== paneId ||
+                (launched?.kind !== "local" &&
+                  launched?.kind !== "host" &&
+                  !(launched?.kind === "runtime" && created?.tmuxControlPane))
+              )
+                return undefined;
+              const host = launched.kind === "local" ? null : launched.hostId;
+              const target = launched.kind === "host" ? launched.target : runtimeTarget;
+              if (host !== null) {
+                const savedHost = app.hosts
+                  .getSnapshot()
+                  .view.hosts.find((item) => item.id === host);
+                if (
+                  !target ||
+                  savedHost?.protocol !== "ssh" ||
+                  JSON.stringify(savedHost.target) !== JSON.stringify(target)
+                )
+                  return undefined;
+              }
+              const id = launched.project ?? (tab.host === host ? tab.project : undefined);
+              const project = app.projects
+                .getSnapshot()
+                .projects.find((p) => p.id === id && p.host === host && p.hostKnown);
+              return project
+                ? {
+                    project: project.id,
+                    root: project.path,
+                    host: target?.destination.host ?? null,
+                  }
+                : undefined;
+            },
+            list: options.listCompletionDirectory,
+          },
+        }),
         onCommandEnded: () => {
           const owner = app.workspace
             .getSnapshot()

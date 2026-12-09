@@ -24,6 +24,8 @@ mod git_changes;
 pub mod guard_broker;
 #[cfg(any(test, feature = "testing"))]
 pub mod helper_host;
+#[cfg(feature = "testing")]
+pub use tmux::herdr::tests::two_terminal_herdr_fixture;
 pub mod history;
 mod host_access;
 pub mod host_install;
@@ -94,7 +96,7 @@ pub use project_files::{
 };
 pub use projects::{
     AddedProject, BROWSE_LIMIT, Browse, BrowsedFolder, ForgeLookup, GitInfo, PathRefusal,
-    ProjectEntry, ProjectMark, Projects, ProjectsError,
+    ProjectEntry, ProjectMark, Projects, ProjectsError, TaskWorktree, TaskWorktreeError,
 };
 pub use serial::SerialSessions;
 pub use session::{

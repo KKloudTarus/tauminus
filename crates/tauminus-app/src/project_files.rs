@@ -154,6 +154,8 @@ pub enum ReadOutcome {
         mime: &'static str,
         bytes: Vec<u8>,
     },
+    /// PDF bytes from the same confined handle used for classification.
+    Pdf { entry: FsEntry, bytes: Vec<u8> },
     /// Editable text up to 10 MiB, normalized to LF for the editor.
     Text {
         entry: FsEntry,
@@ -615,7 +617,8 @@ impl ProjectFiles {
         resolved: Option<&str>,
         forced_encoding: Option<FileEncoding>,
     ) -> Result<ReadOutcome, ProjectFilesError> {
-        let (entry, content) = classify_open_file(handle, original, resolved).await?;
+        let (entry, content) =
+            classify_open_file(handle, original, resolved, ReadPurpose::Open).await?;
         let bytes = match content {
             OpenContent::Metadata(reason) => {
                 return Ok(ReadOutcome::MetadataOnly { entry, reason });
@@ -631,8 +634,12 @@ impl ProjectFiles {
                     range_size: RANGE_BYTES,
                 });
             }
-            OpenContent::Image(mime, bytes) => {
-                return Ok(ReadOutcome::Image { entry, mime, bytes });
+            OpenContent::Preview(kind, prefix) => {
+                let bytes = read_preview(handle, &entry, prefix).await?;
+                return Ok(match kind {
+                    PreviewKind::Image(mime) => ReadOutcome::Image { entry, mime, bytes },
+                    PreviewKind::Pdf => ReadOutcome::Pdf { entry, bytes },
+                });
             }
             OpenContent::Editable(bytes) => bytes,
         };
@@ -1507,8 +1514,19 @@ impl From<String> for DownloadError {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReadPurpose {
+    Open,
+    Text,
+}
+
+enum PreviewKind {
+    Image(&'static str),
+    Pdf,
+}
+
 enum OpenContent {
-    Image(&'static str, Vec<u8>),
+    Preview(PreviewKind, Vec<u8>),
     Metadata(MetadataReason),
     Range(Vec<u8>),
     Editable(Vec<u8>),
@@ -1717,12 +1735,17 @@ async fn ensure_editable_target(
         return Err(ProjectFilesError::PrivateKey);
     }
     let handle = fs.open_read(&target.full_path).await?;
-    let classified =
-        classify_open_file(handle.as_ref(), Some(original), Some(&target.file_name)).await;
+    let classified = classify_open_file(
+        handle.as_ref(),
+        Some(original),
+        Some(&target.file_name),
+        ReadPurpose::Text,
+    )
+    .await;
     let closed = handle.close().await;
     match classified?.1 {
         OpenContent::Metadata(MetadataReason::PrivateKey) => Err(ProjectFilesError::PrivateKey),
-        OpenContent::Image(..) | OpenContent::Metadata(MetadataReason::Binary) => {
+        OpenContent::Preview(..) | OpenContent::Metadata(MetadataReason::Binary) => {
             Err(ProjectFilesError::BinaryFile)
         }
         OpenContent::Metadata(MetadataReason::TooLarge) | OpenContent::Range(_) => {
@@ -1739,6 +1762,7 @@ async fn classify_open_file(
     handle: &dyn ProjectReadHandle,
     original: Option<&str>,
     resolved: Option<&str>,
+    purpose: ReadPurpose,
 ) -> Result<(FsEntry, OpenContent), FsError> {
     let stat = handle.stat().await?;
     let mut entry = FsEntry::from_remote(stat.entry);
@@ -1769,10 +1793,10 @@ async fn classify_open_file(
         return Ok((entry, OpenContent::Metadata(reason)));
     }
 
-    // One read covers the complete sniff window and, for editable files, the
-    // whole payload plus one byte to detect growth beyond the editing limit.
+    // Opening an editable file usually needs the whole payload. A text operation
+    // can reject a preview from its header, regardless of the file's size.
     let editable = size <= MAX_EDIT_BYTES;
-    let limit = if editable {
+    let limit = if editable && matches!(purpose, ReadPurpose::Open) {
         MAX_EDIT_BYTES + 1
     } else {
         BINARY_WINDOW as u64
@@ -1782,41 +1806,35 @@ async fn classify_open_file(
         bytes.zeroize();
         return Ok((entry, OpenContent::Metadata(MetadataReason::PrivateKey)));
     }
+    let preview = if bytes.starts_with(b"%PDF-") {
+        Some(PreviewKind::Pdf)
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(PreviewKind::Image("image/png"))
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(PreviewKind::Image("image/jpeg"))
+    } else if bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a") {
+        Some(PreviewKind::Image("image/gif"))
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some(PreviewKind::Image("image/webp"))
+    } else {
+        None
+    };
+    if let Some(kind) = preview {
+        return Ok((entry, OpenContent::Preview(kind, bytes)));
+    }
+    if editable && matches!(purpose, ReadPurpose::Text) && bytes.len() == BINARY_WINDOW {
+        // Text policy checks the entire editable file, including a late binary byte.
+        let offset = bytes.len() as u64;
+        bytes.extend(handle.read_at(offset, MAX_EDIT_BYTES + 1 - offset).await?);
+        let after = handle.stat().await?;
+        if after.known_size != Some(size) || after.entry.modified != entry.modified {
+            return Err(FsError::Io("file changed during read".into()));
+        }
+    }
     let bytes_read = bytes.len() as u64;
     let whole = editable && bytes_read <= MAX_EDIT_BYTES;
     if whole && bytes_read != size {
         return Err(FsError::Io("file size changed during read".into()));
-    }
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a") {
-        Some("image/gif")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else {
-        None
-    };
-    if let Some(mime) = mime {
-        if !whole {
-            let mut offset = bytes.len() as u64;
-            while offset < size {
-                let next = handle
-                    .read_at(offset, (size - offset).min(RANGE_BYTES))
-                    .await?;
-                if next.is_empty() || next.len() as u64 > size - offset {
-                    return Err(FsError::Io("Image changed during read".into()));
-                }
-                offset += next.len() as u64;
-                bytes.extend(next);
-            }
-            let after = handle.stat().await?;
-            if after.known_size != Some(size) || after.entry.modified != entry.modified {
-                return Err(FsError::Io("Image changed during read".into()));
-            }
-        }
-        return Ok((entry, OpenContent::Image(mime, bytes)));
     }
     if if whole {
         is_binary_whole(&bytes)
@@ -1841,6 +1859,35 @@ async fn classify_open_file(
         }
     }
     Ok((entry, OpenContent::Range(bytes)))
+}
+
+/// Finishes a requested preview on the same handle that supplied its header.
+async fn read_preview(
+    handle: &dyn ProjectReadHandle,
+    entry: &FsEntry,
+    mut bytes: Vec<u8>,
+) -> Result<Vec<u8>, FsError> {
+    let mut offset = bytes.len() as u64;
+    if offset == entry.size {
+        return Ok(bytes);
+    }
+    if offset > entry.size {
+        return Err(FsError::Io("Preview file changed during read".into()));
+    }
+    while offset < entry.size {
+        let count = (entry.size - offset).min(RANGE_BYTES);
+        let next = handle.read_at(offset, count).await?;
+        if next.is_empty() || next.len() as u64 > count {
+            return Err(FsError::Io("Preview file changed during read".into()));
+        }
+        offset += next.len() as u64;
+        bytes.extend(next);
+    }
+    let after = handle.stat().await?;
+    if after.known_size != Some(entry.size) || after.entry.modified != entry.modified {
+        return Err(FsError::Io("Preview file changed during read".into()));
+    }
+    Ok(bytes)
 }
 
 // A late invalid UTF-8 byte determines the encoding of earlier ASCII pages too.
@@ -1925,14 +1972,15 @@ async fn range_open(
     offset: u64,
     len: u64,
 ) -> Result<RangeOutcome, ProjectFilesError> {
-    let (entry, content) = classify_open_file(handle, original, resolved).await?;
+    let (entry, content) =
+        classify_open_file(handle, original, resolved, ReadPurpose::Text).await?;
     let count = len.min(RANGE_BYTES).min(entry.size.saturating_sub(offset));
     let bom = match &content {
         OpenContent::Editable(data) | OpenContent::Range(data) => RangeBom::detect(data),
         _ => RangeBom::None,
     };
     let bytes = match content {
-        OpenContent::Image(..) => return Err(ProjectFilesError::BinaryFile),
+        OpenContent::Preview(..) => return Err(ProjectFilesError::BinaryFile),
         OpenContent::Metadata(reason) => {
             return Err(match reason {
                 MetadataReason::TooLarge => ProjectFilesError::TooLargeToRead,

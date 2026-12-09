@@ -33,6 +33,7 @@ import { DeleteHostQuestion } from "@/features/hosts/DeleteHostDialog.tsx";
 import { HostGuardHelperDialog, loginWatch } from "@/features/hosts/GuardHelper.tsx";
 import { WorkStatus } from "@/features/files/WorkStatus.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
+import { TaskWorktreesDialog } from "@/features/hosts/TaskWorktreesDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import {
   AGENTS_DEFAULT,
@@ -78,6 +79,10 @@ import { type Workbench } from "@/app/workbench.ts";
 import { paneProjectPath, sessionHost } from "@/features/workspace/session-place.ts";
 import { NeedsInputButton } from "@/features/agents/NeedsInput.tsx";
 import { ConnectionCounts } from "@/features/hosts/ConnectionCounts.tsx";
+
+const DeviceViewDialog = lazy(async () => ({
+  default: (await import("@/features/mobile/DeviceViewDialog.tsx")).DeviceViewDialog,
+}));
 
 const SerialPortDialog = lazy(async () => ({
   default: (await import("@/features/serial/SerialPortDialog.tsx")).SerialPortDialog,
@@ -126,6 +131,7 @@ export function Root({
   const {
     sidebar,
     restorePath,
+    launcherWorktree,
     inspectorWidth,
     capturesOpen,
     addingHost,
@@ -142,6 +148,7 @@ export function Root({
     hostLinks,
     lastConfirmedRuntimes,
     windowMaximized,
+    deviceViewOpen,
     lifecycleStatus,
     closeBehavior,
     minimizeBehavior,
@@ -732,7 +739,23 @@ export function Root({
           onClose={() => shell.savedWorkspaces.finishRestorePath()}
         />
       )}
+      {launcherWorktree && (
+        <TaskWorktreesDialog
+          shell={shell}
+          project={launcherWorktree}
+          onClose={() => shell.tabs.closeLauncherWorktree()}
+          revealInTree
+        />
+      )}
       <Palette shell={shell} />
+      {deviceViewOpen && shell.deviceView && (
+        <Suspense fallback={null}>
+          <DeviceViewDialog
+            client={shell.deviceView}
+            onClose={() => shell.setState({ ...shell.getState(), deviceViewOpen: false })}
+          />
+        </Suspense>
+      )}
       {serialOpen && shell.serial && (
         <Suspense fallback={null}>
           <SerialPortDialog

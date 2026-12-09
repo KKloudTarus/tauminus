@@ -797,17 +797,26 @@ impl JsonProjectStore {
 }
 
 impl ProjectStore for JsonProjectStore {
-    fn hold_membership<'a>(
+    fn hold_project<'a>(
         &'a self,
         id: &'a tauminus_domain::ProjectId,
-    ) -> BoxFuture<'a, Result<(tauminus_app::ports::StoreLock, bool), StoreError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            (
+                tauminus_app::ports::StoreLock,
+                Option<tauminus_domain::Project>,
+            ),
+            StoreError,
+        >,
+    > {
         Box::pin(async move {
             let guard = self.file.hold_writers().await?;
             let (list, _) = self
                 .file
                 .load_at(ProjectList::default, projects::from_json)
                 .await?;
-            Ok((guard, list.get(id).is_some()))
+            Ok((guard, list.get(id).cloned()))
         })
     }
 
@@ -833,6 +842,16 @@ impl ProjectStore for JsonProjectStore {
         // Serialize here, write on the blocking pool. O(n).
         let bytes = projects::to_json(list);
         Box::pin(self.file.save(bytes))
+    }
+
+    fn read_committed(&self) -> BoxFuture<'_, Result<ProjectList, StoreError>> {
+        Box::pin(async move {
+            let (list, _) = self
+                .file
+                .load_at(ProjectList::default, projects::from_json)
+                .await?;
+            Ok(list)
+        })
     }
 
     fn new_id(&self) -> String {

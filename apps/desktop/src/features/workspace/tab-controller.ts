@@ -43,6 +43,7 @@ import type {
   WindowState,
   LaunchPlace,
   NewTabTarget,
+  TabLauncher,
   WorkbenchOptions,
 } from "@/app/window-state.ts";
 import {
@@ -706,10 +707,39 @@ export class TabController {
     const rect = opener.getBoundingClientRect();
     const at = { x: rect.left + 16, y: rect.bottom + 2, opener };
     const target = project ? ({ kind: "project", project } as const) : this.#newTabTarget();
+    const checkFolder =
+      target.kind === "project" && target.project.host === null && !target.project.home;
+    const launcher: TabLauncher = {
+      at,
+      target,
+      menuId,
+      fromStrip: !project,
+      ...(checkFolder && { worktreeUnavailable: "Checking the saved project folder…" }),
+    };
     this.#app.setState({
       ...this.#state,
       navSheet: this.#app.windowLayout.isPhone ? false : this.#state.navSheet,
-      tabLauncher: { at, target, menuId, fromStrip: !project },
+      tabLauncher: launcher,
+    });
+    if (checkFolder) void this.#refreshLauncherProject(launcher, target.project);
+  }
+
+  async #refreshLauncherProject(launcher: TabLauncher, project: ProjectView): Promise<void> {
+    const loaded = await this.#app.projects.load({ keepOnError: true, refresh: true });
+    if (this.#state.tabLauncher !== launcher) return;
+    const current = this.#currentProject(project);
+    const { at, menuId, fromStrip, target } = launcher;
+    this.#app.setState({
+      ...this.#state,
+      tabLauncher: {
+        at,
+        menuId,
+        fromStrip,
+        target: loaded && current ? { kind: "project", project: current } : target,
+        ...(!loaded && {
+          worktreeUnavailable: "Could not verify the saved folder. Reopen New tab to retry.",
+        }),
+      },
     });
   }
 
@@ -718,6 +748,34 @@ export class TabController {
     if (!launcher) return;
     this.#app.setState({ ...this.#state, tabLauncher: undefined });
     if (refocus) launcher.at.opener.focus();
+  }
+
+  /** Worktree creation uses the project and path named when New tab opened. */
+  launcherWorktreeReason({ target, worktreeUnavailable }: TabLauncher): string | undefined {
+    if (worktreeUnavailable) return worktreeUnavailable;
+    if (target.kind !== "project" || target.project.host !== null || target.project.home) {
+      return "Select a saved local project other than Home to create a task worktree.";
+    }
+    const current = this.#currentProject(target.project);
+    if (!current || current.path !== target.project.path) {
+      return "The project folder changed or was removed. Reopen New tab.";
+    }
+    return undefined;
+  }
+
+  openLauncherWorktree(launcher: TabLauncher): void {
+    const reason = this.launcherWorktreeReason(launcher);
+    if (reason) {
+      this.#app.hosts.notify(reason);
+      return;
+    }
+    if (launcher.target.kind === "project") {
+      this.#app.setState({ ...this.#state, launcherWorktree: launcher.target.project });
+    }
+  }
+
+  closeLauncherWorktree(): void {
+    this.#app.setState({ ...this.#state, launcherWorktree: undefined });
   }
 
   /** Opens in the context named when the launcher was opened, checked again at activation. */
@@ -762,6 +820,12 @@ export class TabController {
     return this.#app.projects
       .getSnapshot()
       .projects.find((p) => p.id === project.id && p.host === project.host);
+  }
+
+  /** The project owning the active tab, or the picked project when no tab is active. */
+  selectedProject(): ProjectView | undefined {
+    const target = this.#newTabTarget();
+    return target.kind === "project" ? target.project : undefined;
   }
 
   /** Where New tab opens. O(H + P). */
@@ -834,15 +898,9 @@ export class TabController {
     };
     let project = activeProject();
     if (project !== HOME_PROJECT && this.#projects) {
-      const listed = await this.#projects.list().then(
-        (projects) => projects,
-        () => null,
-      );
+      const listed = await this.#projects.localTerminalProjectIds().catch(() => null);
       project = activeProject();
-      const gone =
-        listed !== null &&
-        project !== HOME_PROJECT &&
-        !listed.some((p) => p.id === project && p.host === null);
+      const gone = listed !== null && project !== HOME_PROJECT && !listed.includes(project);
       if (gone) project = HOME_PROJECT;
     }
     const placement: Placement = { host: null, project, kind: "terminal" };
