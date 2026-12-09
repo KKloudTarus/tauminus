@@ -3,6 +3,16 @@
 name: Mixed-load bench
 on:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner label (default macos-latest)"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-15-intel
   push:
     branches: ["measure/mixed-load/**"]
 
@@ -182,7 +192,7 @@ jobs:
           if-no-files-found: ignore
 
   macos:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     timeout-minutes: 90
     permissions:
       contents: read
