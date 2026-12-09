@@ -5662,6 +5662,7 @@ dependencies = [
  "open",
  "prost",
  "rand",
+ "ring",
  "semver",
  "serde",
  "serde_json",

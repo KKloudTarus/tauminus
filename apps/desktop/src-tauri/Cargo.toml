@@ -35,6 +35,8 @@ anyhow.workspace = true
 # already verified local socket, and prost decodes only the image field.
 h2 = "0.4"
 prost = "0.14"
+# Already locked through rustls. ES256 signs per-method emulator JWTs.
+ring = "0.17"
 
 # Already in the dependency tree via tauri-plugin-updater; used to reverify
 # persisted Windows updates offline on the next start after Later.

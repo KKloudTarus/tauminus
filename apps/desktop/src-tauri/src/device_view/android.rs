@@ -7,6 +7,7 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+mod auth;
 mod control;
 
 const ANDROID: LocalDeviceViewPlatform = LocalDeviceViewPlatform::Android;
@@ -72,7 +73,7 @@ struct Advertisement {
     pid: u32,
     launch: String,
     grpc_port: u16,
-    token: Option<String>,
+    auth: auth::Mode,
 }
 
 struct Instance {
@@ -139,8 +140,7 @@ fn candidates(bytes: &[u8]) -> Result<Vec<(u16, u64)>, CommandError> {
     Ok(online)
 }
 
-// The directory path contains an emulator-generated UUID unique to each
-// launch. Only that public identifier, the port, PID and transport reach the picker.
+// The per-launch registration identifies the instance in either auth mode.
 async fn advertisement(path: &Path) -> Option<Advertisement> {
     let filename = path.file_name()?.to_str()?;
     let pid = filename
@@ -171,22 +171,36 @@ async fn advertisement(path: &Path) -> Option<Advertisement> {
         it.next().is_none().then_some(value)
     };
     let port = value("port.serial")?.parse::<u16>().ok()?;
-    let jwks = Path::new(value("grpc.jwks")?);
-    let uuid = jwks.file_name()?.to_str()?;
-    if !udid(uuid) || jwks.parent()? != path.parent()?.join(pid.to_string()).join("jwks") {
-        return None;
-    }
+    let auth = if let Some(token) = value("grpc.token").filter(|token| !token.is_empty()) {
+        auth::Mode::Token(token.to_owned())
+    } else {
+        let dir = Path::new(value("grpc.jwks")?);
+        let active = Path::new(value("grpc.jwk_active")?);
+        if !udid(dir.file_name()?.to_str()?)
+            || dir.parent()? != path.parent()?.join(pid.to_string()).join("jwks")
+            || active != dir.join("active.jwk")
+        {
+            return None;
+        }
+        auth::Mode::Jwt {
+            root: path.parent()?.to_owned(),
+            dir: dir.to_owned(),
+        }
+    };
     let grpc_port = value("grpc.port")?.parse::<u16>().ok()?;
     if grpc_port == 0 {
         return None;
     }
-    let token = value("grpc.token").map(str::to_owned);
+    // Both launch modes publish fresh material on every run. Fingerprint the
+    // whole registration using a process-private key. A webview never receives
+    // an emulator credential or an identifier usable across app sessions.
+    let launch = auth::launch_id(contents.as_bytes());
     Some(Advertisement {
         port,
         pid,
-        launch: uuid.to_owned(),
+        launch,
         grpc_port,
-        token,
+        auth,
     })
 }
 

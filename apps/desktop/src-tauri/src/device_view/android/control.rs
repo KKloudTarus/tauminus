@@ -5,7 +5,7 @@ use super::*;
 use prost::Message as _;
 use prost::bytes::{Buf as _, Bytes};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use tauri::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use tauri::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use tokio::net::TcpStream;
 
 pub(super) const STATUS: &str = "/android.emulation.control.EmulatorController/getStatus";
@@ -30,15 +30,11 @@ pub(super) async fn query(instance: &Instance, capture: bool) -> Result<Vec<u8>,
         let mut drivers = tokio::task::JoinSet::new();
         drivers.spawn(connection);
         let method = if capture { SCREEN } else { STATUS };
-        let mut request = tauri::http::Request::post(format!("http://{address}{method}"))
+        let credential = auth::credential(&instance.ad.auth, method).await?;
+        let request = tauri::http::Request::post(format!("http://{address}{method}"))
             .header(CONTENT_TYPE, "application/grpc")
-            .header("te", "trailers");
-        if let Some(token) = &instance.ad.token {
-            let mut auth =
-                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| missing())?;
-            auth.set_sensitive(true);
-            request = request.header(AUTHORIZATION, auth);
-        }
+            .header("te", "trailers")
+            .header(AUTHORIZATION, credential.header.clone());
         // Both unary requests are a single empty protobuf message, uncompressed.
         let request = request.body(()).map_err(|_| unavailable())?;
         let (response, mut send) = client
