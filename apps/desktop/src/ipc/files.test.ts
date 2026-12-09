@@ -6,6 +6,9 @@ import { tauriFiles, withFileAccess, type FilesClient } from "./files.ts";
 import { fakeFiles } from "./fake-files.ts";
 import { commands, type ChangeSpec } from "./bindings.ts";
 
+import { copySelection } from "../features/files/sftp-copy.ts";
+import { SessionCommandError } from "./sessions.ts";
+
 const requests = [{ session: null, paths: ["/notes"], access: "read" as const }];
 
 describe("transfer plan release", () => {
@@ -231,3 +234,120 @@ describe("transfer operation receipts", () => {
     },
   );
 });
+
+it.each([
+  { name: "confirmed seal", accepted: true, confirm: true, refuse: false, reads: 1 },
+  {
+    name: "accepted seal with exhausted reads",
+    accepted: true,
+    confirm: false,
+    refuse: false,
+    reads: 3,
+  },
+  {
+    name: "unaccepted seal with exhausted reads",
+    accepted: false,
+    confirm: false,
+    refuse: false,
+    reads: 3,
+  },
+  {
+    name: "refused seal with unavailable cleanup",
+    accepted: false,
+    confirm: false,
+    refuse: true,
+    reads: 0,
+  },
+])(
+  "preserves the native outcome of a $name with a running child",
+  async ({ accepted, confirm, refuse, reads }) => {
+    vi.useFakeTimers();
+    try {
+      let child = "waiting";
+      let sealed = false;
+      let retired = false;
+      let sealOperation: number | null = null;
+      const authorize = vi
+        .spyOn(commands, "transferAuthorize")
+        .mockImplementation(async (_id, paths) => {
+          if (!paths.length) {
+            retired = true;
+            if (!sealed) child = "cancelled";
+          }
+          return { status: "ok", data: 17 };
+        });
+      vi.spyOn(commands, "localList").mockResolvedValue({
+        status: "ok",
+        data: {
+          path: "/src/folder",
+          parent: "/src",
+          entries: [{ name: "child", kind: "file", size: 1, modified: null, mode: null }],
+        },
+      });
+      const enqueue = vi.spyOn(commands, "transferLocal").mockImplementation(async () => {
+        child = "running";
+        return { status: "ok", data: 43 };
+      });
+      const change = vi
+        .spyOn(commands, "localChange")
+        .mockImplementation(async (spec, _plan, operation) => {
+          if (spec.kind === "transferMkdir")
+            return { status: "ok", data: { id: 42, workPath: "/dst/.stage" } };
+          if (spec.kind !== "sealDirectory") throw new Error("Unexpected file change");
+          sealOperation = operation;
+          sealed = accepted;
+          return {
+            status: "error",
+            error: refuse
+              ? { code: "not_allowed", message: "Seal refused" }
+              : { code: "unconfirmed", message: "Seal response lost" },
+          };
+        });
+      const lookup = vi
+        .spyOn(commands, "transferReceipt")
+        .mockImplementation(async (_plan, operation, acknowledge) => {
+          if (acknowledge || operation !== sealOperation) return { status: "ok", data: null };
+          if (confirm) return { status: "ok", data: { kind: "sealed" } };
+          return { status: "error", error: { code: "unavailable", message: "Lookup unavailable" } };
+        });
+      const cancel = vi
+        .spyOn(commands, "transferCancelGroup")
+        .mockRejectedValue(new Error("Cleanup unavailable"));
+      const ids: number[] = [];
+      const outcome = copySelection(
+        tauriFiles,
+        { host: "", path: "/src" },
+        { host: "", path: "/dst" },
+        [{ kind: "dir", name: "folder" }],
+        false,
+        ids,
+      ).then(
+        () => "confirmed",
+        (error: unknown) => (error instanceof SessionCommandError ? error.message : String(error)),
+      );
+      await vi.advanceTimersByTimeAsync(1500);
+      const expected = confirm
+        ? "confirmed"
+        : refuse
+          ? "Seal refused"
+          : "Transfer submission could not be confirmed. Check the transfer queue.";
+      expect(await outcome).toBe(expected);
+      expect(ids).toEqual([42, 43]);
+      expect(enqueue).toHaveBeenCalledOnce();
+      expect(change.mock.calls.map(([spec]) => spec.kind)).toEqual([
+        "transferMkdir",
+        "sealDirectory",
+      ]);
+      expect(
+        lookup.mock.calls.filter(([, operation, ack]) => operation === sealOperation && !ack),
+      ).toHaveLength(reads);
+      expect(cancel).toHaveBeenCalledTimes(refuse ? 1 : 0);
+      expect(authorize.mock.calls.at(-1)).toEqual([null, [], "read", 17]);
+      expect(retired).toBe(true);
+      expect(child).toBe(accepted ? "running" : "cancelled");
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  },
+);

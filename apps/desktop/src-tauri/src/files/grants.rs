@@ -664,7 +664,7 @@ impl TransferPlan {
         {
             // Reload runs on the GUI thread. Queue cleanup needs the application runtime.
             tauri::async_runtime::spawn(async move {
-                files.cancel_many(&rows.into_keys().collect::<Vec<_>>());
+                files.cancel_unsealed_directories(&rows.into_keys().collect::<Vec<_>>());
             });
         }
     }

@@ -1793,6 +1793,44 @@ mod host_to_host {
     }
 
     #[tokio::test]
+    async fn retiring_an_unsealed_directory_cancels_its_running_child() {
+        let (connector, files, from, to) = two_hosts(300_000).await;
+        let dst = side(&connector, 1);
+        *dst.sftp.store.write_delay.lock().unwrap() = Duration::from_millis(100);
+        let (folder, stage) = files
+            .stage_remote_directory_for_copy(to, &[], "folder", "/out/folder", (0o755, None), true)
+            .await
+            .unwrap();
+        let child = files
+            .copy_as(
+                (from, "/srv/a.bin"),
+                (to, &stage),
+                false,
+                "/tmp/s".into(),
+                Some(("child.bin", None)),
+            )
+            .unwrap();
+        until(&files, child, |row| {
+            row.status == TransferStatus::Transferring
+        })
+        .await;
+        files.cancel_unsealed_directories(&[folder]);
+        until(&files, child, |row| row.status == TransferStatus::Cancelled).await;
+        until(&files, folder, |row| {
+            row.status == TransferStatus::Cancelled
+        })
+        .await;
+        assert!(
+            !dst.sftp
+                .store
+                .files
+                .lock()
+                .unwrap()
+                .contains_key("/out/folder/child.bin")
+        );
+    }
+
+    #[tokio::test]
     async fn a_child_name_conflict_waits_while_its_sibling_completes_then_the_folder_publishes() {
         let (connector, files, from, to) = two_hosts(300_000).await;
         let dst = side(&connector, 1);
@@ -1836,6 +1874,8 @@ mod host_to_host {
             )
             .unwrap();
         files.seal_directory(folder, vec![copy, sibling]).unwrap();
+        // Retirement can race a missing seal reply while a child is still writing.
+        files.cancel_unsealed_directories(&[folder]);
         let conflict = until(&files, copy, |t| t.status == TransferStatus::Conflict).await;
         until(&files, sibling, |t| t.status == TransferStatus::Completed).await;
         assert_eq!(get(&files, folder).status, TransferStatus::Queued);

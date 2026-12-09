@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { withFileAccess, type TransferLocationRequest } from "@/ipc/files.ts";
+import { SessionCommandError } from "@/ipc/index.ts";
 import type { EntryView, FilesClient, Listing, TransferView } from "@/ipc/index.ts";
 import { numberedCopyName } from "@/ipc/file-names.ts";
 import { joinPath } from "./files-store.ts";
@@ -450,8 +451,19 @@ async function queuePlan(
   } catch (error) {
     // An open ancestor is incomplete. Its staged descendants cannot be published.
     const root = directories[0];
-    if (root) await client.cancelGroup(ids.slice(root.start - 1));
+    if (root) await cancelIncomplete(client, ids.slice(root.start - 1), error);
     throw error;
+  }
+}
+
+async function cancelIncomplete(client: FilesClient, ids: number[], failure: unknown) {
+  // A lost seal may already have committed. Retiring the plan lets the queue
+  // discard only unpublished work whose seal was never accepted.
+  if (failure instanceof SessionCommandError && failure.code === "unconfirmed") return;
+  try {
+    if (ids.length) await client.cancelGroup(ids);
+  } catch {
+    // Report the copy failure even if the queue could not confirm its cleanup.
   }
 }
 
@@ -683,7 +695,7 @@ export async function restartGroup(
       );
       await selected.localChange({ kind: "sealDirectory", id: wrapper, children: ids.slice(1) });
     } catch (error) {
-      if (ids.length) await client.cancelGroup(ids);
+      await cancelIncomplete(client, ids, error);
       throw error;
     }
   });

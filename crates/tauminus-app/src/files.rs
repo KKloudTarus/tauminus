@@ -1059,6 +1059,54 @@ impl Files {
         matches!(self.inner.lock().directories.get(&row), Some(None))
     }
 
+    /// Abandon a retired planner's unsealed directories and their unfinished
+    /// work. Accepted seals retain their descendants even if their reply was lost.
+    pub fn cancel_unsealed_directories(&self, candidates: &[u64]) {
+        let mut abandoned = {
+            let mut state = self.inner.lock();
+            let open: HashSet<_> = candidates
+                .iter()
+                .copied()
+                .filter(|id| matches!(state.directories.get(id), Some(None)))
+                .collect();
+            if open.is_empty() {
+                return;
+            }
+            // Claim these rows under the same lock that accepts a seal.
+            for id in &open {
+                state.directories.remove(id);
+            }
+            // A nested directory may already have accepted its descendants
+            // while its outer publication is still waiting for a seal.
+            let mut sealed = HashSet::new();
+            for (&row, children) in &state.directories {
+                if let Some(children) = children
+                    && state
+                        .items
+                        .get(&row)
+                        .and_then(|item| item.publication)
+                        .is_some_and(|owner| open.contains(&owner))
+                {
+                    sealed.extend(children.iter().copied());
+                }
+            }
+            state
+                .items
+                .iter()
+                .filter_map(|(&row, item)| {
+                    (open.contains(&row)
+                        || (!matches!(item.target, QueuedTarget::Directory(_))
+                            && !sealed.contains(&row)
+                            && item.publication.is_some_and(|owner| open.contains(&owner))))
+                    .then_some(row)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Children entered the queue after their private parent.
+        abandoned.sort_unstable_by(|left, right| right.cmp(left));
+        self.cancel_many(&abandoned);
+    }
+
     /// A live, unpublished directory is a destination derived from an earlier
     /// transfer. A path saved in the view cannot recreate that receipt.
     pub fn transfer_stage(&self, id: u64, path: &str) -> Option<(u64, String)> {

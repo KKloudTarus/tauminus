@@ -144,7 +144,7 @@ fn checkpoint_order(headers: &tauri::http::HeaderMap) -> Result<Option<(u64, u64
         .and_then(|(document, sequence)| {
             Some((document.parse::<u64>().ok()?, sequence.parse::<u64>().ok()?))
         })
-        .filter(|&(document, sequence)| document > 0 && sequence > 0 && sequence <= (1 << 53) - 1)
+        .filter(|&(document, sequence)| document > 0 && sequence > 0 && sequence < (1 << 53))
         .ok_or_else(|| invalid("invalid checkpoint order"))?;
     // The browser's timeOrigin is an epoch timestamp in microseconds. Reject
     // far-future timestamps before they can advance the process-wide marker.
