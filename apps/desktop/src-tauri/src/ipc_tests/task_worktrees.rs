@@ -15,6 +15,149 @@ use tokio::sync::{Notify, watch};
 
 use super::{app, call, init_test_git, run_test_git};
 
+#[test]
+fn project_task_worktree_removal_keeps_the_branch_and_commits() {
+    let fixture = RemovalFixture::new("task-worktree-removal");
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    std::fs::write(path.join("notes.txt"), b"task commit").unwrap();
+    run_test_git(path, &["add", "notes.txt"]);
+    run_test_git(path, &["commit", "-m", "task notes"]);
+    let head = run_test_git(path, &["rev-parse", "HEAD"]);
+    fixture.remove(&fixture.tree).unwrap();
+    assert!(!path.exists());
+    assert_eq!(fixture.list(), json!([]));
+    assert_eq!(
+        run_test_git(&fixture.root, &["rev-parse", "task/review"]),
+        head
+    );
+    assert!(fixture.root.join("tracked.txt").exists());
+}
+
+#[test]
+fn project_task_worktree_removal_refuses_stale_or_foreign_selections() {
+    let fixture = RemovalFixture::new("task-worktree-stale-selection");
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    let mut selection = fixture.tree.clone();
+    selection["path"] = json!(fixture.root);
+    assert!(fixture.remove(&selection).is_err());
+    selection = fixture.tree.clone();
+    selection["branch"] = json!("task/elsewhere");
+    assert!(fixture.remove(&selection).is_err());
+    run_test_git(path, &["switch", "-c", "different"]);
+    assert!(fixture.remove(&fixture.tree).is_err());
+    assert!(path.join("tracked.txt").exists());
+
+    run_test_git(path, &["switch", "task/review"]);
+    std::fs::rename(path, fixture.root.with_file_name("moved")).unwrap();
+    init_test_git(path);
+    run_test_git(path, &["commit", "--allow-empty", "-m", "replacement"]);
+    assert!(fixture.remove(&fixture.tree).is_err());
+    assert!(path.join(".git").is_dir());
+}
+
+#[test]
+fn project_task_worktree_removal_refuses_tracked_untracked_and_ignored_changes() {
+    let fixture = RemovalFixture::new("task-worktree-dirty-removal");
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    for name in ["tracked.txt", "new.txt", "ignored.txt"] {
+        std::fs::write(path.join(name), b"keep this").unwrap();
+        let error = fixture.remove(&fixture.tree).unwrap_err();
+        assert!(
+            error["message"].as_str().unwrap().contains("changes"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(path.join(name)).unwrap(), b"keep this");
+        assert_eq!(fixture.list(), json!([fixture.tree]));
+        if name == "tracked.txt" {
+            run_test_git(path, &["restore", name]);
+        } else {
+            std::fs::remove_file(path.join(name)).unwrap();
+        }
+    }
+}
+
+struct RemovalFixture {
+    app: tauri::App<tauri::test::MockRuntime>,
+    _scratch: super::Scratch,
+    root: std::path::PathBuf,
+    project: serde_json::Value,
+    tree: serde_json::Value,
+}
+
+#[test]
+fn project_task_worktree_removal_refuses_changes_hidden_by_index_flags() {
+    let fixture = RemovalFixture::new("task-worktree-hidden-changes");
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    for (set, unset) in [
+        ("--assume-unchanged", "--no-assume-unchanged"),
+        ("--skip-worktree", "--no-skip-worktree"),
+    ] {
+        run_test_git(path, &["update-index", set, "tracked.txt"]);
+        std::fs::write(path.join("tracked.txt"), b"hidden change").unwrap();
+        assert!(run_test_git(path, &["status", "--porcelain"]).is_empty());
+        let error = fixture.remove(&fixture.tree).unwrap_err();
+        assert!(
+            error["message"].as_str().unwrap().contains("index flags"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(path.join("tracked.txt")).unwrap(),
+            b"hidden change"
+        );
+        assert_eq!(fixture.list(), json!([fixture.tree]));
+        run_test_git(path, &["update-index", unset, "tracked.txt"]);
+        run_test_git(path, &["restore", "tracked.txt"]);
+    }
+}
+
+impl RemovalFixture {
+    fn new(label: &str) -> Self {
+        let (app, scratch) = app(label);
+        let root = scratch.0.join("notes");
+        init_test_git(&root);
+        std::fs::write(root.join(".gitignore"), b"ignored.txt\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), b"base").unwrap();
+        run_test_git(&root, &["add", ".gitignore", "tracked.txt"]);
+        run_test_git(&root, &["commit", "-m", "fixture"]);
+        let project =
+            call(&app, "project_add", json!({"input":{"path":root}})).unwrap()["added"].clone();
+        let tree = call(
+            &app,
+            "project_create_worktree",
+            json!({"id":project["id"], "expectedPath":project["path"], "name":"review"}),
+        )
+        .unwrap();
+        Self {
+            app,
+            _scratch: scratch,
+            root,
+            project,
+            tree,
+        }
+    }
+
+    fn remove(
+        &self,
+        selection: &serde_json::Value,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        call(
+            &self.app,
+            "project_remove_worktree",
+            json!({"id":self.project["id"], "expectedPath":self.project["path"],
+                "branch":selection["branch"], "path":selection["path"]}),
+        )
+    }
+
+    fn list(&self) -> serde_json::Value {
+        call(
+            &self.app,
+            "project_task_worktrees",
+            json!({"id":self.project["id"]}),
+        )
+        .unwrap()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PauseAt {
     DestinationCheck,

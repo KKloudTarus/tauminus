@@ -24,12 +24,15 @@ export function TaskWorktreesDialog({
 }) {
   const [entries, setEntries] = useState<TaskWorktreeView[]>();
   const [name, setName] = useState("");
+  const [removing, setRemoving] = useState<TaskWorktreeView>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const publish = (trees: TaskWorktreeView[]) => {
-    if (revealInTree && shell.projects.publishTaskWorktrees(project, trees)) {
+    const current = shell.projects.publishTaskWorktrees(project, trees);
+    if (current && revealInTree) {
       shell.tree.setOpen(projectKey(project.id), true);
     }
+    return current;
   };
   const received = useEffectEvent((trees: TaskWorktreeView[]) => {
     setEntries(trees);
@@ -63,6 +66,74 @@ export function TaskWorktreesDialog({
       setPending(false);
     }
   };
+  const cancelRemoval = () => {
+    setRemoving(undefined);
+    setError(undefined);
+  };
+  const remove = async () => {
+    if (!entries || !removing || pending) return;
+    setPending(true);
+    setError(undefined);
+    try {
+      await shell.projects.removeWorktree(project, removing);
+    } catch (failure) {
+      setError(messageOf(failure));
+      setPending(false);
+      return;
+    }
+
+    const remaining = entries.filter((entry) => entry !== removing);
+    try {
+      const registered = await shell.projects.taskWorktrees(project.id);
+      setEntries(publish(registered) ? registered : remaining);
+    } catch (failure) {
+      setEntries(remaining);
+      publish(remaining);
+      setError(
+        `Worktree removed. Reopen Task worktrees to refresh the list. ${messageOf(failure)}`,
+      );
+    } finally {
+      setRemoving(undefined);
+      setPending(false);
+    }
+  };
+
+  if (removing) {
+    return (
+      <Dialog
+        title="Remove task worktree?"
+        size="sm"
+        destructive
+        onClose={cancelRemoval}
+        dismissBlocked={pending ? "Git is removing the worktree" : undefined}
+        footer={
+          <>
+            <Button disabled={pending} onClick={cancelRemoval}>
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              disabled={pending}
+              busy={pending}
+              onClick={() => void remove()}
+            >
+              Remove worktree
+            </Button>
+          </>
+        }
+      >
+        <p>
+          Remove the checkout at <code className="break-all">{removing.path}</code>?
+        </p>
+        <p>
+          The branch <code className="break-all">{removing.branch}</code> and its commits are kept.
+          Git must verify that there are no uncommitted changes, untracked files, or ignored files.
+        </p>
+        {error && <p role="alert">{error}</p>}
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog
       title={`Task worktrees for ${project.name}`}
@@ -92,6 +163,17 @@ export function TaskWorktreesDialog({
           {entries.map((entry) => (
             <li key={entry.path}>
               <strong>{entry.branch}</strong> <span className="break-all">{entry.path}</span>
+              <Button
+                size="sm"
+                aria-label={`Remove ${entry.branch}`}
+                disabled={pending}
+                onClick={() => {
+                  setError(undefined);
+                  setRemoving(entry);
+                }}
+              >
+                Remove
+              </Button>
             </li>
           ))}
         </ul>
