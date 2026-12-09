@@ -159,15 +159,24 @@ export class TriggerWatcher {
     if (this.#prepared) return this.#prepared;
     if (this.#failed) return undefined;
     const generation = this.#generation;
-    this.#preparing ??= this.#source.prepare().then(
-      (prepared) => {
-        if (generation === this.#generation) this.#prepared = prepared;
-      },
-      (error: unknown) => {
-        if (generation === this.#generation) this.#failed = true;
+    this.#preparing ??= this.#source
+      .prepare()
+      .catch((error: unknown) => {
         console.warn("could not prepare trigger rules", error);
-      },
-    );
+        return undefined;
+      })
+      .then((prepared) => {
+        if (this.#disposed || generation !== this.#generation) return;
+        this.#prepared = prepared;
+        this.#failed = prepared === undefined;
+        if (!prepared?.triggers.length) {
+          // A stale handle can also be replaced by empty or invalid rules.
+          // Drop the marker before disabled lines can accumulate behind it.
+          this.#next?.dispose();
+          this.#next = undefined;
+          clearTimeout(this.#idle);
+        }
+      });
     await this.#preparing;
     return generation === this.#generation ? this.#prepared : undefined;
   }
@@ -179,14 +188,7 @@ export class TriggerWatcher {
     try {
       let prepared = await this.#prepare();
       if (this.#disposed || generation !== this.#generation) return;
-      if (this.#failed || this.#prepared?.triggers.length === 0) {
-        // A live xterm marker handles every trimmed row, even with no rules.
-        this.#next?.dispose();
-        this.#next = undefined;
-        clearTimeout(this.#idle);
-        return;
-      }
-      if (!prepared || this.#term.buffer.active.type === "alternate") return;
+      if (!prepared?.triggers.length || this.#term.buffer.active.type === "alternate") return;
       // No trigger reads finished lines: they go by unread.
       const lines = this.#take(prepared.triggers.some(finishedLines));
       if (lines.length === 0) return;
@@ -198,7 +200,12 @@ export class TriggerWatcher {
         generation = this.#generation;
         this.#again = true;
         prepared = await this.#prepare();
-        if (this.#disposed || generation !== this.#generation || !prepared) return;
+        if (
+          this.#disposed ||
+          generation !== this.#generation ||
+          !prepared?.triggers.some(finishedLines)
+        )
+          return;
         fired = (await this.#source.fire(prepared.handle, lines)) ?? [];
         if (this.#disposed || generation !== this.#generation) return;
       }

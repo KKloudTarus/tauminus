@@ -308,6 +308,37 @@ describe("TriggerWatcher", () => {
     watcher.dispose();
   });
 
+  it.each(["empty", "failed"])(
+    "drops the marker when a stale handle's replacement is %s",
+    async (replacement) => {
+      vi.useFakeTimers();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const active: PreparedView = { handle: 1, styles: [], triggers: [NOTIFY] };
+      const prepare = vi.fn<TriggerSource["prepare"]>().mockResolvedValueOnce(active);
+      if (replacement === "empty") prepare.mockResolvedValueOnce({ ...active, triggers: [] });
+      else prepare.mockRejectedValueOnce(new Error("invalid replacement"));
+      prepare.mockResolvedValue({ ...active, handle: 3 });
+      const { term, watcher, write, goStale, fired, sent } = setup({ source: { prepare } });
+      try {
+        goStale();
+        await parse(write, "ERROR stale\r\n");
+        await vi.advanceTimersByTimeAsync(120);
+        expect(term.markers).toHaveLength(0);
+        expect(sent).toEqual([]);
+        await parse(write, "ERROR disabled\r\n" + "x".repeat(42));
+        watcher.refresh();
+        await parse(write, " ERROR enabled\r\n");
+        await vi.advanceTimersByTimeAsync(120);
+        expect(fired).toEqual(["x".repeat(42) + " ERROR enabled"]);
+      } finally {
+        watcher.dispose();
+        term.dispose();
+        warn.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("does not prepare again after a failure until the rules change", async () => {
     const term = new Terminal({ cols: 40, rows: 5, allowProposedApi: true });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
