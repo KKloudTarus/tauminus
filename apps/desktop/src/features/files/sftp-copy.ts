@@ -385,11 +385,13 @@ async function queuePlan(
     while (directories.length && directories[directories.length - 1]!.depth >= depth) {
       const dir = directories[directories.length - 1]!;
       // oxlint-disable-next-line no-await-in-loop -- register descendants before their parent.
-      await client.localChange({
-        kind: "sealDirectory",
-        id: dir.id,
-        children: ids.slice(dir.start),
-      });
+      await (client.sealDirectory
+        ? client.sealDirectory(dir.id)
+        : client.localChange({
+            kind: "sealDirectory",
+            id: dir.id,
+            children: ids.slice(dir.start),
+          }));
       directories.pop();
     }
   }

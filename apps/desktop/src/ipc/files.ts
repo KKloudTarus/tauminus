@@ -52,6 +52,8 @@ export interface FilesClient {
   ): Promise<EntryView[]>;
   localHome(): Promise<string>;
   localChange(change: ChangeSpec): Promise<void | number | { id: number; workPath: string }>;
+  /** Seal using the children already recorded by the native queue. */
+  sealDirectory?(id: number): Promise<void>;
   pick(folder: boolean): Promise<string[]>;
   localCopy(path: string, into: string): Promise<number>;
   download(id: number, remote: string, into: string, overwrite: boolean): Promise<number>;
@@ -281,6 +283,14 @@ function filesClient(plan?: number): FilesClient {
   function selected<T>(requests: TransferLocationRequest[], action: (id: number) => Promise<T>) {
     return plan === undefined ? withPlan(authorize, requests, action) : action(plan);
   }
+  function localChange(change: ChangeSpec) {
+    return selected(changeLocations(null, change), (p) =>
+      changeFiles(p, change, (operation) => commands.localChange(change, p, operation)),
+    );
+  }
+  async function sealDirectory(id: number) {
+    await localChange({ kind: "sealDirectory", id, children: [] });
+  }
   return {
     authorize,
     forPlan: filesClient,
@@ -304,9 +314,8 @@ function filesClient(plan?: number): FilesClient {
       ),
     localHome: () => unwrap(commands.localHome()),
     localChange: (change) =>
-      selected(changeLocations(null, change), (p) =>
-        changeFiles(p, change, (operation) => commands.localChange(change, p, operation)),
-      ),
+      change.kind === "sealDirectory" ? sealDirectory(change.id) : localChange(change),
+    sealDirectory,
     pick: (folder) => unwrap(commands.transferPick(folder)),
     localCopy: (path, into) =>
       selected(transferLocations(null, path, null, into), (p) =>

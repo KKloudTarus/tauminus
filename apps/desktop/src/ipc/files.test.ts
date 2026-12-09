@@ -144,6 +144,52 @@ describe("transfer operation receipts", () => {
     vi.useRealTimers();
   });
 
+  it("seals nested desktop folders without copying or transmitting descendant IDs", async () => {
+    vi.spyOn(commands, "transferAuthorize").mockResolvedValue({ status: "ok", data: 17 });
+    vi.spyOn(commands, "localList")
+      .mockResolvedValueOnce({
+        status: "ok",
+        data: {
+          path: "/src/folder",
+          parent: "/src",
+          entries: [{ name: "nested", kind: "dir", size: 0, modified: null, mode: null }],
+        },
+      })
+      .mockResolvedValueOnce({
+        status: "ok",
+        data: {
+          path: "/src/folder/nested",
+          parent: "/src/folder",
+          entries: [{ name: "notes", kind: "file", size: 1, modified: null, mode: null }],
+        },
+      });
+    const change = vi
+      .spyOn(commands, "localChange")
+      .mockResolvedValueOnce({ status: "ok", data: { id: 41, workPath: "/dst/.outer" } })
+      .mockResolvedValueOnce({ status: "ok", data: { id: 42, workPath: "/dst/.inner" } })
+      .mockResolvedValue({ status: "ok", data: null });
+    vi.spyOn(commands, "transferLocal").mockResolvedValue({ status: "ok", data: 43 });
+    vi.spyOn(commands, "transferReceipt").mockResolvedValue({ status: "ok", data: null });
+    const ids: number[] = [];
+    const slice = vi.spyOn(ids, "slice");
+
+    await copySelection(
+      tauriFiles,
+      { host: "", path: "/src" },
+      { host: "", path: "/dst" },
+      [{ kind: "dir", name: "folder" }],
+      false,
+      ids,
+    );
+
+    expect([...ids]).toEqual([41, 42, 43]);
+    expect(change.mock.calls.slice(2)).toEqual([
+      [{ kind: "sealDirectory", id: 42, children: [] }, 17, expect.any(Number)],
+      [{ kind: "sealDirectory", id: 41, children: [] }, 17, expect.any(Number)],
+    ]);
+    expect(slice).not.toHaveBeenCalled();
+  });
+
   it.each(["file", "failed"] as const)(
     "retries a busy lookup and recovers the recorded %s outcome",
     async (kind) => {
@@ -211,7 +257,7 @@ describe("transfer operation receipts", () => {
           : client.localChange(prepare));
         expect(result).toEqual(work);
         await expect(
-          client.localChange({ kind: "sealDirectory", id: work.id, children: [] }),
+          client.localChange({ kind: "sealDirectory", id: work.id, children: [42, 43] }),
         ).resolves.toBeUndefined();
       });
       await vi.advanceTimersByTimeAsync(1500);
@@ -220,6 +266,11 @@ describe("transfer operation receipts", () => {
       expect(remote).toHaveBeenCalledTimes(destination === "remote" ? 1 : 0);
       const operation =
         destination === "local" ? local.mock.calls[0]![2] : remote.mock.calls[0]![3];
+      expect(local.mock.calls.at(-1)![0]).toEqual({
+        kind: "sealDirectory",
+        id: work.id,
+        children: [],
+      });
       const seal = local.mock.calls.at(-1)![2];
       expect(operation).toBeTypeOf("number");
       expect(seal).not.toBe(operation);
