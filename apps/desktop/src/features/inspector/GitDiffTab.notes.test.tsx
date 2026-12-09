@@ -6,7 +6,7 @@ import "./inspector.css";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
-import { userEvent } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { InspectorStore } from "./inspector-store.ts";
 import { tauriInspector } from "@/ipc/inspector.ts";
 import { Root } from "@/app/Root.tsx";
@@ -517,6 +517,80 @@ describe("GitDiffTab diff line notes", () => {
       (await shell.agentContext.sendAgentContext(added.id, replacement, "src/main.rs")).ok,
     ).toBe(false);
     expect(writes()).toHaveLength(2);
+  });
+
+  it("picks an image from the phone composer and pastes only into the captured agent", async () => {
+    const original = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(390, 844);
+    try {
+      const remote = "/tmp/agent-upload/screen capture.png";
+      const row = completedUpload(remote);
+      const files = fakeFiles();
+      const pick = vi
+        .fn<NonNullable<FilesClient["uploadForAgent"]>>()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce([row.id, remote]);
+      files.uploadForAgent = pick;
+      files.transfers = async () => [row];
+      const harness = createHarness({ files });
+      const { shell, projects, writesBySession } = harness;
+      const { added } = await projects.add({
+        host: null,
+        path: "/home/me/app",
+        name: "app",
+        origin: "manual",
+      });
+      await shell.projects.load();
+      const place = { hostId: null, hostLabel: "This computer", projectId: added.id };
+      const other = harness.openAgent({ ...place, label: "Other agent" });
+      const view = await render(<Root shell={shell} />);
+      const otherTerminal = shell.workspace.terminal(other.paneId)!;
+      await vi.waitFor(() => expect(otherTerminal.terminal.modes.bracketedPasteMode).toBe(true));
+      const selected = harness.openAgent({ ...place, label: "Selected agent" });
+      const terminal = shell.workspace.terminal(selected.paneId)!;
+      await vi.waitFor(() => expect(terminal.terminal.modes.bracketedPasteMode).toBe(true));
+      const selectedWrites = writesBySession.get(terminal.sessionId!)!;
+      const otherWrites = writesBySession.get(otherTerminal.sessionId!)!;
+      await view.getByRole("button", { name: "Expand input" }).click();
+      await view.getByRole("button", { name: "Upload file or image" }).click();
+      const dialog = view.getByRole("dialog", { name: "Upload file for agent" });
+      await expect.element(dialog.getByText("Selected agent")).toBeVisible();
+      const choose = dialog.getByRole("button", { name: "Choose file" });
+      await choose.click();
+      await expect.element(choose).toBeEnabled();
+      expect(pick).toHaveBeenCalledTimes(1);
+      expect(dialog.getByRole("button", { name: "Paste path" }).elements()).toHaveLength(0);
+      expect(selectedWrites).toEqual([]);
+      expect(otherWrites).toEqual([]);
+      shell.workspace.activateTab(other.tabId);
+      await choose.click();
+      await expect.element(dialog.getByText(remote)).toBeVisible();
+      const paste = dialog.getByRole("button", { name: "Paste path" });
+      await expect.element(paste).toBeEnabled();
+      expect(pick.mock.calls).toEqual([
+        [added.id, null],
+        [added.id, null],
+      ]);
+      expect(selectedWrites).toEqual([]);
+      expect(otherWrites).toEqual([]);
+      await paste.click();
+      await vi.waitFor(() =>
+        expect(selectedWrites).toEqual(["\u001b[200~" + remote + "\u001b[201~"]),
+      );
+      expect(otherWrites).toEqual([]);
+
+      shell.workspace.newTab(
+        { host: null, project: added.id, kind: "terminal" },
+        { kind: "local", project: added.id },
+      );
+      await view.getByRole("button", { name: "Expand input" }).click();
+      await expect
+        .element(view.getByRole("textbox", { name: "app on This computer" }))
+        .toBeVisible();
+      expect(view.getByRole("button", { name: "Upload file or image" }).elements()).toHaveLength(0);
+    } finally {
+      await page.viewport(original.width, original.height);
+    }
   });
 
   it("copies the completed upload location when the selected agent refuses Paste path", async () => {

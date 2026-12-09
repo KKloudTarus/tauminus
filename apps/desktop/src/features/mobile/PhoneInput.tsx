@@ -168,6 +168,16 @@ export function PhoneInput({
   const hostName =
     spec.kind === "serial" ? spec.port.path : spec.kind === "plain-agent" ? spec.hostLabel : host;
   const context = project + " on " + hostName + (branch ? ", " + branch : "");
+  const uploadTarget =
+    composing &&
+    !disabled &&
+    !secret &&
+    shell.files?.uploadForAgent &&
+    shell.diffNotes.resolveTargetProject(tab.project)?.path
+      ? shell.diffNotes
+          .targets(tab.project, agents)
+          .find((target) => target.paneId === tab.focused && target.sessionId === session)
+      : undefined;
 
   if (composing)
     return (
@@ -200,6 +210,19 @@ export function PhoneInput({
               setDictated(true);
             }}
           />
+        )}
+        {uploadTarget && (
+          <button
+            type="button"
+            className="tm-btn"
+            disabled={listening}
+            onClick={() => {
+              if (live() && !terminal.atSecretPrompt)
+                shell.agentContext.showAgentUpload(tab.project, uploadTarget);
+            }}
+          >
+            Upload file or image
+          </button>
         )}
         <button
           type="submit"
