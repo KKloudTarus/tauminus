@@ -61,6 +61,22 @@ pub enum SessionError {
     Launch(#[source] LaunchError),
     #[error("a file transfer runs in this session: Ctrl+C cancels it")]
     Transferring,
+    #[error("this device is watching the session")]
+    Watching,
+    #[error("the current controller still has input in flight")]
+    ControlBusy,
+}
+
+/// Host-issued proof of one control grant. A relay retains this on the
+/// authenticated connection. Taking control issues a new grant even when a
+/// former controller returns, so its earlier grant cannot send again.
+#[derive(Clone, Debug)]
+pub struct SessionLease(Arc<()>);
+
+#[derive(Clone, Copy)]
+enum InputSource<'a> {
+    Desktop,
+    Peer(Option<&'a SessionLease>),
 }
 
 /// The longest [`SessionManager::close_and_wait`] waits for a permit.
@@ -109,9 +125,32 @@ pub struct SessionManager {
 
 #[derive(Debug)]
 struct SessionEntry {
+    controller: Option<SessionLease>,
+    local_generation: Arc<()>,
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
     meta: SessionMeta,
+}
+
+/// A managed desktop send may wait for the agent gate after it reserves space.
+pub(crate) struct DesktopInputPermit {
+    permit: mpsc::OwnedPermit<TerminalInput>,
+    generation: Arc<()>,
+}
+
+impl SessionEntry {
+    fn check_controller(&self, source: InputSource<'_>) -> Result<(), SessionError> {
+        let allowed = match (&self.controller, source) {
+            (None, InputSource::Desktop) => true,
+            (Some(current), InputSource::Peer(Some(grant))) => Arc::ptr_eq(&current.0, &grant.0),
+            _ => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(SessionError::Watching)
+        }
+    }
 }
 
 /// Signals from the manager to one session's pump.
@@ -455,6 +494,8 @@ impl SessionManager {
         lock(&self.sessions).insert(
             id,
             SessionEntry {
+                controller: None,
+                local_generation: Arc::new(()),
                 input,
                 control: Arc::clone(&control),
                 meta,
@@ -499,10 +540,59 @@ impl SessionManager {
         id
     }
 
+    /// Grants a paired connection control after its authorized Take control
+    /// request. Callers keep the returned grant on that connection, never in
+    /// client-supplied request data. Watching requires no grant.
+    pub fn take_control(&self, id: SessionId) -> Result<SessionLease, SessionError> {
+        let lease = SessionLease(Arc::new(()));
+        self.set_controller(id, Some(lease.clone()))?;
+        Ok(lease)
+    }
+
+    /// Takes control back for the local desktop. Its existing input and resize
+    /// entry points have control by default until the first peer takes it.
+    pub fn take_local_control(&self, id: SessionId) -> Result<(), SessionError> {
+        self.set_controller(id, None)
+    }
+
+    fn set_controller(
+        &self,
+        id: SessionId,
+        next: Option<SessionLease>,
+    ) -> Result<(), SessionError> {
+        let mut sessions = lock(&self.sessions);
+        let entry = sessions.get_mut(&id).ok_or(SessionError::NotFound(id))?;
+        if entry.controller.is_none() && next.is_none() {
+            return Ok(());
+        }
+        // Keep admitted bytes and resizes ordered across the handoff, including
+        // a writer already working on part of a paste.
+        if entry.control.pending_writes.load(Ordering::Acquire) != 0 {
+            return Err(SessionError::ControlBusy);
+        }
+        if next.is_none() {
+            entry.local_generation = Arc::new(());
+        }
+        entry.controller = next;
+        Ok(())
+    }
+
+    /// Admits input from a peer. An attached watcher supplies no grant.
+    pub async fn write_from_peer(
+        &self,
+        id: SessionId,
+        lease: Option<&SessionLease>,
+        data: Vec<u8>,
+    ) -> Result<(), SessionError> {
+        self.send(id, InputSource::Peer(lease), TerminalInput::Data(data))
+            .await
+    }
+
     /// Sends keystrokes or pasted bytes. Waits when the stream's input queue
     /// is full, so a stalled remote slows the caller instead of dropping input.
     pub async fn write(&self, id: SessionId, data: Vec<u8>) -> Result<(), SessionError> {
-        self.send(id, TerminalInput::Data(data)).await
+        self.send(id, InputSource::Desktop, TerminalInput::Data(data))
+            .await
     }
 
     /// An automatic action belongs to the current prompt. If the PTY is busy,
@@ -510,13 +600,15 @@ impl SessionManager {
     pub(crate) fn try_reserve_input(
         &self,
         id: SessionId,
-    ) -> Result<Option<mpsc::OwnedPermit<TerminalInput>>, SessionError> {
-        let sender = lock(&self.sessions)
-            .get(&id)
-            .map(|entry| entry.input.clone())
-            .ok_or(SessionError::NotFound(id))?;
+    ) -> Result<Option<DesktopInputPermit>, SessionError> {
+        let (sender, generation) = {
+            let sessions = lock(&self.sessions);
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+            entry.check_controller(InputSource::Desktop)?;
+            (entry.input.clone(), Arc::clone(&entry.local_generation))
+        };
         match sender.try_reserve_owned() {
-            Ok(permit) => Ok(Some(permit)),
+            Ok(permit) => Ok(Some(DesktopInputPermit { permit, generation })),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(None),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::NotFound(id)),
         }
@@ -525,16 +617,20 @@ impl SessionManager {
     pub(crate) fn admit_text(
         &self,
         id: SessionId,
-        permit: mpsc::OwnedPermit<TerminalInput>,
+        permit: DesktopInputPermit,
         text: String,
         nonblocking: bool,
         check: (crate::ports::BeginWrite, crate::ports::ReportWrite),
         complete: Option<crate::ports::ReportComplete>,
     ) -> Result<bool, SessionError> {
         let interrupt = text.contains(char::from(3));
-        if self.gate(id, false)? {
-            let sessions = lock(&self.sessions);
-            let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+        let sessions = lock(&self.sessions);
+        let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+        entry.check_controller(InputSource::Desktop)?;
+        if !Arc::ptr_eq(&permit.generation, &entry.local_generation) {
+            return Err(SessionError::Watching);
+        }
+        if Self::gate(&entry.control, false)? {
             if entry.input.is_closed() {
                 return Err(SessionError::NotFound(id));
             }
@@ -549,7 +645,9 @@ impl SessionManager {
             if !interrupt {
                 entry.control.inputs.fetch_add(1, Ordering::Relaxed);
             }
-            permit.send(TerminalInput::Text(text).with_delivery(Some(delivery)));
+            permit
+                .permit
+                .send(TerminalInput::Text(text).with_delivery(Some(delivery)));
         }
         Ok(true)
     }
@@ -557,13 +655,12 @@ impl SessionManager {
     /// Nothing may reach a session while a transfer runs: keys would go
     /// into the protocol. A write with Ctrl+C in it cancels the transfer
     /// instead, and is not sent.
-    fn gate(&self, id: SessionId, interrupt: bool) -> Result<bool, SessionError> {
-        let control = self.control(id)?;
+    fn gate(control: &SessionControl, interrupt: bool) -> Result<bool, SessionError> {
         if !lock(&control.recent).transferring {
             return Ok(true);
         }
         if interrupt {
-            Self::cancel(&control);
+            Self::cancel(control);
             return Ok(false);
         }
         Err(SessionError::Transferring)
@@ -572,12 +669,14 @@ impl SessionManager {
     /// Sends typed or pasted text, which the stream converts to its
     /// shell's character set. Waits as [`Self::write`] does.
     pub async fn write_text(&self, id: SessionId, text: String) -> Result<(), SessionError> {
-        self.send(id, TerminalInput::Text(text)).await
+        self.send(id, InputSource::Desktop, TerminalInput::Text(text))
+            .await
     }
 
     /// Sends a secret as typed text; the stream wipes it once sent.
     pub async fn write_secret(&self, id: SessionId, secret: Secret) -> Result<(), SessionError> {
-        self.send(id, TerminalInput::Secret(secret)).await
+        self.send(id, InputSource::Desktop, TerminalInput::Secret(secret))
+            .await
     }
 
     /// Bytes of output the session has shown so far, counted as they come,
@@ -668,7 +767,26 @@ impl SessionManager {
     }
 
     pub async fn resize(&self, id: SessionId, size: TerminalSize) -> Result<(), SessionError> {
-        self.send(id, TerminalInput::Resize(size)).await?;
+        self.resize_from(id, InputSource::Desktop, size).await
+    }
+
+    /// Applies only the controlling peer's dimensions to the shared terminal.
+    pub async fn resize_from_peer(
+        &self,
+        id: SessionId,
+        lease: Option<&SessionLease>,
+        size: TerminalSize,
+    ) -> Result<(), SessionError> {
+        self.resize_from(id, InputSource::Peer(lease), size).await
+    }
+
+    async fn resize_from(
+        &self,
+        id: SessionId,
+        source: InputSource<'_>,
+        size: TerminalSize,
+    ) -> Result<(), SessionError> {
+        self.send(id, source, TerminalInput::Resize(size)).await?;
         if let Ok(control) = self.control(id) {
             let taps = lock(&control.tap.0).both();
             for tap in taps.into_iter().flatten() {
@@ -790,7 +908,12 @@ impl SessionManager {
             .ok_or(SessionError::NotFound(id))
     }
 
-    async fn send(&self, id: SessionId, message: TerminalInput) -> Result<(), SessionError> {
+    async fn send(
+        &self,
+        id: SessionId,
+        source: InputSource<'_>,
+        message: TerminalInput,
+    ) -> Result<(), SessionError> {
         // Keys typed together come in one write: a Ctrl+C among them counts.
         let interrupt = match &message {
             TerminalInput::Data(bytes) => bytes.contains(&0x03),
@@ -801,19 +924,18 @@ impl SessionManager {
             | TerminalInput::Resize(_) => false,
             TerminalInput::Pending(..) => unreachable!("tracking is attached below"),
         };
-        if !matches!(message, TerminalInput::Resize(_)) {
-            if !self.gate(id, interrupt)? {
-                return Ok(());
-            }
-            // Ctrl+C, pressed again and again to stop a transfer, says
-            // nothing of what comes next.
-            if !interrupt {
-                self.control(id)?.inputs.fetch_add(1, Ordering::Relaxed);
-            }
-        }
         let (input, delivery) = {
             let sessions = lock(&self.sessions);
             let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+            entry.check_controller(source)?;
+            if !matches!(message, TerminalInput::Resize(_)) {
+                if !Self::gate(&entry.control, interrupt)? {
+                    return Ok(());
+                }
+                if !interrupt {
+                    entry.control.inputs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             (
                 entry.input.clone(),
                 InputDelivery::reserve(&entry.control.pending_writes, false, None),

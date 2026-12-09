@@ -383,6 +383,111 @@ async fn write_and_resize_reach_stream_in_order() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn peer_control_follows_the_session_at_its_input_and_resize_receiver() {
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
+    let (other, mut other_remote) = h.open_ok();
+    let size = TerminalSize::new(101, 39).unwrap();
+
+    for result in [
+        h.sessions
+            .write_from_peer(id, None, b"watch".to_vec())
+            .await,
+        h.sessions.resize_from_peer(id, None, size).await,
+    ] {
+        assert!(matches!(result, Err(SessionError::Watching)));
+    }
+    let first = h.sessions.take_control(id).unwrap();
+    for result in [
+        h.sessions.write_text(id, "desktop".into()).await,
+        h.sessions.resize(id, size).await,
+        h.sessions
+            .write_from_peer(other, Some(&first), b"wrong pane".to_vec())
+            .await,
+    ] {
+        assert!(matches!(result, Err(SessionError::Watching)));
+    }
+    assert!(matches!(
+        h.sessions.try_reserve_input(id),
+        Err(SessionError::Watching)
+    ));
+    assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(
+        other_remote.input.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+
+    h.sessions
+        .write_from_peer(id, Some(&first), b"first".to_vec())
+        .await
+        .unwrap();
+    let (bytes, pending) = remote.input.recv().await.unwrap().at_writer().unwrap();
+    assert_eq!(bytes, TerminalInput::Data(b"first".to_vec()));
+    // Transport still owns the admitted write, even after it left the channel.
+    assert!(matches!(
+        h.sessions.take_control(id),
+        Err(SessionError::ControlBusy)
+    ));
+    drop(pending);
+
+    let next = h.sessions.take_control(id).unwrap();
+    assert!(matches!(
+        h.sessions.write_from_peer(id, Some(&first), vec![1]).await,
+        Err(SessionError::Watching)
+    ));
+    assert!(matches!(
+        h.sessions.resize_from_peer(id, Some(&first), size).await,
+        Err(SessionError::Watching)
+    ));
+    h.sessions
+        .resize_from_peer(id, Some(&next), size)
+        .await
+        .unwrap();
+    assert_eq!(
+        remote.input.recv().await.unwrap().at_writer().unwrap().0,
+        TerminalInput::Resize(size)
+    );
+    h.sessions.take_local_control(id).unwrap();
+    assert!(matches!(
+        h.sessions.write_from_peer(id, Some(&next), vec![1]).await,
+        Err(SessionError::Watching)
+    ));
+    h.sessions.write(id, b"local".to_vec()).await.unwrap();
+    assert_eq!(
+        remote.input.recv().await.unwrap().at_writer().unwrap().0,
+        TerminalInput::Data(b"local".to_vec())
+    );
+    assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_desktop_permit_reserved_before_handoff_cannot_admit_input_after_it() {
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
+    let permit = h.sessions.try_reserve_input(id).unwrap().unwrap();
+    let _peer = h.sessions.take_control(id).unwrap();
+    h.sessions.take_local_control(id).unwrap();
+    let result = h.sessions.admit_text(
+        id,
+        permit,
+        "old".into(),
+        false,
+        (
+            Box::new(|_| panic!("revoked input reached writer")),
+            Box::new(|_| {}),
+        ),
+        None,
+    );
+    assert!(matches!(result, Err(SessionError::Watching)));
+    h.sessions.write(id, b"new".to_vec()).await.unwrap();
+    assert_eq!(
+        remote.input.recv().await.unwrap().at_writer().unwrap().0,
+        TerminalInput::Data(b"new".to_vec())
+    );
+    assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn operations_on_unknown_session_return_not_found() {
     let h = Harness::new(config());
     let ghost = SessionId::new(999);
@@ -1150,7 +1255,8 @@ mod transfers {
             seen: None,
         }];
         // A broadcast was ready for both panes before the new offer.
-        assert!(w.sessions.gate(w.id, false).unwrap());
+        let control = w.sessions.control(w.id).unwrap();
+        assert!(SessionManager::gate(&control, false).unwrap());
         w.events
             .send(TerminalEvent::Output(OFFER.to_vec()))
             .await
@@ -1172,7 +1278,7 @@ mod transfers {
         w.sessions
             .answer_transfer(w.id, 1, TransferAnswer::Decline)
             .unwrap();
-        until("decline", || w.sessions.gate(w.id, false).is_ok()).await;
+        until("decline", || SessionManager::gate(&control, false).is_ok()).await;
         assert_eq!(
             w.sessions
                 .start_guarded_input(peer, &guards, &[], || std::task::Poll::Ready(true)),
