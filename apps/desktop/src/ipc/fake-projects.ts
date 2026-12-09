@@ -700,6 +700,8 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     githubIssues: async () => [[], false],
     taskWorktrees: async (id) => worktrees.get(find(id).path) ?? [],
     taskPortInUse: async () => fail("unavailable", "Local ports are unavailable in this build."),
+    taskReviewFeedback: async () =>
+      fail("unavailable", "GitHub feedback is unavailable in this build."),
     taskStatus: async (selection) => {
       const project = find(selection.projectId);
       if (

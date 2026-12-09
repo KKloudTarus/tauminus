@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+query TaskReviewFeedback($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      headRefName
+      headRefOid
+      headRepository { nameWithOwner }
+      baseRepository { nameWithOwner }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              contexts(first: 100) {
+                pageInfo { more: hasNextPage }
+                nodes {
+                  __typename
+                  ... on CheckRun { name conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
+          }
+        }
+      }
+      reviews(last: 20) {
+        pageInfo { more: hasPreviousPage }
+        nodes { state body }
+      }
+      reviewThreads(last: 30) {
+        pageInfo { more: hasPreviousPage }
+        nodes {
+          isResolved
+          isOutdated
+          comments(last: 8) {
+            pageInfo { more: hasPreviousPage }
+            nodes { path line body }
+          }
+        }
+      }
+    }
+  }
+}

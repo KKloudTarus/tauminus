@@ -56,6 +56,7 @@ export class AgentContext {
     target: ProjectAgentTarget,
     payload: string,
     confirmed?: AgentInputConfirmationView,
+    source?: { checkout: string; sourceProblem: () => string | undefined },
   ): Promise<UserSendOutcome> {
     if (
       target.sessionId === undefined ||
@@ -63,6 +64,14 @@ export class AgentContext {
     ) {
       return Promise.resolve({ ok: false, reason: "The selected agent session changed." });
     }
-    return this.#app.diffNotes.send(project, target.paneId, payload, [], confirmed, true);
+    return this.#app.diffNotes.send(
+      project,
+      target.paneId,
+      payload,
+      [],
+      confirmed,
+      true,
+      source ? { ...source, target } : undefined,
+    );
   }
 }

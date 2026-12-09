@@ -32,6 +32,7 @@ import {
   type TerminalSession,
 } from "@/ipc/index.ts";
 import { GitDiffTab } from "./GitDiffTab.tsx";
+import { TaskReviewFeedback } from "@/features/hosts/TaskReviewFeedback.tsx";
 
 const shells: Workbench[] = [];
 
@@ -55,6 +56,7 @@ interface AgentHarness {
     hostLabel: string;
     projectId: string;
     label: string;
+    folder?: string;
     activity?: "idle" | "working" | "needsInput" | "unknown" | "starting";
     bracketedPaste?: boolean;
   }): { tabId: string; paneId: string; getKey: () => AgentKeyView };
@@ -180,7 +182,15 @@ function createHarness(options?: {
     hosts,
     writesBySession,
     sessionsById,
-    openAgent({ hostId, hostLabel, projectId, label, activity = "idle", bracketedPaste = true }) {
+    openAgent({
+      hostId,
+      hostLabel,
+      projectId,
+      label,
+      folder,
+      activity = "idle",
+      bracketedPaste = true,
+    }) {
       const labelKey = `${projectId}:${label}`;
       pendingActivities.set(labelKey, activity);
       pendingBracketed.set(labelKey, bracketedPaste);
@@ -190,7 +200,7 @@ function createHarness(options?: {
           cli: "claude",
           args: [],
           projectId,
-          folder: null,
+          folder: folder ?? null,
           executable: null,
         },
         label,
@@ -339,6 +349,104 @@ const SAMPLE_HUNKS: Record<string, GitDiffHunkView[]> = {
 };
 
 describe("GitDiffTab diff line notes", () => {
+  it("previews GitHub feedback and pastes only into the selected task agent", async () => {
+    const harness = createHarness();
+    const { shell, projects, writesBySession } = harness;
+    const { added } = await projects.add({
+      host: null,
+      path: "/home/me/app",
+      name: "Notes",
+      origin: "manual",
+    });
+    await shell.projects.load();
+    const selection = {
+      projectId: added.id,
+      projectPath: added.path,
+      path: "/home/me/app-task-review",
+      identity: "fixture-checkout",
+      branch: "task/review",
+    };
+    const place = { hostId: null, hostLabel: "This computer", projectId: added.id };
+    const first = harness.openAgent({ ...place, label: "First agent" });
+    const host = await render(<Root shell={shell} />);
+    const firstTerminal = shell.workspace.terminal(first.paneId)!;
+    await vi.waitFor(() => expect(firstTerminal.terminal.modes.bracketedPasteMode).toBe(true));
+    const other = harness.openAgent({ ...place, label: "Other agent", folder: selection.path });
+    const otherTerminal = shell.workspace.terminal(other.paneId)!;
+    await vi.waitFor(() =>
+      expect(shell.diffNotes.targets(added.id, undefined, selection.path)).toHaveLength(2),
+    );
+    await vi.waitFor(() => expect(otherTerminal.terminal.modes.bracketedPasteMode).toBe(true));
+    const text = "GitHub PR 41\nCheck lint (FAILURE)\nReview: Please handle missing files.";
+    const load = vi.spyOn(shell.projects, "taskReviewFeedback").mockResolvedValue(text);
+    const screen = await render(
+      <TaskReviewFeedback shell={shell} selection={selection} head="abc" />,
+    );
+    const number = screen.getByRole("textbox", { name: "GitHub pull request" });
+    await number.fill("41");
+    await screen.getByRole("button", { name: "Load review feedback" }).click();
+    const preview = page.getByRole("dialog", { name: "Send GitHub review feedback" });
+    await expect
+      .element(preview.getByLabelText("Context preview"))
+      .toHaveTextContent(text.replaceAll("\n", " "));
+    const firstWrites = writesBySession.get(firstTerminal.sessionId!)!;
+    const otherWrites = writesBySession.get(otherTerminal.sessionId!)!;
+    expect(firstWrites).toEqual([]);
+    expect(otherWrites).toEqual([]);
+    await preview.getByRole("button", { name: "Target session" }).click();
+    await page.getByRole("option", { name: /Other agent/ }).click();
+    await preview.getByRole("button", { name: "Send to agent" }).click();
+    await vi.waitFor(() => expect(otherWrites).toEqual(["\u001b[200~" + text + "\u001b[201~"]));
+    expect(firstWrites).toEqual([]);
+    expect(load.mock.calls).toEqual([
+      [selection, "abc", "41"],
+      [selection, "abc", "41"],
+    ]);
+
+    await number.fill("42");
+    await screen.getByRole("button", { name: "Load review feedback" }).click();
+    load.mockResolvedValueOnce("updated review");
+    await preview.getByRole("button", { name: "Send to agent" }).click();
+    await expect
+      .element(preview.getByRole("alert"))
+      .toHaveTextContent("Review feedback changed. Close the preview and load it again.");
+    expect(otherWrites).toHaveLength(1);
+    expect(firstWrites).toEqual([]);
+    await preview.getByRole("button", { name: "Cancel" }).click();
+    let finish!: (value: string) => void;
+    load.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await screen.getByRole("button", { name: "Load review feedback" }).click();
+    await number.fill("43");
+    finish("stale result for PR 42");
+    await expect
+      .element(screen.getByRole("button", { name: "Load review feedback" }))
+      .toBeEnabled();
+    expect(preview.elements()).toHaveLength(0);
+    expect(otherWrites).toHaveLength(1);
+    await screen.getByRole("button", { name: "Load review feedback" }).click();
+    await preview.getByRole("button", { name: "Target session" }).click();
+    await page.getByRole("option", { name: /Other agent/ }).click();
+    load.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await preview.getByRole("button", { name: "Send to agent" }).click();
+    shell.workspace.closeTab(other.tabId);
+    finish(text);
+    await expect
+      .element(preview.getByRole("alert"))
+      .toHaveTextContent("The selected agent session changed.");
+    expect(otherWrites).toHaveLength(1);
+    expect(firstWrites).toEqual([]);
+    await host.unmount();
+  });
   it.each(["admission", "handoff"])(
     "offers the refusing prompt's confirmation at %s and sends only the freshly confirmed path",
     async (boundary) => {
