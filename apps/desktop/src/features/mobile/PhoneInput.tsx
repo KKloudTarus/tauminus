@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type FormEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Workbench } from "@/app/workbench.ts";
 import { ArrowUp, Maximize } from "@/design/icons.tsx";
 import type { ListedAgent } from "@/features/agents/agents-list.ts";
@@ -116,6 +116,23 @@ export function PhoneInput({
     key(byte);
     return true;
   };
+  const trackDraftInput = (event: FormEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (!dictated || secret) return;
+    const input = event.nativeEvent;
+    // A full keyboard replacement leaves only the inserted text, even when the
+    // user retypes the same character and the field's value does not change.
+    if (!(input instanceof InputEvent) || input.inputType !== "insertText" || input.isComposing)
+      return;
+    if (input.data !== event.currentTarget.value) return;
+    // The compact field can consume an input-only virtual key as a Ctrl shortcut.
+    if (
+      event.currentTarget === field.current &&
+      ctrl !== "off" &&
+      controlByte(input.data) !== undefined
+    )
+      return;
+    setDictated(false);
+  };
   const submit = () => {
     if (!live() || listening) return;
     if (secret) {
@@ -167,6 +184,7 @@ export function PhoneInput({
           ref={editor}
           placeholder={agent ? "Message the agent" : "Type a command"}
           value={text}
+          onInput={trackDraftInput}
           onChange={(e) => {
             setText(e.target.value);
             if (!e.target.value) setDictated(false);
@@ -324,6 +342,7 @@ export function PhoneInput({
           disabled={disabled}
           placeholder={agent ? "Message the agent" : "Type a command"}
           value={secret ? undefined : text}
+          onInput={trackDraftInput}
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
