@@ -15,6 +15,7 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import type { PathSource } from "@/features/complete/path-suggestions.ts";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import { fakeTriggers } from "@/ipc/fake-triggers.ts";
 import type { HostLinkClient, LinkView, SessionClient } from "@/ipc/index.ts";
@@ -33,11 +34,13 @@ function make(
   sessions: SessionClient = fakeSessions,
   hostLinks?: HostLinkClient,
   projects?: ReturnType<typeof fakeProjects>,
+  listCompletionDirectory?: PathSource["list"],
 ) {
   const shell = new Workbench({
     sessions,
     ...(hostLinks ? { hostLinks } : {}),
     ...(projects ? { projects } : {}),
+    ...(listCompletionDirectory ? { listCompletionDirectory } : {}),
     hosts,
     snippets,
     triggers: fakeTriggers(() => []),
@@ -936,6 +939,68 @@ it("counts trigger refusals without typing into an agent that needs input", asyn
     );
   }
   expect(delivery).not.toHaveBeenCalled();
+});
+
+it("completes a literal file through the send gate of the selected SSH project tmux pane", async () => {
+  const hosts = fakeHosts();
+  const {
+    hosts: [host],
+  } = await hosts.saveHost({ label: "Project server", address: "build.example" });
+  const projects = fakeProjects({
+    hosts: () => [host!.id],
+    folders: [{ host: host!.id, path: "/srv/work" }],
+  });
+  const key = { instance: "tmux:123:456", runtimeId: "$1" };
+  const launches: string[] = [];
+  const writes: string[] = [];
+  let output!: (data: Uint8Array) => void;
+  const sessions: SessionClient = {
+    async open(spec, size, events) {
+      launches.push(spec.kind);
+      const session = await fakeSessions.open({ kind: "local", project: "home" }, size, events);
+      events.runtime?.attached({
+        path: "control",
+        key,
+        witness: 18,
+        control: 17,
+        windows: [],
+        total: 0,
+      });
+      output = (part) => events.onOutput(part);
+      session.writeAutomatic = async (typed) => {
+        writes.push(typed);
+        return allowed;
+      };
+      return session;
+    },
+  };
+  const listing = vi.fn<PathSource["list"]>(async () => ({
+    entries: [{ kind: "file", rawName: "libstdc++.so" }],
+  }));
+  const gate = vi.fn<AgentsClient["gateInput"]>(async () => allowed);
+  const shell = make(gate, hosts, undefined, sessions, undefined, projects, listing);
+  await shell.hosts.load();
+  await shell.projects.load();
+  const { added } = await shell.projects.add({
+    host: host!.id,
+    path: "/srv/work",
+    name: "Project",
+  });
+  expect(shell.tabs.newTerminalIn(added, undefined, "tmux").ok).toBe(true);
+  const [pane] = await mount(shell);
+  expect(launches).toContain("runtime-new");
+  expect(pane!.spec).toMatchObject({ kind: "runtime", hostId: host!.id, project: added.id });
+  output(
+    new TextEncoder().encode(
+      "\r\n\x1b]133;A\x07\x1b]7;file://build.example/srv/work/src\x07$ \x1b]133;B\x07cat lib++/lib",
+    ),
+  );
+  await new Promise<void>((done) => pane!.terminal.write("", done));
+  expect(await pane!.complete()).toBe(true);
+  expect(listing.mock.calls).toEqual([[added.id, "src/lib++"]]);
+  pane!.acceptCompletion();
+  await expect.poll(() => writes).toEqual(["stdc++.so "]);
+  expect(gate).toHaveBeenCalled();
 });
 
 it("runs startup on a newly created runtime and reattaches after link recovery without rerunning it", async () => {

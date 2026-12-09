@@ -66,7 +66,7 @@ import {
   suggestionWord,
   type HistorySuggestionSource,
 } from "@/features/complete/history-suggestion.ts";
-import { MAX_SUGGESTIONS, type Suggestion, suggest } from "@/features/complete/match.ts";
+import { MAX_SUGGESTIONS, type Suggestion, stableSuggestions } from "@/features/complete/match.ts";
 import {
   directoryReport,
   matchesAuthority,
@@ -76,7 +76,6 @@ import {
   type PathSource,
 } from "@/features/complete/path-suggestions.ts";
 import { COMMANDS, loadSpec } from "@/features/complete/specs.ts";
-import { tokenize } from "@/features/complete/tokenize.ts";
 import { startUnannouncedCompositions } from "./ime.ts";
 import { InputQueue, binaryStringToBytes } from "./input-queue.ts";
 import { asksToOpen, isOpenableLink } from "./links.ts";
@@ -555,13 +554,16 @@ export class TerminalController {
   readonly #snippetMarks: SnippetPromptMarks;
   readonly #suggestions: HistorySuggestionSource | undefined;
   readonly #paths: PathSource | undefined;
+  #directoryReportsAllowed = true;
   #nextDirectory: DirectoryReport | undefined;
   #promptDirectory: DirectoryReport | undefined;
   #initialDirectoryHost: string | undefined;
   #firstDirectoryPrompt = true;
   #directoryStartInput = 0;
   #completionRequest = 0;
-  #readingDirectory = false;
+  #readingDirectory:
+    | { directory: DirectoryReport; key: string; result: ReturnType<PathSource["list"]> }
+    | undefined;
   #pathStillCurrent: (() => boolean) | undefined;
   #stopSuggestions: (() => void) | undefined;
   #suggestRevision = 0;
@@ -997,7 +999,7 @@ export class TerminalController {
     });
     this.terminal.parser.registerOscHandler(7, (data) => {
       if (this.#config.shellIntegration && this.#parsingCurrentOutput()) {
-        this.#nextDirectory = directoryReport(data);
+        this.#nextDirectory = this.#directoryReportsAllowed ? directoryReport(data) : undefined;
         this.#promptDirectory = undefined;
       }
       return false;
@@ -1013,15 +1015,23 @@ export class TerminalController {
       if (this.#parsingCurrentOutput()) {
         const previous = this.#marks.promptMarker;
         this.#marks.handle(data);
-        if (data === "C" || data.startsWith("C;")) {
+        if (/^[CD](?:;|$)/u.test(data)) {
+          this.#directoryReportsAllowed = data.startsWith("D");
           this.#nextDirectory = undefined;
           this.#promptDirectory = undefined;
+        } else if (/^A(?:;|$)/u.test(data)) {
+          this.#directoryReportsAllowed = true;
         } else if (this.#marks.promptMarker && this.#marks.promptMarker !== previous) {
+          this.#directoryReportsAllowed = false;
           this.#promptDirectory = this.#nextDirectory;
           // The login shell may report its machine name even for a local pane
           // or an SSH alias. Learn that spelling only from the first marked prompt
           // before user input, never from a later shell or a nested SSH command.
-          if (this.#firstDirectoryPrompt && this.#typingRevision === this.#directoryStartInput)
+          if (
+            this.#firstDirectoryPrompt &&
+            (this.spec.kind === "local" || this.spec.kind === "host") &&
+            this.#typingRevision === this.#directoryStartInput
+          )
             this.#initialDirectoryHost = this.#nextDirectory?.authority;
           this.#firstDirectoryPrompt = false;
           this.#nextDirectory = undefined;
@@ -1641,6 +1651,15 @@ export class TerminalController {
       .catch((error: unknown) => this.#linkFailed(error));
   }
 
+  /** A tmux control stream names the individual pane that receives these keys. */
+  get tmuxControlPane(): boolean {
+    return (
+      this.#controlPane &&
+      this.spec.kind === "runtime" &&
+      this.spec.key.instance.startsWith("tmux:")
+    );
+  }
+
   /** Whether the pane can accept user input now. */
   get inputLocked(): boolean {
     return (
@@ -1752,43 +1771,29 @@ export class TerminalController {
     const request = this.#completionRequest;
     this.#clearGhost();
     const prompt = this.#marks.promptMarker;
-    let line = this.#typedLine();
-    let typed = tokenize(line ?? "");
-    let items: Suggestion[] = [];
-    // The echo of the last keys may land while a spec loads: read again,
-    // a few times, until the line holds still.
-    for (let tries = 0; line !== undefined && tries < 3; tries += 1) {
-      typed = tokenize(line);
-      // oxlint-disable-next-line no-await-in-loop -- each try reads the line it waited for
-      items = await suggest(typed, COMMANDS, loadSpec);
-      const now = this.#typedLine();
-      if (now === line) break;
-      line = now;
-      items = [];
-    }
-    if (request !== this.#completionRequest) return false;
     const dir = this.#promptDirectory;
     const paths = this.#paths;
     const scope = paths?.current();
     const session = this.#session;
-    const pathLine = line;
+    let lookup = this.#readingDirectory;
+    const match = await stableSuggestions(() => this.#typedLine(), COMMANDS, loadSpec);
+    if (!match || request !== this.#completionRequest) return false;
+    const { line, typed, items } = match;
     let validPath: (() => boolean) | undefined;
     if (
       dir &&
       paths &&
       scope &&
       session &&
-      pathLine !== undefined &&
       prompt &&
       !this.inputLocked &&
       this.#status.kind === "running" &&
       this.#config.shellIntegration &&
       matchesAuthority(dir, scope, this.#initialDirectoryHost) &&
       this.#marks.promptMarker === prompt &&
-      !this.#readingDirectory &&
       items.length < MAX_SUGGESTIONS
     ) {
-      const query = pathQuery(pathLine, typed, dir.path, scope.root);
+      const query = pathQuery(line, typed, dir.path, scope.root);
       if (query) {
         const current = () => {
           const now = paths.current();
@@ -1799,15 +1804,36 @@ export class TerminalController {
             this.#session === session &&
             this.#promptDirectory === dir &&
             this.#marks.promptMarker === prompt &&
-            this.#typedLine() === pathLine &&
+            this.#typedLine() === line &&
             now?.project === scope.project &&
             now.root === scope.root &&
             now.host === scope.host
           );
         };
-        this.#readingDirectory = true;
+        const key = JSON.stringify([
+          this.#openEpoch,
+          scope.project,
+          scope.root,
+          scope.host,
+          query.folder,
+        ]);
         try {
-          const result = await paths.list(scope.project, query.folder);
+          if (lookup && (lookup.key !== key || lookup.directory !== dir)) {
+            await lookup.result.catch(() => {});
+            lookup = undefined;
+          }
+          if (request !== this.#completionRequest || !current()) return false;
+          if (!lookup) {
+            lookup = {
+              directory: dir,
+              key,
+              result: paths.list(scope.project, query.folder).finally(() => {
+                this.#readingDirectory = undefined;
+              }),
+            };
+            this.#readingDirectory = lookup;
+          }
+          const result = await lookup.result;
           if (current()) {
             const names = new Set(items.map((item) => item.name));
             items.push(
@@ -1819,8 +1845,6 @@ export class TerminalController {
           }
         } catch {
           // A closed SFTP link, revoked scope or oversized listing leaves the static entries usable.
-        } finally {
-          this.#readingDirectory = false;
         }
       }
     }
@@ -1829,7 +1853,6 @@ export class TerminalController {
       this.#disposed ||
       this.#marks.promptMarker !== prompt ||
       this.#typedLine() !== line ||
-      line === undefined ||
       items.length === 0
     ) {
       this.#closeCompletion();
@@ -3346,6 +3369,7 @@ export class TerminalController {
     this.#coalescedClipboard = 0;
     this.#clipboardSkipped = undefined;
     this.#integratedShell = undefined;
+    this.#directoryReportsAllowed = true;
     this.#firstDirectoryPrompt = true;
     this.#directoryStartInput = this.#typingRevision;
     this.#initialDirectoryHost = undefined;

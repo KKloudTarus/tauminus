@@ -2007,19 +2007,107 @@ describe("TerminalController completing the command being typed", () => {
       ]);
       controller.acceptCompletion(0);
       await expect.poll(() => writtenTo(sessions)).toBe("tes/");
-      await show("\r\n\x1b]7;file:///work/src\x07\x1b]133;A\x07$ \x1b]133;B\x07cat ./no");
+      await show(
+        "\r\n\x1b]133;C\x07\x1b]7;file://db.example/work/other\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07cat ./no",
+      );
+      expect(await controller.complete()).toBe(false);
+      await show("\r\n\x1b]133;A\x07\x1b]7;file:///work/src\x07$ \x1b]133;B\x07cat ./no");
+      expect(await controller.complete()).toBe(false);
+      const named = remote ? "db.example" : "localhost";
+      await show(
+        "\r\n\x1b]133;A\x07\x1b]7;file://" + named + "/work/src\x07$ \x1b]133;B\x07cat ./no",
+      );
       expect(await controller.complete()).toBe(true);
       controller.acceptCompletion(1);
       await expect.poll(() => writtenTo(sessions)).toBe("tes/te.md ");
       await show("\r\n\x1b]133;A\x07$ \x1b]133;B\x07cat ./no");
       expect(await controller.complete()).toBe(false);
       await show(
-        "\r\n\x1b]7;file://different-host/work/src\x07\x1b]133;A\x07$ \x1b]133;B\x07cat ./no",
+        "\r\n\x1b]133;A\x07\x1b]7;file://different-host/work/src\x07$ \x1b]133;B\x07cat ./no",
       );
       expect(await controller.complete()).toBe(false);
       expect(list).toHaveBeenCalledTimes(2);
     },
   );
+
+  it.each([false, true])(
+    "serves the newest shortcut while a directory is loading (another directory %s)",
+    async (otherFolder) => {
+      const held = deferred();
+      const list = vi.fn<PathSource["list"]>(async () => ({
+        entries: [{ rawName: "notes.md", kind: "file" }],
+      }));
+      list.mockImplementationOnce(async () => {
+        await held.promise;
+        return { entries: [{ rawName: "notes.md", kind: "file" }] };
+      });
+      const { sessions, controller } = setup({
+        spec: sshTo("db.example"),
+        paths: { current: () => ({ project: "db", host: "db.example", root: "/work" }), list },
+      });
+      await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      const show = async (s: string) => {
+        sessions.events.onOutput(new TextEncoder().encode(s));
+        await new Promise<void>((done) => controller.terminal.write("", done));
+      };
+      await show("\x1b]133;A\x07\x1b]7;file://db.example/work/src\x07$ \x1b]133;B\x07cat n");
+      const old = controller.complete();
+      await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+      await show(otherFolder ? "ested/no" : "o");
+      const latest = controller.complete();
+      held.resolve();
+      expect(await old).toBe(false);
+      expect(await latest).toBe(true);
+      expect(list.mock.calls).toEqual(
+        otherFolder
+          ? [
+              ["db", "src"],
+              ["db", "src/nested"],
+            ]
+          : [["db", "src"]],
+      );
+      controller.acceptCompletion();
+      await expect.poll(() => writtenTo(sessions)).toBe("tes.md ");
+    },
+  );
+
+  it("discards a pending directory's entries when another marked prompt claims the same path", async () => {
+    const held = deferred();
+    const list = vi.fn<PathSource["list"]>(async () => ({
+      entries: [{ rawName: "new-file", kind: "file" }],
+    }));
+    list.mockImplementationOnce(async () => {
+      await held.promise;
+      return { entries: [{ rawName: "no-longer-there", kind: "file" }] };
+    });
+    const { sessions, controller } = setup({
+      spec: sshTo("db.example"),
+      paths: { current: () => ({ project: "db", root: "/work", host: "db.example" }), list },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const show = async (s: string) => {
+      sessions.events.onOutput(new TextEncoder().encode(s));
+      await new Promise<void>((done) => controller.terminal.write("", done));
+    };
+    const prompt = "\x1b]133;A\x07\x1b]7;file://db.example/work\x07$ \x1b]133;B\x07cat n";
+    await show(prompt);
+    const first = controller.complete();
+    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+    await show("\r\n\x1b]133;C\x07\x1b]133;D;0\x07" + prompt);
+    const next = controller.complete();
+    held.resolve();
+    expect(await first).toBe(false);
+    expect(await next).toBe(true);
+    expect(controller.getCompletion()?.items.map((candidate) => candidate.name)).toEqual([
+      "new-file",
+    ]);
+    controller.acceptCompletion();
+    await expect.poll(() => writtenTo(sessions)).toBe("ew-file ");
+  });
 
   it("drops a pending SFTP listing on a target change and keeps static options on a listing failure", async () => {
     const waiting = deferred();
@@ -2039,7 +2127,7 @@ describe("TerminalController completing the command being typed", () => {
       sessions.events.onOutput(new TextEncoder().encode(raw));
       await new Promise<void>((done) => controller.terminal.write("", done));
     };
-    const prompt = "\x1b]7;file://db.example/work\x07\x1b]133;A\x07$ \x1b]133;B\x07";
+    const prompt = "\x1b]133;A\x07\x1b]7;file://db.example/work\x07$ \x1b]133;B\x07";
     await show(prompt + "cat no");
     const opening = controller.complete();
     await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
