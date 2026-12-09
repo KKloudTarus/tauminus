@@ -279,6 +279,43 @@ it("waits for dictation to finish after Stop before sending the complete draft",
   }
 });
 
+it("keeps the confirmed draft and releases the microphone while the phone is hidden", async () => {
+  const { engines } = localSpeechFixture();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  try {
+    const { view, received } = await phone();
+    await view.getByRole("button", { name: "Expand input" }).click();
+    const draft = view.getByPlaceholder("Type a command");
+    const dictate = view.getByRole("button", { name: "Dictate on device" });
+    await dictate.click();
+    const pending = engines[0]!;
+    pending.result("kept");
+    await expect.element(draft).toHaveValue("kept");
+    visibility.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(pending.abort).toHaveBeenCalledOnce();
+    pending.result("background");
+    pending.dispatchEvent(new Event("start"));
+    expect(pending.abort).toHaveBeenCalledTimes(2);
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await expect.element(dictate).toBeVisible();
+    expect(engines).toHaveLength(1);
+    await expect.element(draft).toHaveValue("kept");
+    await dictate.click();
+    pending.dispatchEvent(new Event("end"));
+    const current = engines[1]!;
+    current.result("fresh");
+    current.dispatchEvent(new Event("end"));
+    expect(received).toEqual([]);
+    await view.getByRole("button", { name: "Send to terminal" }).click();
+    await expect.poll(() => received).toEqual(["kept fresh"]);
+  } finally {
+    visibility.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("aborts a late microphone start after Back and pastes a dictated compact draft once", async () => {
   const { engines } = localSpeechFixture();
   try {
