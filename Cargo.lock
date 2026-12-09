@@ -5696,6 +5696,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
+ "tauri-plugin-picked-document",
  "tauri-plugin-updater",
  "tauri-specta",
  "tempfile",
@@ -6096,6 +6097,16 @@ dependencies = [
  "serde_json",
  "tauri-utils",
  "walkdir",
+]
+
+[[package]]
+name = "tauri-plugin-picked-document"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "tauri",
+ "tauri-plugin",
+ "tempfile",
 ]
 
 [[package]]

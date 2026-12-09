@@ -1539,6 +1539,8 @@ pub fn run() -> anyhow::Result<()> {
     init_logging();
 
     let app = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let app = app.plugin(tauri_plugin_picked_document::init());
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]

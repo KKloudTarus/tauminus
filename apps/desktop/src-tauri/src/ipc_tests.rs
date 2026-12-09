@@ -4295,7 +4295,7 @@ fn agent_upload_rejects_a_saved_windows_project_before_opening_the_picker() {
     let picker: crate::inspector::AgentUploadPicker<tauri::test::MockRuntime> =
         Box::new(move |_| {
             picked.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
+            None
         });
     let (app, _scratch) = app_with_builder(
         "agent-upload-windows-picker",
@@ -4349,7 +4349,7 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
         let picked = Arc::clone(&picked);
         Box::new(move |_| {
             picked.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(selected.get().unwrap().clone()))
+            Some(selected.get().unwrap().clone().into())
         })
     };
     let (app, scratch) =
