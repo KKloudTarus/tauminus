@@ -33,6 +33,14 @@ pub struct TaskCheckout {
     pins: Vec<PathPin>,
 }
 
+impl std::fmt::Debug for TaskCheckout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskCheckout")
+            .field("project", &self.project)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TaskCheckout {
     pub async fn status(&self) -> Result<GitStatus, GitError> {
         let status = self

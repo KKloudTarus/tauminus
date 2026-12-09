@@ -83,7 +83,7 @@ impl AgentTmux for Tmux {
     fn start<'a>(
         &'a self,
         host: &'a HostRef,
-        _link: Option<&'a tauminus_app::ports::AgentLink>,
+        _link: Option<&'a AgentLink>,
         start: &'a AgentTmuxStart,
     ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>> {
         self.starts
@@ -129,7 +129,7 @@ impl AgentTmux for Tmux {
     fn find<'a>(
         &'a self,
         _host: &'a HostRef,
-        _link: Option<&'a tauminus_app::ports::AgentLink>,
+        _link: Option<&'a AgentLink>,
         session: &'a LaunchToken,
         _agent: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
