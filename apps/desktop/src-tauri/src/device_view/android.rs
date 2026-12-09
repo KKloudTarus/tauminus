@@ -12,28 +12,46 @@ mod control;
 const ANDROID: LocalDeviceViewPlatform = LocalDeviceViewPlatform::Android;
 const AD_LIMIT: u64 = 64 * 1024;
 
-pub(super) fn discovery_dir() -> PathBuf {
-    discovery_dir_with(|key| std::env::var_os(key).map(PathBuf::from))
+pub(super) fn discovery_dirs() -> Vec<PathBuf> {
+    discovery_dirs_with(|key| std::env::var_os(key).map(PathBuf::from))
 }
 
-pub(super) fn discovery_dir_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+fn discovery_dirs_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
     let var = |key: &str| lookup(key).filter(|p| p.is_absolute());
     #[cfg(windows)]
-    let root = var("LOCALAPPDATA").map(|p| p.join("Temp"));
+    let roots = [var("LOCALAPPDATA").map(|p| p.join("Temp"))];
     #[cfg(target_os = "macos")]
-    let root = var("HOME").map(|p| p.join("Library/Caches/TemporaryItems"));
+    let roots = [var("HOME").map(|p| p.join("Library/Caches/TemporaryItems"))];
     #[cfg(target_os = "linux")]
-    let root = var("ANDROID_EMULATOR_DISCOVERY_DIR")
-        .or_else(|| var("XDG_RUNTIME_DIR"))
-        .or_else(|| {
-            use std::os::unix::fs::MetadataExt as _;
-            let uid = std::fs::metadata("/proc/self").ok()?.uid();
-            let dir = PathBuf::from(format!("/run/user/{uid}"));
-            dir.is_dir().then_some(dir)
-        });
+    let roots = [
+        var("ANDROID_EMULATOR_DISCOVERY_DIR"),
+        var("XDG_RUNTIME_DIR"),
+    ];
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    let root: Option<PathBuf> = None;
-    root.or_else(|| var("ANDROID_EMULATOR_HOME"))
+    let roots: [Option<PathBuf>; 0] = [];
+
+    let mut dirs = Vec::new();
+    for root in roots.into_iter().flatten() {
+        let dir = root.join("avd/running");
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if !dirs.is_empty() {
+        return dirs;
+    }
+    #[cfg(target_os = "linux")]
+    let runtime = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata("/proc/self")
+            .ok()
+            .map(|m| PathBuf::from(format!("/run/user/{}", m.uid())))
+            .filter(|p| p.is_dir())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let runtime: Option<PathBuf> = None;
+    let fallback = runtime
+        .or_else(|| var("ANDROID_EMULATOR_HOME"))
         .or_else(|| {
             var("ANDROID_PREFS_ROOT")
                 .or_else(|| var("ANDROID_SDK_HOME"))
@@ -42,9 +60,11 @@ pub(super) fn discovery_dir_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> Pa
                     if subdir.is_dir() { subdir } else { p }
                 })
         })
-        .or_else(|| var("HOME").map(|p| p.join(".android")))
-        .unwrap_or_default()
-        .join("avd/running")
+        .or_else(|| var("HOME").map(|p| p.join(".android")));
+    fallback
+        .into_iter()
+        .map(|root| root.join("avd/running"))
+        .collect()
 }
 
 struct Advertisement {
@@ -170,24 +190,36 @@ async fn advertisement(path: &Path) -> Option<Advertisement> {
     })
 }
 
-async fn inventory(dir: &Path, bytes: &[u8]) -> Result<Vec<Instance>, CommandError> {
+async fn inventory(dirs: &[PathBuf], bytes: &[u8]) -> Result<Vec<Instance>, CommandError> {
     let rows = candidates(bytes)?;
-    if rows.is_empty() || !dir.is_absolute() {
+    if rows.is_empty() {
         return Ok(vec![]);
     }
-    let mut entries = match tokio::fs::read_dir(dir).await {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(_) => return Err(unavailable()),
-    };
     let mut ads = HashMap::new();
-    while let Some(entry) = entries.next_entry().await.map_err(|_| unavailable())? {
-        if entry.file_type().await.is_ok_and(|t| t.is_file())
-            && let Some(ad) = advertisement(&entry.path()).await
-        {
-            ads.entry(ad.port)
-                .and_modify(|v| *v = None)
-                .or_insert(Some(ad));
+    let mut visited = HashSet::new();
+    for dir in dirs {
+        let canonical = match tokio::fs::canonicalize(dir).await {
+            Ok(path) => path,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(unavailable()),
+        };
+        let mut entries = tokio::fs::read_dir(dir).await.map_err(|_| unavailable())?;
+        while let Some(entry) = entries.next_entry().await.map_err(|_| unavailable())? {
+            if entry.file_type().await.is_ok_and(|t| t.is_file())
+                && let Some(ad) = advertisement(&entry.path()).await
+                && visited.insert(canonical.join(entry.file_name()))
+            {
+                ads.entry(ad.port)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(ad));
+            }
         }
     }
     Ok(rows
@@ -203,9 +235,9 @@ async fn inventory(dir: &Path, bytes: &[u8]) -> Result<Vec<Instance>, CommandErr
 
 pub(super) async fn list(
     bytes: &[u8],
-    dir: &Path,
+    dirs: &[PathBuf],
 ) -> Result<Vec<LocalDeviceViewTarget>, CommandError> {
-    let instances = inventory(dir, bytes).await?;
+    let instances = inventory(dirs, bytes).await?;
     let mut devices = Vec::new();
     // Bound concurrent control queries and time spent on old registrations.
     let mut pending = instances.into_iter().enumerate();
@@ -237,26 +269,31 @@ pub(super) async fn list(
     Ok(devices.into_iter().map(|(_, target)| target).collect())
 }
 
-pub(super) async fn capture(path: &Path, id: &str, dir: &Path) -> Result<Vec<u8>, CommandError> {
+pub(super) async fn capture(
+    path: &Path,
+    id: &str,
+    dirs: &[PathBuf],
+) -> Result<Vec<u8>, CommandError> {
     let mut cmd = command(ANDROID, path);
     cmd.args(["devices", "-l"]);
     let rows = output(cmd, LIST_LIMIT, TOOL_TIMEOUT).await?;
-    capture_listed(&rows, id, dir).await
+    capture_listed(&rows, id, dirs).await
 }
 
-async fn capture_listed(rows: &[u8], id: &str, dir: &Path) -> Result<Vec<u8>, CommandError> {
-    let instance = inventory(dir, rows)
+async fn capture_listed(rows: &[u8], id: &str, dirs: &[PathBuf]) -> Result<Vec<u8>, CommandError> {
+    let instance = inventory(dirs, rows)
         .await?
         .into_iter()
         .find(|i| i.id() == id)
         .ok_or_else(missing)?;
     let bytes = control::query(&instance, true).await?;
-    let current = advertisement(&dir.join(format!("pid_{}.ini", instance.ad.pid))).await;
-    if !current.is_some_and(|ad| {
-        ad.port == instance.ad.port
-            && ad.launch == instance.ad.launch
-            && ad.grpc_port == instance.ad.grpc_port
-    }) {
+    // Recheck all roots after the RPC. A newly conflicting registration in
+    // the other root makes this selection ambiguous as well.
+    if !inventory(dirs, rows)
+        .await?
+        .into_iter()
+        .any(|current| current.id() == id && current.ad.grpc_port == instance.ad.grpc_port)
+    {
         return Err(missing());
     }
     Ok(bytes)

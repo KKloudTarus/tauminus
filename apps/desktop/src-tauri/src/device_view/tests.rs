@@ -107,37 +107,13 @@ mod process {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn android_finds_a_registration_only_in_the_discovery_override() {
+    #[tokio::test]
+    async fn command_line_tools_without_simctl_leave_the_ios_provider_unavailable() {
         let fixture = Fixture::new();
-        let explicit = fixture.0.join("emulator");
-        let legacy = fixture.0.join("runtime");
-        for root in [&explicit, &legacy] {
-            fs::create_dir_all(root.join("avd/running")).unwrap();
-        }
-        let file = "pid_123.ini";
-        fs::write(
-            explicit.join("avd/running").join(file),
-            "port.serial=5554\n",
-        )
-        .unwrap();
-        let lookup = |configured: Option<PathBuf>| {
-            android::discovery_dir_with(|key| match key {
-                "ANDROID_EMULATOR_DISCOVERY_DIR" => configured.clone(),
-                "XDG_RUNTIME_DIR" => Some(legacy.clone()),
-                _ => None,
-            })
-        };
-        assert_eq!(
-            fs::read_to_string(lookup(Some(explicit)).join(file)).unwrap(),
-            "port.serial=5554\n"
-        );
-        assert_eq!(lookup(None), legacy.join("avd/running"));
-        assert_eq!(
-            lookup(Some(PathBuf::from("relative"))),
-            legacy.join("avd/running")
-        );
+        let xcrun = fixture.tool(r#"[ "$*" = "--find simctl" ] && exit 72; exit 2"#);
+        assert!(!simctl_installed(&xcrun).await);
+        let xcrun = fixture.tool(r#"[ "$*" = "--find simctl" ] && echo /fixture/simctl"#);
+        assert!(simctl_installed(&xcrun).await);
     }
 
     #[tokio::test]

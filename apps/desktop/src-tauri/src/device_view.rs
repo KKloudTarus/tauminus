@@ -234,7 +234,7 @@ async fn listed(
             cmd.args(["devices", "-l"]);
             android::list(
                 &output(cmd, LIST_LIMIT, TOOL_TIMEOUT).await?,
-                &android::discovery_dir(),
+                &android::discovery_dirs(),
             )
             .await
         }
@@ -312,7 +312,7 @@ async fn capture(
 ) -> Result<String, CommandError> {
     let bytes = match platform {
         LocalDeviceViewPlatform::Android => {
-            android::capture(path, id, &android::discovery_dir()).await?
+            android::capture(path, id, &android::discovery_dirs()).await?
         }
         LocalDeviceViewPlatform::Ios => {
             let selected = listed(platform, path)

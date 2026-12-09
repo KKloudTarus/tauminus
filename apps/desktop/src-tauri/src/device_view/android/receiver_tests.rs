@@ -159,6 +159,7 @@ async fn shared_wifi_keeps_each_emulator_on_its_own_control_socket() {
         Fixture(std::env::temp_dir().join(format!("tauminus-avd-{:x}", rand::random::<u128>())));
     fs::create_dir(&fixture.0).unwrap();
     let dir = fixture.0.as_path();
+    let dirs = [dir.to_path_buf()];
     let wifi = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut children = Vec::new();
     let outside = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -201,13 +202,13 @@ async fn shared_wifi_keeps_each_emulator_on_its_own_control_socket() {
         assert!(!control::owns_socket(children.last().unwrap().id().unwrap(), from, to).await);
         guest.write_u16(received).await.unwrap();
     }
-    let targets = list(LISTING, dir).await.unwrap();
+    let targets = list(LISTING, &dirs).await.unwrap();
     assert_eq!(
         targets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
         ["emulator-5554", "emulator-5556"]
     );
     for (target, pixel) in targets.iter().zip([FIRST, SECOND]) {
-        let frame = capture_listed(LISTING, &target.id, dir).await.unwrap();
+        let frame = capture_listed(LISTING, &target.id, &dirs).await.unwrap();
         assert!(png(&frame));
         assert_eq!(STANDARD.encode(frame), pixel);
     }
@@ -220,17 +221,25 @@ async fn shared_wifi_keeps_each_emulator_on_its_own_control_socket() {
     let first_pid = children[0].id().unwrap();
     let extra = dir.join("pid_1.ini");
     fs::write(&extra, registration(dir, 1, 5554, 1, LAUNCH)).unwrap();
-    assert!(capture_listed(LISTING, &targets[0].id, dir).await.is_err());
+    assert!(
+        capture_listed(LISTING, &targets[0].id, &dirs)
+            .await
+            .is_err()
+    );
     fs::remove_file(extra).unwrap();
     let reassigned = String::from_utf8_lossy(LISTING).replace("transport_id:3", "transport_id:12");
     assert!(
-        capture_listed(reassigned.as_bytes(), &targets[0].id, dir)
+        capture_listed(reassigned.as_bytes(), &targets[0].id, &dirs)
             .await
             .is_err()
     );
     assert_eq!(logs(5554).matches(control::SCREEN).count(), 1);
     fs::write(dir.join("failed-status"), "").unwrap();
-    assert!(capture_listed(LISTING, &targets[0].id, dir).await.is_err());
+    assert!(
+        capture_listed(LISTING, &targets[0].id, &dirs)
+            .await
+            .is_err()
+    );
     fs::remove_file(dir.join("failed-status")).unwrap();
     let reg = dir.join(format!("pid_{first_pid}.ini"));
     let original = fs::read_to_string(&reg).unwrap();
@@ -241,7 +250,11 @@ async fn shared_wifi_keeps_each_emulator_on_its_own_control_socket() {
             .unwrap()
     };
     fs::write(&reg, registration(dir, first_pid, 5554, grpc(5556), LAUNCH)).unwrap();
-    assert!(capture_listed(LISTING, &targets[0].id, dir).await.is_err());
+    assert!(
+        capture_listed(LISTING, &targets[0].id, &dirs)
+            .await
+            .is_err()
+    );
     // The live replacement receiver observed EOF before the HTTP preface or credentials.
     for _ in 0..20 {
         if logs(5556).contains("closed before sending bytes") {
@@ -254,10 +267,84 @@ async fn shared_wifi_keeps_each_emulator_on_its_own_control_socket() {
     fs::write(&reg, original).unwrap();
     let changed = registration(dir, first_pid, 5554, grpc(5554), SECOND_LAUNCH);
     fs::write(dir.join("replace-5554"), changed).unwrap();
-    assert!(capture_listed(LISTING, &targets[0].id, dir).await.is_err());
-    assert!(capture_listed(LISTING, &targets[0].id, dir).await.is_err());
+    assert!(
+        capture_listed(LISTING, &targets[0].id, &dirs)
+            .await
+            .is_err()
+    );
+    assert!(
+        capture_listed(LISTING, &targets[0].id, &dirs)
+            .await
+            .is_err()
+    );
     assert_eq!(logs(5554).matches(control::SCREEN).count(), 3);
     for mut child in children {
         child.kill().await.unwrap();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn finds_and_captures_a_live_registration_in_either_linux_directory() {
+    let fixture =
+        Fixture(std::env::temp_dir().join(format!("tauminus-roots-{:x}", rand::random::<u128>())));
+    let explicit = fixture.0.join("override");
+    let xdg = fixture.0.join("runtime");
+    let paths = discovery_dirs_with(|key| match key {
+        "ANDROID_EMULATOR_DISCOVERY_DIR" => Some(explicit.clone()),
+        "XDG_RUNTIME_DIR" => Some(xdg.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        paths,
+        [explicit.join("avd/running"), xdg.join("avd/running")]
+    );
+    for path in &paths {
+        fs::create_dir_all(path).unwrap();
+    }
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let grpc = socket.local_addr().unwrap().port();
+    let events = fixture.0.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((client, _)) = socket.accept().await {
+            tokio::spawn(serve(client, events.clone(), 5554));
+        }
+    });
+    let pid = std::process::id();
+    for path in &paths {
+        let file = path.join(format!("pid_{pid}.ini"));
+        fs::write(&file, registration(path, pid, 5554, grpc, LAUNCH)).unwrap();
+        let targets = list(LISTING, &paths).await.unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "emulator-5554");
+        let screenshot = capture_listed(LISTING, &targets[0].id, &paths)
+            .await
+            .unwrap();
+        assert_eq!(STANDARD.encode(screenshot), FIRST);
+        fs::remove_file(file).unwrap();
+        assert!(
+            capture_listed(LISTING, &targets[0].id, &paths)
+                .await
+                .is_err()
+        );
+    }
+    // The launcher and desktop can use different spellings for the same
+    // directory. The valid record must be counted once even if the alias
+    // is searched first and the registration names the original directory.
+    let alias = fixture.0.join("alias");
+    std::os::unix::fs::symlink(&paths[1], &alias).unwrap();
+    let file = paths[1].join(format!("pid_{pid}.ini"));
+    fs::write(file, registration(&paths[1], pid, 5554, grpc, LAUNCH)).unwrap();
+    let aliases = [alias, paths[1].clone()];
+    let targets = list(LISTING, &aliases).await.unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(
+        STANDARD.encode(
+            capture_listed(LISTING, &targets[0].id, &aliases)
+                .await
+                .unwrap()
+        ),
+        FIRST
+    );
+    server.abort();
 }
