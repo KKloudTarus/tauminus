@@ -303,6 +303,17 @@ fn serve(
             let _ = reports.send((who, value));
             ("200 OK", String::new())
         }
+        (_, "/design-test") => (
+            "200 OK",
+            page(
+                r##"<main style="position:absolute;inset:0;color:rgb(12,34,56)" onclick="void 'event-sample'">Visible content<span hidden>hidden-sample</span><!--comment-sample--><input value="field-sample"><section style="position:absolute;top:100px">
+<details><summary>Visible summary</summary>collapsed-text<span>collapsed-child</span><summary>extra-summary</summary></details>
+<details open><summary>Expanded</summary>visible-expanded-content</details></section><script>
+const marker = "script-sample";
+fetch('/report?who=design-ready',{method:'POST',body:'true'});
+</script></main>"##,
+            ),
+        ),
         (_, "/probe") => ("200 OK", page(&format!("probe{}", probe_script(names)))),
         (_, "/index.html") => (
             "200 OK",
@@ -1107,4 +1118,75 @@ mod private {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "needs WebKitGTK, Xvfb and xdotool"]
+fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
+    on_private_display(
+        "preview::native::design_pick_returns_only_visible_element_context_after_a_trusted_click",
+        |dir| {
+            let mut app = native_app(dir);
+            let fixture = Fixture::start(vec![]);
+            let host = TauriPreviewHost::new(app.handle().clone(), dir.join("local/preview"));
+            let label = "preview-1";
+            host.create(label, fixture.port, bounds(), Arc::new(|_| {}))
+                .unwrap();
+            host.place(label, bounds()).unwrap();
+            host.navigate(
+                label,
+                &format!("http://127.0.0.1:{}/design-test", fixture.port),
+            )
+            .unwrap();
+            assert_eq!(next_report(&mut app, &fixture, "design-ready", 10), true);
+            let (send, mut receive) = tokio::sync::oneshot::channel();
+            host.pick_element(label, fixture.port, send).unwrap();
+            let point = screen_point(&app, bounds().x + 35.0, bounds().y + 20.0);
+            let until = Instant::now() + Duration::from_secs(10);
+            let data = loop {
+                pump(&mut app, 80);
+                if let Ok(value) = receive.try_recv() {
+                    break value.unwrap().expect("a selected element");
+                }
+                assert!(Instant::now() < until, "no selected element");
+                assert!(
+                    Command::new("xdotool")
+                        .args(["mousemove", &point[0], &point[1], "click", "1"])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            assert!(data.len() <= 24 * 1024);
+            let payload: Value = serde_json::from_str(&data).unwrap();
+            assert!(
+                payload["selector"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("main:nth-child(1)")
+            );
+            assert!(
+                payload["html"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Visible content")
+            );
+            assert_eq!(payload["styles"]["color"], "rgb(12, 34, 56)");
+            let html = payload["html"].as_str().unwrap();
+            assert!(html.contains("Visible summary") && html.contains("visible-expanded-content"));
+            for omitted in [
+                "hidden-sample",
+                "collapsed-text",
+                "collapsed-child",
+                "extra-summary",
+                "comment-sample",
+                "script-sample",
+                "event-sample",
+                "field-sample",
+            ] {
+                assert!(!data.contains(omitted), "{omitted}");
+            }
+            host.close(label).unwrap();
+        },
+    );
 }

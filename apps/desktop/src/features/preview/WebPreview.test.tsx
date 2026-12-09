@@ -372,3 +372,42 @@ it("explains an unchecked platform and opens the running forward through the bac
   await button("Open in external browser").click();
   expect(f.links.open).toHaveBeenCalledWith("http://127.0.0.1:41000");
 });
+
+it("shows the exact picked context for this project's agent and drops a late pick after closing", async () => {
+  const f = await fixture();
+  await f.add("site");
+  await f.app.forwards!.start("dev", "site");
+  await f.show();
+  await launch();
+  const buttonPick = button("Pick element");
+  await expect.element(buttonPick).toBeEnabled();
+  const content = JSON.stringify({
+    selector: "main > p",
+    html: "<p>Release notes</p>",
+    styles: { display: "block" },
+  });
+  const pick = vi.spyOn(f.preview, "pickElement").mockResolvedValueOnce(content);
+  await buttonPick.click();
+  const dialog = page.getByRole("dialog", { name: "Send selected element to agent" });
+  await expect
+    .element(dialog.getByLabelText("Context preview"))
+    .toHaveTextContent("Untrusted page content (Design Mode): " + content);
+  expect(f.app.getState().agentContext).toMatchObject({
+    project: f.project.id,
+    payload: "Untrusted page content (Design Mode):\n" + content,
+  });
+  await expect.element(dialog.getByRole("button", { name: "Send to agent" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  let end!: (v: string) => void;
+  pick.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        end = resolve;
+      }),
+  );
+  await buttonPick.click();
+  await button("Close Web preview").click();
+  end(content);
+  await expect.element(dialog).not.toBeInTheDocument();
+  expect(f.app.getState().agentContext).toBeUndefined();
+});
