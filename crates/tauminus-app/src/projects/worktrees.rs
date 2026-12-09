@@ -39,6 +39,15 @@ pub enum TaskWorktreeError {
     List,
     #[error("Git did not finish the request. Refresh the worktree list before trying again.")]
     Execution(#[source] ExecError),
+    #[error(
+        "Git did not confirm the checkout. Inspect branch {branch} and folder {path} before retrying."
+    )]
+    Interrupted {
+        branch: String,
+        path: String,
+        #[source]
+        source: ExecError,
+    },
 }
 
 fn task_name(name: &str) -> bool {
@@ -115,7 +124,14 @@ impl Projects {
             16_384,
             Duration::from_secs(120),
         );
-        if self.find(id)?.path != root {
+        // Other windows have their own published snapshot. Keep their project-file
+        // writers excluded from the authoritative read through Git's mutation.
+        let (_writers, saved) = self
+            .store
+            .hold_project(id)
+            .await
+            .map_err(ProjectsError::from)?;
+        if !saved.is_some_and(|project| project.host == HostRef::Local && project.path == root) {
             return Err(TaskWorktreeError::ProjectChanged);
         }
         request.dispatch_pins.push(PathPin::Absent {
@@ -124,7 +140,11 @@ impl Projects {
         let output = bound
             .run(request)
             .await
-            .map_err(TaskWorktreeError::Execution)?;
+            .map_err(|source| TaskWorktreeError::Interrupted {
+                branch: branch.clone(),
+                path: path.as_str().to_owned(),
+                source,
+            })?;
         if output.code != Some(0) {
             let reference = format!("refs/heads/{branch}");
             let check = crate::project_git::request(
@@ -166,33 +186,56 @@ impl Projects {
         if output.code != Some(0) || output.truncated {
             return Err(TaskWorktreeError::List);
         }
-        let mut path = None;
-        let mut trees = Vec::new();
-        for raw in output.stdout.split(|byte| *byte == 0) {
-            if raw.is_empty() {
-                path = None;
-            } else if let Some(folder) = raw.strip_prefix(b"worktree ") {
-                path = std::str::from_utf8(folder)
-                    .ok()
-                    .and_then(|p| HostPath::parse(root.family(), p).ok());
-            } else if let Some(branch) = raw.strip_prefix(b"branch refs/heads/task/") {
-                let Some(name) = std::str::from_utf8(branch)
-                    .ok()
-                    .filter(|name| task_name(name))
-                else {
-                    continue;
-                };
-                if let Some(path) = path
-                    .take()
-                    .filter(|p| location(&root, name).as_ref() == Some(p))
-                {
-                    trees.push(TaskWorktree {
-                        branch: format!("task/{name}"),
-                        path,
-                    });
-                }
+        Ok(registered_tasks(&root, &output.stdout))
+    }
+}
+
+fn registered_tasks(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
+    let mut path = None;
+    let mut trees = Vec::new();
+    for raw in output.split(|byte| *byte == 0) {
+        if raw.is_empty() {
+            path = None;
+        } else if let Some(folder) = raw.strip_prefix(b"worktree ") {
+            path = std::str::from_utf8(folder)
+                .ok()
+                .and_then(|p| super::parse_root(root.family(), p));
+        } else if let Some(branch) = raw.strip_prefix(b"branch refs/heads/task/") {
+            let Some(name) = std::str::from_utf8(branch)
+                .ok()
+                .filter(|name| task_name(name))
+            else {
+                continue;
+            };
+            if let Some(path) = path
+                .take()
+                .filter(|p| location(root, name).as_ref() == Some(p))
+            {
+                trees.push(TaskWorktree {
+                    branch: format!("task/{name}"),
+                    path,
+                });
             }
         }
-        Ok(trees)
+    }
+    trees
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauminus_domain::OsFamily;
+
+    #[test]
+    fn discovers_task_worktrees_from_git_for_windows_porcelain() {
+        let root = HostPath::parse(OsFamily::Windows, "C:/Work/notes").unwrap();
+        let data = b"worktree /c/Work/notes\0branch refs/heads/main\0\0worktree /c/Work/notes-task-review\0branch refs/heads/task/review\0\0worktree /d/elsewhere\0branch refs/heads/task/other\0\0";
+        assert_eq!(
+            registered_tasks(&root, data),
+            [TaskWorktree {
+                branch: "task/review".into(),
+                path: HostPath::parse(OsFamily::Windows, "C:/Work/notes-task-review").unwrap(),
+            }]
+        );
     }
 }
