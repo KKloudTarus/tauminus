@@ -1645,10 +1645,8 @@ async fn sftp_round_trip_reports_public_progress_across_reconnect() {
     .unwrap();
     let (files, mut login) = report_queue(&setup);
     login.target.destination.port = link.port();
-    // Include the handshake and upload acknowledgements in the first window.
-    // Neither window can carry the whole uncompressed download.
-    let window = 4 * MIB as u64;
-    link.forward(window);
+    // The first grant also carries the handshake and upload acknowledgements.
+    link.forward(4 * MIB as u64);
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
     let prompts = ScriptedPrompter::new(vec![]);
     let session = files
@@ -1680,9 +1678,10 @@ async fn sftp_round_trip_reports_public_progress_across_reconnect() {
     assert_eq!(active.progress.total, size as u64);
     assert!(active.progress.done < active.progress.total);
     files.pause(id).unwrap();
-    // Let the outstanding requests drain and the pause close its SFTP handle.
-    // The rest of this window is available to the first resume.
-    link.forward(window);
+    // Up to 8 MiB of outstanding READ replies can precede the CLOSE reply.
+    // Allow another 2 MiB for framing, CLOSE and progress on the first resume.
+    // Both grants together still leave at least 2 MiB for the replacement link.
+    link.forward(10 * MIB as u64);
     let paused = report_row(&files, id, |row| {
         row.status == TransferStatus::Paused && row.resume.is_some()
     })
