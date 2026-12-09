@@ -25,6 +25,8 @@ export const commands = {
 	 *  (spec 7.2-R2). Nothing is run to find them.
 	 */
 	localShells: () => typedError<LocalShellView[], CommandError>(__TAURI_INVOKE("local_shells")),
+	deviceViewList: () => typedError<LocalDeviceViewTarget[], CommandError>(__TAURI_INVOKE("device_view_list")),
+	deviceViewCapture: (platform: LocalDeviceViewPlatform, id: string) => typedError<string, CommandError>(__TAURI_INVOKE("device_view_capture", { platform, id })),
 	preflightRun: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("preflight_run", { hostId })),
 	inventoryGet: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
 	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
@@ -302,6 +304,7 @@ export const commands = {
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
 	projectCreateWorktree: (id: string, expectedPath: string, name: string) => typedError<TaskWorktreeView, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name })),
+	projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path })),
 	/**
 	 *  The forge of the project's `origin` remote, and the owner for GitHub.
 	 *  On a saved host it asks only over a connection already open. A GitHub
@@ -593,6 +596,25 @@ export const commands = {
 	recordingsActive: () => __TAURI_INVOKE<ActiveRecording[]>("recordings_active"),
 	/**  Every recording, newest first. Needs no unlock. */
 	recordingsList: () => typedError<RecordingView[], CommandError>(__TAURI_INVOKE("recordings_list")),
+	/**  Imports a user-selected asciicast v2 recording into personal session logs. */
+	recordingImport: () => typedError<{
+	id: string,
+	title: string,
+	host: string | null,
+	project: string | null,
+	session: string | null,
+	/**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
+	startedMs: number | null,
+	durationMs: number | null,
+	bytes: number | null,
+	/**
+	 *  Stopped before the session did: the disk fell behind, or the size
+	 *  limit was reached.
+	 */
+	truncated: boolean,
+	/**  Ended cleanly; `false` after a crash, or while still recording. */
+	complete: boolean,
+} | null, CommandError>(__TAURI_INVOKE("recording_import")),
 	/**
 	 *  Sends recording `id`'s asciicast text on `on_chunk`, in order, in
 	 *  pieces of at most 256 KiB. Needs the vault open.
@@ -667,6 +689,12 @@ export const commands = {
 	cloudPreview: (ask: CloudAsk) => typedError<CloudPreview, CommandError>(__TAURI_INVOKE("cloud_preview", { ask })),
 	/**  Imports the listing preview `token` showed. */
 	cloudImport: (token: number) => typedError<CloudResult, CommandError>(__TAURI_INVOKE("cloud_import", { token })),
+	cloudMachineScopes: () => typedError<CloudMachineScope[], CommandError>(__TAURI_INVOKE("cloud_machine_scopes")),
+	cloudMachineList: (scope: CloudMachineScope) => typedError<CloudMachineInventory, CommandError>(__TAURI_INVOKE("cloud_machine_list", { scope })),
+	cloudMachineForget: (scope: CloudMachineScope) => typedError<null, CommandError>(__TAURI_INVOKE("cloud_machine_forget", { scope })),
+	cloudMachineCreate: (ask: CloudMachineAsk_Deserialize) => typedError<CloudMachineView, CommandError>(__TAURI_INVOKE("cloud_machine_create", { ask })),
+	cloudMachineTerminate: (machine: CloudMachineView) => typedError<null, CommandError>(__TAURI_INVOKE("cloud_machine_terminate", { machine })),
+	cloudMachineSsh: (machine: CloudMachineView) => typedError<CloudMachineSshView, CommandError>(__TAURI_INVOKE("cloud_machine_ssh", { machine })),
 	/**
 	 *  Returns the running application's version string and any staged update
 	 *  recovered on startup that can be retried offline. Only re-inspects the
@@ -751,6 +779,8 @@ export const commands = {
 	previewNavigate: (id: string, address: string) => typedError<null, CommandError>(__TAURI_INVOKE("preview_navigate", { id, address })),
 	/**  Reloads the page. Its cookies stay. */
 	previewReload: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("preview_reload", { id })),
+	/**  Captures sanitized element context from the selected preview on user request. */
+	previewPickElement: (id: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("preview_pick_element", { id })),
 	/**
 	 *  Moves the view with its tab, in logical pixels of the main window. The
 	 *  backend clamps it to the window.
@@ -1516,6 +1546,60 @@ export type CloudCounts = {
 	back: number,
 	gone: number,
 	skipped: number,
+};
+
+export type CloudMachineAsk = CloudMachineAsk_Serialize | CloudMachineAsk_Deserialize;
+
+export type CloudMachineAsk_Deserialize = {
+	scope: CloudMachineScope,
+	worktree: string,
+	checkout?: string | null,
+	imageId: string,
+	instanceType: string,
+	subnetId: string,
+	securityGroupId: string,
+	keyName: string,
+	ttlHours: number,
+};
+
+export type CloudMachineAsk_Serialize = {
+	scope: CloudMachineScope,
+	worktree: string,
+	checkout?: string | null,
+	imageId: string,
+	instanceType: string,
+	subnetId: string,
+	securityGroupId: string,
+	keyName: string,
+	ttlHours: number,
+};
+
+export type CloudMachineInventory = {
+	machines: CloudMachineView[],
+	incomplete: boolean,
+};
+
+export type CloudMachineScope = {
+	profile: string,
+	account: string,
+	region: string,
+};
+
+export type CloudMachineSshView = {
+	address: string,
+	hostKey: string,
+	configPath: string,
+};
+
+export type CloudMachineView = {
+	scope: CloudMachineScope,
+	worktree: string,
+	projectId?: string | null,
+	checkout?: string | null,
+	instanceId: string,
+	clientToken: string,
+	expiresAt: number,
+	address: string | null,
 };
 
 export type CloudMoved = {
@@ -2977,6 +3061,14 @@ export type LoadedWorkspaceView_Serialize = {
 	 *  are and drops the others.
 	 */
 	failedTabs: FailedTabView[],
+};
+
+export type LocalDeviceViewPlatform = "android" | "ios";
+
+export type LocalDeviceViewTarget = {
+	platform: LocalDeviceViewPlatform,
+	id: string,
+	name: string,
 };
 
 /**  A shell This computer offers a new terminal. */
