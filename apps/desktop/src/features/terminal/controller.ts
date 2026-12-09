@@ -2382,21 +2382,24 @@ export class TerminalController {
         resolve(ready);
       };
       let comparing: string | undefined;
-      const check = () => {
-        if (
-          !current() ||
-          edit.invalid ||
-          this.atSecretPrompt ||
-          this.terminal.buffer.active.type === "alternate"
-        )
-          return finish(false);
+      const live = () =>
+        current() &&
+        !edit.invalid &&
+        !this.atSecretPrompt &&
+        this.terminal.buffer.active.type !== "alternate";
+      const check = (atDeadline = false) => {
+        if (!live()) return finish(false);
         const line = this.#completionLine(edit.erased);
-        if (line === undefined) return;
+        if (line === undefined) {
+          if (atDeadline) finish(false);
+          return;
+        }
         edit.longestEcho = Math.max(edit.longestEcho, line.length);
         if (line !== edit.before) edit.changed = true;
         // A fragmented append can briefly equal the final, shortened argument before
-        // any erase reaches the terminal. Require a longer visible line or erased cells.
-        if (edit.endingErase && edit.longestEcho <= line.length) {
+        // any erase reaches the terminal. Wait for the erase during streaming. At the
+        // deadline zsh may have painted only the final edit, so verify the line itself.
+        if (!atDeadline && edit.endingErase && edit.longestEcho <= line.length) {
           const screen = this.terminal.buffer.active;
           const tail = screen
             .getLine(screen.baseY + screen.cursorY)
@@ -2408,26 +2411,25 @@ export class TerminalController {
           edit.changed = true;
         }
         if (
-          !edit.changed ||
+          (!edit.changed && !atDeadline) ||
           line.length < edit.kept + edit.addedCells.length ||
-          !line.startsWith(edit.before.slice(0, edit.kept)) ||
-          line === comparing
-        )
-          return;
-        if (!edit.addedCells.length) {
-          if (line.length === edit.kept) finish(true);
+          !line.startsWith(edit.before.slice(0, edit.kept))
+        ) {
+          if (atDeadline) finish(false);
           return;
         }
+        if (!edit.addedCells.length) {
+          const matches = line.length === edit.kept;
+          if (matches || atDeadline) finish(matches);
+          return;
+        }
+        if (line === comparing && !atDeadline) return;
         comparing = line;
         void matchesPathSuffix(edit, line.slice(edit.kept)).then(
           (matches) => {
-            if (
-              matches &&
-              this.#checkPathEcho === check &&
-              current() &&
-              this.#completionLine(edit.erased) === line
-            )
-              finish(true);
+            if (this.#checkPathEcho !== check) return;
+            const ready = matches && live() && this.#completionLine(edit.erased) === line;
+            if (ready || atDeadline) finish(ready);
           },
           () => {
             if (this.#checkPathEcho === check) finish(false);
@@ -2435,7 +2437,7 @@ export class TerminalController {
         );
       };
       // Missing echo leaves no safe suffix to offer. Release the observation even on a silent link.
-      const timer = setTimeout(() => finish(false), 3000);
+      const timer = setTimeout(() => check(true), 3000);
       this.#checkPathEcho = check;
       check();
     });

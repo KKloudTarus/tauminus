@@ -2170,6 +2170,42 @@ describe("TerminalController completing the command being typed", () => {
         suffix: "tes.md ",
       },
       {
+        name: "zsh renders only the final edit",
+        start: "n",
+        keys: ["ox", "\x7f"],
+        partial: [],
+        end: "o",
+        names: ["notes.md"],
+        suffix: "tes.md ",
+      },
+      {
+        name: "zsh folds an edit back to the original line",
+        start: "no",
+        keys: ["x", "\x7f"],
+        partial: ["\x1b]2;waiting\x07"],
+        end: "",
+        names: ["notes.md"],
+        suffix: "tes.md ",
+      },
+      {
+        name: "zsh final edit has the wrong letter",
+        start: "n",
+        keys: ["ox", "\x7f"],
+        partial: [],
+        end: "i",
+        names: [],
+        suffix: "",
+      },
+      {
+        name: "zsh redraw leaves the original line untouched",
+        start: "n",
+        keys: ["ox", "\x7f"],
+        partial: [],
+        end: "\x1b]2;still waiting\x07",
+        names: [],
+        suffix: "",
+      },
+      {
         name: "coalesced erase to end of line",
         start: "n",
         keys: ["ox", "\x7f"],
@@ -2332,8 +2368,10 @@ describe("TerminalController completing the command being typed", () => {
       await show(example.end);
       if (order === "echo first") held.resolve();
       expect(await stale).toBe(false);
-      expect(await latest).toBe(true);
-      expect(controller.getCompletion()?.items.map((item) => item.name)).toEqual(example.names);
+      expect(await latest).toBe(example.names.length > 0);
+      expect(controller.getCompletion()?.items.map((item) => item.name) ?? []).toEqual(
+        example.names,
+      );
       const folders = nested ? ["src", "src/nested"] : ["src"];
       expect(list.mock.calls.map(([, folder]) => folder)).toEqual(folders);
       controller.acceptCompletion();
