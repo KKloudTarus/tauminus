@@ -227,14 +227,18 @@ fn map_io_error(err: &std::io::Error) -> StatusCode {
     }
 }
 
+fn join_virtual_path(root: &Path, virtual_path: &str) -> PathBuf {
+    let relative = virtual_path.trim_start_matches('/');
+    let mut path = root.to_path_buf();
+    for segment in relative.split('/').filter(|s| !s.is_empty()) {
+        path.push(segment);
+    }
+    path
+}
+
 fn resolve_confined_path(root: &Path, path: &str) -> Result<(String, PathBuf), StatusCode> {
     let virtual_path = normalize_virtual_path(path)?;
-    let relative = virtual_path.trim_start_matches('/');
-    let candidate = if relative.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(relative)
-    };
+    let candidate = join_virtual_path(root, &virtual_path);
     let canonical = std::fs::canonicalize(&candidate).map_err(|err| map_io_error(&err))?;
     if !canonical.starts_with(root) {
         return Err(StatusCode::PermissionDenied);
@@ -450,11 +454,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use russh_sftp::protocol::{OpenFlags, StatusCode};
 
-    use super::{is_read_only_open, normalize_virtual_path, pacing_duration};
+    use super::{
+        is_read_only_open, join_virtual_path, normalize_virtual_path, pacing_duration,
+        resolve_confined_path,
+    };
 
     #[test]
     fn normalize_virtual_path_accepts_confined_paths_and_rejects_escapes() {
@@ -516,6 +524,84 @@ mod tests {
         assert_eq!(
             pacing_duration(128 * 1024, 256 * 1024),
             Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn join_virtual_path_pushes_segments_individually() {
+        let root = Path::new("/root");
+        assert_eq!(join_virtual_path(root, "/"), PathBuf::from("/root"));
+        assert_eq!(
+            join_virtual_path(root, "/source/payload.bin"),
+            root.join("source").join("payload.bin")
+        );
+        assert_eq!(
+            join_virtual_path(root, "source/payload.bin"),
+            root.join("source").join("payload.bin")
+        );
+        let joined = join_virtual_path(root, "/source/payload.bin");
+        let segments: Vec<_> = joined
+            .strip_prefix(root)
+            .expect("joined path must start with root")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(segments, vec!["source", "payload.bin"]);
+    }
+
+    #[test]
+    fn resolve_confined_path_accepts_nested_paths_and_rejects_escapes() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp_root = std::env::temp_dir().join(format!(
+            "tauminus-paced-sftp-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let _guard = TempDirGuard(temp_root.clone());
+
+        let source_dir = temp_root.join("source");
+        std::fs::create_dir_all(&source_dir).expect("create temp source dir");
+        std::fs::write(source_dir.join("payload.bin"), b"ok").expect("write temp payload");
+
+        let canonical_root = std::fs::canonicalize(&temp_root).expect("canonicalize temp root");
+        let expected_payload = canonical_root.join("source").join("payload.bin");
+
+        assert_eq!(
+            resolve_confined_path(&canonical_root, "/source/payload.bin"),
+            Ok(("/source/payload.bin".to_owned(), expected_payload.clone()))
+        );
+        assert_eq!(
+            resolve_confined_path(&canonical_root, "source/payload.bin"),
+            Ok(("/source/payload.bin".to_owned(), expected_payload))
+        );
+
+        assert_eq!(
+            resolve_confined_path(&canonical_root, "../outside"),
+            Err(StatusCode::PermissionDenied)
+        );
+        assert_eq!(
+            resolve_confined_path(&canonical_root, "/a/../../b"),
+            Err(StatusCode::PermissionDenied)
+        );
+        assert_eq!(
+            resolve_confined_path(&canonical_root, "source\\payload.bin"),
+            Err(StatusCode::PermissionDenied)
+        );
+        assert_eq!(
+            resolve_confined_path(&canonical_root, "C:/source/payload.bin"),
+            Err(StatusCode::PermissionDenied)
+        );
+        assert_eq!(
+            resolve_confined_path(&canonical_root, "a\0b"),
+            Err(StatusCode::PermissionDenied)
         );
     }
 }

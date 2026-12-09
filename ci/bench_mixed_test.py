@@ -522,6 +522,55 @@ class WindowsProcessTest(unittest.TestCase):
             self.assertIn("pid=12 start=120 baseline_kib=n/a peak_kib=3500", fallback_text)
             self.assertIn("powershell failed:", fallback_text)
 
+    def test_selects_extra_webview_pids_with_detached_parent_and_children(self):
+        detached_browser = (20, 9999, "msedgewebview2.exe", 200, 1500)
+        detached_renderer = (21, 20, "msedgewebview2.exe", 210, 2500)
+        backend, webview = select_windows_processes(
+            10,
+            (self.desktop, self.shell, self.unrelated, detached_browser, detached_renderer),
+            extra_webview_pids={20},
+        )
+        self.assertEqual(backend, {(10, 100): (0, 512, "tauminus-desktop.exe")})
+        self.assertEqual(
+            webview,
+            {
+                (20, 200): (0, 1500, "msedgewebview2.exe"),
+                (21, 210): (0, 2500, "msedgewebview2.exe"),
+            },
+        )
+
+    def test_rejects_unreadable_child_under_extra_webview_pids(self):
+        detached_browser = (20, 9999, "msedgewebview2.exe", 200, 1500)
+        unreadable_child = (21, 20, "msedgewebview2.exe", None, None)
+        with self.assertRaisesRegex(RuntimeError, "cannot read owned WebView2 process 21 memory"):
+            select_windows_processes(
+                10,
+                (self.desktop, detached_browser, unreadable_child),
+                extra_webview_pids={20},
+            )
+
+    def test_write_windows_webview_debug_includes_error_and_fallback_cim_filter_when_empty(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            debug_path = root / "win-webview-debug.txt"
+            with mock.patch.object(
+                bench_mixed.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["powershell"], 0, stdout="", stderr=""),
+            ) as run_mock:
+                _write_windows_webview_debug(
+                    debug_path,
+                    10,
+                    [],
+                    root / "missing.json",
+                    last_sample_error="no live WebView2 process under the desktop",
+                )
+            text = debug_path.read_text(encoding="utf-8")
+            self.assertIn("last_sample_error=no live WebView2 process under the desktop", text)
+            self.assertIn("(no WebView2 samples recorded)", text)
+            ps_cmd = run_mock.call_args[0][0][-1]
+            self.assertIn("ProcessId=10 or Name='msedgewebview2.exe'", ps_cmd)
+
 
 class NetworkAuditTest(unittest.TestCase):
     def test_macos_network_log_accepts_loopback_app_and_external_runner(self):
@@ -824,6 +873,14 @@ class NetworkAuditTest(unittest.TestCase):
             "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 62433 52 S 0 0 8192 - - - SEND 7720",
         ))
         check_windows_firewall_log(log, measured_pids={7720}, sftp_port=62433)
+
+    def test_windows_firewall_log_rejects_unknown_path_for_measured_pid(self):
+        log = "\n".join((
+            "#Software: Microsoft Windows Firewall",
+            "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 2222 52 S 0 0 8192 - - - FWD 7720",
+        ))
+        with self.assertRaisesRegex(RuntimeError, "allowed non-loopback Windows packet"):
+            check_windows_firewall_log(log, measured_pids={7720})
 
     def test_cli_verify_extracts_measured_pids_and_sftp_port_from_mixed_json(self):
         with tempfile.TemporaryDirectory() as temp:

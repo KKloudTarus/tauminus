@@ -261,7 +261,7 @@ def _write_macos_ps_debug(path, root_pid):
         path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
 
 
-def select_windows_processes(root_pid, entries):
+def select_windows_processes(root_pid, entries, extra_webview_pids=frozenset()):
     children = defaultdict(list)
     stats = {}
     for pid, ppid, name, start, rss in entries:
@@ -276,6 +276,9 @@ def select_windows_processes(root_pid, entries):
     webview = {}
     seen = {root_pid}
     todo = children[root_pid].copy()
+    for ep in extra_webview_pids:
+        if ep in stats and ep not in seen:
+            todo.append(ep)
     while todo:
         pid = todo.pop()
         if pid in seen:
@@ -293,7 +296,39 @@ def select_windows_processes(root_pid, entries):
     return backend, webview
 
 
-def windows_process_entries(root_pid):
+def _windows_process_command_line(kernel, ntdll, process_handle):
+    import ctypes
+    from ctypes import wintypes
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    needed = wintypes.ULONG(0)
+    try:
+        ntdll.NtQueryInformationProcess(
+            process_handle, 60, None, 0, ctypes.byref(needed),
+        )
+        if needed.value < ctypes.sizeof(UnicodeString):
+            return None
+        buf = ctypes.create_string_buffer(needed.value)
+        status = ntdll.NtQueryInformationProcess(
+            process_handle, 60, ctypes.byref(buf), needed.value, ctypes.byref(needed),
+        )
+        if status != 0:
+            return None
+        ustr = UnicodeString.from_buffer(buf)
+        if not ustr.Buffer or ustr.Length == 0:
+            return None
+        return ctypes.wstring_at(ustr.Buffer, ustr.Length // ctypes.sizeof(ctypes.c_wchar))
+    except (OSError, ctypes.ArgumentError, ValueError):
+        return None
+
+
+def windows_process_entries(root_pid, user_data_dir=None, user_data_pids=None):
     import ctypes
     from ctypes import wintypes
 
@@ -332,6 +367,16 @@ def windows_process_entries(root_pid):
         function.restype = result
         function.argtypes = arguments
 
+    ntdll = None
+    normalized_user_data_dir = None
+    if user_data_dir is not None:
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+        ntdll.NtQueryInformationProcess.argtypes = (
+            handle, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+        )
+        normalized_user_data_dir = os.path.normcase(os.path.normpath(str(user_data_dir)))
+
     snapshot = kernel.CreateToolhelp32Snapshot(0x2, 0)
     if snapshot == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -357,11 +402,23 @@ def windows_process_entries(root_pid):
                                 and kernel.K32GetProcessMemoryInfo(process, ctypes.byref(memory), memory.cb)):
                             start = (created.dwHighDateTime << 32) | created.dwLowDateTime
                             entries.append((pid, ppid, name, start, memory.WorkingSetSize // 1024))
+                            if (
+                                normalized_user_data_dir is not None
+                                and user_data_pids is not None
+                                and name.lower() == "msedgewebview2.exe"
+                            ):
+                                cmdline = _windows_process_command_line(kernel, ntdll, process)
+                                if cmdline and normalized_user_data_dir in os.path.normcase(cmdline):
+                                    user_data_pids.add(pid)
                         else:
                             entries.append((pid, ppid, name, None, None))
                     finally:
                         kernel.CloseHandle(process)
                 else:
+                    err = ctypes.get_last_error()
+                    if err == 87 and pid != root_pid:
+                        found = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+                        continue
                     entries.append((pid, ppid, name, None, None))
             else:
                 entries.append((pid, ppid, name, 0, 0))
@@ -373,7 +430,7 @@ def windows_process_entries(root_pid):
     return entries
 
 
-def _write_windows_webview_debug(path, root_pid, web_samples, raw_path):
+def _write_windows_webview_debug(path, root_pid, web_samples, raw_path, last_sample_error=None):
     """Save best-effort per-process WebView2 RSS and CIM diagnostics before taskkill."""
     with suppress(OSError):
         baseline_window = None
@@ -392,6 +449,8 @@ def _write_windows_webview_debug(path, root_pid, web_samples, raw_path):
             for key, rss in proc_rss.items():
                 per_proc[key].append((ts_ms, rss))
         lines = ["=== WebView2 per-process RSS (KiB) ==="]
+        if last_sample_error:
+            lines.append(f"last_sample_error={last_sample_error}")
         if not per_proc:
             lines.append("(no WebView2 samples recorded)")
         for (pid, start), points in sorted(per_proc.items()):
@@ -416,6 +475,8 @@ def _write_windows_webview_debug(path, root_pid, web_samples, raw_path):
                 )
         tracked_pids = sorted({int(root_pid), *(int(pid) for _, sample in web_samples for pid, _ in sample)})
         cim_filter = " or ".join(f"ProcessId={pid}" for pid in tracked_pids)
+        if not web_samples:
+            cim_filter += " or Name='msedgewebview2.exe'"
         ps_cmd = (
             f'Get-CimInstance Win32_Process -Filter "{cim_filter}" '
             "| Select-Object ProcessId,ParentProcessId,WorkingSetSize,CommandLine | Format-List"
@@ -436,7 +497,7 @@ def _write_windows_webview_debug(path, root_pid, web_samples, raw_path):
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def sample_processes(root_pid, pre_existing=frozenset(), collected_pids=None, owner_cache=None):
+def sample_processes(root_pid, pre_existing=frozenset(), collected_pids=None, owner_cache=None, win_user_data_dir=None):
     if sys.platform == "linux":
         if collected_pids is not None:
             collected_pids.update(linux_descendant_pids(root_pid))
@@ -459,15 +520,23 @@ def sample_processes(root_pid, pre_existing=frozenset(), collected_pids=None, ow
                     pid_starts[pid_int] = start
                 if "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
                     webkit_pids.append(pid_int)
-        owners = macos_webkit_owners([root_pid, *webkit_pids], cache=owner_cache, pid_starts=pid_starts)
+        owner_query_pids = [root_pid, *webkit_pids] if root_pid in pid_starts else webkit_pids
+        owners = macos_webkit_owners(owner_query_pids, cache=owner_cache, pid_starts=pid_starts)
         if collected_pids is not None:
             collected_pids.update(pid for pid, owner in owners.items() if owner == root_pid)
         return parse_macos_ps(root_pid, listing, pre_existing=pre_existing, owners=owners)
     if sys.platform == "win32":
-        entries = windows_process_entries(root_pid)
+        extra_pids = set() if win_user_data_dir is not None else None
+        entries = windows_process_entries(
+            root_pid, user_data_dir=win_user_data_dir, user_data_pids=extra_pids,
+        )
         if collected_pids is not None:
             collected_pids.update(windows_descendant_pids(root_pid, entries))
-        return select_windows_processes(root_pid, entries)
+            for ep in (extra_pids or ()):
+                collected_pids.update(windows_descendant_pids(ep, entries))
+        return select_windows_processes(
+            root_pid, entries, extra_webview_pids=extra_pids or frozenset(),
+        )
     raise ValueError(f"mixed-load sampling is unsupported on {sys.platform}")
 
 
@@ -674,8 +743,11 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
     if windows:
         webview_data = home / "webview2"
         webview_data.mkdir()
+        local_appdata = home / "AppData" / "Local"
+        (local_appdata / "io.github.kkloudtarus.tauminus").mkdir(parents=True, exist_ok=True)
         env.update(
             USERPROFILE=str(home),
+            LOCALAPPDATA=str(local_appdata),
             WEBVIEW2_USER_DATA_FOLDER=str(webview_data),
             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
                 "--autoplay-policy=no-user-gesture-required "
@@ -727,7 +799,11 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                         raise RuntimeError(f"mixed report missing, desktop exit {app.poll()}")
                     try:
                         backend, web = sample_processes(
-                            app.pid, pre_existing, collected_pids=measured_pids, owner_cache=owner_cache,
+                            app.pid,
+                            pre_existing,
+                            collected_pids=measured_pids,
+                            owner_cache=owner_cache,
+                            win_user_data_dir=webview_data if windows else None,
                         )
                     except RuntimeError as error:
                         last_sample_error = str(error)
@@ -751,7 +827,13 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                 if macos and (not raw.exists() or (last_sample_error and no_web_samples)):
                     _write_macos_ps_debug(out / "macos-ps-debug.txt", app.pid)
                 if windows:
-                    _write_windows_webview_debug(out / "win-webview-debug.txt", app.pid, win_web_samples, raw)
+                    _write_windows_webview_debug(
+                        out / "win-webview-debug.txt",
+                        app.pid,
+                        win_web_samples,
+                        raw,
+                        last_sample_error=last_sample_error,
+                    )
                 if windows and app.poll() is None:
                     best_effort_command(["taskkill", "/PID", str(app.pid), "/T", "/F"])
                     if app.poll() is None:
@@ -978,7 +1060,7 @@ def check_windows_firewall_log(text, measured_pids=None, sftp_port=None):
             if not src.is_loopback:
                 raise RuntimeError(f"allowed inbound non-loopback Windows packet: {stripped}")
         else:
-            continue
+            raise RuntimeError(f"allowed non-loopback Windows packet: {stripped}")
         try:
             src_ip = ipaddress.ip_address(fields[4])
             dst_ip = ipaddress.ip_address(fields[5])
