@@ -36,6 +36,26 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_LIMIT: usize = 8 * 1024 * 1024;
 const DIFF_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Git variables which can redirect commands away from their selected repository or index.
+pub(crate) const REPOSITORY_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INTERNAL_SUPER_PREFIX",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
+
 /// Shared repository-discovery guard; callers choose whether a connection is required.
 pub(crate) fn request(
     path: &HostPath,
@@ -64,18 +84,7 @@ pub(crate) fn request(
         .map(|(k, v)| (k.into(), v.into()))
         .into();
     request.env_remove = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
         "GIT_CONFIG*",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
         "GIT_SSH",
         "GIT_SSH_COMMAND",
         "GIT_EXTERNAL_DIFF",
@@ -86,8 +95,10 @@ pub(crate) fn request(
         "GIT_LITERAL_PATHSPECS",
         "GIT_ICASE_PATHSPECS",
     ]
+    .into_iter()
+    .chain(REPOSITORY_ENV.iter().copied())
     .map(str::to_owned)
-    .into();
+    .collect();
     request
 }
 

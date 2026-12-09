@@ -23,6 +23,209 @@ use super::{app, call, init_test_git, run_test_git};
 mod review_feedback;
 
 #[test]
+fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() {
+    let f = RemovalFixture::new("task-setup-consent");
+    let git_name = if cfg!(windows) { "git.exe" } else { "git" };
+    let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join(git_name))
+        .find(|p| p.is_absolute() && p.is_file())
+        .unwrap();
+    let command = |name: &str| {
+        json!([
+            executable,
+            "diff",
+            "--no-ext-diff",
+            "--no-index",
+            format!("--output={name}"),
+            "tracked.txt",
+            "tracked.txt"
+        ])
+    };
+    let configured = command("setup-marker.txt");
+    let set = |args: &serde_json::Value| {
+        run_test_git(
+            &f.root,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "tauminus.worktreeSetup",
+                &args.to_string(),
+            ],
+        );
+    };
+    let preview = || {
+        call(
+            &f.app,
+            "project_worktree_setup",
+            json!({"id":f.project["id"],"expectedPath":f.project["path"]}),
+        )
+        .unwrap()
+    };
+    let create = |name: &str, reviewed: &serde_json::Value| {
+        call(
+            &f.app,
+            "project_create_worktree_with_setup",
+            json!({"id":f.project["id"],"expectedPath":f.project["path"],"name":name,"reviewed":reviewed}),
+        )
+    };
+    assert_eq!(preview()[1], json!([]));
+    set(&configured);
+    let first = preview();
+    assert_eq!(first[1], json!([configured]));
+    let skipped = call(
+        &f.app,
+        "project_create_worktree",
+        json!({"id":f.project["id"],"expectedPath":f.project["path"],"name":"skip"}),
+    )
+    .unwrap();
+    assert!(
+        !Path::new(skipped["path"].as_str().unwrap())
+            .join("setup-marker.txt")
+            .exists()
+    );
+    let result = create("prepared", &first).unwrap();
+    assert!(result[1].is_null(), "{result}");
+    assert!(
+        Path::new(result[0]["path"].as_str().unwrap())
+            .join("setup-marker.txt")
+            .is_file()
+    );
+    assert!(!f.root.join("setup-marker.txt").exists());
+    assert!(
+        !Path::new(f.tree["path"].as_str().unwrap())
+            .join("setup-marker.txt")
+            .exists()
+    );
+    set(&json!([
+        executable,
+        "rev-parse",
+        "--verify",
+        "refs/heads/unavailable-fixture"
+    ]));
+    set(&command("must-not-run.txt"));
+    assert!(create("stale", &first).is_err());
+    assert!(!f.scratch.0.join("notes-task-stale").exists());
+    let result = create("failed", &preview()).unwrap();
+    let folder = Path::new(result[0]["path"].as_str().unwrap());
+    assert!(
+        result[1]
+            .as_str()
+            .unwrap()
+            .contains("command 2 exited with status")
+    );
+    assert!(folder.join("setup-marker.txt").exists());
+    assert!(!folder.join("must-not-run.txt").exists());
+    let reviewed = preview();
+    std::fs::rename(&f.root, f.scratch.0.join("original-project")).unwrap();
+    init_test_git(&f.root);
+    std::fs::write(f.root.join("tracked.txt"), b"replacement").unwrap();
+    run_test_git(&f.root, &["add", "tracked.txt"]);
+    run_test_git(&f.root, &["commit", "-m", "replacement"]);
+    for row in reviewed[1].as_array().unwrap() {
+        set(row);
+    }
+    let replacement = preview();
+    assert_eq!(reviewed[1], replacement[1]);
+    assert_ne!(reviewed[0], replacement[0]);
+    assert!(create("replacement", &reviewed).is_err());
+    let skip = |name: &str, origin: &serde_json::Value| {
+        call(
+            &f.app,
+            "project_create_worktree",
+            json!({"id":f.project["id"],"expectedPath":f.project["path"],"name":name,"reviewedOrigin":origin}),
+        )
+    };
+    assert!(skip("stale-skip", &reviewed[0]).is_err());
+    assert!(!f.scratch.0.join("notes-task-stale-skip").exists());
+    run_test_git(
+        &f.root,
+        &[
+            "config",
+            "--local",
+            "--replace-all",
+            "tauminus.worktreeSetup",
+            "malformed",
+        ],
+    );
+    let invalid = preview();
+    assert!(invalid[1].is_null());
+    let skipped = skip("bad-config", &invalid[0]).unwrap();
+    assert!(Path::new(skipped["path"].as_str().unwrap()).is_dir());
+    assert!(!f.scratch.0.join("notes-task-replacement").exists());
+}
+
+#[test]
+fn project_worktree_setup_ignores_another_repositories_git_environment() {
+    const REENTRY: &str = "TAUMINUS_TEST_WORKTREE_SETUP_ENV_CHILD";
+    if let Some(root) = std::env::var_os(REENTRY) {
+        let (app, _scratch) = app("setup-env-child");
+        let project = call(
+            &app,
+            "project_add",
+            json!({"input":{"path":root.to_str().unwrap()}}),
+        )
+        .unwrap()["added"]
+            .clone();
+        let args = json!({"id":project["id"],"expectedPath":project["path"]});
+        let review = call(&app, "project_worktree_setup", args).unwrap();
+        let result = call(
+            &app,
+            "project_create_worktree_with_setup",
+            json!({
+                "id":project["id"],"expectedPath":project["path"],"name":"env","reviewed":review
+            }),
+        )
+        .unwrap();
+        assert!(result[1].is_null(), "{result}");
+        return;
+    }
+    let f = RemovalFixture::new("setup-env-parent");
+    let decoy = f.scratch.0.join("decoy");
+    init_test_git(&decoy);
+    std::fs::write(decoy.join("tracked.txt"), b"other").unwrap();
+    run_test_git(&decoy, &["add", "tracked.txt"]);
+    let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
+        .find(|p| p.is_absolute() && p.is_file())
+        .unwrap();
+    run_test_git(
+        &f.root,
+        &[
+            "config",
+            "--local",
+            "tauminus.worktreeSetup",
+            &json!([executable, "update-index", "--chmod=+x", "tracked.txt"]).to_string(),
+        ],
+    );
+    let decoy_before = run_test_git(&decoy, &["ls-files", "--stage", "tracked.txt"]);
+    let root_before = run_test_git(&f.root, &["ls-files", "--stage", "tracked.txt"]);
+    let out=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","ipc_tests::task_worktrees::project_worktree_setup_ignores_another_repositories_git_environment","--nocapture"])
+        .env(REENTRY,&f.root).env("GIT_DIR",decoy.join(".git")).env("GIT_WORK_TREE",&decoy).env("GIT_INDEX_FILE",decoy.join(".git/index")).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        run_test_git(
+            &f.scratch.0.join("notes-task-env"),
+            &["ls-files", "--stage", "tracked.txt"]
+        )
+        .starts_with(b"100755 ")
+    );
+    assert_eq!(
+        run_test_git(&f.root, &["ls-files", "--stage", "tracked.txt"]),
+        root_before
+    );
+    assert_eq!(
+        run_test_git(&decoy, &["ls-files", "--stage", "tracked.txt"]),
+        decoy_before
+    );
+}
+
+#[test]
 fn project_task_port_observes_a_real_loopback_conflict_for_the_selected_checkout() {
     let fixture = RemovalFixture::new("task-service-port");
     let path = Path::new(fixture.tree["path"].as_str().unwrap());

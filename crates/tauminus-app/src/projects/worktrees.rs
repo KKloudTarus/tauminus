@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod linear;
+mod setup;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,6 +104,14 @@ pub enum TaskWorktreeError {
         "Use a task name of 1 to 64 letters, digits, hyphens or underscores, starting with a letter or digit."
     )]
     Name,
+    #[error(
+        "Worktree setup must contain up to eight JSON argument arrays, each beginning with an absolute executable path."
+    )]
+    SetupConfig,
+    #[error(
+        "The project's setup commands changed. Review them again before creating the worktree."
+    )]
+    SetupChanged,
     #[error(
         "Git could not create the worktree. Check that the branch and folder are available and that the project has a commit."
     )]
@@ -314,6 +323,18 @@ impl Projects {
         name: &str,
         linear_project: Option<&str>,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
+        self.create_task_worktree_checked(id, expected_path, name, linear_project, &[])
+            .await
+    }
+
+    async fn create_task_worktree_checked(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        name: &str,
+        linear_project: Option<&str>,
+        origin: &[PathPin],
+    ) -> Result<TaskWorktree, TaskWorktreeError> {
         if !task_name(name) {
             return Err(TaskWorktreeError::Name);
         }
@@ -361,6 +382,7 @@ impl Projects {
         {
             return Err(TaskWorktreeError::ProjectChanged);
         }
+        request.pins.extend_from_slice(origin);
         request.dispatch_pins.push(PathPin::Absent {
             path: path.as_str().to_owned(),
         });
@@ -372,6 +394,13 @@ impl Projects {
                 path: path.as_str().to_owned(),
                 source,
             })?;
+        if let Some(source) = output.post_pin_error {
+            return Err(TaskWorktreeError::Interrupted {
+                branch,
+                path: path.to_string(),
+                source,
+            });
+        }
         if output.code != Some(0) {
             let reference = format!("refs/heads/{branch}");
             let check = crate::project_git::request(

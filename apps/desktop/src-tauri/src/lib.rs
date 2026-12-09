@@ -171,6 +171,8 @@ macro_rules! registered_commands {
             projects::project_github_issues,
             projects::project_task_worktrees,
             projects::project_create_worktree,
+            projects::project_worktree_setup,
+            projects::project_create_worktree_with_setup,
             projects::project_remove_worktree,
             projects::project_task_status,
             projects::project_task_port_in_use,

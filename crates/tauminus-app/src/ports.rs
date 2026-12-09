@@ -3053,8 +3053,29 @@ pub enum ExecError {
     Cancelled,
 }
 
+/// Recheck the durable project once a local process slot is free. The returned
+/// guard is held only until the operating system starts the child in its pinned directory.
+pub type LocalSetupDispatch =
+    Box<dyn FnOnce() -> BoxFuture<'static, Result<StoreLock, ExecError>> + Send>;
+
 /// An execution lease pinned to the same machine or SSH connection.
 pub trait BoundHostExec: Send + Sync + 'static {
+    /// Run a user-approved setup command inside the identified local directory.
+    /// Adapters without a pinned local working directory cannot dispatch it.
+    fn run_local_setup(
+        &self,
+        _request: ExecRequest,
+        _directory: String,
+        _identity: DirIdentity,
+        _dispatch: LocalSetupDispatch,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unreachable(
+                "Local worktree setup is unavailable.".into(),
+            ))
+        })
+    }
+
     /// Host environment fallback for Git versions without the global config path query.
     fn default_git_ignore(&self) -> BoxFuture<'_, Result<Option<String>, ExecError>> {
         Box::pin(async { Ok(None) })

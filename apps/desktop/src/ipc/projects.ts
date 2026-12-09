@@ -90,11 +90,20 @@ export interface ProjectsClient {
     path: string,
     scope: GitDiffScopeSpec,
   ): Promise<GitDiffView>;
+  worktreeSetup(id: string, expectedPath: string): Promise<[string, string[][] | null]>;
+  createWorktreeWithSetup(
+    id: string,
+    expectedPath: string,
+    name: string,
+    reviewed: [string, string[][]],
+    linearProject?: string,
+  ): Promise<[TaskWorktreeView, string | null]>;
   createWorktree(
     id: string,
     expectedPath: string,
     name: string,
     linearProject?: string,
+    reviewedOrigin?: string,
   ): Promise<TaskWorktreeView>;
   /** Moves the checkout to a private folder and detaches its HEAD. */
   removeWorktree(id: string, expectedPath: string, branch: string, path: string): Promise<string>;
@@ -172,8 +181,27 @@ export const tauriProjects: ProjectsClient = {
     unwrap(commands.projectTaskReviewFeedback(selection, head, pr)),
   taskStatus: (selection) => unwrap(commands.projectTaskStatus(selection)),
   taskDiff: (selection, path, scope) => unwrap(commands.projectTaskDiff(selection, path, scope)),
-  createWorktree: (id, expectedPath, name, linearProject) =>
-    unwrap(commands.projectCreateWorktree(id, expectedPath, name, linearProject ?? null)),
+  worktreeSetup: (id, expectedPath) => unwrap(commands.projectWorktreeSetup(id, expectedPath)),
+  createWorktreeWithSetup: (id, expectedPath, name, reviewed, linearProject) =>
+    unwrap(
+      commands.projectCreateWorktreeWithSetup(
+        id,
+        expectedPath,
+        name,
+        linearProject ?? null,
+        reviewed,
+      ),
+    ),
+  createWorktree: (id, expectedPath, name, linearProject, reviewedOrigin) =>
+    unwrap(
+      commands.projectCreateWorktree(
+        id,
+        expectedPath,
+        name,
+        linearProject ?? null,
+        reviewedOrigin ?? null,
+      ),
+    ),
   removeWorktree: (id, expectedPath, branch, path) =>
     unwrap(commands.projectRemoveWorktree(id, expectedPath, branch, path)),
   add: (input) => unwrap(commands.projectAdd(input)),

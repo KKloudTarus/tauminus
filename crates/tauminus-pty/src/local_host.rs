@@ -50,6 +50,9 @@ const DRAIN: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone)]
 pub struct LocalHost {
     slots: Arc<Semaphore>,
+    // Setup waits for project ownership immediately before spawn. Its slot must never
+    // be one of the slots needed by Git inspections already holding that ownership.
+    setup_slot: Arc<Semaphore>,
     stop_grace: Duration,
 }
 
@@ -64,6 +67,7 @@ impl LocalHost {
     pub fn new() -> Self {
         Self {
             slots: Arc::new(Semaphore::new(CONCURRENT)),
+            setup_slot: Arc::new(Semaphore::new(1)),
             stop_grace: Duration::from_secs(30),
         }
     }
@@ -175,7 +179,10 @@ impl HostExec for LocalHost {
             if *host != HostRef::Local {
                 return Err(ExecError::Unreachable(REMOTE.to_owned()));
             }
-            let bound: Arc<dyn BoundHostExec> = Arc::new(LocalBoundExec(Arc::clone(&self.slots)));
+            let bound: Arc<dyn BoundHostExec> = Arc::new(LocalBoundExec {
+                slots: Arc::clone(&self.slots),
+                setup_slot: Arc::clone(&self.setup_slot),
+            });
             Ok(bound)
         })
     }
@@ -185,9 +192,27 @@ impl HostExec for LocalHost {
     }
 }
 
-struct LocalBoundExec(Arc<Semaphore>);
+struct LocalBoundExec {
+    slots: Arc<Semaphore>,
+    setup_slot: Arc<Semaphore>,
+}
 
 impl BoundHostExec for LocalBoundExec {
+    fn run_local_setup(
+        &self,
+        request: ExecRequest,
+        directory: String,
+        identity: DirIdentity,
+        dispatch: tauminus_app::ports::LocalSetupDispatch,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        local_run_at(
+            &self.setup_slot,
+            request,
+            None,
+            Some((directory, identity, dispatch)),
+        )
+    }
+
     fn default_git_ignore(&self) -> BoxFuture<'_, Result<Option<String>, ExecError>> {
         Box::pin(async {
             let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty());
@@ -240,7 +265,7 @@ impl BoundHostExec for LocalBoundExec {
         request: ExecRequest,
         cancel: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
-        local_run(&self.0, request, cancel)
+        local_run(&self.slots, request, cancel)
     }
 }
 
@@ -380,6 +405,15 @@ fn local_run(
     request: ExecRequest,
     cancel: Option<watch::Receiver<bool>>,
 ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+    local_run_at(slots, request, cancel, None)
+}
+
+fn local_run_at(
+    slots: &Arc<Semaphore>,
+    request: ExecRequest,
+    cancel: Option<watch::Receiver<bool>>,
+    directory: Option<(String, DirIdentity, tauminus_app::ports::LocalSetupDispatch)>,
+) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
     Box::pin(async move {
         let deadline = tokio::time::Instant::now() + request.timeout;
         let mut cancelled = Box::pin(exec_cancelled(cancel));
@@ -400,7 +434,17 @@ fn local_run(
                     () = cancelled => (),
                 }
             };
-            Box::pin(run_local(request, deadline, cancellation)).await
+            if let Some((path, identity, dispatch)) = directory {
+                tokio::pin!(cancellation);
+                let guard = tokio::select! {
+                    biased;
+                    () = &mut cancellation => return Err(ExecError::Cancelled),
+                    result = tokio::time::timeout_at(deadline, dispatch()) => result.map_err(|_| ExecError::TimedOut)??,
+                };
+                run_process_at(request, deadline, cancellation, None, Some((&path, identity, guard))).await
+            } else {
+                Box::pin(run_local(request, deadline, cancellation)).await
+            }
         })
         .await
         .map_err(|e| ExecError::Spawn(e.to_string()))?
@@ -566,13 +610,28 @@ async fn guard_index_restores(
 }
 
 async fn run_local_process(
-    mut request: ExecRequest,
+    request: ExecRequest,
     deadline: tokio::time::Instant,
     cancellation: impl Future<Output = ()>,
     transaction: Option<&IndexTransaction>,
 ) -> Result<ExecOutput, ExecError> {
+    run_process_at(request, deadline, cancellation, transaction, None).await
+}
+
+async fn run_process_at(
+    mut request: ExecRequest,
+    deadline: tokio::time::Instant,
+    cancellation: impl Future<Output = ()>,
+    transaction: Option<&IndexTransaction>,
+    directory: Option<(&str, DirIdentity, tauminus_app::ports::StoreLock)>,
+) -> Result<ExecOutput, ExecError> {
     tokio::pin!(cancellation);
-    let (mut child, mut stdin, stdout, stderr, group) = spawn_process(&request)?;
+    let setup = directory.is_some();
+    let (mut child, mut stdin, stdout, stderr, group) = spawn_process_at(
+        &request,
+        directory.as_ref().map(|(path, id, _)| (*path, *id)),
+    )?;
+    drop(directory); // The child now owns its cwd. Project edits may proceed while setup runs.
     let input = request.stdin.take();
     let write_input = async {
         if let (Some(pipe), Some(bytes)) = (stdin.as_mut(), input) {
@@ -604,6 +663,7 @@ async fn run_local_process(
         () = &mut cancellation => ExecError::Cancelled,
         result = tokio::time::timeout_at(deadline, work) => match result {
             Ok(Ok(mut output)) => {
+                if setup { group.stop(&mut child); }
                 if let Some(transaction) = transaction
                     && output.code == Some(0)
                 {
@@ -637,11 +697,17 @@ type Spawned = (
 );
 
 #[cfg(unix)]
-fn spawn_process(request: &ExecRequest) -> Result<Spawned, ExecError> {
+fn spawn_process_at(
+    request: &ExecRequest,
+    directory: Option<(&str, DirIdentity)>,
+) -> Result<Spawned, ExecError> {
     let Some((program, arguments)) = request.argv.split_first() else {
         return Err(ExecError::Spawn("no command".to_owned()));
     };
     let mut command = Command::new(program);
+    if let Some((path, identity)) = directory {
+        setup_directory(&mut command, path, identity)?;
+    }
     command
         .args(arguments)
         .stdin(if request.stdin.is_some() {
@@ -679,8 +745,37 @@ fn spawn_process(request: &ExecRequest) -> Result<Spawned, ExecError> {
     Ok((child, stdin, stdout, stderr, group))
 }
 
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn setup_directory(
+    command: &mut Command,
+    path: &str,
+    identity: DirIdentity,
+) -> Result<(), ExecError> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let changed = || ExecError::ScopeChanged("The selected worktree directory changed.".into());
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| changed())?;
+    let meta = directory.metadata().map_err(|_| changed())?;
+    if meta.dev() != identity.device || meta.ino() != identity.inode {
+        return Err(changed());
+    }
+    // SAFETY: the closure owns the open directory and only calls async-signal-safe fchdir
+    // between fork and exec. A rename cannot substitute another directory.
+    unsafe {
+        command.pre_exec(move || {
+            nix::unistd::fchdir(directory.as_raw_fd()).map_err(std::io::Error::from)
+        });
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
-use process_job::spawn as spawn_process;
+use process_job::spawn as spawn_process_at;
 
 #[path = "local_host/git_snapshot.rs"]
 mod git_snapshot;
@@ -1469,6 +1564,116 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_waiting_for_project_ownership_leaves_the_last_git_slot_available() {
+        let host = LocalHost::new();
+        let reserved = Arc::clone(&host.slots)
+            .acquire_many_owned((CONCURRENT - 1) as u32)
+            .await
+            .unwrap();
+        let lease = host.bind(&HostRef::Local, false).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_owned();
+        let identity = lease.dir_identity(&path).await.unwrap().unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&reached);
+        let wait = Arc::clone(&proceed);
+        let setup = tokio::spawn(async move {
+            lease
+                .run_local_setup(
+                    run(&["/bin/sh", "-c", "exit 0"]),
+                    path,
+                    identity,
+                    Box::new(move || {
+                        Box::pin(async move {
+                            signal.notify_one();
+                            wait.notified().await;
+                            Ok(Box::new(()) as tauminus_app::ports::StoreLock)
+                        })
+                    }),
+                )
+                .await
+        });
+        reached.notified().await;
+        let check = host
+            .run(
+                &HostRef::Local,
+                run(&["/bin/sh", "-c", "exit 0"]).limited(64, Duration::from_secs(2)),
+            )
+            .await;
+        proceed.notify_one();
+        drop(reserved);
+        assert_eq!(setup.await.unwrap().unwrap().code, Some(0));
+        assert_eq!(check.unwrap().code, Some(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn setup_releases_dispatch_guard_and_stops_the_process_group_on_either_status() {
+        struct Released(std::path::PathBuf);
+        impl Drop for Released {
+            fn drop(&mut self) {
+                std::fs::write(&self.0, b"released").unwrap();
+            }
+        }
+        let host = LocalHost::new();
+        let lease = host.bind(&HostRef::Local, false).await.unwrap();
+        for code in [0, 7] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap().to_owned();
+            let identity = lease.dir_identity(&path).await.unwrap().unwrap();
+            let marker = dir.path().join("released");
+            let guard: tauminus_app::ports::LocalSetupDispatch = Box::new(move || {
+                Box::pin(
+                    async move { Ok(Box::new(Released(marker)) as tauminus_app::ports::StoreLock) },
+                )
+            });
+            let command = "while test ! -f released; do sleep 0.01; done; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > child.pid; exit \"$1\"";
+            let output = lease
+                .run_local_setup(
+                    ExecRequest::new(vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        command.into(),
+                        "setup".into(),
+                        code.to_string(),
+                    ])
+                    .limited(4096, Duration::from_secs(5)),
+                    path,
+                    identity,
+                    guard,
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.code, Some(code));
+            let child: u32 = std::fs::read_to_string(dir.path().join("child.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let stat = std::path::PathBuf::from(format!("/proc/{child}/stat"));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match std::fs::read_to_string(&stat) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Ok(s)
+                            if s.rsplit_once(") ")
+                                .is_some_and(|(_, state)| state.starts_with('Z')) =>
+                        {
+                            break;
+                        }
+                        Ok(_) => tokio::task::yield_now().await,
+                        Err(e) => panic!("reading the fixture child: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("setup descendant must stop when the direct child exits");
+        }
+    }
 
     fn run(argv: &[&str]) -> ExecRequest {
         ExecRequest::new(argv.iter().map(|a| (*a).to_owned()).collect())

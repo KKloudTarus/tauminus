@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useEffectEvent, useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { TaskServicePort } from "./TaskServicePort.tsx";
 import { TaskReviewFeedback } from "./TaskReviewFeedback.tsx";
@@ -56,6 +56,23 @@ export function TaskWorktreesDialog({
     setInput(value);
     setLinearSelection(undefined);
   };
+  const [setupPlan, setSetupPlan] = useState<{
+    id: string;
+    path: string;
+    name: string;
+    linear: string | undefined;
+    origin: string;
+    commands: string[][];
+    readError?: string;
+  }>();
+  const [setupOutcome, setSetupOutcome] = useState<{ path: string; error: string | null }>();
+  const activeProject = useRef<ProjectView | undefined>(project);
+  useEffect(() => {
+    activeProject.current = project;
+    return () => {
+      activeProject.current = undefined;
+    };
+  }, [project]);
   const [removing, setRemoving] = useState<TaskWorktreeView>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
@@ -90,23 +107,81 @@ export function TaskWorktreesDialog({
     !linearSelection ||
     (linearSelection.id === project.id && linearSelection.path === project.path);
   const name = selectionCurrent ? taskName(input) : undefined;
-  const create = async () => {
+  const stillSelected = (id: string, path: string) =>
+    activeProject.current?.id === id && activeProject.current.path === path;
+  const create = async (plan: NonNullable<typeof setupPlan>, runSetup: boolean) => {
+    if (!entries || !stillSelected(plan.id, plan.path)) return;
+    setPending(true);
+    setError(undefined);
+    try {
+      const [added, failure] = runSetup
+        ? await shell.projects.createWorktreeWithSetup(
+            plan.id,
+            plan.path,
+            plan.name,
+            [plan.origin, plan.commands],
+            plan.linear,
+          )
+        : ([
+            await shell.projects.createWorktree(
+              plan.id,
+              plan.path,
+              plan.name,
+              plan.linear,
+              plan.origin,
+            ),
+            null,
+          ] as const);
+      if (!stillSelected(plan.id, plan.path)) return;
+      publish([...entries, added]);
+      setEntries([...entries, added]);
+      setSetupPlan(undefined);
+      if (runSetup) setSetupOutcome({ path: added.path, error: failure });
+      else onClose();
+    } catch (failure) {
+      if (stillSelected(plan.id, plan.path)) {
+        setSetupPlan(undefined);
+        setError(messageOf(failure));
+      }
+    } finally {
+      if (stillSelected(plan.id, plan.path)) setPending(false);
+    }
+  };
+  const reviewCreate = async () => {
     if (!entries || !name || pending) return;
     setPending(true);
     setError(undefined);
     setInspectPath(undefined);
+    const plan = {
+      id: project.id,
+      path: project.path,
+      name,
+      linear: linearSelection?.provider,
+      commands: [] as string[][],
+      origin: "",
+    };
     try {
-      const added = await shell.projects.createWorktree(
-        project.id,
-        project.path,
-        name,
-        linearSelection?.provider,
-      );
-      publish([...entries, added]);
-      onClose();
+      const [origin, commands] = await shell.projects.worktreeSetup(plan.id, plan.path);
+      plan.origin = origin;
+      if (commands === null) {
+        if (stillSelected(plan.id, plan.path))
+          setSetupPlan({
+            ...plan,
+            readError: "The local Git configuration contains an invalid setup declaration.",
+          });
+        return;
+      }
+      plan.commands = commands;
+      if (!stillSelected(plan.id, plan.path)) return;
+      if (!plan.commands.length) {
+        await create(plan, false);
+        return;
+      }
+      setSetupPlan(plan);
     } catch (failure) {
-      setError(messageOf(failure));
-      setPending(false);
+      if (stillSelected(plan.id, plan.path)) setError(messageOf(failure));
+    } finally {
+      if (stillSelected(plan.id, plan.path)) setPending(false);
     }
   };
   const cancelRemoval = () => {
@@ -169,6 +244,86 @@ export function TaskWorktreesDialog({
     </div>
   );
 
+  if (setupOutcome) {
+    return (
+      <Dialog
+        title="Worktree created"
+        size="sm"
+        onClose={onClose}
+        footer={<Button onClick={onClose}>Close</Button>}
+      >
+        <p>
+          <code className="break-all">{setupOutcome.path}</code>
+        </p>
+        {setupOutcome.error ? (
+          <p role="alert">
+            Setup stopped. {setupOutcome.error} The checkout and any changes remain.
+          </p>
+        ) : (
+          <output>Setup completed successfully.</output>
+        )}
+      </Dialog>
+    );
+  }
+  if (setupPlan && setupPlan.id === project.id && setupPlan.path === project.path) {
+    return (
+      <Dialog
+        title="Set up the new worktree?"
+        size="sm"
+        onClose={() => setSetupPlan(undefined)}
+        dismissBlocked={pending ? "Worktree creation is in progress" : undefined}
+        footer={
+          <>
+            <Button disabled={pending} onClick={() => setSetupPlan(undefined)}>
+              Cancel
+            </Button>
+            <Button disabled={pending} onClick={() => void create(setupPlan, false)}>
+              Create without setup
+            </Button>
+            {!setupPlan.readError && (
+              <Button
+                variant="primary"
+                disabled={pending}
+                onClick={() => void create(setupPlan, true)}
+              >
+                Create and run setup
+              </Button>
+            )}
+          </>
+        }
+      >
+        <p>
+          Branch <code>task/{setupPlan.name}</code> in{" "}
+          <code className="break-all">
+            {setupPlan.path}-task-{setupPlan.name}
+          </code>{" "}
+          on This computer.
+        </p>
+        {setupPlan.readError ? (
+          <p role="alert">Could not read project setup. {setupPlan.readError}</p>
+        ) : (
+          <>
+            <p>
+              These commands come from this repository’s local Git configuration. They will run in
+              order with your account’s access to files and programs.
+            </p>
+            <pre className="whitespace-pre-wrap break-all" aria-label="Setup commands">
+              <code>
+                {setupPlan.commands
+                  .map((argv) =>
+                    JSON.stringify(argv).replace(
+                      /[^ -~]/g,
+                      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+                    ),
+                  )
+                  .join("\n")}
+              </code>
+            </pre>
+          </>
+        )}
+      </Dialog>
+    );
+  }
   if (removing) {
     return (
       <Dialog
@@ -277,7 +432,7 @@ export function TaskWorktreesDialog({
         id="create-task-worktree"
         onSubmit={(event) => {
           event.preventDefault();
-          void create();
+          void reviewCreate();
         }}
       >
         <Field
@@ -289,6 +444,7 @@ export function TaskWorktreesDialog({
             <TextInput
               {...control}
               data-autofocus
+              disabled={pending}
               value={input}
               maxLength={2048}
               placeholder="release-notes"

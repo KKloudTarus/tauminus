@@ -63,6 +63,32 @@ afterEach(() => {
   localStorage.removeItem(KEPT);
 });
 
+async function openSetupReview() {
+  const commands = [["/usr/bin/make", "prepare assets"]];
+  const run = vi
+    .fn<ProjectsClient["createWorktreeWithSetup"]>()
+    .mockResolvedValue([
+      { branch: "task/docs", path: "/home/me/notes-task-docs", identity: "fixture" },
+      "Setup command 1 exited with status 2.",
+    ]);
+  const { app, projects } = await setup({
+    worktreeSetup: async () => ["reviewed-project", commands],
+    createWorktreeWithSetup: run,
+  });
+  const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+  await show(app);
+  await page.getByRole("button", { name: "More actions for Notes" }).click();
+  await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+  await page.getByRole("textbox", { name: "Task name" }).fill("docs");
+  await page.getByRole("button", { name: "Create worktree" }).click();
+  const review = page.getByRole("dialog", { name: "Set up the new worktree?" });
+  await expect
+    .element(review.getByText(JSON.stringify(commands[0]), { exact: true }))
+    .toBeVisible();
+  await expect.element(review.getByText("/home/me/notes-task-docs", { exact: true })).toBeVisible();
+  return { review, projects, added, run, commands };
+}
+
 interface Setup {
   app: Workbench;
   layout: FakeLayout;
@@ -79,6 +105,8 @@ interface Options {
   prod?: boolean;
   /** Replaces the projects list, such as with one that fails. */
   list?: ProjectsClient["list"];
+  worktreeSetup?: ProjectsClient["worktreeSetup"];
+  createWorktreeWithSetup?: ProjectsClient["createWorktreeWithSetup"];
   createWorktree?: ProjectsClient["createWorktree"];
   removeWorktree?: ProjectsClient["removeWorktree"];
   linearIssues?: ProjectsClient["linearIssues"];
@@ -143,6 +171,10 @@ async function setup(options: Options = {}): Promise<Setup> {
     projects: {
       ...projects,
       ...(options.list && { list: options.list }),
+      ...(options.worktreeSetup && { worktreeSetup: options.worktreeSetup }),
+      ...(options.createWorktreeWithSetup && {
+        createWorktreeWithSetup: options.createWorktreeWithSetup,
+      }),
       ...(options.createWorktree && { createWorktree: options.createWorktree }),
       ...(options.removeWorktree && { removeWorktree: options.removeWorktree }),
       ...(options.linearIssues && { linearIssues: options.linearIssues }),
@@ -1187,6 +1219,58 @@ describe("HostsPanel", () => {
     expect(await projects.taskWorktrees(other.id)).toEqual([]);
   });
 
+  it("keeps the task name fixed while preparing its setup decision", async () => {
+    let release!: (value: [string, string[][]]) => void;
+    const { app, projects } = await setup({
+      worktreeSetup: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const field = page.getByRole("textbox", { name: "Task name" });
+    await field.fill("chosen");
+    await page.getByRole("button", { name: "Create worktree" }).click();
+    await expect.element(field).toBeDisabled();
+    release(["source", []]);
+    await expect.element(field).not.toBeInTheDocument();
+    expect(await projects.taskWorktrees(added.id)).toContainEqual(
+      expect.objectContaining({ branch: "task/chosen" }),
+    );
+  });
+
+  it.each([
+    ["Cancel", 0],
+    ["Create without setup", 1],
+  ] as const)("honors %s without running setup", async (decision, count) => {
+    const { review, projects, added, run } = await openSetupReview();
+    await review.getByRole("button", { name: decision, exact: true }).click();
+    await expect.element(review).not.toBeInTheDocument();
+    expect(run).not.toHaveBeenCalled();
+    expect(await projects.taskWorktrees(added.id)).toHaveLength(count);
+  });
+
+  it("Create and run setup submits the reviewed source and reports failure in the created checkout", async () => {
+    const { review, added, run, commands } = await openSetupReview();
+    expect(run).not.toHaveBeenCalled();
+    await review.getByRole("button", { name: "Create and run setup" }).click();
+    await expect
+      .element(page.getByRole("alert"))
+      .toHaveTextContent(
+        "Setup stopped. Setup command 1 exited with status 2. The checkout and any changes remain.",
+      );
+    expect(run).toHaveBeenCalledWith(
+      added.id,
+      added.path,
+      "docs",
+      ["reviewed-project", commands],
+      undefined,
+    );
+  });
+
   it("creates a worktree from the command palette in the selected local project", async () => {
     const { app, projects } = await setup();
     const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
@@ -1321,7 +1405,10 @@ describe("HostsPanel", () => {
       .mockRejectedValueOnce(new Error("Linear CLI unavailable"))
       .mockResolvedValueOnce([provider, [], "next+/="])
       .mockResolvedValueOnce([provider, [[url, "Fix wrapped lines"]], null]);
-    const { app, projects } = await setup({ linearIssues });
+    const { app, projects } = await setup({
+      linearIssues,
+      worktreeSetup: async () => ["notes-source", []],
+    });
     const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
     await show(app);
     await page.getByRole("button", { name: "More actions for Notes" }).click();
@@ -1346,7 +1433,7 @@ describe("HostsPanel", () => {
     await expect
       .element(page.getByRole("treeitem", { name: "task/eng-9", exact: true }))
       .toBeVisible();
-    expect(create.mock.calls).toEqual([[added.id, added.path, "eng-9", provider]]);
+    expect(create.mock.calls).toEqual([[added.id, added.path, "eng-9", provider, "notes-source"]]);
   });
 
   it("refuses a previous Linear page from a replaced mapping and keeps the draft", async () => {

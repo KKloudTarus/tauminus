@@ -702,6 +702,9 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     },
     githubIssues: async () => [[], false],
     taskWorktrees: async (id) => worktrees.get(find(id).path) ?? [],
+    worktreeSetup: async () => ["", []],
+    createWorktreeWithSetup: async () =>
+      fail("unavailable", "Local worktree setup is unavailable in this build."),
     taskPortInUse: async () => fail("unavailable", "Local ports are unavailable in this build."),
     taskReviewFeedback: async () =>
       fail("unavailable", "GitHub feedback is unavailable in this build."),

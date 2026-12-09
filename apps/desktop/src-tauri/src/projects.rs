@@ -709,18 +709,64 @@ pub(crate) async fn project_create_worktree(
     expected_path: String,
     name: String,
     linear_project: Option<String>,
+    reviewed_origin: Option<String>,
 ) -> Result<TaskWorktreeView, CommandError> {
+    let projects = state.projects()?;
+    let id = project_id(&id)?;
+    let tree = if let Some(origin) = reviewed_origin {
+        projects
+            .create_reviewed_without_setup(
+                &id,
+                &expected_path,
+                &name,
+                linear_project.as_deref(),
+                &origin,
+            )
+            .await
+    } else {
+        projects
+            .create_task_worktree_for_issue(&id, &expected_path, &name, linear_project.as_deref())
+            .await
+    };
+    tree.map(Into::into).map_err(invalid)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_worktree_setup(
+    state: State<'_, ProjectsState>,
+    id: String,
+    expected_path: String,
+) -> Result<(String, Option<Vec<Vec<String>>>), CommandError> {
     state
         .projects()?
-        .create_task_worktree_for_issue(
+        .worktree_setup(&project_id(&id)?, &expected_path)
+        .await
+        .map_err(invalid)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_create_worktree_with_setup(
+    state: State<'_, ProjectsState>,
+    id: String,
+    expected_path: String,
+    name: String,
+    linear_project: Option<String>,
+    reviewed: (String, Vec<Vec<String>>),
+) -> Result<(TaskWorktreeView, Option<String>), CommandError> {
+    let (tree, outcome) = state
+        .projects()?
+        .create_with_setup(
             &project_id(&id)?,
             &expected_path,
             &name,
             linear_project.as_deref(),
+            &reviewed,
         )
         .await
-        .map(Into::into)
-        .map_err(invalid)
+        .map_err(invalid)?;
+    Ok((tree.into(), outcome.err()))
 }
 
 #[tauri::command]
