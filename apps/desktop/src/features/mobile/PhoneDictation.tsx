@@ -10,9 +10,8 @@ interface SpeechResult extends Event {
 
 interface Recognition {
   processLocally: boolean;
-  lang: string;
   addEventListener(type: "result", handler: (event: SpeechResult) => void): void;
-  addEventListener(type: "error" | "end", handler: () => void): void;
+  addEventListener(type: "start" | "error" | "end", handler: () => void): void;
   start(): void;
   stop(): void;
   abort(): void;
@@ -23,54 +22,67 @@ interface LocalSpeech {
   readonly prototype: Recognition;
 }
 
-export function PhoneDictation({ append }: { append: (words: string) => void }) {
+export function PhoneDictation({
+  append,
+  listening,
+  setListening,
+}: {
+  append: (words: string) => void;
+  listening: boolean;
+  setListening: (listening: boolean) => void;
+}) {
   const speech = (window as Window & { SpeechRecognition?: LocalSpeech }).SpeechRecognition;
-  const lang = navigator.language;
-  const active = useRef<Recognition | null>(null);
-  const [listening, setListening] = useState(false);
+  const active = useRef<{ engine: Recognition; stopRequested: boolean } | null>(null);
   const [error, setError] = useState(false);
 
   useLayoutEffect(
     () => () => {
-      const engine = active.current;
+      const session = active.current;
       active.current = null;
-      engine?.abort();
+      session?.engine.abort();
+      setListening(false);
     },
-    [],
+    [setListening],
   );
 
   if (!speech || !("processLocally" in speech.prototype)) return null;
   const toggle = () => {
     if (active.current) {
-      active.current.stop();
+      active.current.stopRequested = true;
+      active.current.engine.stop();
       return;
     }
     setError(false);
     try {
       const engine = new speech();
       engine.processLocally = true;
-      engine.lang = lang;
+      const session = { engine, stopRequested: false };
+      engine.addEventListener("start", () => {
+        // Some engines ignore stop and abort until microphone startup completes.
+        if (active.current !== session) engine.abort();
+        else if (session.stopRequested) engine.stop();
+      });
       engine.addEventListener("result", (event) => {
-        if (active.current !== engine) return;
+        if (active.current !== session) return;
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
           if (result?.isFinal && result[0].transcript.trim()) append(result[0].transcript.trim());
         }
       });
       engine.addEventListener("end", () => {
-        if (active.current !== engine) return;
+        if (active.current !== session) return;
         active.current = null;
         setListening(false);
       });
       engine.addEventListener("error", () => {
-        if (active.current !== engine) return;
+        if (active.current !== session) return;
         active.current = null;
         setListening(false);
         setError(true);
       });
-      active.current = engine;
-      engine.start();
+      active.current = session;
       setListening(true);
+      engine.start();
     } catch {
       active.current = null;
       setListening(false);

@@ -66,6 +66,8 @@ export function PhoneInput({
 }) {
   const [ctrl, setCtrl] = useState<Latch>("off");
   const [text, setText] = useState("");
+  const [listening, setListening] = useState(false);
+  const [dictated, setDictated] = useState(false);
   const [hasPassword, setHasPassword] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
@@ -100,7 +102,10 @@ export function PhoneInput({
     if (ctrl === "once") setCtrl("off");
   };
   const key = (data: string) => {
-    if (!secret && (data === "\u001b" || data === "\u0003")) setText("");
+    if (!secret && (data === "\u001b" || data === "\u0003")) {
+      setText("");
+      setDictated(false);
+    }
     send(data);
     release();
     field.current?.focus();
@@ -112,7 +117,7 @@ export function PhoneInput({
     return true;
   };
   const submit = () => {
-    if (!live()) return;
+    if (!live() || listening) return;
     if (secret) {
       const password = field.current;
       if (password?.value && terminal.atSecretPrompt) {
@@ -124,11 +129,14 @@ export function PhoneInput({
       return;
     }
     if (!text.trim() || terminal.atSecretPrompt) return;
-    if (composing) {
-      // Cancel returns to the multiline draft that opened the confirmation.
-      editor.current?.focus();
+    if (composing || dictated) {
+      const input = editor.current ?? field.current;
+      if (!input) return;
+      const displayed = input.value;
+      input.focus();
       terminal.inputToPane(text, true, () => {
-        if (editor.current?.value !== text) return;
+        if (input !== (editor.current ?? field.current) || input.value !== displayed) return;
+        setDictated(false);
         setText("");
         compose(false);
       });
@@ -159,17 +167,27 @@ export function PhoneInput({
           ref={editor}
           placeholder={agent ? "Message the agent" : "Type a command"}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (!e.target.value) setDictated(false);
+          }}
         />
         {!disabled && !secret && (
           <PhoneDictation
+            listening={listening}
+            setListening={setListening}
             append={(words) => {
-              if (live() && !terminal.atSecretPrompt)
-                setText((draft) => draft + (draft && !/\s$/u.test(draft) ? " " : "") + words);
+              if (!live() || terminal.atSecretPrompt) return;
+              setText((draft) => draft + (draft && !/\s$/u.test(draft) ? " " : "") + words);
+              setDictated(true);
             }}
           />
         )}
-        <button type="submit" className="tm-btn tm-btn-primary" disabled={disabled || !text.trim()}>
+        <button
+          type="submit"
+          className="tm-btn tm-btn-primary"
+          disabled={disabled || listening || !text.trim()}
+        >
           Send to terminal <ArrowUp size={18} />
         </button>
       </form>
@@ -328,7 +346,10 @@ export function PhoneInput({
               input instanceof InputEvent && !input.isComposing && input.inputType === "insertText"
                 ? input.data
                 : null;
-            if (typeof inserted !== "string" || !applyCtrl(inserted)) setText(event.target.value);
+            if (typeof inserted !== "string" || !applyCtrl(inserted)) {
+              setText(event.target.value);
+              if (!event.target.value) setDictated(false);
+            }
           }}
         />
         <button

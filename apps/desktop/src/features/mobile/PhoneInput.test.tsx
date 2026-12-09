@@ -208,14 +208,9 @@ it("submits the composer as a paste to the named pane after confirmation", async
   await expect.poll(() => received.join("")).toBe("\u001b[200~echo first\recho second\u001b[201~");
 });
 
-it("dictates only on device into the draft and discards results after closing", async () => {
-  const start = vi.fn<() => void>();
-  const abort = vi.fn<() => void>();
-  const stop = vi.fn<() => void>();
-  const available = vi.fn<() => Promise<string>>();
-  const engines: Speech[] = [];
+function localSpeechFixture() {
   class Speech extends EventTarget {
-    static available = available;
+    static available = vi.fn<() => Promise<string>>();
     #local = false;
     get processLocally() {
       return this.#local;
@@ -223,16 +218,30 @@ it("dictates only on device into the draft and discards results after closing", 
     set processLocally(local: boolean) {
       this.#local = local;
     }
-    stop = stop;
     lang = "";
-    start = start;
-    abort = abort;
+    start = vi.fn<() => void>();
+    stop = vi.fn<() => void>();
+    abort = vi.fn<() => void>();
     constructor() {
       super();
       engines.push(this);
     }
+    result(transcript: string, isFinal = true) {
+      this.dispatchEvent(
+        Object.assign(new Event("result"), {
+          resultIndex: 0,
+          results: [{ isFinal, 0: { transcript } }],
+        }),
+      );
+    }
   }
+  const engines: Speech[] = [];
   vi.stubGlobal("SpeechRecognition", Speech);
+  return { engines, available: Speech.available };
+}
+
+it("waits for dictation to finish after Stop before sending the complete draft", async () => {
+  const { engines, available } = localSpeechFixture();
   try {
     const { view, received } = await phone();
     await view.getByRole("button", { name: "Expand input" }).click();
@@ -245,40 +254,66 @@ it("dictates only on device into the draft and discards results after closing", 
     await dictate.click();
     const engine = engines[0]!;
     expect(engine.processLocally).toBe(true);
-    expect(engine.lang).toBe(navigator.language);
-    expect(start).toHaveBeenCalledOnce();
-    const result = (transcript: string, isFinal: boolean) =>
-      engine.dispatchEvent(
-        Object.assign(new Event("result"), {
-          resultIndex: 0,
-          results: [{ isFinal, 0: { transcript } }],
-        }),
-      );
-    result("partial", false);
-    result("second", true);
-    await expect.element(draft).toHaveValue("first second");
-    expect(received).toEqual([]);
-    await view.getByRole("button", { name: "Back to Terminal" }).click();
-    expect(abort).toHaveBeenCalledOnce();
-    result("late", true);
-    await view.getByRole("button", { name: "Expand input" }).click();
-    await expect.element(draft).toHaveValue("first second");
-    expect(received).toEqual([]);
-    await dictate.click();
-    const second = engines[1]!;
+    expect(engine.lang).toBe("");
+    expect(engine.start).toHaveBeenCalledOnce();
+    const send = view.getByRole("button", { name: "Send to terminal" });
+    await expect.element(send).toBeDisabled();
     await view.getByRole("button", { name: "Stop dictation" }).click();
-    expect(stop).toHaveBeenCalledOnce();
-    second.dispatchEvent(
-      Object.assign(new Event("result"), {
-        resultIndex: 0,
-        results: [{ isFinal: true, 0: { transcript: "final" } }],
-      }),
-    );
-    second.dispatchEvent(new Event("end"));
-    await expect.element(draft).toHaveValue("first second final");
+    expect(engine.stop).toHaveBeenCalledOnce();
+    engine.dispatchEvent(new Event("start"));
+    expect(engine.stop).toHaveBeenCalledTimes(2);
+    // A submit from the form must obey the same pending-recognition check as a tap.
+    send.element().closest("form")!.requestSubmit();
     expect(received).toEqual([]);
-    await view.getByRole("button", { name: "Send to terminal" }).click();
-    await expect.poll(() => received.join("")).toContain("first second final");
+    engine.result("partial", false);
+    engine.result("final");
+    await expect.element(draft).toHaveValue("first final");
+    await expect.element(send).toBeDisabled();
+    engine.dispatchEvent(new Event("end"));
+    await expect.element(send).toBeEnabled();
+    expect(received).toEqual([]);
+    await send.click();
+    await expect.poll(() => received).toEqual(["first final"]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("aborts a late microphone start after Back and pastes a dictated compact draft once", async () => {
+  const { engines } = localSpeechFixture();
+  try {
+    const { view, command, received } = await phone();
+    const expand = view.getByRole("button", { name: "Expand input" });
+    const back = view.getByRole("button", { name: "Back to Terminal" });
+    const dictate = view.getByRole("button", { name: "Dictate on device" });
+    await expand.click();
+    await dictate.click();
+    const pending = engines[0]!;
+    await back.click();
+    expect(pending.abort).toHaveBeenCalledOnce();
+    await expand.click();
+    await dictate.click();
+    const current = engines[1]!;
+    pending.dispatchEvent(new Event("start"));
+    expect(pending.abort).toHaveBeenCalledTimes(2);
+    pending.result("stale");
+    pending.dispatchEvent(new Event("end"));
+    expect(current.abort).not.toHaveBeenCalled();
+    current.dispatchEvent(new Event("start"));
+    current.result("pwd");
+    await expect.element(view.getByPlaceholder("Type a command")).toHaveValue("pwd");
+    await back.click();
+    expect(current.abort).toHaveBeenCalledOnce();
+    current.result("late");
+    await expect.element(command).toHaveFocus();
+    await expect.element(command).toHaveValue("pwd");
+    expect(received).toEqual([]);
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => received).toEqual(["pwd"]);
+    await expect.element(command).toHaveValue("");
+    await command.fill("echo typed");
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => received).toEqual(["pwd", "echo typed", "\r"]);
   } finally {
     vi.unstubAllGlobals();
   }
