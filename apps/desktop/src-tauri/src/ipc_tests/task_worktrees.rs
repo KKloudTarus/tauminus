@@ -22,6 +22,51 @@ use super::{app, call, init_test_git, run_test_git};
 #[cfg(target_os = "linux")]
 mod review_feedback;
 
+#[cfg(unix)]
+#[test]
+fn selected_task_agent_runs_once_in_the_registered_checkout_and_refuses_a_replacement() {
+    // The foreground CLI is an inert program reporting its own cwd.
+    let fixture = RemovalFixture::new("task-agent-cwd");
+    let path = fixture.tree["path"].as_str().unwrap();
+    let record = fixture.scratch.0.join("agent-locations");
+    let request = json!({
+        "hostId": null, "projectId": fixture.project["id"], "folder": path,
+        "cli": "custom", "executable": "/bin/sh",
+        "args": ["-c", "pwd -P >> \"$1\"", "task-agent", record],
+        "taskCheckout": {
+            "projectId": fixture.project["id"], "projectPath": fixture.project["path"],
+            "path": path, "branch": fixture.tree["branch"], "identity": fixture.tree["identity"],
+        }
+    });
+    let open = |request: &serde_json::Value| {
+        call(
+            &fixture.app,
+            "agent_open_plain",
+            json!({
+                "request": request, "size":{"cols":80,"rows":24}, "onOutput":"__CHANNEL__:1", "onExit":"__CHANNEL__:2"
+            }),
+        )
+    };
+    open(&request).unwrap();
+    let expected = format!("{}\n", std::fs::canonicalize(path).unwrap().display());
+    let started = std::time::Instant::now();
+    while std::fs::read_to_string(&record).unwrap_or_default() != expected {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "selected agent did not record its checkout"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut changed = request.clone();
+    changed["folder"] = json!(fixture.root);
+    assert!(open(&changed).is_err());
+    let original = fixture.scratch.0.join("original-task");
+    std::fs::rename(path, &original).unwrap();
+    std::fs::create_dir(path).unwrap();
+    assert!(open(&request).is_err());
+    assert_eq!(std::fs::read_to_string(record).unwrap(), expected);
+}
+
 #[test]
 fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() {
     let f = RemovalFixture::new("task-setup-consent");

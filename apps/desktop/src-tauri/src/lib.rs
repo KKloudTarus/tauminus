@@ -191,7 +191,7 @@ macro_rules! registered_commands {
             agents::agent_host_mode,
             agents::agent_set_host_mode,
             agents::agent_set_session_mode,
-            agents::plain::agent_open_plain,
+            agents::plain::agent_open_plain::<tauri::Wry>,
             agents::agent_list,
             agents::agent_cancel,
             agents::agent_answer,

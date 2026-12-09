@@ -442,12 +442,7 @@ impl Projects {
                 TaskWorktreeError::Create
             });
         }
-        // Checkout inspection and recovery currently require the local filesystem adapter.
-        let identity = if *host == HostRef::Local {
-            checkout_identity(bound, &path).await
-        } else {
-            None
-        };
+        let identity = task_agent_identity(bound, &path).await;
         Ok(TaskWorktree {
             branch,
             path,
@@ -540,7 +535,11 @@ impl Projects {
                 &pins,
             )
             .await?;
-            return Ok(registered_tasks(&root, &output.stdout));
+            let mut entries = registered_tasks(&root, &output.stdout);
+            for entry in &mut entries {
+                entry.identity = task_agent_identity(bound.as_ref(), &entry.path).await;
+            }
+            return Ok(entries);
         }
         let root = self.local_task_root(id, None).await?;
         let mut entries = self.task_worktrees_at(&root).await?;
@@ -602,9 +601,15 @@ impl Projects {
         branch: &str,
         pins: &[PathPin],
     ) -> Result<WorktreeRepository, TaskWorktreeError> {
-        if !self
-            .task_worktrees_at(root)
-            .await?
+        let list = pinned_read(
+            bound,
+            root,
+            &["worktree", "list", "--porcelain", "-z"],
+            1024 * 1024,
+            pins,
+        )
+        .await?;
+        if !registered_tasks(root, &list.stdout)
             .iter()
             .any(|entry| entry.path == *checkout && entry.branch == branch)
         {
@@ -618,6 +623,62 @@ impl Projects {
             return Err(TaskWorktreeError::Selection);
         }
         Ok(repository)
+    }
+
+    /// Keep the durable project selected until the native launcher has admitted the child.
+    pub async fn task_agent_target(
+        &self,
+        id: &ProjectId,
+        host: &HostRef,
+        expected_root: &str,
+        branch: &str,
+        path: &str,
+        identity: &str,
+    ) -> Result<(crate::ports::StoreLock, crate::ports::TaskAgentPin), TaskWorktreeError> {
+        let project = self.find(id)?;
+        if project.host != *host || project.path.as_str() != expected_root || id.is_home() {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        let root = project.path;
+        let checked = selected_path(&root, branch, path)?;
+        let bound = self
+            .exec
+            .bind(host, true)
+            .await
+            .map_err(TaskWorktreeError::Execution)?;
+        let connection = bound.ssh_connection_generation();
+        let local_identity = match (host, connection) {
+            (HostRef::Local, None) => identity,
+            (HostRef::Saved(_), Some(generation)) => {
+                let (prefix, value) = identity
+                    .split_once(':')
+                    .ok_or(TaskWorktreeError::Selection)?;
+                if prefix.parse::<u64>().ok() != Some(generation) {
+                    return Err(TaskWorktreeError::Selection);
+                }
+                value
+            }
+            _ => return Err(TaskWorktreeError::Selection),
+        };
+        let (guard, saved) = self
+            .store
+            .hold_project(id)
+            .await
+            .map_err(ProjectsError::from)?;
+        if !saved.is_some_and(|p| p.host == *host && p.path == root) {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        let (pins, directory) =
+            checkout_pins(bound.as_ref(), &root, &checked, Some(local_identity)).await?;
+        self.verify_registered_checkout(bound.as_ref(), &root, &checked, branch, &pins)
+            .await?;
+        Ok((
+            guard,
+            crate::ports::TaskAgentPin {
+                directory,
+                connection,
+            },
+        ))
     }
 
     /// Resolves a row selection independently for every status and file read.
@@ -884,6 +945,14 @@ fn selected_path(root: &HostPath, branch: &str, path: &str) -> Result<HostPath, 
         .and_then(|name| location(root, name))
         .filter(|checkout| super::parse_root(root.family(), path).as_ref() == Some(checkout))
         .ok_or(TaskWorktreeError::Selection)
+}
+
+async fn task_agent_identity(bound: &dyn BoundHostExec, checkout: &HostPath) -> Option<String> {
+    let identity = checkout_identity(bound, checkout).await?;
+    Some(match bound.ssh_connection_generation() {
+        Some(generation) => format!("{generation}:{identity}"),
+        None => identity,
+    })
 }
 
 async fn checkout_identity(bound: &dyn BoundHostExec, checkout: &HostPath) -> Option<String> {

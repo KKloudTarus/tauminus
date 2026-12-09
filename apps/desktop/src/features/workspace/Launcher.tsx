@@ -166,6 +166,8 @@ export function agentRows(
 }
 
 /** The same launcher opens under the tab strip button or a project row's opener. */
+// Each reviewed picker can submit one choice, even if two activation events overlap.
+const submittedTaskLaunches = new WeakSet<TabLauncher>();
 const unclaimedStarts = new WeakMap<Workbench, Map<string, Promise<AgentKeyView>>>();
 
 export function Launcher({
@@ -177,7 +179,7 @@ export function Launcher({
   launcher: TabLauncher;
   screen?: boolean;
 }) {
-  const { at, target, menuId } = launcher;
+  const { at, target, menuId, taskCheckout } = launcher;
   useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const { workspace } = shell;
@@ -280,6 +282,14 @@ export function Launcher({
     const store = shell.inventory;
     const current = shell.tabs.launchPlace(target);
     if (current.hostId !== hostId || current.unavailable) return;
+    if (taskCheckout && current.path !== taskCheckout.projectPath) {
+      shell.hosts.notify("The selected project changed. Reopen Task worktrees.");
+      return;
+    }
+    if (taskCheckout) {
+      if (submittedTaskLaunches.has(launcher)) return;
+      submittedTaskLaunches.add(launcher);
+    }
     const project = target.kind === "project" ? target.project.id : null;
     try {
       const settings = await shell.settings.client?.list(hostId ?? undefined);
@@ -299,7 +309,8 @@ export function Launcher({
       const request = {
         hostId,
         projectId: project,
-        folder: current.path ?? null,
+        folder: taskCheckout?.path ?? current.path ?? null,
+        ...(taskCheckout && { taskCheckout }),
         cli: cliId(group),
         executable: executable ?? null,
         args,
@@ -319,7 +330,8 @@ export function Launcher({
       const identity = JSON.stringify([
         hostId,
         project,
-        current.path ?? null,
+        request.folder,
+        taskCheckout?.identity ?? null,
         group,
         executable,
         args,
@@ -438,42 +450,39 @@ export function Launcher({
     }
     return undefined;
   };
-  const items = launcherEntries(
-    place,
-    shells,
-    actions,
-    [
-      ...(inventory?.host === hostId
-        ? agentRows(
-            inventory.value,
-            expanded,
-            () => setExpanded(!expanded),
-            (url) => {
-              void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
-            },
-            reasonForAgent,
-            (group) => void launch(group),
-          )
-        : [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
-      ...(!guarded && customExecutable
-        ? [
-            {
-              label: "Custom command",
-              hint: customExecutable,
-              icon: <AgentMark />,
-              ...(place.unavailable
-                ? { reason: place.unavailable }
-                : { run: () => void launch("custom") }),
-            },
-          ]
-        : []),
-    ],
-    guard.rows,
-  );
+  const agents: MenuEntry[] = [
+    ...(inventory?.host === hostId
+      ? agentRows(
+          inventory.value,
+          expanded,
+          () => setExpanded(!expanded),
+          (url) => {
+            void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
+          },
+          reasonForAgent,
+          (group) => void launch(group),
+        )
+      : [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
+    ...(!guarded && customExecutable
+      ? [
+          {
+            label: "Custom command",
+            hint: customExecutable,
+            icon: <AgentMark />,
+            ...(place.unavailable
+              ? { reason: place.unavailable }
+              : { run: () => void launch("custom") }),
+          },
+        ]
+      : []),
+  ];
+  const items = taskCheckout
+    ? [...agents, ...guard.rows]
+    : launcherEntries(place, shells, actions, agents, guard.rows);
   const head = (
     <>
       <strong>{place.host}</strong>
-      <span>{place.path ?? "No project"}</span>
+      <span>{taskCheckout?.path ?? place.path ?? "No project"}</span>
       {windowsProject && <span>Terminals start in the host's default folder</span>}
     </>
   );
