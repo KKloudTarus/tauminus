@@ -258,8 +258,9 @@ impl WebContextExt for super::WebContext {
           responder(crate::protocol_body::refused());
           return;
         };
-        let responder = crate::protocol_body::retain_until_response(responder, receipt);
-        handler(&webview_id, http_request, RequestAsyncResponder { responder });
+        crate::protocol_body::dispatch(http_request, receipt, responder, |request, responder| {
+          handler(&webview_id, request, RequestAsyncResponder { responder })
+        });
       } else {
         request.finish_error(&mut glib::Error::new(
           glib::FileError::Exist,

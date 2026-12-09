@@ -336,6 +336,7 @@ it.each(["direct", "fallback"] as const)(
       await expect(result).resolves.toBe(42);
       expect(submit).toHaveBeenCalledOnce();
       expect(receipt.mock.calls).toEqual([
+        [17, 0, true],
         [17, sent, false],
         [17, sent, true],
       ]);
@@ -900,5 +901,61 @@ it.each(["headers", "body"] as const)(
     } finally {
       vi.useRealTimers();
     }
+  },
+);
+
+it.each(["direct", "fallback"] as const)(
+  "keeps prompt replies and terminal input available when %s ordinary admission is full",
+  async (mode) => {
+    const receiver = fixture(
+      async (url, options) => {
+        if (options?.method === "HEAD") {
+          if (mode === "fallback") throw new Error("Use fallback");
+          return new Response(null, { status: 405 });
+        }
+        return typeof url === "string" && url.endsWith("/host_connect")
+          ? new Promise<Response>(() => {})
+          : success();
+      },
+      [64, 10 * 1024 * 1024, 1024 * 1024],
+    );
+    const pending = Array.from({ length: 62 }, (_, index) =>
+      receiver.send({
+        cmd: "host_connect",
+        callback: 2 * index + 1,
+        error: 2 * index + 2,
+        payload: {},
+      }),
+    );
+    if (mode === "fallback") {
+      await Promise.all(pending);
+      for (let i = 0; i < pending.length; i++) {
+        // oxlint-disable-next-line no-await-in-loop -- the native receiver pulls one signed head at a time.
+        const meta = await take(receiver);
+        receiver.evaluate(nativeSignal(receiver.epoch, meta.ticket, 2 * i + 1, "accepted"));
+      }
+    }
+    await receiver.send({ cmd: "local_home", callback: 125, error: 126, payload: {} });
+    expect(receiver.runCallback).toHaveBeenCalledWith(
+      126,
+      expect.objectContaining({ code: "busy" }),
+    );
+    await Promise.all([
+      receiver.send({ cmd: "ssh_prompt_reply", callback: 127, error: 128, payload: { id: 1 } }),
+      receiver.send({
+        cmd: "session_write",
+        callback: 129,
+        error: 130,
+        payload: { id: 1, data: "x" },
+      }),
+    ]);
+    if (mode === "fallback") {
+      const reply = await take(receiver);
+      receiver.evaluate(nativeSignal(receiver.epoch, reply.ticket, 127, "deliver"));
+      const write = await take(receiver);
+      receiver.evaluate(nativeSignal(receiver.epoch, write.ticket, 129, "deliver"));
+    }
+    expect(receiver.runCallback).toHaveBeenCalledWith(127, null);
+    expect(receiver.runCallback).toHaveBeenCalledWith(129, null);
   },
 );

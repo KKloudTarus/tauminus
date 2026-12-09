@@ -10,6 +10,10 @@
   const checkpointDocument = Math.floor((globalThis.performance?.timeOrigin ?? Date.now()) * 1000);
   const frame = 24 * 1024;
   const metadata = 48 * 1024;
+  // Keep a bounded way to answer prompts and use an existing terminal while other
+  // operations wait. The native receiver reserves its own reader and payload budget.
+  const controlSlots = Math.min(8, Math.floor(maxCount / 32));
+  const controlBytes = Math.min(maxBytes, controlSlots * 64 * 1024);
   const ordinary = [];
   const checkpoints = [];
   const writes = [];
@@ -26,12 +30,12 @@
   }
 
   function room(item) {
-    return Math.min(maxBytes - retained + item.size,
+    return Math.min(maxBytes - (item.control ? 0 : controlBytes) - retained + item.size,
       item.checkpoint ? checkpointBytes - checkpointTotal + item.size : maxBytes);
   }
 
   function charge(item, size) {
-    if (!Number.isSafeInteger(size) || size < 0 || size > room(item)) throw busy();
+    if (!Number.isSafeInteger(size) || size < 0 || (size > item.size && size > room(item))) throw busy();
     const difference = size - item.size;
     retained += difference;
     if (item.checkpoint) checkpointTotal += difference;
@@ -298,15 +302,17 @@
 
   function send({ cmd, callback, error, payload, options }) {
     const checkpoint = cmd === "recording_save_checkpoints";
+    const control = cmd === "ssh_prompt_reply" || cmd === "session_write" || cmd === "session_write_bytes" ||
+      cmd === "session_acknowledge" || cmd === "session_close" || cmd === "plugin:__TAURI_CHANNEL__|fetch";
     // Reserve count and bounded metadata before serializing, signing or copying
     // any caller-owned bytes. Checkpoints leave capacity for control requests.
-    if (count >= maxCount || (checkpoint && writes.length >= Math.min(8, maxCount - 1)) ||
-        retained + metadata > maxBytes || typeof cmd !== "string" || cmd.length > 256) {
+    if (count >= maxCount - (control ? 0 : controlSlots) || (checkpoint && writes.length >= Math.min(8, maxCount - 1)) ||
+        retained + metadata > maxBytes - (control ? 0 : controlBytes) || typeof cmd !== "string" || cmd.length > 256) {
       api.runCallback(error, { code: "busy", message: "IPC admission limit reached" });
       return Promise.resolve();
     }
     const sequence = ++serial;
-    const item = { cmd, callback, error, checkpoint, size: 0, live: true, ticket: epoch + "-" + sequence };
+    const item = { cmd, callback, error, checkpoint, control, size: 0, live: true, ticket: epoch + "-" + sequence };
     count++;
     retained += metadata;
     try {

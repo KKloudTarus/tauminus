@@ -351,13 +351,9 @@ extern "C" fn start_task(
           responder(crate::protocol_body::refused());
           return;
         }
-        function(
-          &webview_id,
-          final_request,
-          RequestAsyncResponder {
-            responder: crate::protocol_body::retain_until_response(responder, receipt),
-          },
-        );
+        crate::protocol_body::dispatch(final_request, receipt, responder, |request, responder| {
+          function(&webview_id, request, RequestAsyncResponder { responder })
+        });
       }
       Err(_) => respond_with_404(),
     };

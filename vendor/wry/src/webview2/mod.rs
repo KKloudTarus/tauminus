@@ -1164,13 +1164,9 @@ impl InnerWebView {
 
           #[cfg(feature = "tracing")]
           let _span = tracing::info_span!("wry::custom_protocol::call_handler").entered();
-          custom_protocol_handler(
-            &webview_id,
-            request,
-            RequestAsyncResponder {
-              responder: crate::protocol_body::retain_until_response(async_responder, receipt),
-            },
-          );
+          crate::protocol_body::dispatch(request, receipt, async_responder, |request, responder| {
+            custom_protocol_handler(&webview_id, request, RequestAsyncResponder { responder })
+          });
         }
 
         Ok(())

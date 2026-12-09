@@ -232,17 +232,18 @@ async fn receive(view: &Webview<Wry>, source: Url, checkpoint: bool, previous: &
         ticket: serial,
     };
     match confirmed(result, &destination.ticket, receipt.as_deref()) {
-        Ok((request, receipt)) => {
+        Ok((request, payload)) => {
             if !checkpoint {
                 destination.signal(view, request.callback, "accepted", "null");
             }
             // A lost page reply can let the next save reach this receiver.
             // Keep native saves ordered until the previous handler completes.
             let (done, wait) = checkpoint.then(oneshot::channel::<()>).unzip();
+            let asynchronous = payload.clone();
             view.clone().on_message(
                 request,
                 Box::new(move |view, _, response, callback, error| {
-                    let _receipt = receipt;
+                    let _payload = asynchronous;
                     let id = if matches!(response, InvokeResponse::Err(_)) {
                         error
                     } else {
@@ -252,6 +253,7 @@ async fn receive(view: &Webview<Wry>, source: Url, checkpoint: bool, previous: &
                     drop(done);
                 }),
             );
+            drop(payload);
             if let Some(wait) = wait {
                 let _ = wait.await;
             }
@@ -266,7 +268,7 @@ async fn request(
     ticket: &str,
     permit: &str,
     source: Url,
-) -> Result<(InvokeRequest, Option<super::ingress::Receipt>), ()> {
+) -> Result<(InvokeRequest, Option<wry::protocol_body::Guard>), ()> {
     if meta.cmd.len() > 256
         || !meta
             .cmd
@@ -308,7 +310,9 @@ async fn request(
     }
     let payload = match headers.get("content-type").and_then(|v| v.to_str().ok()) {
         Some("application/json") => {
-            InvokeBody::Json(serde_json::from_slice(&bytes).map_err(|_| ())?)
+            let decoded = serde_json::from_slice(&bytes).map_err(|_| ())?;
+            drop(bytes);
+            InvokeBody::Json(decoded)
         }
         Some("application/octet-stream") => InvokeBody::Raw(bytes),
         _ => return Err(()),
@@ -323,7 +327,7 @@ async fn request(
             invoke_key: view.app_handle().invoke_key().to_owned(),
             url: source,
         },
-        receipt,
+        receipt.map(|accounting| accounting.payload),
     ))
 }
 

@@ -6,11 +6,16 @@
 
 use std::{
   io::{self, Read},
-  sync::OnceLock,
+  sync::{Arc, OnceLock},
 };
 
-/// Host-owned accounting held through the custom-protocol response handoff.
-pub type Receipt = Box<dyn std::any::Any + Send + Sync>;
+/// The parser owns the HTTP request parts. An async command may retain its decoded body.
+pub type Guard = Arc<dyn std::any::Any + Send + Sync>;
+#[derive(Debug)]
+pub struct Receipt {
+  pub parsing: Guard,
+  pub payload: Guard,
+}
 pub type ReadBody = (Vec<u8>, Option<Receipt>);
 pub type BodyReader =
   fn(&http::request::Builder, &mut dyn Read, Option<usize>) -> io::Result<ReadBody>;
@@ -218,18 +223,25 @@ pub(crate) fn empty(request: &http::request::Builder) -> io::Result<ReadBody> {
   }
 }
 
-// The host can dispatch an asynchronous command or drop the response consumer.
-// The platform response callback owns the receipt in both cases.
-pub(crate) fn retain_until_response<T: 'static>(
-  respond: Box<dyn FnOnce(T)>,
+// Tauri's direct protocol parses the owned Request synchronously. Its HTTP extensions
+// drop on both parse failure and conversion to InvokeRequest, before running the command.
+pub(crate) fn dispatch<T: 'static>(
+  mut request: http::Request<Vec<u8>>,
   receipt: Option<Receipt>,
-) -> Box<dyn FnOnce(T)> {
-  match receipt {
-    Some(receipt) => Box::new(move |response| {
-      let _receipt = receipt;
+  respond: Box<dyn FnOnce(T)>,
+  handler: impl FnOnce(http::Request<Vec<u8>>, Box<dyn FnOnce(T)>),
+) {
+  if let Some(Receipt { parsing, payload }) = receipt {
+    request.extensions_mut().insert(parsing);
+    let asynchronous = Arc::clone(&payload);
+    handler(request, Box::new(move |response| {
+      let _payload = asynchronous;
       respond(response);
-    }),
-    None => respond,
+    }));
+    // An inline response may run while the handler still has access to the payload.
+    drop(payload);
+  } else {
+    handler(request, respond);
   }
 }
 
@@ -239,20 +251,28 @@ pub mod tests {
   use super::*;
 
   #[cfg_attr(test, test)]
-  pub fn response_owns_receipt_through_completion_or_consumer_drop() {
+  pub fn request_parts_release_admission_before_async_response() {
     use std::sync::Arc;
-    let retained = Arc::new(());
-    for complete in [true, false] {
-      let observer = Arc::downgrade(&retained);
-      let callback = Box::new(move |()| assert_eq!(observer.strong_count(), 2));
-      let respond = retain_until_response(callback, Some(Box::new(retained.clone())));
-      assert_eq!(Arc::strong_count(&retained), 2);
-      if complete {
-        respond(());
-      } else {
-        drop(respond);
-      }
-      assert_eq!(Arc::strong_count(&retained), 1);
+    for inline in [true, false] {
+      let parsing = Arc::new(());
+      let payload = Arc::new(());
+      let mut pending = None;
+      let receipt = Receipt { parsing: parsing.clone(), payload: payload.clone() };
+      dispatch(http::Request::new(vec![]), Some(receipt), Box::new(|()| {}), |request, respond| {
+        let (parts, _body) = request.into_parts();
+        assert_eq!(Arc::strong_count(&parsing), 2);
+        drop(parts);
+        assert_eq!(Arc::strong_count(&parsing), 1);
+        if inline {
+          respond(());
+          assert!(Arc::strong_count(&payload) > 1);
+        } else {
+          pending = Some(respond);
+        }
+      });
+      assert_eq!(Arc::strong_count(&payload), if inline { 1 } else { 2 });
+      drop(pending);
+      assert_eq!(Arc::strong_count(&payload), 1);
     }
   }
 

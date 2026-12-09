@@ -27,6 +27,7 @@ struct Used {
     requests: usize,
     controls: usize,
     bytes: usize,
+    control_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -56,13 +57,14 @@ impl Budget {
     ) -> io::Result<Receipt> {
         let bytes = known_size.unwrap_or(0);
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        // An unknown-size stream starts in the general pool. A small known
-        // body or a control command may instead use one fixed-size slot.
-        let control = (known_size.is_some() || control_command)
+        // Only protocol controls may use the reserved lane, including unknown-size GTK streams.
+        let control = control_command
             && bytes <= self.small_bytes
-            && used.controls < self.control_slots;
+            && used.controls < self.control_slots
+            && used.control_bytes + bytes <= self.control_slots * self.small_bytes;
         if control {
             used.controls += 1;
+            used.control_bytes += bytes;
         } else {
             self.reserve_general(&mut used, bytes, true)?;
         }
@@ -70,6 +72,7 @@ impl Budget {
             budget: self.clone(),
             bytes,
             control,
+            reading: true,
         })
     }
 
@@ -91,13 +94,13 @@ impl Budget {
     }
 }
 
-/// Holds one request and its peak collector capacity until the responder is called
-/// or dropped. The lock covers arithmetic only, including on read/parse failures.
+/// A reader owns its slot and peak bytes through parsing. Its payload can outlive the reader.
 #[derive(Debug)]
 pub(super) struct Receipt {
     budget: Arc<Budget>,
     bytes: usize,
     control: bool,
+    reading: bool,
 }
 
 impl Receipt {
@@ -105,27 +108,48 @@ impl Receipt {
         if bytes <= self.bytes {
             return Ok(());
         }
-        if !(self.control && bytes <= self.budget.small_bytes) {
-            let mut used = self
-                .budget
-                .used
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // Promote a growing control body atomically before allocating.
-            let additional = if self.control {
-                bytes
-            } else {
-                bytes - self.bytes
-            };
-            self.budget
-                .reserve_general(&mut used, additional, self.control)?;
+        let mut used = self
+            .budget
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let additional = bytes - self.bytes;
+        if self.control
+            && bytes <= self.budget.small_bytes
+            && used.control_bytes + additional
+                <= self.budget.control_slots * self.budget.small_bytes
+        {
+            used.control_bytes += additional;
+        } else {
+            self.budget.reserve_general(
+                &mut used,
+                if self.control { bytes } else { additional },
+                self.control,
+            )?;
             if self.control {
                 used.controls -= 1;
+                used.control_bytes -= self.bytes;
                 self.control = false;
             }
         }
         self.bytes = bytes;
         Ok(())
+    }
+
+    fn split(mut self, payload_bytes: usize) -> wry::protocol_body::Receipt {
+        // Both debits already belong to the collector. Transfer only the bytes that
+        // Tauri can keep in InvokeMessage after the HTTP request parts are dropped.
+        self.bytes -= payload_bytes;
+        let payload = Self {
+            budget: Arc::clone(&self.budget),
+            bytes: payload_bytes,
+            control: self.control,
+            reading: false,
+        };
+        wry::protocol_body::Receipt {
+            parsing: Arc::new(self),
+            payload: Arc::new(payload),
+        }
     }
 }
 
@@ -137,9 +161,10 @@ impl Drop for Receipt {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.control {
-            used.controls -= 1;
+            used.controls -= usize::from(self.reading);
+            used.control_bytes -= self.bytes;
         } else {
-            used.requests -= 1;
+            used.requests -= usize::from(self.reading);
             used.bytes -= self.bytes;
         }
     }
@@ -368,6 +393,9 @@ impl Body {
         let control = matches!(
             command,
             "hosts_list"
+                | "ssh_prompt_reply"
+                | "session_write"
+                | "session_write_bytes"
                 | "session_acknowledge"
                 | "session_close"
                 | "session_resize"
@@ -457,16 +485,22 @@ impl Body {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> io::Result<(Vec<u8>, Option<Receipt>)> {
+    pub(super) fn finish(mut self) -> io::Result<wry::protocol_body::ReadBody> {
+        let payload_bytes = if self.json {
+            self.scan.decoded_charge() + size_of::<serde_json::Value>()
+        } else {
+            self.raw.capacity()
+        };
         if self.json {
             if self.scan.depth != 0 || self.scan.string {
                 return Err(refused());
             }
             // The segments overlap assembly. Afterwards the wire input
             // overlaps JSON decoding in Tauri or in the fallback receiver.
-            self.reserve(self.len.saturating_add(
-                (self.segments.len() * SEGMENT_COST).max(self.scan.decoded_charge()),
-            ))?;
+            self.reserve(
+                self.len
+                    .saturating_add((self.segments.len() * SEGMENT_COST).max(payload_bytes)),
+            )?;
             self.raw
                 .try_reserve_exact(self.len)
                 .map_err(io::Error::other)?;
@@ -474,7 +508,10 @@ impl Body {
                 self.raw.extend_from_slice(&piece);
             }
         }
-        Ok((self.raw, self.receipt))
+        Ok((
+            self.raw,
+            self.receipt.map(|receipt| receipt.split(payload_bytes)),
+        ))
     }
 }
 
@@ -484,14 +521,10 @@ pub(crate) fn read_body(
     reader: &mut dyn Read,
     known_size: Option<usize>,
 ) -> io::Result<wry::protocol_body::ReadBody> {
-    let (bytes, receipt) = read_from(Body::new(request, known_size)?, reader)?;
-    Ok((
-        bytes,
-        receipt.map(|r| Box::new(r) as wry::protocol_body::Receipt),
-    ))
+    read_from(Body::new(request, known_size)?, reader)
 }
 
-fn read_from(mut body: Body, reader: &mut dyn Read) -> io::Result<(Vec<u8>, Option<Receipt>)> {
+fn read_from(mut body: Body, reader: &mut dyn Read) -> io::Result<wry::protocol_body::ReadBody> {
     let mut buf = [0; CHUNK];
     loop {
         let want = (body.limit - body.len + 1).min(CHUNK);
@@ -533,8 +566,9 @@ mod tests {
     }
 
     #[test]
-    fn native_stream_and_fallback_share_admission_until_the_response_is_dropped() {
-        let budget = Arc::new(Budget::new(3, 40, 1, 8));
+    fn native_stream_and_fallback_share_admission_while_bodies_are_being_parsed() {
+        let control_bytes = size_of::<serde_json::Value>();
+        let budget = Arc::new(Budget::new(3, 32 + control_bytes, 1, control_bytes));
         let raw = request("fs_write", "application/octet-stream");
         let mut sample = Cursor::new([1_u8; 16]);
         let direct = read_from(Body::new_in(&raw, None, &budget).unwrap(), &mut sample).unwrap();
@@ -587,11 +621,46 @@ mod tests {
             "plugin%3A__TAURI_CHANNEL__%7Cfetch",
             "plugin:__TAURI_CHANNEL__%7cfetch",
             "session_close",
+            "ssh_prompt_reply",
+            "session_write",
         ] {
             let (bytes, receipt) = read_from(body(cmd).unwrap(), &mut &b"{}"[..]).unwrap();
             assert_eq!(bytes, b"{}");
             assert!(body("session_resize").is_err());
             drop(receipt);
+        }
+    }
+
+    #[test]
+    fn thirty_two_pending_commands_release_reader_slots_on_both_transports() {
+        for direct in [true, false] {
+            let budget = Arc::new(Budget::new(32, 4 * 1024 * 1024, 8, 64 * 1024));
+            let wire = br#"{"host":"fixture"}"#;
+            let mut pending = Vec::new();
+            let mut dispatch = |cmd| {
+                let request = request(cmd, "application/json");
+                let body =
+                    Body::new_in(&request, (!direct).then_some(wire.len()), &budget).unwrap();
+                let (bytes, receipt) = read_from(body, &mut &wire[..]).unwrap();
+                let receipt = receipt.unwrap();
+                let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(parsed["host"], "fixture");
+                drop(receipt.parsing);
+                pending.push((parsed, receipt.payload));
+            };
+            for _ in 0..32 {
+                dispatch("host_connect");
+            }
+            for name in ["local_home", "ssh_prompt_reply", "session_write"] {
+                dispatch(name);
+            }
+            let used = budget.used.lock().unwrap();
+            assert_eq!((used.requests, used.controls), (0, 0));
+            assert!(used.bytes > 0 && used.control_bytes > 0);
+            drop(used);
+            drop(pending);
+            let used = budget.used.lock().unwrap();
+            assert_eq!((used.bytes, used.control_bytes), (0, 0));
         }
     }
 

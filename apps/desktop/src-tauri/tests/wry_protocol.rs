@@ -5,7 +5,7 @@ use wry::protocol_body::tests;
 
 #[test]
 fn response_receipt() {
-    tests::response_owns_receipt_through_completion_or_consumer_drop();
+    tests::request_parts_release_admission_before_async_response();
 }
 
 #[test]
