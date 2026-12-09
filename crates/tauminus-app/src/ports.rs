@@ -4089,27 +4089,49 @@ pub struct Reconciled {
 pub struct AgentLink(pub watch::Receiver<()>, pub Option<TaskAgentPin>);
 
 /// Native identity verified for the checkout where a user chose to start an agent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAgentPin {
     pub directory: DirIdentity,
     pub connection: Option<u64>,
+    /// The selected worktree's registration and symbolic HEAD, captured from the bound host.
+    pub registration: Vec<PathPin>,
 }
 
 impl TaskAgentPin {
-    /// POSIX launcher code, evaluated only after the process has entered its working directory.
-    /// Both numbers come from native stat. No project path or user argument becomes shell code.
+    /// Recheck the actual cwd and registration in the foreground or tmux pane process.
+    /// Paths, expectations and the user's argv remain separate shell arguments.
     #[must_use]
-    pub fn posix_argv(self, argv: &[String]) -> Vec<String> {
-        let check = format!(
-            r#"d=$(/usr/bin/stat -Lc '%d:%i' . 2>/dev/null || /usr/bin/stat -Lf '%d:%i' .) && test "$d" = '{}:{}' || exit 97; exec "$@""#,
-            self.directory.device, self.directory.inode
+    pub fn posix_argv(&self, argv: &[String]) -> Vec<String> {
+        let check = concat!(
+            r#"ident() { /usr/bin/stat -Lc '%d:%i' -- "$1" 2>/dev/null || /usr/bin/stat -Lf '%d:%i' "$1"; }; "#,
+            r#"test "$(ident .)" = "$1" || exit 97; n=$2; shift 2; "#,
+            r#"while test "$n" -gt 0; do k=$1; p=$2; id=$3; sum=$4; shift 4; "#,
+            r#"test "$(ident "$p")" = "$id" || exit 97; "#,
+            r#"if test "$k" = f; then test -f "$p" && ! test -L "$p" || exit 97; "#,
+            r#"v=$(/usr/bin/head -c 65537 <"$p" | { if test -x /usr/bin/sha256sum; then /usr/bin/sha256sum; else /usr/bin/shasum -a 256; fi; }) && test "${v%% *}" = "$sum" && test "$(ident "$p")" = "$id" || exit 97; "#,
+            r#"else test "$k" = d && test -d "$p" || exit 97; fi; n=$((n-1)); done; exec "$@""#,
         );
+        let identity = |id: &DirIdentity| format!("{}:{}", id.device, id.inode);
         let mut result = vec![
             "/bin/sh".into(),
             "-c".into(),
-            check,
+            check.into(),
             "tauminus-worktree".into(),
+            identity(&self.directory),
+            self.registration.len().to_string(),
         ];
+        for pin in &self.registration {
+            let words = match pin {
+                PathPin::Dir { path, id } => ["d".into(), path.clone(), identity(id), "-".into()],
+                PathPin::FileSnapshot { path, id, sha256 } => {
+                    ["f".into(), path.clone(), identity(id), sha256.clone()]
+                }
+                PathPin::Absent { .. } => {
+                    return vec!["/bin/sh".into(), "-c".into(), "exit 97".into()];
+                }
+            };
+            result.extend(words);
+        }
         result.extend_from_slice(argv);
         result
     }

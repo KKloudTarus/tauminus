@@ -2902,6 +2902,106 @@ mod cancellation_tests {
     }
 
     #[tokio::test]
+    async fn selected_task_agent_receives_only_its_registered_branch() {
+        use tauminus_app::ports::TaskAgentPin;
+        let repo = GitTestRepo::new("task-agent-selected-head").await;
+        repo.git(&["commit", "--allow-empty", "-m", "base"]).await;
+        let checkout = repo.0.join("task");
+        repo.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "task/selected",
+            checkout.to_str().unwrap(),
+        ])
+        .await;
+        let admin = repo
+            .git(&[
+                "-C",
+                checkout.to_str().unwrap(),
+                "rev-parse",
+                "--absolute-git-dir",
+            ])
+            .await;
+        let admin = PathBuf::from(String::from_utf8(admin).unwrap().trim());
+        let mut registration = Vec::new();
+        for dir in [&repo.0, &checkout, &admin] {
+            registration.push(PathPin::Dir {
+                path: dir.to_str().unwrap().into(),
+                id: directory_pin(dir).unwrap(),
+            });
+        }
+        for path in [
+            checkout.join(".git"),
+            admin.join("gitdir"),
+            admin.join("commondir"),
+            admin.join("HEAD"),
+        ] {
+            let pin = inspect_file(path.to_str().unwrap()).unwrap().unwrap();
+            registration.push(PathPin::FileSnapshot {
+                path: path.to_str().unwrap().into(),
+                id: pin.id,
+                sha256: sha256_hex(&pin.bytes),
+            });
+        }
+        let pin = TaskAgentPin {
+            directory: directory_pin(&checkout).unwrap(),
+            connection: None,
+            registration,
+        };
+        let observe = |args: &[&str]| -> Option<String> {
+            #[cfg(windows)]
+            let (cwd, _guards) = hold_task_agent_directory(&checkout, &pin).ok()?;
+            #[cfg(not(windows))]
+            let cwd = checkout.clone();
+            #[cfg(windows)]
+            let mut command = std::process::Command::new("git");
+            #[cfg(windows)]
+            command.args(args);
+            #[cfg(not(windows))]
+            let mut command = {
+                let mut words = vec!["git".to_string()];
+                words.extend(args.iter().map(|s| (*s).to_owned()));
+                let words = pin.posix_argv(&words);
+                let mut cmd = std::process::Command::new(&words[0]);
+                cmd.args(&words[1..]);
+                cmd
+            };
+            let output = command.current_dir(cwd).output().unwrap();
+            output.status.success().then(|| {
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .trim_end()
+                    .to_string()
+            })
+        };
+        let entered = PathBuf::from(observe(&["rev-parse", "--show-toplevel"]).unwrap());
+        assert_eq!(
+            entered.canonicalize().unwrap(),
+            checkout.canonicalize().unwrap()
+        );
+        assert_eq!(
+            observe(&["symbolic-ref", "HEAD"]).as_deref(),
+            Some("refs/heads/task/selected")
+        );
+        repo.git(&["-C", checkout.to_str().unwrap(), "switch", "-c", "other"])
+            .await;
+        let before = repo.git(&["rev-parse", "other"]).await;
+        assert!(observe(&["symbolic-ref", "HEAD"]).is_none());
+        assert_eq!(repo.git(&["rev-parse", "other"]).await, before);
+        assert_eq!(
+            repo.git(&["-C", checkout.to_str().unwrap(), "symbolic-ref", "HEAD"])
+                .await,
+            b"refs/heads/other\n"
+        );
+        assert!(
+            repo.git(&["-C", checkout.to_str().unwrap(), "status", "--porcelain"])
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn worktree_move_holds_the_checkout_locks_until_its_child_exits() {
         let repo = GitTestRepo::new("worktree-move-locks").await;
         repo.git(&["commit", "--allow-empty", "-m", "fixture"])

@@ -32,7 +32,7 @@ fn selected_task_agent_runs_once_in_the_registered_checkout_and_refuses_a_replac
     let request = json!({
         "hostId": null, "projectId": fixture.project["id"], "folder": path,
         "cli": "custom", "executable": "/bin/sh",
-        "args": ["-c", "pwd -P >> \"$1\"", "task-agent", record],
+        "args": ["-c", "{ pwd -P; git symbolic-ref HEAD; } >> \"$1\"", "task-agent", record],
         "taskCheckout": {
             "projectId": fixture.project["id"], "projectPath": fixture.project["path"],
             "path": path, "branch": fixture.tree["branch"], "identity": fixture.tree["identity"],
@@ -48,7 +48,10 @@ fn selected_task_agent_runs_once_in_the_registered_checkout_and_refuses_a_replac
         )
     };
     open(&request).unwrap();
-    let expected = format!("{}\n", std::fs::canonicalize(path).unwrap().display());
+    let expected = format!(
+        "{}\nrefs/heads/task/review\n",
+        std::fs::canonicalize(path).unwrap().display()
+    );
     let started = std::time::Instant::now();
     while std::fs::read_to_string(&record).unwrap_or_default() != expected {
         assert!(

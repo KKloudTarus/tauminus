@@ -178,9 +178,8 @@ impl Start {
                             .cwd
                             .as_deref()
                             .ok_or_else(|| launch_error("Missing task folder."))?;
-                        let (cwd, guards) =
-                            tauminus_pty::hold_task_agent_directory(folder, pin.directory)
-                                .map_err(launch_error)?;
+                        let (cwd, guards) = tauminus_pty::hold_task_agent_directory(folder, &pin)
+                            .map_err(launch_error)?;
                         process.cwd = Some(cwd);
                         (process, Some(guards))
                     } else {
@@ -287,12 +286,12 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     } else {
         None
     };
-    let pin = selected.as_ref().map(|(_, pin)| *pin);
+    let pin = selected.as_ref().map(|(_, pin)| pin.clone());
     if let Some(link) = &mut link {
-        link.1 = pin;
+        link.1.clone_from(&pin);
     }
     let mut plan = plan;
-    if let Some(pin) = pin
+    if let Some(pin) = &pin
         && family == OsFamily::Posix
     {
         plan.argv = pin.posix_argv(&plan.argv);
