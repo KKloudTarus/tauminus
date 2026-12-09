@@ -32,7 +32,9 @@ fn imports_only_valid_output_into_personal_logs_and_keeps_notes_private() {
         call(&app, "recording_import", json!({}))
     };
     let header = r#"{"version":2,"width":80,"height":24,"timestamp":100,"title":"private title","env":{"OTHER":"private environment"},"host":"other","session":"other","project":"other"}"#;
-    let output = format!("{header}\r\n  [ 0.125, \"o\", \"hello\" ]\r\n[0.25,\"r\",\"90x30\"]");
+    let output = format!(
+        "{header}\r\n  [ 0.125, \"o\", \"hello\" ]\r\n[0.2,\"m\",\"private marker\"]\n[0.25,\"r\",\"90x30\"]\n[0.5,\"o\",\"world\"]\n[1,\"m\",\"trailing marker\"]"
+    );
     assert_eq!(
         call(&app, "recording_import", json!({})).unwrap(),
         json!(null)
@@ -55,6 +57,12 @@ fn imports_only_valid_output_into_personal_logs_and_keeps_notes_private() {
         format!("{header}\n[0,\"o\",\"staged\"]\n[1,\"i\",\"not output\"]"),
         format!("{header}\n[1,\"o\",\"staged\"]\n[0,\"o\",\"earlier\"]"),
         format!("{header}\n[0,\"r\",\"invalid\"]"),
+        format!("{header}\n[0.1,\"m\",\"marker\"]\n[0,\"o\",\"earlier\"]"),
+        r#"{"version":2,"width":1001,"height":24}"#.to_owned(),
+        r#"{"version":2,"width":80,"height":501}"#.to_owned(),
+        format!("{header}\n[0,\"r\",\"120x501\"]"),
+        format!("{header}\n[0,\"r\",\"1001x30\"]"),
+        "[2,80,24,null,null]".to_owned(),
         "{\"version\":3}".to_owned(),
     ] {
         assert_eq!(import(&invalid).unwrap_err()["code"], "invalid_argument");
@@ -71,8 +79,8 @@ fn imports_only_valid_output_into_personal_logs_and_keeps_notes_private() {
     let id = &view["id"];
     assert_eq!(view["title"], "Imported recording");
     assert_eq!(view["complete"], true);
-    assert_eq!(view["bytes"], 5.0);
-    assert_eq!(view["durationMs"], 250.0);
+    assert_eq!(view["bytes"], 10.0);
+    assert_eq!(view["durationMs"], 500.0);
     for field in ["host", "session", "project"] {
         assert!(view[field].is_null());
     }
@@ -83,6 +91,20 @@ fn imports_only_valid_output_into_personal_logs_and_keeps_notes_private() {
         json!({"id":id,"bookmarks":marks}),
     )
     .unwrap();
+    let oversized = json!([{"atMs":125.0,"label":"","comment":"x".repeat(4097)}]);
+    assert_eq!(
+        call(
+            &app,
+            "recording_save_bookmarks",
+            json!({"id":id,"bookmarks":oversized})
+        )
+        .unwrap_err()["code"],
+        "invalid_argument"
+    );
+    assert_eq!(
+        call(&app, "recording_bookmarks", json!({"id":id})).unwrap(),
+        marks
+    );
     let archive = dir.0.join("config/recordings");
     let raw_id = id.as_str().unwrap();
     for (suffix, private_text) in [
@@ -114,6 +136,7 @@ fn imports_only_valid_output_into_personal_logs_and_keeps_notes_private() {
         .collect();
     let exported = String::from_utf8(bytes).unwrap();
     assert!(!exported.contains("private environment"));
+    assert!(!exported.contains("private marker"));
     let mut lines = exported
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
@@ -124,7 +147,11 @@ fn imports_only_valid_output_into_personal_logs_and_keeps_notes_private() {
     assert_eq!(header["timestamp"], 100);
     assert_eq!(
         lines.collect::<Vec<_>>(),
-        [json!([0.125, "o", "hello"]), json!([0.25, "r", "90x30"])]
+        [
+            json!([0.125, "o", "hello"]),
+            json!([0.25, "r", "90x30"]),
+            json!([0.5, "o", "world"])
+        ]
     );
     let roundtrip = import(&exported).unwrap();
     assert_ne!(roundtrip["id"], *id);

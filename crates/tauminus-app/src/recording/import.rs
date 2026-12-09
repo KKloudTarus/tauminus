@@ -50,6 +50,13 @@ fn read_line(reader: &mut impl BufRead, line: &mut String) -> Result<usize, Reco
     Ok(n)
 }
 
+// Match the replay engine's initial grid and resize limits (cast.ts).
+fn playback_size(width: u16, height: u16) -> Option<TerminalSize> {
+    (width <= 1000 && height <= 500)
+        .then(|| TerminalSize::new(width, height).ok())
+        .flatten()
+}
+
 fn import(
     store: &dyn RecordingStore,
     public: &[u8; 32],
@@ -61,10 +68,13 @@ fn import(
     if consumed > MAX_BYTES {
         return Err(invalid("recording exceeds the size limit"));
     }
+    if !line.trim_start().starts_with('{') {
+        return Err(invalid("expected an asciicast v2 header object"));
+    }
     let header: Header =
         serde_json::from_str(&line).map_err(|_| invalid("expected an asciicast v2 header"))?;
-    let size = TerminalSize::new(header.width, header.height)
-        .map_err(|_| invalid("invalid terminal size"))?;
+    let size = playback_size(header.width, header.height)
+        .ok_or_else(|| invalid("invalid terminal size"))?;
     if header.version != 2 {
         return Err(invalid("only asciicast v2 is supported"));
     }
@@ -116,7 +126,9 @@ fn import(
             if time < last {
                 return Err(invalid("event times must be ordered"));
             }
+            last = time;
             let event = match kind.as_str() {
+                "m" => continue,
                 "o" => {
                     meta.bytes += data.len() as u64;
                     cast_output(time, &data)
@@ -124,12 +136,13 @@ fn import(
                 "r" => {
                     let size = data
                         .split_once('x')
-                        .and_then(|(w, h)| TerminalSize::new(w.parse().ok()?, h.parse().ok()?).ok())
+                        .and_then(|(w, h)| playback_size(w.parse().ok()?, h.parse().ok()?))
                         .ok_or_else(|| invalid("invalid resize event"))?;
                     cast_resize(time, size)
                 }
                 _ => return Err(invalid("only output and resize events can be imported")),
             };
+            meta.duration_ms = time / 1000;
             written += event.len() as u64;
             if written > MAX_BYTES {
                 return Err(invalid("recording exceeds the size limit"));
@@ -137,9 +150,7 @@ fn import(
             for chunk in event.as_bytes().chunks(64 * 1024) {
                 sink.write(chunk).map_err(RecordingError::Store)?;
             }
-            last = time;
         }
-        meta.duration_ms = last / 1000;
         meta.complete = true;
         sink.finish(&meta).map_err(RecordingError::Store)
     })();
