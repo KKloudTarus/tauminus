@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { OutputScheduler } from "./output-scheduler.ts";
 
@@ -73,19 +73,45 @@ function terminal(scheduler: OutputScheduler, name: string, log: string[], clock
 const bytes = (text: string) => new TextEncoder().encode(text);
 
 describe("OutputScheduler", () => {
-  it.each([
-    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", 2],
-    ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15", 6],
-    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142", 6],
-  ])("budgets bulk parse turns for %s", async (userAgent, expectedMs) => {
-    vi.stubGlobal("navigator", { userAgent });
-    try {
-      vi.resetModules();
-      const { outputScheduler } = await import("./output-scheduler.ts");
-      expect(outputScheduler.turnMs).toBe(expectedMs);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+  it("lets an interactive echo through and resumes the flood even with repeated input", () => {
+    const { scheduler, runTasks, advance } = setup();
+    const log: string[] = [];
+    const flood = terminal(scheduler, "flood", log);
+    const quiet = terminal(scheduler, "quiet", log);
+    flood.lane.push(bytes("12345678"));
+    quiet.lane.yieldForInput();
+    quiet.lane.push(bytes("X"));
+    runTasks();
+    expect(log).toEqual(["quiet:X"]);
+    advance(17);
+    quiet.lane.yieldForInput();
+    runTasks();
+    expect(log).toEqual(["quiet:X", "flood:1234", "flood:5678"]);
+    flood.parseAll();
+    quiet.parseAll();
+    expect(flood.parsedBytes).toEqual([4, 4]);
+    expect(quiet.parsedBytes).toEqual([1]);
+  });
+
+  it("uses the current renderer's bulk budget at the start of each turn", () => {
+    const { scheduler, runOne, clock } = setup();
+    let short = true;
+    const chunks: number[] = [];
+    const lane = scheduler.lane(
+      (chunk, done) => {
+        chunks.push(chunk.byteLength);
+        clock.now += 2;
+        done();
+      },
+      () => {},
+      () => short,
+    );
+    lane.push(bytes("a".repeat(80)));
+    runOne();
+    expect(chunks).toHaveLength(2);
+    short = false;
+    runOne();
+    expect(chunks).toHaveLength(8);
   });
 
   it("writes a small chunk to a quiet lane at once", () => {

@@ -60,6 +60,8 @@ export class OutputScheduler {
   readonly #waiting = new Set<Lane>();
   #active: Lane | undefined;
   #scheduled = false;
+  #inputWindow = false;
+  #bulkGranted = true;
 
   constructor(options: {
     slice: number;
@@ -106,8 +108,21 @@ export class OutputScheduler {
   lane(
     write: (chunk: Uint8Array, parsed: () => void) => void,
     onParsed: (bytes: number) => void,
+    shortTurns?: () => boolean,
   ): Lane {
-    return new Lane(this, write, onParsed);
+    return new Lane(this, write, onParsed, shortTurns);
+  }
+
+  /** Leave one refresh interval for input and its echo. One bulk turn must run
+   * before further input can reserve another interval, even under key repeat. */
+  yieldForInput(): void {
+    if (!this.#bulkGranted || (!this.#active && this.#waiting.size === 0)) return;
+    this.#bulkGranted = false;
+    this.#inputWindow = true;
+    this.setTimer(() => {
+      this.#inputWindow = false;
+      this.#schedule();
+    }, 1000 / 60);
   }
 
   /** Whether `lane` holds no turn and waits for none. */
@@ -132,7 +147,7 @@ export class OutputScheduler {
   }
 
   #schedule(): void {
-    if (this.#scheduled || this.#active || this.#waiting.size === 0) return;
+    if (this.#scheduled || this.#active || this.#inputWindow || this.#waiting.size === 0) return;
     this.#scheduled = true;
     this.#post(() => {
       this.#scheduled = false;
@@ -141,11 +156,12 @@ export class OutputScheduler {
   }
 
   #grant(): void {
-    if (this.#active) return;
+    if (this.#active || this.#inputWindow) return;
     const next = this.#waiting.values().next();
     if (next.done) return;
     const lane = next.value;
     this.#waiting.delete(lane);
+    this.#bulkGranted = true;
     this.#active = lane;
     lane.run();
   }
@@ -159,6 +175,7 @@ export class Lane {
   readonly #scheduler: OutputScheduler;
   readonly #write: (chunk: Uint8Array, parsed: () => void) => void;
   readonly #onParsed: (bytes: number) => void;
+  readonly #shortTurns: (() => boolean) | undefined;
   /** Chunks of at most `slice` bytes, oldest first, from `#head` on. */
   #chunks: Uint8Array[] = [];
   #head = 0;
@@ -168,17 +185,30 @@ export class Lane {
    * The open turn: when its first chunk came back (undefined until then) and
    * when a chunk last finished or the turn was granted.
    */
-  #turn: { started: number | undefined; progress: number; cancelWatchdog: () => void } | undefined;
+  #turn:
+    | {
+        started: number | undefined;
+        progress: number;
+        budgetMs: number;
+        cancelWatchdog: () => void;
+      }
+    | undefined;
   #closed = false;
 
   constructor(
     scheduler: OutputScheduler,
     write: (chunk: Uint8Array, parsed: () => void) => void,
     onParsed: (bytes: number) => void,
+    shortTurns?: () => boolean,
   ) {
     this.#scheduler = scheduler;
     this.#write = write;
     this.#onParsed = onParsed;
+    this.#shortTurns = shortTurns;
+  }
+
+  yieldForInput(): void {
+    this.#scheduler.yieldForInput();
   }
 
   get hasQueued(): boolean {
@@ -219,6 +249,7 @@ export class Lane {
     this.#turn = {
       started: undefined,
       progress: now(),
+      budgetMs: this.#shortTurns?.() ? Math.min(2, this.#scheduler.turnMs) : this.#scheduler.turnMs,
       cancelWatchdog: setTimer(() => this.#checkStall(), stallMs),
     };
     while (this.#turn && this.hasQueued && this.#inFlight < IN_FLIGHT) this.#sendNext();
@@ -271,7 +302,7 @@ export class Lane {
     const at = this.#scheduler.now();
     turn.progress = at;
     turn.started ??= at;
-    if (at - turn.started < this.#scheduler.turnMs) {
+    if (at - turn.started < turn.budgetMs) {
       if (this.hasQueued) {
         this.#sendNext();
         return;
@@ -332,7 +363,7 @@ function taskPoster(): (task: () => void) => void {
 }
 
 /**
- * Sizes for every terminal in the window. On macOS, shorter bulk turns
+ * Sizes for every terminal in the window. On the macOS DOM renderer, shorter bulk turns
  * leave WKWebView more time to deliver input and draw neighbouring panes.
  * Other webviews use the measured 6 ms turn. 1 KiB chunks bound how far a
  * turn overshoots: on the 3-core macOS runner a 4 KiB chunk of wrapped text
@@ -344,6 +375,6 @@ function taskPoster(): (task: () => void) => void {
 export const outputScheduler = new OutputScheduler({
   slice: 1024,
   direct: 4 * 1024,
-  turnMs: /\bMacintosh\b/u.test(globalThis.navigator?.userAgent ?? "") ? 2 : 6,
+  turnMs: 6,
   stallMs: 250,
 });
