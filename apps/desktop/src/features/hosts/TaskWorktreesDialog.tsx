@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
 
+import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
+import type { GitClient, GitStatusView, GitStatusEntryView } from "@/ipc/git.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
@@ -272,15 +274,59 @@ export function TaskWorktreesDialog({
 }
 
 export function TaskWorktreeDetails({
+  shell,
+  project,
   task,
   onClose,
 }: {
+  shell: Workbench;
+  project: ProjectView;
   task: TaskWorktreeView;
   onClose: () => void;
 }) {
+  const [status, setStatus] = useState<GitStatusView>();
+  const [error, setError] = useState<string>();
+  const [file, setFile] = useState<GitStatusEntryView>();
+  const selection = useMemo(
+    () =>
+      task.identity
+        ? {
+            projectId: project.id,
+            projectPath: project.path,
+            branch: task.branch,
+            path: task.path,
+            identity: task.identity,
+          }
+        : undefined,
+    [project.id, project.path, task],
+  );
+  const git = useMemo<Pick<GitClient, "diff"> | undefined>(
+    () =>
+      selection && {
+        diff: (_id, path, scope) => shell.projects.taskDiff(selection, path, scope ?? "head"),
+      },
+    [shell.projects, selection],
+  );
+
+  useEffect(() => {
+    let current = true;
+    if (selection)
+      void shell.projects.taskStatus(selection).then(
+        (result) => {
+          if (current) setStatus(result);
+        },
+        (failure: unknown) => {
+          if (current) setError(messageOf(failure));
+        },
+      );
+    return () => {
+      current = false;
+    };
+  }, [shell.projects, selection]);
+
   return (
     <Dialog
-      size="sm"
+      size="lg"
       title={task.branch}
       onClose={onClose}
       footer={<Button onClick={onClose}>Close</Button>}
@@ -289,6 +335,44 @@ export function TaskWorktreeDetails({
         <dt>Folder</dt>
         <dd className="break-all">{task.path}</dd>
       </dl>
+      {!selection || error ? (
+        <p role="alert">
+          {error ?? "This checkout is unavailable. Reopen Task worktrees to refresh the list."}
+        </p>
+      ) : !status ? (
+        <output>Reading changes…</output>
+      ) : (
+        <>
+          <h3>Changes</h3>
+          {status.truncated && <output>Git returned a partial list of changes.</output>}
+          {!status.truncated && !status.entries.length && <p>No changes in this checkout.</p>}
+          <ul className="max-h-56 overflow-auto">
+            {status.entries.map((entry) => (
+              <li key={JSON.stringify([entry.path, entry.staged, entry.origPath])}>
+                <button
+                  type="button"
+                  className="tm-button break-all"
+                  disabled={!entry.exactPath}
+                  aria-pressed={file === entry}
+                  onClick={() => setFile(entry)}
+                >
+                  {entry.path} · {entry.staged ? "Staged" : "Working tree"} · {entry.state}
+                </button>
+                {!entry.exactPath && <span> File name cannot be displayed exactly.</span>}
+              </li>
+            ))}
+          </ul>
+          {file && git && (
+            <GitDiffTab
+              key={JSON.stringify([file.path, file.staged])}
+              git={git}
+              project={project.id}
+              path={file.path}
+              scope={file.staged ? "staged" : "unstaged"}
+            />
+          )}
+        </>
+      )}
     </Dialog>
   );
 }

@@ -19,6 +19,116 @@ use tokio::sync::{Notify, watch};
 use super::{app, call, init_test_git, run_test_git};
 
 #[test]
+fn project_task_changes_read_the_selected_checkout_and_reject_its_replacement() {
+    let fixture = RemovalFixture::new("task-changes-scope");
+    let checkout = Path::new(fixture.tree["path"].as_str().unwrap());
+    let mut selection = json!({"projectId": fixture.project["id"], "projectPath": fixture.project["path"],
+        "branch": fixture.tree["branch"], "path": fixture.tree["path"], "identity": fixture.tree["identity"]});
+    let status = |selection: &serde_json::Value| {
+        call(
+            &fixture.app,
+            "project_task_status",
+            json!({"selection":selection}),
+        )
+    };
+    let diff = |selection: &serde_json::Value, scope: &str| {
+        call(
+            &fixture.app,
+            "project_task_diff",
+            json!({"selection":selection,"path":"tracked.txt","scope":scope}),
+        )
+    };
+    std::fs::write(fixture.root.join("tracked.txt"), b"parent change\n").unwrap();
+    std::fs::write(fixture.root.join("parent-only.txt"), b"parent only").unwrap();
+    std::fs::write(checkout.join("tracked.txt"), b"task index\n").unwrap();
+    run_test_git(checkout, &["add", "tracked.txt"]);
+    std::fs::write(checkout.join("tracked.txt"), b"task working tree\n").unwrap();
+    std::fs::write(checkout.join("task-only.txt"), b"task only").unwrap();
+    let result = status(&selection).unwrap();
+    assert_eq!(result["branch"]["name"], "task/review");
+    assert_eq!(result["repoRoot"], fixture.tree["path"]);
+    let mut files: Vec<_> = result["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["path"].as_str().unwrap(), e["staged"].as_bool().unwrap()))
+        .collect();
+    files.sort_unstable();
+    assert_eq!(
+        files,
+        [
+            ("task-only.txt", false),
+            ("tracked.txt", false),
+            ("tracked.txt", true)
+        ]
+    );
+    for (scope, before, after) in [
+        ("staged", "base", "task index"),
+        ("unstaged", "task index", "task working tree"),
+    ] {
+        let patch = diff(&selection, scope).unwrap();
+        let lines: Vec<_> = patch["content"]["hunks"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                (
+                    line["kind"].as_str().unwrap(),
+                    line["text"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(lines, [("deletion", before), ("addition", after)]);
+    }
+
+    let moved = fixture.scratch.0.join("previous-task");
+    run_test_git(
+        &fixture.root,
+        &[
+            "worktree",
+            "move",
+            checkout.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+    assert!(diff(&selection, "unstaged").is_err());
+    run_test_git(&moved, &["switch", "--detach"]);
+    run_test_git(
+        &fixture.root,
+        &["worktree", "add", checkout.to_str().unwrap(), "task/review"],
+    );
+    std::fs::write(checkout.join("tracked.txt"), b"replacement checkout\n").unwrap();
+    assert!(status(&selection).is_err());
+    assert!(diff(&selection, "unstaged").is_err());
+    selection["identity"] = fixture.list()[0]["identity"].clone();
+    assert!(diff(&selection, "unstaged").is_ok());
+
+    run_test_git(checkout, &["restore", "tracked.txt"]);
+    run_test_git(
+        &fixture.root,
+        &["worktree", "remove", checkout.to_str().unwrap()],
+    );
+    run_test_git(
+        &fixture.root,
+        &["worktree", "add", checkout.to_str().unwrap(), "task/review"],
+    );
+    assert!(diff(&selection, "unstaged").is_err());
+    selection["identity"] = fixture.list()[0]["identity"].clone();
+    assert!(status(&selection).is_ok());
+
+    let relocated = fixture.scratch.0.join("relocated");
+    init_test_git(&relocated);
+    call(
+        &fixture.app,
+        "project_set_path",
+        json!({"id":fixture.project["id"], "path":relocated}),
+    )
+    .unwrap();
+    assert!(status(&selection).is_err());
+    assert!(diff(&selection, "unstaged").is_err());
+}
+
+#[test]
 fn project_task_worktree_removal_preserves_late_files_and_the_independent_index() {
     let fixture = RemovalFixture::new("late-worktree-write");
     let path = Path::new(fixture.tree["path"].as_str().unwrap());

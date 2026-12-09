@@ -73,6 +73,8 @@
     "allow-project-task-worktrees",
     "allow-project-create-worktree",
     "allow-project-remove-worktree",
+    "allow-project-task-status",
+    "allow-project-task-diff",
     "allow-project-forge",
     "allow-forge-avatar",
     "allow-project-browse",

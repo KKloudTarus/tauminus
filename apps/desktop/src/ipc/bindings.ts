@@ -302,9 +302,11 @@ export const commands = {
 	projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) => typedError<ProjectMoveResult, CommandError>(__TAURI_INVOKE("project_move_relative", { id, target })),
 	/**  Whether the project's folder works now, and its Git root and branch. */
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
-	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
-	projectCreateWorktree: (id: string, expectedPath: string, name: string) => typedError<TaskWorktreeView, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name })),
+	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView_Serialize[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
+	projectCreateWorktree: (id: string, expectedPath: string, name: string) => typedError<TaskWorktreeView_Serialize, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name })),
 	projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path })),
+	projectTaskStatus: (selection: TaskCheckoutSelection) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("project_task_status", { selection })),
+	projectTaskDiff: (selection: TaskCheckoutSelection, path: string, scope: GitDiffScopeSpec) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("project_task_diff", { selection, path, scope })),
 	/**
 	 *  The forge of the project's `origin` remote, and the owner for GitHub.
 	 *  On a saved host it asks only over a connection already open. A GitHub
@@ -4252,9 +4254,26 @@ export type TargetInput = {
 
 export type TargetKind = "folder" | "git" | "s3";
 
-export type TaskWorktreeView = {
+export type TaskCheckoutSelection = {
+	projectId: string,
+	projectPath: string,
 	branch: string,
 	path: string,
+	identity: string,
+};
+
+export type TaskWorktreeView = TaskWorktreeView_Serialize | TaskWorktreeView_Deserialize;
+
+export type TaskWorktreeView_Deserialize = {
+	branch: string,
+	path: string,
+	identity: string | null,
+};
+
+export type TaskWorktreeView_Serialize = {
+	branch: string,
+	path: string,
+	identity?: string | null,
 };
 
 /**  What changes in a session attached through control mode. */

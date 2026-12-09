@@ -2239,6 +2239,7 @@ fn parse_pinned_file(output: &ExecOutput) -> Result<PinnedFile, ExecError> {
         return Err(pin_changed());
     }
     Ok(PinnedFile {
+        generation: None,
         id: DirIdentity {
             device: device.parse().map_err(|_| pin_changed())?,
             inode: inode.parse().map_err(|_| pin_changed())?,

@@ -95,7 +95,8 @@ pub use project_files::{
 };
 pub use projects::{
     AddedProject, BROWSE_LIMIT, Browse, BrowsedFolder, ForgeLookup, GitInfo, PathRefusal,
-    ProjectEntry, ProjectMark, Projects, ProjectsError, TaskWorktree, TaskWorktreeError,
+    ProjectEntry, ProjectMark, Projects, ProjectsError, TaskCheckout, TaskWorktree,
+    TaskWorktreeError,
 };
 pub use serial::SerialSessions;
 pub use session::{

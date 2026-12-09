@@ -393,6 +393,37 @@ impl GitChanges {
         }
     }
 
+    pub(crate) async fn task_status(
+        &self,
+        id: &ProjectId,
+        scope: &ProjectScope,
+        pins: &[PathPin],
+    ) -> Result<GitStatus, GitError> {
+        let state = self.project(id, scope)?;
+        GitHost::inspect_pinned(self.exec.as_ref(), &state, true, pins)
+            .await?
+            .read_status()
+            .await
+            .map_err(public_error)
+    }
+
+    pub(crate) async fn task_diff(
+        &self,
+        id: &ProjectId,
+        scope: &ProjectScope,
+        pins: &[PathPin],
+        path: &str,
+        comparison: DiffScope,
+    ) -> Result<FileDiff, GitError> {
+        let path = operand(scope.root.family(), path)?;
+        let state = self.project(id, scope)?;
+        GitHost::inspect_pinned(self.exec.as_ref(), &state, true, pins)
+            .await?
+            .diff(&path, comparison)
+            .await
+            .map_err(public_error)
+    }
+
     /// Verify a disposable checkout using the same sealed policy as the Changes panel.
     pub(crate) async fn task_checkout_is_clean(
         &self,
@@ -401,8 +432,7 @@ impl GitChanges {
         pins: &[PathPin],
     ) -> Result<bool, GitError> {
         let state = self.project(id, scope)?;
-        let mut git = GitHost::inspect(self.exec.as_ref(), &state, true).await?;
-        git.runner.pins.extend_from_slice(pins);
+        let git = GitHost::inspect_pinned(self.exec.as_ref(), &state, true, pins).await?;
         // The complete index and attributes must be safe before asking for
         // status. Neither this check nor the sealed read runs clean helpers.
         git.check_status_clean_filters(&GitStatus::default())
@@ -1087,6 +1117,15 @@ impl<'a> GitHost<'a> {
         project: &'a ProjectGitState,
         passive: bool,
     ) -> Result<Self, GitError> {
+        Self::inspect_pinned(exec, project, passive, &[]).await
+    }
+
+    async fn inspect_pinned(
+        exec: &dyn HostExec,
+        project: &'a ProjectGitState,
+        passive: bool,
+        pins: &[PathPin],
+    ) -> Result<Self, GitError> {
         project.check_scope()?;
         let scope = &project.scope;
         if scope.host == HostRef::Local && scope.root.is_network() {
@@ -1106,7 +1145,7 @@ impl<'a> GitHost<'a> {
             project,
             repo: None,
             passive,
-            pins: Vec::new(),
+            pins: pins.to_vec(),
         };
         runner.pin_dir(&scope.root).await?;
         let discovery = check(

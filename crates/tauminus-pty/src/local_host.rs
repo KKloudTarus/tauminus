@@ -327,6 +327,8 @@ fn inspect_file(path: &str) -> Result<Option<PinnedFile>, ExecError> {
         }
         Err(_) => return Err(invalid()),
     };
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    let generation = metadata.created().or_else(|_| metadata.modified()).ok();
     let mut bytes = Vec::new();
     file.take(MAX_PINNED_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -334,7 +336,11 @@ fn inspect_file(path: &str) -> Result<Option<PinnedFile>, ExecError> {
     if bytes.len() > MAX_PINNED_FILE_BYTES {
         return Err(invalid());
     }
-    Ok(Some(PinnedFile { id, bytes }))
+    Ok(Some(PinnedFile {
+        id,
+        generation,
+        bytes,
+    }))
 }
 
 fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {

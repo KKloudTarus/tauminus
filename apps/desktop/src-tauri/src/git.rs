@@ -147,11 +147,20 @@ impl From<CachedGitStatus> for GitStatusView {
     fn from(cached: CachedGitStatus) -> Self {
         let status = Arc::unwrap_or_clone(cached.status);
         Self {
+            stale: cached.stale,
+            ..status.into()
+        }
+    }
+}
+
+impl From<tauminus_domain::git_status::GitStatus> for GitStatusView {
+    fn from(status: tauminus_domain::git_status::GitStatus) -> Self {
+        Self {
             repo_root: status.repo_root,
             branch: status.branch.into(),
             entries: status.entries.into_iter().map(Into::into).collect(),
             truncated: status.truncated,
-            stale: cached.stale,
+            stale: false,
         }
     }
 }

@@ -20,6 +20,10 @@ import {
   type ProjectForge,
   type ProjectOriginView,
   type ProjectView,
+  type TaskCheckoutSelection,
+  type GitDiffView,
+  type GitDiffScopeSpec,
+  type GitStatusView,
   type TaskWorktreeView,
   commands,
 } from "./bindings.ts";
@@ -43,6 +47,7 @@ export type {
   ProjectForge,
   ProjectOriginView,
   ProjectView,
+  TaskCheckoutSelection,
   TaskWorktreeView,
 };
 
@@ -62,6 +67,12 @@ export const BROWSE_LIMIT = 5000;
 export interface ProjectsClient {
   list(): Promise<ProjectView[]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
+  taskStatus(selection: TaskCheckoutSelection): Promise<GitStatusView>;
+  taskDiff(
+    selection: TaskCheckoutSelection,
+    path: string,
+    scope: GitDiffScopeSpec,
+  ): Promise<GitDiffView>;
   createWorktree(id: string, expectedPath: string, name: string): Promise<TaskWorktreeView>;
   /** Moves the checkout to a private folder and detaches its HEAD. */
   removeWorktree(id: string, expectedPath: string, branch: string, path: string): Promise<string>;
@@ -127,6 +138,8 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 export const tauriProjects: ProjectsClient = {
   list: () => unwrap(commands.projectsList()),
   taskWorktrees: (id) => unwrap(commands.projectTaskWorktrees(id)),
+  taskStatus: (selection) => unwrap(commands.projectTaskStatus(selection)),
+  taskDiff: (selection, path, scope) => unwrap(commands.projectTaskDiff(selection, path, scope)),
   createWorktree: (id, expectedPath, name) =>
     unwrap(commands.projectCreateWorktree(id, expectedPath, name)),
   removeWorktree: (id, expectedPath, branch, path) =>

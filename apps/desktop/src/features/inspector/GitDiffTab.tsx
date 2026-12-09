@@ -80,7 +80,7 @@ export function GitDiffTab({
   sendNotes,
   sendSelection,
 }: {
-  git: GitClient;
+  git: Pick<GitClient, "diff">;
   project: string;
   path: string;
   scope?: GitDiffScopeSpec;
