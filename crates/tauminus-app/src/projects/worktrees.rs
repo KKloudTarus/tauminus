@@ -1,13 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tauminus_domain::{HostPath, HostRef, ProjectId};
 use thiserror::Error;
 
 use super::{Projects, ProjectsError};
-use crate::ports::{BoundHostExec, ExecError, ExecOutput, PathPin, sha256_hex};
+use crate::ProjectScope;
+use crate::git_changes::{GitChanges, GitError};
+use crate::ports::{
+    BoundHostExec, DirIdentity, ExecError, ExecOutput, PathPin, ProjectFs, sha256_hex,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskWorktree {
@@ -49,8 +54,21 @@ pub enum TaskWorktreeError {
         "Git index flags can hide changes. Inspect the worktree and clear assume-unchanged or skip-worktree flags before retrying."
     )]
     HiddenChanges,
-    #[error("Git could not remove the checkout. Check its status and locks before retrying.")]
-    Remove,
+    #[error(
+        "Git could not safely verify the checkout. Inspect its clean filters and attributes before retrying."
+    )]
+    Policy(#[source] GitError),
+    #[error(
+        "Could not create a private recovery folder beside the checkout. Check folder permissions before retrying."
+    )]
+    RecoveryFolder,
+    #[error(
+        "Git could not finish removing the checkout. Check its lock and inspect {original} and the recovery folder {recovery} before retrying."
+    )]
+    RecoveryInterrupted {
+        original: HostPath,
+        recovery: HostPath,
+    },
     #[error("Git did not finish the request. Refresh the worktree list before trying again.")]
     Execution(#[source] ExecError),
     #[error(
@@ -210,14 +228,16 @@ impl Projects {
         Ok(registered_tasks(root, &output.stdout))
     }
 
-    /// Removes a clean registered checkout while preserving its branch.
+    /// Removes a clean checkout's registration and returns its preserved files' location.
     pub async fn remove_task_worktree(
         &self,
         id: &ProjectId,
         expected_path: &str,
         branch: &str,
         path: &str,
-    ) -> Result<(), TaskWorktreeError> {
+        filesystem: Arc<dyn ProjectFs>,
+        recovery_nonce: u128,
+    ) -> Result<HostPath, TaskWorktreeError> {
         let root = self.local_task_root(id, Some(expected_path)).await?;
         let checkout = branch
             .strip_prefix("task/")
@@ -240,7 +260,7 @@ impl Projects {
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        let pins = removal_pins(bound.as_ref(), &root, &checkout).await?;
+        let (pins, checkout_id) = removal_pins(bound.as_ref(), &root, &checkout).await?;
         if !self
             .task_worktrees_at(&root)
             .await?
@@ -259,24 +279,146 @@ impl Projects {
         if root_common != checkout_common {
             return Err(TaskWorktreeError::Selection);
         }
-        verify_clean_checkout(bound.as_ref(), &checkout, &pins).await?;
+        verify_index_flags(bound.as_ref(), &checkout, &pins).await?;
+        let scope = ProjectScope {
+            host: HostRef::Local,
+            root: checkout.clone(),
+        };
+        let git = GitChanges::new(Arc::clone(&self.exec));
+        if !git
+            .task_checkout_is_clean(id, &scope, &pins)
+            .await
+            .map_err(TaskWorktreeError::Policy)?
+        {
+            return Err(TaskWorktreeError::Dirty);
+        }
+        let recovery =
+            WorktreeRecovery::prepare(filesystem, &checkout, bound.as_ref(), recovery_nonce)
+                .await?;
+        recovery
+            .keep_checkout(bound.as_ref(), &root, &checkout, checkout_id, pins)
+            .await
+    }
+}
 
-        let mut remove = crate::project_git::request(
-            &root,
-            &["worktree", "remove", "--", checkout.as_str()],
+struct WorktreeRecovery {
+    fs: Arc<dyn ProjectFs>,
+    folder: HostPath,
+    folder_pin: PathPin,
+    registered: HostPath,
+    saved: HostPath,
+}
+
+impl WorktreeRecovery {
+    async fn prepare(
+        filesystem: Arc<dyn ProjectFs>,
+        checkout: &HostPath,
+        bound: &dyn BoundHostExec,
+        nonce: u128,
+    ) -> Result<Self, TaskWorktreeError> {
+        let parent = checkout.parent().ok_or(TaskWorktreeError::RecoveryFolder)?;
+        let folder = parent
+            .join(&format!(".tauminus-recovery-{nonce:032x}"))
+            .map_err(|_| TaskWorktreeError::RecoveryFolder)?;
+        let registered = folder
+            .join(&format!(".pending-{nonce:032x}"))
+            .map_err(|_| TaskWorktreeError::RecoveryFolder)?;
+        let saved = folder
+            .join("checkout")
+            .map_err(|_| TaskWorktreeError::RecoveryFolder)?;
+        let parent_fs = Arc::clone(&filesystem)
+            .bind_root(parent.as_str())
+            .await
+            .map_err(|_| TaskWorktreeError::RecoveryFolder)?;
+        parent_fs
+            .mkdir_with_mode(folder.as_str(), 0o700)
+            .await
+            .map_err(|_| TaskWorktreeError::RecoveryFolder)?;
+        let fs = filesystem
+            .bind_root(folder.as_str())
+            .await
+            .map_err(|_| TaskWorktreeError::RecoveryFolder)?;
+        let folder_pin = PathPin::Dir {
+            path: folder.as_str().to_owned(),
+            id: directory_identity(bound, &folder)
+                .await
+                .map_err(|_| TaskWorktreeError::RecoveryFolder)?,
+        };
+        Ok(Self {
+            fs,
+            folder,
+            folder_pin,
+            registered,
+            saved,
+        })
+    }
+
+    async fn keep_checkout(
+        self,
+        bound: &dyn BoundHostExec,
+        root: &HostPath,
+        checkout: &HostPath,
+        checkout_id: DirIdentity,
+        mut pins: Vec<PathPin>,
+    ) -> Result<HostPath, TaskWorktreeError> {
+        let interrupted = || TaskWorktreeError::RecoveryInterrupted {
+            original: checkout.clone(),
+            recovery: self.folder.clone(),
+        };
+        let vacant = PathPin::Absent {
+            path: self.registered.as_str().to_owned(),
+        };
+        let mut relocate = crate::project_git::request(
+            root,
+            &[
+                "worktree",
+                "move",
+                "--",
+                checkout.as_str(),
+                self.registered.as_str(),
+            ],
             16_384,
             Duration::from_secs(120),
         );
-        // The checkout and Git link are expected to disappear after dispatch.
-        remove.dispatch_pins = pins;
-        let output = bound
-            .run(remove)
-            .await
-            .map_err(TaskWorktreeError::Execution)?;
-        if output.code != Some(0) {
-            return Err(TaskWorktreeError::Remove);
+        let root_pin = pins[0].clone();
+        pins.extend([self.folder_pin.clone(), vacant.clone()]);
+        relocate.dispatch_pins = pins;
+        let moved = bound.run(relocate).await.map_err(|_| interrupted())?;
+        if moved.code != Some(0)
+            || directory_identity(bound, &self.registered).await.ok() != Some(checkout_id)
+        {
+            return Err(interrupted());
         }
-        Ok(())
+
+        // Both names are inside the private same-volume folder. Moving the
+        // original directory also keeps writes through existing file handles.
+        self.fs
+            .rename_no_replace(self.registered.as_str(), self.saved.as_str())
+            .await
+            .map_err(|_| interrupted())?;
+
+        // Give Git only the now-vacant private name, never the recovered
+        // checkout or a public path that could receive new files.
+        let mut unregister = crate::project_git::request(
+            root,
+            &["worktree", "remove", "--", self.registered.as_str()],
+            16_384,
+            Duration::from_secs(120),
+        );
+        unregister.dispatch_pins = vec![
+            root_pin,
+            self.folder_pin.clone(),
+            vacant,
+            PathPin::Dir {
+                path: self.saved.as_str().to_owned(),
+                id: checkout_id,
+            },
+        ];
+        let removed = bound.run(unregister).await.map_err(|_| interrupted())?;
+        if removed.code != Some(0) {
+            return Err(interrupted());
+        }
+        Ok(self.saved)
     }
 }
 
@@ -284,20 +426,8 @@ async fn removal_pins(
     bound: &dyn BoundHostExec,
     root: &HostPath,
     checkout: &HostPath,
-) -> Result<Vec<PathPin>, TaskWorktreeError> {
-    let mut pins = Vec::new();
-    for path in [root.as_str(), checkout.as_str()] {
-        let id = bound
-            .dir_identity(path)
-            .await
-            .ok()
-            .flatten()
-            .ok_or(TaskWorktreeError::Selection)?;
-        pins.push(PathPin::Dir {
-            path: path.to_owned(),
-            id,
-        });
-    }
+) -> Result<(Vec<PathPin>, DirIdentity), TaskWorktreeError> {
+    let checkout_id = directory_identity(bound, checkout).await?;
     let link = checkout
         .join(".git")
         .map_err(|_| TaskWorktreeError::Selection)?;
@@ -307,12 +437,34 @@ async fn removal_pins(
         .ok()
         .flatten()
         .ok_or(TaskWorktreeError::Selection)?;
-    pins.push(PathPin::FileSnapshot {
-        path: link.as_str().to_owned(),
-        id: file.id,
-        sha256: sha256_hex(&file.bytes),
-    });
-    Ok(pins)
+    let pins = vec![
+        PathPin::Dir {
+            path: root.as_str().to_owned(),
+            id: directory_identity(bound, root).await?,
+        },
+        PathPin::Dir {
+            path: checkout.as_str().to_owned(),
+            id: checkout_id,
+        },
+        PathPin::FileSnapshot {
+            path: link.as_str().to_owned(),
+            id: file.id,
+            sha256: sha256_hex(&file.bytes),
+        },
+    ];
+    Ok((pins, checkout_id))
+}
+
+async fn directory_identity(
+    bound: &dyn BoundHostExec,
+    path: &HostPath,
+) -> Result<DirIdentity, TaskWorktreeError> {
+    bound
+        .dir_identity(path.as_str())
+        .await
+        .ok()
+        .flatten()
+        .ok_or(TaskWorktreeError::Selection)
 }
 
 async fn worktree_common_dir(
@@ -345,7 +497,7 @@ async fn worktree_common_dir(
     common.ok_or(TaskWorktreeError::Selection)
 }
 
-async fn verify_clean_checkout(
+async fn verify_index_flags(
     bound: &dyn BoundHostExec,
     checkout: &HostPath,
     pins: &[PathPin],
@@ -373,24 +525,6 @@ async fn verify_clean_checkout(
                 return Err(TaskWorktreeError::HiddenChanges);
             }
         }
-    }
-    let status = pinned_read(
-        bound,
-        checkout,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignored",
-            "--ignore-submodules=none",
-        ],
-        64 * 1024,
-        pins,
-    )
-    .await?;
-    if !status.stdout.is_empty() {
-        return Err(TaskWorktreeError::Dirty);
     }
     Ok(())
 }

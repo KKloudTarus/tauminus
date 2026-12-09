@@ -667,11 +667,19 @@ pub(crate) async fn project_remove_worktree(
     expected_path: String,
     branch: String,
     path: String,
-) -> Result<(), CommandError> {
+) -> Result<String, CommandError> {
     state
         .projects()?
-        .remove_task_worktree(&project_id(&id)?, &expected_path, &branch, &path)
+        .remove_task_worktree(
+            &project_id(&id)?,
+            &expected_path,
+            &branch,
+            &path,
+            Arc::new(tauminus_pty::LocalProjectFs::new()),
+            rand::random(),
+        )
         .await
+        .map(|path| path.to_string())
         .map_err(invalid)
 }
 

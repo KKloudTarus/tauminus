@@ -1305,6 +1305,9 @@ describe("HostsPanel", () => {
     await confirm.getByRole("button", { name: "Remove worktree", exact: true }).click();
     await expect.element(list.getByText("task/keep")).toBeVisible();
     await expect.element(list.getByText("task/review")).not.toBeInTheDocument();
+    await expect
+      .element(list.getByText("/home/me/notes-task-review-recovery", { exact: true }))
+      .toBeVisible();
     await userEvent.keyboard("{Escape}");
     await expect.element(item("task/review")).not.toBeInTheDocument();
     await expect.element(item("task/keep")).toBeVisible();
@@ -1327,10 +1330,43 @@ describe("HostsPanel", () => {
     await list.getByRole("button", { name: "Remove task/review" }).click();
     const confirm = page.getByRole("dialog", { name: "Remove task worktree?" });
     await confirm.getByRole("button", { name: "Remove worktree", exact: true }).click();
-    await expect.element(confirm.getByRole("alert")).toHaveTextContent(refusal);
+    await expect
+      .element(confirm.getByRole("alert").getByText(refusal, { exact: true }))
+      .toBeVisible();
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await expect.element(list.getByText(task.branch)).toBeVisible();
     expect(await projects.taskWorktrees(added.id)).toEqual([task]);
+  });
+
+  it("refreshes both lists when Git reports a removal error after unregistering", async () => {
+    const refusal = "Git could not finish removing the worktree.";
+    let unregister!: ProjectsClient["removeWorktree"];
+    const { app, projects } = await setup({
+      removeWorktree: async (...selection) => {
+        await unregister(...selection);
+        throw new Error(refusal);
+      },
+    });
+    unregister = (...selection) => projects.removeWorktree(...selection);
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const task = await projects.createWorktree(added.id, added.path, "review");
+    await show(app);
+    await page.getByRole("button", { name: "Show tabs in Notes" }).click();
+    await expect.element(item(task.branch)).toBeVisible();
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const list = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    await list.getByRole("button", { name: "Remove task/review" }).click();
+    const confirm = page.getByRole("dialog", { name: "Remove task worktree?" });
+    await confirm.getByRole("button", { name: "Remove worktree", exact: true }).click();
+    const error = list.getByRole("alert");
+    await expect.element(error.getByText(refusal, { exact: true })).toBeVisible();
+    await expect.element(error.getByText(task.path, { exact: true })).toBeVisible();
+    await expect
+      .element(list.getByRole("button", { name: "Remove task/review" }))
+      .not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(item(task.branch)).not.toBeInTheDocument();
   });
 
   it("discovers existing worktrees when the project expands after reopening the panel", async () => {

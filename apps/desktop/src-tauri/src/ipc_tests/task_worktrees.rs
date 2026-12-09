@@ -6,14 +6,127 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use tauminus_app::ports::{BoundHostExec, BoxFuture, ExecError, ExecOutput, ExecRequest, HostExec};
+use tauminus_app::ports::{
+    BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, HostExec, PinnedFile,
+};
 use tauminus_app::{HostBook, Projects};
 use tauminus_domain::{HostRef, ProjectId};
-use tauminus_pty::LocalHost;
+use tauminus_pty::{LocalHost, LocalProjectFs};
 use tauminus_store::{JsonHostStore, JsonProjectStore};
 use tokio::sync::{Notify, watch};
 
 use super::{app, call, init_test_git, run_test_git};
+
+#[test]
+fn project_task_worktree_removal_preserves_ignored_writes_after_verification() {
+    let fixture = RemovalFixture::new("late-worktree-write");
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    let head = run_test_git(path, &["rev-parse", "HEAD"]);
+    let local = Arc::new(LocalHost::new());
+    let gate = Arc::new(Gate {
+        at: PauseAt::RemovalDispatch,
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let actor = tauri::async_runtime::block_on(window(
+        &fixture.scratch.0.join("config"),
+        Arc::clone(&local),
+        Arc::new(PausedGit {
+            local,
+            gate: Arc::clone(&gate),
+        }),
+    ));
+    let id = ProjectId::parse(fixture.project["id"].as_str().unwrap()).unwrap();
+    let expected = fixture.project["path"].as_str().unwrap().to_owned();
+    let selected = path.to_str().unwrap().to_owned();
+    let operation = tauri::async_runtime::spawn(async move {
+        actor
+            .remove_task_worktree(
+                &id,
+                &expected,
+                "task/review",
+                &selected,
+                Arc::new(LocalProjectFs::new()),
+                rand::random(),
+            )
+            .await
+    });
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+            .await
+            .unwrap();
+    });
+    std::fs::write(path.join("ignored.txt"), b"late private bytes").unwrap();
+    #[cfg(unix)]
+    let mut open_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path.join("tracked.txt"))
+        .unwrap();
+    gate.release.notify_one();
+    let recovery = tauri::async_runtime::block_on(operation).unwrap().unwrap();
+    let recovery = Path::new(recovery.as_str());
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read(recovery.join("ignored.txt")).unwrap(),
+        b"late private bytes"
+    );
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        open_file.write_all(b" via open handle").unwrap();
+        assert_eq!(
+            std::fs::read(recovery.join("tracked.txt")).unwrap(),
+            b"base via open handle"
+        );
+    }
+    assert_eq!(fixture.list(), json!([]));
+    assert_eq!(
+        run_test_git(&fixture.root, &["worktree", "list", "--porcelain"])
+            .split(|&byte| byte == b'\n')
+            .filter(|line| line.starts_with(b"worktree "))
+            .count(),
+        1
+    );
+    run_test_git(
+        &fixture.root,
+        &["worktree", "add", path.to_str().unwrap(), "task/review"],
+    );
+    assert_eq!(run_test_git(path, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn project_task_worktree_removal_refuses_lossy_clean_filters_without_running_them() {
+    let fixture = RemovalFixture::new("lossy-worktree-filter");
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    run_test_git(
+        path,
+        &[
+            "config",
+            "filter.notebook.clean",
+            "touch ../helper-ran; sed '/^output:/d'",
+        ],
+    );
+    std::fs::write(path.join(".gitattributes"), b"*.nb filter=notebook\n").unwrap();
+    std::fs::write(path.join("notes.nb"), b"cell\noutput: original task data\n").unwrap();
+    run_test_git(path, &["add", ".gitattributes", "notes.nb"]);
+    run_test_git(path, &["commit", "-m", "notebook"]);
+    let marker = fixture.scratch.0.join("helper-ran");
+    std::fs::remove_file(&marker).unwrap();
+    let notebook = b"cell\noutput: unique task result\n";
+    std::fs::write(path.join("notes.nb"), notebook).unwrap();
+    assert!(run_test_git(path, &["status", "--porcelain", "--untracked-files=no"]).is_empty());
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).unwrap();
+
+    let error = fixture.remove(&fixture.tree).unwrap_err();
+    assert!(
+        error["message"].as_str().unwrap().contains("clean filters"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(path.join("notes.nb")).unwrap(), notebook);
+    assert!(!marker.exists());
+    assert_eq!(fixture.list(), json!([fixture.tree]));
+}
 
 #[test]
 fn project_task_worktree_removal_keeps_the_branch_and_commits() {
@@ -23,7 +136,11 @@ fn project_task_worktree_removal_keeps_the_branch_and_commits() {
     run_test_git(path, &["add", "notes.txt"]);
     run_test_git(path, &["commit", "-m", "task notes"]);
     let head = run_test_git(path, &["rev-parse", "HEAD"]);
-    fixture.remove(&fixture.tree).unwrap();
+    let recovery = fixture.remove(&fixture.tree).unwrap();
+    assert_eq!(
+        std::fs::read(Path::new(recovery.as_str().unwrap()).join("notes.txt")).unwrap(),
+        b"task commit"
+    );
     assert!(!path.exists());
     assert_eq!(fixture.list(), json!([]));
     assert_eq!(
@@ -31,6 +148,19 @@ fn project_task_worktree_removal_keeps_the_branch_and_commits() {
         head
     );
     assert!(fixture.root.join("tracked.txt").exists());
+}
+
+#[test]
+fn project_task_worktree_removal_respects_a_git_lock() {
+    let fixture = RemovalFixture::new("locked-task-worktree-removal");
+    let path = fixture.tree["path"].as_str().unwrap();
+    run_test_git(&fixture.root, &["worktree", "lock", path]);
+    assert!(fixture.remove(&fixture.tree).is_err());
+    assert_eq!(
+        std::fs::read(Path::new(path).join("tracked.txt")).unwrap(),
+        b"base"
+    );
+    assert_eq!(fixture.list(), json!([fixture.tree]));
 }
 
 #[test]
@@ -78,7 +208,7 @@ fn project_task_worktree_removal_refuses_tracked_untracked_and_ignored_changes()
 
 struct RemovalFixture {
     app: tauri::App<tauri::test::MockRuntime>,
-    _scratch: super::Scratch,
+    scratch: super::Scratch,
     root: std::path::PathBuf,
     project: serde_json::Value,
     tree: serde_json::Value,
@@ -129,7 +259,7 @@ impl RemovalFixture {
         .unwrap();
         Self {
             app,
-            _scratch: scratch,
+            scratch,
             root,
             project,
             tree,
@@ -162,6 +292,7 @@ impl RemovalFixture {
 enum PauseAt {
     DestinationCheck,
     GitDispatch,
+    RemovalDispatch,
 }
 
 struct Gate {
@@ -213,6 +344,20 @@ struct PausedCheckout {
 }
 
 impl BoundHostExec for PausedCheckout {
+    fn dir_identity<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DirIdentity>, ExecError>> {
+        self.inner.dir_identity(path)
+    }
+
+    fn inspect_file<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<PinnedFile>, ExecError>> {
+        self.inner.inspect_file(path)
+    }
+
     fn path_absent<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async move {
             self.gate.pause(PauseAt::DestinationCheck).await;
@@ -227,6 +372,17 @@ impl BoundHostExec for PausedCheckout {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
             self.gate.pause(PauseAt::GitDispatch).await;
+            if request
+                .argv
+                .windows(2)
+                .any(|args| args[0] == "worktree" && matches!(args[1].as_str(), "remove" | "move"))
+                && request
+                    .argv
+                    .iter()
+                    .any(|arg| arg.ends_with("notes-task-review"))
+            {
+                self.gate.pause(PauseAt::RemovalDispatch).await;
+            }
             self.inner.run_cancellable(request, cancel).await
         })
     }

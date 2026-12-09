@@ -733,6 +733,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
         project.path,
         existing.filter((entry) => entry !== selected),
       );
+      return `${path}-recovery`;
     },
     list: () => Promise.resolve(list()),
     add: async (input: ProjectAddInput): Promise<AddedProjectView> => {

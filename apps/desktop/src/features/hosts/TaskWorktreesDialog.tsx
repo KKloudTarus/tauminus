@@ -27,6 +27,8 @@ export function TaskWorktreesDialog({
   const [removing, setRemoving] = useState<TaskWorktreeView>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
+  const [inspectPath, setInspectPath] = useState<string>();
+  const [recoveryPath, setRecoveryPath] = useState<string>();
   const publish = (trees: TaskWorktreeView[]) => {
     const current = shell.projects.publishTaskWorktrees(project, trees);
     if (current && revealInTree) {
@@ -57,6 +59,7 @@ export function TaskWorktreesDialog({
     if (!entries || !valid || pending) return;
     setPending(true);
     setError(undefined);
+    setInspectPath(undefined);
     try {
       const added = await shell.projects.createWorktree(project.id, project.path, name);
       publish([...entries, added]);
@@ -69,34 +72,62 @@ export function TaskWorktreesDialog({
   const cancelRemoval = () => {
     setRemoving(undefined);
     setError(undefined);
+    setInspectPath(undefined);
   };
   const remove = async () => {
     if (!entries || !removing || pending) return;
     setPending(true);
     setError(undefined);
+    setInspectPath(undefined);
+    setRecoveryPath(undefined);
+    let kept: string | undefined;
     try {
-      await shell.projects.removeWorktree(project, removing);
+      kept = await shell.projects.removeWorktree(project, removing);
+      setRecoveryPath(kept);
     } catch (failure) {
       setError(messageOf(failure));
-      setPending(false);
-      return;
+      setInspectPath(removing.path);
     }
 
-    const remaining = entries.filter((entry) => entry !== removing);
+    const remaining = kept === undefined ? entries : entries.filter((entry) => entry !== removing);
     try {
       const registered = await shell.projects.taskWorktrees(project.id);
-      setEntries(publish(registered) ? registered : remaining);
+      if (publish(registered)) {
+        setEntries(registered);
+        if (
+          !registered.some(
+            (entry) => entry.path === removing.path && entry.branch === removing.branch,
+          )
+        ) {
+          setRemoving(undefined);
+        }
+      } else {
+        setEntries(remaining);
+      }
     } catch (failure) {
-      setEntries(remaining);
-      publish(remaining);
-      setError(
-        `Worktree removed. Reopen Task worktrees to refresh the list. ${messageOf(failure)}`,
-      );
+      if (kept !== undefined) {
+        setEntries(remaining);
+        publish(remaining);
+        setError(
+          `Worktree removed. Reopen Task worktrees to refresh the list. ${messageOf(failure)}`,
+        );
+      }
     } finally {
-      setRemoving(undefined);
+      if (kept !== undefined) setRemoving(undefined);
       setPending(false);
     }
   };
+  const alert = error && (
+    <div role="alert">
+      <p>{error}</p>
+      {inspectPath && (
+        <p>
+          Inspect the original folder <code className="break-all">{inspectPath}</code> before
+          retrying.
+        </p>
+      )}
+    </div>
+  );
 
   if (removing) {
     return (
@@ -129,7 +160,8 @@ export function TaskWorktreesDialog({
           The branch <code className="break-all">{removing.branch}</code> and its commits are kept.
           Git must verify that there are no uncommitted changes, untracked files, or ignored files.
         </p>
-        {error && <p role="alert">{error}</p>}
+        <p>Files move to a private recovery folder beside the checkout.</p>
+        {alert}
       </Dialog>
     );
   }
@@ -158,6 +190,11 @@ export function TaskWorktreesDialog({
       }
     >
       {!entries && !error && <output>Reading worktrees...</output>}
+      {recoveryPath && (
+        <output>
+          Files kept at <code className="break-all">{recoveryPath}</code>.
+        </output>
+      )}
       {entries && entries.length > 0 && (
         <ul>
           {entries.map((entry) => (
@@ -169,6 +206,7 @@ export function TaskWorktreesDialog({
                 disabled={pending}
                 onClick={() => {
                   setError(undefined);
+                  setInspectPath(undefined);
                   setRemoving(entry);
                 }}
               >
@@ -205,7 +243,7 @@ export function TaskWorktreesDialog({
             </code>
           </p>
         )}
-        {error && <p role="alert">{error}</p>}
+        {alert}
       </form>
     </Dialog>
   );
