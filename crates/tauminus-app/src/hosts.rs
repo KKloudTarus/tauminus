@@ -302,6 +302,37 @@ pub enum ConfigState {
     Problem(String),
 }
 
+/// Host settings and import outcome for one mapped file record.
+#[derive(Clone, Debug)]
+pub struct FileImportRow {
+    pub state: ConfigState,
+    pub user: Option<UserName>,
+    pub port: u16,
+    pub identity: Option<IdentityId>,
+    pub folder_available: bool,
+}
+
+impl FileImportRow {
+    fn check_login(
+        &self,
+        inventory: &Inventory,
+        host: &Host,
+        fallback: Option<&IdentityId>,
+    ) -> Result<(), HostsError> {
+        let (user, port) = inventory.login_for(host);
+        if self.user != user
+            || self.port != port
+            || self.identity != inventory.effective_identity_for(host, fallback)
+        {
+            return Err(HostsError::Target(format!(
+                "the SSH login for {} changed; refresh the preview and select the host again",
+                host.label.as_str()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// What importing each of `entries` would do to `inventory`, in their order
 /// (spec 4.4-R2): the checks [`HostBook::import_entries`] makes. O(H + n).
 pub fn config_states_in(inventory: &Inventory, entries: &[ConfigHost]) -> Vec<ConfigState> {
@@ -458,7 +489,7 @@ struct LoginRevision {
     session: watch::Sender<u64>,
 }
 
-type LoginRevisions = HashMap<(HostId, UserName), LoginRevision>;
+type LoginRevisions = HashMap<(HostId, Option<UserName>), LoginRevision>;
 
 type PublicationObserver = Box<dyn Fn(&Inventory, &Inventory) + Send + Sync>;
 
@@ -734,26 +765,34 @@ impl HostBook {
     }
 
     /// Follows transport and channel settings for a saved shell or tmux open.
-    pub fn login_changes(&self, id: &HostId, user: &UserName) -> watch::Receiver<u64> {
-        self.subscribe_login(id, user, |revision| &revision.session)
+    pub fn login_changes<'a>(
+        &self,
+        id: &HostId,
+        user: impl Into<Option<&'a UserName>>,
+    ) -> watch::Receiver<u64> {
+        self.subscribe_login(id, user.into(), |revision| &revision.session)
     }
 
     /// Follows the effective route, authentication, identity, and protocol.
-    pub fn transport_changes(&self, id: &HostId, user: &UserName) -> watch::Receiver<u64> {
-        self.subscribe_login(id, user, |revision| &revision.transport)
+    pub fn transport_changes<'a>(
+        &self,
+        id: &HostId,
+        user: impl Into<Option<&'a UserName>>,
+    ) -> watch::Receiver<u64> {
+        self.subscribe_login(id, user.into(), |revision| &revision.transport)
     }
 
     fn subscribe_login(
         &self,
         id: &HostId,
-        user: &UserName,
+        user: Option<&UserName>,
         sender: impl FnOnce(&LoginRevision) -> &watch::Sender<u64>,
     ) -> watch::Receiver<u64> {
         let mut revisions = self
             .login_revisions
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        sender(revisions.entry((id.clone(), user.clone())).or_default()).subscribe()
+        sender(revisions.entry((id.clone(), user.cloned())).or_default()).subscribe()
     }
 
     /// Observes each published inventory under the book lock. The observer
@@ -784,8 +823,8 @@ impl HostBook {
                 }
                 let transport_changed = old.map(|host| host.protocol)
                     != new.map(|host| host.protocol)
-                    || before.resolve_route(id, user).ok()
-                        != inventory.resolve_route(id, user).ok()
+                    || before.saved_route(id, user.as_ref()).ok()
+                        != inventory.saved_route(id, user.as_ref()).ok()
                     || before.identity(id).ok() != inventory.identity(id).ok();
                 if transport_watched && transport_changed {
                     revision
@@ -1297,7 +1336,9 @@ impl HostBook {
     pub fn link_settings(&self, id: &HostId) -> LinkSettings {
         self.link_settings
             .get()
-            .map_or_else(LinkSettings::default, |source| source.link_settings(id))
+            .map_or_else(LinkSettings::default, |source| {
+                source.link_settings(Some(id))
+            })
     }
 
     /// The identity of `id` in `inventory`: its own or a group's, else the
@@ -1318,12 +1359,12 @@ impl HostBook {
     ///
     /// # Errors
     /// [`HostsError`] for an unknown host or an unusable default jump hop.
-    pub(crate) fn tune(
+    pub(crate) fn tune<'a, D>(
         &self,
         inventory: &Inventory,
-        target: &mut SshTarget,
+        target: &mut SshTarget<D>,
         id: &HostId,
-        local_user: &UserName,
+        local_user: impl Into<Option<&'a UserName>>,
     ) -> Result<(), HostsError> {
         let path_set = inventory.sets_path(id)?;
         self.link_settings(id).apply(target, path_set, local_user)
@@ -1373,7 +1414,7 @@ impl HostBook {
                 what: source.what().to_owned(),
                 error,
             })?;
-        self.add_entries(source.group(), entries, Repeats::Name, None)
+        self.add_entries(source.group(), entries, Repeats::Name, None, None)
             .await
     }
 
@@ -1393,7 +1434,7 @@ impl HostBook {
                 what: source.what().to_owned(),
                 error,
             })?;
-        self.add_entries(source.group(), entries, Repeats::Name, Some(deadline))
+        self.add_entries(source.group(), entries, Repeats::Name, Some(deadline), None)
             .await
     }
 
@@ -1409,6 +1450,88 @@ impl HostBook {
         entries: &[ConfigHost],
     ) -> Result<Vec<ConfigState>, HostBookError> {
         Ok(config_states_in(&self.saved_now().await?, entries))
+    }
+
+    /// Each file row as it would be saved. Groups that would be created have
+    /// default settings and inherit from the deepest existing ancestor.
+    pub async fn file_import_rows(
+        &self,
+        root: &str,
+        entries: &[ConfigHost],
+    ) -> Result<Vec<FileImportRow>, HostBookError> {
+        let inventory = self.saved_now().await?;
+        let mut groups = HashMap::new();
+        for group in inventory.groups() {
+            // The writer uses the first sibling in inventory order.
+            groups
+                .entry((group.parent.as_ref(), group.name.as_str()))
+                .or_insert(group);
+        }
+        let labels: std::collections::HashSet<_> =
+            inventory.hosts().map(|h| h.label.as_str()).collect();
+        let free = MAX_GROUPS.saturating_sub(inventory.groups().count());
+        let default_identity = self
+            .link_settings
+            .get()
+            .and_then(|source| source.link_settings(None).identity);
+        let root = groups.get(&(None, root)).copied();
+        Ok(entries
+            .iter()
+            .map(|entry| {
+                let mut group = root;
+                let mut missing = usize::from(root.is_none());
+                let mut fits = true;
+                for part in &entry.folder {
+                    let Ok(label) = Label::parse(part) else {
+                        fits = false;
+                        break;
+                    };
+                    if missing == 0
+                        && let Some(child) = groups.get(&(group.map(|g| &g.id), label.as_str()))
+                    {
+                        group = Some(*child);
+                        continue;
+                    }
+                    missing += 1;
+                }
+                let checked = entry.problem.clone().map_or_else(
+                    || {
+                        HostId::parse("preview")
+                            .and_then(|id| host_from_config(id, entry.clone()))
+                            .map_err(|e| e.to_string())
+                    },
+                    Err,
+                );
+                match checked {
+                    Ok(mut host) => {
+                        host.group = group.map(|g| g.id.clone());
+                        let (user, port) = inventory.login_for(&host);
+                        let state = if labels.contains(host.label.as_str()) {
+                            ConfigState::Added(host.label.as_str().to_owned())
+                        } else if root.is_none() && free == 0 {
+                            ConfigState::Problem("the group list is full".to_owned())
+                        } else {
+                            ConfigState::New
+                        };
+                        FileImportRow {
+                            state,
+                            user,
+                            port,
+                            identity: inventory
+                                .effective_identity_for(&host, default_identity.as_ref()),
+                            folder_available: fits && missing <= free,
+                        }
+                    }
+                    Err(reason) => FileImportRow {
+                        state: ConfigState::Problem(reason),
+                        user: None,
+                        port: entry.port.unwrap_or(22),
+                        identity: None,
+                        folder_available: fits && missing <= free,
+                    },
+                }
+            })
+            .collect())
     }
 
     /// The list as the store holds it now, for a preview: the file is
@@ -1447,7 +1570,7 @@ impl HostBook {
         group: &str,
         entries: Vec<ConfigHost>,
     ) -> Result<(ImportReport, Inventory), HostBookError> {
-        self.add_entries(group, entries, Repeats::NameOrAddress, None)
+        self.add_entries(group, entries, Repeats::NameOrAddress, None, None)
             .await
     }
 
@@ -1466,6 +1589,26 @@ impl HostBook {
             entries,
             Repeats::NameOrAddress,
             Some(deadline.into()),
+            None,
+        )
+        .await
+    }
+
+    /// Saves selected file records only if their effective login still matches the preview.
+    /// A changed login aborts the entire inventory edit before it is persisted.
+    pub async fn import_file_rows_by(
+        &self,
+        group: &str,
+        rows: Vec<(ConfigHost, FileImportRow)>,
+        deadline: impl Into<ImportDeadline>,
+    ) -> Result<(ImportReport, Inventory), HostBookError> {
+        let (entries, expected): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        self.add_entries(
+            group,
+            entries,
+            Repeats::Name,
+            Some(deadline.into()),
+            Some(&expected),
         )
         .await
     }
@@ -1476,6 +1619,7 @@ impl HostBook {
         entries: Vec<ConfigHost>,
         repeats: Repeats,
         deadline: Option<ImportDeadline>,
+        expected: Option<&[FileImportRow]>,
     ) -> Result<(ImportReport, Inventory), HostBookError> {
         let mut ids = Vec::with_capacity(entries.len() + 1);
         for _ in 0..=entries.len() {
@@ -1516,7 +1660,7 @@ impl HostBook {
                     .map(|h| h.label.as_str().to_owned())
                     .collect();
                 let saved = (repeats == Repeats::NameOrAddress).then(|| Saved::of(inventory));
-                for (mut entry, id) in entries.into_iter().zip(ids) {
+                for (at, (mut entry, id)) in entries.into_iter().zip(ids).enumerate() {
                     let alias = entry.alias.clone();
                     if let Some(problem) = entry.problem {
                         report.skipped.push((alias, problem));
@@ -1562,6 +1706,10 @@ impl HostBook {
                     host.group = Some(folder_group(
                         inventory, &top, &folder, &mut made, &mut fresh,
                     )?);
+                    if let Some(rows) = expected {
+                        let fallback = self.link_settings(&host.id).identity;
+                        rows[at].check_login(inventory, &host, fallback.as_ref())?;
+                    }
                     let id = host.id.clone();
                     match inventory.put_host(host) {
                         Ok(()) => report.added.push(id),

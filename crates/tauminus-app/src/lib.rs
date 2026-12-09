@@ -24,6 +24,8 @@ mod git_changes;
 pub mod guard_broker;
 #[cfg(any(test, feature = "testing"))]
 pub mod helper_host;
+#[cfg(feature = "testing")]
+pub use tmux::herdr::tests::two_terminal_herdr_fixture;
 pub mod history;
 mod host_access;
 pub mod host_install;
@@ -60,6 +62,7 @@ pub mod workspaces;
 
 pub use connections::{
     AuthorizedTarget, Connections, DialPermit, Draft, LiveKey, Login, LoginError, LoginGate,
+    SavedLiveKey,
 };
 pub use files::{
     ConflictChoice, Direction, FileVersion, Files, FilesError, MAX_QUEUED, MAX_SESSIONS,
@@ -77,8 +80,8 @@ pub use host_access::{
     BookLogins, HostLoginError, LoginSource, PlainStaging, Routed, SshBroker, SshHosts,
 };
 pub use hosts::{
-    ConfigState, Duplicated, ForwardEdit, HostBook, HostBookError, IMPORT_GROUP, ImportReport,
-    PolicyMarks, Reading, config_states_in,
+    ConfigState, Duplicated, FileImportRow, ForwardEdit, HostBook, HostBookError, IMPORT_GROUP,
+    ImportReport, PolicyMarks, Reading, config_states_in,
 };
 pub use local::{LocalShells, UnknownShell};
 pub use mosh::{MoshOpenError, MoshSessions};
