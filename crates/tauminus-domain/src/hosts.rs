@@ -36,6 +36,28 @@ pub const MAX_GROUP_DEPTH: usize = 16;
 pub const MAX_HOSTS: usize = 10_000;
 pub const MAX_GROUPS: usize = 1_000;
 pub const MAX_TAGS: usize = 32;
+
+/// The saved destination before the selected vault identity supplies its username.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedEndpoint {
+    pub user: Option<UserName>,
+    pub host: HostName,
+    pub port: u16,
+}
+
+impl SshTarget<SavedEndpoint> {
+    /// Completes the destination after the caller is allowed to read its identity.
+    pub fn with_identity_user(self, user: Option<UserName>) -> Result<SshTarget, HostsError> {
+        let user = user
+            .or_else(|| self.destination.user.clone())
+            .ok_or(HostsError::MissingLocalUser)?;
+        Ok(self.map_destination(|d| Endpoint {
+            user,
+            host: d.host,
+            port: d.port,
+        }))
+    }
+}
 /// The tag that marks a production host: a red frame, and the guard on
 /// unless a setting turns it off.
 pub const PROD_TAG: &str = "prod";
@@ -972,6 +994,15 @@ impl Inventory {
         id: &HostId,
         local_user: impl Into<Option<&'a UserName>>,
     ) -> Result<SshTarget, HostsError> {
+        self.saved_route(id, local_user)?.with_identity_user(None)
+    }
+
+    /// Resolves jump accounts independently of the destination's vault identity.
+    pub fn saved_route<'a>(
+        &self,
+        id: &HostId,
+        local_user: impl Into<Option<&'a UserName>>,
+    ) -> Result<SshTarget<SavedEndpoint>, HostsError> {
         let local_user = local_user.into();
         let host = self
             .hosts
@@ -995,13 +1026,15 @@ impl Inventory {
             };
         }
         let invalid = |e: &dyn fmt::Display| HostsError::Target(e.to_string());
-        let user = nearest!(user)
-            .or(local_user)
-            .ok_or(HostsError::MissingLocalUser)?
-            .clone();
         let port = nearest!(port).copied().unwrap_or(22);
-        let destination =
-            Endpoint::new(user, host.address.clone(), port).map_err(|e| invalid(&e))?;
+        if port == 0 {
+            return Err(invalid(&NameError::Port));
+        }
+        let destination = SavedEndpoint {
+            user: nearest!(user).or(local_user).cloned(),
+            host: host.address.clone(),
+            port,
+        };
         let path = chain
             .iter()
             .find(|s| s.jumps.is_some() || s.route.is_some());

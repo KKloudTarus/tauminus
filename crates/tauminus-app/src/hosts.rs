@@ -792,8 +792,8 @@ impl HostBook {
                 }
                 let transport_changed = old.map(|host| host.protocol)
                     != new.map(|host| host.protocol)
-                    || before.resolve_route(id, user.as_ref()).ok()
-                        != inventory.resolve_route(id, user.as_ref()).ok()
+                    || before.saved_route(id, user.as_ref()).ok()
+                        != inventory.saved_route(id, user.as_ref()).ok()
                     || before.identity(id).ok() != inventory.identity(id).ok();
                 if transport_watched && transport_changed {
                     revision
@@ -1326,10 +1326,10 @@ impl HostBook {
     ///
     /// # Errors
     /// [`HostsError`] for an unknown host or an unusable default jump hop.
-    pub(crate) fn tune<'a>(
+    pub(crate) fn tune<'a, D>(
         &self,
         inventory: &Inventory,
-        target: &mut SshTarget,
+        target: &mut SshTarget<D>,
         id: &HostId,
         local_user: impl Into<Option<&'a UserName>>,
     ) -> Result<(), HostsError> {

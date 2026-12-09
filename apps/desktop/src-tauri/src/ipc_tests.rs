@@ -248,6 +248,97 @@ fn check_saved_ssh_user_and_jump_fallback(case: &str) {
             assert_eq!(refused["code"], "invalid_argument", "{id}: {refused}");
         }
     }
+    check_vault_user_and_jumps(&app, local);
+    if let Some(local) = local {
+        check_equal_saved_user_revision(&app, local);
+    }
+}
+
+fn check_vault_user_and_jumps(app: &App<tauri::test::MockRuntime>, local: Option<&str>) {
+    call(
+        app,
+        "vault_create",
+        json!({"password":"saved login fixture passphrase"}),
+    )
+    .unwrap();
+    let identity = call(
+        app,
+        "identity_save",
+        json!({"identity":{"name":"deploy login","user":"deploy"}}),
+    )
+    .unwrap();
+    call(
+        app,
+        "group_save",
+        json!({"group":{"id":"vault-group","name":"Vault group","settings":{"identity":identity}}}),
+    )
+    .unwrap();
+    for (id, jumps, expected) in [
+        ("vault-direct", json!([]), Some(None)),
+        ("vault-named", json!(["via@127.0.0.1"]), Some(Some("via"))),
+        ("vault-unnamed", json!(["127.0.0.1"]), local.map(Some)),
+    ] {
+        let host = json!({"id":id,"label":id,"address":"127.0.0.1","group":"vault-group",
+            "settings":{"jumps":jumps},"forwards":[{"label":"Fixture","kind":"dynamic","bind":"loopback","port":0}]});
+        let saved = call(app, "host_save", json!({"host":host})).unwrap();
+        let host_view = saved["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        call(app, "link_disable", json!({"id":id,"disabled":true})).unwrap();
+        let login = tauri::async_runtime::block_on(crate::ssh::login(
+            &app.state::<crate::hosts::Hosts>(),
+            &app.state::<Arc<tauminus_app::vault::Vault>>(),
+            &app.state::<crate::sync::Gate>(),
+            id,
+        ));
+        let refused = call(
+            app,
+            "forward_start",
+            json!({"host":id,"ruleId":host_view["forwards"][0]["id"],"onPrompt":"__CHANNEL__:1"}),
+        )
+        .unwrap_err();
+        if let Some(jump) = expected {
+            let target = login.unwrap().target;
+            assert_eq!(target.destination.user.as_str(), "deploy");
+            assert_eq!(target.jumps.first().map(|hop| hop.user.as_str()), jump);
+            assert_eq!(refused["code"], "not_allowed", "{refused}");
+            let preview = call(app, "host_login", json!({"host":host})).unwrap();
+            assert_eq!(preview["identity"]["user"], "deploy");
+        } else {
+            assert_eq!(refused["code"], "invalid_argument", "{refused}");
+            assert_eq!(
+                login.unwrap_err().message,
+                tauminus_domain::HostsError::MissingLocalUser.to_string()
+            );
+        }
+    }
+}
+
+fn check_equal_saved_user_revision(app: &App<tauri::test::MockRuntime>, local: &str) {
+    let mut host = json!({"id":"same-account","label":"Same account","address":"127.0.0.1","settings":{"user":local}});
+    call(app, "host_save", json!({"host":host})).unwrap();
+    let login = tauri::async_runtime::block_on(crate::ssh::login(
+        &app.state::<crate::hosts::Hosts>(),
+        &app.state::<Arc<tauminus_app::vault::Vault>>(),
+        &app.state::<crate::sync::Gate>(),
+        "same-account",
+    ))
+    .unwrap();
+    let key = tauminus_app::LiveKey::of(&login);
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let epoch = connections.host_epoch(&login.host);
+    host["settings"] = json!({});
+    call(app, "host_save", json!({"host":host})).unwrap();
+    connections.check_authorized(&key, epoch).unwrap();
+    host["settings"] = json!({"user":"different"});
+    call(app, "host_save", json!({"host":host})).unwrap();
+    assert!(matches!(
+        connections.check_authorized(&key, epoch),
+        Err(tauminus_app::ports::ConnectError::LoginChanged)
+    ));
 }
 
 #[test]

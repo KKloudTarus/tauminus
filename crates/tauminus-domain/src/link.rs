@@ -94,9 +94,9 @@ impl LinkSettings {
     ///
     /// # Errors
     /// [`HostsError::Target`] when a default hop is not a valid endpoint.
-    pub fn apply<'a>(
+    pub fn apply<'a, D>(
         &self,
-        target: &mut SshTarget,
+        target: &mut SshTarget<D>,
         path_set: bool,
         local_user: impl Into<Option<&'a UserName>>,
     ) -> Result<(), HostsError> {

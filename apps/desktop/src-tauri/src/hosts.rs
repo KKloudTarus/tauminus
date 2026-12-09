@@ -21,7 +21,7 @@ use tauri::State;
 
 use crate::forwards::{ForwardSpec, parse_rule, removed_rules};
 use crate::ipc::{CommandError, ErrorCode};
-use crate::ssh::{AuthMethodSpec, RouteSpec, SshTargetSpec, local_user};
+use crate::ssh::{AuthMethodSpec, RouteSpec, SshTargetSpec};
 
 /// The host book, or why it could not be opened. A damaged file is kept
 /// as it is and reported; the rest of the app works without saved hosts.
@@ -402,7 +402,7 @@ pub(crate) fn listed(book: &HostBook) -> HostsView {
 }
 
 fn view(inventory: &Inventory, revision: u64) -> HostsView {
-    let me = local_user().ok().and_then(|u| UserName::parse(&u).ok());
+    let me = crate::ssh::local_login_name();
     HostsView {
         revision: u32::try_from(revision).unwrap_or(u32::MAX),
         order: inventory
@@ -1192,8 +1192,8 @@ pub(crate) async fn host_test(
 /// `host` resolved as `host_save` would store it, in a copy of the saved
 /// list, so its groups and the Connections settings apply. Nothing is saved.
 async fn draft_of(book: &HostBook, host: Host) -> Result<tauminus_app::Draft, CommandError> {
-    let me = UserName::parse(&local_user()?).map_err(invalid)?;
-    tauminus_app::Login::draft(book, &me, |inventory| {
+    let me = crate::ssh::local_login_name();
+    tauminus_app::Login::draft(book, me.as_ref(), |inventory| {
         let id = host.id.clone();
         let keep = Keep {
             forwards: true,
@@ -1273,7 +1273,12 @@ pub(crate) async fn host_login(
         }
     };
     Ok(HostLoginView {
-        user: destination.user.as_str().to_owned(),
+        user: destination
+            .user
+            .as_ref()
+            .map(ToString::to_string)
+            .or_else(|| identity.as_ref()?.user.clone())
+            .ok_or_else(|| invalid(HostsError::MissingLocalUser))?,
         port: destination.port,
         methods: draft
             .target
@@ -1403,12 +1408,13 @@ fn stop_moved(forwards: &Forwards, before: &Inventory, after: &Inventory) {
 
 fn moved_hosts(before: &Inventory, after: &Inventory) -> Vec<HostId> {
     // The name a host without a user logs in as, as a connect resolves it.
-    let me = local_user().ok().and_then(|u| UserName::parse(&u).ok());
+    let me = crate::ssh::local_login_name();
     after
         .hosts()
         .filter(|host| before.host(&host.id).is_some())
         .filter(|host| {
-            before.resolve(&host.id, me.as_ref()) != after.resolve(&host.id, me.as_ref())
+            before.saved_route(&host.id, me.as_ref()) != after.saved_route(&host.id, me.as_ref())
+                || before.session(&host.id) != after.session(&host.id)
                 || before.identity(&host.id) != after.identity(&host.id)
         })
         .map(|host| host.id.clone())
