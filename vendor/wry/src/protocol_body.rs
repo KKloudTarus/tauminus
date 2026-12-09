@@ -28,6 +28,14 @@ pub(crate) fn bounded_ipc() -> bool {
 // on platform storage before its contents become a Rust allocation.
 pub(crate) const MAX_URI_BYTES: usize = (u16::MAX - 1) as usize;
 
+// HTTP extension methods are ASCII tokens. Keep room for them while bounding
+// the native string before a host with an IPC policy copies it into Rust.
+const MAX_METHOD_BYTES: usize = 64;
+
+pub(crate) fn method_limit() -> Option<usize> {
+  bounded_ipc().then_some(MAX_METHOD_BYTES)
+}
+
 #[cfg(target_os = "windows")]
 // The Windows workaround replaces each `protocol://` with
 // `https://protocol.`. Even a one-letter protocol grows from 4 to 10 bytes.
@@ -45,16 +53,41 @@ unsafe fn terminated_len<T: Copy + Default + PartialEq>(
 
 #[cfg(gtk)]
 pub(crate) unsafe fn gtk_uri(ptr: *const std::ffi::c_char) -> Option<http::Uri> {
+  unsafe {
+    gtk_field(ptr, bounded_ipc().then_some(MAX_URI_BYTES), |b| {
+      http::Uri::try_from(b).ok()
+    })
+  }
+}
+
+#[cfg(gtk)]
+pub(crate) unsafe fn gtk_method(
+  ptr: *const std::ffi::c_char,
+  limit: Option<usize>,
+) -> Option<http::Method> {
+  if ptr.is_null() {
+    return Some(http::Method::GET);
+  }
+  unsafe { gtk_field(ptr, limit, |b| http::Method::from_bytes(b).ok()) }
+}
+
+// WebKit owns the NUL-terminated field for the lifetime of the request.
+#[cfg(gtk)]
+unsafe fn gtk_field<T>(
+  ptr: *const std::ffi::c_char,
+  limit: Option<usize>,
+  parse: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
   if ptr.is_null() {
     return None;
   }
-  let bytes = if bounded_ipc() {
-    let len = unsafe { terminated_len(ptr, MAX_URI_BYTES) }?;
+  let bytes = if let Some(limit) = limit {
+    let len = unsafe { terminated_len(ptr, limit) }?;
     unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }
   } else {
     unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes()
   };
-  http::Uri::try_from(bytes).ok()
+  parse(bytes)
 }
 
 #[cfg(target_os = "windows")]
@@ -62,20 +95,28 @@ pub(crate) fn windows_uri(
   native: webview2_com::CoTaskMemPWSTR<'_>,
   limit: usize,
 ) -> Option<String> {
-  if !bounded_ipc() {
+  windows_string(native, bounded_ipc().then_some(limit))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_string(
+  native: webview2_com::CoTaskMemPWSTR<'_>,
+  limit: Option<usize>,
+) -> Option<String> {
+  let Some(limit) = limit else {
     return Some(native.to_string());
-  }
+  };
   let ptr = native.as_ref().as_pcwstr().as_ptr();
   if ptr.is_null() {
     return Some(String::new());
   }
   // WebView2 transfers a NUL-terminated UTF-16 allocation. The owner frees
   // it on every return path, including a refusal before conversion.
-  unsafe { bounded_utf16_uri(ptr, limit) }
+  unsafe { bounded_utf16_string(ptr, limit) }
 }
 
 #[cfg(any(target_os = "windows", test))]
-unsafe fn bounded_utf16_uri(ptr: *const u16, limit: usize) -> Option<String> {
+unsafe fn bounded_utf16_string(ptr: *const u16, limit: usize) -> Option<String> {
   let len = unsafe { terminated_len(ptr, limit) }?;
   let units = unsafe { std::slice::from_raw_parts(ptr, len) };
   let utf8_len = char::decode_utf16(units.iter().copied())
@@ -86,9 +127,17 @@ unsafe fn bounded_utf16_uri(ptr: *const u16, limit: usize) -> Option<String> {
 
 #[cfg(target_vendor = "apple")]
 pub(crate) fn apple_uri(native: &objc2_foundation::NSString) -> Option<String> {
+  apple_string(native, bounded_ipc().then_some(MAX_URI_BYTES))
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn apple_string(
+  native: &objc2_foundation::NSString,
+  limit: Option<usize>,
+) -> Option<String> {
   // length() counts UTF-16 units without converting. Only measure UTF-8
   // after bounding that work, and ask for the owned string last.
-  if bounded_ipc() && (native.length() > MAX_URI_BYTES || native.len() > MAX_URI_BYTES) {
+  if limit.is_some_and(|max| native.length() > max || native.len() > max) {
     return None;
   }
   Some(native.to_string())
@@ -165,6 +214,36 @@ mod tests {
 
   #[cfg(any(gtk, target_vendor = "apple", target_os = "windows"))]
   #[test]
+  fn native_method_limit_preserves_extension_methods_and_the_unbounded_default() {
+    set_reader(|_, _, _| Err(io::ErrorKind::Unsupported.into()), |_, _| {});
+    #[cfg(gtk)]
+    let read = |method: &str, limit| {
+      let native = std::ffi::CString::new(method).unwrap();
+      unsafe { gtk_method(native.as_ptr(), limit) }.map(|m| m.as_str().to_owned())
+    };
+    #[cfg(target_vendor = "apple")]
+    let read =
+      |method: &str, limit| apple_string(&objc2_foundation::NSString::from_str(method), limit);
+    #[cfg(target_os = "windows")]
+    let read =
+      |method: &str, limit| windows_string(webview2_com::CoTaskMemPWSTR::from(method), limit);
+
+    let mut extension = "X".repeat(MAX_METHOD_BYTES);
+    for method in ["POST", "VERSION-CONTROL", extension.as_str()] {
+      assert_eq!(read(method, method_limit()).as_deref(), Some(method));
+    }
+    extension.push('Y');
+    assert!(read(&extension, method_limit()).is_none());
+    assert_eq!(read(&extension, None).as_deref(), Some(extension.as_str()));
+    #[cfg(gtk)]
+    assert_eq!(
+      unsafe { gtk_method(std::ptr::null(), method_limit()) },
+      Some(http::Method::GET)
+    );
+  }
+
+  #[cfg(any(gtk, target_vendor = "apple", target_os = "windows"))]
+  #[test]
   fn native_uri_adapter_preserves_the_last_accepted_url_and_refuses_one_more_byte() {
     set_reader(|_, _, _| Err(io::ErrorKind::Unsupported.into()), |_, _| {});
     #[cfg(gtk)]
@@ -211,14 +290,14 @@ mod tests {
     let uri = "https://example.test/🦀";
     let native: Vec<u16> = uri.encode_utf16().chain([0]).collect();
     assert_eq!(
-      unsafe { bounded_utf16_uri(native.as_ptr(), uri.len()) }.as_deref(),
+      unsafe { bounded_utf16_string(native.as_ptr(), uri.len()) }.as_deref(),
       Some(uri)
     );
     assert_eq!(
-      unsafe { bounded_utf16_uri(native.as_ptr(), uri.len() - 1) },
+      unsafe { bounded_utf16_string(native.as_ptr(), uri.len() - 1) },
       None
     );
-    assert_eq!(unsafe { bounded_utf16_uri(native.as_ptr(), 4) }, None);
+    assert_eq!(unsafe { bounded_utf16_string(native.as_ptr(), 4) }, None);
   }
 
   #[cfg(target_os = "windows")]
@@ -233,7 +312,7 @@ mod tests {
     let mapped = crate::custom_protocol_workaround::apply_uri_work_around(&uri, "https", "a");
     let native: Vec<u16> = mapped.encode_utf16().chain([0]).collect();
     assert_eq!(
-      unsafe { bounded_utf16_uri(native.as_ptr(), MAX_MAPPED_URI_BYTES) }.as_deref(),
+      unsafe { bounded_utf16_string(native.as_ptr(), MAX_MAPPED_URI_BYTES) }.as_deref(),
       Some(mapped.as_str())
     );
     assert_eq!(

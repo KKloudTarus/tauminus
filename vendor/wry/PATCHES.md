@@ -22,6 +22,10 @@ before Wry restores it. Its intermediate representation has a separate native
 limit of three times the canonical URL limit. Windows checks COM-owned UTF-16
 buffers, macOS checks NSString lengths, and GTK borrows WebKit's C strings.
 
+With the policy installed, all three backends check custom-protocol HTTP
+methods against a 64-byte UTF-8 limit before copying or parsing them. The
+limit leaves room for extension methods such as `VERSION-CONTROL`.
+
 The patch can be removed when both the custom protocol and script-message
 APIs expose a pre-allocation hook on all three desktop backends. Preserve the
 application's bounds and transport contract tests when updating Wry.

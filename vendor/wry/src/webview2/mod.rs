@@ -1198,17 +1198,26 @@ impl InnerWebView {
         custom_protocol,
       );
       if crate::protocol_body::bounded_ipc() && path.len() > crate::protocol_body::MAX_URI_BYTES {
-        return Err(std::io::Error::new(
-          std::io::ErrorKind::InvalidData,
-          "request URI exceeds its bound",
-        ).into());
+        return Err(
+          std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request URI exceeds its bound",
+          )
+          .into(),
+        );
       }
       let mut request = Request::builder().uri(path);
 
       // Request method (GET, POST, PUT etc..)
       let mut method = PWSTR::null();
       webview_request.Method(&mut method)?;
-      let method = take_pwstr(method);
+      let limit = crate::protocol_body::method_limit();
+      let method = crate::protocol_body::windows_string(method.into(), limit).ok_or_else(|| {
+        std::io::Error::new(
+          std::io::ErrorKind::InvalidData,
+          "request method exceeds its bound",
+        )
+      })?;
       request = request.method(method.as_str());
 
       // Get all headers from the request

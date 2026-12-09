@@ -102,16 +102,19 @@ extern "C" fn start_task(
     let request = unsafe { task.request() };
     let url = request.URL().unwrap();
 
-    let uri = url
-      .absoluteString()
-      .and_then(|value| crate::protocol_body::apple_uri(&value));
-    let mut invalid_metadata = uri.is_none();
+    let uri_and_method = url.absoluteString().and_then(|value| {
+      let uri = crate::protocol_body::apple_uri(&value)?;
+      let method = request.HTTPMethod()?;
+      let method =
+        crate::protocol_body::apple_string(&method, crate::protocol_body::method_limit())?;
+      Some((uri, method))
+    });
+    let mut invalid_metadata = uri_and_method.is_none();
     let mut http_request = Request::builder();
-    if let Some(uri) = uri {
+    if let Some((uri, method)) = uri_and_method {
       #[cfg(feature = "tracing")]
       span.record("uri", &uri);
 
-      let method = request.HTTPMethod().unwrap().to_string();
       http_request = http_request.uri(uri).method(method.as_str());
       let mut metadata = crate::protocol_body::Metadata::default();
       if let Some(all_headers) = request.allHTTPHeaderFields() {

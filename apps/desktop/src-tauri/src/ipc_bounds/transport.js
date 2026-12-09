@@ -56,10 +56,10 @@
   async function send({ cmd, callback, error, payload, options }) {
     try {
       const uri = command => api.convertFileSrc(command, "ipc");
-      // Probe with a side-effect-free request. Once a real command has been
-      // submitted, a lost response must never execute the command a second time.
-      available ??= Promise.resolve().then(() => fetch(uri("transport"), { method: "OPTIONS" }))
-        .then(response => response.ok, () => false);
+      // HEAD needs no CORS preflight on WebView2. Tauri answers it with 405
+      // without dispatching a command. A lost POST must never be replayed.
+      available ??= Promise.resolve().then(() => fetch(uri("transport"), { method: "HEAD" }))
+        .then(response => response.status === 405, () => false);
       const headers = new Headers(options?.headers);
       if (cmd === "recording_save_checkpoints" && typeof payload?.checkpoints === "string") {
         headers.set("x-tauminus-recording-id", payload.id);

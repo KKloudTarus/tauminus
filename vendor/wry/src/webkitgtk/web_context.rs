@@ -188,8 +188,16 @@ impl WebContextExt for super::WebContext {
         #[cfg(feature = "tracing")]
         span.record("uri", tracing::field::display(&uri));
 
-        #[allow(unused_mut)]
-        let mut http_request = Request::builder().uri(uri).method("GET");
+        // The generated method getter copies WebKit's string before returning.
+        let method = unsafe {
+          let ptr = webkit2gtk_sys::webkit_uri_scheme_request_get_http_method(request.as_ptr());
+          crate::protocol_body::gtk_method(ptr, crate::protocol_body::method_limit())
+        };
+        let Some(method) = method else {
+          responder(crate::protocol_body::refused());
+          return;
+        };
+        let mut http_request = Request::builder().uri(uri).method(method);
 
         // Set request http headers
         let mut budget = crate::protocol_body::Metadata::default();
@@ -208,11 +216,6 @@ impl WebContextExt for super::WebContext {
               }
             });
           }
-        }
-
-        // Set request http method
-        if let Some(method) = request.http_method() {
-          http_request = http_request.method(method.as_str());
         }
 
         let body;

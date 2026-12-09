@@ -264,6 +264,7 @@ pub(crate) async fn recording_save_checkpoints(
     recordings: State<'_, Arc<Recordings>>,
     request: Request<'_>,
 ) -> Result<(), CommandError> {
+    static SAVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let (id, bytes) = match request.body() {
         InvokeBody::Raw(bytes) => {
             let id = request
@@ -293,7 +294,6 @@ pub(crate) async fn recording_save_checkpoints(
     }
     // Tauri lends the body. Keep at most one additional checkpoint buffer
     // alive through the blocking store write; control calls use no permit.
-    static SAVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _permit = SAVE
         .try_acquire()
         .map_err(|_| CommandError::new(ErrorCode::Busy, "another checkpoint save is running"))?;

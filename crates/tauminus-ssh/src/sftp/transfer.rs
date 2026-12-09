@@ -47,6 +47,13 @@ async fn canonical_location(sftp: &Sftp, path: &str) -> Result<(), SftpError> {
     }
 }
 
+async fn check_download_source(sftp: &Sftp, job: &Download) -> Result<(), SftpError> {
+    if job.local.held_by_selection() {
+        canonical_location(sftp, &job.remote).await?;
+    }
+    Ok(())
+}
+
 async fn upload_parent(sftp: &Sftp, job: &Upload) -> Result<(), SftpError> {
     if job.local.held_by_selection() {
         canonical_location(
@@ -66,9 +73,7 @@ pub(super) async fn download(
     interactive: bool,
     approval: Option<tauminus_app::FileVersion>,
 ) -> Result<DownloadReceipt, SftpError> {
-    if job.local.held_by_selection() {
-        canonical_location(sftp, &job.remote).await?;
-    }
+    check_download_source(sftp, job).await?;
     // One stat: the size it reports is the most this copies.
     let remote = sftp.stat_path(&job.remote).await?;
     if remote.kind != EntryKind::File {
@@ -84,9 +89,7 @@ pub(super) async fn download(
         total: remote.size,
         resumed_from: offset,
     });
-    if job.local.held_by_selection() {
-        canonical_location(sftp, &job.remote).await?;
-    }
+    check_download_source(sftp, job).await?;
     let handle = sftp
         .raw
         .open(
@@ -103,9 +106,7 @@ pub(super) async fn download(
     };
     let _ = sftp.raw.close(handle.as_str()).await;
     let copied = copied?;
-    if job.local.held_by_selection() {
-        canonical_location(sftp, &job.remote).await?;
-    }
+    check_download_source(sftp, job).await?;
     // The copy is the file only if the file did not change while it ran.
     let after = sftp.stat_path(&job.remote).await?;
     if after.size != remote.size || after.modified != remote.modified {

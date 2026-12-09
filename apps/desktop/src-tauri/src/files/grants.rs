@@ -54,27 +54,27 @@ impl Selection {
     fn same_location(&self, other: &Self) -> bool {
         match (self, other) {
             (
+                Self::Local { name, access, .. },
                 Self::Local {
-                    name: a, access: x, ..
+                    name: other_name,
+                    access: other_access,
+                    ..
                 },
-                Self::Local {
-                    name: b, access: y, ..
-                },
-            ) => a == b && x == y,
+            ) => name == other_name && access == other_access,
             (
                 Self::Remote {
-                    session: a,
-                    name: x,
-                    access: p,
+                    session,
+                    name,
+                    access,
                     ..
                 },
                 Self::Remote {
-                    session: b,
-                    name: y,
-                    access: q,
+                    session: other_session,
+                    name: other_name,
+                    access: other_access,
                     ..
                 },
-            ) => a == b && x == y && p == q,
+            ) => session == other_session && name == other_name && access == other_access,
             _ => false,
         }
     }
@@ -295,15 +295,18 @@ impl TransferGrants {
             .plans
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let released = plans
-            .live
-            .remove(&id)
-            .ok_or_else(|| invalid("This transfer selection has ended"))?;
-        plans.held -= released
-            .selections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len();
+        // IDs are issued once per process. A lost release reply can be retried
+        // even after a reload has retired the original selection.
+        if id == 0 || id > plans.next {
+            return Err(invalid("Unknown transfer selection"));
+        }
+        if let Some(released) = plans.live.remove(&id) {
+            plans.held -= released
+                .selections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
+        }
         Ok(id)
     }
 
@@ -651,24 +654,23 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
         if path.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
             return Err(invalid("The transfer location contains a control character"));
         }
-        let known = match id {
-            Some(session) => {
-                let path = remote_path(&path)?;
-                active
-                    .as_ref()
-                    .and_then(|plan| plan.remote_grant(session, path, access))
-            }
-            None => {
-                let path = local_path(&path)?;
-                active
-                    .as_ref()
-                    .and_then(|plan| plan.local_grant(&path, access).ok())
-                    .or_else(|| {
-                        (access == TransferAccess::Read)
-                            .then(|| grants.picked_source(&path))
-                            .flatten()
-                    })
-            }
+        let known = if let Some(session) = id {
+            let path = remote_path(&path)?;
+            active
+                .as_ref()
+                .and_then(|plan| plan.remote_grant(session, path, access))
+        } else {
+            let path = local_path(&path)?;
+            active
+                .as_ref()
+                .and_then(|plan| plan.local_grant(&path, access).ok())
+                .or_else(|| {
+                    if access == TransferAccess::Read {
+                        grants.picked_source(&path)
+                    } else {
+                        None
+                    }
+                })
         };
         if let Some(known) = known {
             retained.push(known);
@@ -679,9 +681,28 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
     if pending.is_empty() {
         return grants.retain_selection(generation, plan, retained, Vec::new());
     }
+    confirm_transfer(app.clone(), &files, id, access, &pending).await?;
+    if let Some(id) = id {
+        files.sftp(id.into())?;
+    }
+    let mut selected_locations = Vec::new();
+    for path in pending {
+        let selected = approved_selection(&files, id, &path, access).await?;
+        selected_locations.push(selected);
+    }
+    grants.retain_selection(generation, plan, retained, selected_locations)
+}
+
+async fn confirm_transfer<R: tauri::Runtime>(
+    dialog: tauri::AppHandle<R>,
+    files: &Files,
+    id: Option<u32>,
+    access: TransferAccess,
+    paths: &[String],
+) -> Result<(), CommandError> {
     // Display inert text first. Opening an unapproved path could itself
     // contact a network filesystem such as a Windows UNC share.
-    let names: Vec<_> = pending.iter().map(|path| format!("{path:?}")).collect();
+    let names: Vec<_> = paths.iter().map(|path| format!("{path:?}")).collect();
     let endpoint = match id {
         Some(id) => files.transfer_endpoint(id.into())?,
         None => "This computer".into(),
@@ -694,7 +715,7 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
         "Allow Tauminus to {action} on {endpoint} for this transfer?\n\n{}",
         names.join("\n")
     );
-    let dialog = app.clone();
+
     let approved = tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
         dialog
@@ -715,59 +736,60 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
             "Transfer access cancelled",
         ));
     }
-    if let Some(id) = id {
-        files.sftp(id.into())?;
-    }
-    let mut selected_locations = Vec::new();
-    for path in pending {
-        let selected = if let Some(session) = id {
-            let sftp = files.sftp(session.into())?;
-            let canonical = sftp.canonicalize(&path).await.map_err(sftp_failed)?;
-            if canonical != path {
-                return Err(unavailable());
-            }
-            let kind = sftp
-                .snapshot_metadata(&path)
-                .await
-                .map_err(sftp_failed)?
-                .ok_or_else(unavailable)?
-                .kind;
-            let directory = kind == EntryKind::Dir;
-            if !directory && (kind != EntryKind::File || access == TransferAccess::Write) {
-                return Err(unavailable());
-            }
-            Selection::Remote {
-                session,
-                name: canonical,
-                access,
-                directory,
-            }
-        } else {
-            let selected = native_selection(&path, access)?;
-            let Selection::Local {
-                name,
-                selected: local,
-                ..
-            } = &selected
-            else {
-                return Err(unavailable());
-            };
-            let canonical = match local {
-                Local::Directory(dir) => dir.canonical().to_owned(),
-                Local::File { parent, .. } => parent
-                    .canonical()
-                    .join(name.file_name().ok_or_else(unavailable)?),
-            };
-            if local_path(canonical.to_str().ok_or_else(unavailable)?)? != *name {
-                return Err(invalid(
-                    "The selected path resolves to a different location. Choose its canonical path or use the native picker.",
-                ));
-            }
-            selected
+    Ok(())
+}
+
+async fn approved_selection(
+    files: &Files,
+    id: Option<u32>,
+    path: &str,
+    access: TransferAccess,
+) -> Result<Selection, CommandError> {
+    if let Some(session) = id {
+        let sftp = files.sftp(session.into())?;
+        let canonical = sftp.canonicalize(path).await.map_err(sftp_failed)?;
+        if canonical != path {
+            return Err(unavailable());
+        }
+        let kind = sftp
+            .snapshot_metadata(path)
+            .await
+            .map_err(sftp_failed)?
+            .ok_or_else(unavailable)?
+            .kind;
+        let directory = kind == EntryKind::Dir;
+        if !directory && (kind != EntryKind::File || access == TransferAccess::Write) {
+            return Err(unavailable());
+        }
+        Ok(Selection::Remote {
+            session,
+            name: canonical,
+            access,
+            directory,
+        })
+    } else {
+        let selected = native_selection(path, access)?;
+        let Selection::Local {
+            name,
+            selected: local,
+            ..
+        } = &selected
+        else {
+            return Err(unavailable());
         };
-        selected_locations.push(selected);
+        let canonical = match local {
+            Local::Directory(dir) => dir.canonical().to_owned(),
+            Local::File { parent, .. } => parent
+                .canonical()
+                .join(name.file_name().ok_or_else(unavailable)?),
+        };
+        if local_path(canonical.to_str().ok_or_else(unavailable)?)? != *name {
+            return Err(invalid(
+                "The selected path resolves to a different location. Choose its canonical path or use the native picker.",
+            ));
+        }
+        Ok(selected)
     }
-    grants.retain_selection(generation, plan, retained, selected_locations)
 }
 
 #[cfg(test)]
@@ -808,7 +830,9 @@ mod tests {
         assert!(resolve(left, "/delivery", TransferAccess::Write).is_none());
         assert!(resolve(right, "/notes", TransferAccess::Read).is_none());
         let another = add("/notes", TransferAccess::Read);
-        grants.release_plan(Some(left)).unwrap();
+        assert_eq!(grants.release_plan(Some(left)).unwrap(), left);
+        assert_eq!(grants.release_plan(Some(left)).unwrap(), left);
+        assert!(grants.release_plan(Some(u32::MAX)).is_err());
         assert!(resolve(left, "/notes", TransferAccess::Read).is_none());
         assert!(resolve(another, "/notes", TransferAccess::Read).is_some());
         assert!(resolve(right, "/delivery", TransferAccess::Write).is_some());
@@ -883,7 +907,7 @@ mod tests {
             .retain_selection(generation, None, Vec::new(), vec![selection.clone()])
             .unwrap();
         grants.page_reloaded();
-        assert!(grants.release_plan(Some(plan)).is_err());
+        assert_eq!(grants.release_plan(Some(plan)).unwrap(), plan);
         assert!(
             grants
                 .retain_selection(generation, None, Vec::new(), vec![selection])

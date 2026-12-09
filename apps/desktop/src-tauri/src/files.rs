@@ -433,42 +433,7 @@ pub(crate) async fn sftp_change(
     plan: u32,
 ) -> Result<Option<DirectoryWork>, CommandError> {
     let grants = grants.plan(plan)?;
-    match &change {
-        ChangeSpec::TransferMkdir { parent, name, .. } => {
-            checked(name)?;
-            grants
-                .remote(&files, id, checked(parent)?, TransferAccess::Write)
-                .await?;
-        }
-        ChangeSpec::SealDirectory { .. } => {}
-        ChangeSpec::Chmod { path, .. } => {
-            let path = checked(path)?;
-            grants
-                .remote(&files, id, path, TransferAccess::Write)
-                .await?;
-        }
-        ChangeSpec::Mkdir { path }
-        | ChangeSpec::RemoveFile { path }
-        | ChangeSpec::RemoveDir { path } => {
-            let path = checked(path)?;
-            let parent = tauminus_domain::remote_parent(path)
-                .ok_or_else(|| invalid("Missing parent folder"))?;
-            grants
-                .remote(&files, id, parent, TransferAccess::Write)
-                .await?;
-        }
-        ChangeSpec::Rename { from, to } => {
-            let from = checked(from)?;
-            let to = checked(to)?;
-            for path in [from, to] {
-                let parent = tauminus_domain::remote_parent(path)
-                    .ok_or_else(|| invalid("Missing parent folder"))?;
-                grants
-                    .remote(&files, id, parent, TransferAccess::Write)
-                    .await?;
-            }
-        }
-    }
+    check_sftp_change(&grants, &files, id, &change).await?;
     let sftp = || files.sftp(session(id));
     let result = match &change {
         ChangeSpec::Mkdir { path } => {
@@ -532,6 +497,46 @@ pub(crate) async fn sftp_change(
         }
     };
     result.map(|()| None).map_err(sftp_failed)
+}
+
+async fn check_sftp_change(
+    plan: &grants::TransferPlan,
+    files: &Files,
+    id: u32,
+    change: &ChangeSpec,
+) -> Result<(), CommandError> {
+    match change {
+        ChangeSpec::TransferMkdir { parent, name, .. } => {
+            checked(name)?;
+            plan.remote(files, id, checked(parent)?, TransferAccess::Write)
+                .await?;
+        }
+        ChangeSpec::SealDirectory { .. } => {}
+        ChangeSpec::Chmod { path, .. } => {
+            let path = checked(path)?;
+            plan.remote(files, id, path, TransferAccess::Write).await?;
+        }
+        ChangeSpec::Mkdir { path }
+        | ChangeSpec::RemoveFile { path }
+        | ChangeSpec::RemoveDir { path } => {
+            let path = checked(path)?;
+            let parent = tauminus_domain::remote_parent(path)
+                .ok_or_else(|| invalid("Missing parent folder"))?;
+            plan.remote(files, id, parent, TransferAccess::Write)
+                .await?;
+        }
+        ChangeSpec::Rename { from, to } => {
+            let from = checked(from)?;
+            let to = checked(to)?;
+            for path in [from, to] {
+                let parent = tauminus_domain::remote_parent(path)
+                    .ok_or_else(|| invalid("Missing parent folder"))?;
+                plan.remote(files, id, parent, TransferAccess::Write)
+                    .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A folder on this machine. Links are listed as links, not followed.
@@ -637,46 +642,49 @@ pub(crate) async fn transfer_existing_entries(
             };
             entry.can_replace = Some(replaceable);
             if fingerprint && replaceable {
-                let version = if let Some(sftp) = &sftp {
-                    FileVersion::remote(
-                        sftp.as_ref(),
-                        &tauminus_domain::remote_join(folder, &entry.name),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                } else {
-                    let path = held
-                        .as_ref()
-                        .ok_or_else(|| invalid("Missing local destination"))?
-                        .child(&entry.name);
-                    tokio::task::spawn_blocking(move || {
-                        FileVersion::read_local_with(
-                            &path,
-                            tauminus_pty::open_regular_transfer_file,
-                        )
-                    })
-                    .await
-                    .map_err(invalid)?
-                    .ok()
-                    .flatten()
-                };
-                if let Some(version) = version {
-                    entry.size = as_number(version.size);
-                    entry.modified = version.modified.map(as_number);
-                    entry.mode = version.mode;
-                    let mut digest = String::with_capacity(64);
-                    for byte in version.digest {
-                        use std::fmt::Write as _;
-                        let _ = write!(digest, "{byte:02x}");
-                    }
-                    entry.digest = Some(digest);
-                }
+                attach_fingerprint(&mut entry, folder, held.as_ref(), sftp.as_deref()).await?;
             }
             existing.push(entry);
         }
     }
     Ok(existing)
+}
+
+async fn attach_fingerprint(
+    entry: &mut EntryView,
+    folder: &str,
+    held: Option<&tauminus_app::ports::TransferLocalPath>,
+    sftp: Option<&dyn tauminus_app::ports::SftpPort>,
+) -> Result<(), CommandError> {
+    let version = if let Some(sftp) = sftp {
+        FileVersion::remote(sftp, &tauminus_domain::remote_join(folder, &entry.name))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        let path = held
+            .ok_or_else(|| invalid("Missing local destination"))?
+            .child(&entry.name);
+        tokio::task::spawn_blocking(move || {
+            FileVersion::read_local_with(&path, tauminus_pty::open_regular_transfer_file)
+        })
+        .await
+        .map_err(invalid)?
+        .ok()
+        .flatten()
+    };
+    if let Some(version) = version {
+        entry.size = as_number(version.size);
+        entry.modified = version.modified.map(as_number);
+        entry.mode = version.mode;
+        let mut digest = String::with_capacity(64);
+        for byte in version.digest {
+            use std::fmt::Write as _;
+            let _ = write!(digest, "{byte:02x}");
+        }
+        entry.digest = Some(digest);
+    }
+    Ok(())
 }
 
 /// Inspects only the selected local path without following its final symlink.
@@ -807,6 +815,10 @@ pub(crate) async fn transfer_download(
 /// Copies a local file into a remote folder under its name.
 #[tauri::command]
 #[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri injects transfer services separately from wire arguments"
+)]
 pub(crate) async fn transfer_upload(
     grants: State<'_, TransferGrants>,
     files: State<'_, Arc<Files>>,
@@ -834,6 +846,10 @@ pub(crate) async fn transfer_upload(
 /// The bytes stream through this machine and touch no file on it.
 #[tauri::command]
 #[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri injects transfer services separately from wire arguments"
+)]
 pub(crate) async fn transfer_copy(
     grants: State<'_, TransferGrants>,
     files: State<'_, Arc<Files>>,

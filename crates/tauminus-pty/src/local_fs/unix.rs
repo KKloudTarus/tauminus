@@ -51,18 +51,26 @@ impl LocalCopyStage {
     /// Prepare an unpublished child path under a protected directory.
     pub fn create(parent: &Path, name: &OsStr) -> io::Result<Self> {
         super::check_copy_name(name)?;
-        Self::create_with(parent, name, || Ok(()))
+        let target = File::open(parent)?;
+        Self::create_with(target, &parent.canonicalize()?, name, || Ok(()))
+    }
+
+    pub(super) fn in_root(root: &Root, name: &OsStr) -> io::Result<Self> {
+        super::check_copy_name(name)?;
+        // Publication stays relative to the selected directory, even if its
+        // displayed name changes. Only the private staging search needs a path.
+        Self::create_with(root.dir.try_clone()?, &root.canonical, name, || Ok(()))
     }
 
     fn create_with(
+        target: File,
         parent: &Path,
         name: &OsStr,
         before_open: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt as _;
-        let target = File::open(parent)?;
-        let parent = parent.canonicalize()?;
-        let device = target.metadata()?.dev();
+        let selected = target.metadata()?;
+        let device = selected.dev();
         let mut failure = io::Error::new(
             io::ErrorKind::PermissionDenied,
             "No protected staging directory on the destination filesystem",
@@ -77,6 +85,9 @@ impl LocalCopyStage {
             let Some(base) = protected_copy_base(path, device)? else {
                 continue;
             };
+            if path == parent && base.metadata()?.ino() != selected.ino() {
+                continue;
+            }
             let holder_name = OsString::from(super::copy_stage_name());
             let holder_path = path.join(&holder_name);
             let private = Mode::from_bits_truncate(0o700);
@@ -257,9 +268,12 @@ fn directory_copy_changes_only_its_stage_when_the_destination_appears_before_ope
     fs::create_dir(&shared).unwrap();
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
     let target = shared.join("copy");
-    let stage = LocalCopyStage::create_with(&shared, OsStr::new("copy"), || {
-        fs::DirBuilder::new().mode(0o700).create(&target)
-    })
+    let stage = LocalCopyStage::create_with(
+        File::open(&shared).unwrap(),
+        &shared.canonicalize().unwrap(),
+        OsStr::new("copy"),
+        || fs::DirBuilder::new().mode(0o700).create(&target),
+    )
     .unwrap();
     assert!(!stage.path().starts_with(&shared));
     fs::write(stage.path().join("child"), b"complete").unwrap();

@@ -270,7 +270,7 @@ impl Body {
     }
 }
 
-/// Wry calls this before taking ownership of the native stream or NSData.
+/// Wry calls this before taking ownership of the native stream or `NSData`.
 pub(crate) fn read_body(
     request: &Builder,
     reader: &mut dyn Read,

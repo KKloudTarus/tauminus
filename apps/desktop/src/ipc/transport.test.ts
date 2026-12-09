@@ -110,14 +110,14 @@ it("a definitive refusal calls the error callback exactly once without retrying"
   const attempts: string[] = [];
   const receiver = fixture(async (_url, options) => {
     attempts.push(String(options?.method));
-    if (options?.method === "OPTIONS") return new Response(null, { status: 200 });
+    if (options?.method === "HEAD") return new Response(null, { status: 405 });
     return Response.json(
       { code: "invalid_argument" },
       { status: 413, headers: { "Tauri-Response": "error" } },
     );
   });
   await receiver.send({ cmd: "hosts_list", callback: 1, error: 2, payload: {} });
-  expect(attempts).toEqual(["OPTIONS", "POST"]);
+  expect(attempts).toEqual(["HEAD", "POST"]);
   expect(receiver.runCallback.mock.calls).toEqual([[2, { code: "invalid_argument" }]]);
   expect(receiver.postMessage).not.toHaveBeenCalled();
 });

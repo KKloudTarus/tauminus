@@ -63,7 +63,7 @@ impl TransferDirectory {
         }
         #[cfg(unix)]
         {
-            super::LocalCopyStage::create(&self.io_path().map_err(std::io::Error::other)?, name)
+            super::LocalCopyStage::in_root(&self.0, name)
         }
     }
 
@@ -153,6 +153,14 @@ mod tests {
                 b"agenda"
             );
             assert!(!root.join("notes/second").exists());
+            let stage = notes.stage("inbox".as_ref()).unwrap();
+            std::fs::write(stage.path().join("entry"), b"minutes").unwrap();
+            stage.publish().unwrap();
+            assert_eq!(
+                std::fs::read(published.join("notes/inbox/entry")).unwrap(),
+                b"minutes"
+            );
+            assert!(!root.join("notes/inbox").exists());
         }
     }
 }

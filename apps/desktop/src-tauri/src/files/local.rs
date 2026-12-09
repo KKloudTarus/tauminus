@@ -56,10 +56,10 @@ pub(crate) async fn local_change(
             .map_err(invalid)?;
         let folder = grants.folder(&files, parent)?.0;
         let child = folder.child(name);
-        *path = child
+        child
             .to_str()
             .ok_or_else(|| invalid("Invalid local path"))?
-            .to_owned();
+            .clone_into(path);
         held.push(child);
         Ok(())
     };
@@ -69,10 +69,10 @@ pub(crate) async fn local_change(
             checked(name)?;
             let (folder, directory) = grants.folder(&files, checked(parent)?)?;
             published = Some((folder.child(name), directory));
-            *parent = folder
+            folder
                 .to_str()
                 .ok_or_else(|| invalid("Invalid local path"))?
-                .to_owned();
+                .clone_into(parent);
             held.push(folder);
         }
         ChangeSpec::Mkdir { path }
@@ -211,10 +211,14 @@ async fn apply_change_at(
                 #[cfg(unix)]
                 {
                     use nix::sys::stat::{FchmodatFlags, Mode, fchmodat};
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "the 0o7777 check fits every supported native mode_t"
+                    )]
                     fchmodat(
                         None,
                         Path::new(checked(&path)?),
-                        Mode::from_bits_truncate(mode.try_into().map_err(invalid)?),
+                        Mode::from_bits_truncate(mode as _),
                         FchmodatFlags::NoFollowSymlink,
                     )
                     .map_err(std::io::Error::from)
@@ -402,6 +406,10 @@ pub(crate) async fn transfer_pick<R: tauri::Runtime>(
 /// Queues a local file through the same anchored reader used for project downloads.
 #[tauri::command(async)]
 #[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects its state and deserializes owned command arguments"
+)]
 pub(crate) fn transfer_local(
     grants: State<'_, TransferGrants>,
     files: State<'_, Arc<Files>>,

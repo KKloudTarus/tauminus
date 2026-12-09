@@ -125,7 +125,19 @@ async function withPlan<T>(
     if (plan === null) throw new Error("Choose a transfer location first.");
     return await action(plan);
   } finally {
-    if (plan !== null) await authorize(null, [], "read", plan);
+    if (plan !== null) {
+      // The protocol may lose a reply as the transport switches to fallback. Releasing
+      // the same plan is idempotent. Cleanup must preserve the result of the actual job.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- retry only after a failed release.
+          await authorize(null, [], "read", plan);
+          break;
+        } catch {
+          // Navigation also retires all plans held by the departing document.
+        }
+      }
+    }
   }
 }
 
