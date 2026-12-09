@@ -107,6 +107,17 @@ export async function mixedLoad<T>(
   let session: TerminalSession | undefined;
   let sftp: number | undefined;
   let transfer: number | undefined;
+  let cursorQueries = 0;
+  let answeredQueries = 0;
+  let outputTail = "";
+  const decoder = new TextDecoder();
+  const answerCursorQueries = () => {
+    if (!session) return;
+    while (answeredQueries < cursorQueries) {
+      answeredQueries += 1;
+      void session.write("\x1b[1;1R").catch(() => {});
+    }
+  };
   try {
     session = await tauriSessions.open(
       {
@@ -126,12 +137,19 @@ export async function mixedLoad<T>(
       {
         onOutput(data) {
           outputBytes += data.byteLength;
+          outputTail = `${outputTail}${decoder.decode(data, { stream: true })}`.slice(-16);
+          while (outputTail.includes("\x1b[6n")) {
+            cursorQueries += 1;
+            outputTail = outputTail.replace("\x1b[6n", "");
+          }
+          answerCursorQueries();
         },
         onExit() {
           exited = true;
         },
       },
     );
+    answerCursorQueries();
     if (!session.agentKey) throw new Error("Mixed-load agent opened without a key");
     const agent = agentKeyId(session.agentKey);
     const working = () => {
@@ -144,7 +162,7 @@ export async function mixedLoad<T>(
         row.source === "osc7501"
       );
     };
-    const readyBy = now() + 20_000;
+    const readyBy = now() + 45_000;
     while (!working() && now() < readyBy) {
       if (exited) break;
       // oxlint-disable-next-line no-await-in-loop -- wait for native list evidence from this process

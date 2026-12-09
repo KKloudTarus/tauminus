@@ -215,6 +215,45 @@ class MacosProcessTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "ambiguous"):
                     parse_macos_ps(10, "\n".join((self.desktop, self.network, self.content, extra)))
 
+    def test_ignores_macos_safari_background_daemons_without_owners(self):
+        sync_agent = (
+            f"  20  1 {self.start} 512 "
+            "/System/Library/CoreServices/SafariSupport.bundle/Contents/MacOS/SafariBookmarksSyncAgent "
+            "/System/Library/CoreServices/SafariSupport.bundle/Contents/MacOS/SafariBookmarksSyncAgent"
+        )
+        safe_browsing = (
+            f"  21  1 {self.start} 512 "
+            "/System/Library/PrivateFrameworks/SafariSafeBrowsing.framework/Versions/A/com.apple.Safari.SafeBrowsing.Service "
+            "/System/Library/PrivateFrameworks/SafariSafeBrowsing.framework/Versions/A/com.apple.Safari.SafeBrowsing.Service"
+        )
+        backend, webview = parse_macos_ps(
+            10,
+            "\n".join((self.desktop, self.network, self.content, sync_agent, safe_browsing)),
+        )
+        self.assertEqual(backend, {(10, self.start): (0, 512, "/tmp/tauminus-desktop")})
+        self.assertEqual(webview, {
+            (11, self.start): (0, 768, "/XPC/com.apple.WebKit.Networking"),
+            (12, self.start): (0, 1024, "WebContent"),
+        })
+
+        safari = (
+            f"  22  1 {self.start} 4096 "
+            "/Applications/Safari.app/Contents/MacOS/Safari "
+            "/Applications/Safari.app/Contents/MacOS/Safari"
+        )
+        safari_tp = (
+            f"  23  1 {self.start} 4096 "
+            "/Applications/Safari Technology Preview.app/Contents/MacOS/Safari Technology Preview "
+            "/Applications/Safari Technology Preview.app/Contents/MacOS/Safari Technology Preview"
+        )
+        for foreign in (safari, safari_tp):
+            with self.subTest(foreign=foreign):
+                with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                    parse_macos_ps(
+                        10,
+                        "\n".join((self.desktop, self.network, self.content, sync_agent, safe_browsing, foreign)),
+                    )
+
     def test_rejects_duplicate_webkit_roles_without_owners(self):
         extra_content = f"  14  1 {self.start} 1024 WebContent /XPC/com.apple.WebKit.WebContent"
         extra_network = f"  15  1 {self.start} 768 /XPC/com.apple.WebKit.Networking /XPC/com.apple.WebKit.Networking"

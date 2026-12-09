@@ -42,7 +42,26 @@ MACOS_PS_ROW = re.compile(
     r"^\s*(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(\d+)\s+(\S+)\s*(.*)$"
 )
 # Every mutable host that can run a WebKit content process outside our desktop.
-MACOS_FOREIGN_WEBKIT_HOSTS = ("safari", "minibrowser", "webkittestrunner")
+MACOS_FOREIGN_WEBKIT_HOSTS = frozenset({"tauminus-desktop", "safari", "minibrowser", "webkittestrunner"})
+MACOS_FOREIGN_WEBKIT_BUNDLES = (
+    "/safari.app/",
+    "/safari technology preview.app/",
+    "/minibrowser.app/",
+    "/webkittestrunner.app/",
+)
+
+
+def _is_foreign_macos_webkit_host(comm, args):
+    exec_names = {Path(comm).name.lower()}
+    arg_tokens = args.split()
+    if arg_tokens:
+        exec_names.add(Path(arg_tokens[0]).name.lower())
+    if exec_names & MACOS_FOREIGN_WEBKIT_HOSTS:
+        return True
+    row_lower = f"{comm} {args}".lower()
+    return "com.apple.webkit" not in row_lower and any(
+        bundle in row_lower for bundle in MACOS_FOREIGN_WEBKIT_BUNDLES
+    )
 
 
 def macos_webkit_snapshot(text=None):
@@ -95,7 +114,7 @@ def parse_macos_ps(root_pid, text, pre_existing=frozenset(), owners=None):
             backend[(pid, start)] = (0, int(rss), comm)
             continue
         row = f"{comm} {args}"
-        if "tauminus-desktop" in row or any(host in row.lower() for host in MACOS_FOREIGN_WEBKIT_HOSTS):
+        if _is_foreign_macos_webkit_host(comm, args):
             # A second desktop instance or another WebKit browser would make unattributed WebKit ambiguous.
             foreign = True
         if "com.apple.WebKit" not in comm and "com.apple.WebKit" not in args:
@@ -495,12 +514,22 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                 threading.Thread(target=focus_macos, args=(app,), daemon=True).start()
             try:
                 deadline = time.monotonic() + 360
+                last_sample_error = None
                 while not raw.exists():
                     if app.poll() is not None or time.monotonic() >= deadline:
+                        if last_sample_error:
+                            report["lastSampleError"] = last_sample_error
+                        if macos:
+                            with suppress(OSError), (out / "macos-ps-debug.txt").open("wb") as debug:
+                                best_effort_command(
+                                    ["ps", "-ww", "-axo", "pid=,ppid=,lstart=,rss=,comm=,args="],
+                                    debug,
+                                )
                         raise RuntimeError(f"mixed report missing, desktop exit {app.poll()}")
                     try:
                         backend, web = sample_processes(app.pid, pre_existing)
-                    except RuntimeError:
+                    except RuntimeError as error:
+                        last_sample_error = str(error)
                         # The webview has not started or has disappeared. Record the gap.
                         sample = [round(time.time() * 1000), 0, 0, ""]
                     else:
@@ -633,7 +662,7 @@ def main():
                 sftp_server = xtask.parent / "examples" / executable
             if sftp_server is not None:
                 sftp_server = sftp_server.resolve(strict=True)
-            measure(args.binary.resolve(strict=True), xtask, out, Path(temp), report, sftp_server)
+            measure(args.binary.resolve(strict=True), xtask, out, Path(temp).resolve(), report, sftp_server)
             report["failed"] = check(report)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
             report["failed"] = [str(error)]
