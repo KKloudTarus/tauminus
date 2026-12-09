@@ -423,14 +423,9 @@ fn view(inventory: &Inventory, revision: u64) -> HostsView {
             .fallback_hosts()
             .into_iter()
             .map(|h| {
-                let resolved = me
-                    .as_ref()
-                    .ok_or_else(|| "the local user name is unknown".to_owned())
-                    .and_then(|me| {
-                        inventory
-                            .resolve_route(&h.id, me)
-                            .map_err(|e| e.to_string())
-                    });
+                let resolved = inventory
+                    .resolve_route(&h.id, me.as_ref())
+                    .map_err(|e| e.to_string());
                 let forwards_agent = inventory.forwards_agent(&h.id).unwrap_or(false);
                 let (target, problem) = if h.protocol == Protocol::Telnet {
                     let problem = inventory.telnet_target(&h.id).err();
@@ -1408,14 +1403,12 @@ fn stop_moved(forwards: &Forwards, before: &Inventory, after: &Inventory) {
 
 fn moved_hosts(before: &Inventory, after: &Inventory) -> Vec<HostId> {
     // The name a host without a user logs in as, as a connect resolves it.
-    let Some(me) = local_user().ok().and_then(|u| UserName::parse(&u).ok()) else {
-        return Vec::new();
-    };
+    let me = local_user().ok().and_then(|u| UserName::parse(&u).ok());
     after
         .hosts()
         .filter(|host| before.host(&host.id).is_some())
         .filter(|host| {
-            before.resolve(&host.id, &me) != after.resolve(&host.id, &me)
+            before.resolve(&host.id, me.as_ref()) != after.resolve(&host.id, me.as_ref())
                 || before.identity(&host.id) != after.identity(&host.id)
         })
         .map(|host| host.id.clone())

@@ -705,8 +705,14 @@ pub(crate) async fn login(
     let invalid =
         |e: &dyn std::fmt::Display| CommandError::new(ErrorCode::InvalidArgument, e.to_string());
     let id = HostId::parse(id).map_err(|e| invalid(&e))?;
-    let me = UserName::parse(&local_user()?).map_err(|e| invalid(&e))?;
-    let resolved = Login::resolve_gated(hosts.book()?, vault, &id, &me, Some(gate)).await;
+    let book = hosts.book()?;
+    let resolved = match Login::resolve_gated(book, vault, &id, None, Some(gate)).await {
+        Err(LoginError::Hosts(tauminus_domain::HostsError::MissingLocalUser)) => {
+            let me = UserName::parse(&local_user()?).map_err(|e| invalid(&e))?;
+            Login::resolve_gated(book, vault, &id, &me, Some(gate)).await
+        }
+        result => result,
+    };
     let login = match resolved {
         Ok(login) => login,
         // The gate refused before a credential was read. Asking it again gives

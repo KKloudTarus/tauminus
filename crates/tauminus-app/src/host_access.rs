@@ -192,10 +192,7 @@ impl std::fmt::Debug for BookLogins {
 impl LoginSource for BookLogins {
     fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
         Box::pin(async move {
-            let user = self
-                .local_user
-                .as_ref()
-                .ok_or_else(|| "the local user name is unknown".to_owned())?;
+            let user = self.local_user.as_ref();
             Login::resolve_gated(&self.book, &self.vault, host, user, self.gate.as_deref())
                 .await
                 .map_err(|e| e.to_string())
@@ -204,10 +201,7 @@ impl LoginSource for BookLogins {
 
     fn live_key<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
         Box::pin(async move {
-            let user = self
-                .local_user
-                .as_ref()
-                .ok_or_else(|| "the local user name is unknown".to_owned())?;
+            let user = self.local_user.as_ref();
             LiveKey::resolve(&self.book, host, user)
                 .await
                 .map_err(|e| e.to_string())

@@ -158,13 +158,14 @@ impl Login {
 
     /// [`resolve`](Self::resolve) with `gate` asked before the identity's
     /// credentials are read.
-    pub async fn resolve_gated(
+    pub async fn resolve_gated<'a>(
         book: &HostBook,
         vault: &Vault,
         host: &HostId,
-        local_user: &UserName,
+        local_user: impl Into<Option<&'a UserName>>,
         gate: Option<&dyn LoginGate>,
     ) -> Result<Self, LoginError> {
+        let local_user = local_user.into();
         Self::resolve_with(book, vault, host, gate, |book, inventory| {
             let mut target = inventory.resolve(host, local_user)?;
             book.tune(inventory, &mut target, host, local_user)?;
@@ -185,13 +186,14 @@ impl Login {
 
     /// [`resolve_transport`](Self::resolve_transport) with `gate` asked
     /// before the identity's credentials are read.
-    pub async fn resolve_transport_gated(
+    pub async fn resolve_transport_gated<'a>(
         book: &HostBook,
         vault: &Vault,
         host: &HostId,
-        local_user: &UserName,
+        local_user: impl Into<Option<&'a UserName>>,
         gate: Option<&dyn LoginGate>,
     ) -> Result<Self, LoginError> {
+        let local_user = local_user.into();
         Self::resolve_with(book, vault, host, gate, |book, inventory| {
             let mut target = inventory.resolve_route(host, local_user)?;
             book.tune(inventory, &mut target, host, local_user)?;
@@ -368,11 +370,12 @@ impl LiveKey {
     /// Reads the host book only: a lookup that must not count as use of
     /// the vault (a tree row asking for its forge mark) or must work while
     /// it is locked.
-    pub async fn resolve(
+    pub async fn resolve<'a>(
         book: &HostBook,
         host: &HostId,
-        local_user: &UserName,
+        local_user: impl Into<Option<&'a UserName>>,
     ) -> Result<Self, HostsError> {
+        let local_user = local_user.into();
         let inventory = book.reading().await;
         let mut target = inventory.resolve_route(host, local_user)?;
         book.tune(&inventory, &mut target, host, local_user)?;

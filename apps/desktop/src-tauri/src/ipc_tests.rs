@@ -123,6 +123,130 @@ fn forwards_status_returns_the_failed_rule_to_the_webview() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs each username environment in an isolated child process"
+)]
+fn saved_ssh_user_and_jump_fallback_reach_the_connection_checks() {
+    const CASE: &str = "TAUMINUS_TEST_SAVED_SSH_USER_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        let name = "ipc_tests::saved_ssh_user_and_jump_fallback_reach_the_connection_checks";
+        for case in ["missing", "known"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", name, "--nocapture", "--color", "never"])
+                .env(CASE, case);
+            for variable in ["USER", "LOGNAME", "USERNAME"] {
+                child.env_remove(variable);
+            }
+            if case == "known" {
+                child.env("LOGNAME", "local-fixture");
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed;"),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    let local = (case == "known").then_some("local-fixture");
+    let (app, _scratch) = app("saved-ssh-user");
+    call(
+        &app,
+        "group_save",
+        json!({"group": {
+            "id": "team", "name": "Team", "settings": {"user": "team-user"}
+        }}),
+    )
+    .unwrap();
+    for (id, group, settings, destination, jump) in [
+        (
+            "explicit",
+            Some("team"),
+            json!({"user": "host-user"}),
+            Some("host-user"),
+            None,
+        ),
+        (
+            "inherited",
+            Some("team"),
+            json!({}),
+            Some("team-user"),
+            None,
+        ),
+        ("fallback", None, json!({}), local, None),
+        (
+            "named-hop",
+            None,
+            json!({"user": "host-user", "jumps": ["hop-user@127.0.0.1"]}),
+            Some("host-user"),
+            Some("hop-user"),
+        ),
+        (
+            "local-hop",
+            None,
+            json!({"user": "host-user", "jumps": ["127.0.0.1"]}),
+            local.map(|_| "host-user"),
+            local,
+        ),
+    ] {
+        let saved = call(
+            &app,
+            "host_save",
+            json!({"host": {
+                "id": id, "label": id, "address": "127.0.0.1", "group": group, "settings": settings,
+                "forwards": [{"label": "Fixture", "kind": "dynamic", "bind": "loopback", "port": 0}]
+            }}),
+        )
+        .unwrap();
+        call(&app, "link_disable", json!({"id": id, "disabled": true})).unwrap();
+        let login = tauri::async_runtime::block_on(crate::ssh::login(
+            &app.state::<crate::hosts::Hosts>(),
+            &app.state::<Arc<tauminus_app::vault::Vault>>(),
+            &app.state::<crate::sync::Gate>(),
+            id,
+        ));
+        let host = saved["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == id)
+            .unwrap();
+        let refused = call(
+            &app,
+            "forward_start",
+            json!({
+                "host": id, "ruleId": host["forwards"][0]["id"], "onPrompt": "__CHANNEL__:1"
+            }),
+        )
+        .unwrap_err();
+        if let Some(destination) = destination {
+            let target = login.unwrap().target;
+            assert_eq!(target.destination.user.as_str(), destination, "{id}");
+            assert_eq!(
+                target.jumps.first().map(|hop| hop.user.as_str()),
+                jump,
+                "{id}"
+            );
+            assert_eq!(host["target"]["destination"]["user"], destination);
+            assert_eq!(refused["code"], "not_allowed", "{id}: {refused}");
+        } else {
+            assert_eq!(
+                login.unwrap_err().message,
+                "no user name given and the local one is unknown"
+            );
+            assert!(host["target"].is_null());
+            assert_eq!(refused["code"], "invalid_argument", "{id}: {refused}");
+        }
+    }
+}
+
+#[test]
 fn history_ipc_hides_a_token_in_search_output_and_recent_commands() {
     const MASTER: &str = "fixture-228-history-master";
     const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";

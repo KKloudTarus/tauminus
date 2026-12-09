@@ -67,6 +67,8 @@ pub enum HostsError {
     TooDeep,
     #[error("at most {MAX_HOSTS} hosts and {MAX_GROUPS} groups")]
     TooMany,
+    #[error("no user name given and the local one is unknown")]
+    MissingLocalUser,
     #[error("invalid connection settings: {0}")]
     Target(String),
     #[error("prod guard: {0}")]
@@ -953,7 +955,11 @@ impl Inventory {
         })
     }
 
-    pub fn resolve(&self, id: &HostId, local_user: &UserName) -> Result<SshTarget, HostsError> {
+    pub fn resolve<'a>(
+        &self,
+        id: &HostId,
+        local_user: impl Into<Option<&'a UserName>>,
+    ) -> Result<SshTarget, HostsError> {
         let mut target = self.resolve_route(id, local_user)?;
         target.session = self.session(id)?;
         Ok(target)
@@ -961,11 +967,12 @@ impl Inventory {
 
     /// [`Inventory::resolve`] without the session options: what the host
     /// list shows. O(d).
-    pub fn resolve_route(
+    pub fn resolve_route<'a>(
         &self,
         id: &HostId,
-        local_user: &UserName,
+        local_user: impl Into<Option<&'a UserName>>,
     ) -> Result<SshTarget, HostsError> {
+        let local_user = local_user.into();
         let host = self
             .hosts
             .get(id)
@@ -988,7 +995,10 @@ impl Inventory {
             };
         }
         let invalid = |e: &dyn fmt::Display| HostsError::Target(e.to_string());
-        let user = nearest!(user).unwrap_or(local_user).clone();
+        let user = nearest!(user)
+            .or(local_user)
+            .ok_or(HostsError::MissingLocalUser)?
+            .clone();
         let port = nearest!(port).copied().unwrap_or(22);
         let destination =
             Endpoint::new(user, host.address.clone(), port).map_err(|e| invalid(&e))?;
@@ -1000,7 +1010,12 @@ impl Inventory {
             .unwrap_or_default()
             .iter()
             .map(|hop| {
-                let user = hop.user.clone().unwrap_or_else(|| local_user.clone());
+                let user = hop
+                    .user
+                    .as_ref()
+                    .or(local_user)
+                    .ok_or(HostsError::MissingLocalUser)?
+                    .clone();
                 Endpoint::new(user, hop.host.clone(), hop.port.unwrap_or(22))
                     .map_err(|e| invalid(&e))
             })
