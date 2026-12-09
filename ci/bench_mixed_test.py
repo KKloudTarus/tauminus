@@ -7,7 +7,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from bench_mixed import check, configure_desktop
+from bench_mixed import (
+    check,
+    configure_desktop,
+    parse_macos_ps,
+    read_ready_file,
+    select_windows_processes,
+)
 
 
 class ScratchDesktopTest(unittest.TestCase):
@@ -122,6 +128,79 @@ class MixedBudgetTest(unittest.TestCase):
                 scenario.update(frames=3600, maxGapMs=250, droppedShare=lost / (3600 + lost))
                 scenario["coverage"].update(frameTailMs=tail, droppedFrames=lost)
                 self.assertEqual(bool(check(report)), invalid)
+
+
+class ReadyFileTest(unittest.TestCase):
+    def test_accepts_the_started_servers_port(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ready = Path(temp) / "ready"
+            for port in (1, 49173, 65535):
+                with self.subTest(port=port):
+                    ready.write_text(json.dumps({"port": port, "pid": 42}))
+                    self.assertEqual(read_ready_file(ready, 42), port)
+
+    def test_rejects_invalid_ready_records(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ready = Path(temp) / "ready"
+            for port, pid in ((True, 1), (0, 1), (65536, 1), ("22", 1), (22, True),
+                              (22, 1.0), (22, 2)):
+                with self.subTest(port=port, pid=pid):
+                    ready.write_text(json.dumps({"port": port, "pid": pid}))
+                    with self.assertRaises(ValueError):
+                        read_ready_file(ready, 1)
+            for invalid in ("{", "[]", "{}"):
+                with self.subTest(invalid=invalid):
+                    ready.write_text(invalid)
+                    with self.assertRaises(ValueError):
+                        read_ready_file(ready, 1)
+
+
+class MacosProcessTest(unittest.TestCase):
+    start = "Tue Dec  8 12:00:00 2026"
+    desktop = f"  10  1 {start} 512 /tmp/tauminus-desktop /tmp/tauminus-desktop"
+    network = f"  11  1 {start} 768 /XPC/com.apple.WebKit.Networking /XPC/com.apple.WebKit.Networking"
+    content = f"  12  1 {start} 1024 WebContent /XPC/com.apple.WebKit.WebContent"
+    unrelated = f"  13 10 {start} 2048 /bin/bash /bin/bash"
+
+    def test_selects_webkit_xpc_processes_and_ignores_shells(self):
+        backend, webview = parse_macos_ps(
+            10, "\n".join((self.desktop, self.network, self.content, self.unrelated, "bad row"))
+        )
+        self.assertEqual(backend, {(10, self.start): (0, 512, "/tmp/tauminus-desktop")})
+        self.assertEqual(webview, {
+            (11, self.start): (0, 768, "/XPC/com.apple.WebKit.Networking"),
+            (12, self.start): (0, 1024, "WebContent"),
+        })
+
+    def test_requires_the_desktop(self):
+        with self.assertRaisesRegex(RuntimeError, "desktop"):
+            parse_macos_ps(10, self.content)
+
+    def test_requires_web_content(self):
+        with self.assertRaisesRegex(RuntimeError, "WebContent"):
+            parse_macos_ps(10, "\n".join((self.desktop, self.network)))
+
+
+class WindowsProcessTest(unittest.TestCase):
+    desktop = (10, 10, "tauminus-desktop.exe", 100, 512)
+    shell = (11, 10, "cmd.exe", 110, 768)
+    webview = (12, 11, "MSEdgeWebView2.EXE", 120, 1024)
+    unrelated = (13, 1, "msedgewebview2.exe", 130, 2048)
+
+    def test_selects_webview_descendants_and_ignores_other_processes(self):
+        backend, webview = select_windows_processes(
+            10, iter((self.webview, self.unrelated, self.shell, self.desktop))
+        )
+        self.assertEqual(backend, {(10, 100): (0, 512, "tauminus-desktop.exe")})
+        self.assertEqual(webview, {(12, 120): (0, 1024, "MSEdgeWebView2.EXE")})
+
+    def test_requires_the_desktop(self):
+        with self.assertRaisesRegex(RuntimeError, "desktop"):
+            select_windows_processes(10, (self.shell, self.webview))
+
+    def test_requires_a_webview_descendant(self):
+        with self.assertRaisesRegex(RuntimeError, "WebView2"):
+            select_windows_processes(10, (self.desktop, self.shell, self.unrelated))
 
 
 if __name__ == "__main__":

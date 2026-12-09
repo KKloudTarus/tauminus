@@ -1,22 +1,213 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run the Linux four-pane benchmark against one local agent and a paced loopback SFTP peer."""
+"""Run the four-pane benchmark against one local agent and a paced loopback SFTP peer."""
 
 import argparse
+from collections import defaultdict
+from contextlib import contextmanager, suppress
+import getpass
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 
 from bench_session_load import process_sample, rss_kib, running, sshd_fixture, wait_for
+
+
+def read_ready_file(path, expected_pid):
+    ready = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(ready, dict):
+        raise ValueError("invalid paced SFTP readiness record")
+    port, pid = ready.get("port"), ready.get("pid")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid paced SFTP port")
+    if type(pid) is not int or pid != expected_pid:
+        raise ValueError("the paced SFTP server did not own its readiness file")
+    return port
+
+
+MACOS_PS_ROW = re.compile(
+    r"^\s*(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(\d+)\s+(\S+)\s*(.*)$"
+)
+
+
+def parse_macos_ps(root_pid, text):
+    backend = {}
+    webview = {}
+    web_content = False
+    for line in text.splitlines():
+        match = MACOS_PS_ROW.match(line)
+        if not match:
+            continue
+        pid, _, start, rss, comm, args = match.groups()
+        pid = int(pid)
+        if pid == root_pid:
+            backend[(pid, start)] = (0, int(rss), comm)
+        elif "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
+            webview[(pid, start)] = (0, int(rss), comm)
+            web_content |= "WebContent" in comm or "WebContent" in args
+    if not backend:
+        raise RuntimeError("desktop exited during sampling")
+    if not web_content:
+        raise RuntimeError("no live WebKit WebContent process")
+    return backend, webview
+
+
+def select_windows_processes(root_pid, entries):
+    children = defaultdict(list)
+    stats = {}
+    for pid, ppid, name, start, rss in entries:
+        children[ppid].append(pid)
+        stats[pid] = (name, start, rss)
+    if root_pid not in stats:
+        raise RuntimeError("desktop exited during sampling")
+    name, start, rss = stats[root_pid]
+    backend = {(root_pid, start): (0, rss, name)}
+    webview = {}
+    seen = {root_pid}
+    todo = children[root_pid].copy()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        todo.extend(children[pid])
+        name, start, rss = stats[pid]
+        if name.lower() == "msedgewebview2.exe":
+            webview[(pid, start)] = (0, rss, name)
+    if not webview:
+        raise RuntimeError("no live WebView2 process under the desktop")
+    return backend, webview
+
+
+def windows_process_entries(root_pid):
+    import ctypes
+    from ctypes import wintypes
+
+    dword, handle = wintypes.DWORD, wintypes.HANDLE
+    size_t = ctypes.c_size_t
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", dword), ("cntUsage", dword), ("th32ProcessID", dword),
+            ("th32DefaultHeapID", size_t), ("th32ModuleID", dword), ("cntThreads", dword),
+            ("th32ParentProcessID", dword), ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", dword), ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class MemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", dword), ("PageFaultCount", dword), ("PeakWorkingSetSize", size_t),
+            ("WorkingSetSize", size_t), ("QuotaPeakPagedPoolUsage", size_t),
+            ("QuotaPagedPoolUsage", size_t), ("QuotaPeakNonPagedPoolUsage", size_t),
+            ("QuotaNonPagedPoolUsage", size_t), ("PagefileUsage", size_t),
+            ("PeakPagefileUsage", size_t),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    entry_ptr = ctypes.POINTER(ProcessEntry)
+    time_ptr = ctypes.POINTER(wintypes.FILETIME)
+    for function, result, arguments in (
+        (kernel.CreateToolhelp32Snapshot, handle, (dword, dword)),
+        (kernel.Process32FirstW, wintypes.BOOL, (handle, entry_ptr)),
+        (kernel.Process32NextW, wintypes.BOOL, (handle, entry_ptr)),
+        (kernel.OpenProcess, handle, (dword, wintypes.BOOL, dword)),
+        (kernel.GetProcessTimes, wintypes.BOOL, (handle, time_ptr, time_ptr, time_ptr, time_ptr)),
+        (kernel.K32GetProcessMemoryInfo, wintypes.BOOL, (handle, ctypes.POINTER(MemoryCounters), dword)),
+        (kernel.CloseHandle, wintypes.BOOL, (handle,)),
+    ):
+        function.restype = result
+        function.argtypes = arguments
+
+    snapshot = kernel.CreateToolhelp32Snapshot(0x2, 0)
+    if snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    entries = []
+    try:
+        entry = ProcessEntry(dwSize=ctypes.sizeof(ProcessEntry))
+        found = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while found:
+            pid, ppid, name = entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile
+            # Keep intermediate parents in the tree without sampling their memory.
+            if pid == root_pid or name.lower() == "msedgewebview2.exe":
+                process = kernel.OpenProcess(0x1000, False, pid)
+                if process:
+                    try:
+                        created, exited, system, user = [wintypes.FILETIME() for _ in range(4)]
+                        memory = MemoryCounters(cb=ctypes.sizeof(MemoryCounters))
+                        if (kernel.GetProcessTimes(process, ctypes.byref(created), ctypes.byref(exited),
+                                                   ctypes.byref(system), ctypes.byref(user))
+                                and kernel.K32GetProcessMemoryInfo(process, ctypes.byref(memory), memory.cb)):
+                            start = (created.dwHighDateTime << 32) | created.dwLowDateTime
+                            entries.append((pid, ppid, name, start, memory.WorkingSetSize // 1024))
+                    finally:
+                        kernel.CloseHandle(process)
+            else:
+                entries.append((pid, ppid, name, 0, 0))
+            found = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(snapshot)
+    return entries
+
+
+def sample_processes(root_pid):
+    if sys.platform == "linux":
+        return process_sample(root_pid)
+    if sys.platform == "darwin":
+        listing = subprocess.check_output(
+            ["ps", "-ww", "-axo", "pid=,ppid=,lstart=,rss=,comm=,args="],
+            env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace",
+        )
+        return parse_macos_ps(root_pid, listing)
+    if sys.platform == "win32":
+        return select_windows_processes(root_pid, windows_process_entries(root_pid))
+    raise ValueError(f"mixed-load sampling is unsupported on {sys.platform}")
+
+
+@contextmanager
+def windows_user_path(tools_dir):
+    if sys.platform != "win32":
+        yield
+        return
+
+    import winreg
+
+    # portable-pty starts shells with the registry's login environment.
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment",
+                            access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+        try:
+            original = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            original = None
+        if original is None:
+            path, kind = str(tools_dir), winreg.REG_EXPAND_SZ
+        else:
+            value, kind = original
+            path = f"{tools_dir};{value}"
+        winreg.SetValueEx(key, "Path", 0, kind, path)
+        try:
+            yield
+        finally:
+            if original is None:
+                try:
+                    winreg.DeleteValue(key, "Path")
+                except FileNotFoundError:
+                    pass
+            else:
+                winreg.SetValueEx(key, "Path", 0, kind, value)
 
 
 def complete_window(times, start, end, max_gap):
@@ -143,12 +334,7 @@ def configure_desktop(home, user, port, identity):
     (config / "hosts.json").write_text(json.dumps({"version": 19, "hosts": [host]}))
 
 
-def measure(binary, xtask, out, scratch, report):
-    import pwd  # Linux fixture; the gate tests also run on Windows.
-
-    user = pwd.getpwuid(os.getuid()).pw_name
-    config, home = sshd_fixture(scratch, user)
-    configure_desktop(home, user, int((scratch / "port").read_text()), scratch / "client")
+def linux_sftp_command(scratch, config, home):
     pv = shutil.which("pv")
     sftp = Path("/usr/lib/openssh/sftp-server")
     if not pv or not sftp.is_file():
@@ -156,10 +342,56 @@ def measure(binary, xtask, out, scratch, report):
     # This server allows only read-only SFTP. Pace stdout so one bounded transfer
     # remains active throughout the 60 s flood, including on tmpfs.
     wrapper = scratch / "read-only-sftp"
-    wrapper.write_text(f'#!/bin/sh\n{shlex.quote(str(sftp))} -R | exec {shlex.quote(pv)} -q -L 256k\n')
+    # The client discovers its starting directory via SFTP REALPATH.
+    wrapper.write_text(
+        f'#!/bin/sh\n{shlex.quote(str(sftp))} -R -d {shlex.quote(str(home))}'
+        f' | exec {shlex.quote(pv)} -q -L 256k\n'
+    )
     wrapper.chmod(0o700)
     with config.open("a") as stream:
         stream.write("Subsystem sftp internal-sftp\n")
+    return ["/usr/sbin/sshd", "-D", "-e", "-o", f"ForceCommand={wrapper}", "-f", config]
+
+
+def best_effort_command(argv, output=subprocess.DEVNULL):
+    with suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT, timeout=30, check=False)
+
+
+def focus_macos(app):
+    time.sleep(8)
+    if app.poll() is None:
+        best_effort_command([
+            "osascript", "-e",
+            f'tell application "System Events" to set frontmost of (first process whose unix id is {app.pid}) to true',
+        ])
+
+
+def measure(binary, xtask, out, scratch, report, sftp_server=None):
+    windows = sys.platform == "win32"
+    macos = sys.platform == "darwin"
+    linux_fixture = sys.platform == "linux" and sftp_server is None
+    if linux_fixture:
+        import pwd
+
+        user = pwd.getpwuid(os.getuid()).pw_name
+        config, home = sshd_fixture(scratch, user)
+        server_command = linux_sftp_command(scratch, config, home)
+        server_log = out / "mixed-sshd.log"
+    else:
+        user = getpass.getuser()
+        home = scratch / "home"
+        (home / ".ssh").mkdir(mode=0o700, parents=True)
+        for name in ("host", "client"):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", name],
+                           cwd=scratch, check=True)
+        ready = scratch / "sftp-ready.json"
+        server_command = [
+            sftp_server, "--host-key", scratch / "host", "--authorized-key", scratch / "client.pub",
+            "--user", user, "--root", home, "--rate-kib", "256", "--ready-file", ready,
+        ]
+        server_log = out / "mixed-sftp.log"
+
     source = home / "source"
     source.mkdir()
     received = home / "received"
@@ -168,39 +400,65 @@ def measure(binary, xtask, out, scratch, report):
     with payload.open("wb") as stream:
         for i in range(32):
             stream.write(bytes([i]) * (1024 * 1024))
-    agent = home / "mixed-agent"
-    agent.write_text("#!/bin/sh\nset -eu\nfor i in $(seq 1 240); do\n"
-                     " printf '\\033]7501;state=working:app=custom\\007mixed agent %s\\n' \"$i\"\n"
-                     " sleep 1\ndone\n")
-    agent.chmod(0o700)
+    agent = home / ("mixed-agent.exe" if windows else "mixed-agent")
+    shutil.copy2(xtask, agent)
+    if os.name == "posix":
+        agent.chmod(0o700)
     raw = out / "mixed-native.json"
-    env = {**os.environ, "HOME": str(home), "USER": user, "SHELL": "/bin/bash",
+    env = {**os.environ, "HOME": str(home), "USER": user,
            "PATH": os.pathsep.join([str(xtask.parent), os.environ["PATH"]]),
            "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
            "XDG_STATE_HOME": str(home / "state"), "XDG_CACHE_HOME": str(home / "cache"),
-           "TAUMINUS_BENCH_OUT": str(raw)}
+           "TAUMINUS_BENCH_OUT": str(raw), "TAUMINUS_BENCH_PROFILE": str(scratch)}
+    if windows:
+        webview_data = home / "webview2"
+        webview_data.mkdir()
+        env.update(USERPROFILE=str(home), WEBVIEW2_USER_DATA_FOLDER=str(webview_data))
+    else:
+        env["SHELL"] = "/bin/bash"
+    if macos:
+        with suppress(OSError), (out / "display-power.txt").open("wb") as display:
+            best_effort_command(["system_profiler", "SPDisplaysDataType"], display)
+            best_effort_command(["pmset", "-g"], display)
+        if os.environ.get("CI"):
+            best_effort_command(["defaults", "write", "NSGlobalDomain", "NSAppSleepDisabled", "-bool", "YES"])
     for name in ("SSH_AUTH_SOCK", "BASH_ENV", "ENV", "TAUMINUS_SESSION_LOAD"):
         env.pop(name, None)
-    with running(["/usr/sbin/sshd", "-D", "-e", "-o", f"ForceCommand={wrapper}", "-f", config],
-                 out / "mixed-sshd.log") as server:
-        wait_for(scratch / "sshd.pid", server, 10)
-        if int((scratch / "sshd.pid").read_text()) != server.pid:
-            raise RuntimeError("the loopback sshd did not own its fixture PID file")
-        with running([binary], out / "mixed-app.log", env=env, cwd=home) as app:
-            deadline = time.monotonic() + 360
-            while not raw.exists():
-                if app.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError(f"mixed report missing, desktop exit {app.poll()}")
-                try:
-                    backend, web = process_sample(app.pid)
-                except RuntimeError:
-                    # WebKit has not started or has disappeared. Record the gap.
-                    sample = [round(time.time() * 1000), 0, 0, ""]
-                else:
-                    ids = ",".join(f"{pid}/{start}" for pid, start in sorted(web))
-                    sample = [round(time.time() * 1000), rss_kib(backend), rss_kib(web), ids]
-                report["samples"].append(sample)
-                time.sleep(1)
+    with running(server_command, server_log) as server:
+        if linux_fixture:
+            wait_for(scratch / "sshd.pid", server, 10)
+            if int((scratch / "sshd.pid").read_text()) != server.pid:
+                raise RuntimeError("the loopback sshd did not own its fixture PID file")
+            port = int((scratch / "port").read_text())
+        else:
+            wait_for(ready, server, 15)
+            port = read_ready_file(ready, server.pid)
+            key = (scratch / "host.pub").read_bytes()
+            (home / ".ssh" / "known_hosts").write_bytes(f"[127.0.0.1]:{port} ".encode("ascii") + key)
+        configure_desktop(home, user, port, scratch / "client")
+        with windows_user_path(xtask.parent), running([binary], out / "mixed-app.log", env=env, cwd=home) as app:
+            if macos:
+                threading.Thread(target=focus_macos, args=(app,), daemon=True).start()
+            try:
+                deadline = time.monotonic() + 360
+                while not raw.exists():
+                    if app.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError(f"mixed report missing, desktop exit {app.poll()}")
+                    try:
+                        backend, web = sample_processes(app.pid)
+                    except RuntimeError:
+                        # The webview has not started or has disappeared. Record the gap.
+                        sample = [round(time.time() * 1000), 0, 0, ""]
+                    else:
+                        ids = ",".join(f"{pid}/{start}" for pid, start in sorted(web))
+                        sample = [round(time.time() * 1000), rss_kib(backend), rss_kib(web), ids]
+                    report["samples"].append(sample)
+                    time.sleep(1)
+            finally:
+                if windows and app.poll() is None:
+                    best_effort_command(["taskkill", "/PID", str(app.pid), "/T", "/F"])
+                    if app.poll() is None:
+                        app.terminate()
     native = json.loads(raw.read_text())
     if "error" in native:
         raise RuntimeError(native["error"])
@@ -217,13 +475,21 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("xtask", type=Path)
     parser.add_argument("output", type=Path, help="a new directory for these measurements")
+    parser.add_argument("--sftp-server", type=Path, default=None)
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     report = {"samples": []}
     with tempfile.TemporaryDirectory(prefix="tauminus-mixed-") as temp:
         try:
-            measure(args.binary.resolve(strict=True), args.xtask.resolve(strict=True), out, Path(temp), report)
+            xtask = args.xtask.resolve(strict=True)
+            sftp_server = args.sftp_server
+            if sftp_server is None and sys.platform != "linux":
+                executable = "paced_sftp.exe" if sys.platform == "win32" else "paced_sftp"
+                sftp_server = xtask.parent / "examples" / executable
+            if sftp_server is not None:
+                sftp_server = sftp_server.resolve(strict=True)
+            measure(args.binary.resolve(strict=True), xtask, out, Path(temp), report, sftp_server)
             report["failed"] = check(report)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
             report["failed"] = [str(error)]

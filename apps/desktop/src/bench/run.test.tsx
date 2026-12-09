@@ -7,7 +7,13 @@ import { afterEach, expect, it, vi } from "vitest";
 import { Workbench } from "@/app/workbench.ts";
 import { openSettingsStorage } from "@/app/settings-storage.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
-import { prepareMixedProfile } from "./mixed.ts";
+import {
+  isWindowsHome,
+  joinLocalPath,
+  mixedAgentCommand,
+  prepareMixedProfile,
+  remotePayloadPath,
+} from "./mixed.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -325,6 +331,58 @@ it("reads automatic updates as disabled when constructing the mixed shell's sett
   await prepareMixedProfile({ localHome: async () => "/tmp/tauminus-mixed-test/home" }, settings);
   const loaded = await openSettingsStorage(undefined, settings);
   expect(loaded?.getItem("tauminus.updates.auto")).toBe("0");
+});
+
+it("accepts the runner's Windows scratch home", async () => {
+  const settings = fakeSettings();
+  await prepareMixedProfile(
+    { localHome: async () => "C:\\Temp Folder\\tauminus-mixed-win_1\\home" },
+    settings,
+  );
+  const loaded = await openSettingsStorage(undefined, settings);
+  expect(loaded?.getItem("tauminus.updates.auto")).toBe("0");
+});
+
+it.each([
+  "C:\\Users\\ordinary",
+  "tauminus-mixed-win\\home",
+  "C:tauminus-mixed-win\\home",
+  "C:\\Temp/Other\\tauminus-mixed-win\\home",
+  "C:\\Temp\\tauminus-mixed-win/home",
+])("rejects %s as a benchmark home", async (home) => {
+  await expect(
+    prepareMixedProfile({ localHome: async () => home }, fakeSettings()),
+  ).rejects.toThrow("private HOME");
+});
+
+it("uses native separators and executable names in local fixture paths", () => {
+  const windows = "D:\\Temp\\tauminus-mixed-win\\home\\";
+  const posix = "/tmp/tauminus-mixed-test/home/";
+  expect(isWindowsHome(windows)).toBe(true);
+  expect(isWindowsHome(posix)).toBe(false);
+  expect(isWindowsHome("D:/Temp")).toBe(false);
+  expect(joinLocalPath(windows, "received", "payload.bin")).toBe(
+    "D:\\Temp\\tauminus-mixed-win\\home\\received\\payload.bin",
+  );
+  expect(joinLocalPath(posix, "received", "payload.bin")).toBe(
+    "/tmp/tauminus-mixed-test/home/received/payload.bin",
+  );
+  expect(mixedAgentCommand(windows)).toEqual({
+    executable: "D:\\Temp\\tauminus-mixed-win\\home\\mixed-agent.exe",
+    args: ["flood", "agent", "240"],
+  });
+  expect(mixedAgentCommand(posix)).toEqual({
+    executable: "/tmp/tauminus-mixed-test/home/mixed-agent",
+    args: ["flood", "agent", "240"],
+  });
+});
+
+it.each([
+  ["/", "/source/payload.bin"],
+  ["/fixture/home///", "/fixture/home/source/payload.bin"],
+  ["/fixture/home", "/fixture/home/source/payload.bin"],
+])("joins the SFTP payload to remote home %s", (home, expected) => {
+  expect(remotePayloadPath(home)).toBe(expected);
 });
 
 it("excludes a finished flood pane even while its old y lines remain on screen", async () => {
