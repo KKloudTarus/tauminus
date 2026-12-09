@@ -417,9 +417,12 @@ pub(crate) fn transfer_local(
     path: String,
     into: String,
     plan: u32,
+    operation: Option<u32>,
 ) -> Result<u32, CommandError> {
     let plan = grants.plan(plan)?;
-    transfer_local_file(&files, &project_files, &plan, &path, &into, None)
+    plan.begin_enqueue(operation)?;
+    let result = transfer_local_file(&files, &project_files, &plan, &path, &into, None);
+    plan.finish_enqueue(operation, result)
 }
 
 pub(super) fn transfer_local_file(

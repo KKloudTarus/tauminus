@@ -196,6 +196,45 @@ function changeLocations(session: number | null, change: ChangeSpec): TransferLo
 const authorize: NonNullable<FilesClient["authorize"]> = (session, paths, access, plan) =>
   unwrap(commands.transferAuthorize(session, paths, access, plan));
 
+let nextEnqueue = 0;
+
+async function enqueue(
+  plan: number,
+  submit: (operation: number) => Result<number>,
+): Promise<number> {
+  if (nextEnqueue === 0xffff_ffff) {
+    throw new SessionCommandError({
+      code: "limit_reached",
+      message: "Transfer operation IDs exhausted",
+    });
+  }
+  const operation = ++nextEnqueue;
+  try {
+    return await unwrap(submit(operation));
+  } catch (failure) {
+    if (!(failure instanceof SessionCommandError) || failure.code !== "unconfirmed") throw failure;
+    // Only look up this submission. Concurrent transfers can have identical paths.
+    for (const delay of [0, 250, 1000]) {
+      // oxlint-disable-next-line no-await-in-loop -- give the original native command time to complete.
+      if (delay) await new Promise<void>((done) => setTimeout(done, delay));
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- poll the receipt without resubmitting the action.
+        const job = await unwrap(commands.transferReceipt(plan, operation, false));
+        if (job !== null) return job;
+      } catch (cause) {
+        if (!(cause instanceof SessionCommandError) || cause.code !== "unconfirmed") throw cause;
+      }
+    }
+    throw new SessionCommandError({
+      code: "unconfirmed",
+      message: "Transfer submission could not be confirmed. Check the transfer queue.",
+    });
+  } finally {
+    // A missing acknowledgement can leave only bounded metadata until this plan retires.
+    void commands.transferReceipt(plan, operation, true).catch(() => {});
+  }
+}
+
 function transferLocations(
   from: number | null,
   source: string,
@@ -243,23 +282,29 @@ function filesClient(plan?: number): FilesClient {
     pick: (folder) => unwrap(commands.transferPick(folder)),
     localCopy: (path, into) =>
       selected(transferLocations(null, path, null, into), (p) =>
-        unwrap(commands.transferLocal(path, into, p)),
+        enqueue(p, (operation) => commands.transferLocal(path, into, p, operation)),
       ),
     download: (id, remote, into, overwrite) =>
       selected(transferLocations(id, remote, null, into), (p) =>
-        unwrap(commands.transferDownload(id, remote, into, overwrite, p)),
+        enqueue(p, (operation) =>
+          commands.transferDownload(id, remote, into, overwrite, p, operation),
+        ),
       ),
     upload: (id, local, into, overwrite) =>
       selected(transferLocations(null, local, id, into), (p) =>
-        unwrap(commands.transferUpload(id, local, into, overwrite, p)),
+        enqueue(p, (operation) =>
+          commands.transferUpload(id, local, into, overwrite, p, operation),
+        ),
       ),
     copy: (from, path, to, into, overwrite) =>
       selected(transferLocations(from, path, to, into), (p) =>
-        unwrap(commands.transferCopy(from, path, to, into, overwrite, p)),
+        enqueue(p, (operation) =>
+          commands.transferCopy(from, path, to, into, overwrite, p, operation),
+        ),
       ),
     copyFile: (spec) =>
       selected(transferLocations(spec.from, spec.path, spec.to, spec.into), (p) =>
-        unwrap(commands.transferSftpFile(spec, p)),
+        enqueue(p, (operation) => commands.transferSftpFile(spec, p, operation)),
       ),
     resolve: (id, revision, choice, onPrompt) =>
       unwrap(commands.transferResolve(id, revision, choice, promptChannel(onPrompt))).then(

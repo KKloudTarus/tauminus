@@ -189,6 +189,7 @@
     "allow-local-change",
     "allow-transfer-pick",
     "allow-transfer-authorize",
+    "allow-transfer-receipt",
     "allow-transfer-local",
     "allow-local-list",
     "allow-transfer-existing-entries",

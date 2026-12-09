@@ -5,7 +5,9 @@ import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import { expect, it, vi } from "vitest";
 import { fakeFiles } from "./fake-files.ts";
-import { withFileAccess } from "./files.ts";
+import { tauriFiles, withFileAccess } from "./files.ts";
+import { commands } from "./bindings.ts";
+import { isCommandError } from "./command-error.ts";
 
 const source = readFileSync(
   new URL("../../src-tauri/src/ipc_bounds/transport.js", import.meta.url),
@@ -267,6 +269,83 @@ async function take(receiver: ReturnType<typeof fixture>, checkpoint = false) {
   expect(receiver.pull(head.ticket, -1, permit, checkpoint)).toBe(head.ticket);
   return head;
 }
+
+it.each(["direct", "fallback"] as const)(
+  "reconciles an accepted %s enqueue after its final response is lost",
+  async (transport) => {
+    vi.useFakeTimers();
+    try {
+      const issued = new Map<number, number>();
+      let submissions = 0;
+      let releases = 0;
+      const nativeEnqueue = (operation: number) => {
+        submissions++;
+        issued.set(operation, 42);
+      };
+      const receiver = fixture(async (_url, options) => {
+        if (options?.method === "HEAD") {
+          if (transport === "fallback") throw new Error("offline");
+          return new Response(null, { status: 405 });
+        }
+        if (typeof options?.body !== "string") throw new Error("Expected JSON");
+        const body: { operation: number } = JSON.parse(options.body);
+        nativeEnqueue(body.operation);
+        return new Promise<Response>(() => {});
+      });
+      vi.spyOn(commands, "transferAuthorize").mockImplementation(async (_id, paths) => {
+        if (!paths.length) releases++;
+        return { status: "ok", data: 17 };
+      });
+      let sent = 0;
+      const submit = vi
+        .spyOn(commands, "transferLocal")
+        .mockImplementation((path, into, plan, operation) => {
+          sent = operation!;
+          return new Promise((resolve) => {
+            receiver.runCallback.mockImplementation((id, value) => {
+              if (id === 1) resolve({ status: "ok", data: Number(value) });
+              else if (id === 2 && isCommandError(value))
+                resolve({ status: "error", error: value });
+            });
+            void receiver.send({
+              cmd: "transfer_local",
+              callback: 1,
+              error: 2,
+              payload: { path, into, plan, operation },
+            });
+          });
+        });
+      const receipt = vi
+        .spyOn(commands, "transferReceipt")
+        .mockImplementation(async (plan, operation, acknowledge) => {
+          if (plan !== 17) throw new Error("Wrong plan");
+          if (acknowledge) issued.delete(operation);
+          return { status: "ok", data: issued.get(operation) ?? null };
+        });
+      const result = tauriFiles.localCopy("/notes", "/dest");
+      if (transport === "fallback") {
+        await vi.waitUntil(() => commandAt(receiver) !== null);
+        const head = await take(receiver);
+        nativeEnqueue(sent);
+        receiver.evaluate(nativeSignal(receiver.epoch, head.ticket, 1, "accepted"));
+      } else await vi.waitUntil(() => submissions === 1);
+      await vi.advanceTimersByTimeAsync(120000);
+      await expect(result).resolves.toBe(42);
+      expect(submit).toHaveBeenCalledOnce();
+      expect(receipt.mock.calls).toEqual([
+        [17, sent, false],
+        [17, sent, true],
+      ]);
+      expect(submissions).toBe(1);
+      expect(releases).toBe(1);
+      expect(issued.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it.each(["direct", "fallback"] as const)(
   "returns a transfer result while a lost %s release recovers independently",
@@ -598,3 +677,72 @@ it("submits checkpoint saves in order and preserves a caller-owned raw buffer", 
   );
   expect(bodies).toEqual([12, 34]);
 });
+
+it.each(["headers", "body"] as const)(
+  "settles a lost direct checkpoint %s and sends its successor through fallback",
+  async (loss) => {
+    vi.useFakeTimers();
+    try {
+      let complete!: () => void;
+      let directOrder: string | null = null;
+      let aborted = false;
+      let posts = 0;
+      const receiver = fixture(async (_url, options) => {
+        if (options?.method === "HEAD") return new Response(null, { status: 405 });
+        posts++;
+        directOrder = new Headers(options?.headers).get("x-tauminus-checkpoint-order");
+        options?.signal?.addEventListener("abort", () => {
+          aborted = true;
+        });
+        if (loss === "headers") {
+          return new Promise<Response>((resolve) => {
+            complete = () => resolve(success());
+          });
+        }
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            complete = () => {
+              controller.enqueue(new TextEncoder().encode("null"));
+              controller.close();
+            };
+          },
+        });
+        return new Response(body, {
+          headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+        });
+      });
+      const save = (callback: number) =>
+        receiver.send({
+          cmd: "recording_save_checkpoints",
+          callback,
+          error: callback + 1,
+          payload: { id: "a".repeat(32), checkpoints: "[]" },
+        });
+      const first = save(1);
+      await save(3);
+      await vi.waitFor(() => expect(posts).toBe(1));
+      await vi.advanceTimersByTimeAsync(120000);
+      await first;
+      expect(aborted).toBe(true);
+      expect(receiver.runCallback).toHaveBeenCalledExactlyOnceWith(
+        2,
+        expect.objectContaining({ code: "unavailable" }),
+      );
+      await vi.waitFor(() => expect(commandAt(receiver, true)).not.toBeNull());
+      const [descriptor] = JSON.parse(receiver.pull(null, 0, undefined, true)!) as [string, string];
+      const meta = JSON.parse(descriptor) as { headers: Record<string, string> };
+      expect(directOrder).toMatch(/^\d+-1$/);
+      expect(meta.headers["x-tauminus-checkpoint-order"]).toBe(
+        String(directOrder).replace(/-1$/, "-2"),
+      );
+      const second = await take(receiver, true);
+      receiver.evaluate(nativeSignal(receiver.epoch, second.ticket, 3, "deliver"));
+      complete();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(posts).toBe(1);
+      expect(receiver.runCallback.mock.calls.map(([id]) => id)).toEqual([2, 3]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);

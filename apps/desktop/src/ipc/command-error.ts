@@ -32,6 +32,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
   "already_exists",
   "cannot_replace",
   "timed_out",
+  "unconfirmed",
   "stale",
   "internal",
 ]);

@@ -89,6 +89,74 @@ pub(crate) const MAX_CHECKPOINTS: usize = 64 * 1024 * 1024;
 /// larger messages share the IPC queue with live panes better.
 const READ_CHUNK: usize = 4 * 1024 * 1024;
 
+// WKWebView, WebView2 and the frame receiver can deliver an older POST after
+// its page deadline. Order saves by document start and the page's invocation
+// counter. One global pair suffices because the main page has one save queue.
+struct CheckpointSaves {
+    latest: tokio::sync::Mutex<(u64, u64)>,
+    waiters: tokio::sync::Semaphore,
+}
+
+impl CheckpointSaves {
+    const fn new() -> Self {
+        Self {
+            latest: tokio::sync::Mutex::const_new((0, 0)),
+            waiters: tokio::sync::Semaphore::const_new(8),
+        }
+    }
+
+    async fn turn(
+        &self,
+        order: Option<(u64, u64)>,
+    ) -> Result<tokio::sync::MutexGuard<'_, (u64, u64)>, CommandError> {
+        let _waiting = self
+            .waiters
+            .try_acquire()
+            .map_err(|_| CommandError::new(ErrorCode::Busy, "checkpoint save queue is full"))?;
+        let mut latest =
+            tokio::time::timeout(std::time::Duration::from_secs(120), self.latest.lock())
+                .await
+                .map_err(|_| {
+                    CommandError::new(ErrorCode::Busy, "checkpoint save queue timed out")
+                })?;
+        if let Some(order) = order {
+            if order <= *latest {
+                return Err(CommandError::new(
+                    ErrorCode::Busy,
+                    "a newer checkpoint save was accepted",
+                ));
+            }
+            *latest = order;
+        }
+        Ok(latest)
+    }
+}
+
+fn checkpoint_order(headers: &tauri::http::HeaderMap) -> Result<Option<(u64, u64)>, CommandError> {
+    let Some(header) = headers.get("x-tauminus-checkpoint-order") else {
+        // Older invoke clients retain arrival order.
+        return Ok(None);
+    };
+    let (document, sequence) = header
+        .to_str()
+        .ok()
+        .and_then(|s| s.split_once('-'))
+        .and_then(|(document, sequence)| {
+            Some((document.parse::<u64>().ok()?, sequence.parse::<u64>().ok()?))
+        })
+        .filter(|&(document, sequence)| document > 0 && sequence > 0 && sequence <= (1 << 53) - 1)
+        .ok_or_else(|| invalid("invalid checkpoint order"))?;
+    // The browser's timeOrigin is an epoch timestamp in microseconds. Reject
+    // far-future timestamps before they can advance the process-wide marker.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    if u128::from(document) > now.as_micros() + 1_000_000 {
+        return Err(invalid("invalid checkpoint document time"));
+    }
+    Ok(Some((document, sequence)))
+}
+
 impl From<RecordingError> for CommandError {
     fn from(error: RecordingError) -> Self {
         match error {
@@ -264,7 +332,7 @@ pub(crate) async fn recording_save_checkpoints(
     recordings: State<'_, Arc<Recordings>>,
     request: Request<'_>,
 ) -> Result<(), CommandError> {
-    static SAVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    static SAVES: CheckpointSaves = CheckpointSaves::new();
     let (id, bytes) = match request.body() {
         InvokeBody::Raw(bytes) => {
             let id = request
@@ -292,14 +360,18 @@ pub(crate) async fn recording_save_checkpoints(
     if bytes.len() > MAX_CHECKPOINTS || std::str::from_utf8(bytes).is_err() {
         return Err(invalid("invalid checkpoint size or encoding"));
     }
-    // Tauri lends the body. Keep at most one additional checkpoint buffer
-    // alive through the blocking store write; control calls use no permit.
-    let _permit = SAVE
-        .try_acquire()
-        .map_err(|_| CommandError::new(ErrorCode::Busy, "another checkpoint save is running"))?;
-    Ok(recordings
-        .save_checkpoints(id.to_owned(), bytes.to_vec())
-        .await?)
+    let turn = SAVES.turn(checkpoint_order(request.headers())?).await?;
+    // Copy only after admission. The detached write owns its turn until the
+    // blocking store operation ends, even if the invoke future is dropped.
+    let recordings = Arc::clone(recordings.inner());
+    let (id, bytes) = (id.to_owned(), bytes.to_vec());
+    tokio::spawn(async move {
+        let _turn = turn;
+        recordings.save_checkpoints(id, bytes).await
+    })
+    .await
+    .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))??;
+    Ok(())
 }
 
 #[tauri::command]
@@ -409,4 +481,36 @@ pub(crate) async fn recordings_delete_scope(
         active: result.active,
         unclassified: result.unclassified,
     })
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn checkpoint_successor_waits_for_the_store_and_refuses_a_delayed_predecessor() {
+        let saves = CheckpointSaves::new();
+        let first = saves.turn(Some((10, 1))).await.unwrap();
+        let next = saves.turn(Some((10, 3)));
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("the second save overtook the store write"),
+            () = std::future::ready(()) => {}
+        }
+        drop(first);
+        drop(next.await.unwrap());
+        assert_eq!(
+            saves.turn(Some((10, 2))).await.unwrap_err().code,
+            ErrorCode::Busy
+        );
+        // A reloaded document starts its own counter. Delayed sends from the
+        // previous document still precede its first save.
+        drop(saves.turn(Some((11, 1))).await.unwrap());
+        assert_eq!(
+            saves.turn(Some((10, 4))).await.unwrap_err().code,
+            ErrorCode::Busy
+        );
+        drop(saves.turn(None).await.unwrap());
+    }
 }

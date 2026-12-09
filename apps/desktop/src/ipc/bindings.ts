@@ -780,8 +780,10 @@ export const commands = {
 	/**  Opens the native multi-file or folder picker for a local transfer source. */
 	transferPick: (folder: boolean) => typedError<string[], CommandError>(__TAURI_INVOKE("transfer_pick", { folder })),
 	transferAuthorize: (id: number | null, paths: string[], access: TransferAccess, plan: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_authorize", { id, paths, access, plan })),
+	/**  Reads or acknowledges an existing enqueue receipt; this command never starts work. */
+	transferReceipt: (plan: number, operation: number, acknowledge: boolean) => typedError<number | null, CommandError>(__TAURI_INVOKE("transfer_receipt", { plan, operation, acknowledge })),
 	/**  Queues a local file through the same anchored reader used for project downloads. */
-	transferLocal: (path: string, into: string, plan: number) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into, plan })),
+	transferLocal: (path: string, into: string, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into, plan, operation })),
 	/**  A folder on this machine. Links are listed as links, not followed. */
 	localList: (path: string) => typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("local_list", { path })),
 	/**  Checks candidate basenames using the destination's own lookup rules. */
@@ -791,15 +793,15 @@ export const commands = {
 	/**  The user's home folder, where the local side starts. */
 	localHome: () => typedError<string, CommandError>(__TAURI_INVOKE("local_home")),
 	/**  Copies a remote file into a local folder under its checked name. */
-	transferDownload: (id: number, remote: string, into: string, overwrite: boolean, plan: number) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_download", { id, remote, into, overwrite, plan })),
+	transferDownload: (id: number, remote: string, into: string, overwrite: boolean, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_download", { id, remote, into, overwrite, plan, operation })),
 	/**  Copies a local file into a remote folder under its name. */
-	transferUpload: (id: number, local: string, into: string, overwrite: boolean, plan: number) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_upload", { id, local, into, overwrite, plan })),
+	transferUpload: (id: number, local: string, into: string, overwrite: boolean, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_upload", { id, local, into, overwrite, plan, operation })),
 	/**
 	 *  Copies a file of one host into a folder of another (or the same) host.
 	 *  The bytes stream through this machine and touch no file on it.
 	 */
-	transferCopy: (from: number, path: string, to: number, into: string, overwrite: boolean, plan: number) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_copy", { from, path, to, into, overwrite, plan })),
-	transferSftpFile: (spec: SftpCopySpec, plan: number) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_sftp_file", { spec, plan })),
+	transferCopy: (from: number, path: string, to: number, into: string, overwrite: boolean, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_copy", { from, path, to, into, overwrite, plan, operation })),
+	transferSftpFile: (spec: SftpCopySpec, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_sftp_file", { spec, plan, operation })),
 	transferResolve: (id: number, revision: number, choice: ConflictChoiceSpec, prompts: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resolve", { id, revision, choice, prompts })),
 	transfersStatus: () => __TAURI_INVOKE<TransferView[]>("transfers_status"),
 	/**

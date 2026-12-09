@@ -791,6 +791,10 @@ pub(crate) fn local_home(home: State<'_, Home>) -> Result<String, CommandError> 
 // Enqueuing starts a Tokio transfer worker. Dispatch this command on Tauri's runtime.
 #[tauri::command]
 #[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri injects services separately from the wire fields"
+)]
 pub(crate) async fn transfer_download(
     grants: State<'_, TransferGrants>,
     files: State<'_, Arc<Files>>,
@@ -799,17 +803,24 @@ pub(crate) async fn transfer_download(
     into: String,
     overwrite: bool,
     plan: u32,
+    operation: Option<u32>,
 ) -> Result<u32, CommandError> {
     let grants = grants.plan(plan)?;
-    let remote = checked(&remote)?;
-    let into = checked(&into)?;
-    let destination = grants.folder(&files, into)?.0;
-    grants
-        .remote(&files, id, remote, TransferAccess::Read)
-        .await?;
-    let transfer = files.download_selected(session(id), remote, &destination, overwrite, None)?;
-    u32::try_from(transfer)
-        .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+    grants.begin_enqueue(operation)?;
+    let result = async {
+        let remote = checked(&remote)?;
+        let into = checked(&into)?;
+        let destination = grants.folder(&files, into)?.0;
+        grants
+            .remote(&files, id, remote, TransferAccess::Read)
+            .await?;
+        let transfer =
+            files.download_selected(session(id), remote, &destination, overwrite, None)?;
+        u32::try_from(transfer)
+            .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+    }
+    .await;
+    grants.finish_enqueue(operation, result)
 }
 
 /// Copies a local file into a remote folder under its name.
@@ -828,18 +839,24 @@ pub(crate) async fn transfer_upload(
     into: String,
     overwrite: bool,
     plan: u32,
+    operation: Option<u32>,
 ) -> Result<u32, CommandError> {
     let grants = grants.plan(plan)?;
-    let local = checked(&local)?;
-    let into = checked(&into)?;
-    let source = grants.source(local)?.0;
-    grants
-        .remote(&files, id, into, TransferAccess::Write)
-        .await?;
-    let transfer =
-        files.upload_selected(session(id), &source, into, overwrite, state.0.clone(), None)?;
-    u32::try_from(transfer)
-        .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+    grants.begin_enqueue(operation)?;
+    let result = async {
+        let local = checked(&local)?;
+        let into = checked(&into)?;
+        let source = grants.source(local)?.0;
+        grants
+            .remote(&files, id, into, TransferAccess::Write)
+            .await?;
+        let transfer =
+            files.upload_selected(session(id), &source, into, overwrite, state.0.clone(), None)?;
+        u32::try_from(transfer)
+            .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+    }
+    .await;
+    grants.finish_enqueue(operation, result)
 }
 
 /// Copies a file of one host into a folder of another (or the same) host.
@@ -860,26 +877,32 @@ pub(crate) async fn transfer_copy(
     into: String,
     overwrite: bool,
     plan: u32,
+    operation: Option<u32>,
 ) -> Result<u32, CommandError> {
     let grants = grants.plan(plan)?;
-    checked(&path)?;
-    checked(&into)?;
-    grants
-        .remote(&files, from, &path, TransferAccess::Read)
-        .await?;
-    grants
-        .remote(&files, to, &into, TransferAccess::Write)
-        .await?;
-    let transfer = files.copy(
-        session(from),
-        checked(&path)?,
-        session(to),
-        checked(&into)?,
-        overwrite,
-        state.0.clone(),
-    )?;
-    u32::try_from(transfer)
-        .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+    grants.begin_enqueue(operation)?;
+    let result = async {
+        checked(&path)?;
+        checked(&into)?;
+        grants
+            .remote(&files, from, &path, TransferAccess::Read)
+            .await?;
+        grants
+            .remote(&files, to, &into, TransferAccess::Write)
+            .await?;
+        let transfer = files.copy(
+            session(from),
+            checked(&path)?,
+            session(to),
+            checked(&into)?,
+            overwrite,
+            state.0.clone(),
+        )?;
+        u32::try_from(transfer)
+            .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+    }
+    .await;
+    grants.finish_enqueue(operation, result)
 }
 
 /// A file picked in the SFTP page. None means this computer.
@@ -931,58 +954,65 @@ pub(crate) async fn transfer_sftp_file(
     state: State<'_, UploadState>,
     spec: SftpCopySpec,
     plan: u32,
+    operation: Option<u32>,
 ) -> Result<u32, CommandError> {
     let grants = grants.plan(plan)?;
-    let path = checked(&spec.path)?;
-    let into = checked(&spec.into)?;
-    let name = checked(&spec.name)?;
-    let approval = spec.replace.map(FileVersionSpec::parse).transpose()?;
-    let selected = Some((name, approval));
-    if let Some(from) = spec.from {
-        grants
-            .remote(&files, from, path, TransferAccess::Read)
-            .await?;
-    }
-    if let Some(to) = spec.to {
-        grants
-            .remote(&files, to, into, TransferAccess::Write)
-            .await?;
-    }
-    let id = match (spec.from, spec.to) {
-        (None, None) => {
-            return local::transfer_local_file(
-                &files,
-                &project_files,
-                &grants,
-                path,
-                into,
-                selected,
-            );
+    grants.begin_enqueue(operation)?;
+    let result = async {
+        let path = checked(&spec.path)?;
+        let into = checked(&spec.into)?;
+        let name = checked(&spec.name)?;
+        let approval = spec.replace.map(FileVersionSpec::parse).transpose()?;
+        let selected = Some((name, approval));
+        if let Some(from) = spec.from {
+            grants
+                .remote(&files, from, path, TransferAccess::Read)
+                .await?;
         }
-        (Some(from), None) => files.download_selected(
-            session(from),
-            path,
-            &grants.folder(&files, into)?.0,
-            false,
-            selected,
-        )?,
-        (None, Some(to)) => files.upload_selected(
-            session(to),
-            &grants.source(path)?.0,
-            into,
-            false,
-            state.0.clone(),
-            selected,
-        )?,
-        (Some(from), Some(to)) => files.copy_as(
-            (session(from), path),
-            (session(to), into),
-            false,
-            state.0.clone(),
-            selected,
-        )?,
-    };
-    u32::try_from(id).map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+        if let Some(to) = spec.to {
+            grants
+                .remote(&files, to, into, TransferAccess::Write)
+                .await?;
+        }
+        let id = match (spec.from, spec.to) {
+            (None, None) => {
+                return local::transfer_local_file(
+                    &files,
+                    &project_files,
+                    &grants,
+                    path,
+                    into,
+                    selected,
+                );
+            }
+            (Some(from), None) => files.download_selected(
+                session(from),
+                path,
+                &grants.folder(&files, into)?.0,
+                false,
+                selected,
+            )?,
+            (None, Some(to)) => files.upload_selected(
+                session(to),
+                &grants.source(path)?.0,
+                into,
+                false,
+                state.0.clone(),
+                selected,
+            )?,
+            (Some(from), Some(to)) => files.copy_as(
+                (session(from), path),
+                (session(to), into),
+                false,
+                state.0.clone(),
+                selected,
+            )?,
+        };
+        u32::try_from(id)
+            .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+    }
+    .await;
+    grants.finish_enqueue(operation, result)
 }
 
 #[derive(Debug, Deserialize, Type)]

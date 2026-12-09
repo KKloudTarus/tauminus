@@ -7,6 +7,7 @@
   const api = window.__TAURI_INTERNALS__;
   const encode = new TextEncoder();
   const epoch = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  const checkpointDocument = Math.floor((globalThis.performance?.timeOrigin ?? Date.now()) * 1000);
   const frame = 24 * 1024;
   const metadata = 48 * 1024;
   const ordinary = [];
@@ -166,9 +167,10 @@
   function watchHandoff(item) {
     clearTimeout(item.timer);
     item.timer = setTimeout(() => {
+      if ((item.checkpoint || item.transferReceipt) && item.abort) available = Promise.resolve(false);
       item.abort?.abort();
-      failed(item, { code: "unavailable", message: "IPC receiver unavailable" });
-    }, item.release ? 5000 : 120000);
+      failed(item, { code: item.transferReceipt ? "unconfirmed" : "unavailable", message: "IPC receiver unavailable" });
+    }, item.release || item.cmd === "transfer_receipt" ? 5000 : 120000);
   }
 
   Object.defineProperty(window, "__TAUMINUS_PULL__", {
@@ -198,7 +200,7 @@
         const item = awaiting.get(id);
         // An interactive command can remain open until the user responds.
         // Checkpoints and noninteractive plan releases keep their watchdog.
-        if (item && !item.checkpoint && !item.release) clearTimeout(item.timer);
+        if (item && !item.checkpoint && !item.release && !item.transferReceipt) clearTimeout(item.timer);
       },
       deliver(id, value) {
         const item = awaiting.get(id);
@@ -236,23 +238,37 @@
         item.headers.set("Tauri-Callback", item.callback);
         item.headers.set("Tauri-Error", item.error);
         item.headers.set("Tauri-Invoke-Key", key);
-        if (item.release) item.abort = new AbortController();
+        if (item.release || item.transferReceipt || item.checkpoint) item.abort = new AbortController();
         else clearTimeout(item.timer);
-        let response;
+        let cancel;
         try {
-          response = await fetch(api.convertFileSrc(item.cmd, "ipc"), {
-            method: "POST", headers: item.headers, body: item.wire, signal: item.abort?.signal,
-          });
+          const posted = (async () => {
+            const response = await fetch(api.convertFileSrc(item.cmd, "ipc"), {
+              method: "POST", headers: item.headers, body: item.wire, signal: item.abort?.signal,
+            });
+            if (!item.live) return null;
+            const type = (response.headers.get("content-type") || "").split(",")[0];
+            const value = type === "application/json" ? await response.json()
+              : type === "text/plain" ? await response.text() : await response.arrayBuffer();
+            const id = response.headers.get("Tauri-Response") === "ok" ? item.callback : item.error;
+            return [id, value];
+          })();
+          // A native completion can be lost even after fetch returns headers.
+          // Settle the sender independently of the browser honoring abort.
+          const result = item.abort ? Promise.race([posted, new Promise((_, reject) => {
+            cancel = () => reject(new Error("IPC receiver unavailable"));
+            item.abort.signal.addEventListener("abort", cancel, { once: true });
+          })]) : posted;
+          const reply = await result;
+          if (reply && finish(item)) api.runCallback(...reply);
         } catch (cause) {
           // The POST may have committed. Only subsequent requests use fallback.
           available = Promise.resolve(false);
+          if (item.transferReceipt) throw Object.assign(new Error("Transfer response unavailable"), { code: "unconfirmed" });
           throw cause;
+        } finally {
+          if (cancel) item.abort.signal.removeEventListener("abort", cancel);
         }
-        const type = (response.headers.get("content-type") || "").split(",")[0];
-        const value = type === "application/json" ? await response.json()
-          : type === "text/plain" ? await response.text() : await response.arrayBuffer();
-        const id = response.headers.get("Tauri-Response") === "ok" ? item.callback : item.error;
-        if (finish(item)) api.runCallback(id, value);
         return;
       }
       // Reserve the lane position before signing so same-lane requests cannot overtake.
@@ -285,12 +301,16 @@
       api.runCallback(error, { code: "busy", message: "IPC admission limit reached" });
       return Promise.resolve();
     }
-    const item = { cmd, callback, error, checkpoint, size: 0, live: true, ticket: epoch + "-" + ++serial };
+    const sequence = ++serial;
+    const item = { cmd, callback, error, checkpoint, size: 0, live: true, ticket: epoch + "-" + sequence };
     count++;
     retained += metadata;
     try {
       item.headers = boundedHeaders(options?.headers);
+      if (checkpoint) item.headers.set("x-tauminus-checkpoint-order", checkpointDocument + "-" + sequence);
       capture(item, payload);
+      item.transferReceipt = cmd === "transfer_receipt" ||
+        ["transfer_local", "transfer_download", "transfer_upload", "transfer_copy", "transfer_sftp_file"].includes(cmd);
       // Only the empty-path variant releases an already-issued native plan.
       // Inspect the captured wire so interactive approvals keep their open deadline.
       if (cmd === "transfer_authorize" && typeof item.wire === "string" && item.wire.length <= 256) {

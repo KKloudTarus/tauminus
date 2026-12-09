@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { withFileAccess, type FilesClient } from "./files.ts";
+import { tauriFiles, withFileAccess, type FilesClient } from "./files.ts";
 import { fakeFiles } from "./fake-files.ts";
+import { commands } from "./bindings.ts";
 
 const requests = [{ session: null, paths: ["/notes"], access: "read" as const }];
 
@@ -101,4 +102,32 @@ describe("transfer plan release", () => {
     await expect(withFileAccess(client, requests, enqueue)).resolves.toBe(42);
     releases[0]!();
   });
+});
+
+it("retires a plan and reports an unconfirmed transfer when its receipt stays unavailable", async () => {
+  vi.useFakeTimers();
+  try {
+    const authorize = vi
+      .spyOn(commands, "transferAuthorize")
+      .mockResolvedValue({ status: "ok", data: 17 });
+    const queued = vi.spyOn(commands, "transferLocal").mockResolvedValue({
+      status: "error",
+      error: { code: "unconfirmed", message: "Lost native response" },
+    });
+    const receipt = vi
+      .spyOn(commands, "transferReceipt")
+      .mockResolvedValue({ status: "ok", data: null });
+    const outcome = tauriFiles.localCopy("/notes", "/dest").catch((cause: unknown) => cause);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await outcome).toMatchObject({
+      code: "unconfirmed",
+      message: expect.stringContaining("transfer queue"),
+    });
+    expect(queued).toHaveBeenCalledOnce();
+    expect(receipt.mock.calls.map((call) => call[2])).toEqual([false, false, false, true]);
+    expect(authorize.mock.calls.at(-1)).toEqual([null, [], "read", 17]);
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
 });

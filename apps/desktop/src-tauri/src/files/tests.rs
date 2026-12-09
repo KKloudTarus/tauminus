@@ -118,8 +118,13 @@ fn a_local_file_copies_between_paths_returned_by_native_listings() {
             path.to_str().unwrap().into(),
             destination.path,
             plan,
+            Some(37),
         )
         .unwrap();
+        assert_eq!(
+            grants.plan(plan).unwrap().receipt(37, false).unwrap(),
+            Some(id)
+        );
         let files = app.state::<Arc<Files>>();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -591,6 +596,7 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
             child.to_str().unwrap().into(),
             work.to_str().unwrap().into(),
             plan,
+            None,
         )
         .unwrap();
         files.pause(u64::from(folder)).unwrap();

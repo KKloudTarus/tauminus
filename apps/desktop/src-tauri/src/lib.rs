@@ -262,6 +262,7 @@ macro_rules! registered_commands {
             files::local::local_change,
             files::local::transfer_pick::<tauri::Wry>,
             files::grants::transfer_authorize::<tauri::Wry>,
+            files::grants::transfer_receipt,
             files::local::transfer_local,
             files::local_list,
             files::transfer_existing_entries,
