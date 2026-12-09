@@ -308,7 +308,9 @@ fn serve(
             page(
                 r##"<main style="position:absolute;inset:0;color:rgb(12,34,56)" onclick="void 'event-sample'">Visible content<span hidden>hidden-sample</span><!--comment-sample--><input value="field-sample"><section style="position:absolute;top:100px">
 <details><summary>Visible summary</summary>collapsed-text<span>collapsed-child</span><summary>extra-summary</summary></details>
-<details open><summary>Expanded</summary>visible-expanded-content</details></section><script>
+<details open><summary>Expanded</summary>visible-expanded-content</details>
+<div contenteditable="true" role="textbox"><span>editable-sample</span></div>
+<div style="height:0;overflow:hidden">clipped-sample</div></section><script>
 const marker = "script-sample";
 fetch('/report?who=design-ready',{method:'POST',body:'true'});
 </script></main>"##,
@@ -1179,6 +1181,8 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 "collapsed-text",
                 "collapsed-child",
                 "extra-summary",
+                "editable-sample",
+                "clipped-sample",
                 "comment-sample",
                 "script-sample",
                 "event-sample",

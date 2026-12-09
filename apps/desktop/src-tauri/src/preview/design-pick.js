@@ -42,14 +42,18 @@ async function pickDesignElement(expectedOrigin) {
       .replaceAll('"', "&quot;");
   function hidden(el) {
     const css = getComputedStyle(el);
+    const clips = (overflow) => ["hidden", "clip", "scroll", "auto"].includes(overflow);
     return (
+      el.isContentEditable ||
       el.hidden ||
       el.getAttribute("aria-hidden") === "true" ||
       css.display === "none" ||
       css.visibility === "hidden" ||
       css.visibility === "collapse" ||
       css.contentVisibility === "hidden" ||
-      Number(css.opacity) === 0
+      Number(css.opacity) === 0 ||
+      (clips(css.overflowX) && el.clientWidth === 0) ||
+      (clips(css.overflowY) && el.clientHeight === 0)
     );
   }
   function snapshot(el) {
