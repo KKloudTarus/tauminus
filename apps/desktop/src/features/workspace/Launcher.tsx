@@ -12,7 +12,7 @@ import type { AgentCapabilitiesView, AgentKeyView } from "@/ipc/agents.ts";
 import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
 import { HOME_PROJECT } from "./workspace.ts";
 import { tauriLinks } from "@/ipc/links.ts";
-import { useEffect, useState, useSyncExternalStore, useRef } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { type Workbench } from "@/app/workbench.ts";
 import { type LaunchPlace, type TabLauncher } from "@/app/window-state.ts";
@@ -166,6 +166,8 @@ export function agentRows(
 }
 
 /** The same launcher opens under the tab strip button or a project row's opener. */
+// Each reviewed picker can submit one choice, even if two activation events overlap.
+const submittedTaskLaunches = new WeakSet<TabLauncher>();
 const unclaimedStarts = new WeakMap<Workbench, Map<string, Promise<AgentKeyView>>>();
 
 export function Launcher({
@@ -276,7 +278,6 @@ export function Launcher({
     };
   }, [hostId, shell]);
 
-  const submittedTask = useRef<TabLauncher | undefined>(undefined);
   const launch = async (group: string) => {
     const store = shell.inventory;
     const current = shell.tabs.launchPlace(target);
@@ -286,8 +287,8 @@ export function Launcher({
       return;
     }
     if (taskCheckout) {
-      if (submittedTask.current === launcher) return;
-      submittedTask.current = launcher;
+      if (submittedTaskLaunches.has(launcher)) return;
+      submittedTaskLaunches.add(launcher);
     }
     const project = target.kind === "project" ? target.project.id : null;
     try {
