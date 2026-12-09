@@ -18,10 +18,11 @@ use tokio::sync::{Notify, watch};
 use super::{app, call, init_test_git, run_test_git};
 
 #[test]
-fn project_task_worktree_removal_preserves_ignored_writes_after_verification() {
+fn project_task_worktree_removal_preserves_late_files_and_the_independent_index() {
     let fixture = RemovalFixture::new("late-worktree-write");
     let path = Path::new(fixture.tree["path"].as_str().unwrap());
     let head = run_test_git(path, &["rev-parse", "HEAD"]);
+    let original_git_dir = run_test_git(path, &["rev-parse", "--absolute-git-dir"]);
     let local = Arc::new(LocalHost::new());
     let gate = Arc::new(Gate {
         at: PauseAt::RemovalDispatch,
@@ -57,6 +58,18 @@ fn project_task_worktree_removal_preserves_ignored_writes_after_verification() {
             .unwrap();
     });
     std::fs::write(path.join("ignored.txt"), b"late private bytes").unwrap();
+    // Write the new version directly to the index, leaving the tracked file untouched.
+    let index_input = fixture.scratch.0.join("staged-only");
+    std::fs::write(&index_input, b"late staged bytes").unwrap();
+    let blob = run_test_git(
+        path,
+        &["hash-object", "-w", "--", index_input.to_str().unwrap()],
+    );
+    let cache_info = format!(
+        "100644,{},tracked.txt",
+        String::from_utf8_lossy(&blob).trim()
+    );
+    run_test_git(path, &["update-index", "--cacheinfo", &cache_info]);
     #[cfg(unix)]
     let mut open_file = std::fs::OpenOptions::new()
         .append(true)
@@ -66,6 +79,24 @@ fn project_task_worktree_removal_preserves_ignored_writes_after_verification() {
     let recovery = tauri::async_runtime::block_on(operation).unwrap().unwrap();
     let recovery = Path::new(recovery.as_str());
     assert!(!path.exists());
+    assert_eq!(
+        std::fs::read(recovery.join("tracked.txt")).unwrap(),
+        b"base"
+    );
+    assert_eq!(
+        run_test_git(recovery, &["show", ":tracked.txt"]),
+        b"late staged bytes"
+    );
+    assert_eq!(
+        run_test_git(recovery, &["rev-parse", "--absolute-git-dir"]),
+        original_git_dir
+    );
+    assert!(run_test_git(recovery, &["branch", "--show-current"]).is_empty());
+    assert_eq!(run_test_git(recovery, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        run_test_git(&fixture.root, &["rev-parse", "refs/heads/task/review"]),
+        head
+    );
     assert_eq!(
         std::fs::read(recovery.join("ignored.txt")).unwrap(),
         b"late private bytes"
@@ -85,12 +116,42 @@ fn project_task_worktree_removal_preserves_ignored_writes_after_verification() {
             .split(|&byte| byte == b'\n')
             .filter(|line| line.starts_with(b"worktree "))
             .count(),
-        1
+        2
     );
-    run_test_git(
+    assert_recreated_checkout_is_independent(
         &fixture.root,
+        path,
+        recovery,
+        &original_git_dir,
+        &head,
+    );
+}
+
+fn assert_recreated_checkout_is_independent(
+    root: &Path,
+    path: &Path,
+    recovery: &Path,
+    original_git_dir: &[u8],
+    head: &[u8],
+) {
+    run_test_git(
+        root,
         &["worktree", "add", path.to_str().unwrap(), "task/review"],
     );
+    assert_ne!(
+        run_test_git(path, &["rev-parse", "--absolute-git-dir"]),
+        original_git_dir
+    );
+    assert!(run_test_git(path, &["status", "--porcelain"]).is_empty());
+    assert_eq!(run_test_git(path, &["show", ":tracked.txt"]), b"base");
+    std::fs::write(recovery.join("tracked.txt"), b"recovery-only staging").unwrap();
+    run_test_git(recovery, &["add", "--", "tracked.txt"]);
+    assert_eq!(
+        run_test_git(recovery, &["show", ":tracked.txt"]),
+        b"recovery-only staging"
+    );
+    assert_eq!(run_test_git(path, &["show", ":tracked.txt"]), b"base");
+    assert!(run_test_git(path, &["status", "--porcelain"]).is_empty());
     assert_eq!(run_test_git(path, &["rev-parse", "HEAD"]), head);
 }
 

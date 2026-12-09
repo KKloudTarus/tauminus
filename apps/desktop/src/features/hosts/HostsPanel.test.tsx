@@ -1338,16 +1338,16 @@ describe("HostsPanel", () => {
     expect(await projects.taskWorktrees(added.id)).toEqual([task]);
   });
 
-  it("refreshes both lists when Git reports a removal error after unregistering", async () => {
+  it("refreshes both lists when Git reports a removal error after relocating the checkout", async () => {
     const refusal = "Git could not finish removing the worktree.";
-    let unregister!: ProjectsClient["removeWorktree"];
+    let relocate!: ProjectsClient["removeWorktree"];
     const { app, projects } = await setup({
       removeWorktree: async (...selection) => {
-        await unregister(...selection);
+        await relocate(...selection);
         throw new Error(refusal);
       },
     });
-    unregister = (...selection) => projects.removeWorktree(...selection);
+    relocate = (...selection) => projects.removeWorktree(...selection);
     const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
     const task = await projects.createWorktree(added.id, added.path, "review");
     await show(app);

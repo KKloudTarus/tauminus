@@ -160,7 +160,9 @@ export function TaskWorktreesDialog({
           The branch <code className="break-all">{removing.branch}</code> and its commits are kept.
           Git must verify that there are no uncommitted changes, untracked files, or ignored files.
         </p>
-        <p>Files move to a private recovery folder beside the checkout.</p>
+        <p>
+          The checkout moves to a private folder as a detached Git worktree, with its index intact.
+        </p>
         {alert}
       </Dialog>
     );
@@ -192,7 +194,7 @@ export function TaskWorktreesDialog({
       {!entries && !error && <output>Reading worktrees...</output>}
       {recoveryPath && (
         <output>
-          Files kept at <code className="break-all">{recoveryPath}</code>.
+          Detached recovery worktree at <code className="break-all">{recoveryPath}</code>.
         </output>
       )}
       {entries && entries.length > 0 && (

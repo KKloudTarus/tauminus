@@ -63,7 +63,7 @@ export interface ProjectsClient {
   list(): Promise<ProjectView[]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
   createWorktree(id: string, expectedPath: string, name: string): Promise<TaskWorktreeView>;
-  /** Unregisters the checkout and returns the folder where its files were kept. */
+  /** Moves the checkout to a private folder and detaches its HEAD. */
   removeWorktree(id: string, expectedPath: string, branch: string, path: string): Promise<string>;
   /** Checks that the folder exists and can be listed, then reads its Git root. */
   add(input: ProjectAddInput): Promise<AddedProjectView>;
