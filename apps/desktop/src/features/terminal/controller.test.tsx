@@ -687,6 +687,51 @@ describe("TerminalController with TerminalView", () => {
     await vi.waitFor(() => expect(controller.getActivity()).toBe(expected));
   });
 
+  it("reports database and service contention from failed task output without exposing identifiers", async () => {
+    const verify = vi.fn<(port: number) => Promise<boolean>>();
+    const { sessions, controller } = setup({
+      spec: { kind: "local", project: "notes" },
+      taskPortChecker: (path: string) =>
+        path === "/task" ? { branch: "task/db", identity: "checkout", verify } : undefined,
+    });
+    const view = await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const send = async (text: string) => {
+      sessions.events.onOutput(new TextEncoder().encode(text));
+      await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    };
+    const sendCommand = (message: string, status: number) =>
+      send(
+        "\x1b]7;file://localhost/task\x07\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07" +
+          message +
+          "\r\n\x1b]133;D;" +
+          status +
+          "\x07",
+      );
+    const database = "Error in 2nd command line argument: database is locked";
+    await sendCommand(database, 0);
+    await sendCommand("Example: " + database, 1);
+    expect(controller.getTaskPortConflict()).toBeUndefined();
+    await sendCommand(database, 1);
+    await expect
+      .element(view.getByText("Output in task/db reported a SQLite database lock."))
+      .toBeVisible();
+    await sendCommand(
+      'docker: Error response from daemon: Conflict. The container name "/private-fixture" is already in use by container "' +
+        "b".repeat(64) +
+        '". You have to remove (or rename) that container to be able to reuse that name.',
+      1,
+    );
+    await expect
+      .element(view.getByText("Output in task/db reported a container name already in use."))
+      .toBeVisible();
+    expect(controller.getTaskPortConflict()).not.toContain("private-fixture");
+    await send("\x1b]7;file://localhost/another\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    expect(controller.getTaskPortConflict()).toBeUndefined();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
   it("verifies a failed task bind from marked output without publishing console text or repeat warnings", async () => {
     const verify = vi.fn<(port: number) => Promise<boolean>>().mockResolvedValue(true);
     const taskPortChecker = (folder: string) =>

@@ -20,8 +20,17 @@ function diagnosticPort(line: string): number | undefined {
   return port <= 65535 ? port : undefined;
 }
 
+const MAX_DIAGNOSTIC_LENGTH = 512;
+
+// Docker may wrap its diagnostic across rows. Never include the container name or ID in the notice.
+const CONTAINER_NAME_CONFLICT =
+  /^(?:docker: )?Error response from daemon: Conflict\. The container name "\/[\w.-]+" is already in use by container "[0-9a-f]{64}"\. You have to remove \(or rename\) that container to be able to reuse that name\.$/u;
+
 /** Only the command's output following its C mark, bounded independently of scrollback size. */
-export function failedBindPort(buffer: IBuffer, start: IMarker): number | undefined {
+function failedResource(
+  buffer: IBuffer,
+  start: IMarker,
+): number | "database" | "container" | undefined {
   if (start.isDisposed || start.line < 0 || buffer.type !== "normal") return undefined;
   const end = buffer.baseY + buffer.cursorY;
   const first = Math.max(start.line, end - 32);
@@ -32,10 +41,25 @@ export function failedBindPort(buffer: IBuffer, start: IMarker): number | undefi
     // A wrapped continuation at the window boundary cannot be the start of a diagnostic.
     if (i === first && row.isWrapped) line = " ";
     const wraps = buffer.getLine(i + 1)?.isWrapped;
-    if (line.length < 256) line += row.translateToString(!wraps, 0, 256 - line.length);
+    if (line.length < MAX_DIAGNOSTIC_LENGTH)
+      line += row.translateToString(
+        !wraps,
+        0,
+        Math.min(row.length, MAX_DIAGNOSTIC_LENGTH - line.length),
+      );
     if (!wraps) {
-      const port = line.length < 256 && diagnosticPort(line);
-      if (port) return port;
+      if (line.length < MAX_DIAGNOSTIC_LENGTH) {
+        const port = diagnosticPort(line);
+        if (port) return port;
+        if (
+          line === "Error in 2nd command line argument: database is locked" ||
+          /^(?:Runtime error(?: near line \d+)?|Error: stepping): database is locked \(5\)$/u.test(
+            line,
+          )
+        )
+          return "database";
+        if (CONTAINER_NAME_CONFLICT.test(line)) return "container";
+      }
       line = "";
     }
   }
@@ -77,9 +101,16 @@ export class TaskPortDiagnostics {
     this.#command = undefined;
     if (!command) return;
     const failed = /^D;[1-9]\d{0,2}(?:;|$)/u.test(data);
-    const port = failed && failedBindPort(buffer, command.start);
+    const resource = failed && failedResource(buffer, command.start);
     command.start.dispose();
-    if (!port) return;
+    if (!resource) return;
+    if (resource === "database" || resource === "container") {
+      const diagnostic =
+        resource === "database" ? "a SQLite database lock" : "a container name already in use";
+      this.#publish(`Output in ${command.checker.branch} reported ${diagnostic}.`);
+      return;
+    }
+    const port = resource;
     const revision = this.#revision;
     void command.checker
       .verify(port)
