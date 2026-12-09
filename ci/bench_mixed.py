@@ -8,6 +8,7 @@ from collections import defaultdict
 from contextlib import contextmanager, suppress
 import getpass
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -40,12 +41,50 @@ def read_ready_file(path, expected_pid):
 MACOS_PS_ROW = re.compile(
     r"^\s*(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(\d+)\s+(\S+)\s*(.*)$"
 )
+# Every mutable host that can run a WebKit content process outside our desktop.
+MACOS_FOREIGN_WEBKIT_HOSTS = ("safari", "minibrowser", "webkittestrunner")
 
 
-def parse_macos_ps(root_pid, text):
+def macos_webkit_snapshot(text=None):
+    """Record the WebKit process identities that existed before we launched."""
+    if text is None:
+        text = subprocess.check_output(
+            ["ps", "-ww", "-axo", "pid=,ppid=,lstart=,rss=,comm=,args="],
+            env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace",
+        )
+    rows = set()
+    for line in text.splitlines():
+        match = MACOS_PS_ROW.match(line)
+        if match:
+            pid, _, start, _, comm, args = match.groups()
+            if "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
+                rows.add((int(pid), start))
+    return frozenset(rows)
+
+
+def macos_webkit_owners(pids):
+    """Ask launchctl which app is responsible for each WebKit helper PID."""
+    owners = {}
+    for pid in pids:
+        try:
+            listing = subprocess.run(
+                ["launchctl", "procinfo", str(pid)], capture_output=True, text=True,
+                errors="replace", timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        match = re.search(r"responsible pid = (\d+)", listing.stdout)
+        if match:
+            owners[pid] = int(match.group(1))
+    return owners
+
+
+def parse_macos_ps(root_pid, text, pre_existing=frozenset(), owners=None):
     backend = {}
     webview = {}
     web_content = False
+    foreign = False
+    unattributed = defaultdict(int)
     for line in text.splitlines():
         match = MACOS_PS_ROW.match(line)
         if not match:
@@ -54,11 +93,29 @@ def parse_macos_ps(root_pid, text):
         pid = int(pid)
         if pid == root_pid:
             backend[(pid, start)] = (0, int(rss), comm)
-        elif "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
+            continue
+        row = f"{comm} {args}"
+        if "tauminus-desktop" in row or any(host in row.lower() for host in MACOS_FOREIGN_WEBKIT_HOSTS):
+            # A second desktop instance or another WebKit browser would make unattributed WebKit ambiguous.
+            foreign = True
+        if "com.apple.WebKit" not in comm and "com.apple.WebKit" not in args:
+            continue
+        if owners is not None and pid in owners:
+            if owners[pid] != root_pid:
+                continue  # Owned by another app, not this benchmark's desktop.
             webview[(pid, start)] = (0, int(rss), comm)
             web_content |= "WebContent" in comm or "WebContent" in args
+            continue
+        role = "Networking" if "Networking" in row else ("GPU" if "GPU" in row else "WebContent")
+        unattributed[role] += 1
+        if (pid, start) in pre_existing:
+            raise RuntimeError("ambiguous macOS WebKit process set")
+        webview[(pid, start)] = (0, int(rss), comm)
+        web_content |= "WebContent" in comm or "WebContent" in args
     if not backend:
         raise RuntimeError("desktop exited during sampling")
+    if unattributed and (foreign or any(count > 1 for count in unattributed.values())):
+        raise RuntimeError("ambiguous macOS WebKit process set")
     if not web_content:
         raise RuntimeError("no live WebKit WebContent process")
     return backend, webview
@@ -73,6 +130,8 @@ def select_windows_processes(root_pid, entries):
     if root_pid not in stats:
         raise RuntimeError("desktop exited during sampling")
     name, start, rss = stats[root_pid]
+    if start is None or rss is None:
+        raise RuntimeError("cannot read desktop process memory")
     backend = {(root_pid, start): (0, rss, name)}
     webview = {}
     seen = {root_pid}
@@ -84,8 +143,11 @@ def select_windows_processes(root_pid, entries):
         seen.add(pid)
         todo.extend(children[pid])
         name, start, rss = stats[pid]
-        if name.lower() == "msedgewebview2.exe":
-            webview[(pid, start)] = (0, rss, name)
+        if name.lower() != "msedgewebview2.exe":
+            continue
+        if start is None or rss is None:
+            raise RuntimeError(f"cannot read owned WebView2 process {pid} memory")
+        webview[(pid, start)] = (0, rss, name)
     if not webview:
         raise RuntimeError("no live WebView2 process under the desktop")
     return backend, webview
@@ -139,20 +201,28 @@ def windows_process_entries(root_pid):
         found = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
         while found:
             pid, ppid, name = entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile
-            # Keep intermediate parents in the tree without sampling their memory.
             if pid == root_pid or name.lower() == "msedgewebview2.exe":
+                # Keep every candidate row; None marks an unreadable process so the
+                # selection can reject an owned webview instead of summing silently.
                 process = kernel.OpenProcess(0x1000, False, pid)
+                # OpenProcess and the queries below fail for protected processes
+                # (ERROR_ACCESS_DENIED); the unreadable sentinel keeps the row.
                 if process:
                     try:
-                        created, exited, system, user = [wintypes.FILETIME() for _ in range(4)]
+                        created, exited = wintypes.FILETIME(), wintypes.FILETIME()
+                        system, user = wintypes.FILETIME(), wintypes.FILETIME()
                         memory = MemoryCounters(cb=ctypes.sizeof(MemoryCounters))
                         if (kernel.GetProcessTimes(process, ctypes.byref(created), ctypes.byref(exited),
                                                    ctypes.byref(system), ctypes.byref(user))
                                 and kernel.K32GetProcessMemoryInfo(process, ctypes.byref(memory), memory.cb)):
                             start = (created.dwHighDateTime << 32) | created.dwLowDateTime
                             entries.append((pid, ppid, name, start, memory.WorkingSetSize // 1024))
+                        else:
+                            entries.append((pid, ppid, name, None, None))
                     finally:
                         kernel.CloseHandle(process)
+                else:
+                    entries.append((pid, ppid, name, None, None))
             else:
                 entries.append((pid, ppid, name, 0, 0))
             found = kernel.Process32NextW(snapshot, ctypes.byref(entry))
@@ -163,7 +233,7 @@ def windows_process_entries(root_pid):
     return entries
 
 
-def sample_processes(root_pid):
+def sample_processes(root_pid, pre_existing=frozenset()):
     if sys.platform == "linux":
         return process_sample(root_pid)
     if sys.platform == "darwin":
@@ -171,43 +241,18 @@ def sample_processes(root_pid):
             ["ps", "-ww", "-axo", "pid=,ppid=,lstart=,rss=,comm=,args="],
             env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace",
         )
-        return parse_macos_ps(root_pid, listing)
+        webkit_pids = []
+        for line in listing.splitlines():
+            match = MACOS_PS_ROW.match(line)
+            if match:
+                pid, _, _, _, comm, args = match.groups()
+                if "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
+                    webkit_pids.append(int(pid))
+        owners = macos_webkit_owners(webkit_pids)
+        return parse_macos_ps(root_pid, listing, pre_existing=pre_existing, owners=owners)
     if sys.platform == "win32":
         return select_windows_processes(root_pid, windows_process_entries(root_pid))
     raise ValueError(f"mixed-load sampling is unsupported on {sys.platform}")
-
-
-@contextmanager
-def windows_user_path(tools_dir):
-    if sys.platform != "win32":
-        yield
-        return
-
-    import winreg
-
-    # portable-pty starts shells with the registry's login environment.
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment",
-                            access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
-        try:
-            original = winreg.QueryValueEx(key, "Path")
-        except FileNotFoundError:
-            original = None
-        if original is None:
-            path, kind = str(tools_dir), winreg.REG_EXPAND_SZ
-        else:
-            value, kind = original
-            path = f"{tools_dir};{value}"
-        winreg.SetValueEx(key, "Path", 0, kind, path)
-        try:
-            yield
-        finally:
-            if original is None:
-                try:
-                    winreg.DeleteValue(key, "Path")
-                except FileNotFoundError:
-                    pass
-            else:
-                winreg.SetValueEx(key, "Path", 0, kind, value)
 
 
 def complete_window(times, start, end, max_gap):
@@ -436,7 +481,8 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
             key = (scratch / "host.pub").read_bytes()
             (home / ".ssh" / "known_hosts").write_bytes(f"[127.0.0.1]:{port} ".encode("ascii") + key)
         configure_desktop(home, user, port, scratch / "client")
-        with windows_user_path(xtask.parent), running([binary], out / "mixed-app.log", env=env, cwd=home) as app:
+        pre_existing = macos_webkit_snapshot() if macos else frozenset()
+        with running([binary], out / "mixed-app.log", env=env, cwd=home) as app:
             if macos:
                 threading.Thread(target=focus_macos, args=(app,), daemon=True).start()
             try:
@@ -445,7 +491,7 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                     if app.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError(f"mixed report missing, desktop exit {app.poll()}")
                     try:
-                        backend, web = sample_processes(app.pid)
+                        backend, web = sample_processes(app.pid, pre_existing)
                     except RuntimeError:
                         # The webview has not started or has disappeared. Record the gap.
                         sample = [round(time.time() * 1000), 0, 0, ""]
@@ -470,13 +516,83 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
     report["downloadVerified"] = destination.is_file() and digest(payload) == digest(destination)
 
 
+MACOS_PKTAP_LINE = re.compile(r"\(([^,\s)]+),\s*proc\s+([^:)]+):(\d+)")
+MACOS_AUDITED_PROCS = ("tauminus", "paced_sftp", "mixed-agent", "com.apple.webk", "webkit")
+
+
+def _parse_tcpdump_ip(token):
+    candidate = token.rstrip(":,")
+    attempts = [candidate]
+    if "." in candidate and candidate.rsplit(".", 1)[1].isdigit():
+        attempts.append(candidate.rsplit(".", 1)[0])
+    for attempt in attempts:
+        if attempt.startswith("[") and attempt.endswith("]"):
+            attempt = attempt[1:-1]
+        if not attempt:
+            continue
+        try:
+            return ipaddress.ip_address(attempt)
+        except ValueError:
+            pass
+    return None
+
+
+def check_macos_network_log(text):
+    matched = 0
+    for line in text.splitlines():
+        match = MACOS_PKTAP_LINE.search(line)
+        if not match:
+            continue
+        matched += 1
+        iface, proc, _ = match.groups()
+        if any(name in proc.lower() for name in MACOS_AUDITED_PROCS):
+            rest = line[match.end():]
+            payload = rest.split(")", 1)[1] if ")" in rest else ""
+            endpoints = [addr for token in payload.split() if (addr := _parse_tcpdump_ip(token)) is not None]
+            if iface != "lo0" or any(not addr.is_loopback for addr in endpoints):
+                raise RuntimeError(f"non-loopback macOS packet: {line.strip()}")
+    if not matched:
+        raise RuntimeError("macOS network log contained no tcpdump pktap metadata")
+
+
+def check_windows_firewall_log(text):
+    if "#Software: Microsoft Windows Firewall" not in text:
+        raise RuntimeError("missing Microsoft Windows Firewall log header")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        fields = stripped.split()
+        if len(fields) > 2 and fields[2] == "DROP" and (len(fields) <= 16 or fields[16].upper() == "SEND"):
+            try:
+                dst = ipaddress.ip_address(fields[5])
+            except (IndexError, ValueError) as error:
+                raise RuntimeError(f"blocked outbound non-loopback Windows packet: {stripped}") from error
+            if not dst.is_loopback:
+                raise RuntimeError(f"blocked outbound non-loopback Windows packet: {stripped}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
-    parser.add_argument("xtask", type=Path)
-    parser.add_argument("output", type=Path, help="a new directory for these measurements")
+    parser.add_argument("binary", nargs="?", type=Path)
+    parser.add_argument("xtask", nargs="?", type=Path)
+    parser.add_argument("output", nargs="?", type=Path, help="a new directory for these measurements")
     parser.add_argument("--sftp-server", type=Path, default=None)
+    parser.add_argument("--verify-macos-network", type=Path, default=None)
+    parser.add_argument("--verify-windows-firewall", type=Path, default=None)
     args = parser.parse_args()
+    if args.verify_macos_network is not None or args.verify_windows_firewall is not None:
+        try:
+            if args.verify_macos_network is not None:
+                check_macos_network_log(args.verify_macos_network.read_text(encoding="utf-8", errors="replace"))
+            if args.verify_windows_firewall is not None:
+                check_windows_firewall_log(args.verify_windows_firewall.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, RuntimeError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+    if args.binary is None or args.xtask is None or args.output is None:
+        parser.error("binary, xtask, and output are required")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     report = {"samples": []}

@@ -9,6 +9,8 @@ import unittest
 
 from bench_mixed import (
     check,
+    check_macos_network_log,
+    check_windows_firewall_log,
     configure_desktop,
     parse_macos_ps,
     read_ready_file,
@@ -180,6 +182,47 @@ class MacosProcessTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "WebContent"):
             parse_macos_ps(10, "\n".join((self.desktop, self.network)))
 
+    def test_isolates_root_pid_when_owners_separates_safari_webkit(self):
+        safari = f"  20  1 {self.start} 4096 /Applications/Safari.app/Contents/MacOS/Safari /Applications/Safari.app/Contents/MacOS/Safari"
+        safari_net = f"  21  1 {self.start} 512 /XPC/com.apple.WebKit.Networking /XPC/com.apple.WebKit.Networking"
+        safari_web = f"  22  1 {self.start} 2048 WebContent /XPC/com.apple.WebKit.WebContent"
+        owners = {11: 10, 12: 10, 21: 20, 22: 20}
+        backend, webview = parse_macos_ps(
+            10,
+            "\n".join((self.desktop, self.network, self.content, safari, safari_net, safari_web)),
+            pre_existing=frozenset({(21, self.start), (22, self.start)}),
+            owners=owners,
+        )
+        self.assertEqual(backend, {(10, self.start): (0, 512, "/tmp/tauminus-desktop")})
+        self.assertEqual(webview, {
+            (11, self.start): (0, 768, "/XPC/com.apple.WebKit.Networking"),
+            (12, self.start): (0, 1024, "WebContent"),
+        })
+
+    def test_rejects_pre_existing_without_owners(self):
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            parse_macos_ps(
+                10,
+                "\n".join((self.desktop, self.network, self.content)),
+                pre_existing=frozenset({(12, self.start)}),
+            )
+
+    def test_rejects_safari_or_foreign_desktop_without_owners(self):
+        safari = f"  20  1 {self.start} 4096 /Applications/Safari.app/Contents/MacOS/Safari /Applications/Safari.app/Contents/MacOS/Safari"
+        foreign_desktop = f"  20  1 {self.start} 512 /tmp/tauminus-desktop /tmp/tauminus-desktop"
+        for extra in (safari, foreign_desktop):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                    parse_macos_ps(10, "\n".join((self.desktop, self.network, self.content, extra)))
+
+    def test_rejects_duplicate_webkit_roles_without_owners(self):
+        extra_content = f"  14  1 {self.start} 1024 WebContent /XPC/com.apple.WebKit.WebContent"
+        extra_network = f"  15  1 {self.start} 768 /XPC/com.apple.WebKit.Networking /XPC/com.apple.WebKit.Networking"
+        for extra in (extra_content, extra_network):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                    parse_macos_ps(10, "\n".join((self.desktop, self.network, self.content, extra)))
+
 
 class WindowsProcessTest(unittest.TestCase):
     desktop = (10, 10, "tauminus-desktop.exe", 100, 512)
@@ -201,6 +244,72 @@ class WindowsProcessTest(unittest.TestCase):
     def test_requires_a_webview_descendant(self):
         with self.assertRaisesRegex(RuntimeError, "WebView2"):
             select_windows_processes(10, (self.desktop, self.shell, self.unrelated))
+
+    def test_rejects_unreadable_owned_webview_renderer_even_with_readable_parent(self):
+        unreadable_renderer = (14, 12, "msedgewebview2.exe", None, None)
+        with self.assertRaisesRegex(RuntimeError, "cannot read owned WebView2 process 14 memory"):
+            select_windows_processes(10, (self.desktop, self.shell, self.webview, unreadable_renderer))
+
+    def test_rejects_unreadable_root(self):
+        unreadable_root = (10, 1, "tauminus-desktop.exe", None, None)
+        with self.assertRaisesRegex(RuntimeError, "desktop process memory"):
+            select_windows_processes(10, (unreadable_root, self.shell, self.webview))
+
+    def test_ignores_unreadable_unrelated_webview(self):
+        unreadable_unrelated = (15, 1, "msedgewebview2.exe", None, None)
+        backend, webview = select_windows_processes(
+            10, (self.desktop, self.shell, self.webview, unreadable_unrelated)
+        )
+        self.assertEqual(backend, {(10, 100): (0, 512, "tauminus-desktop.exe")})
+        self.assertEqual(webview, {(12, 120): (0, 1024, "MSEdgeWebView2.EXE")})
+
+
+class NetworkAuditTest(unittest.TestCase):
+    def test_macos_network_log_accepts_loopback_app_and_external_runner(self):
+        log = "\n".join((
+            "12:00:00.100 (lo0, proc tauminus-desktop:100, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.2222: Flags [S]",
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, in) IP6 ::1.50001 > ::1.8080: Flags [S]",
+            "12:00:00.300 (en0, proc Runner.Worker:200, svc BE, out) IP 10.0.0.2.50002 > 140.82.114.4.443: Flags [P.]",
+        ))
+        check_macos_network_log(log)
+
+    def test_macos_network_log_rejects_empty_or_missing_metadata(self):
+        for log in ("", "12:00:00.100 IP 127.0.0.1.50000 > 127.0.0.1.2222: Flags [S]"):
+            with self.subTest(log=log):
+                with self.assertRaisesRegex(RuntimeError, "pktap"):
+                    check_macos_network_log(log)
+
+    def test_macos_network_log_rejects_non_loopback_packets_for_audited_procs(self):
+        for proc in ("tauminus-deskto", "com.apple.WebKi", "paced_sftp"):
+            with self.subTest(proc=proc):
+                log = f"12:00:00.100 (en0, proc {proc}:100, svc BE, out) IP 10.0.0.2.50000 > 93.184.216.34.443: Flags [S]"
+                with self.assertRaisesRegex(RuntimeError, "non-loopback"):
+                    check_macos_network_log(log)
+        with self.assertRaisesRegex(RuntimeError, "non-loopback"):
+            check_macos_network_log(
+                "12:00:00.100 (lo0, proc tauminus-deskto:100) IP 127.0.0.1.50000 > 1.1.1.1.443: Flags [S]"
+            )
+
+    def test_windows_firewall_log_accepts_valid_header_and_inbound_drops(self):
+        log = "\n".join((
+            "#Version: 1.5",
+            "#Software: Microsoft Windows Firewall",
+            "#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path",
+            "2026-12-08 12:00:00 DROP TCP 198.51.100.2 10.0.0.2 12345 445 52 S 0 0 8192 - - - RECEIVE",
+            "2026-12-08 12:00:01 ALLOW TCP 127.0.0.1 127.0.0.1 50000 2222 52 S 0 0 8192 - - - SEND",
+            "2026-12-08 12:00:02 DROP TCP 127.0.0.1 127.0.0.1 50001 2223 52 S 0 0 8192 - - - SEND",
+        ))
+        check_windows_firewall_log(log)
+
+    def test_windows_firewall_log_rejects_missing_header_and_outbound_public_drops(self):
+        with self.assertRaisesRegex(RuntimeError, "header"):
+            check_windows_firewall_log("2026-12-08 12:00:00 ALLOW TCP 127.0.0.1 127.0.0.1 1 2 0 - - - - - - - SEND")
+        log = "\n".join((
+            "#Software: Microsoft Windows Firewall",
+            "2026-12-08 12:00:00 DROP TCP 10.0.0.2 93.184.216.34 50000 443 52 S 0 0 8192 - - - SEND",
+        ))
+        with self.assertRaisesRegex(RuntimeError, "blocked outbound"):
+            check_windows_firewall_log(log)
 
 
 if __name__ == "__main__":
