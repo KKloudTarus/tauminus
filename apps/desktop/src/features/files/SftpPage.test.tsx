@@ -137,6 +137,81 @@ it("shows interrupted replacements after reopening transfers with both hosts off
   expect(open).not.toHaveBeenCalled();
 });
 
+it("lets a reopened SFTP page stop waiting for approval and start a fresh copy", async () => {
+  const client = fakeFiles();
+  let stop: (() => void) | undefined;
+  const changes = new EventTarget();
+  client.approvalWait = {
+    getSnapshot: () => stop,
+    subscribe: (listener) => {
+      changes.addEventListener("change", listener);
+      return () => changes.removeEventListener("change", listener);
+    },
+  };
+  const authorize = vi
+    .fn<NonNullable<typeof client.authorize>>()
+    .mockImplementationOnce(async () => 17)
+    .mockImplementationOnce(
+      () =>
+        new Promise<number>((_resolve, reject) => {
+          stop = () => {
+            stop = undefined;
+            changes.dispatchEvent(new Event("change"));
+            reject(
+              new SessionCommandError({
+                code: "cancelled",
+                message: "Stopped waiting for transfer approval.",
+              }),
+            );
+          };
+          changes.dispatchEvent(new Event("change"));
+        }),
+    )
+    .mockImplementation(async (_id, _paths, _access, plan) => plan ?? 18);
+  client.authorize = authorize;
+  const copy = vi.spyOn(client, "copyFile");
+  const shell = { hostActions: { unlockVaultThen: () => {} } };
+  const open = () =>
+    render(
+      <SftpPage
+        client={client}
+        shell={shell}
+        hosts={[{ id: "db", label: "Build", protocol: "ssh" }]}
+        target="db"
+        links={new Map()}
+        compact={false}
+      />,
+    );
+  const select = async (view: Awaited<ReturnType<typeof open>>) => {
+    await view
+      .getByRole("region", { name: "Destination", exact: true })
+      .getByRole("button", { name: "Connect to browse" })
+      .click();
+    await view
+      .getByRole("region", { name: "Source", exact: true })
+      .getByRole("row")
+      .filter({ hasText: "notes.txt" })
+      .click();
+    return view.getByRole("button", { name: "Copy selected to Destination" });
+  };
+  const first = await open();
+  await (await select(first)).click();
+  await expect.element(first.getByRole("button", { name: "Stop waiting" })).toBeVisible();
+  await first.unmount();
+  const reopened = await open();
+  const start = await select(reopened);
+  await expect.element(start).toBeDisabled();
+  await reopened.getByRole("button", { name: "Stop waiting" }).click();
+  await expect.element(start).toBeEnabled();
+  expect(copy).not.toHaveBeenCalled();
+  expect(authorize).toHaveBeenCalledWith(null, [], "read", 17);
+  await start.click();
+  await expect.poll(() => copy.mock.calls.length).toBe(1);
+  await expect
+    .element(reopened.getByRole("button", { name: "Stop waiting" }))
+    .not.toBeInTheDocument();
+});
+
 it("opens the configured local folder and requires confirmation before queuing a replacement", async () => {
   const client = fakeFiles();
   const prefs = fakeSettings();

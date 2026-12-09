@@ -6,7 +6,7 @@ import { createContext, runInContext } from "node:vm";
 import { expect, it, vi } from "vitest";
 import { copySelection, restartGroup } from "../features/files/sftp-copy.ts";
 import { fakeFiles } from "./fake-files.ts";
-import { tauriFiles, withFileAccess } from "./files.ts";
+import { tauriFiles, withFileAccess, type FilesClient } from "./files.ts";
 import { commands } from "./bindings.ts";
 import { isCommandError } from "./command-error.ts";
 
@@ -53,6 +53,7 @@ function fixture(
     ipc: { postMessage: typeof postMessage };
     __TAUMINUS_PULL__?: Pull;
     __TAUMINUS_REPLY__?: { readonly epoch: string };
+    __TAUMINUS_TRANSFER_APPROVAL__?: FilesClient["approvalWait"];
     location: { href: string };
   } = {
     __TAURI_INTERNALS__: api,
@@ -65,6 +66,8 @@ function fixture(
     window,
     fetch,
     AbortController,
+    Event,
+    EventTarget,
     Headers,
     TextEncoder,
     crypto,
@@ -85,7 +88,11 @@ function fixture(
       )
     : source;
   runInContext(configured.replace("__INVOKE_KEY__", JSON.stringify(key)), context);
-  const { __TAUMINUS_PULL__: pull, __TAUMINUS_REPLY__: reply } = window;
+  const {
+    __TAUMINUS_PULL__: pull,
+    __TAUMINUS_REPLY__: reply,
+    __TAUMINUS_TRANSFER_APPROVAL__: approvalWait,
+  } = window;
   if (!api.postMessage || !pull || !reply) throw new Error("transport did not initialize");
   return {
     send: api.postMessage,
@@ -93,6 +100,7 @@ function fixture(
     postMessage,
     runCallback,
     epoch: reply.epoch,
+    approvalWait,
     evaluate: (script: string) => runInContext(script, context) as unknown,
     parse,
     decode,
@@ -614,6 +622,79 @@ it.each(["direct", "fallback"] as const)(
     } finally {
       vi.useRealTimers();
     }
+  },
+);
+
+it.each(["direct", "fallback"] as const)(
+  "abandons a lost %s consent reply and lets the next selection use the same admission slot",
+  async (transport) => {
+    const responses: ((value: Response) => void)[] = [];
+    const receiver = fixture(
+      async (_url, options) => {
+        if (options?.method === "HEAD") {
+          if (transport === "fallback") throw new Error("offline");
+          return new Response(null, { status: 405 });
+        }
+        return new Promise<Response>((resolve) => responses.push(resolve));
+      },
+      [1, 256 * 1024, 64 * 1024],
+    );
+    const client = fakeFiles();
+    const action = vi.fn<() => Promise<number>>().mockResolvedValue(42);
+    let submitted: Promise<void>;
+    const released: number[] = [];
+    client.authorize = (id, paths, access, plan) => {
+      if (!paths.length) {
+        released.push(plan!);
+        return Promise.resolve(plan!);
+      }
+      return new Promise<number>((resolve, reject: (reason: unknown) => void) => {
+        receiver.runCallback.mockImplementation((callback, value) => {
+          if (callback === 1) resolve(Number(value));
+          else reject(value);
+        });
+        submitted = receiver.send({
+          cmd: "transfer_authorize",
+          callback: 1,
+          error: 2,
+          payload: { id, paths, access, plan },
+        });
+      });
+    };
+    const start = () =>
+      withFileAccess(client, [{ session: null, paths: ["/notes"], access: "read" }], action);
+    async function accept(index: number) {
+      if (transport === "direct") {
+        await vi.waitUntil(() => responses.length > index);
+        return (plan: number) =>
+          responses[index]!(Response.json(plan, { headers: { "Tauri-Response": "ok" } }));
+      }
+      await submitted;
+      const { ticket } = await take(receiver);
+      receiver.evaluate(nativeSignal(receiver.epoch, ticket, 1, "accepted"));
+      return (plan: number) =>
+        receiver.evaluate(nativeSignal(receiver.epoch, ticket, 1, "deliver", String(plan)));
+    }
+    const first = start();
+    const firstReply = await accept(0);
+    const stop = receiver.approvalWait?.getSnapshot();
+    expect(stop).toBeTypeOf("function");
+    stop!();
+    await expect(first).rejects.toMatchObject({ code: "cancelled" });
+    await submitted!;
+    expect(receiver.approvalWait?.getSnapshot()).toBeUndefined();
+    const next = start();
+    const nextReply = await accept(1);
+    stop!();
+    firstReply(17);
+    await Promise.resolve();
+    expect(action).not.toHaveBeenCalled();
+    expect(receiver.runCallback).toHaveBeenCalledTimes(1);
+    nextReply(18);
+    await expect(next).resolves.toBe(42);
+    expect(action).toHaveBeenCalledOnce();
+    expect(released).toEqual([18]);
+    expect(receiver.approvalWait?.getSnapshot()).toBeUndefined();
   },
 );
 
