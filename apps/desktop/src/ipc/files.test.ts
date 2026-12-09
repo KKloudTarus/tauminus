@@ -1,13 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { withFileAccess, type FilesClient } from "./files.ts";
 import { fakeFiles } from "./fake-files.ts";
 
 const requests = [{ session: null, paths: ["/notes"], access: "read" as const }];
 
 describe("transfer plan release", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it.each(["before", "after"] as const)(
     "preserves the queued job when release loses its reply %s application",
     async (when) => {
@@ -27,22 +34,71 @@ describe("transfer plan release", () => {
       const enqueue = vi.fn<() => Promise<number>>().mockResolvedValue(42);
       await expect(withFileAccess(client, requests, enqueue)).resolves.toBe(42);
       expect(enqueue).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1000);
       expect(releases).toBe(2);
       expect(active).toBe(false);
     },
   );
 
-  it("preserves the action error when cleanup is unavailable", async () => {
+  it.each(["success", "error"])(
+    "retires the plan after two pre-dispatch failures and preserves the original %s",
+    async (outcome) => {
+      const client = fakeFiles();
+      const live = new Set<number>();
+      const lookup = (id: number) => {
+        if (!live.has(id)) throw new Error("This transfer selection has ended");
+        return id;
+      };
+      let releases = 0;
+      const authorize = vi.fn<NonNullable<FilesClient["authorize"]>>(
+        async (_session, paths, _access, plan) => {
+          if (paths.length) {
+            live.add(17);
+            return 17;
+          }
+          if (++releases <= 2) throw new Error("release unavailable");
+          live.delete(plan!);
+          return plan!;
+        },
+      );
+      client.authorize = authorize;
+      const failure = new Error("destination unavailable");
+      const enqueue = vi.fn<() => Promise<number>>();
+      if (outcome === "success") enqueue.mockResolvedValue(42);
+      else enqueue.mockRejectedValue(failure);
+      const action = withFileAccess(client, requests, enqueue);
+      if (outcome === "success") await expect(action).resolves.toBe(42);
+      else await expect(action).rejects.toBe(failure);
+      expect(lookup(17)).toBe(17);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(releases).toBe(2);
+      expect(live.has(17)).toBe(true);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(() => lookup(17)).toThrow("This transfer selection has ended");
+      expect(enqueue).toHaveBeenCalledOnce();
+      expect(releases).toBe(3);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("bounds pending releases and admits fresh work once their replies arrive", async () => {
     const client = fakeFiles();
-    const authorize = vi.fn<NonNullable<FilesClient["authorize"]>>(async (_session, paths) => {
-      if (!paths.length) throw new Error("release unavailable");
-      return 17;
+    let next = 0;
+    const releases: (() => void)[] = [];
+    client.authorize = async (_session, paths, _access, plan) => {
+      if (paths.length) return ++next;
+      return new Promise<number>((resolve) => releases.push(() => resolve(plan!)));
+    };
+    const enqueue = vi.fn<() => Promise<number>>().mockResolvedValue(42);
+    await Promise.all(Array.from({ length: 64 }, () => withFileAccess(client, requests, enqueue)));
+    await expect(withFileAccess(client, requests, enqueue)).rejects.toMatchObject({
+      code: "limit_reached",
     });
-    client.authorize = authorize;
-    const failure = new Error("destination unavailable");
-    const enqueue = vi.fn<() => Promise<number>>().mockRejectedValue(failure);
-    await expect(withFileAccess(client, requests, enqueue)).rejects.toBe(failure);
-    expect(enqueue).toHaveBeenCalledOnce();
-    expect(authorize).toHaveBeenCalledTimes(3);
+    expect(next).toBe(64);
+    expect(enqueue).toHaveBeenCalledTimes(64);
+    for (const release of releases.splice(0)) release();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(withFileAccess(client, requests, enqueue)).resolves.toBe(42);
+    releases[0]!();
   });
 });

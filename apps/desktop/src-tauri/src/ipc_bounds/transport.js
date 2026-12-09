@@ -165,7 +165,10 @@
 
   function watchHandoff(item) {
     clearTimeout(item.timer);
-    item.timer = setTimeout(() => failed(item, { code: "unavailable", message: "IPC receiver unavailable" }), 120000);
+    item.timer = setTimeout(() => {
+      item.abort?.abort();
+      failed(item, { code: "unavailable", message: "IPC receiver unavailable" });
+    }, item.release ? 5000 : 120000);
   }
 
   Object.defineProperty(window, "__TAUMINUS_PULL__", {
@@ -194,8 +197,8 @@
       accepted(id) {
         const item = awaiting.get(id);
         // An interactive command can remain open until the user responds.
-        // A checkpoint always needs bounded cleanup if its reply is lost.
-        if (item && !item.checkpoint) clearTimeout(item.timer);
+        // Checkpoints and noninteractive plan releases keep their watchdog.
+        if (item && !item.checkpoint && !item.release) clearTimeout(item.timer);
       },
       deliver(id, value) {
         const item = awaiting.get(id);
@@ -233,10 +236,13 @@
         item.headers.set("Tauri-Callback", item.callback);
         item.headers.set("Tauri-Error", item.error);
         item.headers.set("Tauri-Invoke-Key", key);
-        clearTimeout(item.timer);
+        if (item.release) item.abort = new AbortController();
+        else clearTimeout(item.timer);
         let response;
         try {
-          response = await fetch(api.convertFileSrc(item.cmd, "ipc"), { method: "POST", headers: item.headers, body: item.wire });
+          response = await fetch(api.convertFileSrc(item.cmd, "ipc"), {
+            method: "POST", headers: item.headers, body: item.wire, signal: item.abort?.signal,
+          });
         } catch (cause) {
           // The POST may have committed. Only subsequent requests use fallback.
           available = Promise.resolve(false);
@@ -285,6 +291,13 @@
     try {
       item.headers = boundedHeaders(options?.headers);
       capture(item, payload);
+      // Only the empty-path variant releases an already-issued native plan.
+      // Inspect the captured wire so interactive approvals keep their open deadline.
+      if (cmd === "transfer_authorize" && typeof item.wire === "string" && item.wire.length <= 256) {
+        const args = JSON.parse(item.wire);
+        item.release = args?.id === null && Array.isArray(args.paths) && !args.paths.length &&
+          Number.isInteger(args.plan) && args.plan > 0;
+      }
       if (checkpoint) {
         writes.push(item);
         if (writes[0] !== item) return Promise.resolve();

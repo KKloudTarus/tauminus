@@ -111,11 +111,41 @@ export interface TransferLocationRequest {
   access: "read" | "write";
 }
 
+// The native receiver admits 64 live plans. Count releases awaiting a reply
+// too, so a long outage cannot leave an unbounded list of issued IDs here.
+const maxTransferPlans = 64;
+let heldTransferPlans = 0;
+
+async function releasePlan(
+  authorize: NonNullable<FilesClient["authorize"]>,
+  plan: number,
+  delay = 1000,
+): Promise<void> {
+  try {
+    if ((await authorize(null, [], "read", plan)) === plan) {
+      heldTransferPlans--;
+      return;
+    }
+  } catch {
+    // A release is idempotent even if the native handler already retired it.
+  }
+  // Keep only this grant and its release port. Leaving the page retires all
+  // native grants and discards the document's timers.
+  setTimeout(() => void releasePlan(authorize, plan, Math.min(delay * 2, 30_000)), delay);
+}
+
 async function withPlan<T>(
   authorize: NonNullable<FilesClient["authorize"]>,
   requests: TransferLocationRequest[],
   action: (plan: number) => Promise<T>,
 ): Promise<T> {
+  if (heldTransferPlans >= maxTransferPlans) {
+    throw new SessionCommandError({
+      code: "limit_reached",
+      message: "Too many active transfer selections",
+    });
+  }
+  heldTransferPlans++;
   let plan: number | null = null;
   try {
     for (const { session, paths, access } of requests) {
@@ -125,19 +155,8 @@ async function withPlan<T>(
     if (plan === null) throw new Error("Choose a transfer location first.");
     return await action(plan);
   } finally {
-    if (plan !== null) {
-      // The protocol may lose a reply as the transport switches to fallback. Releasing
-      // the same plan is idempotent. Cleanup must preserve the result of the actual job.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- retry only after a failed release.
-          await authorize(null, [], "read", plan);
-          break;
-        } catch {
-          // Navigation also retires all plans held by the departing document.
-        }
-      }
-    }
+    if (plan === null) heldTransferPlans--;
+    else void releasePlan(authorize, plan);
   }
 }
 

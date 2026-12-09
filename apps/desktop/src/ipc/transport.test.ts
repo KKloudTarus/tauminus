@@ -4,6 +4,8 @@
 import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import { expect, it, vi } from "vitest";
+import { fakeFiles } from "./fake-files.ts";
+import { withFileAccess } from "./files.ts";
 
 const source = readFileSync(
   new URL("../../src-tauri/src/ipc_bounds/transport.js", import.meta.url),
@@ -59,6 +61,7 @@ function fixture(
   const context = createContext({
     window,
     fetch,
+    AbortController,
     Headers,
     TextEncoder,
     crypto,
@@ -264,6 +267,117 @@ async function take(receiver: ReturnType<typeof fixture>, checkpoint = false) {
   expect(receiver.pull(head.ticket, -1, permit, checkpoint)).toBe(head.ticket);
   return head;
 }
+
+it.each(["direct", "fallback"] as const)(
+  "returns a transfer result while a lost %s release recovers independently",
+  async (transport) => {
+    vi.useFakeTimers();
+    try {
+      const live = new Set([17]);
+      let releases = 0;
+      const receiver = fixture(async (_url, options) => {
+        if (options?.method === "HEAD") {
+          if (transport === "fallback") throw new Error("offline");
+          return new Response(null, { status: 405 });
+        }
+        const parsed: { plan: number } = JSON.parse(String(options?.body));
+        live.delete(parsed.plan);
+        releases++;
+        return new Promise<Response>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(new Error("deadline")), {
+            once: true,
+          });
+        });
+      });
+      const client = fakeFiles();
+      let serial = 0;
+      client.authorize = (_session, paths, _access, plan) => {
+        if (paths.length) return Promise.resolve(17);
+        return new Promise<number>((resolve, reject: (reason: unknown) => void) => {
+          const callback = ++serial * 2;
+          receiver.runCallback.mockImplementation((id, value) => {
+            if (id === callback) resolve(Number(value));
+            else if (id === callback + 1) reject(value);
+          });
+          void receiver.send({
+            cmd: "transfer_authorize",
+            callback,
+            error: callback + 1,
+            payload: { id: null, paths: [], access: "read", plan },
+          });
+        });
+      };
+      const enqueue = vi.fn<() => Promise<number>>().mockResolvedValue(42);
+      await expect(
+        withFileAccess(client, [{ session: null, paths: ["/notes"], access: "read" }], enqueue),
+      ).resolves.toBe(42);
+      if (transport === "fallback") {
+        await vi.waitFor(() => expect(commandAt(receiver)).not.toBeNull());
+        const first = await take(receiver);
+        live.delete(17);
+        releases++;
+        receiver.evaluate(nativeSignal(receiver.epoch, first.ticket, 2, "accepted"));
+      } else await vi.waitFor(() => expect(releases).toBe(1));
+      expect(live.has(17)).toBe(false);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(receiver.runCallback).toHaveBeenCalledExactlyOnceWith(
+        3,
+        expect.objectContaining({ code: "unavailable" }),
+      );
+      await vi.advanceTimersByTimeAsync(1000);
+      // The timed-out direct POST also sends its next independent release on fallback.
+      await vi.waitFor(() => expect(commandAt(receiver)).not.toBeNull());
+      const retry = await take(receiver);
+      releases++;
+      receiver.evaluate(nativeSignal(receiver.epoch, retry.ticket, 4, "deliver", "17"));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(enqueue).toHaveBeenCalledOnce();
+      expect(releases).toBe(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["direct", "fallback"] as const)(
+  "keeps an interactive %s transfer approval open",
+  async (transport) => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: Response) => void;
+      const receiver = fixture(async (_url, options) => {
+        if (options?.method === "HEAD") {
+          if (transport === "fallback") throw new Error("offline");
+          return new Response(null, { status: 405 });
+        }
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      });
+      const sent = receiver.send({
+        cmd: "transfer_authorize",
+        callback: 1,
+        error: 2,
+        payload: { id: null, paths: ["/notes"], access: "read", plan: 17 },
+      });
+      let ticket: string | undefined;
+      if (transport === "fallback") {
+        await sent;
+        ({ ticket } = await take(receiver));
+        receiver.evaluate(nativeSignal(receiver.epoch, ticket, 1, "accepted"));
+      } else await vi.waitFor(() => expect(finish).toBeDefined());
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(receiver.runCallback).not.toHaveBeenCalled();
+      if (ticket) receiver.evaluate(nativeSignal(receiver.epoch, ticket, 1, "deliver", "17"));
+      else finish(Response.json(17, { headers: { "Tauri-Response": "ok" } }));
+      await sent;
+      expect(receiver.runCallback).toHaveBeenCalledExactlyOnceWith(1, 17);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it.each(["before", "after"])(
   "recovers a lost final receipt %s the fallback dequeue",
