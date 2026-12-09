@@ -93,6 +93,25 @@ describe("OutputScheduler", () => {
     expect(quiet.parsedBytes).toEqual([1]);
   });
 
+  it.each(["waiting", "active"] as const)(
+    "drains a typing lane's own %s output before its echo without an input timer",
+    (state) => {
+      const { scheduler, runOne, runTasks, timers } = setup();
+      const log: string[] = [];
+      const typing = terminal(scheduler, "typing", log);
+      typing.lane.push(bytes("abcdefgh"));
+      if (state === "active") runOne();
+      const previousTimers = timers.size;
+      typing.lane.yieldForInput();
+      expect(timers.size).toBe(previousTimers);
+      typing.lane.push(bytes("X"));
+      runTasks();
+      typing.parseAll();
+      expect(log).toEqual(["typing:abcd", "typing:efgh", "typing:X"]);
+      expect(typing.parsedBytes).toEqual([4, 4, 1]);
+    },
+  );
+
   it("uses the current renderer's bulk budget at the start of each turn", () => {
     const { scheduler, runOne, clock } = setup();
     let short = true;

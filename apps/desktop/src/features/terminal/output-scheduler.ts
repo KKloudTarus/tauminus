@@ -208,11 +208,17 @@ export class Lane {
   }
 
   yieldForInput(): void {
-    this.#scheduler.yieldForInput();
+    // If this lane needs a bulk grant, delaying it also delays its own echo.
+    if (!this.#closed && this.#inFlight === 0 && this.#canWriteDirectly)
+      this.#scheduler.yieldForInput();
   }
 
   get hasQueued(): boolean {
     return this.#head < this.#chunks.length;
+  }
+
+  get #canWriteDirectly(): boolean {
+    return !this.hasQueued && this.#scheduler.isIdle(this);
   }
 
   /** Whether the lane can use a turn: chunks to send and none in flight. */
@@ -223,8 +229,7 @@ export class Lane {
   push(data: Uint8Array): void {
     if (this.#closed || data.byteLength === 0) return;
     if (
-      !this.hasQueued &&
-      this.#scheduler.isIdle(this) &&
+      this.#canWriteDirectly &&
       (data.byteLength <= this.#scheduler.direct || this.#scheduler.hidden())
     ) {
       this.#write(data, () => {
