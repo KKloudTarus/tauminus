@@ -93,6 +93,22 @@ function fixture(
   };
 }
 
+function nativeSignal(
+  epoch: string,
+  ticket: string,
+  id: number,
+  action: "accepted" | "deliver",
+  value = "null",
+) {
+  return replyTemplate
+    .replace("{url}", JSON.stringify(appUrl))
+    .replace("{epoch}", JSON.stringify(epoch))
+    .replaceAll("{id}", String(id))
+    .replace("{ticket}", JSON.stringify(ticket))
+    .replace("{action}", action)
+    .replace("{value}", () => value);
+}
+
 it("decodes delayed replies only in the document that issued the request", async () => {
   const origin = fixture(async () => {
     throw new TypeError("fixture offline");
@@ -107,12 +123,11 @@ it("decodes delayed replies only in the document that issued the request", async
     `JSON.parse(${JSON.stringify(json)})`,
     "Uint8Array.from(atob('AQI='), c => c.charCodeAt(0)).buffer",
   ];
+  const first = await take(origin);
+  const second = await take(origin);
+  const tickets = [first.ticket, second.ticket];
   for (const [index, value] of replies.entries()) {
-    const script = replyTemplate
-      .replace("{url}", JSON.stringify(appUrl))
-      .replace("{epoch}", JSON.stringify(origin.epoch))
-      .replace("{id}", String(7 + index))
-      .replace("{value}", value);
+    const script = nativeSignal(origin.epoch, tickets[index]!, 7 + index, "deliver", value);
     origin.evaluate(script);
     reloaded.evaluate(script);
   }
@@ -241,6 +256,97 @@ async function framePermit(ticket: string) {
   const tag = await crypto.subtle.sign("HMAC", signing, encoder.encode("pull:" + ticket));
   return btoa(String.fromCharCode(...new Uint8Array(tag)));
 }
+
+async function take(receiver: ReturnType<typeof fixture>, checkpoint = false) {
+  const head = commandAt(receiver, checkpoint);
+  if (!head) throw new Error("Missing fallback request");
+  const permit = await framePermit(head.ticket);
+  expect(receiver.pull(head.ticket, -1, permit, checkpoint)).toBe(head.ticket);
+  return head;
+}
+
+it.each(["before", "after"])(
+  "recovers a lost final receipt %s the fallback dequeue",
+  async (phase) => {
+    const receiver = fixture(async () => {
+      throw new Error("offline");
+    });
+    const checkpoint = (value: number, callback: number) =>
+      receiver.send({
+        cmd: "recording_save_checkpoints",
+        callback,
+        error: callback + 1,
+        payload: Uint8Array.of(value),
+      });
+    await checkpoint(1, 1);
+    await checkpoint(2, 3);
+    const head = commandAt(receiver, true)!;
+    if (phase === "after") await take(receiver, true);
+    const failure = nativeSignal(
+      receiver.epoch,
+      head.ticket,
+      2,
+      "deliver",
+      '{code: "unavailable"}',
+    );
+    receiver.evaluate(failure);
+    expect(receiver.runCallback.mock.calls).toEqual([[2, { code: "unavailable" }]]);
+    await vi.waitFor(() => expect(commandAt(receiver, true)?.ticket).toBeTruthy());
+    const next = commandAt(receiver, true)!;
+    expect(next.ticket).not.toBe(head.ticket);
+    const permit = await framePermit(next.ticket);
+    expect(atob(receiver.pull(next.ticket, 0, permit, true)!)).toBe(String.fromCharCode(2));
+    await take(receiver, true);
+    receiver.evaluate(nativeSignal(receiver.epoch, next.ticket, 3, "deliver"));
+    await receiver.send({ cmd: "session_acknowledge", callback: 1, error: 2, payload: {} });
+    const ack = await take(receiver);
+    receiver.evaluate(failure); // The reused callback belongs to a different ticket.
+    receiver.evaluate(nativeSignal(receiver.epoch, ack.ticket, 1, "deliver"));
+    expect(receiver.runCallback.mock.calls).toEqual([
+      [2, { code: "unavailable" }],
+      [3, null],
+      [1, null],
+    ]);
+    expect(receiver.postMessage).toHaveBeenCalledTimes(3);
+  },
+);
+
+it("releases a checkpoint after a lost reply and gives its queued successor a fresh deadline", async () => {
+  vi.useFakeTimers();
+  try {
+    const receiver = fixture(async () => {
+      throw new Error("offline");
+    });
+    const checkpoint = (callback: number) =>
+      receiver.send({
+        cmd: "recording_save_checkpoints",
+        callback,
+        error: callback + 1,
+        payload: Uint8Array.of(callback),
+      });
+    await checkpoint(1);
+    await checkpoint(3);
+    const first = await take(receiver, true);
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(receiver.runCallback).toHaveBeenCalledExactlyOnceWith(
+      2,
+      expect.objectContaining({ code: "unavailable" }),
+    );
+    await vi.waitFor(() => expect(commandAt(receiver, true)).not.toBeNull());
+    const second = await take(receiver, true);
+    receiver.evaluate(nativeSignal(receiver.epoch, first.ticket, 1, "deliver"));
+    receiver.evaluate(nativeSignal(receiver.epoch, second.ticket, 3, "deliver"));
+    await receiver.send({ cmd: "session_close", callback: 5, error: 6, payload: {} });
+    const interactive = await take(receiver);
+    receiver.evaluate(nativeSignal(receiver.epoch, interactive.ticket, 5, "accepted"));
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(receiver.runCallback).toHaveBeenCalledTimes(2);
+    receiver.evaluate(nativeSignal(receiver.epoch, interactive.ticket, 5, "deliver"));
+    expect(receiver.runCallback.mock.calls.map(([id]) => id)).toEqual([2, 3, 5]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("dispatches two ordered acknowledgements while an admitted checkpoint has unread frames", async () => {
   const receiver = fixture(async () => {

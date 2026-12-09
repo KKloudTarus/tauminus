@@ -163,6 +163,11 @@
     });
   }
 
+  function watchHandoff(item) {
+    clearTimeout(item.timer);
+    item.timer = setTimeout(() => failed(item, { code: "unavailable", message: "IPC receiver unavailable" }), 120000);
+  }
+
   Object.defineProperty(window, "__TAUMINUS_PULL__", {
     value(ticket, offset, permit, checkpoint) {
       const head = (checkpoint ? checkpoints : ordinary)[0];
@@ -170,9 +175,9 @@
       if (ticket === null) return head.meta;
       if (ticket !== head.ticket || permit !== head.permit) return null;
       if (offset === -1) {
-        // Ownership passes to the admitted native request. Keep the callback
-        // slot through the reply, including a long-running interactive command.
-        clearTimeout(head.timer);
+        // The native eval callback can be lost even after this dequeue runs.
+        // Keep the watchdog until the receiver confirms it got the ticket.
+        watchHandoff(head);
         unqueue(head);
         head.wire = null;
         charge(head, 0);
@@ -185,6 +190,13 @@
   Object.defineProperty(window, "__TAUMINUS_REPLY__", {
     value: Object.freeze({
       epoch,
+      owns(id, ticket) { return awaiting.get(id)?.ticket === ticket; },
+      accepted(id) {
+        const item = awaiting.get(id);
+        // An interactive command can remain open until the user responds.
+        // A checkpoint always needs bounded cleanup if its reply is lost.
+        if (item && !item.checkpoint) clearTimeout(item.timer);
+      },
       deliver(id, value) {
         const item = awaiting.get(id);
         if (item && finish(item)) api.runCallback(id, value);
@@ -213,6 +225,8 @@
 
   async function dispatch(item) {
     try {
+      // A queued checkpoint gets its own handoff window when it becomes first.
+      watchHandoff(item);
       const direct = await protocol();
       if (!item.live) return;
       if (direct) {
@@ -271,7 +285,6 @@
     try {
       item.headers = boundedHeaders(options?.headers);
       capture(item, payload);
-      item.timer = setTimeout(() => failed(item, { code: "unavailable", message: "IPC receiver unavailable" }), 120000);
       if (checkpoint) {
         writes.push(item);
         if (writes[0] !== item) return Promise.resolve();

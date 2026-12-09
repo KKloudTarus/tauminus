@@ -368,10 +368,17 @@ impl Body {
         let control = matches!(
             command,
             "hosts_list"
+                | "session_acknowledge"
                 | "session_close"
                 | "session_resize"
                 | "recording_stop"
                 | "transfer_cancel"
+        ) || command.split_once("__TAURI_CHANNEL__").is_some_and(
+            |(plugin, action)| {
+                // Custom-protocol URLs may percent-encode either separator.
+                matches!(plugin, "plugin:" | "plugin%3A" | "plugin%3a")
+                    && matches!(action, "|fetch" | "%7Cfetch" | "%7cfetch")
+            },
         );
         let receipt = (uri.scheme_str() == Some("ipc"))
             .then(|| budget.admit(known_size, control))
@@ -563,6 +570,29 @@ mod tests {
         assert!(body.finish().is_err());
         assert_eq!(budget.used.lock().unwrap().bytes, 0);
         assert!(Body::new_in(&json, None, &budget).is_ok());
+    }
+
+    #[test]
+    fn unknown_length_acknowledgements_and_channel_fetches_use_the_reserved_slot() {
+        let small = SEGMENT_COST + 2;
+        let budget = Arc::new(Budget::new(2, small * 2, 1, small));
+        let ordinary = request("fs_write", "application/octet-stream");
+        let _in_flight = Body::new_in(&ordinary, None, &budget).unwrap();
+        assert!(Body::new_in(&ordinary, None, &budget).is_err());
+        let body = |cmd| Body::new_in(&request(cmd, "application/json"), None, &budget);
+        assert!(body("plugin:__TAURI_CHANNEL__|other").is_err());
+        for cmd in [
+            "session_acknowledge",
+            "plugin:__TAURI_CHANNEL__|fetch",
+            "plugin%3A__TAURI_CHANNEL__%7Cfetch",
+            "plugin:__TAURI_CHANNEL__%7cfetch",
+            "session_close",
+        ] {
+            let (bytes, receipt) = read_from(body(cmd).unwrap(), &mut &b"{}"[..]).unwrap();
+            assert_eq!(bytes, b"{}");
+            assert!(body("session_resize").is_err());
+            drop(receipt);
+        }
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub(crate) fn attach(app: &AppHandle<Wry>) {
     for (checkpoint, mut receiver) in [(false, ordinary), (true, checkpoints)] {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
+            let mut previous = String::new();
             while receiver.changed().await.is_ok() {
                 let Some(source) = receiver.borrow_and_update().clone() else {
                     continue;
@@ -55,7 +56,7 @@ pub(crate) fn attach(app: &AppHandle<Wry>) {
                     && view.url().is_ok_and(|loaded| loaded == source)
                     && app_origin(&source, &app)
                 {
-                    receive(&view, source, checkpoint).await;
+                    receive(&view, source, checkpoint, &mut previous).await;
                 }
             }
         });
@@ -113,40 +114,63 @@ async fn pull(
     serde_json::from_str(&reply).ok()
 }
 
-fn reply(view: &Webview<Wry>, source: &Url, epoch: &str, id: CallbackFn, response: InvokeResponse) {
-    let (id, value) = match response {
-        InvokeResponse::Ok(InvokeResponseBody::Json(json)) => (
-            id,
-            format!("JSON.parse({})", serde_json::Value::String(json)),
-        ),
-        InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) => (
-            id,
-            format!(
+struct Destination {
+    source: Url,
+    epoch: String,
+    ticket: String,
+}
+
+impl Destination {
+    fn signal(&self, view: &Webview<Wry>, id: CallbackFn, action: &str, value: &str) {
+        // Check the document and ticket before evaluating the value. A late
+        // response can also encounter a reused callback ID in the same page.
+        let _ = view.eval(format!(
+            include_str!("dispatch-reply.js.in"),
+            url = serde_json::Value::String(self.source.as_str().to_owned()),
+            epoch = serde_json::Value::String(self.epoch.clone()),
+            ticket = serde_json::Value::String(self.ticket.clone()),
+            id = id.0,
+            action = action,
+            value = value,
+        ));
+    }
+
+    fn reply(&self, view: &Webview<Wry>, id: CallbackFn, response: InvokeResponse) {
+        let value = match response {
+            InvokeResponse::Ok(InvokeResponseBody::Json(json)) => {
+                format!("JSON.parse({})", serde_json::Value::String(json))
+            }
+            InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) => format!(
                 "Uint8Array.from(atob('{}'),c=>c.charCodeAt(0)).buffer",
                 STANDARD.encode(bytes)
             ),
-        ),
-        InvokeResponse::Err(err) => (
-            id,
-            format!(
+            InvokeResponse::Err(err) => format!(
                 "JSON.parse({})",
                 serde_json::Value::String(err.0.to_string())
             ),
-        ),
-    };
-    // Check the URL and document generation in the same evaluation that
-    // delivers the reply. A reload at the same URL has a different epoch.
-    let url = serde_json::Value::String(source.as_str().to_owned());
-    let _ = view.eval(format!(
-        include_str!("dispatch-reply.js.in"),
-        url = url,
-        epoch = serde_json::Value::String(epoch.to_owned()),
-        id = id.0,
-        value = value,
-    ));
+        };
+        self.signal(view, id, "deliver", &value);
+    }
 }
 
-async fn receive(view: &Webview<Wry>, source: Url, checkpoint: bool) {
+fn confirmed<T>(
+    request: Result<T, ()>,
+    ticket: &str,
+    receipt: Option<&str>,
+) -> Result<T, tauri::ipc::InvokeError> {
+    let (code, message) = if receipt != Some(ticket) {
+        ("unavailable", "IPC handoff acknowledgement was lost")
+    } else if let Ok(request) = request {
+        return Ok(request);
+    } else {
+        ("invalid_argument", "Invalid or oversized IPC request")
+    };
+    Err(tauri::ipc::InvokeError(
+        serde_json::json!({ "code": code, "message": message }),
+    ))
+}
+
+async fn receive(view: &Webview<Wry>, source: Url, checkpoint: bool, previous: &mut String) {
     let Some(head) = pull(view, "null", "null", 0, META, checkpoint).await else {
         return;
     };
@@ -182,6 +206,12 @@ async fn receive(view: &Webview<Wry>, source: Url, checkpoint: bool) {
     if epoch.is_empty() || sequence.is_empty() {
         return;
     }
+    // A wake can race a missing final eval or its guarded error. Never read
+    // the same head a second time while the page still owns that ticket.
+    if previous == &serial {
+        return;
+    }
+    previous.clone_from(&serial);
     let Ok(mut proof) = Hmac::<Sha256>::new_from_slice(view.app_handle().invoke_key().as_bytes())
     else {
         return;
@@ -192,17 +222,23 @@ async fn receive(view: &Webview<Wry>, source: Url, checkpoint: bool) {
         serde_json::Value::String(STANDARD.encode(proof.finalize().into_bytes())).to_string();
     let error = CallbackFn(meta.error);
     let result = request(view, meta, &ticket, &permit, source.clone()).await;
-    if pull(view, &ticket, &permit, -1, 128, checkpoint)
-        .await
-        .as_deref()
-        != Some(serial.as_str())
-        || !view.url().is_ok_and(|loaded| loaded == source)
-    {
+    let receipt = pull(view, &ticket, &permit, -1, 128, checkpoint).await;
+    if !view.url().is_ok_and(|loaded| loaded == source) {
         return;
     }
-    match result {
+    let destination = Destination {
+        source,
+        epoch: epoch.to_owned(),
+        ticket: serial,
+    };
+    match confirmed(result, &destination.ticket, receipt.as_deref()) {
         Ok((request, receipt)) => {
-            let epoch = epoch.to_owned();
+            if !checkpoint {
+                destination.signal(view, request.callback, "accepted", "null");
+            }
+            // A lost page reply can let the next save reach this receiver.
+            // Keep native saves ordered until the previous handler completes.
+            let (done, wait) = checkpoint.then(oneshot::channel::<()>).unzip();
             view.clone().on_message(
                 request,
                 Box::new(move |view, _, response, callback, error| {
@@ -212,19 +248,15 @@ async fn receive(view: &Webview<Wry>, source: Url, checkpoint: bool) {
                     } else {
                         callback
                     };
-                    reply(&view, &source, &epoch, id, response);
+                    destination.reply(&view, id, response);
+                    drop(done);
                 }),
             );
+            if let Some(wait) = wait {
+                let _ = wait.await;
+            }
         }
-        Err(()) => reply(
-            view,
-            &source,
-            epoch,
-            error,
-            InvokeResponse::Err(tauri::ipc::InvokeError(
-                serde_json::json!({"code":"invalid_argument", "message":"Invalid or oversized IPC request"}),
-            )),
-        ),
+        Err(cause) => destination.reply(view, error, InvokeResponse::Err(cause)),
     }
 }
 
@@ -293,4 +325,23 @@ async fn request(
         },
         receipt,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirmed;
+
+    #[test]
+    fn dispatch_requires_the_final_receipt_of_this_request() {
+        for receipt in [None, Some("different-ticket")] {
+            let refused = confirmed(Ok(7), "this-ticket", receipt).unwrap_err();
+            assert_eq!(refused.0["code"], "unavailable");
+        }
+        assert_eq!(
+            confirmed(Ok(7), "this-ticket", Some("this-ticket")).ok(),
+            Some(7)
+        );
+        let invalid = confirmed(Err::<u8, _>(()), "this-ticket", Some("this-ticket")).unwrap_err();
+        assert_eq!(invalid.0["code"], "invalid_argument");
+    }
 }
