@@ -68,6 +68,7 @@ export interface ProjectsClient {
   list(): Promise<ProjectView[]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
   taskPullRequestText(selection: TaskCheckoutSelection, base: string): Promise<string>;
+  taskPortInUse(selection: TaskCheckoutSelection, port: number): Promise<boolean>;
   taskStatus(selection: TaskCheckoutSelection): Promise<GitStatusView>;
   taskDiff(
     selection: TaskCheckoutSelection,
@@ -141,6 +142,7 @@ export const tauriProjects: ProjectsClient = {
   taskWorktrees: (id) => unwrap(commands.projectTaskWorktrees(id)),
   taskPullRequestText: (selection, base) =>
     unwrap(commands.projectTaskPullRequestText(selection, base)),
+  taskPortInUse: (selection, port) => unwrap(commands.projectTaskPortInUse(selection, port)),
   taskStatus: (selection) => unwrap(commands.projectTaskStatus(selection)),
   taskDiff: (selection, path, scope) => unwrap(commands.projectTaskDiff(selection, path, scope)),
   createWorktree: (id, expectedPath, name) =>

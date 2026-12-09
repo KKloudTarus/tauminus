@@ -19,6 +19,33 @@ use tokio::sync::{Notify, watch};
 use super::{app, call, init_test_git, run_test_git};
 
 #[test]
+fn project_task_port_observes_a_real_loopback_conflict_for_the_selected_checkout() {
+    let fixture = RemovalFixture::new("task-service-port");
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    let selection = json!({
+        "projectId": fixture.project["id"], "projectPath": fixture.project["path"],
+        "branch": fixture.tree["branch"], "path": fixture.tree["path"], "identity": fixture.tree["identity"]
+    });
+    let check = |port: u16| {
+        call(
+            &fixture.app,
+            "project_task_port_in_use",
+            json!({"selection":selection, "port":port}),
+        )
+    };
+    let service = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = service.local_addr().unwrap().port();
+    assert_eq!(check(port).unwrap(), json!(true));
+    assert_eq!(check(port).unwrap(), json!(true));
+    drop(service);
+    assert_eq!(check(port).unwrap(), json!(false));
+    assert!(check(0).is_err());
+
+    run_test_git(path, &["switch", "--detach"]);
+    assert!(check(port).is_err());
+}
+
+#[test]
 fn project_task_changes_read_the_selected_checkout_and_reject_its_replacement() {
     let fixture = RemovalFixture::new("task-changes-scope");
     let checkout = Path::new(fixture.tree["path"].as_str().unwrap());

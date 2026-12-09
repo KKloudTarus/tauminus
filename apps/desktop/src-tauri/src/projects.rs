@@ -764,6 +764,31 @@ pub(crate) async fn project_task_pull_request_text(
         .map_err(Into::into)
 }
 
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_task_port_in_use(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+    port: u16,
+) -> Result<bool, CommandError> {
+    let port = std::num::NonZeroU16::new(port)
+        .ok_or_else(|| invalid("Choose a TCP port between 1 and 65535."))?;
+    let checkout = selection.resolve(&state).await?;
+    let busy = tauminus_ssh::OsPorts::loopback_port_in_use(port)
+        .await
+        .map_err(|_| {
+            CommandError::new(
+                ErrorCode::Unavailable,
+                "Could not verify this local service port.",
+            )
+        })?;
+    checkout
+        .confirm_identity()
+        .await
+        .map_err(CommandError::from)?;
+    Ok(busy)
+}
+
 /// The forge of a project's `origin` remote. The remote itself stays in the
 /// backend: it can hold a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
