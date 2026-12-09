@@ -239,13 +239,17 @@ export function PhoneInput({
         undo &&
         !(edit?.selectedReplacement && restored.start === 0 && restored.end === value.length) &&
         source.some((step) => step.dictated && step.value === value);
+      // Redo reverses the last observed Undo. Preserve the original selection
+      // for a later Undo even if the caret moved before Redo.
+      const selectedReplacement =
+        !ambiguous && (undo || index === source.length - 1) && !!edit?.selectedReplacement;
       source.length = ambiguous ? 0 : Math.max(index, 0);
       rememberDraft(history, destination, {
         value: text,
-        position: selection,
+        position: !undo && selectedReplacement ? { start: 0, end: text.length } : selection,
         composition: undefined,
         dictated,
-        selectedReplacement: false,
+        selectedReplacement,
       });
       setDictated(history.exhausted || ambiguous || (edit?.dictated ?? true));
       return;

@@ -456,7 +456,7 @@ async function backspaceThenTypePrefix(editor: HTMLTextAreaElement) {
   await expect.element(editor).toHaveValue("sx");
 }
 
-async function undoNativeReplacementGroup(editor: HTMLTextAreaElement) {
+async function undoNativeReplacementGroup(editor: HTMLTextAreaElement | HTMLInputElement) {
   editor.focus();
   editor.setSelectionRange(editor.value.length, editor.value.length);
   // Chromium groups these editing commands with the Backspace. The distinct
@@ -659,7 +659,7 @@ it.each([
     writes: ["typed", "\r"],
   },
   {
-    action: "Undo restores a keyboard copy of the spoken words",
+    action: "a second Undo restores a keyboard copy of the spoken words after Redo",
     edit: async (editor: HTMLTextAreaElement) => {
       async function replace(word: string) {
         editor.select();
@@ -669,6 +669,10 @@ it.each([
       await replace("x");
       await replace("spoken");
       await replace("y");
+      await userEvent.keyboard("{Control>}z{/Control}");
+      await expect.element(editor).toHaveValue("spoken");
+      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      await expect.element(editor).toHaveValue("y");
       await userEvent.keyboard("{Control>}z{/Control}");
     },
     value: "spoken",
@@ -700,6 +704,33 @@ it.each([
       expect(received).toEqual([]);
       await userEvent.keyboard("{Enter}");
       await expect.poll(() => received).toEqual(writes);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it.each(["s", "q"])(
+  "pastes dictated '%s' once after a direct grouped Undo in the compact Command input",
+  async (spoken) => {
+    const { engines } = localSpeechFixture();
+    try {
+      const { view, command, received, output, terminal } = await phone();
+      output("\u001b[?2004h");
+      await expect.poll(() => terminal.terminal.modes.bracketedPasteMode).toBe(true);
+      await view.getByRole("button", { name: "Expand input" }).click();
+      await view.getByRole("button", { name: "Dictate on device" }).click();
+      engines[0]!.result(spoken);
+      engines[0]!.dispatchEvent(new Event("end"));
+      await view.getByRole("button", { name: "Back to Terminal" }).click();
+      await expect.element(command).toHaveValue(spoken);
+      const input = command.element();
+      if (!(input instanceof HTMLInputElement)) throw new Error("Expected the compact input");
+      await undoNativeReplacementGroup(input);
+      await expect.element(command).toHaveValue(spoken);
+      expect(received).toEqual([]);
+      await userEvent.keyboard("{Enter}");
+      await expect.poll(() => received).toEqual(["\u001b[200~" + spoken + "\u001b[201~"]);
     } finally {
       vi.unstubAllGlobals();
     }
