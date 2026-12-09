@@ -16,15 +16,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 // worker failure for its originating page, including during page navigation.
 class PreviewWorker extends Worker {
   readonly #pages = new Map<number, number>();
-  readonly oversizedPages = new Set<number>();
+  readonly #failures = new Map<number, "image-limit" | "error">();
+  readonly pageErrors = {
+    get: (page: number) => this.#failures.get(page),
+    subscribe: (onChange: () => void) => {
+      this.addEventListener("pageerror", onChange);
+      return () => this.removeEventListener("pageerror", onChange);
+    },
+  };
 
   constructor() {
     super(workerUrl, { type: "module" });
     this.addEventListener("message", ({ data }) => {
       const page = this.#pages.get(data.streamId);
       if (page === undefined || !data.stream) return;
-      if (data.reason?.message === "Image exceeded maximum allowed size and was removed.") {
-        this.oversizedPages.add(page);
+      // PDF.js StreamKind.ERROR is distinct from a cancelled render on navigation.
+      if (data.stream === 5 && data.reason?.name !== "AbortException") {
+        this.#failures.set(
+          page,
+          data.reason?.message === "Image exceeded maximum allowed size and was removed."
+            ? "image-limit"
+            : "error",
+        );
+        this.dispatchEvent(new Event("pageerror"));
       }
       // PDF.js closes a stream or sends a reason when it fails or is cancelled.
       if (data.stream === 2 || data.stream === 3 || data.reason) this.#pages.delete(data.streamId);
@@ -59,7 +73,7 @@ export function openPdf(bytes: Uint8Array) {
     useWasm: false,
     enableXfa: false,
     maxImageSize: 16 * 1024 * 1024,
-    // Report skipped images through the page render task instead of accepting a blank page.
+    // Make the operator stream report skipped images and missing resources.
     stopAtErrors: true,
     canvasMaxAreaInBytes: 64 * 1024 * 1024,
     verbosity: 0,
@@ -76,7 +90,7 @@ export function openPdf(bytes: Uint8Array) {
   };
   return {
     document: Promise.race([task.promise, failure]),
-    oversizedPages: port.oversizedPages,
+    pageErrors: port.pageErrors,
     close() {
       // An interrupted worker may never acknowledge teardown.
       const deadline = window.setTimeout(release, 1000);

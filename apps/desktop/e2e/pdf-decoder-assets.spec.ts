@@ -5,6 +5,52 @@ import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import type { Seed } from "../src/ipc/fake-seed.ts";
 
+declare global {
+  interface Window {
+    releasePdfErrors: () => number;
+  }
+}
+
+// Hold only the preview's worker observer. PDF.js still receives and processes
+// its real operator stream, so the canvas can finish before the app sees the error.
+function deferPreviewErrors() {
+  const observed = new WeakSet<Worker>();
+  const held: Array<() => void> = [];
+  window.releasePdfErrors = () => {
+    const pending = held.splice(0);
+    for (const notify of pending) notify();
+    return pending.length;
+  };
+  Object.defineProperty(Worker.prototype, "addEventListener", {
+    value(
+      this: Worker,
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: AddEventListenerOptions | boolean,
+    ) {
+      if (type !== "message" || typeof listener !== "function" || observed.has(this)) {
+        return EventTarget.prototype.addEventListener.call(this, type, listener, options);
+      }
+      observed.add(this);
+      return EventTarget.prototype.addEventListener.call(
+        this,
+        type,
+        (event) => {
+          if (
+            event instanceof MessageEvent &&
+            event.data?.reason?.message === "Image exceeded maximum allowed size and was removed."
+          ) {
+            held.push(() => listener.call(this, event));
+          } else {
+            listener.call(this, event);
+          }
+        },
+        options,
+      );
+    },
+  });
+}
+
 // The three 16 × 16 scans contain a black square on white. Each page uses one
 // image filter, in order: CCITT Group 4, JBIG2 with an MMR region, then JPEG 2000.
 test("paints scanned PDF pages using only bundled decoders", async ({ page, context, baseURL }) => {
@@ -83,3 +129,42 @@ test("explains the pixel limit for a page containing one large JPEG scan", async
   );
   await expect(preview.getByRole("img", { name: "PDF page 1" })).toHaveCount(0);
 });
+
+for (const switchDocument of [false, true]) {
+  test(`delivers a late image error ${switchDocument ? "only to the previous document" : "to the already painted page"}`, async ({
+    page,
+  }) => {
+    const files = [
+      { name: "inspection.pdf", fixture: "pdf-over-image-limit.pdf" },
+      { name: "scans.pdf", fixture: "pdf-image-decoders.pdf" },
+    ].map(({ name, fixture }) => ({
+      project: "home",
+      name,
+      bytes: Array.from(readFileSync(new URL("./fixtures/" + fixture, import.meta.url))),
+    }));
+    const seed: Seed = { groups: [], hosts: [], projects: [], files };
+    await page.addInitScript((value) => {
+      window.tauminusSeed = value;
+    }, seed);
+    await page.addInitScript(deferPreviewErrors);
+    await page.goto("/");
+    const inspector = page.getByRole("region", { name: "Project Inspector" });
+    await inspector.locator('[data-file-path="inspection.pdf"]').click();
+    await expect(page.getByRole("img", { name: "PDF page 1" })).toBeVisible();
+    if (switchDocument) {
+      await inspector.locator('[data-file-path="scans.pdf"]').click();
+      const next = page.getByRole("region", { name: "PDF preview of scans.pdf" });
+      await expect(next.getByRole("img", { name: "PDF page 1" })).toBeVisible();
+      expect(await page.evaluate(() => window.releasePdfErrors())).toBe(1);
+      await next.getByRole("button", { name: "Next page" }).click();
+      await expect(next.getByRole("img", { name: "PDF page 2" })).toBeVisible();
+      await expect(next.getByRole("alert")).toHaveCount(0);
+    } else {
+      expect(await page.evaluate(() => window.releasePdfErrors())).toBe(1);
+      await expect(page.getByRole("alert")).toHaveText(
+        "This page contains an image larger than the preview limit of 16,777,216 pixels.",
+      );
+      await expect(page.getByRole("img", { name: "PDF page 1" })).toHaveCount(0);
+    }
+  });
+}
