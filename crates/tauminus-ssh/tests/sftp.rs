@@ -8,6 +8,8 @@
 
 #[path = "sftp/demo_m8.rs"]
 mod demo_m8;
+#[path = "support/download_link.rs"]
+mod download_link;
 mod support;
 
 use std::path::Path;
@@ -1631,7 +1633,22 @@ async fn sftp_round_trip_reports_public_progress_across_reconnect() {
 
     let Some(setup) = setup().await else { return };
     let size = 128 * MIB;
-    let (files, login) = report_queue(&setup);
+    let mut link = download_link::DownloadLink::start(setup.sshd.port).await;
+    std::fs::write(
+        setup.scratch.path("known_hosts"),
+        format!(
+            "[127.0.0.1]:{} {}",
+            link.port(),
+            setup.sshd.host_public_key()
+        ),
+    )
+    .unwrap();
+    let (files, mut login) = report_queue(&setup);
+    login.target.destination.port = link.port();
+    // Include the handshake and upload acknowledgements in the first window.
+    // Neither window can carry the whole uncompressed download.
+    let window = 32 * MIB as u64;
+    link.forward(window);
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
     let prompts = ScriptedPrompter::new(vec![]);
     let session = files
@@ -1655,6 +1672,7 @@ async fn sftp_round_trip_reports_public_progress_across_reconnect() {
     std::fs::create_dir(&into).unwrap();
     let destination = into.join(REPORT_NAME);
     let id = files.download(session, &remote, &into, false).unwrap();
+    link.wait_until_held().await;
     let active = report_row(&files, id, |row| row.progress.done >= 8 * MIB as u64).await;
     assert_eq!(active.direction, tauminus_app::Direction::Download);
     assert_eq!(active.status, TransferStatus::Transferring);
@@ -1662,32 +1680,50 @@ async fn sftp_round_trip_reports_public_progress_across_reconnect() {
     assert_eq!(active.progress.total, size as u64);
     assert!(active.progress.done < active.progress.total);
     files.pause(id).unwrap();
+    // Let the outstanding requests drain and the pause close its SFTP handle.
+    // The rest of this window is available to the first resume.
+    link.forward(window);
     let paused = report_row(&files, id, |row| {
         row.status == TransferStatus::Paused && row.resume.is_some()
     })
     .await;
-    assert!(matches!(paused.resume, Some(tauminus_domain::Start::Resume { offset }) if offset > 0));
+    let Some(tauminus_domain::Start::Resume {
+        offset: first_offset,
+    }) = paused.resume
+    else {
+        panic!("pause did not retain a resumable download");
+    };
     let part = into.join(format!("{REPORT_NAME}.tauminus-part"));
-    assert!(part.is_file());
+    assert!(first_offset > 0);
+    assert_eq!(part.metadata().unwrap().len(), first_offset);
     assert!(!destination.exists());
 
     files.resume(id).unwrap();
+    // Deliberately observe the row only after the relay has stopped forwarding.
+    link.wait_until_held().await;
     let before_cut = report_row(&files, id, |row| {
-        row.progress.resumed_from > 0 && row.progress.done > row.progress.resumed_from
+        row.progress.resumed_from == first_offset && row.progress.done > first_offset
     })
     .await;
     assert_eq!(before_cut.status, TransferStatus::Transferring);
     assert!(before_cut.progress.done < size as u64);
-    setup.sshd.kill_sessions();
+    link.disconnect();
     tokio::time::timeout(Duration::from_secs(10), closed_rx)
         .await
         .expect("the original browse transport closed")
         .expect("the close observer delivered its event");
+    let second_offset = link
+        .reconnect(|| {
+            assert!(!destination.exists());
+            part.metadata().unwrap().len()
+        })
+        .await;
+    assert!(second_offset >= before_cut.progress.done);
+    assert!(second_offset < size as u64);
     let done = report_row(&files, id, |row| row.status == TransferStatus::Completed).await;
     assert_eq!(done.source, remote);
     assert_eq!(Path::new(&done.destination), destination);
-    assert!(done.progress.resumed_from >= before_cut.progress.done);
-    assert!(done.progress.resumed_from < size as u64);
+    assert_eq!(done.progress.resumed_from, second_offset);
     assert_eq!(done.progress.done, size as u64);
     assert_eq!(done.progress.total, size as u64);
     assert_eq!(
