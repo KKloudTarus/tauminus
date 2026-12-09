@@ -454,9 +454,12 @@ fn project_id(id: &str) -> Result<ProjectId, CommandError> {
 #[specta::specta]
 pub(crate) async fn projects_list(
     state: State<'_, ProjectsState>,
+    refresh: Option<bool>,
 ) -> Result<Vec<ProjectView>, CommandError> {
     let projects = state.projects()?;
-    projects.refresh().await?;
+    if refresh == Some(true) {
+        projects.refresh().await?;
+    }
     Ok(views(projects).await)
 }
 

@@ -272,7 +272,7 @@ export const commands = {
 	triggerSetSave: (set: TriggerSetInput) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_set_save", { set })),
 	/**  Removes a set. Hosts and groups that name it skip it from then on. */
 	triggerSetDelete: (id: string) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_set_delete", { id })),
-	projectsList: () => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("projects_list")),
+	projectsList: (refresh: boolean | null) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("projects_list", { refresh })),
 	/**
 	 *  Adds a project after checking that the folder exists and can be listed,
 	 *  and reads its Git root and branch. A folder that fails the check is an

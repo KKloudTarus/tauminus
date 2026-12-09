@@ -60,7 +60,8 @@ export const BROWSE_LIMIT = 5000;
  * the form field it belongs to.
  */
 export interface ProjectsClient {
-  list(): Promise<ProjectView[]>;
+  /** Reads the published list. A refresh also picks up changes saved by other windows. */
+  list(options?: { refresh?: boolean }): Promise<ProjectView[]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
   createWorktree(id: string, expectedPath: string, name: string): Promise<TaskWorktreeView>;
   /** Checks that the folder exists and can be listed, then reads its Git root. */
@@ -123,7 +124,7 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 }
 
 export const tauriProjects: ProjectsClient = {
-  list: () => unwrap(commands.projectsList()),
+  list: ({ refresh = false } = {}) => unwrap(commands.projectsList(refresh)),
   taskWorktrees: (id) => unwrap(commands.projectTaskWorktrees(id)),
   createWorktree: (id, expectedPath, name) =>
     unwrap(commands.projectCreateWorktree(id, expectedPath, name)),

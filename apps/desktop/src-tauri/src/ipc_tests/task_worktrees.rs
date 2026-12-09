@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use tauminus_app::ports::{BoundHostExec, BoxFuture, ExecError, ExecOutput, ExecRequest, HostExec};
+use tauminus_app::ports::{
+    BoundHostExec, BoxFuture, ExecError, ExecOutput, ExecRequest, HostExec, ProjectStore,
+};
 use tauminus_app::{HostBook, Projects};
 use tauminus_domain::{HostRef, ProjectId};
 use tauminus_pty::LocalHost;
@@ -106,6 +108,65 @@ async fn window(config: &Path, local: Arc<LocalHost>, exec: Arc<dyn HostExec>) -
 }
 
 #[test]
+fn ordinary_projects_list_returns_the_published_projects_during_a_save() {
+    let (app, dir) = app("project-list-during-save");
+    let add = |name: &str| {
+        let path = dir.0.join(name);
+        std::fs::create_dir(&path).unwrap();
+        call(
+            &app,
+            "project_add",
+            json!({"input": {"path": path, "name": name}}),
+        )
+        .unwrap()
+    };
+    let first = add("First");
+    let second = add("Second");
+    let id = ProjectId::parse(second["added"]["id"].as_str().unwrap()).unwrap();
+    let published = call(&app, "projects_list", json!({})).unwrap();
+    assert!(published.as_array().unwrap().contains(&first["added"]));
+    assert!(published.as_array().unwrap().contains(&second["added"]));
+
+    let state = app.state::<crate::projects::ProjectsState>();
+    let projects = state.projects().unwrap();
+    let store = JsonProjectStore::new(dir.0.join("config/projects.json"));
+    let webview = app.get_webview_window("main").unwrap();
+    tauri::async_runtime::block_on(async {
+        let (writers, _) = store.hold_project(&id).await.unwrap();
+        let mut rename = std::pin::pin!(projects.rename(&id, "Renamed"));
+        // Start the rename while its file writer is excluded, then leave the
+        // future suspended at save until after the ordinary webview reply.
+        tokio::select! {
+            biased;
+            result = &mut rename => panic!("rename should be waiting for the writer: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(writers);
+        let list = tauri::async_runtime::spawn_blocking(move || {
+            super::call_from(&webview, "projects_list", json!({}))
+        });
+        let during = tokio::time::timeout(Duration::from_secs(5), list).await;
+        rename.await.unwrap();
+        assert_eq!(
+            during
+                .expect("list waited for the paused rename")
+                .unwrap()
+                .unwrap(),
+            published
+        );
+    });
+    let after = call(&app, "projects_list", json!({})).unwrap();
+    assert!(after.as_array().unwrap().contains(&first["added"]));
+    assert!(
+        after
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == second["added"]["id"] && p["name"] == "Renamed")
+    );
+}
+
+#[test]
 fn reopening_reads_another_windows_saved_worktree_project() {
     let (app, dir) = app("worktree-reopen");
     let original = dir.0.join("original");
@@ -138,7 +199,7 @@ fn reopening_reads_another_windows_saved_worktree_project() {
             .unwrap()
             .contains("Reopen Task worktrees")
     );
-    let list = || call(&app, "projects_list", json!({})).unwrap();
+    let list = || call(&app, "projects_list", json!({"refresh": true})).unwrap();
     let refreshed = list();
     let current = refreshed
         .as_array()

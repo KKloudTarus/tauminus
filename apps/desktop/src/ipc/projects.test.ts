@@ -56,6 +56,7 @@ describe("tauriProjects", () => {
     calls.length = 0;
     outcome.value = { status: "ok", data: [] };
     await tauriProjects.list();
+    await tauriProjects.list({ refresh: true });
     await tauriProjects.add({ host: "web", path: "/srv/api" });
     await tauriProjects.rename("p1", "api");
     await tauriProjects.setPath("p1", "/srv/web");
@@ -65,7 +66,8 @@ describe("tauriProjects", () => {
     await tauriProjects.browse("web", null);
     await tauriProjects.checkPath({ kind: "project", id: "p1" }, "/srv");
     expect(calls).toEqual([
-      ["projectsList", []],
+      ["projectsList", [false]],
+      ["projectsList", [true]],
       ["projectAdd", [{ host: "web", path: "/srv/api" }]],
       ["projectRename", ["p1", "api"]],
       ["projectSetPath", ["p1", "/srv/web"]],

@@ -725,7 +725,7 @@ export class TabController {
   }
 
   async #refreshLauncherProject(launcher: TabLauncher, project: ProjectView): Promise<void> {
-    const loaded = await this.#app.projects.load({ keepOnError: true });
+    const loaded = await this.#app.projects.load({ keepOnError: true, refresh: true });
     if (this.#state.tabLauncher !== launcher) return;
     const current = this.#currentProject(project);
     const { at, menuId, fromStrip, target } = launcher;
