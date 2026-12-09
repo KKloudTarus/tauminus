@@ -154,8 +154,10 @@ interface PathEdit {
   key: Promise<CryptoKey | undefined>;
   ready: Promise<boolean>;
   prefixes: Uint8Array<ArrayBuffer>;
-  added: number;
+  // Per pending code point, the maximum columns it can leave blank after Backspace.
+  addedCells: number[];
   erased: number;
+  clearedAt?: { row: number; column: number };
   changed: boolean;
   longestEcho: number;
   endingErase: boolean;
@@ -196,8 +198,8 @@ function appendPathEdit(edit: PathEdit, text: string): void {
   }
   edit.queued++;
   const bytes = pathBlocks(text);
-  const at = edit.added * PATH_BLOCK;
-  edit.added += bytes.length / PATH_BLOCK;
+  const at = edit.addedCells.length * PATH_BLOCK;
+  for (const char of text) edit.addedCells.push(char.charCodeAt(0) < 128 ? 1 : 2);
   edit.ready = edit.ready
     .then(async (ready) => {
       const key = await edit.key;
@@ -224,7 +226,7 @@ function appendPathEdit(edit: PathEdit, text: string): void {
 
 async function matchesPathSuffix(edit: PathEdit, suffix: string): Promise<boolean> {
   const bytes = pathBlocks(suffix);
-  if (bytes.length !== edit.added * PATH_BLOCK) return false;
+  if (bytes.length !== edit.addedCells.length * PATH_BLOCK) return false;
   const key = await edit.key;
   if (!key || !(await edit.ready)) return false;
   const result = await crypto.subtle.encrypt({ name: "AES-CBC", iv: PATH_ORIGIN }, key, bytes);
@@ -1029,6 +1031,27 @@ export class TerminalController {
     this.#watcher = options.triggers
       ? new TriggerWatcher(this.terminal, options.triggers.source, options.triggers.fired)
       : undefined;
+    this.terminal.parser.registerCsiHandler({ final: "K" }, (params) => {
+      const listing = this.#readingDirectory;
+      if (
+        params.length === 1 &&
+        params[0] === 0 &&
+        listing?.edit?.endingErase &&
+        listing.current()
+      ) {
+        const screen = this.terminal.buffer.active;
+        const row = screen.baseY + screen.cursorY;
+        const column = screen.cursorX;
+        // Observe the occupied cells before xterm clears them, even when the entire
+        // redraw arrives in one SSH chunk. An EL at an already empty cursor proves nothing.
+        const tail = screen.getLine(row)?.translateToString(true, column);
+        // trimRight removes untouched cells but preserves explicitly printed spaces.
+        if (screen.type === "normal" && tail) {
+          listing.edit.clearedAt = { row, column };
+        }
+      }
+      return false;
+    });
     this.terminal.onWriteParsed(() => {
       this.#checkFill();
       this.#parses += 1;
@@ -2271,7 +2294,7 @@ export class TerminalController {
             key: pathEchoKey(),
             ready: Promise.resolve(true),
             prefixes: new Uint8Array(0),
-            added: 0,
+            addedCells: [],
             erased: 0,
             changed: false,
             longestEcho: line.length,
@@ -2282,16 +2305,28 @@ export class TerminalController {
           listing.edit = edit;
         }
         if (edit && !edit.invalid) {
+          delete edit.clearedAt;
           if (line !== undefined && line !== edit.before) edit.changed = true;
           if (data === "\u007f" || data === "\b") {
-            if (edit.added === 0) {
-              const last = Array.from(edit.before.slice(0, edit.kept)).at(-1);
+            let width = edit.addedCells.pop();
+            if (width === undefined) {
+              const kept = edit.before.slice(0, edit.kept);
+              const last = Array.from(kept).at(-1);
+              width = last ? (last.charCodeAt(0) < 128 ? 1 : 2) : 0;
+              if (last && line === kept) {
+                const screen = this.terminal.buffer.active;
+                const preceding = screen
+                  .getLine(screen.baseY + screen.cursorY)
+                  ?.getCell(screen.cursorX - 1);
+                // The trailing cell of a double-width glyph has width zero.
+                if (preceding) width = preceding.getWidth() || 2;
+              }
               edit.kept -= last?.length ?? 0;
-            } else edit.added--;
-            edit.erased++;
+            }
+            edit.erased += width;
             edit.endingErase = true;
           } else if (
-            edit.added + data.length <= MAX_PATH_EDIT &&
+            edit.addedCells.length + data.length <= MAX_PATH_EDIT &&
             /^[\p{L}\p{N}_./:+@,%= -]+$/u.test(data)
           ) {
             appendPathEdit(edit, data);
@@ -2366,17 +2401,20 @@ export class TerminalController {
           const tail = screen
             .getLine(screen.baseY + screen.cursorY)
             ?.translateToString(true, screen.cursorX);
-          if (!tail || /[^ ]/u.test(tail)) return;
+          const cleared = edit.clearedAt;
+          const erasedToEnd =
+            cleared?.row === screen.baseY + screen.cursorY && cleared.column === screen.cursorX;
+          if (!erasedToEnd && (!tail || /[^ ]/u.test(tail))) return;
           edit.changed = true;
         }
         if (
           !edit.changed ||
-          line.length < edit.kept + edit.added ||
+          line.length < edit.kept + edit.addedCells.length ||
           !line.startsWith(edit.before.slice(0, edit.kept)) ||
           line === comparing
         )
           return;
-        if (!edit.added) {
+        if (!edit.addedCells.length) {
           if (line.length === edit.kept) finish(true);
           return;
         }
