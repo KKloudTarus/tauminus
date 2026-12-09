@@ -75,6 +75,8 @@
     "allow-project-github-issues",
     "allow-project-task-worktrees",
     "allow-project-create-worktree",
+    "allow-project-worktree-setup",
+    "allow-project-create-worktree-with-setup",
     "allow-project-remove-worktree",
     "allow-project-task-status",
     "allow-project-task-port-in-use",

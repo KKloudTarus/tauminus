@@ -189,7 +189,41 @@ export class ProjectsStore {
     return this.#needClient().taskDiff(selection, path, scope);
   }
 
-  createWorktree(id: string, expectedPath: string, name: string, linearProject?: string) {
+  worktreeSetup(id: string, expectedPath: string) {
+    return this.#needClient().worktreeSetup(id, expectedPath);
+  }
+
+  createWorktreeWithSetup(
+    id: string,
+    expectedPath: string,
+    name: string,
+    reviewed: [string, string[][]],
+    linearProject?: string,
+  ) {
+    return this.#needClient().createWorktreeWithSetup(
+      id,
+      expectedPath,
+      name,
+      reviewed,
+      linearProject,
+    );
+  }
+
+  createWorktree(
+    id: string,
+    expectedPath: string,
+    name: string,
+    linearProject?: string,
+    reviewedOrigin?: string,
+  ) {
+    if (reviewedOrigin !== undefined)
+      return this.#needClient().createWorktree(
+        id,
+        expectedPath,
+        name,
+        linearProject,
+        reviewedOrigin,
+      );
     return linearProject
       ? this.#needClient().createWorktree(id, expectedPath, name, linearProject)
       : this.#needClient().createWorktree(id, expectedPath, name);

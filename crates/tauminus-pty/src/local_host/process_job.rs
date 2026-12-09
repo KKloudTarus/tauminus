@@ -290,6 +290,30 @@ pub(super) fn directory_identity(path: &Path) -> io::Result<DirIdentity> {
     Ok(id)
 }
 
+// Keep the canonical directory and its ancestors from being replaced until the
+// suspended process has inherited its working directory.
+fn setup_directory(
+    path: &Path,
+    identity: DirIdentity,
+) -> io::Result<(Vec<u16>, Vec<std::fs::File>)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let path = std::fs::canonicalize(path)?;
+    let mut guards = Vec::new();
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let guard = std::fs::OpenOptions::new()
+            .access_mode(0x80)
+            .share_mode(1)
+            .custom_flags(0x0200_0000 | 0x0020_0000)
+            .open(ancestor)?;
+        let (info, id) = file_identity(guard.as_raw_handle())?;
+        if info.attributes & 0x410 != 0x10 || (ancestor == path && id != identity) {
+            return Err(io::Error::other("The selected worktree directory changed."));
+        }
+        guards.push(guard);
+    }
+    Ok((terminated(path.as_os_str())?, guards))
+}
+
 pub(super) fn open_pinned_file(path: &Path) -> io::Result<(std::fs::File, DirIdentity)> {
     use std::os::windows::fs::OpenOptionsExt as _;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -545,12 +569,15 @@ fn wait_process(process: &OwnedHandle) -> io::Result<i32> {
     Ok(i32::from_ne_bytes(code.to_ne_bytes()))
 }
 
-pub(super) fn spawn(request: &ExecRequest) -> Result<Spawned, ExecError> {
+pub(super) fn spawn(
+    request: &ExecRequest,
+    directory: Option<(&str, DirIdentity)>,
+) -> Result<Spawned, ExecError> {
     let program = request
         .argv
         .first()
         .ok_or_else(|| ExecError::Spawn("no command".into()))?;
-    launch(request, program).map_err(|error| match error {
+    launch(request, program, directory).map_err(|error| match error {
         LaunchError::Io(error) => ExecError::Spawn(format!("{program}: {error}")),
         LaunchError::Pin(error) => error,
     })
@@ -567,7 +594,14 @@ impl From<io::Error> for LaunchError {
     }
 }
 
-fn launch(request: &ExecRequest, program: &str) -> Result<Spawned, LaunchError> {
+fn launch(
+    request: &ExecRequest,
+    program: &str,
+    directory: Option<(&str, DirIdentity)>,
+) -> Result<Spawned, LaunchError> {
+    let cwd = directory
+        .map(|(path, identity)| setup_directory(Path::new(path), identity))
+        .transpose()?;
     // Serialize the brief period during which this adapter owns inheritable handles.
     static INHERITANCE: Mutex<()> = Mutex::new(());
     let (env, path) = environment(request)?;
@@ -629,7 +663,7 @@ fn launch(request: &ExecRequest, program: &str) -> Result<Spawned, LaunchError> 
             1,
             0x0800_0000 | 0x4 | 0x400 | 0x0008_0000, // NO_WINDOW, SUSPENDED, UNICODE_ENVIRONMENT, STARTUPINFOEX
             env.as_ptr().cast(),
-            null(),
+            cwd.as_ref().map_or(null(), |(path, _)| path.as_ptr()),
             &raw const startup.startup,
             &raw mut process,
         )
