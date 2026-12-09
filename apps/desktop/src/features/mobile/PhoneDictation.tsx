@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 interface SpeechResult extends Event {
   resultIndex: number;
@@ -20,32 +20,15 @@ interface Recognition {
 
 interface LocalSpeech {
   new (): Recognition;
-  available(options: { langs: string[]; processLocally: true }): Promise<string>;
+  readonly prototype: Recognition;
 }
 
 export function PhoneDictation({ append }: { append: (words: string) => void }) {
   const speech = (window as Window & { SpeechRecognition?: LocalSpeech }).SpeechRecognition;
   const lang = navigator.language;
   const active = useRef<Recognition | null>(null);
-  const [available, setAvailable] = useState(false);
   const [listening, setListening] = useState(false);
   const [error, setError] = useState(false);
-
-  useEffect(() => {
-    if (!speech?.available) return undefined;
-    let current = true;
-    void speech.available({ langs: [lang], processLocally: true }).then(
-      (result) => {
-        if (current) setAvailable(result === "available");
-      },
-      () => {
-        if (current) setAvailable(false);
-      },
-    );
-    return () => {
-      current = false;
-    };
-  }, [speech, lang]);
 
   useLayoutEffect(
     () => () => {
@@ -56,7 +39,7 @@ export function PhoneDictation({ append }: { append: (words: string) => void }) 
     [],
   );
 
-  if (!available || !speech) return null;
+  if (!speech || !("processLocally" in speech.prototype)) return null;
   const toggle = () => {
     if (active.current) {
       active.current.stop();
@@ -65,7 +48,6 @@ export function PhoneDictation({ append }: { append: (words: string) => void }) 
     setError(false);
     try {
       const engine = new speech();
-      if (!("processLocally" in engine)) return;
       engine.processLocally = true;
       engine.lang = lang;
       engine.addEventListener("result", (event) => {
@@ -100,7 +82,7 @@ export function PhoneDictation({ append }: { append: (words: string) => void }) 
       <button type="button" className="tm-btn" onClick={toggle} aria-pressed={listening}>
         {listening ? "Stop dictation" : "Dictate on device"}
       </button>
-      {error && <output>Dictation unavailable. You can still type your draft.</output>}
+      {error && <output>On-device dictation is unavailable. You can still type your draft.</output>}
     </>
   );
 }

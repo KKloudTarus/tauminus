@@ -211,13 +211,19 @@ it("submits the composer as a paste to the named pane after confirmation", async
 it("dictates only on device into the draft and discards results after closing", async () => {
   const start = vi.fn<() => void>();
   const abort = vi.fn<() => void>();
-  const available = vi
-    .fn<(options: { langs: string[]; processLocally: boolean }) => Promise<string>>()
-    .mockResolvedValue("available");
+  const stop = vi.fn<() => void>();
+  const available = vi.fn<() => Promise<string>>();
   const engines: Speech[] = [];
   class Speech extends EventTarget {
     static available = available;
-    processLocally = false;
+    #local = false;
+    get processLocally() {
+      return this.#local;
+    }
+    set processLocally(local: boolean) {
+      this.#local = local;
+    }
+    stop = stop;
     lang = "";
     start = start;
     abort = abort;
@@ -232,7 +238,7 @@ it("dictates only on device into the draft and discards results after closing", 
     await view.getByRole("button", { name: "Expand input" }).click();
     const dictate = view.getByRole("button", { name: "Dictate on device" });
     await expect.element(dictate).toBeVisible();
-    expect(available).toHaveBeenCalledWith({ langs: [navigator.language], processLocally: true });
+    expect(available).not.toHaveBeenCalled();
     expect(engines).toHaveLength(0);
     const draft = view.getByPlaceholder("Type a command");
     await draft.fill("first");
@@ -258,6 +264,21 @@ it("dictates only on device into the draft and discards results after closing", 
     await view.getByRole("button", { name: "Expand input" }).click();
     await expect.element(draft).toHaveValue("first second");
     expect(received).toEqual([]);
+    await dictate.click();
+    const second = engines[1]!;
+    await view.getByRole("button", { name: "Stop dictation" }).click();
+    expect(stop).toHaveBeenCalledOnce();
+    second.dispatchEvent(
+      Object.assign(new Event("result"), {
+        resultIndex: 0,
+        results: [{ isFinal: true, 0: { transcript: "final" } }],
+      }),
+    );
+    second.dispatchEvent(new Event("end"));
+    await expect.element(draft).toHaveValue("first second final");
+    expect(received).toEqual([]);
+    await view.getByRole("button", { name: "Send to terminal" }).click();
+    await expect.poll(() => received.join("")).toContain("first second final");
   } finally {
     vi.unstubAllGlobals();
   }
