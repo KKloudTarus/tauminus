@@ -141,13 +141,7 @@ function TaskWorktreesForm({
     (linearSelection.id === project.id && linearSelection.path === project.path);
   const name = selectionCurrent ? taskName(input) : undefined;
   const stillSelected = (id: string, path: string) =>
-    activeProject.current?.id === id &&
-    activeProject.current.path === path &&
-    shell.projects
-      .getSnapshot()
-      .projects.some(
-        (current) => current.id === id && current.path === path && current.host === project.host,
-      );
+    activeProject.current?.id === id && activeProject.current.path === path;
   const create = async (plan: NonNullable<typeof setupPlan>, runSetup: boolean) => {
     if (!entries || !stillSelected(plan.id, plan.path)) return;
     setPending(true);
@@ -168,7 +162,7 @@ function TaskWorktreesForm({
               plan.name,
               plan.linear,
               plan.origin,
-              project.host ?? undefined,
+              ...(project.host === null ? [] : [project.host]),
             ),
             null,
           ] as const);
@@ -448,7 +442,7 @@ function TaskWorktreesForm({
                   {p.host === null
                     ? "This computer"
                     : (hosts.find((h) => h.id === p.host)?.label ?? p.host)}{" "}
-                  ? {p.name} ? {p.path}
+                  ? {p.name} · {p.path}
                 </option>
               ))}
             </select>
@@ -457,7 +451,7 @@ function TaskWorktreesForm({
       ) : (
         project.host !== null && (
           <p>
-            Host <strong>{hostLabel}</strong> ? <code>{project.path}</code>
+            Host <strong>{hostLabel}</strong> · <code>{project.path}</code>
           </p>
         )
       )}

@@ -707,7 +707,10 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     worktreeSetup: async (id, expectedPath, expectedHost) => {
       const project = find(id);
       if (project.path !== expectedPath || project.host !== (expectedHost ?? null))
-        return fail("invalid_argument", "The selected project changed.");
+        return fail(
+          "invalid_argument",
+          "The project folder changed. Reopen Task worktrees to review the new location.",
+        );
       return [project.host === null ? "" : worktreeKey(project), []];
     },
     createWorktreeWithSetup: async () =>

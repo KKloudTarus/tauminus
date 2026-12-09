@@ -1304,7 +1304,7 @@ describe("HostsPanel", () => {
   });
 
   it("updates the worktree command when the picked project changes while searching", async () => {
-    const { app, api, projects } = await setup();
+    const { app, projects } = await setup();
     const { added: notes } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
     const { added: archive } = await app.projects.add({
       path: "/home/me/archive",
@@ -1317,11 +1317,13 @@ describe("HostsPanel", () => {
     await expect
       .element(page.getByRole("option", { name: /Create task worktree.*Notes/ }))
       .toBeVisible();
+    const home = app.projects.getSnapshot().projects.find((project) => project.home);
+    if (!home) throw new Error("Home project missing");
     // The selection changes before the palette handles the same Enter event.
     page
       .getByRole("combobox", { name: "Search commands" })
       .element()
-      .addEventListener("keydown", () => app.tabs.selectProject(api), {
+      .addEventListener("keydown", () => app.tabs.selectProject(home), {
         capture: true,
         once: true,
       });
@@ -1330,8 +1332,6 @@ describe("HostsPanel", () => {
     await expect
       .element(page.getByRole("status"))
       .toHaveTextContent("Select a saved project to create a task worktree.");
-    const home = app.projects.getSnapshot().projects.find((project) => project.home);
-    if (!home) throw new Error("Home project missing");
     app.tabs.selectProject(home);
     await expect
       .element(page.getByRole("option", { name: /Create task worktree.*Home/ }))
@@ -1401,12 +1401,15 @@ describe("HostsPanel", () => {
       const initial = page.getByRole("dialog", { name: "Task worktrees for Notes" });
       await initial.getByRole("combobox", { name: "Host and project" }).selectOptions(api.id);
       const dialog = page.getByRole("dialog", { name: `Task worktrees for ${api.name}` });
-      await expect.element(dialog).toHaveTextContent("web");
+      await expect
+        .element(dialog.getByRole("combobox", { name: "Host and project" }))
+        .toHaveValue(api.id);
       await dialog.getByRole("textbox", { name: "Task name" }).fill("remote");
       return dialog;
     };
     const first = await open();
-    await first.getByRole("button", { name: "Close" }).click();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(first).not.toBeInTheDocument();
     expect(create).not.toHaveBeenCalled();
     const second = await open();
     await second.getByRole("button", { name: "Create worktree" }).click();
