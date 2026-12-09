@@ -20,6 +20,7 @@ type Ring = {
   length: number;
   maxLength: number;
   get(index: number): Line | undefined;
+  set(index: number, line: Line): void;
   recycle(): Line;
 };
 
@@ -143,6 +144,7 @@ function isBrowserCore(value: unknown): value is BrowserCore {
     typeof lines === "object" &&
     lines !== null &&
     typeof Reflect.get(lines, "get") === "function" &&
+    typeof Reflect.get(lines, "set") === "function" &&
     typeof Reflect.get(lines, "recycle") === "function" &&
     typeof Reflect.get(service, "scroll") === "function"
   );
@@ -154,48 +156,87 @@ function reuseHistory(service: BufferService, initial: Line): void {
   const stockResize = buffers.resize.bind(buffers);
   const stockReset = buffers.reset.bind(buffers);
   const stockCopy = initial.copyFrom;
+  // Archived duplicates own their cell reference and wrap flag. A prototype per
+  // width supplies the xterm methods and empty metadata, without retaining old cells.
   const shared = new WeakSet<Uint32Array>();
+  const linePrototype: object = Object.getPrototypeOf(initial);
+  const emptyMetadata = Object.freeze({});
+  let packedPrototype: Line | undefined;
   const recent = new Map<number, Uint32Array>();
   let activeRing: Ring | undefined;
-  let reusable: Uint32Array | undefined;
+  let pendingBlank: Line | undefined;
   let blankTemplate: Line | undefined;
   let blankIsPlain = false;
   let columns = service.cols;
   let height = service.rows;
 
-  // Only cell storage is shared. Each BufferLine keeps independent wrap
-  // metadata because the parser can change a history row's wrap flag.
-  function archive(line: Line): Uint32Array | undefined {
+  function forgetUnshared(cells: Uint32Array): void {
+    const key = cellKey(cells);
+    if (recent.get(key) === cells) recent.delete(key);
+  }
+
+  function archive(line: Line, lines: Ring, position: number): Line | undefined {
     const cells = line._data;
     if (cells.length < 3 || !empty(line._combined) || !empty(line._extendedAttrs)) return undefined;
     const key = cellKey(cells);
     const candidate = recent.get(key);
     if (candidate === cells) return undefined;
-    if (candidate && sameCells(cells, candidate)) {
-      line._data = candidate;
-      shared.add(candidate);
-      return cells;
+    if (!candidate || !sameCells(cells, candidate)) {
+      if (recent.size === RECENT_ROWS && !recent.has(key)) {
+        const oldest = recent.keys().next();
+        if (!oldest.done) recent.delete(oldest.value);
+      }
+      recent.set(key, cells);
+      return undefined;
     }
-    if (recent.size === RECENT_ROWS && !recent.has(key)) {
-      const oldest = recent.keys().next();
-      if (!oldest.done) recent.delete(oldest.value);
+    shared.add(candidate);
+    if (packedPrototype?.length !== line.length) {
+      // The pinned BufferLine prototype supplies the methods; initialize its plain fields below.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      packedPrototype = Object.create(linePrototype) as Line;
+      packedPrototype.length = line.length;
+      packedPrototype._combined = emptyMetadata;
+      packedPrototype._extendedAttrs = emptyMetadata;
     }
-    recent.set(key, cells);
-    return undefined;
+    let history: Line;
+    if (lines.isFull) {
+      // The line entering history can immediately become the writable blank. Use
+      // the trimmed row's header for its history position and let stock recycle
+      // the outgoing screen row. No cells, metadata or row need allocating.
+      const retired = lines.get(0);
+      if (!retired) return undefined;
+      history = retired;
+      if (history._data !== candidate) {
+        if (!shared.has(history._data)) forgetUnshared(history._data);
+        history._data = candidate;
+      }
+      if (history.length !== line.length) history.length = line.length;
+      if (history._combined !== emptyMetadata) {
+        history._combined = emptyMetadata;
+        history._extendedAttrs = emptyMetadata;
+      }
+      lines.set(0, line);
+    } else {
+      // The prototype supplies every field except the per-row cells and wrap flag set here.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      history = Object.create(packedPrototype) as Line;
+      history._data = candidate;
+    }
+    history.isWrapped = line.isWrapped;
+    lines.set(position, history);
+    return line;
   }
 
   function copyBlank(this: Line, source: Line): void {
     const cells = this._data;
     if (shared.has(cells)) {
-      // A recycled row is again mutable. The previous screen row can
-      // supply its now-unused array without changing the archived cells.
-      if (this.length === source.length) {
-        this._data = reusable?.length === cells.length ? reusable : new Uint32Array(cells.length);
-        reusable = undefined;
-      }
+      if (this.length === source.length) this._data = new Uint32Array(cells.length);
     } else {
-      const key = cellKey(cells);
-      if (recent.get(key) === cells) recent.delete(key);
+      forgetUnshared(cells);
+    }
+    if (this._combined === emptyMetadata) {
+      this._combined = {};
+      this._extendedAttrs = {};
     }
     if (blankTemplate !== source) {
       // BufferService reuses the same blank template until its width or
@@ -214,6 +255,15 @@ function reuseHistory(service: BufferService, initial: Line): void {
       return;
     }
     stockCopy.call(this, source);
+  }
+
+  const stockClone = initial.clone;
+  function cloneBlank(this: Line): Line {
+    const row = pendingBlank;
+    pendingBlank = undefined;
+    if (!row) return stockClone.call(this);
+    copyBlank.call(row, this);
+    return row;
   }
 
   function followRing(lines: Ring): void {
@@ -236,7 +286,13 @@ function reuseHistory(service: BufferService, initial: Line): void {
       const first = cols === columns ? Math.max(0, normal.ybase - Math.max(0, rows - height)) : 0;
       for (let i = first; i < normal.ybase; i += 1) {
         const line = normal.lines.get(i);
-        if (line && shared.has(line._data)) line._data = line._data.slice();
+        if (line && shared.has(line._data)) {
+          line._data = line._data.slice();
+          if (line._combined === emptyMetadata) {
+            line._combined = {};
+            line._extendedAttrs = {};
+          }
+        }
       }
       recent.clear();
     }
@@ -270,29 +326,23 @@ function reuseHistory(service: BufferService, initial: Line): void {
     }
 
     followRing(lines);
-    const previous = reusable;
-    reusable = archive(leaving);
+    const previous = pendingBlank;
+    pendingBlank = archive(leaving, lines, ybase);
     const template = service._cachedBlankLine;
-    const stockClone =
-      reusable &&
+    const previousClone =
+      pendingBlank &&
       !lines.isFull &&
       template?.length === service.cols &&
       template.getFg(0) === attributes.fg &&
       template.getBg(0) === attributes.bg
         ? template.clone
         : undefined;
-    if (template && stockClone) {
-      template.clone = function () {
-        const cells = reusable;
-        reusable = undefined;
-        return stockClone.call(this, cells);
-      };
-    }
+    if (template && previousClone) template.clone = cloneBlank;
     try {
       stockScroll(attributes, wrapped);
     } finally {
-      if (template && stockClone) template.clone = stockClone;
-      reusable = previous;
+      if (template && previousClone) template.clone = previousClone;
+      pendingBlank = previous;
     }
   };
 }

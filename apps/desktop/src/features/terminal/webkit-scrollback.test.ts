@@ -87,3 +87,67 @@ test("erasing one row preserves the wrap flags of matching history rows", async 
     candidate.dispose();
   }
 });
+
+const historySnapshot = (terminal: HeadlessTerminal) =>
+  Array.from({ length: terminal.buffer.active.length }, (_, i) => {
+    const line = terminal.buffer.active.getLine(i)!;
+    return [line.translateToString(true), line.isWrapped];
+  });
+
+/* oxlint-disable eslint/no-underscore-dangle -- inspect xterm row backing stores in the allocation regression. */
+test("full repeated history retains independent wrap flags and reuses the live rows", async () => {
+  const options = { cols: 13, rows: 4, scrollback: 10_000, allowProposedApi: true };
+  const control = new HeadlessTerminal(options);
+  const candidate = new HeadlessTerminal(options);
+  optimizeWebKitScrollback(candidate);
+  const terminals = [control, candidate];
+  type PhysicalRow = {
+    _data: Uint32Array;
+    _combined: object;
+    _extendedAttrs: object;
+    isWrapped: boolean;
+  };
+  // The allocation assertion inspects the same pinned xterm 6 buffer as the production hook.
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  const core = Reflect.get(candidate, "_core") as {
+    _bufferService: { buffer: { lines: { get(index: number): PhysicalRow } } };
+  };
+  const row = (index: number) => core._bufferService.buffer.lines.get(index);
+  const live = () =>
+    Array.from({ length: options.rows }, (_, i) => row(candidate.buffer.active.baseY + i));
+  const writeBoth = (data: string) => Promise.all(terminals.map(write(data)));
+  try {
+    await writeBoth("plain row\\r\\n".repeat(40));
+    const liveBefore = new Set(live());
+    await writeBoth("plain row\\r\\n".repeat(10_080));
+    expect(candidate.buffer.active.baseY).toBe(10_000);
+    expect(candidate.buffer.active.length).toBe(control.buffer.active.length);
+    expect(live().every((entry) => liveBefore.has(entry))).toBe(true);
+    const headers = Array.from({ length: 10_000 }, (_, i) => row(i));
+    expect(new Set(headers).size).toBe(10_000);
+    expect(new Set(headers.map((header) => header._data)).size).toBe(1);
+    expect(new Set(headers.map((header) => header._combined)).size).toBeLessThanOrEqual(2);
+    expect(new Set(headers.map((header) => header._extendedAttrs)).size).toBeLessThanOrEqual(2);
+    // Once the ring is full, rotate the existing row headers instead of
+    // allocating new headers or copying a shared row just to overwrite it.
+    const all = new Set([...headers, ...live()]);
+    await writeBoth("plain row\\r\\n".repeat(283));
+    for (let i = 0; i < candidate.buffer.active.length; i++) {
+      expect(all.has(row(i))).toBe(true);
+      expect(candidate.buffer.active.getLine(i)?.translateToString(true)).toBe(
+        control.buffer.active.getLine(i)?.translateToString(true),
+      );
+    }
+    await writeBoth(
+      "wide 界 e\\u0301\\r\\n" + "1234567890123456".repeat(5) + "\\x1b[1;13H\\x1b[1J",
+    );
+    for (const terminal of terminals) terminal.resize(19, 7);
+    for (const terminal of terminals) terminal.resize(8, 4);
+    expect(candidate.buffer.active.length).toBe(control.buffer.active.length);
+    expect(historySnapshot(candidate)).toEqual(historySnapshot(control));
+  } finally {
+    for (const terminal of terminals) terminal.dispose();
+  }
+});
+
+/* oxlint-enable eslint/no-underscore-dangle */
