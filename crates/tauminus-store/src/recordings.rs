@@ -44,6 +44,42 @@ impl FileRecordingStore {
         Self { dir }
     }
 
+    fn create_sink(
+        &self,
+        meta: &RecordingMeta,
+        public: &[u8; 32],
+        list_while_active: bool,
+    ) -> Result<Box<dyn RecordingSink>, String> {
+        let _mutation = self.mutation_lock()?;
+        let meta_path = self.path(&meta.id, ".json")?;
+        let path = self.path(&meta.id, ".writer.lock")?;
+        let writer_lock = WriterLock {
+            _file: lock_file(&path)?,
+            path,
+        };
+        let writer = SealedWriter::create(
+            &self.path(&meta.id, ".cast.sealed")?,
+            Kind::Recording,
+            &meta.id,
+            public,
+        )
+        .map_err(sealed)?;
+        // Listed while it records, as not complete: a crash leaves it so.
+        if list_while_active && let Err(error) = save_meta(&meta_path, meta) {
+            drop(writer);
+            std::fs::remove_file(self.path(&meta.id, ".cast.sealed")?).map_err(|cleanup| {
+                format!("{error}; could not remove unfinished cast: {cleanup}")
+            })?;
+            return Err(error);
+        }
+        Ok(Box::new(FileSink {
+            writer,
+            meta_path,
+            _writer_lock: writer_lock,
+            pending: zeroize::Zeroizing::new(Vec::with_capacity(GATHER)),
+        }))
+    }
+
     /// The folder, this user's only, even if it was there before.
     fn ensure_dir(&self) -> Result<(), String> {
         let mut builder = std::fs::DirBuilder::new();
@@ -355,34 +391,15 @@ impl RecordingStore for FileRecordingStore {
         meta: &RecordingMeta,
         public: &[u8; 32],
     ) -> Result<Box<dyn RecordingSink>, String> {
-        let _mutation = self.mutation_lock()?;
-        let meta_path = self.path(&meta.id, ".json")?;
-        let path = self.path(&meta.id, ".writer.lock")?;
-        let writer_lock = WriterLock {
-            _file: lock_file(&path)?,
-            path,
-        };
-        let writer = SealedWriter::create(
-            &self.path(&meta.id, ".cast.sealed")?,
-            Kind::Recording,
-            &meta.id,
-            public,
-        )
-        .map_err(sealed)?;
-        // Listed while it records, as not complete: a crash leaves it so.
-        if let Err(error) = save_meta(&meta_path, meta) {
-            drop(writer);
-            std::fs::remove_file(self.path(&meta.id, ".cast.sealed")?).map_err(|cleanup| {
-                format!("{error}; could not remove unfinished cast: {cleanup}")
-            })?;
-            return Err(error);
-        }
-        Ok(Box::new(FileSink {
-            writer,
-            meta_path,
-            _writer_lock: writer_lock,
-            pending: zeroize::Zeroizing::new(Vec::with_capacity(GATHER)),
-        }))
+        self.create_sink(meta, public, true)
+    }
+
+    fn create_import(
+        &self,
+        meta: &RecordingMeta,
+        public: &[u8; 32],
+    ) -> Result<Box<dyn RecordingSink>, String> {
+        self.create_sink(meta, public, false)
     }
 
     fn list(&self) -> Result<Vec<RecordingMeta>, String> {

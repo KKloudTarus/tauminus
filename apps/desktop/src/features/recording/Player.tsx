@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { memo, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import type { BookmarkSpec, RecordingView, RecordingsClient } from "@/ipc/index.ts";
@@ -219,7 +219,6 @@ const Bookmarks = memo(function Bookmarks({
   const [label, setLabel] = useState("");
   const [comment, setComment] = useState("");
   const [error, setError] = useState<string | undefined>(undefined);
-  const commentId = useId();
   const saving = useRef<Promise<void>>(Promise.resolve());
   const latest = useRef<BookmarkSpec[]>([]);
   useEffect(() => {
@@ -258,7 +257,7 @@ const Bookmarks = memo(function Bookmarks({
         className="flex gap-1"
         onSubmit={(e) => {
           e.preventDefault();
-          if (label.trim() === "" || !marks) return;
+          if ((!label.trim() && !comment.trim()) || !marks) return;
           const mark = { atMs: Math.round(controller.time * 1000), label: label.trim(), comment };
           save((list) => [...list, mark]);
           setLabel("");
@@ -272,14 +271,17 @@ const Bookmarks = memo(function Bookmarks({
           onChange={(e) => setLabel(e.target.value)}
           className={`${FIELD} min-w-0 flex-1`}
         />
-        <button type="submit" className={BUTTON} disabled={label.trim() === "" || !marks}>
+        <button
+          type="submit"
+          className={BUTTON}
+          disabled={(!label.trim() && !comment.trim()) || !marks}
+        >
           Add
         </button>
       </form>
       <textarea
-        id={commentId}
-        aria-label="Comment"
-        placeholder="Comment (optional)"
+        aria-label="Note"
+        placeholder="Note at this moment"
         value={comment}
         onChange={(e) => setComment(e.target.value)}
         rows={1}
@@ -305,7 +307,11 @@ const Bookmarks = memo(function Bookmarks({
             <button
               type="button"
               className={BUTTON}
-              aria-label={`Remove bookmark ${mark.label}`}
+              aria-label={
+                mark.label
+                  ? `Remove bookmark ${mark.label}`
+                  : `Remove note at ${clock((mark.atMs ?? 0) / 1000)}`
+              }
               onClick={() =>
                 save((list) =>
                   list.filter(
