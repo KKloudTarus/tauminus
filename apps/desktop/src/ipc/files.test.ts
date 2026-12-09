@@ -72,6 +72,7 @@ describe("native transfer group cancellation", () => {
 
   it("releases the selection five seconds after cleanup starts even if a later batch stalls", async () => {
     vi.useFakeTimers();
+    vi.spyOn(commands, "transferReceipt").mockResolvedValue({ status: "ok", data: null });
     const ids = Array.from({ length: 4_001 }, (_, index) => index + 1);
     const authorize = vi
       .spyOn(commands, "transferAuthorize")
@@ -209,6 +210,22 @@ describe("transfer plan release", () => {
     await expect(withFileAccess(client, requests, enqueue)).resolves.toBe(42);
     releases[0]!();
   });
+
+  it("releases the known approval when its delivery acknowledgement is lost", async () => {
+    const client = fakeFiles();
+    const approval = vi.fn<NonNullable<FilesClient["authorize"]>>().mockResolvedValue(17);
+    client.authorize = approval;
+    client.claimPlan = vi
+      .fn<NonNullable<FilesClient["claimPlan"]>>()
+      .mockRejectedValue(new Error("Claim reply lost"));
+    const enqueue = vi.fn<() => Promise<number>>().mockResolvedValue(42);
+    await expect(withFileAccess(client, requests, enqueue)).rejects.toThrow("Claim reply lost");
+    expect(approval.mock.calls).toEqual([
+      [null, ["/notes"], "read", null],
+      [null, [], "read", 17],
+    ]);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
 });
 
 it("retires a plan and reports an unconfirmed transfer when its receipt stays unavailable", async () => {
@@ -223,6 +240,7 @@ it("retires a plan and reports an unconfirmed transfer when its receipt stays un
     });
     const receipt = vi
       .spyOn(commands, "transferReceipt")
+      .mockResolvedValueOnce({ status: "ok", data: null })
       .mockResolvedValue({ status: "error", error: { code: "unavailable", message: "offline" } });
     const outcome = tauriFiles.localCopy("/notes", "/dest").catch((cause: unknown) => cause);
     await vi.advanceTimersByTimeAsync(1500);
@@ -231,7 +249,7 @@ it("retires a plan and reports an unconfirmed transfer when its receipt stays un
       message: expect.stringContaining("transfer queue"),
     });
     expect(queued).toHaveBeenCalledOnce();
-    expect(receipt.mock.calls.map((call) => call[2])).toEqual([false, false, false, true]);
+    expect(receipt.mock.calls.map((call) => call[2])).toEqual([true, false, false, false, true]);
     expect(authorize.mock.calls.at(-1)).toEqual([null, [], "read", 17]);
   } finally {
     vi.restoreAllMocks();
@@ -337,6 +355,7 @@ describe("transfer operation receipts", () => {
       const work = { id: 44, workPath: "/chosen/.staging" };
       const receipt = vi
         .spyOn(commands, "transferReceipt")
+        .mockResolvedValueOnce({ status: "ok", data: null })
         .mockResolvedValueOnce({
           status: "error",
           error: { code: "unavailable", message: "lookup unavailable" },
@@ -379,6 +398,7 @@ describe("transfer operation receipts", () => {
       expect(operation).toBeTypeOf("number");
       expect(seal).not.toBe(operation);
       expect(receipt.mock.calls).toEqual([
+        [17, 0, true],
         [17, operation, false],
         [17, operation, false],
         [17, operation, true],

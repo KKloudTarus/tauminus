@@ -31,6 +31,7 @@ export interface TransferAck {
 export interface FilesClient {
   /** Returns the command client for one approved transfer group. */
   forPlan?(id: number): FilesClient;
+  claimPlan?(id: number): Promise<void>;
   authorize?(
     session: number | null,
     paths: string[],
@@ -144,6 +145,7 @@ async function withPlan<T>(
   authorize: NonNullable<FilesClient["authorize"]>,
   requests: TransferLocationRequest[],
   action: (plan: number) => Promise<T>,
+  claim?: (plan: number) => Promise<void>,
 ): Promise<T> {
   if (heldTransferPlans >= maxTransferPlans) {
     throw new SessionCommandError({
@@ -155,8 +157,11 @@ async function withPlan<T>(
   let plan: number | null = null;
   try {
     for (const { session, paths, access } of requests) {
-      // oxlint-disable-next-line no-await-in-loop -- each approval extends the same native plan.
+      const first = plan === null;
+      // oxlint-disable-next-line no-await-in-loop -- extend the same native selection in order.
       plan = await authorize(session, paths, access, plan);
+      // oxlint-disable-next-line no-await-in-loop -- record delivery before another prompt or file operation.
+      if (first && claim) await claim(plan);
     }
     if (plan === null) throw new Error("Choose a transfer location first.");
     return await action(plan);
@@ -173,8 +178,11 @@ export async function withFileAccess<T>(
   action: (selected: FilesClient) => Promise<T>,
 ): Promise<T> {
   if (!client.authorize || !requests.length) return action(client);
-  return withPlan(client.authorize.bind(client), requests, (plan) =>
-    action(client.forPlan?.(plan) ?? client),
+  return withPlan(
+    client.authorize.bind(client),
+    requests,
+    (plan) => action(client.forPlan?.(plan) ?? client),
+    client.claimPlan?.bind(client),
   );
 }
 
@@ -332,9 +340,15 @@ async function cancelGroup(
   return retry.length ? undefined : count;
 }
 
+// Native operation zero acknowledges the first approval. The plan ID is already
+// recorded by withPlan, so even an ambiguous acknowledgement can release it.
+async function claimPlan(plan: number) {
+  await unwrap(commands.transferReceipt(plan, 0, true));
+}
+
 function filesClient(plan?: number): FilesClient {
   function selected<T>(requests: TransferLocationRequest[], action: (id: number) => Promise<T>) {
-    return plan === undefined ? withPlan(authorize, requests, action) : action(plan);
+    return plan === undefined ? withPlan(authorize, requests, action, claimPlan) : action(plan);
   }
   function localChange(change: ChangeSpec) {
     return selected(changeLocations(null, change), (p) =>
@@ -347,6 +361,7 @@ function filesClient(plan?: number): FilesClient {
   return {
     authorize,
     forPlan: filesClient,
+    claimPlan,
     uploadForAgent: (project, host) => unwrap(commands.agentUploadFile(project, host)),
     open: (host, onPrompt, onClosed) => {
       const prompts = promptChannel(onPrompt);

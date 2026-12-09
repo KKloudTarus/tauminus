@@ -17,6 +17,7 @@ use tauri::{Manager, State};
 
 const MAX_SELECTIONS: usize = 1024;
 const MAX_PROMPT_PATHS: usize = 16;
+const FIRST_APPROVAL_ACK: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -87,13 +88,25 @@ struct Plans {
     picked: Vec<Arc<Selection>>,
     live: std::collections::HashMap<u32, Arc<TransferPlan>>,
     held: usize,
+    // Dropping a sender stops its pending first-approval expiry task.
+    unclaimed: std::collections::HashMap<u32, tokio::sync::oneshot::Sender<()>>,
 }
 
-#[derive(Default)]
 pub(crate) struct TransferGrants {
-    plans: Mutex<Plans>,
+    acknowledgement_timeout: std::time::Duration,
+    plans: Arc<Mutex<Plans>>,
     // One native question at a time, including when multiple panes are planning.
     prompt: tokio::sync::Mutex<()>,
+}
+
+impl Default for TransferGrants {
+    fn default() -> Self {
+        Self {
+            acknowledgement_timeout: FIRST_APPROVAL_ACK,
+            plans: Arc::default(),
+            prompt: tokio::sync::Mutex::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -245,7 +258,10 @@ pub(crate) fn transfer_receipt(
     operation: u32,
     acknowledge: bool,
 ) -> Result<Option<TransferReceipt>, CommandError> {
-    Ok(grants.plan(plan)?.receipt(operation, acknowledge))
+    // Enqueue IDs start at one. Acknowledging zero confirms delivery of the first
+    // approval without submitting a command or asking the user a second time.
+    let plan = grants.plan(plan)?;
+    Ok(plan.receipt(operation, acknowledge))
 }
 
 fn unavailable() -> CommandError {
@@ -329,13 +345,18 @@ impl TransferGrants {
     }
 
     pub(super) fn plan(&self, id: u32) -> Result<Arc<TransferPlan>, CommandError> {
-        self.plans
+        let mut plans = self
+            .plans
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let plan = plans
             .live
             .get(&id)
             .cloned()
-            .ok_or_else(|| invalid("This transfer selection has ended"))
+            .ok_or_else(|| invalid("This transfer selection has ended"))?;
+        // An existing caller using the returned ID acknowledges delivery as well.
+        plans.unclaimed.remove(&id);
+        Ok(plan)
     }
 
     pub(crate) fn page_reloaded(&self) {
@@ -346,6 +367,7 @@ impl TransferGrants {
         plans.generation = plans.generation.wrapping_add(1);
         let retired = std::mem::take(&mut plans.live);
         plans.picked.clear();
+        plans.unclaimed.clear();
         plans.held = 0;
         drop(plans);
         for plan in retired.into_values() {
@@ -434,6 +456,17 @@ impl TransferGrants {
         if plan.is_none() {
             plans.next = id;
             plans.live.insert(id, target);
+            let (claim, claimed) = tokio::sync::oneshot::channel();
+            plans.unclaimed.insert(id, claim);
+            let registry = Arc::downgrade(&self.plans);
+            let deadline = tokio::time::Instant::now() + self.acknowledgement_timeout;
+            tauri::async_runtime::spawn(async move {
+                if tokio::time::timeout_at(deadline, claimed).await.is_err()
+                    && let Some(registry) = registry.upgrade()
+                {
+                    Self::expire_unclaimed(&registry, id);
+                }
+            });
         }
         Ok(id)
     }
@@ -449,16 +482,36 @@ impl TransferGrants {
         if id == 0 || id > plans.next {
             return Err(invalid("Unknown transfer selection"));
         }
-        if let Some(released) = plans.live.remove(&id) {
-            plans.held -= released
-                .selections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len();
-            drop(plans);
+        plans.unclaimed.remove(&id);
+        let released = Self::take_plan(&mut plans, id);
+        drop(plans);
+        if let Some(released) = released {
             released.retire();
         }
         Ok(id)
+    }
+
+    fn take_plan(plans: &mut Plans, id: u32) -> Option<Arc<TransferPlan>> {
+        let released = plans.live.remove(&id)?;
+        plans.held -= released
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        Some(released)
+    }
+
+    fn expire_unclaimed(registry: &Mutex<Plans>, id: u32) {
+        let mut plans = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if plans.unclaimed.remove(&id).is_some() {
+            let released = Self::take_plan(&mut plans, id);
+            drop(plans);
+            if let Some(released) = released {
+                released.retire();
+            }
+        }
     }
 
     pub(super) fn close(&self, session: u32) {
@@ -924,10 +977,10 @@ async fn confirm_transfer<R: tauri::Runtime>(
     };
     let action = match access {
         TransferAccess::Read => "read the selected files and folder contents",
-        TransferAccess::Write => "write and manage files in the selected folders",
+        TransferAccess::Write => "create, change or delete files in the selected folders",
     };
     let message = format!(
-        "Allow Tauminus to {action} on {endpoint} for this transfer?\n\n{}",
+        "Allow Tauminus to {action} on {endpoint}?\n\nThis access covers file operations at the locations below until the app releases this selection or the main window reloads or closes.\n\n{}",
         names.join("\n")
     );
 
@@ -1081,6 +1134,105 @@ mod tests {
         grants.close(1);
         assert!(resolve(another, "/notes", TransferAccess::Read).is_none());
         assert!(resolve(right, "/delivery", TransferAccess::Write).is_none());
+    }
+
+    #[test]
+    fn an_unacknowledged_first_approval_expires_without_a_reload_or_another_prompt() {
+        let grants = TransferGrants::default();
+        let add = || {
+            grants
+                .retain_selection(
+                    grants.generation(),
+                    None,
+                    Vec::new(),
+                    vec![notes("/notes", TransferAccess::Read)],
+                )
+                .unwrap()
+        };
+        let lost: Vec<_> = (0..64).map(|_| add()).collect();
+        let old = lost[0];
+        let pin = Arc::downgrade(
+            &grants.plans.lock().unwrap().live[&old]
+                .selections
+                .lock()
+                .unwrap()[0],
+        );
+        for id in lost {
+            TransferGrants::expire_unclaimed(&grants.plans, id);
+        }
+        assert!(pin.upgrade().is_none());
+        assert!(grants.plan(old).is_err());
+        assert_eq!(grants.plans.lock().unwrap().held, 0);
+        let claimed = add();
+        assert!(grants.plan(claimed).is_ok());
+        TransferGrants::expire_unclaimed(&grants.plans, claimed);
+        assert!(grants.plan(claimed).is_ok());
+        assert!(grants.release_plan(Some(claimed)).is_ok());
+    }
+
+    #[test]
+    fn missing_first_reply_drops_the_picked_file_handle_while_the_window_is_idle() {
+        let registry = TransferGrants {
+            acknowledgement_timeout: std::time::Duration::from_millis(300),
+            ..Default::default()
+        };
+        let (app, _scratch) = crate::ipc_tests::app_with_builder(
+            "unclaimed-transfer-file",
+            |_| {},
+            tauri::test::mock_builder().manage(registry),
+        );
+        let grants = app.state::<TransferGrants>();
+        let path = app
+            .state::<super::super::Home>()
+            .0
+            .as_ref()
+            .unwrap()
+            .join("held.txt");
+        std::fs::write(&path, "fixture").unwrap();
+        grants.picked(path.to_str().unwrap()).unwrap();
+        let selected = grants
+            .picked_source(&local_path(path.to_str().unwrap()).unwrap())
+            .unwrap();
+        let pin = Arc::downgrade(&selected);
+        drop(selected);
+        // A picker already approved this source. Simulate losing the first native reply:
+        // no acknowledgement, extension, file operation, or navigation reaches the app.
+        let approval = || {
+            crate::ipc_tests::call(
+                &app,
+                "transfer_authorize",
+                serde_json::json!({
+                    "id": null, "paths": [&path], "access": "read", "plan": null
+                }),
+            )
+            .unwrap()
+            .as_u64()
+            .unwrap()
+        };
+        let lost = u32::try_from(approval()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pin.upgrade().is_some() {
+            assert!(
+                std::time::Instant::now() < until,
+                "unacknowledged source is still pinned"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(grants.plan(lost).is_err());
+        assert_eq!(grants.plans.lock().unwrap().held, 0);
+        grants.picked(path.to_str().unwrap()).unwrap();
+        let fresh = u32::try_from(approval()).unwrap();
+        crate::ipc_tests::call(
+            &app,
+            "transfer_receipt",
+            serde_json::json!({
+                "plan": fresh, "operation": 0, "acknowledge": true
+            }),
+        )
+        .unwrap();
+        TransferGrants::expire_unclaimed(&grants.plans, fresh);
+        assert!(grants.plan(fresh).is_ok());
+        assert!(grants.release_plan(Some(fresh)).is_ok());
     }
 
     #[test]
