@@ -81,7 +81,9 @@ describe("native transfer group cancellation", () => {
       .mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(0), 3_000)))
       .mockImplementation(() => new Promise(() => {}));
     const outcome = vi.fn<(result: unknown) => void>();
-    const result = withFileAccess(tauriFiles, requests, (client) => client.cancelGroup(ids));
+    const result = withFileAccess(tauriFiles, requests, (client) =>
+      client.cancelIncompleteGroup!(ids),
+    );
     void result.then(outcome, outcome);
     await vi.advanceTimersByTimeAsync(4_999);
     expect(outcome).not.toHaveBeenCalled();
@@ -91,6 +93,24 @@ describe("native transfer group cancellation", () => {
     const attempts = cancel.mock.calls.length;
     await vi.advanceTimersByTimeAsync(5_000);
     expect(cancel).toHaveBeenCalledTimes(attempts);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cancels the last paused row after several healthy user-requested batches take over five seconds", async () => {
+    vi.useFakeTimers();
+    const ids = Array.from({ length: 4_001 }, (_, index) => index + 1);
+    const paused = new Set([4_001, 4_002]);
+    const cancel = vi.spyOn(commands, "transferCancelGroup").mockImplementation(
+      (batch) =>
+        new Promise<number>((resolve) => {
+          setTimeout(() => resolve(batch.filter((id) => paused.delete(id)).length), 2_600);
+        }),
+    );
+    const result = tauriFiles.cancelGroup(ids);
+    await vi.advanceTimersByTimeAsync(7_800);
+    await expect(result).resolves.toBe(1);
+    expect(cancel.mock.calls.map(([batch]) => batch.length)).toEqual([2_000, 2_000, 1]);
+    expect([...paused]).toEqual([4_002]);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

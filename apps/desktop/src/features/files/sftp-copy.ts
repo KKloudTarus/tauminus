@@ -465,7 +465,10 @@ async function cancelIncomplete(client: FilesClient, ids: number[], failure: unk
   // discard only unpublished work whose seal was never accepted.
   if (failure instanceof SessionCommandError && failure.code === "unconfirmed") return;
   try {
-    if (ids.length) await client.cancelGroup(ids);
+    if (ids.length) {
+      if (client.cancelIncompleteGroup) await client.cancelIncompleteGroup(ids);
+      else await client.cancelGroup(ids);
+    }
   } catch {
     // Report the copy failure even if the queue could not confirm its cleanup.
   }

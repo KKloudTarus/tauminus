@@ -77,6 +77,8 @@ export interface FilesClient {
   cancel(transfer: number): Promise<boolean>;
   /** Cancels every member. A lost reply can leave the exact changed count unknown. */
   cancelGroup(transfers: readonly number[]): Promise<number | undefined>;
+  /** Abandon a partial plan within its total cleanup deadline. */
+  cancelIncompleteGroup?(transfers: readonly number[]): Promise<number | undefined>;
   /** Keeps the part file and frees the slot, or holds a waiting transfer back. */
   pause(transfer: number): Promise<void>;
   /** Puts a paused transfer back in the queue at its old place. */
@@ -282,7 +284,10 @@ function transferLocations(
 // Files::cancel_many accepts up to twice the native live queue limit per call.
 const cancelBatchSize = 2_000;
 
-async function cancelGroup(transfers: readonly number[]): Promise<number | undefined> {
+async function cancelGroup(
+  transfers: readonly number[],
+  cleanup = false,
+): Promise<number | undefined> {
   if (!transfers.length) return 0;
   const failure = new SessionCommandError({
     code: "unconfirmed",
@@ -290,38 +295,41 @@ async function cancelGroup(transfers: readonly number[]): Promise<number | undef
   });
   // A partial copy must still release its plan after the original five-second cleanup window.
   const timeout = 5_000;
-  const deadline = performance.now() + timeout;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(failure), timeout);
-  });
-  function submit(batch: number[]) {
-    if (performance.now() >= deadline) throw failure;
-    return Promise.race([commands.transferCancelGroup(batch).catch(() => undefined), expired]);
-  }
-  try {
-    let count = 0;
-    const retry: number[][] = [];
-    const ids = transfers.length > cancelBatchSize ? [...new Set(transfers)] : transfers;
-    for (let start = 0; start < ids.length; start += cancelBatchSize) {
-      const batch = ids.slice(start, start + cancelBatchSize);
-      // oxlint-disable-next-line no-await-in-loop -- retain parent-before-child ordering.
-      const changed = await submit(batch);
-      if (changed === undefined) retry.push(batch);
-      else count += changed;
+  const deadline = cleanup ? performance.now() + timeout : undefined;
+  async function submit(batch: number[]) {
+    const remaining = deadline === undefined ? timeout : deadline - performance.now();
+    if (remaining <= 0) throw failure;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        commands.transferCancelGroup(batch).catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), remaining);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
-    // Only replay batches without a reply. Native cancellation is idempotent, but its
-    // second count cannot recover how many rows changed on the first delivery.
-    let unconfirmed = false;
-    for (const batch of retry) {
-      // oxlint-disable-next-line no-await-in-loop -- confirm each missing batch within the same deadline.
-      if ((await submit(batch)) === undefined) unconfirmed = true;
-    }
-    if (unconfirmed) throw failure;
-    return retry.length ? undefined : count;
-  } finally {
-    clearTimeout(timer);
   }
+  let count = 0;
+  const retry: number[][] = [];
+  const ids = transfers.length > cancelBatchSize ? [...new Set(transfers)] : transfers;
+  for (let start = 0; start < ids.length; start += cancelBatchSize) {
+    const batch = ids.slice(start, start + cancelBatchSize);
+    // oxlint-disable-next-line no-await-in-loop -- retain parent-before-child ordering.
+    const changed = await submit(batch);
+    if (changed === undefined) retry.push(batch);
+    else count += changed;
+  }
+  // Only replay batches without a reply. Native cancellation is idempotent, but its
+  // second count cannot recover how many rows changed on the first delivery.
+  let unconfirmed = false;
+  for (const batch of retry) {
+    // oxlint-disable-next-line no-await-in-loop -- confirm each missing batch within the same deadline.
+    if ((await submit(batch)) === undefined) unconfirmed = true;
+  }
+  if (unconfirmed) throw failure;
+  return retry.length ? undefined : count;
 }
 
 function filesClient(plan?: number): FilesClient {
@@ -396,6 +404,7 @@ function filesClient(plan?: number): FilesClient {
     transfers: () => commands.transfersStatus(),
     cancel: (transfer) => commands.transferCancel(transfer),
     cancelGroup,
+    cancelIncompleteGroup: (ids) => cancelGroup(ids, true),
     pause: (transfer) => unwrap(commands.transferPause(transfer)).then(() => {}),
     resume: (transfer, onPrompt) =>
       unwrap(commands.transferResume(transfer, promptChannel(onPrompt))).then(() => {}),
