@@ -24,6 +24,7 @@ from bench_mixed import (
     macos_webkit_owners,
     parse_macos_ps,
     read_ready_file,
+    sample_processes,
     select_windows_processes,
     windows_descendant_pids,
 )
@@ -548,6 +549,38 @@ class WindowsProcessTest(unittest.TestCase):
                 (self.desktop, detached_browser, unreadable_child),
                 extra_webview_pids={20},
             )
+
+    def test_select_windows_processes_rejects_unreadable_detached_browser_from_readable_renderer(self):
+        detached_browser = (20, 9999, "msedgewebview2.exe", None, None)
+        detached_renderer = (21, 20, "msedgewebview2.exe", 210, 2500)
+        with self.assertRaisesRegex(RuntimeError, "cannot read owned WebView2 process 20 memory"):
+            select_windows_processes(
+                10,
+                (self.desktop, detached_browser, detached_renderer),
+                extra_webview_pids={21},
+            )
+
+    def test_sample_processes_attributes_unreadable_detached_browser_from_readable_renderer(self):
+        detached_browser = (20, 9999, "msedgewebview2.exe", None, None)
+        detached_renderer = (21, 20, "msedgewebview2.exe", 210, 2500)
+        measured_pids = {10}
+
+        def fake_entries(root_pid, user_data_dir=None, user_data_pids=None):
+            if user_data_pids is not None:
+                user_data_pids.add(21)
+            return [self.desktop, detached_browser, detached_renderer]
+
+        with (
+            mock.patch.object(bench_mixed.sys, "platform", "win32"),
+            mock.patch.object(bench_mixed, "windows_process_entries", side_effect=fake_entries),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "cannot read owned WebView2 process 20 memory"):
+                sample_processes(
+                    10,
+                    collected_pids=measured_pids,
+                    win_user_data_dir=Path("C:/webview2"),
+                )
+        self.assertEqual(measured_pids, {10, 20, 21})
 
     def test_write_windows_webview_debug_includes_error_and_fallback_cim_filter_when_empty(self):
         with tempfile.TemporaryDirectory() as temp:

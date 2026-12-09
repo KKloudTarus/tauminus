@@ -261,7 +261,37 @@ def _write_macos_ps_debug(path, root_pid):
         path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
 
 
+def _windows_webview_component_seeds(entries, extra_webview_pids):
+    if not extra_webview_pids:
+        return []
+    parents = {}
+    names = {}
+    for pid, ppid, name, *_ in entries:
+        parents[pid] = ppid
+        names[pid] = name
+    seeds = []
+    seen_seeds = set()
+    for ep in extra_webview_pids:
+        if ep not in names:
+            continue
+        cur = ep
+        visited = {cur}
+        while True:
+            parent = parents.get(cur)
+            if parent is None or parent in visited or parent not in names:
+                break
+            if names[parent].lower() != "msedgewebview2.exe":
+                break
+            visited.add(parent)
+            cur = parent
+        if cur not in seen_seeds:
+            seen_seeds.add(cur)
+            seeds.append(cur)
+    return seeds
+
+
 def select_windows_processes(root_pid, entries, extra_webview_pids=frozenset()):
+    entries = list(entries)
     children = defaultdict(list)
     stats = {}
     for pid, ppid, name, start, rss in entries:
@@ -276,9 +306,9 @@ def select_windows_processes(root_pid, entries, extra_webview_pids=frozenset()):
     webview = {}
     seen = {root_pid}
     todo = children[root_pid].copy()
-    for ep in extra_webview_pids:
-        if ep in stats and ep not in seen:
-            todo.append(ep)
+    for seed in _windows_webview_component_seeds(entries, extra_webview_pids):
+        if seed in stats and seed not in seen:
+            todo.append(seed)
     while todo:
         pid = todo.pop()
         if pid in seen:
@@ -402,16 +432,16 @@ def windows_process_entries(root_pid, user_data_dir=None, user_data_pids=None):
                                 and kernel.K32GetProcessMemoryInfo(process, ctypes.byref(memory), memory.cb)):
                             start = (created.dwHighDateTime << 32) | created.dwLowDateTime
                             entries.append((pid, ppid, name, start, memory.WorkingSetSize // 1024))
-                            if (
-                                normalized_user_data_dir is not None
-                                and user_data_pids is not None
-                                and name.lower() == "msedgewebview2.exe"
-                            ):
-                                cmdline = _windows_process_command_line(kernel, ntdll, process)
-                                if cmdline and normalized_user_data_dir in os.path.normcase(cmdline):
-                                    user_data_pids.add(pid)
                         else:
                             entries.append((pid, ppid, name, None, None))
+                        if (
+                            normalized_user_data_dir is not None
+                            and user_data_pids is not None
+                            and name.lower() == "msedgewebview2.exe"
+                        ):
+                            cmdline = _windows_process_command_line(kernel, ntdll, process)
+                            if cmdline and normalized_user_data_dir in os.path.normcase(cmdline):
+                                user_data_pids.add(pid)
                     finally:
                         kernel.CloseHandle(process)
                 else:
@@ -530,10 +560,11 @@ def sample_processes(root_pid, pre_existing=frozenset(), collected_pids=None, ow
         entries = windows_process_entries(
             root_pid, user_data_dir=win_user_data_dir, user_data_pids=extra_pids,
         )
+        seeds = _windows_webview_component_seeds(entries, extra_pids) if extra_pids else ()
         if collected_pids is not None:
             collected_pids.update(windows_descendant_pids(root_pid, entries))
-            for ep in (extra_pids or ()):
-                collected_pids.update(windows_descendant_pids(ep, entries))
+            for seed in seeds:
+                collected_pids.update(windows_descendant_pids(seed, entries))
         return select_windows_processes(
             root_pid, entries, extra_webview_pids=extra_pids or frozenset(),
         )
