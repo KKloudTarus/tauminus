@@ -29,6 +29,13 @@ export interface TransferAck {
 
 /** Files on saved hosts and on this machine, and the transfers between them. */
 export interface FilesClient {
+  /** Stop waiting for one native approval in this document, even after reopening SFTP. */
+  approvalWait?:
+    | {
+        getSnapshot: () => (() => void) | undefined;
+        subscribe: (listener: () => void) => () => void;
+      }
+    | undefined;
   /** Returns the command client for one approved transfer group. */
   forPlan?(id: number): FilesClient;
   claimPlan?(id: number): Promise<void>;
@@ -99,6 +106,12 @@ export interface FilesClient {
   ackTransfers(acks: readonly TransferAck[]): Promise<void>;
   /** Calls `onDrop` with each later drop of files on the window. */
   onDrop(onDrop: (files: DroppedFiles) => void): Promise<void>;
+}
+
+declare global {
+  interface Window {
+    __TAUMINUS_TRANSFER_APPROVAL__?: FilesClient["approvalWait"];
+  }
 }
 
 type Result<T> = Promise<
@@ -358,7 +371,10 @@ function filesClient(plan?: number): FilesClient {
   async function sealDirectory(id: number) {
     await localChange({ kind: "sealDirectory", id, children: [] });
   }
+  const { __TAUMINUS_TRANSFER_APPROVAL__: approvalWait } =
+    typeof window === "undefined" ? {} : window;
   return {
+    approvalWait,
     authorize,
     forPlan: filesClient,
     claimPlan,

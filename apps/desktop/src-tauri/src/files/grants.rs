@@ -980,7 +980,7 @@ async fn confirm_transfer<R: tauri::Runtime>(
         TransferAccess::Write => "create, change or delete files in the selected folders",
     };
     let message = format!(
-        "Allow Tauminus to {action} on {endpoint}?\n\nThis access covers file operations at the locations below until the app releases this selection or the main window reloads or closes.\n\n{}",
+        "Allow Tauminus to {action} on {endpoint}?\n\nAccess to the locations below lasts until Tauminus releases this selection, the main window reloads, or the app quits. Hiding the window in the tray keeps this access active.\n\n{}",
         names.join("\n")
     );
 

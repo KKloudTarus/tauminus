@@ -18,6 +18,8 @@
   const checkpoints = [];
   const writes = [];
   const awaiting = new Map();
+  const approvals = new Set();
+  const approvalChanges = new EventTarget();
   let count = 0;
   let retained = 0;
   let checkpointTotal = 0;
@@ -163,6 +165,10 @@
     item.wire = null;
     if (item.checkpoint && removeHead(writes, item) && writes.length)
       void dispatch(writes[0]);
+    if (item.stopWaiting) {
+      approvals.delete(item.stopWaiting);
+      approvalChanges.dispatchEvent(new Event("change"));
+    }
     return true;
   }
 
@@ -171,6 +177,18 @@
       code: cause?.code ?? "invalid_argument", message: String(cause?.message ?? "IPC request failed"),
     });
   }
+
+  // A lost native reply can outlive the human dialog. The SFTP page, including
+  // a reopened page, can dismiss only the request represented by its button.
+  Object.defineProperty(window, "__TAUMINUS_TRANSFER_APPROVAL__", {
+    value: Object.freeze({
+      getSnapshot() { return approvals.values().next().value; },
+      subscribe(listener) {
+        approvalChanges.addEventListener("change", listener);
+        return () => approvalChanges.removeEventListener("change", listener);
+      },
+    }),
+  });
 
   function watchHandoff(item) {
     clearTimeout(item.timer);
@@ -246,8 +264,8 @@
         item.headers.set("Tauri-Callback", item.callback);
         item.headers.set("Tauri-Error", item.error);
         item.headers.set("Tauri-Invoke-Key", key);
-        if (item.cleanup || item.transferReceipt || item.checkpoint) item.abort = new AbortController();
-        else clearTimeout(item.timer);
+        if (item.cleanup || item.transferReceipt || item.checkpoint || item.stopWaiting) item.abort = new AbortController();
+        if (!item.abort || item.stopWaiting) clearTimeout(item.timer);
         let cancel;
         try {
           const posted = (async () => {
@@ -270,6 +288,7 @@
           const reply = await result;
           if (reply && finish(item)) api.runCallback(...reply);
         } catch (cause) {
+          if (!item.live) return;
           // The POST may have committed. Only subsequent requests use fallback.
           available = Promise.resolve(false);
           if (item.transferReceipt) throw Object.assign(new Error("Transfer response unavailable"), { code: "unconfirmed" });
@@ -329,11 +348,21 @@
         item.cleanup = args?.id === null && Array.isArray(args.paths) && !args.paths.length &&
           Number.isInteger(args.plan) && args.plan > 0;
       }
+      if (cmd === "transfer_authorize" && !item.cleanup) {
+        item.stopWaiting = () => {
+          if (!item.live) return;
+          item.abort?.abort();
+          failed(item, { code: "cancelled", message: "Stopped waiting for transfer approval." });
+        };
+        approvals.add(item.stopWaiting);
+      }
       if (checkpoint) {
         writes.push(item);
         if (writes[0] !== item) return Promise.resolve();
       }
-      return dispatch(item);
+      const dispatched = dispatch(item);
+      if (item.stopWaiting) approvalChanges.dispatchEvent(new Event("change"));
+      return dispatched;
     } catch (cause) {
       failed(item, cause);
       return Promise.resolve();
