@@ -481,10 +481,30 @@ mod tests {
                 .iter()
                 .any(|step| step == "--filter @tauminus/desktop test:exports")
         );
-        let ci: Vec<_> = include_str!("../../.github/workflows/ci.yml")
+        let mut web = include_str!("../../.github/workflows/ci.yml")
             .lines()
-            .filter_map(|line| line.trim().strip_prefix("- run: pnpm "))
-            .collect();
+            .skip_while(|line| *line != "  web:")
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with("    "));
+        let mut ci = Vec::new();
+        while let Some(line) = web.next() {
+            let run = line
+                .strip_prefix("      - run: ")
+                .or_else(|| line.strip_prefix("        run: "));
+            let command = match run {
+                Some("|") => web.next().and_then(|line| line.strip_prefix("          ")),
+                command => command,
+            };
+            if let Some(args) = command.and_then(|line| line.strip_prefix("pnpm ")) {
+                // CI adds Vitest reporters to the same unfiltered local test run.
+                let mut words = args.split_ascii_whitespace();
+                let full_test = words.next() == Some("test")
+                    && words.all(|arg| {
+                        arg.starts_with("--reporter=") || arg.starts_with("--outputFile.")
+                    });
+                ci.push(if full_test { "test" } else { args });
+            }
+        }
         assert!(
             ci.windows(local.len())
                 .any(|steps| steps == local.as_slice())
