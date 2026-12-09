@@ -49,6 +49,7 @@ import type {
 } from "@/ipc/index.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 
+import { projectKey } from "./tree-state.ts";
 import { PLACE_LABEL } from "./HostTree.tsx";
 import { HostsPanel, NO_OPEN_TAB } from "./HostsPanel.tsx";
 
@@ -82,6 +83,7 @@ interface Options {
   removeWorktree?: ProjectsClient["removeWorktree"];
   githubIssues?: ProjectsClient["githubIssues"];
   taskStatus?: ProjectsClient["taskStatus"];
+  taskPortInUse?: ProjectsClient["taskPortInUse"];
   taskDiff?: ProjectsClient["taskDiff"];
   taskPullRequestText?: ProjectsClient["taskPullRequestText"];
   taskWorktrees?: ProjectsClient["taskWorktrees"];
@@ -143,6 +145,7 @@ async function setup(options: Options = {}): Promise<Setup> {
       ...(options.createWorktree && { createWorktree: options.createWorktree }),
       ...(options.removeWorktree && { removeWorktree: options.removeWorktree }),
       ...(options.githubIssues && { githubIssues: options.githubIssues }),
+      ...(options.taskPortInUse && { taskPortInUse: options.taskPortInUse }),
       ...(options.taskStatus && { taskStatus: options.taskStatus }),
       ...(options.taskDiff && { taskDiff: options.taskDiff }),
       ...(options.taskPullRequestText && { taskPullRequestText: options.taskPullRequestText }),
@@ -1344,6 +1347,75 @@ describe("HostsPanel", () => {
       .element(page.getByRole("treeitem", { name: "task/gh-71", exact: true }))
       .toBeVisible();
     expect((await projects.taskWorktrees(added.id))[0]?.path).toBe("/home/me/notes-task-gh-71");
+  });
+
+  it("checks the selected task port once per request and replaces the previous conflict result", async () => {
+    let resolveLate!: (busy: boolean) => void;
+    const check = vi
+      .fn<ProjectsClient["taskPortInUse"]>()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLate = resolve;
+          }),
+      );
+    const { app, projects } = await setup({ taskPortInUse: check });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const task = await projects.createWorktree(added.id, added.path, "service");
+    app.tree.setOpen(projectKey(added.id), true);
+    await show(app);
+    const row = page.getByRole("treeitem", { name: "task/service", exact: true });
+    await row.click();
+    const dialog = page.getByRole("dialog", { name: "task/service" });
+    const form = dialog.getByRole("form", { name: "Task service port" });
+    const field = form.getByRole("textbox", { name: "Local TCP port" });
+    const button = form.getByRole("button", { name: "Check port" });
+    const result = form.getByRole("status");
+    // Render normal PTY output while this row is open. Error-looking prose must
+    // neither check a port nor copy the command's text into the task dialog.
+    expect(app.tabs.newTerminalIn(added).ok).toBe(true);
+    const pane = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    await new Promise<void>((done) =>
+      pane.terminal.write(
+        "Example: EADDRINUSE 127.0.0.1:3000 token=synthetic-private-value\r\n",
+        done,
+      ),
+    );
+    await expect.poll(() => result.element().textContent).toBe("");
+    expect(dialog.element().textContent).not.toContain("synthetic-private-value");
+    await field.fill("3000");
+    expect(check).not.toHaveBeenCalled();
+    await button.click();
+    await expect
+      .element(result)
+      .toHaveTextContent(
+        "127.0.0.1:3000 was in use when checked. Local worktrees share this port. Choose a different port for this task.",
+      );
+    await button.click();
+    await expect
+      .element(result)
+      .toHaveTextContent(
+        "127.0.0.1:3000 was in use when checked. Local worktrees share this port. Choose a different port for this task.",
+      );
+    expect(form.element().querySelectorAll("output")).toHaveLength(1);
+    const selection = { projectId: added.id, projectPath: added.path, ...task };
+    expect(check.mock.calls).toEqual([
+      [selection, 3000],
+      [selection, 3000],
+    ]);
+    await button.click();
+    await expect.element(result).toHaveTextContent("127.0.0.1:3000 was available when checked.");
+    await button.click();
+    await expect.poll(() => check.mock.calls.length).toBe(4);
+    app.projects.publishTaskWorktrees(added, [{ ...task, identity: "replacement" }]);
+    await expect.element(dialog).not.toBeInTheDocument();
+    await row.click();
+    resolveLate(true);
+    await expect.poll(() => result.element().textContent).toBe("");
+    await expect.element(field).toHaveValue("");
   });
 
   it("reads the selected task file and discards a delayed diff after the checkout is replaced", async () => {

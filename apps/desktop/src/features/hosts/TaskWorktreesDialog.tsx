@@ -3,6 +3,7 @@
 
 import { useEffect, useEffectEvent, useMemo, useState } from "react";
 
+import { TaskServicePort } from "./TaskServicePort.tsx";
 import { PullRequestDraft } from "@/features/inspector/PullRequestDraft.tsx";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
 import type { GitClient, GitStatusView, GitStatusEntryView } from "@/ipc/git.ts";
@@ -343,6 +344,9 @@ export function TaskWorktreeDetails({
         <dt>Folder</dt>
         <dd className="break-all">{task.path}</dd>
       </dl>
+      {selection && (
+        <TaskServicePort check={(port) => shell.projects.taskPortInUse(selection, port)} />
+      )}
       {!selection || error ? (
         <p role="alert">
           {error ?? "This checkout is unavailable. Reopen Task worktrees to refresh the list."}

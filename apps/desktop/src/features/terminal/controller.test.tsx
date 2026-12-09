@@ -687,6 +687,59 @@ describe("TerminalController with TerminalView", () => {
     await vi.waitFor(() => expect(controller.getActivity()).toBe(expected));
   });
 
+  it("verifies a failed task bind from marked output without publishing console text or repeat warnings", async () => {
+    const verify = vi.fn<(port: number) => Promise<boolean>>().mockResolvedValue(true);
+    const taskPortChecker = (folder: string) =>
+      folder === "/task" ? { branch: "task/web", identity: "checkout-1", verify } : undefined;
+    const { sessions, controller } = setup({
+      spec: { kind: "local", project: "notes" },
+      taskPortChecker,
+    });
+    const view = await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const closed = "\x1b]133;D;";
+    const cwd = "\x1b]7;file://localhost/task\x07";
+    const opened = cwd + "\x1b]133;A\x07$ \x1b]133;B\x07start\r\n\x1b]133;C\x07";
+    const diagnostic = "Error: listen EADDRINUSE: address already in use 127.0.0.1:3000";
+    const send = async (chunk: string) => {
+      sessions.events.onOutput(new TextEncoder().encode(chunk));
+      await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    };
+    await send(
+      opened + "Example: " + diagnostic + " token=synthetic-private-value\r\n" + closed + "1\x07",
+    );
+    await send(opened + diagnostic + "\r\n" + closed + "0\x07");
+    expect(verify).not.toHaveBeenCalled();
+    await send(opened + diagnostic + "\r\n" + diagnostic + "\r\n" + closed + "1\x07");
+    await vi.waitFor(() => expect(verify.mock.calls).toEqual([[3000]]));
+    const notice = view.getByText(
+      "127.0.0.1:3000 was in use after the failed command in task/web. Local worktrees share this port.",
+      { exact: true },
+    );
+    await expect.element(notice).toBeVisible();
+    expect(controller.getTaskPortConflict()).not.toContain("synthetic");
+    await send(opened + diagnostic + "\r\n" + closed + "1\x07");
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
+    expect(notice.elements()).toHaveLength(1);
+    verify.mockResolvedValueOnce(false);
+    await send(opened + diagnostic + "\r\n" + closed + "1\x07");
+    await expect.element(notice).not.toBeInTheDocument();
+    let resolveLate!: (busy: boolean) => void;
+    verify.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLate = resolve;
+        }),
+    );
+    await send(opened + diagnostic + "\r\n" + closed + "1\x07");
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(4));
+    await send("\x1b]7;file://localhost/other\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    resolveLate(true);
+    await Promise.resolve();
+    expect(controller.getTaskPortConflict()).toBeUndefined();
+  });
+
   it("emits command completion from a hidden pane only on a shell end marker", async () => {
     const ended = vi.fn<() => void>();
     const { sessions, controller } = setup({ onCommandEnded: ended });

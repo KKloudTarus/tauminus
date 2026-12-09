@@ -63,7 +63,7 @@ export function useTaskWorktrees(shell: Workbench, projects: readonly ProjectVie
             observations.current.get(project.id) === observation &&
             shell.tree.isOpen(projectKey(project.id))
           )
-            received(project, entries);
+            shell.projects.publishTaskWorktrees(project, entries);
         } catch {
           // A non-Git project also expands normally. Its action reports Git errors.
         }
@@ -73,7 +73,7 @@ export function useTaskWorktrees(shell: Workbench, projects: readonly ProjectVie
     return () => {
       cancelled = true;
     };
-  }, [shell, projects, open, received]);
+  }, [shell, projects, open]);
   const taskTrees = useMemo(() => {
     const rows = new Map<string, readonly TaskWorktreeView[]>();
     for (const project of projects) {

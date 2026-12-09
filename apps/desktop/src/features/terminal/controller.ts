@@ -60,6 +60,7 @@ import {
 import type { AutomaticAdmission } from "./auto-input.ts";
 import { CommandRecorder, type RecordedCommand } from "./recorder.ts";
 import type { ZmodemHub, ZmodemState } from "./zmodem.ts";
+import { TaskPortDiagnostics, type TaskPortChecker } from "./task-port-diagnostic.ts";
 import { ShellMarks, SnippetPromptMarks } from "./shell-marks.ts";
 import {
   historySuffix,
@@ -639,6 +640,8 @@ export class TerminalController {
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
   readonly #marks: ShellMarks;
+  readonly #taskPorts = new TaskPortDiagnostics(() => this.#notify());
+  getTaskPortConflict = this.#taskPorts.getNotice;
   readonly #snippetMarks: SnippetPromptMarks;
   readonly #suggestions: HistorySuggestionSource | undefined;
   readonly #paths: PathSource | undefined;
@@ -788,6 +791,7 @@ export class TerminalController {
       suggestions?: HistorySuggestionSource;
       paths?: PathSource;
       onCommandEnded?: () => void;
+      taskPortChecker?: (folder: string) => TaskPortChecker | undefined;
       renderer?: RendererPreference;
       hostLinks?: HostLinkClient;
       openFresh?: () => void;
@@ -1139,6 +1143,22 @@ export class TerminalController {
       // Shell integration off for this session: its marks mean nothing here.
       if (!this.#config.shellIntegration) return false;
       if (this.#parsingCurrentOutput()) {
+        if (data === "C" && options.taskPortChecker && this.spec.kind === "local") {
+          const dir = this.#promptDirectory;
+          const screen = this.terminal.buffer.active;
+          const folder =
+            dir &&
+            (dir.authority === "" ||
+              dir.authority === "localhost" ||
+              dir.authority === this.#initialDirectoryHost) &&
+            screen.type === "normal" &&
+            screen.cursorX === 0
+              ? dir.path
+              : undefined;
+          this.#taskPorts.start(folder, folder ? options.taskPortChecker(folder) : undefined, mark);
+        } else if (/^D(?:;|$)/u.test(data)) {
+          this.#taskPorts.end(data, this.terminal.buffer.active);
+        }
         const previous = this.#marks.promptMarker;
         this.#marks.handle(data);
         if (/^[CD](?:;|$)/u.test(data)) {
@@ -1150,6 +1170,7 @@ export class TerminalController {
         } else if (this.#marks.promptMarker && this.#marks.promptMarker !== previous) {
           this.#directoryReportsAllowed = false;
           this.#promptDirectory = this.#nextDirectory;
+          this.#taskPorts.prompt(this.#promptDirectory?.path);
           // The login shell may report its machine name even for a local pane
           // or an SSH alias. Learn that spelling only from the first marked prompt
           // before user input, never from a later shell or a nested SSH command.
@@ -3588,6 +3609,7 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
+    this.#taskPorts.reset();
     this.#checkPathEcho?.();
     clearTimeout(this.#markTimer);
     clearTimeout(this.#checkTimer);
@@ -3685,6 +3707,7 @@ export class TerminalController {
     this.#integratedShell = undefined;
     this.#directoryReportsAllowed = true;
     this.#firstDirectoryPrompt = true;
+    this.#taskPorts.reset();
     this.#directoryStartInput = this.#typingRevision;
     this.#initialDirectoryHost = undefined;
     this.#nextDirectory = undefined;

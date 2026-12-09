@@ -69,7 +69,11 @@ impl TaskCheckout {
         Ok(text)
     }
 
-    async fn confirm_identity(&self) -> Result<(), GitError> {
+    /// Verify the selected checkout still exists after an asynchronous task inspection.
+    ///
+    /// # Errors
+    /// Returns a scope change if the checkout directory or its Git link was replaced.
+    pub async fn confirm_identity(&self) -> Result<(), GitError> {
         if checkout_identity(self.bound.as_ref(), &self.scope.root)
             .await
             .as_deref()
