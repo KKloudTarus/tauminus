@@ -216,7 +216,10 @@ fn identity_only_inspector_reads_on_the_connected_account() {
     for variable in ["USER", "LOGNAME", "USERNAME"] {
         assert!(std::env::var_os(variable).is_none(), "{variable}");
     }
+    check_identity_only_project_reads();
+}
 
+fn check_identity_only_project_reads() {
     let connector = Arc::new(OneSlot::default());
     let (send, chunks) = std::sync::mpsc::channel();
     let builder = tauri::test::mock_builder()
@@ -266,6 +269,12 @@ fn identity_only_inspector_reads_on_the_connected_account() {
     .unwrap();
     assert_eq!(saved["hosts"][0]["settings"]["identity"], identity);
     assert!(saved["hosts"][0]["settings"]["user"].is_null());
+    assert!(saved["hosts"][0]["target"].is_null());
+    assert!(
+        saved["hosts"][0]["problem"].is_null(),
+        "{}",
+        saved["hosts"][0]
+    );
     call(
         &app,
         "project_connect",
@@ -274,6 +283,8 @@ fn identity_only_inspector_reads_on_the_connected_account() {
     .unwrap();
     assert_eq!(*connector.logins.lock().unwrap(), ["report-reader"]);
 
+    let entries = call(&app, "fs_list", json!({"projectId": "work", "path": ""})).unwrap();
+    assert_eq!(entries["entries"][0]["name"], "notes.txt");
     let context = call(&app, "inspector_context", json!({"projectId": "work"})).unwrap();
     let root = fs::resolve_scope(&app.state::<ProjectsState>(), "work")
         .unwrap()

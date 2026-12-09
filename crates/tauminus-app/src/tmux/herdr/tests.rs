@@ -18,7 +18,7 @@ use crate::ports::{
     RemoteEntry, RemoteMetadata, RemoteRead, RemoteWrite, ScriptOutcome, SftpError, SftpPort,
     SshConnector, TransferJob, TransferProgress, TunnelError, Upload,
 };
-use crate::{Connections, LiveKey, SessionConfig};
+use crate::{Connections, SavedLiveKey, SessionConfig};
 
 /// The host's Herdr core, as far as `hc` shows it.
 #[derive(Debug, Clone)]
@@ -709,7 +709,7 @@ impl LoginSource for NoLogins {
     fn live_key<'a>(
         &'a self,
         _: &'a tauminus_domain::HostId,
-    ) -> BoxFuture<'a, Result<LiveKey, String>> {
+    ) -> BoxFuture<'a, Result<SavedLiveKey, String>> {
         Box::pin(async { Err("no background login".into()) })
     }
 }

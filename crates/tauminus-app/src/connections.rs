@@ -405,7 +405,24 @@ impl LiveKey {
     }
 }
 
-impl LiveKey<SavedEndpoint> {
+/// A saved route whose vault identity may supply its destination account.
+pub type SavedLiveKey = LiveKey<SavedEndpoint>;
+
+impl SavedLiveKey {
+    /// A route whose account was already resolved by the login source.
+    pub fn from_login(login: &Login) -> Self {
+        Self {
+            host: login.host.clone(),
+            target: login.target.clone().map_destination(|d| SavedEndpoint {
+                user: Some(d.user),
+                host: d.host,
+                port: d.port,
+            }),
+            identity: login.identity.clone(),
+            sign_in_sources: login.sign_in_sources.clone(),
+        }
+    }
+
     /// Completes the destination and keeps the original host and review revisions.
     pub fn with_identity_user(self, user: Option<UserName>) -> Result<LiveKey, HostsError> {
         Ok(LiveKey {

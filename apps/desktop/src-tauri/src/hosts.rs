@@ -239,8 +239,8 @@ pub(crate) struct HostView {
     pub(crate) group: Option<String>,
     pub(crate) tags: Vec<String>,
     pub(crate) settings: SettingsSpec,
-    /// What a connect would use, with the group settings applied, or `null`
-    /// when the settings cannot connect; `problem` then says why.
+    /// The resolved SSH display target. A saved identity may still supply the user
+    /// when this is null. A problem prevents opening the terminal.
     pub(crate) target: Option<SshTargetSpec>,
     pub(crate) problem: Option<String>,
     /// Commands typed into this host are checked by the prod guard.
@@ -398,10 +398,10 @@ fn invalid(error: impl std::fmt::Display) -> CommandError {
 /// without waiting for the list's lock.
 pub(crate) fn listed(book: &HostBook) -> HostsView {
     let shown = book.revised();
-    view(&shown.inventory, shown.revision)
+    view(book, &shown.inventory, shown.revision)
 }
 
-fn view(inventory: &Inventory, revision: u64) -> HostsView {
+fn view(book: &HostBook, inventory: &Inventory, revision: u64) -> HostsView {
     let me = crate::ssh::local_login_name();
     HostsView {
         revision: u32::try_from(revision).unwrap_or(u32::MAX),
@@ -423,30 +423,9 @@ fn view(inventory: &Inventory, revision: u64) -> HostsView {
             .fallback_hosts()
             .into_iter()
             .map(|h| {
-                let resolved = inventory
-                    .resolve_route(&h.id, me.as_ref())
-                    .map_err(|e| e.to_string());
+                let (target, problem) = listed_target(book, inventory, h, me.as_ref())
+                    .unwrap_or_else(|e| (None, Some(e.to_string())));
                 let forwards_agent = inventory.forwards_agent(&h.id).unwrap_or(false);
-                let (target, problem) = if h.protocol == Protocol::Telnet {
-                    let problem = inventory.telnet_target(&h.id).err();
-                    (None, problem.map(|e| e.to_string()))
-                } else {
-                    match resolved {
-                        // Files and forwards could still go that way, but
-                        // the terminal could not: UDP goes straight to it.
-                        Ok(target)
-                            if h.protocol == Protocol::Mosh
-                                && (!target.jumps.is_empty() || target.route != Route::Direct) =>
-                        {
-                            (
-                                Some(SshTargetSpec::from(&target)),
-                                Some(tauminus_app::MoshOpenError::Routed.to_string()),
-                            )
-                        }
-                        Ok(target) => (Some(SshTargetSpec::from(&target)), None),
-                        Err(problem) => (None, Some(problem)),
-                    }
-                };
                 HostView {
                     notes: h.notes.clone(),
                     favourite: h.favourite,
@@ -467,6 +446,40 @@ fn view(inventory: &Inventory, revision: u64) -> HostsView {
             })
             .collect(),
     }
+}
+
+/// An identity can supply the destination only after login approval. The host
+/// remains connectable by ID while its display target is unknown.
+fn listed_target(
+    book: &HostBook,
+    inventory: &Inventory,
+    host: &Host,
+    local: Option<&UserName>,
+) -> Result<(Option<SshTargetSpec>, Option<String>), HostsError> {
+    if host.protocol == Protocol::Telnet {
+        inventory.telnet_target(&host.id)?;
+        return Ok((None, None));
+    }
+    let mut target = inventory.saved_route(&host.id, local)?;
+    if target.destination.user.is_none() {
+        let defaults = book.link_settings(&host.id);
+        if inventory
+            .effective_identity(&host.id, defaults.identity.as_ref())?
+            .is_none()
+        {
+            return Err(HostsError::MissingLocalUser);
+        }
+        defaults.apply(&mut target, inventory.sets_path(&host.id)?, local)?;
+    }
+    let problem = (host.protocol == Protocol::Mosh
+        && (!target.jumps.is_empty() || target.route != Route::Direct))
+        .then(|| tauminus_app::MoshOpenError::Routed.to_string());
+    let display = if target.destination.user.is_some() {
+        Some(SshTargetSpec::from(&target.with_identity_user(None)?))
+    } else {
+        None
+    };
+    Ok((display, problem))
 }
 
 fn settings_spec(s: &Settings) -> SettingsSpec {

@@ -301,6 +301,7 @@ fn check_vault_user_and_jumps(app: &App<tauri::test::MockRuntime>, local: Option
         )
         .unwrap_err();
         if let Some(jump) = expected {
+            assert!(host_view["problem"].is_null(), "{host_view}");
             let target = login.unwrap().target;
             assert_eq!(target.destination.user.as_str(), "deploy");
             assert_eq!(target.jumps.first().map(|hop| hop.user.as_str()), jump);
@@ -309,6 +310,10 @@ fn check_vault_user_and_jumps(app: &App<tauri::test::MockRuntime>, local: Option
             assert_eq!(preview["identity"]["user"], "deploy");
         } else {
             assert_eq!(refused["code"], "invalid_argument", "{refused}");
+            assert_eq!(
+                host_view["problem"],
+                tauminus_domain::HostsError::MissingLocalUser.to_string()
+            );
             assert_eq!(
                 login.unwrap_err().message,
                 tauminus_domain::HostsError::MissingLocalUser.to_string()
