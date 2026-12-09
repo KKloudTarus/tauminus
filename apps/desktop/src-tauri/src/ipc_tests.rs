@@ -154,6 +154,10 @@ fn saved_ssh_user_and_jump_fallback_reach_the_connection_checks() {
         }
         return;
     };
+    check_saved_ssh_user_and_jump_fallback(&case);
+}
+
+fn check_saved_ssh_user_and_jump_fallback(case: &str) {
     let local = (case == "known").then_some("local-fixture");
     let (app, _scratch) = app("saved-ssh-user");
     call(
