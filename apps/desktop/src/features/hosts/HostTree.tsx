@@ -126,7 +126,7 @@ interface TitleSource {
 
 export interface HostTreeProps {
   worktrees?: ProjectWorktrees;
-  onOpenWorktree?: (worktree: TaskWorktreeView) => void;
+  onOpenWorktree?: (project: ProjectView, worktree: TaskWorktreeView) => void;
   hosts: readonly HostNode[];
   projects: readonly ProjectView[];
   tabs: readonly TabRef[];
@@ -475,7 +475,7 @@ export function HostTree({
         onActivateTab(row.tab.id);
         return;
       case "worktree":
-        onOpenWorktree?.(row.worktree);
+        onOpenWorktree?.(row.project, row.worktree);
         return;
       case "newTerminal":
         onNewTerminal(row.project);

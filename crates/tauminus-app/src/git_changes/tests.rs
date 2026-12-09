@@ -99,6 +99,7 @@ impl BoundHostExec for ScriptedGit {
                     .transpose()?
             };
             Ok(bytes.map(|bytes| PinnedFile {
+                generation: None,
                 id: crate::ports::DirIdentity {
                     device: 1,
                     inode: 1,

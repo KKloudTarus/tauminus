@@ -2778,6 +2778,9 @@ pub enum PathPin {
 #[derive(Debug)]
 pub struct PinnedFile {
     pub id: DirIdentity,
+    /// Local file creation time (or modification time when birth time is unavailable).
+    /// Distinguishes a recreated Git link when the filesystem recycles an inode.
+    pub generation: Option<std::time::SystemTime>,
     pub bytes: Vec<u8>,
 }
 

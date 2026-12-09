@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tauminus_domain::git_status::{DiffScope, FileDiff, GitStatus};
 use tauminus_domain::{HostPath, HostRef, ProjectId};
 use thiserror::Error;
 
@@ -18,6 +19,51 @@ use crate::ports::{
 pub struct TaskWorktree {
     pub branch: String,
     pub path: HostPath,
+    pub identity: Option<String>,
+}
+
+/// A read-only Git view scoped to one verified, registered local checkout.
+pub struct TaskCheckout {
+    _project_guard: crate::ports::StoreLock,
+    bound: Arc<dyn BoundHostExec>,
+    identity: String,
+    git: GitChanges,
+    project: ProjectId,
+    scope: ProjectScope,
+    pins: Vec<PathPin>,
+}
+
+impl TaskCheckout {
+    pub async fn status(&self) -> Result<GitStatus, GitError> {
+        let status = self
+            .git
+            .task_status(&self.project, &self.scope, &self.pins)
+            .await?;
+        self.confirm_identity().await?;
+        Ok(status)
+    }
+
+    pub async fn diff(&self, path: &str, comparison: DiffScope) -> Result<FileDiff, GitError> {
+        let diff = self
+            .git
+            .task_diff(&self.project, &self.scope, &self.pins, path, comparison)
+            .await?;
+        self.confirm_identity().await?;
+        Ok(diff)
+    }
+
+    async fn confirm_identity(&self) -> Result<(), GitError> {
+        if checkout_identity(self.bound.as_ref(), &self.scope.root)
+            .await
+            .as_deref()
+            != Some(self.identity.as_str())
+        {
+            return Err(GitError::ScopeChanged(
+                TaskWorktreeError::Selection.to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -195,7 +241,12 @@ impl Projects {
                 TaskWorktreeError::Create
             });
         }
-        Ok(TaskWorktree { branch, path })
+        let identity = checkout_identity(bound.as_ref(), &path).await;
+        Ok(TaskWorktree {
+            branch,
+            path,
+            identity,
+        })
     }
 
     /// Git's registered worktrees are the source of truth, including after restart.
@@ -204,7 +255,18 @@ impl Projects {
         id: &ProjectId,
     ) -> Result<Vec<TaskWorktree>, TaskWorktreeError> {
         let root = self.local_task_root(id, None).await?;
-        self.task_worktrees_at(&root).await
+        let mut entries = self.task_worktrees_at(&root).await?;
+        if !entries.is_empty() {
+            let bound = self
+                .exec
+                .bind(&HostRef::Local, false)
+                .await
+                .map_err(TaskWorktreeError::Execution)?;
+            for entry in &mut entries {
+                entry.identity = checkout_identity(bound.as_ref(), &entry.path).await;
+            }
+        }
+        Ok(entries)
     }
 
     async fn task_worktrees_at(
@@ -228,6 +290,96 @@ impl Projects {
         Ok(registered_tasks(root, &output.stdout))
     }
 
+    async fn hold_task_project(
+        &self,
+        id: &ProjectId,
+        root: &HostPath,
+    ) -> Result<crate::ports::StoreLock, TaskWorktreeError> {
+        let (guard, saved) = self
+            .store
+            .hold_project(id)
+            .await
+            .map_err(ProjectsError::from)?;
+        if !saved.is_some_and(|project| project.host == HostRef::Local && project.path == *root) {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        Ok(guard)
+    }
+
+    async fn verify_registered_checkout(
+        &self,
+        bound: &dyn BoundHostExec,
+        root: &HostPath,
+        checkout: &HostPath,
+        branch: &str,
+        pins: &[PathPin],
+    ) -> Result<WorktreeRepository, TaskWorktreeError> {
+        if !self
+            .task_worktrees_at(root)
+            .await?
+            .iter()
+            .any(|entry| entry.path == *checkout && entry.branch == branch)
+        {
+            return Err(TaskWorktreeError::Selection);
+        }
+        let root_repo = worktree_repository(bound, root, pins, None).await?;
+        let head = format!("refs/heads/{branch}");
+        let repository = worktree_repository(bound, checkout, pins, Some(&head)).await?;
+        if root_repo.common_dir != repository.common_dir || root_repo.git_dir == repository.git_dir
+        {
+            return Err(TaskWorktreeError::Selection);
+        }
+        Ok(repository)
+    }
+
+    /// Resolves a row selection independently for every status and file read.
+    pub async fn task_checkout(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        branch: &str,
+        path: &str,
+        identity: &str,
+    ) -> Result<TaskCheckout, TaskWorktreeError> {
+        let root = self.local_task_root(id, Some(expected_path)).await?;
+        let checkout = selected_path(&root, branch, path)?;
+        let guard = self.hold_task_project(id, &root).await?;
+        let bound = self
+            .exec
+            .bind(&HostRef::Local, false)
+            .await
+            .map_err(TaskWorktreeError::Execution)?;
+        let (mut pins, _) = checkout_pins(bound.as_ref(), &root, &checkout, Some(identity)).await?;
+        let repository = self
+            .verify_registered_checkout(bound.as_ref(), &root, &checkout, branch, &pins)
+            .await?;
+        pins.push(directory_pin(bound.as_ref(), &repository.common_dir).await?);
+        pins.push(directory_pin(bound.as_ref(), &repository.git_dir).await?);
+        let head = git_path(&repository.git_dir, "HEAD")?;
+        let file = inspect_git_file(bound.as_ref(), &head).await?;
+        if file
+            .bytes
+            .strip_suffix(b"\n")
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            != Some(format!("ref: refs/heads/{branch}").as_bytes())
+        {
+            return Err(TaskWorktreeError::Selection);
+        }
+        pins.push(file_pin(&head, &file));
+        Ok(TaskCheckout {
+            _project_guard: guard,
+            bound,
+            identity: identity.to_owned(),
+            git: GitChanges::new(Arc::clone(&self.exec)),
+            project: id.clone(),
+            scope: ProjectScope {
+                host: HostRef::Local,
+                root: checkout,
+            },
+            pins,
+        })
+    }
+
     /// Moves a clean task checkout to a detached recovery worktree.
     pub async fn remove_task_worktree(
         &self,
@@ -239,46 +391,18 @@ impl Projects {
         recovery_nonce: u128,
     ) -> Result<HostPath, TaskWorktreeError> {
         let root = self.local_task_root(id, Some(expected_path)).await?;
-        let checkout = branch
-            .strip_prefix("task/")
-            .filter(|name| task_name(name))
-            .and_then(|name| location(&root, name))
-            .filter(|checkout| super::parse_root(root.family(), path).as_ref() == Some(checkout))
-            .ok_or(TaskWorktreeError::Selection)?;
-
-        let (_writers, saved) = self
-            .store
-            .hold_project(id)
-            .await
-            .map_err(ProjectsError::from)?;
-        if !saved.is_some_and(|project| project.host == HostRef::Local && project.path == root) {
-            return Err(TaskWorktreeError::ProjectChanged);
-        }
-
+        let checkout = selected_path(&root, branch, path)?;
+        let _writers = self.hold_task_project(id, &root).await?;
         let bound = self
             .exec
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        let (mut pins, checkout_id) = removal_pins(bound.as_ref(), &root, &checkout).await?;
-        if !self
-            .task_worktrees_at(&root)
-            .await?
-            .iter()
-            .any(|entry| entry.path == checkout && entry.branch == branch)
-        {
-            return Err(TaskWorktreeError::Selection);
-        }
-
-        // Git can list a stale registration after an external move. Verify the
-        // checkout itself still belongs to this repository and branch.
-        let root_repo = worktree_repository(bound.as_ref(), &root, &pins, None).await?;
+        let (mut pins, checkout_id) = checkout_pins(bound.as_ref(), &root, &checkout, None).await?;
+        let repository = self
+            .verify_registered_checkout(bound.as_ref(), &root, &checkout, branch, &pins)
+            .await?;
         let head = format!("refs/heads/{branch}");
-        let repository = worktree_repository(bound.as_ref(), &checkout, &pins, Some(&head)).await?;
-        if root_repo.common_dir != repository.common_dir || root_repo.git_dir == repository.git_dir
-        {
-            return Err(TaskWorktreeError::Selection);
-        }
         let repository_pins = [
             directory_pin(bound.as_ref(), &repository.common_dir).await?,
             directory_pin(bound.as_ref(), &repository.git_dir).await?,
@@ -471,14 +595,49 @@ impl WorktreeRecovery {
     }
 }
 
-async fn removal_pins(
+fn selected_path(root: &HostPath, branch: &str, path: &str) -> Result<HostPath, TaskWorktreeError> {
+    branch
+        .strip_prefix("task/")
+        .filter(|name| task_name(name))
+        .and_then(|name| location(root, name))
+        .filter(|checkout| super::parse_root(root.family(), path).as_ref() == Some(checkout))
+        .ok_or(TaskWorktreeError::Selection)
+}
+
+async fn checkout_identity(bound: &dyn BoundHostExec, checkout: &HostPath) -> Option<String> {
+    let directory = directory_identity(bound, checkout).await.ok()?;
+    let link = git_path(checkout, ".git").ok()?;
+    let file = inspect_git_file(bound, &link).await.ok()?;
+    Some(selection_identity(directory, &file))
+}
+
+fn selection_identity(directory: DirIdentity, link: &PinnedFile) -> String {
+    let generation = link
+        .generation
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    format!(
+        "{:x}-{:x}-{:x}-{:x}-{generation:x}-{}",
+        directory.device,
+        directory.inode,
+        link.id.device,
+        link.id.inode,
+        sha256_hex(&link.bytes)
+    )
+}
+
+async fn checkout_pins(
     bound: &dyn BoundHostExec,
     root: &HostPath,
     checkout: &HostPath,
+    expected_identity: Option<&str>,
 ) -> Result<(Vec<PathPin>, DirIdentity), TaskWorktreeError> {
     let checkout_id = directory_identity(bound, checkout).await?;
     let link = git_path(checkout, ".git")?;
     let file = inspect_git_file(bound, &link).await?;
+    if expected_identity.is_some_and(|id| id != selection_identity(checkout_id, &file)) {
+        return Err(TaskWorktreeError::Selection);
+    }
     let pins = vec![
         directory_pin(bound, root).await?,
         PathPin::Dir {
@@ -661,6 +820,7 @@ fn registered_tasks(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
                 trees.push(TaskWorktree {
                     branch: format!("task/{name}"),
                     path,
+                    identity: None,
                 });
             }
         }
@@ -680,6 +840,7 @@ mod tests {
         assert_eq!(
             registered_tasks(&root, data),
             [TaskWorktree {
+                identity: None,
                 branch: "task/review".into(),
                 path: HostPath::parse(OsFamily::Windows, "C:/Work/notes-task-review").unwrap(),
             }]

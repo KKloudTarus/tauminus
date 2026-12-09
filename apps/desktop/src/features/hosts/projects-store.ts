@@ -16,7 +16,8 @@ import type {
   ProjectView,
   ProjectsClient,
 } from "@/ipc/index.ts";
-import type { TaskWorktreeView } from "@/ipc/projects.ts";
+import type { GitDiffScopeSpec } from "@/ipc/git.ts";
+import type { TaskCheckoutSelection, TaskWorktreeView } from "@/ipc/projects.ts";
 import type { PromptHandler } from "@/ipc/sessions.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 
@@ -114,6 +115,14 @@ export class ProjectsStore {
 
   taskWorktrees(id: string) {
     return this.#needClient().taskWorktrees(id);
+  }
+
+  taskStatus(selection: TaskCheckoutSelection) {
+    return this.#needClient().taskStatus(selection);
+  }
+
+  taskDiff(selection: TaskCheckoutSelection, path: string, scope: GitDiffScopeSpec) {
+    return this.#needClient().taskDiff(selection, path, scope);
   }
 
   createWorktree(id: string, expectedPath: string, name: string) {

@@ -80,6 +80,8 @@ interface Options {
   list?: ProjectsClient["list"];
   createWorktree?: ProjectsClient["createWorktree"];
   removeWorktree?: ProjectsClient["removeWorktree"];
+  taskStatus?: ProjectsClient["taskStatus"];
+  taskDiff?: ProjectsClient["taskDiff"];
   taskWorktrees?: ProjectsClient["taskWorktrees"];
   remove?: ProjectsClient["remove"];
   /** Wraps the sessions, such as to count the closes. */
@@ -138,6 +140,8 @@ async function setup(options: Options = {}): Promise<Setup> {
       ...(options.list && { list: options.list }),
       ...(options.createWorktree && { createWorktree: options.createWorktree }),
       ...(options.removeWorktree && { removeWorktree: options.removeWorktree }),
+      ...(options.taskStatus && { taskStatus: options.taskStatus }),
+      ...(options.taskDiff && { taskDiff: options.taskDiff }),
       ...(options.taskWorktrees && { taskWorktrees: options.taskWorktrees }),
       ...(options.remove && { remove: options.remove }),
     },
@@ -1169,7 +1173,7 @@ describe("HostsPanel", () => {
     await create.click();
     await expect.element(dialog).not.toBeInTheDocument();
     expect(await projects.taskWorktrees(added.id)).toEqual([
-      { branch: `task/${name}`, path: `/home/me/notes-task-${name}` },
+      { branch: `task/${name}`, path: `/home/me/notes-task-${name}`, identity: expect.any(String) },
     ]);
     expect(await projects.taskWorktrees(other.id)).toEqual([]);
   });
@@ -1197,10 +1201,12 @@ describe("HostsPanel", () => {
     await dialog.getByRole("button", { name: "Create worktree" }).click();
     await expect.element(item("task/from-palette")).toBeVisible();
     await expect.element(item("task/existing")).toBeVisible();
-    expect(await projects.taskWorktrees(added.id)).toContainEqual({
-      branch: "task/from-palette",
-      path: "/home/me/notes-task-from-palette",
-    });
+    expect(await projects.taskWorktrees(added.id)).toContainEqual(
+      expect.objectContaining({
+        branch: "task/from-palette",
+        path: "/home/me/notes-task-from-palette",
+      }),
+    );
     expect(await projects.taskWorktrees(other.id)).toEqual([]);
   });
 
@@ -1251,7 +1257,7 @@ describe("HostsPanel", () => {
     await expect.element(dialog).not.toBeInTheDocument();
     expect(await projects.taskWorktrees(notes.id)).toEqual([]);
     expect(await projects.taskWorktrees(archive.id)).toEqual([
-      { branch: "task/current", path: "/home/me/archive-task-current" },
+      expect.objectContaining({ branch: "task/current", path: "/home/me/archive-task-current" }),
     ]);
   });
 
@@ -1298,25 +1304,115 @@ describe("HostsPanel", () => {
     },
   );
 
-  it("shows the requested task branch and checkout under its local project", async () => {
-    const { app } = await setup();
-    await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+  it("reads the selected task file and discards a delayed diff after the checkout is replaced", async () => {
+    const taskStatus = vi
+      .fn<ProjectsClient["taskStatus"]>()
+      .mockImplementation(async (selection) => ({
+        repoRoot: selection.path,
+        branch: {
+          name: selection.branch,
+          oid: null,
+          detached: false,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+        },
+        stale: false,
+        truncated: false,
+        entries: ["tracked.txt", "other.txt"].map((path) => ({
+          path,
+          origPath: null,
+          state: "modified",
+          staged: false,
+          exactPath: true,
+        })),
+      }));
+    let release!: (diff: Awaited<ReturnType<ProjectsClient["taskDiff"]>>) => void;
+    const taskDiff = vi
+      .fn<ProjectsClient["taskDiff"]>()
+      .mockResolvedValueOnce({
+        path: "tracked.txt",
+        origPath: null,
+        content: {
+          kind: "patch",
+          stats: { additions: 1, deletions: 1, binary: false },
+          hunks: [
+            {
+              header: "@@ -1 +1 @@",
+              oldStart: 1,
+              oldCount: 1,
+              newStart: 1,
+              newCount: 1,
+              lines: [
+                {
+                  kind: "deletion",
+                  oldLine: 1,
+                  newLine: null,
+                  text: "before task edit",
+                  noNewline: false,
+                },
+                {
+                  kind: "addition",
+                  oldLine: null,
+                  newLine: 1,
+                  text: "task checkout edit",
+                  noNewline: false,
+                },
+              ],
+            },
+          ],
+        },
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+    const { app, projects } = await setup({ taskStatus, taskDiff });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
     await show(app);
     await page.getByRole("button", { name: "More actions for Notes" }).click();
     await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
     const dialog = page.getByRole("dialog", { name: "Task worktrees for Notes" });
     await dialog.getByRole("textbox", { name: "Task name" }).fill("release-notes");
     await dialog.getByRole("button", { name: "Create worktree" }).click();
-    const task = page.getByRole("treeitem", { name: "task/release-notes", exact: true });
-    await expect.element(task).toHaveAttribute("aria-level", "3");
-    await task.click();
+    const row = page.getByRole("treeitem", { name: "task/release-notes", exact: true });
+    await expect.element(row).toHaveAttribute("aria-level", "3");
+    await row.click();
+    const details = page.getByRole("dialog", { name: "task/release-notes" });
     await expect
-      .element(
-        page
-          .getByRole("dialog", { name: "task/release-notes" })
-          .getByText("/home/me/notes-task-release-notes", { exact: true }),
-      )
+      .element(details.getByText("/home/me/notes-task-release-notes", { exact: true }))
       .toBeVisible();
+    await details.getByRole("button", { name: /tracked.txt/ }).click();
+    await vi.waitFor(() =>
+      expect(
+        [...details.element().querySelectorAll(".cm-content .cm-line")].some(
+          (line) => line.textContent === "task checkout edit",
+        ),
+      ).toBe(true),
+    );
+    const [task] = await projects.taskWorktrees(added.id);
+    expect(task).toBeDefined();
+    const selection = { projectId: added.id, projectPath: added.path, ...task! };
+    expect(taskStatus).toHaveBeenCalledWith(selection);
+    expect(taskDiff).toHaveBeenCalledWith(selection, "tracked.txt", "unstaged");
+    await details.getByRole("button", { name: /other.txt/ }).click();
+    await vi.waitFor(() =>
+      expect(taskDiff).toHaveBeenCalledWith(selection, "other.txt", "unstaged"),
+    );
+    app.projects.publishTaskWorktrees(added, [{ ...task!, identity: "replacement" }]);
+    await expect.element(details).not.toBeInTheDocument();
+    release({
+      path: "other.txt",
+      origPath: null,
+      metadata: ["late task result"],
+      content: { kind: "empty" },
+    });
+    await row.click();
+    await expect.element(details.getByRole("button", { name: /tracked.txt/ })).toBeVisible();
+    await expect.element(page.getByText("late task result")).not.toBeInTheDocument();
+    expect(taskStatus).toHaveBeenLastCalledWith({ ...selection, identity: "replacement" });
   });
 
   it("cancels worktree removal without changing the checkout list", async () => {
@@ -1512,7 +1608,7 @@ describe("HostsPanel", () => {
     await dialog.getByRole("button", { name: "Create worktree" }).click();
     await expect.element(item("task/review")).toBeVisible();
     expect(await app.projects.taskWorktrees(added.id)).toEqual([
-      { branch: "task/review", path: "/home/me/archive-task-review" },
+      expect.objectContaining({ branch: "task/review", path: "/home/me/archive-task-review" }),
     ]);
   });
 

@@ -620,11 +620,14 @@ pub(crate) async fn project_check(
 pub(crate) struct TaskWorktreeView {
     branch: String,
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
 }
 
 impl From<tauminus_app::TaskWorktree> for TaskWorktreeView {
     fn from(tree: tauminus_app::TaskWorktree) -> Self {
         Self {
+            identity: tree.identity,
             branch: tree.branch,
             path: tree.path.as_str().to_owned(),
         }
@@ -683,6 +686,67 @@ pub(crate) async fn project_remove_worktree(
         .await
         .map(|path| path.to_string())
         .map_err(invalid)
+}
+
+#[derive(Debug, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskCheckoutSelection {
+    project_id: String,
+    project_path: String,
+    branch: String,
+    path: String,
+    identity: String,
+}
+
+impl TaskCheckoutSelection {
+    async fn resolve(
+        &self,
+        state: &ProjectsState,
+    ) -> Result<tauminus_app::TaskCheckout, CommandError> {
+        state
+            .projects()?
+            .task_checkout(
+                &project_id(&self.project_id)?,
+                &self.project_path,
+                &self.branch,
+                &self.path,
+                &self.identity,
+            )
+            .await
+            .map_err(invalid)
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_task_status(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+) -> Result<crate::git::GitStatusView, CommandError> {
+    selection
+        .resolve(&state)
+        .await?
+        .status()
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_task_diff(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+    path: String,
+    scope: crate::git::GitDiffScopeSpec,
+) -> Result<crate::git::GitDiffView, CommandError> {
+    selection
+        .resolve(&state)
+        .await?
+        .diff(&path, scope.into())
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
 }
 
 /// The forge of a project's `origin` remote. The remote itself stays in the

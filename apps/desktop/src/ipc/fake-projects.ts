@@ -363,7 +363,7 @@ export interface FakeProjects extends ProjectsClient {
 
 export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
   const folders = [...(options.folders ?? [])];
-  const worktrees = new Map<string, { branch: string; path: string }[]>();
+  const worktrees = new Map<string, { branch: string; path: string; identity: string }[]>();
   const taskBranches = new Map<string, Set<string>>();
   const restored = readStoredProjects(options.storage);
   let stored: Stored[] = restored?.projects ?? [];
@@ -698,6 +698,36 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       return project.path;
     },
     taskWorktrees: async (id) => worktrees.get(find(id).path) ?? [],
+    taskStatus: async (selection) => {
+      const project = find(selection.projectId);
+      if (
+        project.path !== selection.projectPath ||
+        !worktrees
+          .get(project.path)
+          ?.some(
+            (tree) =>
+              tree.path === selection.path &&
+              tree.branch === selection.branch &&
+              tree.identity === selection.identity,
+          )
+      )
+        return fail("invalid_argument", "The selected task worktree changed.");
+      return {
+        repoRoot: selection.path,
+        branch: {
+          name: selection.branch,
+          oid: null,
+          detached: false,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+        },
+        entries: [],
+        stale: false,
+        truncated: false,
+      };
+    },
+    taskDiff: async () => fail("git_file_absent", "The Git file is no longer present."),
     createWorktree: async (id, expectedPath, name) => {
       const project = find(id);
       if (project.path !== expectedPath)
@@ -709,7 +739,11 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       const branch = `task/${name}`;
       const branches = taskBranches.get(project.path) ?? new Set<string>();
       if (branches.has(branch)) return fail("invalid_argument", "The task branch already exists");
-      const created = { branch, path: `${project.path}-task-${name}` };
+      const created = {
+        branch,
+        identity: crypto.randomUUID(),
+        path: `${project.path}-task-${name}`,
+      };
       branches.add(branch);
       taskBranches.set(project.path, branches);
       worktrees.set(project.path, [...existing, created]);

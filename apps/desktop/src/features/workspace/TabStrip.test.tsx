@@ -1324,7 +1324,10 @@ describe("New tab launcher", () => {
     await dialog.getByRole("button", { name: "Create worktree" }).click();
     await expect.element(dialog).not.toBeInTheDocument();
     expect(await otherWindow.taskWorktrees(notes.id)).toEqual([
-      { branch: "task/other-window", path: "/home/me/moved-task-other-window" },
+      expect.objectContaining({
+        branch: "task/other-window",
+        path: "/home/me/moved-task-other-window",
+      }),
     ]);
     await otherWindow.remove(notes.id);
     await openLauncher();
@@ -1462,7 +1465,10 @@ describe("New tab launcher", () => {
       .element(page.getByRole("treeitem", { name: "task/from-new-tab", exact: true }))
       .toBeVisible();
     expect(await app.projects.taskWorktrees(notes.id)).toEqual([
-      { branch: "task/from-new-tab", path: "/home/me/notes-task-from-new-tab" },
+      expect.objectContaining({
+        branch: "task/from-new-tab",
+        path: "/home/me/notes-task-from-new-tab",
+      }),
     ]);
     expect(await app.projects.taskWorktrees(archive.id)).toEqual([]);
     expect(app.workspace.getSnapshot().tabs).toHaveLength(2);
@@ -1492,7 +1498,7 @@ describe("New tab launcher", () => {
     await dialog.getByRole("button", { name: "Create worktree" }).click();
     await expect.element(dialog).not.toBeInTheDocument();
     expect(await app.projects.taskWorktrees(added.id)).toEqual([
-      { branch: "task/fresh", path: "/home/me/moved-task-fresh" },
+      expect.objectContaining({ branch: "task/fresh", path: "/home/me/moved-task-fresh" }),
     ]);
   });
 
