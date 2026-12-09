@@ -243,7 +243,7 @@ jobs:
           fi
           wait "$SUDO_PID" || true
           mkdir -p mixed-out
-          tcpdump -r "$RUNNER_TEMP/macos-net.pcapng" -k INP -n > mixed-out/macos-network.log
+          tcpdump -r "$RUNNER_TEMP/macos-net.pcapng" -k INP -n -v > mixed-out/macos-network.log
           if [ -f "$RUNNER_TEMP/macos-tcpdump.err" ]; then
             cp "$RUNNER_TEMP/macos-tcpdump.err" mixed-out/macos-tcpdump.err
           fi

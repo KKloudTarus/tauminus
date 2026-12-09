@@ -678,12 +678,13 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
             USERPROFILE=str(home),
             WEBVIEW2_USER_DATA_FOLDER=str(webview_data),
             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
+                "--autoplay-policy=no-user-gesture-required "
                 '--host-resolver-rules="MAP * ~NOTFOUND" --proxy-server=direct:// --no-proxy-server '
                 "--disable-background-networking --disable-component-update "
                 "--disable-domain-reliability --disable-sync --no-first-run "
                 "--dns-prefetch-disable --disable-client-side-phishing-detection "
                 "--disable-default-apps --disable-breakpad "
-                "--disable-features=msEdgeSmartScreen,OptimizationHints,"
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,OptimizationHints,"
                 "CertificateTransparencyComponentUpdater,NetworkTimeServiceQuerying,"
                 "PreconnectToSearch,LoadingPredictor,InterestFeedContentSuggestions,MediaRouter"
             ),
@@ -783,8 +784,14 @@ def _is_audited_macos_proc(proc):
 def _parse_tcpdump_ip(token):
     candidate = token.rstrip(":,")
     attempts = [candidate]
-    if "." in candidate and candidate.rsplit(".", 1)[1].isdigit():
+    if candidate.startswith("[") and "]:" in candidate:
+        host, tok_port = candidate[1:].split("]:", 1)
+        if tok_port.isdigit():
+            attempts.append(host)
+    elif "." in candidate and candidate.rsplit(".", 1)[1].isdigit():
         attempts.append(candidate.rsplit(".", 1)[0])
+    elif candidate.count(":") == 1 and candidate.rsplit(":", 1)[1].isdigit():
+        attempts.append(candidate.rsplit(":", 1)[0])
     for attempt in attempts:
         if attempt.startswith("[") and attempt.endswith("]"):
             attempt = attempt[1:-1]
@@ -798,6 +805,8 @@ def _parse_tcpdump_ip(token):
 
 
 _IPV4_LOOPBACK = ipaddress.IPv4Address("127.0.0.1")
+_MACOS_IPV4_TCP_PROTO = re.compile(r"(?:^|,)\s*proto\s+TCP\s*\(6\)\s*(?:,|$)")
+_MACOS_ENDPOINT_PAIR = re.compile(r"(?:^|\s)(\S+)\s+>\s+(\S+):(?:\s|$)")
 
 
 def _is_sftp_ipv4_endpoint(token, port):
@@ -821,44 +830,110 @@ def _is_sftp_ipv4_endpoint(token, port):
     return False
 
 
+def _group_macos_packet_records(text):
+    records = []
+    current = None
+    for line in text.splitlines():
+        if current is not None and line.startswith((" ", "\t")):
+            current[2].append(line)
+            continue
+        match = MACOS_PKTAP_LINE.search(line)
+        if match:
+            current = (match, line, [])
+            records.append(current)
+        else:
+            current = None
+    return records
+
+
+def _extract_macos_ip_header(header_after_pktap):
+    text = header_after_pktap.lstrip()
+    for family in ("IP", "IP6"):
+        prefix = f"{family} ("
+        if not text.startswith(prefix):
+            continue
+        open_idx = len(prefix) - 1
+        depth = 0
+        for idx in range(open_idx, len(text)):
+            ch = text[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return family, text[open_idx + 1 : idx], text[idx + 1 :].strip()
+        return None, "", text
+    return None, "", text
+
+
+def _extract_macos_transport_endpoints(body_lines):
+    for body_line in body_lines:
+        match = _MACOS_ENDPOINT_PAIR.search(body_line)
+        if match:
+            return match.group(1), match.group(2)
+    return None
+
+
 def check_macos_network_log(text, measured_pids=None, sftp_port=None):
     pids = set(measured_pids) if measured_pids is not None else None
-    matched = 0
+    records = _group_macos_packet_records(text)
+    if not records:
+        raise RuntimeError("macOS network log contained no tcpdump pktap metadata")
     audited = 0
     sftp_seen = False
-    for line in text.splitlines():
-        match = MACOS_PKTAP_LINE.search(line)
-        if not match:
-            continue
-        matched += 1
+    for match, header_line, continuation_lines in records:
         iface, proc, pid_text = match.groups()
         pid = int(pid_text)
         if not ((pids is not None and pid in pids) or _is_audited_macos_proc(proc)):
             continue
         audited += 1
-        rest = line[match.end():]
-        payload = rest.split(")", 1)[1] if ")" in rest else ""
-        tokens = payload.split()
-        endpoints = [addr for token in tokens if (addr := _parse_tcpdump_ip(token)) is not None]
-        if iface != "lo0" or any(not addr.is_loopback for addr in endpoints):
-            raise RuntimeError(f"non-loopback macOS packet: {line.strip()}")
-        if sftp_port is not None:
-            is_ipv4_tcp = (
-                bool(tokens)
-                and tokens[0] == "IP"
-                and ("Flags" in tokens or "tcp" in payload.lower())
-                and not any(tok.rstrip(",:").upper() == "UDP" for tok in tokens)
+        summary = " | ".join(
+            part.strip() for part in (header_line, *continuation_lines) if part.strip()
+        )
+        rest = header_line[match.end():]
+        header_after_pktap = rest.split(")", 1)[1].strip() if ")" in rest else ""
+        family, ip_header, trailing = _extract_macos_ip_header(header_after_pktap)
+        endpoint_pair = _extract_macos_transport_endpoints([trailing, *continuation_lines])
+        if endpoint_pair is not None:
+            src_tok, dst_tok = endpoint_pair
+            src_addr = _parse_tcpdump_ip(src_tok)
+            dst_addr = _parse_tcpdump_ip(dst_tok)
+        else:
+            src_tok = dst_tok = ""
+            src_addr = dst_addr = None
+
+        if iface != "lo0" or (
+            endpoint_pair is not None
+            and (
+                src_addr is None
+                or dst_addr is None
+                or not src_addr.is_loopback
+                or not dst_addr.is_loopback
             )
+        ):
+            raise RuntimeError(f"non-loopback macOS packet: {summary}")
+        if endpoint_pair is None and (
+            family in ("IP", "IP6")
+            or header_after_pktap.startswith(("IP ", "IP6 "))
+        ):
+            if sftp_port is None:
+                raise RuntimeError(f"non-loopback macOS packet: {summary}")
+            raise RuntimeError(f"macOS packet outside fixture SFTP endpoint {sftp_port}: {summary}")
+
+        if sftp_port is not None:
+            is_ipv4_tcp = family == "IP" and bool(_MACOS_IPV4_TCP_PROTO.search(ip_header))
             if (
                 not is_ipv4_tcp
-                or not endpoints
-                or any(addr != _IPV4_LOOPBACK for addr in endpoints)
-                or not any(_is_sftp_ipv4_endpoint(token, sftp_port) for token in tokens)
+                or endpoint_pair is None
+                or src_addr != _IPV4_LOOPBACK
+                or dst_addr != _IPV4_LOOPBACK
+                or not (
+                    _is_sftp_ipv4_endpoint(src_tok, sftp_port)
+                    or _is_sftp_ipv4_endpoint(dst_tok, sftp_port)
+                )
             ):
-                raise RuntimeError(f"macOS packet outside fixture SFTP endpoint {sftp_port}: {line.strip()}")
+                raise RuntimeError(f"macOS packet outside fixture SFTP endpoint {sftp_port}: {summary}")
             sftp_seen = True
-    if not matched:
-        raise RuntimeError("macOS network log contained no tcpdump pktap metadata")
     if not audited:
         raise RuntimeError("macOS network log contained no audited workload packets")
     if sftp_port is not None and not sftp_seen:

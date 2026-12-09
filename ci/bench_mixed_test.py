@@ -526,14 +526,21 @@ class WindowsProcessTest(unittest.TestCase):
 class NetworkAuditTest(unittest.TestCase):
     def test_macos_network_log_accepts_loopback_app_and_external_runner(self):
         log = "\n".join((
-            "12:00:00.100 (lo0, proc tauminus-desktop:100, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.2222: Flags [S]",
-            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, in) IP6 ::1.50001 > ::1.8080: Flags [S]",
-            "12:00:00.300 (en0, proc Runner.Worker:200, svc BE, out) IP 10.0.0.2.50002 > 140.82.114.4.443: Flags [P.]",
+            "12:00:00.100 (lo0, proc tauminus-desktop:100, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50000 > 127.0.0.1.2222: Flags [S], seq 1, win 65535, length 0",
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, in) IP6 (flowlabel 0x00000, hlim 64, next-header TCP (6) payload length: 44)",
+            "    ::1.50001 > ::1.8080: Flags [S], seq 1, win 65535, length 0",
+            "12:00:00.300 (en0, proc Runner.Worker:200, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    10.0.0.2.50002 > 140.82.114.4.443: Flags [P.], seq 1:20, ack 1, win 65535, length 19",
         ))
         check_macos_network_log(log)
 
     def test_macos_network_log_rejects_empty_or_missing_metadata(self):
-        for log in ("", "12:00:00.100 IP 127.0.0.1.50000 > 127.0.0.1.2222: Flags [S]"):
+        no_pktap = "\n".join((
+            "12:00:00.100 IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50000 > 127.0.0.1.2222: Flags [S], seq 1, win 65535, length 0",
+        ))
+        for log in ("", no_pktap):
             with self.subTest(log=log):
                 with self.assertRaisesRegex(RuntimeError, "pktap"):
                     check_macos_network_log(log)
@@ -541,12 +548,18 @@ class NetworkAuditTest(unittest.TestCase):
     def test_macos_network_log_rejects_non_loopback_packets_for_audited_procs(self):
         for proc in ("tauminus-deskto", "com.apple.WebKi", "paced_sftp"):
             with self.subTest(proc=proc):
-                log = f"12:00:00.100 (en0, proc {proc}:100, svc BE, out) IP 10.0.0.2.50000 > 93.184.216.34.443: Flags [S]"
+                log = "\n".join((
+                    f"12:00:00.100 (en0, proc {proc}:100, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+                    "    10.0.0.2.50000 > 93.184.216.34.443: Flags [S], seq 1, win 65535, length 0",
+                ))
                 with self.assertRaisesRegex(RuntimeError, "non-loopback"):
                     check_macos_network_log(log)
         with self.assertRaisesRegex(RuntimeError, "non-loopback"):
             check_macos_network_log(
-                "12:00:00.100 (lo0, proc tauminus-deskto:100) IP 127.0.0.1.50000 > 1.1.1.1.443: Flags [S]"
+                "\n".join((
+                    "12:00:00.100 (lo0, proc tauminus-deskto:100) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+                    "    127.0.0.1.50000 > 1.1.1.1.443: Flags [S], seq 1, win 65535, length 0",
+                ))
             )
 
     def test_windows_firewall_log_accepts_loopback_and_ignores_unmeasured_drop(self):
@@ -604,17 +617,19 @@ class NetworkAuditTest(unittest.TestCase):
 
     def test_macos_network_log_rejects_runner_only_capture(self):
         log = "\n".join((
-            "12:00:00.100 (en0, proc Runner.Worker:200, svc BE, out) IP 10.0.0.2.50002 > 140.82.114.4.443: Flags [P.]",
-            "12:00:00.200 (en0, proc nsurlsessiond:201, svc BE, out) IP 10.0.0.2.50003 > 17.253.144.10.443: Flags [S]",
+            "12:00:00.100 (en0, proc Runner.Worker:200, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    10.0.0.2.50002 > 140.82.114.4.443: Flags [P.], seq 1:20, ack 1, win 65535, length 19",
+            "12:00:00.200 (en0, proc nsurlsessiond:201, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    10.0.0.2.50003 > 17.253.144.10.443: Flags [S], seq 1, win 65535, length 0",
         ))
         with self.assertRaisesRegex(RuntimeError, "no audited workload packets"):
             check_macos_network_log(log, measured_pids={100, 101}, sftp_port=2222)
 
     def test_macos_network_log_requires_sftp_port_when_specified(self):
-        log = (
-            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) "
-            "IP 127.0.0.1.50000 > 127.0.0.1.9999: Flags [S]"
-        )
+        log = "\n".join((
+            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50000 > 127.0.0.1.9999: Flags [S], seq 1, win 65535, length 0",
+        ))
         with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 2222"):
             check_macos_network_log(log, measured_pids={100}, sftp_port=2222)
 
@@ -627,52 +642,119 @@ class NetworkAuditTest(unittest.TestCase):
         self.assertFalse(_is_sftp_ipv4_endpoint("127.0.0.1.8080", 62433))
 
     def test_macos_network_log_rejects_unrelated_loopback_listener_alongside_sftp(self):
+        sftp_flow = "\n".join((
+            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50000 > 127.0.0.1.62433: Flags [S], seq 1, win 65535, length 0",
+        ))
         for extra in (
-            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP 127.0.0.1.50001 > 127.0.0.1.8080: Flags [S]",
-            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 ::1.50001 > ::1.80: Flags [S]",
+            "\n".join((
+                "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+                "    127.0.0.1.50001 > 127.0.0.1.8080: Flags [S], seq 1, win 65535, length 0",
+            )),
+            "\n".join((
+                "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+                "    127.0.0.1.50001 > 127.0.0.1.8080: Flags [P.], length 20: 127.0.0.1.62433",
+            )),
+            "\n".join((
+                "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 (flowlabel 0x00000, hlim 64, next-header TCP (6) payload length: 44)",
+                "    ::1.50001 > ::1.80: Flags [S], seq 1, win 65535, length 0",
+            )),
         ):
             with self.subTest(extra=extra):
-                log = "\n".join((
-                    "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.62433: Flags [S]",
-                    extra,
-                ))
+                log = "\n".join((sftp_flow, extra))
                 with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 62433"):
                     check_macos_network_log(log, measured_pids={100, 101}, sftp_port=62433)
 
-    def test_macos_network_log_rejects_ipv6_and_udp_on_sftp_port_alongside_sftp(self):
+    def test_macos_network_log_rejects_ipv6_udp_and_missing_proto_on_sftp_port_alongside_sftp(self):
+        sftp_flow = "\n".join((
+            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50000 > 127.0.0.1.62433: Flags [S], seq 1, win 65535, length 0",
+        ))
         for extra in (
-            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 ::1.50001 > ::1.62433: Flags [S]",
-            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 [::1]:50001 > [::1]:62433: Flags [S]",
-            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP 127.0.0.1.50001 > 127.0.0.1.62433: UDP, length 16",
+            "\n".join((
+                "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 (flowlabel 0x00000, hlim 64, next-header TCP (6) payload length: 44)",
+                "    ::1.50001 > ::1.62433: Flags [S], seq 1, win 65535, length 0",
+            )),
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 (flowlabel 0x00000, hlim 64, next-header TCP (6) payload length: 44) [::1]:50001 > [::1]:62433: Flags [S]",
+            "\n".join((
+                "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [none], proto UDP (17), length 44)",
+                "    127.0.0.1.50001 > 127.0.0.1.62433: UDP, length 16",
+            )),
+            "\n".join((
+                "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [none], proto UDP (17), length 64)",
+                "    127.0.0.1.50001 > 127.0.0.1.62433: UDP, length 36, Flags [S] tcp 127.0.0.1.62433",
+            )),
+            "\n".join((
+                "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [none], proto UDP (17), length 64)",
+                "    127.0.0.1.50001 > 127.0.0.1.62433: UDP, length 36",
+                "    Flags [S] tcp 127.0.0.1.62433",
+            )),
+            "\n".join((
+                "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], length 64)",
+                "    127.0.0.1.50001 > 127.0.0.1.62433: Flags [S], seq 1, win 65535, length 0",
+            )),
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP 127.0.0.1.50001 > 127.0.0.1.62433: Flags [S]",
         ):
             with self.subTest(extra=extra):
-                log = "\n".join((
-                    "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.62433: Flags [S]",
-                    extra,
-                ))
+                log = "\n".join((sftp_flow, extra))
                 with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 62433"):
+                    check_macos_network_log(log, measured_pids={100, 101}, sftp_port=62433)
+
+    def test_macos_network_log_accepts_genuine_ipv4_tcp_sftp_flow(self):
+        log = "\n".join((
+            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50000 > 127.0.0.1.62433: Flags [S], cksum 0xfe30 (incorrect -> 0xf24b), seq 1, win 65535, length 0",
+            "12:00:00.150 (lo0, proc paced_sftp:102, svc BE, in) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.62433 > 127.0.0.1.50000: Flags [S.], seq 10, ack 2, win 65535, length 0",
+        ))
+        check_macos_network_log(log, measured_pids={100, 102}, sftp_port=62433)
+
+    def test_macos_network_log_rejects_non_lo0_external_ipv4_and_ipv6_alongside_tcp_flow(self):
+        sftp_flow = "\n".join((
+            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50000 > 127.0.0.1.62433: Flags [S], seq 1, win 65535, length 0",
+        ))
+        non_lo0 = "\n".join((
+            "12:00:00.200 (en0, proc com.apple.WebKi:101, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50001 > 127.0.0.1.62433: Flags [S], seq 1, win 65535, length 0",
+        ))
+        external_ipv4 = "\n".join((
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50001 > 93.184.216.34.62433: Flags [S], seq 1, win 65535, length 0",
+        ))
+        external_ipv6_bracketed = "\n".join((
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 (flowlabel 0x00000, hlim 64, next-header TCP (6) payload length: 44)",
+            "    [2001:db8::1]:50001 > [2001:db8::2]:62433: Flags [S], seq 1, win 65535, length 0",
+        ))
+        for extra in (non_lo0, external_ipv4, external_ipv6_bracketed):
+            with self.subTest(extra=extra):
+                log = "\n".join((sftp_flow, extra))
+                with self.assertRaisesRegex(RuntimeError, "non-loopback"):
                     check_macos_network_log(log, measured_pids={100, 101}, sftp_port=62433)
 
     def test_macos_network_log_rejects_workload_child_by_name_or_measured_pid(self):
-        xtask_log = (
-            "12:00:00.100 (en0, proc xtask:300, svc BE, out) "
-            "IP 10.0.0.2.50000 > 93.184.216.34.443: Flags [S]"
-        )
+        xtask_log = "\n".join((
+            "12:00:00.100 (en0, proc xtask:300, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    10.0.0.2.50000 > 93.184.216.34.443: Flags [S], seq 1, win 65535, length 0",
+        ))
         with self.assertRaisesRegex(RuntimeError, "non-loopback"):
             check_macos_network_log(xtask_log)
 
-        pid_log = (
-            "12:00:00.100 (en0, proc curl:400, svc BE, out) "
-            "IP 10.0.0.2.50000 > 1.1.1.1.443: Flags [S]"
-        )
+        pid_log = "\n".join((
+            "12:00:00.100 (en0, proc curl:400, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    10.0.0.2.50000 > 1.1.1.1.443: Flags [S], seq 1, win 65535, length 0",
+        ))
         with self.assertRaisesRegex(RuntimeError, "non-loopback"):
             check_macos_network_log(pid_log, measured_pids={100, 400})
 
     def test_macos_network_log_accepts_loopback_with_sftp_port_and_ignores_sharingd(self):
         log = "\n".join((
-            "12:00:00.050 (awdl0, proc sharingd:88, svc BE, out) IP6 fe80::1.5353 > ff02::fb.5353: UDP",
-            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.62433: Flags [S]",
-            "12:00:00.200 (lo0, proc paced_sftp:102, svc BE, in) IP 127.0.0.1.62433 > 127.0.0.1.50000: Flags [S.]",
+            "12:00:00.050 (awdl0, proc sharingd:88, svc BE, out) IP6 (flowlabel 0x00000, hlim 64, next-header UDP (17) payload length: 32)",
+            "    fe80::1.5353 > ff02::fb.5353: UDP, length 24",
+            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.50000 > 127.0.0.1.62433: Flags [S], seq 1, win 65535, length 0",
+            "12:00:00.200 (lo0, proc paced_sftp:102, svc BE, in) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)",
+            "    127.0.0.1.62433 > 127.0.0.1.50000: Flags [S.], seq 10, ack 2, win 65535, length 0",
         ))
         check_macos_network_log(log, measured_pids={100, 102}, sftp_port=62433)
 
@@ -750,7 +832,8 @@ class NetworkAuditTest(unittest.TestCase):
             win_log = root / "win.log"
             mixed_json = root / "mixed.json"
             mac_log.write_text(
-                "12:00:00.100 (lo0, proc custom-child:7720, svc BE, out) IP 127.0.0.1.50001 > 127.0.0.1.62433: Flags [S]\n",
+                "12:00:00.100 (lo0, proc custom-child:7720, svc BE, out) IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 64)\n"
+                "    127.0.0.1.50001 > 127.0.0.1.62433: Flags [S], seq 1, win 65535, length 0\n",
                 encoding="utf-8",
             )
             win_log.write_text(

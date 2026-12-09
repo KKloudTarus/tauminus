@@ -1508,7 +1508,7 @@ pub fn run() -> anyhow::Result<()> {
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]
     let app = agents::session_load::configure(app);
-    app
+    let app = app
         // Called from Rust only (`notices`); the window has none of its
         // permissions.
         .plugin(tauri_plugin_notification::init())
@@ -1583,8 +1583,21 @@ pub fn run() -> anyhow::Result<()> {
                 webview.state::<agents::AgentsState>().clear_streams();
                 host_opens::page_reloaded(webview);
             }
-        })
-        .run(tauri::generate_context!())?;
+        });
+    let context = tauri::generate_context!();
+    #[cfg(feature = "bench-mixed-profile")]
+    let context = {
+        let mut context = context;
+        apply_bench_browser_args(
+            &mut context.config_mut().app.windows,
+            std::env::var_os("TAUMINUS_BENCH_PROFILE").as_deref(),
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+                .ok()
+                .as_deref(),
+        );
+        context
+    };
+    app.run(context)?;
     Ok(())
 }
 
@@ -1626,6 +1639,29 @@ fn bench_profile_paths(root: &std::path::Path) -> anyhow::Result<Paths> {
         home: Some(home.clone()),
         downloads: Some(home.join("received")),
     })
+}
+
+#[cfg(feature = "bench-mixed-profile")]
+fn bench_browser_args(profile: Option<&std::ffi::OsStr>, args: Option<&str>) -> Option<String> {
+    let profile = profile?;
+    if bench_profile_paths(std::path::Path::new(profile)).is_err() {
+        return None;
+    }
+    let trimmed = args?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(feature = "bench-mixed-profile")]
+fn apply_bench_browser_args(
+    windows: &mut [tauri::utils::config::WindowConfig],
+    profile: Option<&std::ffi::OsStr>,
+    args: Option<&str>,
+) {
+    if let Some(args) = bench_browser_args(profile, args) {
+        for window in windows {
+            window.additional_browser_args = Some(args.clone());
+        }
+    }
 }
 
 /// Whether a page load ends every terminal session and prompt: only the
@@ -1748,6 +1784,71 @@ mod tests {
         assert!(super::bench_profile_paths(Path::new("tauminus-mixed-123")).is_err());
         assert!(
             super::bench_profile_paths(&std::env::temp_dir().join("ordinary-profile")).is_err()
+        );
+    }
+
+    #[cfg(feature = "bench-mixed-profile")]
+    #[test]
+    fn bench_browser_args_requires_valid_profile_and_non_empty_args() {
+        let valid_profile = std::env::temp_dir().join("tauminus-mixed-123");
+        let invalid_profile = std::env::temp_dir().join("ordinary-profile");
+
+        assert_eq!(
+            super::bench_browser_args(None, Some("--remote-debugging-port=9222")),
+            None
+        );
+        assert_eq!(
+            super::bench_browser_args(
+                Some(std::ffi::OsStr::new("tauminus-mixed-123")),
+                Some("--remote-debugging-port=9222"),
+            ),
+            None
+        );
+        assert_eq!(
+            super::bench_browser_args(
+                Some(invalid_profile.as_os_str()),
+                Some("--remote-debugging-port=9222"),
+            ),
+            None
+        );
+        assert_eq!(
+            super::bench_browser_args(Some(valid_profile.as_os_str()), None),
+            None
+        );
+        assert_eq!(
+            super::bench_browser_args(Some(valid_profile.as_os_str()), Some("   \t ")),
+            None
+        );
+        assert_eq!(
+            super::bench_browser_args(
+                Some(valid_profile.as_os_str()),
+                Some("  --remote-debugging-port=9222  "),
+            ),
+            Some("--remote-debugging-port=9222".to_owned())
+        );
+
+        let mut windows = vec![tauri::utils::config::WindowConfig::default()];
+        super::apply_bench_browser_args(
+            &mut windows,
+            Some(invalid_profile.as_os_str()),
+            Some("--remote-debugging-port=9222"),
+        );
+        assert_eq!(windows[0].additional_browser_args, None);
+
+        super::apply_bench_browser_args(
+            &mut windows,
+            Some(valid_profile.as_os_str()),
+            Some("  --remote-debugging-port=9222  "),
+        );
+        assert_eq!(
+            windows[0].additional_browser_args.as_deref(),
+            Some("--remote-debugging-port=9222")
+        );
+
+        super::apply_bench_browser_args(&mut windows, Some(valid_profile.as_os_str()), Some("   "));
+        assert_eq!(
+            windows[0].additional_browser_args.as_deref(),
+            Some("--remote-debugging-port=9222")
         );
     }
 }
