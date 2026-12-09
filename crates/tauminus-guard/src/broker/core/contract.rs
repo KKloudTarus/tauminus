@@ -309,6 +309,7 @@ fn editor_git_and_program_inputs_reach_the_matching_policy_receiver() {
     let mut pair = Pair::live();
     for command in [
         "vim.basic -c 'set number' notes.txt",
+        r#"vim -- vim "$NOTE""#,
         "git -c alias.st=status st --short",
         "gawk -f notes.awk notes.txt",
         "python3 --check-hash-based-pycs default notes.py <<< 'data'",
