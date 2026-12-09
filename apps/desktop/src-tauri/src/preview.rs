@@ -797,6 +797,6 @@ pub(crate) async fn preview_close(
 #[cfg(all(test, target_os = "linux"))]
 mod native;
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use native::on_private_display;
+pub(crate) use native::on_private_display_checked;
 #[cfg(test)]
 mod tests;

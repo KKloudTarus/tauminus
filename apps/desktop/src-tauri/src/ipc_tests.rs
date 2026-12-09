@@ -411,8 +411,7 @@ impl SecretFlowCanaries {
             .env(CHILD, name)
             .output()
             .unwrap();
-        self.check("fixture stdout", &output.stdout);
-        self.check("fixture stderr", &output.stderr);
+        self.check_output(&output);
         assert!(
             output.status.success(),
             "{name} exited with {}\n{}{}",
@@ -427,6 +426,25 @@ impl SecretFlowCanaries {
             "missing passing test {name}"
         );
         true
+    }
+
+    fn check_output(&self, output: &std::process::Output) {
+        for (name, bytes) in [
+            ("fixture stdout", &output.stdout),
+            ("fixture stderr", &output.stderr),
+        ] {
+            self.check(name, bytes);
+            for marker in &self.0 {
+                let quoted = serde_json::to_string(marker).unwrap();
+                let escaped = &quoted.as_bytes()[1..quoted.len() - 1];
+                if escaped != marker.as_bytes() {
+                    assert!(
+                        !bytes.windows(escaped.len()).any(|w| w == escaped),
+                        "secret in {name}"
+                    );
+                }
+            }
+        }
     }
 
     fn check(&self, receiver: impl std::fmt::Display, bytes: &[u8]) {
