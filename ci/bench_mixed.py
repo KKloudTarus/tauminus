@@ -797,7 +797,10 @@ def _parse_tcpdump_ip(token):
     return None
 
 
-def _is_loopback_port_token(token, port):
+_IPV4_LOOPBACK = ipaddress.IPv4Address("127.0.0.1")
+
+
+def _is_sftp_ipv4_endpoint(token, port):
     candidate = token.rstrip(":,")
     port_text = str(port)
     for sep in (".", ":"):
@@ -811,7 +814,7 @@ def _is_loopback_port_token(token, port):
         if not host:
             continue
         try:
-            if ipaddress.ip_address(host).is_loopback:
+            if ipaddress.ip_address(host) == _IPV4_LOOPBACK:
                 return True
         except ValueError:
             pass
@@ -840,7 +843,18 @@ def check_macos_network_log(text, measured_pids=None, sftp_port=None):
         if iface != "lo0" or any(not addr.is_loopback for addr in endpoints):
             raise RuntimeError(f"non-loopback macOS packet: {line.strip()}")
         if sftp_port is not None:
-            if not any(_is_loopback_port_token(token, sftp_port) for token in tokens):
+            is_ipv4_tcp = (
+                bool(tokens)
+                and tokens[0] == "IP"
+                and ("Flags" in tokens or "tcp" in payload.lower())
+                and not any(tok.rstrip(",:").upper() == "UDP" for tok in tokens)
+            )
+            if (
+                not is_ipv4_tcp
+                or not endpoints
+                or any(addr != _IPV4_LOOPBACK for addr in endpoints)
+                or not any(_is_sftp_ipv4_endpoint(token, sftp_port) for token in tokens)
+            ):
                 raise RuntimeError(f"macOS packet outside fixture SFTP endpoint {sftp_port}: {line.strip()}")
             sftp_seen = True
     if not matched:
@@ -899,7 +913,13 @@ def check_windows_firewall_log(text, measured_pids=None, sftp_port=None):
             raise RuntimeError(f"allowed non-loopback Windows packet: {stripped}")
         workload_allow += 1
         if port_text is not None:
-            if len(fields) <= 7 or port_text not in (fields[6], fields[7]):
+            if (
+                len(fields) <= 7
+                or fields[3].upper() != "TCP"
+                or src_ip != _IPV4_LOOPBACK
+                or dst_ip != _IPV4_LOOPBACK
+                or port_text not in (fields[6], fields[7])
+            ):
                 raise RuntimeError(f"Windows packet outside fixture SFTP endpoint {sftp_port}: {stripped}")
             sftp_seen = True
     if not workload_allow:

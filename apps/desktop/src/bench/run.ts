@@ -161,13 +161,31 @@ export async function probe(
   const y = row + Number(wrap);
   const current = { key, unconfirmed: Math.min(2, (previous?.unconfirmed ?? 0) + 1), x, y };
   previousProbes.set(terminal, current);
-  const matchingCell = () =>
-    terminal.buffer.active === buffer && buffer.getLine(y)?.getCell(x)?.getChars() === key;
-  const matchingCursor = () => {
+  interface EchoTarget {
+    x: number;
+    y: number;
+    hadKey: boolean;
+    cellEcho: { outputAt: number; messageIndex: number | null; parsedAt: number } | undefined;
+  }
+  const matchesCell = ({ x: tx, y: ty }: Pick<EchoTarget, "x" | "y">) =>
+    terminal.buffer.active === buffer && buffer.getLine(ty)?.getCell(tx)?.getChars() === key;
+  const matchesCursor = ({ x: tx, y: ty }: Pick<EchoTarget, "x" | "y">) => {
     const activeRow = buffer.baseY + buffer.cursorY;
-    if (activeRow === y && buffer.cursorX === x + 1) return true;
-    return x === terminal.cols - 1 && activeRow === y + 1 && buffer.cursorX === 0;
+    if (activeRow === ty && buffer.cursorX === tx + 1) return true;
+    return tx === terminal.cols - 1 && activeRow === ty + 1 && buffer.cursorX === 0;
   };
+  const createTarget = (tx: number, ty: number): EchoTarget => ({
+    x: tx,
+    y: ty,
+    hadKey: matchesCell({ x: tx, y: ty }),
+    cellEcho: undefined,
+  });
+  const targets = [createTarget(x, y)];
+  if (wrap) {
+    // From deferred wrap, Windows ConPTY may reposition to the right edge
+    // instead of wrapping to the next line.
+    targets.push(createTarget(terminal.cols - 1, row));
+  }
   return new Promise((resolve) => {
     // Each native IPC message has its own ArrayBuffer. The scheduler may
     // split it into subarrays, preserving that buffer through the write callback.
@@ -177,9 +195,8 @@ export async function probe(
     >();
     const receivedBytes: number[] = [];
     let firstOutputAt: number | null = null;
-    let hadKey = matchingCell();
-    let cellEcho: { outputAt: number; messageIndex: number | null; parsedAt: number } | undefined;
-    let matchedEcho: typeof cellEcho;
+    let matchedEcho: EchoTarget["cellEcho"];
+    let matchedTarget: EchoTarget | undefined;
     pane.benchmarkOutput = {
       received(data, messageIndex) {
         const outputAt = epoch();
@@ -191,18 +208,25 @@ export async function probe(
         arrivals.set(data.buffer, { outputAt, messageIndex: messageIndex ?? null });
       },
       parsed(chunk) {
-        const hasKey = matchingCell();
-        if (!hasKey) cellEcho = undefined;
-        else if (!hadKey && chunk.includes(byte)) {
-          const arrival = arrivals.get(chunk.buffer);
-          if (arrival) cellEcho = { ...arrival, parsedAt: epoch() };
-        }
-        hadKey = hasKey;
-        if (cellEcho && matchingCursor()) {
-          // If both keys are outstanding, a repeat can establish that the
-          // other key has drained, but cannot time this particular input.
-          current.unconfirmed = ambiguous ? 1 : 0;
-          if (!ambiguous) matchedEcho = cellEcho;
+        for (const target of targets) {
+          const hasKey = matchesCell(target);
+          if (!hasKey) target.cellEcho = undefined;
+          else if (!target.hadKey && chunk.includes(byte)) {
+            const arrival = arrivals.get(chunk.buffer);
+            if (arrival) target.cellEcho = { ...arrival, parsedAt: epoch() };
+          }
+          target.hadKey = hasKey;
+          if (target.cellEcho && matchesCursor(target)) {
+            // If both keys are outstanding, a repeat can establish that the
+            // other key has drained, but cannot time this particular input.
+            current.unconfirmed = ambiguous ? 1 : 0;
+            current.x = target.x;
+            current.y = target.y;
+            if (!ambiguous) {
+              matchedEcho = target.cellEcho;
+              matchedTarget = target;
+            }
+          }
         }
       },
     };
@@ -216,11 +240,11 @@ export async function probe(
         : {
             cols: terminal.cols,
             rows: terminal.rows,
-            x,
-            y,
+            x: current.x,
+            y: current.y,
             cursorX: buffer.cursorX,
             cursorY: buffer.baseY + buffer.cursorY,
-            cell: buffer.getLine(y)?.getCell(x)?.getChars() ?? null,
+            cell: buffer.getLine(current.y)?.getCell(current.x)?.getChars() ?? null,
             chunksHex: receivedBytes.map((b) => b.toString(16).padStart(2, "0")).join(""),
             tail: tail(pane, 4),
           };
@@ -240,14 +264,15 @@ export async function probe(
       });
     };
     const rendered = terminal.onRender(({ start, end }) => {
-      const renderedRow = y - buffer.viewportY;
+      if (!matchedTarget) return;
+      const renderedRow = matchedTarget.y - buffer.viewportY;
       if (
         matchedEcho &&
-        matchedEcho === cellEcho &&
+        matchedEcho === matchedTarget.cellEcho &&
         start <= renderedRow &&
         renderedRow <= end &&
-        matchingCell() &&
-        matchingCursor()
+        matchesCell(matchedTarget) &&
+        matchesCursor(matchedTarget)
       )
         finish(true);
     });

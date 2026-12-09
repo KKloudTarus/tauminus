@@ -13,6 +13,7 @@ from unittest import mock
 import bench_mixed
 from bench_mixed import (
     _is_foreign_macos_webkit_host,
+    _is_sftp_ipv4_endpoint,
     _macos_procinfo,
     _write_windows_webview_debug,
     check,
@@ -549,7 +550,7 @@ class NetworkAuditTest(unittest.TestCase):
             )
 
     def test_windows_firewall_log_accepts_loopback_and_ignores_unmeasured_drop(self):
-        log = "\n".join((
+        loopback_log = "\n".join((
             "#Version: 1.5",
             "#Software: Microsoft Windows Firewall",
             "#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path pid",
@@ -559,7 +560,18 @@ class NetworkAuditTest(unittest.TestCase):
             "2026-12-08 12:00:03 ALLOW TCP ::1 ::1 50002 2222 52 S 0 0 8192 - - - SEND 7720",
             "2026-12-08 12:00:04 DROP TCP 10.0.0.2 93.184.216.34 50003 443 52 S 0 0 8192 - - - SEND 9999",
         ))
-        check_windows_firewall_log(log, measured_pids={7720}, sftp_port=2222)
+        check_windows_firewall_log(loopback_log, measured_pids={7720})
+        ipv4_sftp_log = "\n".join((
+            "#Version: 1.5",
+            "#Software: Microsoft Windows Firewall",
+            "#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path pid",
+            "2026-12-08 12:00:00 DROP TCP 198.51.100.2 10.0.0.2 12345 445 52 S 0 0 8192 - - - RECEIVE 4",
+            "2026-12-08 12:00:01 ALLOW TCP 10.0.0.2 168.63.129.16 50000 443 52 S 0 0 8192 - - - SEND 4076",
+            "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 2222 52 S 0 0 8192 - - - SEND 7720",
+            "2026-12-08 12:00:03 ALLOW TCP 127.0.0.1 127.0.0.1 2222 50001 52 A 0 1 8192 - - - RECEIVE 7720",
+            "2026-12-08 12:00:04 DROP TCP 10.0.0.2 93.184.216.34 50003 443 52 S 0 0 8192 - - - SEND 9999",
+        ))
+        check_windows_firewall_log(ipv4_sftp_log, measured_pids={7720}, sftp_port=2222)
 
     def test_windows_firewall_log_rejects_blocked_packet_from_measured_pid(self):
         for extra in (
@@ -606,10 +618,32 @@ class NetworkAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 2222"):
             check_macos_network_log(log, measured_pids={100}, sftp_port=2222)
 
+    def test_sftp_ipv4_endpoint_requires_exact_ipv4_loopback_and_port(self):
+        self.assertTrue(_is_sftp_ipv4_endpoint("127.0.0.1.62433", 62433))
+        self.assertTrue(_is_sftp_ipv4_endpoint("127.0.0.1:62433:", 62433))
+        self.assertFalse(_is_sftp_ipv4_endpoint("[::1]:62433", 62433))
+        self.assertFalse(_is_sftp_ipv4_endpoint("::1.62433", 62433))
+        self.assertFalse(_is_sftp_ipv4_endpoint("127.0.0.2.62433", 62433))
+        self.assertFalse(_is_sftp_ipv4_endpoint("127.0.0.1.8080", 62433))
+
     def test_macos_network_log_rejects_unrelated_loopback_listener_alongside_sftp(self):
         for extra in (
             "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP 127.0.0.1.50001 > 127.0.0.1.8080: Flags [S]",
             "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 ::1.50001 > ::1.80: Flags [S]",
+        ):
+            with self.subTest(extra=extra):
+                log = "\n".join((
+                    "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.62433: Flags [S]",
+                    extra,
+                ))
+                with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 62433"):
+                    check_macos_network_log(log, measured_pids={100, 101}, sftp_port=62433)
+
+    def test_macos_network_log_rejects_ipv6_and_udp_on_sftp_port_alongside_sftp(self):
+        for extra in (
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 ::1.50001 > ::1.62433: Flags [S]",
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 [::1]:50001 > [::1]:62433: Flags [S]",
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP 127.0.0.1.50001 > 127.0.0.1.62433: UDP, length 16",
         ):
             with self.subTest(extra=extra):
                 log = "\n".join((
@@ -677,6 +711,20 @@ class NetworkAuditTest(unittest.TestCase):
         for extra in (
             "2026-12-08 12:00:03 ALLOW TCP ::1 ::1 50002 80 52 S 0 0 8192 - - - SEND 7721",
             "2026-12-08 12:00:03 ALLOW TCP 127.0.0.1 127.0.0.1 50002 8080 52 S 0 0 8192 - - - SEND 7721",
+        ):
+            with self.subTest(extra=extra):
+                log = "\n".join((
+                    "#Software: Microsoft Windows Firewall",
+                    "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 62433 52 S 0 0 8192 - - - SEND 7720",
+                    extra,
+                ))
+                with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 62433"):
+                    check_windows_firewall_log(log, measured_pids={7720, 7721}, sftp_port=62433)
+
+    def test_windows_firewall_log_rejects_ipv6_and_udp_on_sftp_port_alongside_sftp(self):
+        for extra in (
+            "2026-12-08 12:00:03 ALLOW TCP ::1 ::1 50002 62433 52 S 0 0 8192 - - - SEND 7721",
+            "2026-12-08 12:00:03 ALLOW UDP 127.0.0.1 127.0.0.1 50002 62433 52 - - - - - - - SEND 7721",
         ):
             with self.subTest(extra=extra):
                 log = "\n".join((

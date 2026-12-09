@@ -287,6 +287,78 @@ it("completes cleanly when ConPTY wraps immediately from the right edge", async 
   expect(buffer.baseY + buffer.cursorY).toBe(1);
 });
 
+it("completes cleanly when ConPTY repositions from deferred wrap back to the right edge", async () => {
+  const pane = await readyPane();
+  const buffer = pane.terminal.buffer.active;
+  const pad = "a".repeat(pane.terminal.cols - 1 - buffer.cursorX) + " ";
+  await new Promise<void>((done) => pane.terminal.write(pad, done));
+  expect(buffer.cursorX).toBe(pane.terminal.cols);
+  expect(buffer.baseY + buffer.cursorY).toBe(0);
+  expect(
+    buffer
+      .getLine(0)
+      ?.getCell(pane.terminal.cols - 1)
+      ?.getChars(),
+  ).toBe(" ");
+
+  let keys = 0;
+  pane.terminal.onData((input) => {
+    if (input === "\u007f") {
+      // ConPTY erases the last column by overwriting space, leaving deferred wrap.
+      if (keys === 1) output(pane, `\x1b[1;${pane.terminal.cols}H `);
+      return;
+    }
+    keys += 1;
+    output(pane, `\x1b[1;${pane.terminal.cols}H${input}`);
+  });
+
+  const first = await probe(pane);
+  expect(first.rendered).toBe(true);
+  expect(first.echoOutputAt).not.toBeNull();
+  expect(first.timeoutDebug).toBeUndefined();
+  await new Promise<void>((done) => pane.terminal.write("", done));
+  expect(
+    buffer
+      .getLine(0)
+      ?.getCell(pane.terminal.cols - 1)
+      ?.getChars(),
+  ).toBe(" ");
+  expect(buffer.cursorX).toBe(pane.terminal.cols);
+  expect(buffer.baseY + buffer.cursorY).toBe(0);
+
+  const second = await probe(pane);
+  expect(second.rendered).toBe(true);
+  expect(second.echoOutputAt).not.toBeNull();
+  expect(second.timeoutDebug).toBeUndefined();
+  expect(
+    buffer
+      .getLine(0)
+      ?.getCell(pane.terminal.cols - 1)
+      ?.getChars(),
+  ).toBe(second.key);
+  expect(buffer.cursorX).toBe(pane.terminal.cols);
+  expect(buffer.baseY + buffer.cursorY).toBe(0);
+});
+
+it("ignores a title containing the key when the right-edge cell already held it at deferred wrap", async () => {
+  const pane = await readyPane();
+  const buffer = pane.terminal.buffer.active;
+  const pad = "a".repeat(pane.terminal.cols - 1 - buffer.cursorX) + "X";
+  await new Promise<void>((done) => pane.terminal.write(pad, done));
+  expect(buffer.cursorX).toBe(pane.terminal.cols);
+  expect(buffer.baseY + buffer.cursorY).toBe(0);
+
+  pane.terminal.onData((key) => {
+    if (key !== "\u007f") output(pane, `\x1b]0;${key}\x07`);
+  });
+
+  const sample = await probe(pane);
+  expect(sample.firstOutputAt).not.toBeNull();
+  expect(sample.echoOutputAt).toBeNull();
+  expect(sample.echoParsedAt).toBeNull();
+  expect(sample.rendered).toBe(false);
+});
+
 it("does not count a timed-out input's late echo as the next probe", async () => {
   const pane = await readyPane();
   const inputs: string[] = [];
