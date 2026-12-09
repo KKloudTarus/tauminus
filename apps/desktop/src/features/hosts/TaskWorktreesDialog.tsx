@@ -4,6 +4,7 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { TaskServicePort } from "./TaskServicePort.tsx";
+import { CompareTaskWorktrees } from "./CompareTaskWorktrees.tsx";
 import { TaskReviewFeedback } from "./TaskReviewFeedback.tsx";
 import { PullRequestDraft } from "@/features/inspector/PullRequestDraft.tsx";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
@@ -46,6 +47,7 @@ export function TaskWorktreesDialog({
   revealInTree?: boolean;
 }) {
   const [entries, setEntries] = useState<TaskWorktreeView[]>();
+  const [comparing, setComparing] = useState(false);
   const [input, setInput] = useState("");
   const [linearSelection, setLinearSelection] = useState<{
     id: string;
@@ -324,6 +326,16 @@ export function TaskWorktreesDialog({
       </Dialog>
     );
   }
+  if (comparing && entries) {
+    return (
+      <CompareTaskWorktrees
+        project={project}
+        reads={shell.projects}
+        entries={entries}
+        onClose={() => setComparing(false)}
+      />
+    );
+  }
   if (removing) {
     return (
       <Dialog
@@ -387,6 +399,11 @@ export function TaskWorktreesDialog({
       }
     >
       {!entries && !error && <output>Reading worktrees...</output>}
+      {entries && entries.filter((entry) => entry.identity).length >= 2 && (
+        <Button disabled={pending} onClick={() => setComparing(true)}>
+          Compare worktrees
+        </Button>
+      )}
       {recoveryPath && (
         <output>
           Detached recovery worktree at <code className="break-all">{recoveryPath}</code>.
