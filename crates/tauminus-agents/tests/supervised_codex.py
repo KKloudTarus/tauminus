@@ -158,13 +158,11 @@ def tui(root, env, work, argv, expected=None, resumed=None, consent=None, histor
             decline(consent, key, wait)
             return
         if not re.search(SESSION, first):
-            # Newer releases can defer creating the thread until keyboard input.
-            key("-l", "/status")
-            wait("show current session configuration")
-            key("Enter")
-            early = wait(r"Session status|Permissions:")
-            if "Session status" in early:
-                key("Escape")
+            # The first keystroke can create a thread and redraw the composer.
+            # Keep it as an unsent draft until the TUI displays the session ID.
+            key("-l", "fixture")
+            wait(SESSION)
+            key("C-u")
         page = wait(SESSION)
         session = str(uuid.UUID(re.search(SESSION, page)[0]))
         if resumed:

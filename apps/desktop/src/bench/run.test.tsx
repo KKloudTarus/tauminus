@@ -437,6 +437,52 @@ it.each(["pause", "outstanding probe"])(
   },
 );
 
+it.each([
+  { boundary: "predates", completionAt: 2066, expectedFrames: 2 },
+  { boundary: "equals", completionAt: 66, expectedFrames: 1 },
+])(
+  "ends an ordinary flood after $expectedFrames callbacks when the pending frame $boundary completion",
+  async ({ completionAt, expectedFrames }) => {
+    const nativeFrame = window.requestAnimationFrame.bind(window);
+    let displayAt = 0;
+    let finished = false;
+    let framesAfterCompletion = 0;
+    // The pending frame is stamped 66 ms. Its delivery clock advances 16 ms per callback.
+    const clock = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => completionAt + 16 * framesAfterCompletion);
+    const frames = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) =>
+      nativeFrame(() => {
+        displayAt += 33;
+        if (finished) framesAfterCompletion += 1;
+        callback(displayAt);
+      }),
+    );
+    try {
+      const measured = await scenario(
+        "ordinary flood",
+        undefined,
+        undefined,
+        () => {},
+        () => {
+          finished = true;
+          return true;
+        },
+        3000,
+      );
+      expect(measured.completed).toBe(true);
+      expect(framesAfterCompletion).toBe(expectedFrames);
+      expect(measured.startedAt).toBe(performance.timeOrigin + completionAt);
+      expect(measured.endedAt - measured.startedAt).toBe(expectedFrames * 16);
+      expect(measured.frames).toBe(expectedFrames);
+      expect(measured.droppedShare).toBe(0.5);
+    } finally {
+      frames.mockRestore();
+      clock.mockRestore();
+    }
+  },
+);
+
 it("bounds the mixed frame window by delivered callbacks when the display clock lags", async () => {
   const nativeFrame = window.requestAnimationFrame.bind(window);
   const frames = vi

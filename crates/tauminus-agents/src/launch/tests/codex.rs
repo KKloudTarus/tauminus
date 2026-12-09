@@ -328,22 +328,27 @@ async fn a_managed_codex_profile_cannot_authorize_an_ordinary_supervised_start()
 }
 
 #[test]
-fn guarded_codex_refuses_embedded_mode_and_preserves_prompt_text() {
+fn guarded_codex_refuses_no_daemon_and_preserves_the_same_prompt_text() {
     let found = FoundAgent {
         executable: "/bin/codex".into(),
         version: Some("0.172.0".into()),
     };
     let launch = request(AgentCli::Codex, &["--no-daemon", "--", "--no-daemon"]);
-    assert!(matches!(
-        plan_guarded_codex(&found, &launch, "/bin/guard", "/tmp/socket", "/tmp/spool"),
-        Err(LaunchError::Reserved { flag, .. }) if flag == "--no-daemon"
-    ));
-    let prompt = request(AgentCli::Codex, &["--", "--no-daemon"]);
+    let error =
+        plan_guarded_codex(&found, &launch, "/bin/guard", "/tmp/socket", "/tmp/spool").unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("--no-daemon") && message.contains("--remote"),
+        "{message}"
+    );
+    assert!(message.contains("preset"), "{message}");
+
+    let prompt = request(AgentCli::Codex, &["--no-alt-screen", "--", "--no-daemon"]);
     let plan =
         plan_guarded_codex(&found, &prompt, "/bin/guard", "/tmp/socket", "/tmp/spool").unwrap();
     assert!(
         plan.argv
-            .ends_with(&["--", "--", "--no-daemon"].map(str::to_owned))
+            .ends_with(&["--", "--no-alt-screen", "--", "--no-daemon"].map(str::to_owned))
     );
 }
 

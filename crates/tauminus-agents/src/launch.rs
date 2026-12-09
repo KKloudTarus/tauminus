@@ -64,7 +64,7 @@ mod guarded_claude;
 use guarded_claude::GuardCheck;
 pub use guarded_claude::plan_guarded_claude;
 mod guarded_codex;
-pub use guarded_codex::{plan_guarded_codex, plan_supervised_codex};
+pub use guarded_codex::{check_guarded_codex_args, plan_guarded_codex, plan_supervised_codex};
 
 /// The hook events a Claude Code launch reports to the journal (ADR 0037,
 /// spike `M5-01`).
@@ -108,6 +108,10 @@ pub enum LaunchError {
     NotPosixCodex,
     #[error("guarded Codex requires the verified Codex CLI version 0.172.0")]
     UnsupportedCodexVersion,
+    #[error(
+        "Remove --no-daemon from the preset. Guarded Codex uses --remote to connect to the guard helper."
+    )]
+    GuardedCodexNoDaemon,
     #[error(
         "No verified supervised approval policy for Codex {0}. Choose another agent or run the host check again after updating Codex."
     )]

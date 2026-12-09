@@ -16,8 +16,12 @@ use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 use crate::{Paths, install, invoke_handler};
 
 mod identity_delete;
+mod inspector_reads;
 mod oversized_inputs;
+mod password_fill;
 mod path_confinement;
+mod recording_playback;
+mod saved_host_status;
 mod status_subscriptions;
 mod transfer_recovery;
 
@@ -74,14 +78,15 @@ pub(crate) fn app_with_builder(
 
 #[test]
 fn history_ipc_hides_a_token_in_search_output_and_recent_commands() {
+    const MASTER: &str = "fixture-228-history-master";
     const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let canaries = SecretFlowCanaries(vec![MASTER, TOKEN]);
+    if canaries.checked_child(history_ipc_hides_a_token_in_search_output_and_recent_commands) {
+        return;
+    }
     let (app, _dir) = app("history-token");
-    call(
-        &app,
-        "vault_create",
-        json!({"password": "fixture vault password"}),
-    )
-    .unwrap();
+    app.manage(canaries);
+    call(&app, "vault_create", json!({"password": MASTER})).unwrap();
     let stored = call(
         &app,
         "history_record",
@@ -110,9 +115,6 @@ fn history_ipc_hides_a_token_in_search_output_and_recent_commands() {
     assert!(output.as_str().unwrap().starts_with("matched response"));
     let recent = call(&app, "history_recent_commands", json!({"host": ""})).unwrap();
     assert_eq!(recent, json!([hits[0]["command"]]));
-    for reply in [hits, output, recent] {
-        assert!(!reply.to_string().contains(TOKEN));
-    }
 }
 
 #[test]
@@ -120,14 +122,15 @@ fn sync_status_hides_the_token_of_a_saved_git_remote() {
     use tauminus_app::ports::{Secret, SyncTarget};
     use tauminus_app::vault::{SyncSetup, Vault};
 
+    const MASTER: &str = "fixture-228-sync-master";
     const TOKEN: &str = "fixture-228-saved-git-token";
-    let (app, dir) = app("sync-status-token");
-    call(
-        &app,
-        "vault_create",
-        json!({"password": "fixture vault password"}),
-    )
-    .unwrap();
+    let canaries = SecretFlowCanaries(vec![MASTER, TOKEN]);
+    if canaries.checked_child(sync_status_hides_the_token_of_a_saved_git_remote) {
+        return;
+    }
+    let (app, dir, events) = status_subscriptions::app_with_events("sync-status-token");
+    app.manage(canaries);
+    call(&app, "vault_create", json!({"password": MASTER})).unwrap();
     let mut prefs = call(&app, "sync_status", json!({})).unwrap()["preferences"].clone();
     prefs["automatic"] = false.into();
     call(&app, "sync_preferences", json!({"preferences": prefs})).unwrap();
@@ -150,7 +153,6 @@ fn sync_status_hides_the_token_of_a_saved_git_remote() {
         status["setup"],
         json!({"kind":"on","through":"git","shown":"https://127.0.0.1/team.git"})
     );
-    assert!(!status.to_string().contains(TOKEN));
     let file = std::fs::read_to_string(dir.0.join("config/vault.json")).unwrap();
     assert!(!file.contains(TOKEN));
 
@@ -180,8 +182,22 @@ fn sync_status_hides_the_token_of_a_saved_git_remote() {
         assert!(message.contains("git init"));
         assert!(message.contains(shown));
     }
-    assert!(!error.to_string().contains(TOKEN));
-    assert!(!after.to_string().contains(TOKEN));
+
+    call(&app, "sync_listen", json!({"onStatus": "__CHANNEL__:27"})).unwrap();
+    // A local edit makes even a manually scheduled sync publish its pending status.
+    call(
+        &app,
+        "snippet_save",
+        json!({"snippet": {"name": "pending edit", "body": "echo pending"}}),
+    )
+    .unwrap();
+    let canaries = app.state::<SecretFlowCanaries>();
+    status_subscriptions::expect_delivery(&events, [27], |event| {
+        canaries.check("sync_listen", &serde_json::to_vec(event).unwrap());
+        event["pending"] == true
+            && event["setup"] == status["setup"]
+            && event["last"]["error"] == after["last"]["error"]
+    });
 }
 
 #[test]
@@ -248,6 +264,112 @@ fn consent(app: &App<tauri::test::MockRuntime>) -> Arc<TestConsent> {
     Arc::clone(&*tauri::Manager::state::<Arc<TestConsent>>(app))
 }
 
+fn attach_terminal(
+    sessions: &tauminus_app::SessionManager,
+    meta: tauminus_domain::SessionMeta,
+    output: tauri::ipc::Channel<crate::ipc::OutputChunk>,
+) -> (
+    tauminus_domain::SessionId,
+    tokio::sync::mpsc::Sender<tauminus_app::ports::TerminalEvent>,
+    tokio::sync::mpsc::Receiver<tauminus_app::ports::TerminalInput>,
+) {
+    use tauminus_app::ports::{TerminalStream, Terminator};
+    use tokio::sync::mpsc;
+
+    struct NoProcess;
+    impl Terminator for NoProcess {
+        fn terminate(&self) {}
+    }
+
+    let (input, writer) = mpsc::channel(8);
+    let (send, events) = mpsc::channel(2);
+    let session = sessions.attach(
+        sessions.reserve().unwrap(),
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(NoProcess),
+        },
+        crate::ipc::ChannelSink {
+            output,
+            exit: tauri::ipc::Channel::new(|_| Ok(())),
+        },
+        meta,
+    );
+    (session, send, writer)
+}
+
+#[derive(Clone)]
+struct SecretFlowCanaries(Vec<&'static str>);
+
+impl SecretFlowCanaries {
+    /// On Linux the parent observes both streams through process exit. Only the child runs the fixture.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the synchronous libtest parent waits for both output streams and the child exit"
+    )]
+    fn checked_child(&self, fixture: impl Fn()) -> bool {
+        const CHILD: &str = "TAUMINUS_TEST_SECRET_FLOW_CHILD";
+        let qualified = std::any::type_name_of_val(&fixture);
+        let (_, name) = qualified.split_once("::").expect("named test function");
+        if !cfg!(target_os = "linux") || std::env::var(CHILD).as_deref() == Ok(name) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--color", "never"])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        self.check("fixture stdout", &output.stdout);
+        self.check("fixture stderr", &output.stderr);
+        assert!(
+            output.status.success(),
+            "{name} exited with {}\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;")),
+            "missing passing test {name}"
+        );
+        true
+    }
+
+    fn check(&self, receiver: impl std::fmt::Display, bytes: &[u8]) {
+        for marker in &self.0 {
+            assert!(
+                !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+                "secret in {receiver}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "the positive control must write its marker to stderr"
+)]
+fn the_process_check_detects_a_fixture_marker_on_stderr() {
+    const MARKER: &str = "fixture-228-process-stderr-control";
+    let canaries = SecretFlowCanaries(vec![MARKER]);
+    let result = std::panic::catch_unwind(|| {
+        canaries.checked_child(the_process_check_detects_a_fixture_marker_on_stderr)
+    });
+    match result {
+        Ok(false) => eprintln!("{MARKER}"),
+        Ok(true) => panic!("the parent accepted a marker on stderr"),
+        Err(failure) => assert_eq!(
+            failure.downcast_ref::<String>().map(String::as_str),
+            Some("secret in fixture stderr")
+        ),
+    }
+}
+
 pub(crate) fn call(
     app: &App<tauri::test::MockRuntime>,
     cmd: &str,
@@ -267,7 +389,7 @@ fn call_from(
     cmd: &str,
     args: Value,
 ) -> Result<Value, Value> {
-    get_ipc_response(
+    let reply = get_ipc_response(
         webview,
         InvokeRequest {
             cmd: cmd.into(),
@@ -286,7 +408,14 @@ fn call_from(
             invoke_key: INVOKE_KEY.to_string(),
         },
     )
-    .map(|body| body.deserialize::<Value>().unwrap())
+    .map(|body| body.deserialize::<Value>().unwrap());
+    if let Some(canaries) = webview.try_state::<SecretFlowCanaries>() {
+        let value = match &reply {
+            Ok(value) | Err(value) => value,
+        };
+        canaries.check(cmd, &serde_json::to_vec(value).unwrap());
+    }
+    reply
 }
 
 #[test]
@@ -1199,7 +1328,13 @@ fn the_webview_cannot_add_a_proxy_command() {
 
 #[test]
 fn host_login_says_who_a_host_signs_in_as_before_it_is_saved() {
+    const PASSWORD: &str = "fixture-228-login-preview-password";
+    let canaries = SecretFlowCanaries(vec![PASSWORD, "vault password 1"]);
+    if canaries.checked_child(host_login_says_who_a_host_signs_in_as_before_it_is_saved) {
+        return;
+    }
     let (app, _dir) = app("host-login");
+    app.manage(canaries);
     let login = |host: Value| call(&app, "host_login", json!({"host": host})).unwrap();
     let plain = login(
         json!({"label": "db", "address": "db.internal", "settings": {"user": "bob", "port": 2200}}),
@@ -1219,7 +1354,7 @@ fn host_login_says_who_a_host_signs_in_as_before_it_is_saved() {
     let id = call(
         &app,
         "identity_save",
-        json!({"identity": {"name": "deploy", "user": "alice", "generate": "ed25519", "sync": false}}),
+        json!({"identity": {"name": "deploy", "user": "alice", "password": PASSWORD, "generate": "ed25519", "sync": false}}),
     )
     .unwrap();
     let id = id.as_str().unwrap().to_owned();
@@ -1561,13 +1696,14 @@ fn sync_now(app: &App<tauri::test::MockRuntime>) -> Value {
 }
 
 const PASSPHRASE: &str = "correct horse battery";
+const SHORT_SYNC_PASSPHRASE: &str = "short-228";
 
 /// Device A syncs a host with a startup snippet to `target`; its id.
 fn share_a_host(a: &App<tauri::test::MockRuntime>, target: &Value) -> String {
     let short = call(
         a,
         "sync_create",
-        json!({"target": target, "passphrase": "short"}),
+        json!({"target": target, "passphrase": SHORT_SYNC_PASSPHRASE}),
     );
     assert_eq!(short.unwrap_err()["code"], "wrong_password");
     let on = call(
@@ -1662,6 +1798,16 @@ fn project_refused_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str)
 
 #[test]
 fn a_startup_snippet_synced_from_another_device_waits_for_review() {
+    const REJECTED: &str = "fixture-228-rejected-sync-passphrase";
+    let canaries = SecretFlowCanaries(vec![
+        PASSPHRASE,
+        SHORT_SYNC_PASSPHRASE,
+        REJECTED,
+        "vault password 1",
+    ]);
+    if canaries.checked_child(a_startup_snippet_synced_from_another_device_waits_for_review) {
+        return;
+    }
     let (a, _dir_a) = app("sync-a");
     let (b, _dir_b) = app("sync-b");
     let shared = std::env::temp_dir().join(format!("tauminus-ipc-shared-{}", std::process::id()));
@@ -1670,6 +1816,7 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     let _shared = Scratch(shared.clone());
     let target = json!({"kind": "folder", "address": shared.to_string_lossy()});
     for app in [&a, &b] {
+        app.manage(canaries.clone());
         let status = call(app, "sync_status", json!({})).unwrap();
         assert_eq!(status["setup"]["kind"], "locked", "{status}");
         call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
@@ -1681,15 +1828,18 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     let wrong = call(
         &b,
         "sync_join",
-        json!({"target": target, "passphrase": "not the passphrase"}),
+        json!({"target": target, "passphrase": REJECTED}),
     );
     assert_eq!(wrong.unwrap_err()["code"], "wrong_password");
-    call(
+    let joined = call(
         &b,
         "sync_join",
         json!({"target": target, "passphrase": PASSPHRASE}),
     )
     .unwrap();
+    assert_eq!(joined["setup"]["kind"], "on");
+    assert_eq!(joined["setup"]["through"], "folder");
+    assert_eq!(joined["setup"]["shown"], target["address"]);
     let status = sync_now(&b);
     assert_eq!(status["last"]["error"], Value::Null, "{status}");
     assert_eq!(
@@ -4738,6 +4888,7 @@ fn git_ipc_refuses_resolved_conflicts_until_their_operation_finishes() {
 /// endings, and the Inspector scope it is read in.
 fn editor_project(
     name: &str,
+    builder: tauri::Builder<tauri::test::MockRuntime>,
 ) -> (
     App<tauri::test::MockRuntime>,
     Scratch,
@@ -4745,7 +4896,7 @@ fn editor_project(
     String,
     Value,
 ) {
-    let (app, dir) = app_with_builder(name, |_| {}, mock_builder());
+    let (app, dir) = app_with_builder(name, |_| {}, builder);
     let root = dir.0.join("project");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("notes.txt"), b"one\r\ntwo\r\n").unwrap();
@@ -4779,7 +4930,7 @@ fn editor_project(
 
 #[test]
 fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
-    let (app, _dir, root, project_id, scope) = editor_project("inspector-write");
+    let (app, _dir, root, project_id, scope) = editor_project("inspector-write", mock_builder());
     let context = scope["context"].clone();
     let resolved = scope["root"].as_str().unwrap().to_owned();
     // What the read reported: its size and hash; no time, so only those count.
@@ -4930,7 +5081,8 @@ fn an_automatic_save_runs_only_on_a_host_whose_policy_allows_it() {
 
 #[test]
 fn an_editor_save_meets_a_conflict_a_gone_file_and_save_as() {
-    let (app, _dir, root, project_id, scope) = editor_project("inspector-save-checks");
+    let (app, _dir, root, project_id, scope) =
+        editor_project("inspector-save-checks", mock_builder());
     let opened = json!({
         "kind": "baseline",
         "size": 10,
@@ -5197,14 +5349,27 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     const PUBLIC: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDTxw/dPXDs9FLA1tJRe1h9U9nE2bND4rytNwO50DyHQ";
     const PASSPHRASE: &str = "fixture-228-import-passphrase";
+    const MASTER: &str = "fixture-228-master";
+    const REPLACEMENT: &str = "fixture-228-new-master";
+    const WRONG: &str = "fixture-228-wrong-current";
     const GIT_TOKEN: &str = "fixture-228-project-origin-token";
+    let canaries = SecretFlowCanaries(vec![
+        MASTER,
+        REPLACEMENT,
+        WRONG,
+        "fixture-228-password",
+        "wrong-fixture-phrase",
+        PASSPHRASE,
+        GIT_TOKEN,
+        "BEGIN ENCRYPTED PRIVATE KEY",
+        PRIVATE.lines().nth(1).unwrap(),
+    ]);
+    if canaries.checked_child(imported_identity_exposes_only_public_metadata_over_ipc) {
+        return;
+    }
     let (app, dir) = app("imported-identity-metadata");
-    call(
-        &app,
-        "vault_create",
-        json!({"password":"fixture-228-master"}),
-    )
-    .unwrap();
+    app.manage(canaries);
+    call(&app, "vault_create", json!({"password":MASTER})).unwrap();
     let save = |phrase: &str| {
         call(
             &app,
@@ -5235,10 +5400,19 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
         json!({"id":"connections.identity","value":{"text":id}}),
     )
     .unwrap();
+    let host = json!({
+        "label": "Canary host",
+        "address": "fixture.invalid",
+        "settings": {"identity": id}
+    });
+    let saved = call(&app, "host_save", json!({"host":host})).unwrap();
+    assert_eq!(saved["hosts"][0]["settings"]["identity"], id);
+    let hosts = call(&app, "hosts_list", json!({})).unwrap();
+    assert_eq!(hosts["hosts"][0], saved["hosts"][0]);
     let sidebar = json!({"form":"rail","width":333});
     call(&app, "layout_save_sidebar", json!({"sidebar":sidebar})).unwrap();
     assert_eq!(call(&app, "layout_sidebar", json!({})).unwrap(), sidebar);
-    let folder = dir.0.join("home").join("repo");
+    let folder = dir.0.join("home").join(".").join("repo");
     let origin = format!("https://{GIT_TOKEN}@gitlab.com/acme/api.git");
     let added = add_project_in_repo(
         &app,
@@ -5259,7 +5433,28 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
         forge,
         json!({"forge":"gitlab","owner":null,"reachable":true})
     );
+    let recent = || call(&app, "history_recent_commands", json!({"host":""}));
+    assert_eq!(recent().unwrap(), json!([]));
+    let rotate = |current: &str| {
+        call(
+            &app,
+            "vault_change_password",
+            json!({"current":current,"next":REPLACEMENT}),
+        )
+    };
+    assert_eq!(rotate(WRONG).unwrap_err()["code"], "wrong_password");
     let config = dir.0.join("config");
+    let vault_path = config.join("vault.json");
+    let before_rotation = std::fs::read(&vault_path).unwrap();
+    assert!(!before_rotation.is_empty());
+    let canaries = app.state::<SecretFlowCanaries>();
+    canaries.check(vault_path.display(), &before_rotation);
+    rotate(MASTER).unwrap();
+    call(&app, "vault_lock", json!({})).unwrap();
+    call(&app, "vault_unlock", json!({"password":REPLACEMENT})).unwrap();
+    assert_eq!(call(&app, "identities_list", json!({})).unwrap(), rows);
+    // The history receiver opens the database under the rotated vault before the file scan.
+    assert_eq!(recent().unwrap(), json!([]));
     let mut files = std::collections::BTreeMap::new();
     let mut directories = vec![config.clone()];
     while let Some(directory) = directories.pop() {
@@ -5277,13 +5472,14 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     let document: Value = serde_json::from_slice(&files[&config.join("settings.json")]).unwrap();
     assert_eq!(document["app"]["connections.identity"], id);
     let projects: Value = serde_json::from_slice(&files[&config.join("projects.json")]).unwrap();
-    let submitted_path = folder.to_str().unwrap();
+    let submitted_path = tauminus_domain::HostPath::parse_stored(folder.to_str().unwrap()).unwrap();
     for row in [&added["added"], listed_project, &projects["local"][0]] {
         assert_eq!(row["id"], project);
         assert_eq!(row["name"], "repo");
-        assert_eq!(row["path"].as_str(), Some(submitted_path));
+        assert_eq!(row["path"].as_str(), Some(submitted_path.as_str()));
     }
     assert!(!files[&config.join("vault.json")].is_empty());
+    assert!(!files[&config.join("history.db")].is_empty());
     assert!(files[&config.join("state.db")].starts_with(b"SQLite format 3\0"));
     let contains =
         |bytes: &[u8], marker: &str| bytes.windows(marker.len()).any(|w| w == marker.as_bytes());
@@ -5296,27 +5492,11 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
             .any(|bytes| contains(bytes, &stored_sidebar)),
         "saved sidebar missing from SQLite bytes"
     );
-    let replies = [
-        ("identities_list".into(), rows.to_string().into_bytes()),
-        ("project_add".into(), added.to_string().into_bytes()),
-        ("projects_list".into(), listed.to_string().into_bytes()),
-        ("project_forge".into(), forge.to_string().into_bytes()),
-        (
-            "identity_save error".into(),
-            rejected.to_string().into_bytes(),
-        ),
-    ];
-    for (place, bytes) in files.into_iter().chain(replies) {
-        for marker in [
-            "fixture-228-master",
-            "fixture-228-password",
-            "wrong-fixture-phrase",
-            PASSPHRASE,
-            GIT_TOKEN,
-            "BEGIN ENCRYPTED PRIVATE KEY",
-            PRIVATE.lines().nth(1).unwrap(),
-        ] {
-            assert!(!contains(&bytes, marker), "secret in {}", place.display());
-        }
+    for (path, bytes) in files {
+        canaries.check(path.display(), &bytes);
     }
+
+    call(&app, "vault_lock", json!({})).unwrap();
+    assert_eq!(recent().unwrap_err()["code"], "vault_locked");
+    drop(app);
 }

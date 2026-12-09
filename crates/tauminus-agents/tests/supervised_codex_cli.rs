@@ -14,10 +14,6 @@ use tauminus_domain::{
 
 #[test]
 #[ignore = "requires an official Codex executable, the built helper, tmux and Python 3.11+"]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "synchronous offline vendor fixture"
-)]
 fn supervised_codex_keeps_human_approval_on_fresh_and_resumed_threads() {
     let version = env::var("TAUMINUS_CODEX_VERSION").expect("set TAUMINUS_CODEX_VERSION");
     assert!(

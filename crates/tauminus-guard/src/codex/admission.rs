@@ -19,6 +19,7 @@ enum State {
     Closed,
     Opening {
         request: String,
+        resume_id: Option<String>,
         observed: Option<Thread>,
     },
     Ready(Thread),
@@ -70,8 +71,18 @@ impl ThreadAdmission {
                 if !matches!(self.0, State::Closed) || params["ephemeral"] == true {
                     return false;
                 }
+                let resume_id = if method == "thread/resume" {
+                    let Some(target) = params["threadId"].as_str().filter(|id| !id.is_empty())
+                    else {
+                        return false;
+                    };
+                    Some(target.to_owned())
+                } else {
+                    None
+                };
                 self.0 = State::Opening {
                     request: id.to_owned(),
+                    resume_id,
                     observed: None,
                 };
                 true
@@ -120,8 +131,12 @@ impl ThreadAdmission {
         match &mut self.0 {
             State::Ready(thread) if *thread == observed => Ok(()),
             State::Opening {
-                observed: pending, ..
-            } if pending.as_ref().is_none_or(|thread| *thread == observed) => {
+                resume_id,
+                observed: pending,
+                ..
+            } if resume_id.as_ref().is_none_or(|id| *id == observed.id)
+                && pending.as_ref().is_none_or(|thread| *thread == observed) =>
+            {
                 *pending = Some(observed);
                 Ok(())
             }
@@ -136,7 +151,12 @@ impl ThreadAdmission {
     }
 
     pub(super) fn reply(&mut self, id: &str, message: &Value) -> io::Result<()> {
-        let State::Opening { request, observed } = &mut self.0 else {
+        let State::Opening {
+            request,
+            resume_id,
+            observed,
+        } = &mut self.0
+        else {
             return Ok(());
         };
         if request != id {
@@ -151,7 +171,9 @@ impl ThreadAdmission {
         let Ok(thread) = Thread::checked(&result["thread"]["id"], result, "sandbox") else {
             return self.closed();
         };
-        if observed.is_some_and(|earlier| earlier != thread) {
+        if resume_id.as_ref().is_some_and(|id| *id != thread.id)
+            || observed.is_some_and(|earlier| earlier != thread)
+        {
             return self.closed();
         }
         self.0 = State::Ready(thread);
@@ -177,7 +199,7 @@ mod tests {
             let mut gate = ThreadAdmission::default();
             let params = json!({"threadId":"fixture"});
             assert!(!gate.admits("turn/start", "2", &params));
-            assert!(gate.admits(method, "1", &Value::Null));
+            assert!(gate.admits(method, "1", &params));
             assert!(!gate.admits("turn/start", "2", &params));
             gate.reply("1", &reply()).unwrap();
             assert!(gate.admits("turn/start", "2", &params));
@@ -188,6 +210,34 @@ mod tests {
             assert!(gate.closed().is_err());
             assert!(!gate.can_forward("2", &pending));
         }
+    }
+
+    #[test]
+    fn resume_admits_only_the_selected_saved_thread() {
+        let mut gate = ThreadAdmission::default();
+        let saved = json!({"threadId":"selected"});
+        for missing in [Value::Null, json!({"threadId":""})] {
+            assert!(!gate.admits("thread/resume", "1", &missing));
+        }
+        assert!(gate.admits("thread/resume", "1", &saved));
+        assert!(gate.reply("1", &reply()).is_err());
+        for id in ["fixture", "selected"] {
+            assert!(!gate.admits("turn/start", "2", &json!({"threadId":id})));
+        }
+
+        let mut early = ThreadAdmission::default();
+        assert!(early.admits("thread/resume", "1", &saved));
+        let mut settings = reply()["result"].clone();
+        settings["sandboxPolicy"] = settings["sandbox"].clone();
+        let notice = json!({"threadId":"fixture","threadSettings":settings});
+        assert!(early.settings_changed(&notice).is_err());
+        assert!(!early.is_current("fixture"));
+
+        // A fork returns a new thread ID by design.
+        let mut fork = ThreadAdmission::default();
+        assert!(fork.admits("thread/fork", "1", &saved));
+        fork.reply("1", &reply()).unwrap();
+        assert!(fork.admits("turn/start", "2", &json!({"threadId":"fixture"})));
     }
 
     #[test]
@@ -231,7 +281,7 @@ mod tests {
 
         for close in [false, true] {
             let mut gate = ThreadAdmission::default();
-            assert!(gate.admits("thread/resume", "2", &Value::Null));
+            assert!(gate.admits("thread/resume", "2", &json!({"threadId":"fixture"})));
             let outcome = if close {
                 gate.closed()
             } else {
@@ -257,7 +307,7 @@ mod tests {
             ("cwd", json!("relative")),
         ] {
             let mut gate = ThreadAdmission::default();
-            assert!(gate.admits("thread/resume", "1", &Value::Null));
+            assert!(gate.admits("thread/resume", "1", &json!({"threadId":"fixture"})));
             let mut response = reply();
             response["result"][field] = value;
             assert!(gate.reply("1", &response).is_err(), "{field}");
