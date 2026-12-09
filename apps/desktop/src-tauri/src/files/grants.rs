@@ -3,9 +3,9 @@
 
 //! Only the native picker, OS file drop, or an explicit native approval adds
 //! a selection. Browsing a path and reading a journal confer no authority.
-use super::{checked, invalid, sftp_failed};
+use super::{ChangeSpec, DirectoryWork, checked, invalid, sftp_failed};
 use crate::ipc::{CommandError, ErrorCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -99,14 +99,27 @@ pub(crate) struct TransferGrants {
 #[derive(Default)]
 pub(super) struct TransferPlan {
     selections: Mutex<Vec<Arc<Selection>>>,
-    // A read-only receipt can recover a job ID after its IPC response is lost.
-    // Keep one bounded entry per in-flight or unacknowledged enqueue.
-    receipts: Mutex<std::collections::HashMap<u32, Option<EnqueueResult>>>,
-    // A private directory belongs only to the plan that created its queue row.
-    stages: Mutex<std::collections::HashMap<u64, Option<std::sync::Weak<TransferDirectory>>>>,
+    receipts: Mutex<std::collections::HashMap<u32, Option<TransferReceipt>>>,
+    stages: Mutex<Stages>,
 }
 
-type EnqueueResult = Result<u32, CommandError>;
+#[derive(Default)]
+struct Stages {
+    retired: bool,
+    files: std::sync::Weak<Files>,
+    // Only unsealed rows owned by this plan can be cancelled on retirement.
+    rows: std::collections::HashMap<u64, Option<std::sync::Weak<TransferDirectory>>>,
+}
+
+/// A completed mutation. Lookup failures remain errors of the receipt command.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum TransferReceipt {
+    File { id: u32 },
+    Directory { work: DirectoryWork },
+    Sealed,
+    Failed { error: CommandError },
+}
 
 impl TransferPlan {
     pub(super) fn begin_enqueue(&self, operation: Option<u32>) -> Result<(), CommandError> {
@@ -130,11 +143,28 @@ impl TransferPlan {
         Ok(())
     }
 
-    pub(super) fn finish_enqueue(
+    pub(super) fn begin_change(
+        &self,
+        change: &ChangeSpec,
+        operation: Option<u32>,
+    ) -> Result<(), CommandError> {
+        if operation.is_some()
+            && !matches!(
+                change,
+                ChangeSpec::TransferMkdir { .. } | ChangeSpec::SealDirectory { .. }
+            )
+        {
+            return Err(invalid("This file change has no transfer receipt"));
+        }
+        self.begin_enqueue(operation)
+    }
+
+    fn finish<T>(
         &self,
         operation: Option<u32>,
-        result: EnqueueResult,
-    ) -> EnqueueResult {
+        result: Result<T, CommandError>,
+        success: impl FnOnce(&T) -> TransferReceipt,
+    ) -> Result<T, CommandError> {
         if let Some(operation) = operation {
             let mut receipts = self
                 .receipts
@@ -142,17 +172,19 @@ impl TransferPlan {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(held) = receipts.get_mut(&operation) {
                 *held = Some(match &result {
-                    Ok(id) => Ok(*id),
+                    Ok(value) => success(value),
                     Err(error) => {
                         let mut end = error.message.len().min(1024);
                         while !error.message.is_char_boundary(end) {
                             end -= 1;
                         }
-                        Err(CommandError {
-                            code: error.code,
-                            class: error.class,
-                            message: error.message[..end].to_owned(),
-                        })
+                        TransferReceipt::Failed {
+                            error: CommandError {
+                                code: error.code,
+                                class: error.class,
+                                message: error.message[..end].to_owned(),
+                            },
+                        }
                     }
                 });
             }
@@ -160,11 +192,26 @@ impl TransferPlan {
         result
     }
 
-    pub(super) fn receipt(
+    pub(super) fn finish_enqueue(
         &self,
-        operation: u32,
-        acknowledge: bool,
-    ) -> Result<Option<u32>, CommandError> {
+        operation: Option<u32>,
+        result: Result<u32, CommandError>,
+    ) -> Result<u32, CommandError> {
+        self.finish(operation, result, |&id| TransferReceipt::File { id })
+    }
+
+    pub(super) fn finish_change(
+        &self,
+        operation: Option<u32>,
+        result: Result<Option<DirectoryWork>, CommandError>,
+    ) -> Result<Option<DirectoryWork>, CommandError> {
+        self.finish(operation, result, |value| match value {
+            Some(work) => TransferReceipt::Directory { work: work.clone() },
+            None => TransferReceipt::Sealed,
+        })
+    }
+
+    pub(super) fn receipt(&self, operation: u32, acknowledge: bool) -> Option<TransferReceipt> {
         let mut receipts = self
             .receipts
             .lock()
@@ -173,9 +220,9 @@ impl TransferPlan {
             if receipts.get(&operation).is_some_and(Option::is_some) {
                 receipts.remove(&operation);
             }
-            return Ok(None);
+            return None;
         }
-        receipts.get(&operation).cloned().flatten().transpose()
+        receipts.get(&operation).cloned().flatten()
     }
 }
 
@@ -191,8 +238,8 @@ pub(crate) fn transfer_receipt(
     plan: u32,
     operation: u32,
     acknowledge: bool,
-) -> Result<Option<u32>, CommandError> {
-    grants.plan(plan)?.receipt(operation, acknowledge)
+) -> Result<Option<TransferReceipt>, CommandError> {
+    Ok(grants.plan(plan)?.receipt(operation, acknowledge))
 }
 
 fn unavailable() -> CommandError {
@@ -291,9 +338,13 @@ impl TransferGrants {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         plans.generation = plans.generation.wrapping_add(1);
-        plans.live.clear();
+        let retired = std::mem::take(&mut plans.live);
         plans.picked.clear();
         plans.held = 0;
+        drop(plans);
+        for plan in retired.into_values() {
+            plan.retire();
+        }
     }
 
     fn retain_selection(
@@ -398,6 +449,8 @@ impl TransferGrants {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len();
+            drop(plans);
+            released.retire();
         }
         Ok(id)
     }
@@ -563,15 +616,57 @@ impl TransferPlan {
         }
     }
 
-    pub(super) fn stage(&self, files: &Files, row: u64, local: Option<&Arc<TransferDirectory>>) {
+    pub(super) fn directory_work(
+        &self,
+        files: &Arc<Files>,
+        row: u64,
+        work_path: String,
+        local: Option<&Arc<TransferDirectory>>,
+    ) -> Result<DirectoryWork, CommandError> {
+        // Only store paths the planner can use on its next bounded request.
+        let id = checked(&work_path).and_then(|_| u32::try_from(row).map_err(invalid));
+        let id = match id {
+            Ok(id) => id,
+            Err(error) => {
+                files.cancel(row);
+                return Err(error);
+            }
+        };
         let mut stages = self
             .stages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if stages.len() >= tauminus_app::MAX_QUEUED {
-            stages.retain(|&id, _| files.unsealed_directory(id));
+        if stages.retired {
+            // Preparation may finish after the document gave up its plan.
+            drop(stages);
+            files.cancel(row);
+            return Err(unavailable());
         }
-        stages.insert(row, local.map(Arc::downgrade));
+        if stages.rows.len() >= tauminus_app::MAX_QUEUED {
+            stages.rows.retain(|&id, _| files.unsealed_directory(id));
+        }
+        stages.files = Arc::downgrade(files);
+        stages.rows.insert(row, local.map(Arc::downgrade));
+        Ok(DirectoryWork { id, work_path })
+    }
+
+    fn retire(&self) {
+        let mut stages = self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stages.retired = true;
+        let files = stages.files.upgrade();
+        let rows = std::mem::take(&mut stages.rows);
+        drop(stages);
+        if let Some(files) = files
+            && !rows.is_empty()
+        {
+            // Reload runs on the GUI thread. Queue cleanup needs the application runtime.
+            tauri::async_runtime::spawn(async move {
+                files.cancel_many(&rows.into_keys().collect::<Vec<_>>());
+            });
+        }
     }
 
     pub(super) fn seal(
@@ -585,11 +680,11 @@ impl TransferPlan {
             .stages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !stages.contains_key(&row) {
+        if !stages.rows.contains_key(&row) {
             return Err(unavailable());
         }
         files.seal_directory(row, children.into_iter().map(u64::from).collect())?;
-        stages.remove(&row);
+        stages.rows.remove(&row);
         Ok(())
     }
 
@@ -606,6 +701,7 @@ impl TransferPlan {
                 .stages
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rows
                 .get(&row)
                 .and_then(Option::as_ref)
                 .and_then(std::sync::Weak::upgrade)
@@ -695,6 +791,7 @@ impl TransferPlan {
                     .stages
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rows
                     .contains_key(&row)
             {
                 return Err(unavailable());
@@ -894,22 +991,25 @@ mod tests {
         let other = TransferPlan::default();
         first.begin_enqueue(Some(1)).unwrap();
         assert!(first.begin_enqueue(Some(1)).is_err());
-        assert_eq!(first.receipt(1, true).unwrap(), None);
+        assert!(first.receipt(1, true).is_none());
         assert_eq!(first.finish_enqueue(Some(1), Ok(42)).unwrap(), 42);
-        assert_eq!(first.receipt(1, false).unwrap(), Some(42));
-        assert_eq!(other.receipt(1, false).unwrap(), None);
+        assert!(matches!(
+            first.receipt(1, false),
+            Some(TransferReceipt::File { id: 42 })
+        ));
+        assert!(other.receipt(1, false).is_none());
         for id in 2..=256 {
             first.begin_enqueue(Some(id)).unwrap();
         }
         assert!(first.begin_enqueue(Some(257)).is_err());
-        assert_eq!(first.receipt(1, true).unwrap(), None);
-        assert_eq!(first.receipt(1, false).unwrap(), None);
+        assert!(first.receipt(1, true).is_none());
+        assert!(first.receipt(1, false).is_none());
         first.begin_enqueue(Some(257)).unwrap();
-        let failure = invalid("fixture refused");
+        let failure = CommandError::new(ErrorCode::Busy, "fixture refused");
         assert!(first.finish_enqueue(Some(257), Err(failure)).is_err());
-        assert_eq!(
-            first.receipt(257, false).unwrap_err().message,
-            "fixture refused"
+        assert!(
+            matches!(first.receipt(257, false), Some(TransferReceipt::Failed { error })
+            if error.code == ErrorCode::Busy && error.message == "fixture refused")
         );
     }
     fn notes(name: &str, access: TransferAccess) -> Selection {

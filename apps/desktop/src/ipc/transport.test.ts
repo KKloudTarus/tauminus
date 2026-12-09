@@ -321,7 +321,8 @@ it.each(["direct", "fallback"] as const)(
         .mockImplementation(async (plan, operation, acknowledge) => {
           if (plan !== 17) throw new Error("Wrong plan");
           if (acknowledge) issued.delete(operation);
-          return { status: "ok", data: issued.get(operation) ?? null };
+          const id = issued.get(operation);
+          return { status: "ok", data: id === undefined ? null : { kind: "file", id } };
         });
       const result = tauriFiles.localCopy("/notes", "/dest");
       if (transport === "fallback") {
@@ -420,6 +421,48 @@ it.each(["direct", "fallback"] as const)(
     }
   },
 );
+
+it.each([
+  ["direct", "local_change", "transferMkdir"],
+  ["direct", "sftp_change", "transferMkdir"],
+  ["direct", "local_change", "sealDirectory"],
+  ["fallback", "local_change", "transferMkdir"],
+  ["fallback", "sftp_change", "transferMkdir"],
+  ["fallback", "local_change", "sealDirectory"],
+] as const)("bounds the %s %s %s completion", async (transport, cmd, kind) => {
+  vi.useFakeTimers();
+  try {
+    const posts = vi.fn<() => void>();
+    const receiver = fixture(async (_url, options) => {
+      if (options?.method === "HEAD") {
+        if (transport === "fallback") throw new Error("offline");
+        return new Response(null, { status: 405 });
+      }
+      posts();
+      return new Promise<Response>(() => {});
+    });
+    const sent = receiver.send({
+      cmd,
+      callback: 1,
+      error: 2,
+      payload: { plan: 17, operation: 8, change: { kind } },
+    });
+    if (transport === "fallback") {
+      await sent;
+      const head = await take(receiver);
+      receiver.evaluate(nativeSignal(receiver.epoch, head.ticket, 1, "accepted"));
+    } else await vi.waitUntil(() => posts.mock.calls.length === 1);
+    await vi.advanceTimersByTimeAsync(120000);
+    await sent;
+    expect(receiver.runCallback).toHaveBeenCalledExactlyOnceWith(
+      2,
+      expect.objectContaining({ code: "unconfirmed" }),
+    );
+    expect(posts).toHaveBeenCalledTimes(transport === "direct" ? 1 : 0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each(["direct", "fallback"] as const)(
   "keeps an interactive %s transfer approval open",

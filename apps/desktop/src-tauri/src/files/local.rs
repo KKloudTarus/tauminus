@@ -24,10 +24,21 @@ pub(crate) async fn local_change(
     files: State<'_, Arc<Files>>,
     change: ChangeSpec,
     plan: u32,
+    operation: Option<u32>,
 ) -> Result<Option<super::DirectoryWork>, CommandError> {
     let grants = grants.plan(plan)?;
+    grants.begin_change(&change, operation)?;
+    let result = change_local(&grants, &files, change).await;
+    grants.finish_change(operation, result)
+}
+
+async fn change_local(
+    grants: &TransferPlan,
+    files: &Arc<Files>,
+    change: ChangeSpec,
+) -> Result<Option<super::DirectoryWork>, CommandError> {
     if let ChangeSpec::SealDirectory { id, children } = change {
-        grants.seal(&files, id, children)?;
+        grants.seal(files, id, children)?;
         return Ok(None);
     }
     let sources: Vec<_> = match &change {
@@ -54,7 +65,7 @@ pub(crate) async fn local_change(
             .ok_or_else(|| invalid("Missing file name"))?;
         tauminus_domain::native_transfer_name(name, tauminus_domain::LocalOs::current())
             .map_err(invalid)?;
-        let folder = grants.folder(&files, parent)?.0;
+        let folder = grants.folder(files, parent)?.0;
         let child = folder.child(name);
         child
             .to_str()
@@ -67,7 +78,7 @@ pub(crate) async fn local_change(
     match &mut change {
         ChangeSpec::TransferMkdir { parent, name, .. } => {
             checked(name)?;
-            let (folder, directory) = grants.folder(&files, checked(parent)?)?;
+            let (folder, directory) = grants.folder(files, checked(parent)?)?;
             published = Some((folder.child(name), directory));
             folder
                 .to_str()
@@ -87,7 +98,7 @@ pub(crate) async fn local_change(
                 .parent()
                 .and_then(Path::to_str)
                 .ok_or_else(|| invalid("Missing source folder"))?;
-            let (_, folder) = grants.folder(&files, parent)?;
+            let (_, folder) = grants.folder(files, parent)?;
             return folder
                 .rename_child(from_path, Path::new(to))
                 .map(|()| None)
@@ -109,11 +120,9 @@ pub(crate) async fn local_change(
                     return Err(error.into());
                 }
             };
-            grants.stage(&files, id, Some(&directory));
-            Ok(Some(super::DirectoryWork {
-                id: u32::try_from(id).map_err(invalid)?,
-                work_path,
-            }))
+            grants
+                .directory_work(files, id, work_path, Some(&directory))
+                .map(Some)
         }
         None => Ok(None),
     }

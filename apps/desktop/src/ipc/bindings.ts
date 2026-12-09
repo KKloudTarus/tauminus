@@ -770,20 +770,20 @@ export const commands = {
 	/**  A remote folder's entries, at most 100 000. */
 	sftpList: (id: number, path: string) => typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
 	/**  One change to the server's files. */
-	sftpChange: (id: number, change: ChangeSpec, plan: number) => typedError<{
+	sftpChange: (id: number, change: ChangeSpec, plan: number, operation: number | null) => typedError<{
 	id: number,
 	workPath: string,
-} | null, CommandError>(__TAURI_INVOKE("sftp_change", { id, change, plan })),
+} | null, CommandError>(__TAURI_INVOKE("sftp_change", { id, change, plan, operation })),
 	/**  Local changes initiated in a file pane. Removing a directory requires it to be empty. */
-	localChange: (change: ChangeSpec, plan: number) => typedError<{
+	localChange: (change: ChangeSpec, plan: number, operation: number | null) => typedError<{
 	id: number,
 	workPath: string,
-} | null, CommandError>(__TAURI_INVOKE("local_change", { change, plan })),
+} | null, CommandError>(__TAURI_INVOKE("local_change", { change, plan, operation })),
 	/**  Opens the native multi-file or folder picker for a local transfer source. */
 	transferPick: (folder: boolean) => typedError<string[], CommandError>(__TAURI_INVOKE("transfer_pick", { folder })),
 	transferAuthorize: (id: number | null, paths: string[], access: TransferAccess, plan: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_authorize", { id, paths, access, plan })),
 	/**  Reads or acknowledges an existing enqueue receipt; this command never starts work. */
-	transferReceipt: (plan: number, operation: number, acknowledge: boolean) => typedError<number | null, CommandError>(__TAURI_INVOKE("transfer_receipt", { plan, operation, acknowledge })),
+	transferReceipt: (plan: number, operation: number, acknowledge: boolean) => typedError<{ kind: "file"; id: number } | { kind: "directory"; work: DirectoryWork } | { kind: "sealed" } | { kind: "failed"; error: CommandError } | null, CommandError>(__TAURI_INVOKE("transfer_receipt", { plan, operation, acknowledge })),
 	/**  Queues a local file through the same anchored reader used for project downloads. */
 	transferLocal: (path: string, into: string, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into, plan, operation })),
 	/**  A folder on this machine. Links are listed as links, not followed. */
@@ -4193,6 +4193,9 @@ export type TransferAccess = "read" | "write";
 export type TransferProtocolView = "zmodem" | 
 /**  trzsz (ADR 0031). */
 "trzsz";
+
+/**  A completed mutation. Lookup failures remain errors of the receipt command. */
+export type TransferReceipt = { kind: "file"; id: number } | { kind: "directory"; work: DirectoryWork } | { kind: "sealed" } | { kind: "failed"; error: CommandError };
 
 export type TransferRecoveryView = { kind: "local"; record: string; destination: string; original: string; published: boolean } | { kind: "remote"; record: string; host: string; destination: string; original: string; published: boolean } | { kind: "unavailableHost"; host: string | null; destination: string; original: string; record: string; published: boolean } | { kind: "unreadable"; record: string } | { kind: "more"; directory: string };
 

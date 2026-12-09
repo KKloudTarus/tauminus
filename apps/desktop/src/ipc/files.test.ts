@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tauriFiles, withFileAccess, type FilesClient } from "./files.ts";
 import { fakeFiles } from "./fake-files.ts";
-import { commands } from "./bindings.ts";
+import { commands, type ChangeSpec } from "./bindings.ts";
 
 const requests = [{ session: null, paths: ["/notes"], access: "read" as const }];
 
@@ -116,7 +116,7 @@ it("retires a plan and reports an unconfirmed transfer when its receipt stays un
     });
     const receipt = vi
       .spyOn(commands, "transferReceipt")
-      .mockResolvedValue({ status: "ok", data: null });
+      .mockResolvedValue({ status: "error", error: { code: "unavailable", message: "offline" } });
     const outcome = tauriFiles.localCopy("/notes", "/dest").catch((cause: unknown) => cause);
     await vi.advanceTimersByTimeAsync(1500);
     expect(await outcome).toMatchObject({
@@ -130,4 +130,104 @@ it("retires a plan and reports an unconfirmed transfer when its receipt stays un
     vi.restoreAllMocks();
     vi.useRealTimers();
   }
+});
+
+describe("transfer operation receipts", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it.each(["file", "failed"] as const)(
+    "retries a busy lookup and recovers the recorded %s outcome",
+    async (kind) => {
+      const client = tauriFiles.forPlan!(17);
+      const mutation = vi.spyOn(commands, "transferLocal").mockResolvedValue({
+        status: "error",
+        error: { code: "unconfirmed", message: "lost reply" },
+      });
+      const receipt = vi
+        .spyOn(commands, "transferReceipt")
+        .mockResolvedValueOnce({ status: "error", error: { code: "busy", message: "lookup busy" } })
+        .mockResolvedValueOnce({
+          status: "ok",
+          data:
+            kind === "file"
+              ? { kind, id: 42 }
+              : { kind, error: { code: "busy", message: "transfer queue was full" } },
+        })
+        .mockResolvedValue({ status: "ok", data: null });
+      const result = client.localCopy("/notes", "/dest").catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1500);
+      const recordedError = expect.objectContaining({
+        code: "busy",
+        message: "transfer queue was full",
+      });
+      expect(await result).toEqual(kind === "file" ? 42 : recordedError);
+      expect(mutation).toHaveBeenCalledOnce();
+      expect(receipt.mock.calls.map((call) => call[2])).toEqual([false, false, true]);
+    },
+  );
+
+  it.each(["local", "remote"] as const)(
+    "recovers the %s private directory and its seal without repeating either",
+    async (destination) => {
+      const lost = {
+        status: "error",
+        error: { code: "unconfirmed", message: "lost reply" },
+      } as const;
+      const local = vi.spyOn(commands, "localChange").mockResolvedValue(lost);
+      const remote = vi.spyOn(commands, "sftpChange").mockResolvedValue(lost);
+      const work = { id: 44, workPath: "/chosen/.staging" };
+      const receipt = vi
+        .spyOn(commands, "transferReceipt")
+        .mockResolvedValueOnce({
+          status: "error",
+          error: { code: "unavailable", message: "lookup unavailable" },
+        })
+        .mockResolvedValueOnce({ status: "ok", data: { kind: "directory", work } })
+        .mockResolvedValueOnce({ status: "ok", data: null })
+        .mockResolvedValueOnce({ status: "ok", data: { kind: "sealed" } })
+        .mockResolvedValue({ status: "ok", data: null });
+      const authorize = vi
+        .spyOn(commands, "transferAuthorize")
+        .mockResolvedValue({ status: "ok", data: 17 });
+      const prepare: ChangeSpec = {
+        kind: "transferMkdir",
+        parent: "/chosen",
+        name: "folder",
+        local_source: true,
+        mode: null,
+      };
+      const transfer = withFileAccess(tauriFiles, requests, async (client) => {
+        const result = await (destination === "remote"
+          ? client.change(4, prepare)
+          : client.localChange(prepare));
+        expect(result).toEqual(work);
+        await expect(
+          client.localChange({ kind: "sealDirectory", id: work.id, children: [] }),
+        ).resolves.toBeUndefined();
+      });
+      await vi.advanceTimersByTimeAsync(1500);
+      await transfer;
+      expect(local).toHaveBeenCalledTimes(destination === "local" ? 2 : 1);
+      expect(remote).toHaveBeenCalledTimes(destination === "remote" ? 1 : 0);
+      const operation =
+        destination === "local" ? local.mock.calls[0]![2] : remote.mock.calls[0]![3];
+      const seal = local.mock.calls.at(-1)![2];
+      expect(operation).toBeTypeOf("number");
+      expect(seal).not.toBe(operation);
+      expect(receipt.mock.calls).toEqual([
+        [17, operation, false],
+        [17, operation, false],
+        [17, operation, true],
+        [17, seal, false],
+        [17, seal, true],
+      ]);
+      expect(authorize.mock.calls.at(-1)).toEqual([null, [], "read", 17]);
+    },
+  );
 });

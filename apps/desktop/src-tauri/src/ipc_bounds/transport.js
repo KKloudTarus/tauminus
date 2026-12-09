@@ -67,6 +67,10 @@
       let val = original;
       if (val && typeof val === "object" && typeof val.__TAURI_TO_IPC_KEY__ === "function")
         val = val.__TAURI_TO_IPC_KEY__();
+      // Only directory preparation and sealing carry an operation ID on these
+      // commands. Observe the serialized field without re-reading the payload.
+      if (name === "operation" && this === value && (item.cmd === "local_change" || item.cmd === "sftp_change"))
+        item.transferReceipt = Number.isInteger(val) && val > 0;
       const remaining = room(item) - item.size;
       if (val instanceof Map) {
         if (val.size > 65536 || val.size > remaining / 4) throw busy();
@@ -308,9 +312,9 @@
     try {
       item.headers = boundedHeaders(options?.headers);
       if (checkpoint) item.headers.set("x-tauminus-checkpoint-order", checkpointDocument + "-" + sequence);
-      capture(item, payload);
       item.transferReceipt = cmd === "transfer_receipt" ||
         ["transfer_local", "transfer_download", "transfer_upload", "transfer_copy", "transfer_sftp_file"].includes(cmd);
+      capture(item, payload);
       // Only the empty-path variant releases an already-issued native plan.
       // Inspect the captured wire so interactive approvals keep their open deadline.
       if (cmd === "transfer_authorize" && typeof item.wire === "string" && item.wire.length <= 256) {

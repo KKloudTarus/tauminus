@@ -6,6 +6,7 @@ import { Channel } from "@tauri-apps/api/core";
 import {
   type ChangeSpec,
   type ConflictChoiceSpec,
+  type DirectoryWork,
   type DroppedFiles,
   type EntryView,
   type Listing,
@@ -13,6 +14,7 @@ import {
   type SftpCopySpec,
   type TransferView,
   type TransferRecoveryView,
+  type TransferReceipt,
   commands,
 } from "./bindings.ts";
 import { type PromptHandler, SessionCommandError, promptChannel } from "./sessions.ts";
@@ -198,10 +200,13 @@ const authorize: NonNullable<FilesClient["authorize"]> = (session, paths, access
 
 let nextEnqueue = 0;
 
-async function enqueue(
+type CompletedTransfer = Exclude<TransferReceipt, { kind: "failed" }>;
+
+async function transferOperation<T>(
   plan: number,
-  submit: (operation: number) => Result<number>,
-): Promise<number> {
+  submit: (operation: number) => Result<T>,
+  recover: (receipt: CompletedTransfer) => T,
+): Promise<T> {
   if (nextEnqueue === 0xffff_ffff) {
     throw new SessionCommandError({
       code: "limit_reached",
@@ -217,13 +222,16 @@ async function enqueue(
     for (const delay of [0, 250, 1000]) {
       // oxlint-disable-next-line no-await-in-loop -- give the original native command time to complete.
       if (delay) await new Promise<void>((done) => setTimeout(done, delay));
+      let receipt: TransferReceipt | null;
       try {
         // oxlint-disable-next-line no-await-in-loop -- poll the receipt without resubmitting the action.
-        const job = await unwrap(commands.transferReceipt(plan, operation, false));
-        if (job !== null) return job;
-      } catch (cause) {
-        if (!(cause instanceof SessionCommandError) || cause.code !== "unconfirmed") throw cause;
+        receipt = await unwrap(commands.transferReceipt(plan, operation, false));
+      } catch {
+        // An error of the lookup says nothing about the original submission.
+        continue;
       }
+      if (receipt?.kind === "failed") throw new SessionCommandError(receipt.error);
+      if (receipt) return recover(receipt);
     }
     throw new SessionCommandError({
       code: "unconfirmed",
@@ -233,6 +241,28 @@ async function enqueue(
     // A missing acknowledgement can leave only bounded metadata until this plan retires.
     void commands.transferReceipt(plan, operation, true).catch(() => {});
   }
+}
+
+function enqueue(plan: number, submit: (operation: number) => Result<number>): Promise<number> {
+  return transferOperation(plan, submit, (receipt) => {
+    if (receipt.kind !== "file") throw new Error("Invalid file transfer receipt.");
+    return receipt.id;
+  });
+}
+
+async function changeFiles(
+  plan: number,
+  change: ChangeSpec,
+  submit: (operation: number | null) => Result<DirectoryWork | null>,
+): Promise<DirectoryWork | undefined> {
+  if (change.kind !== "transferMkdir" && change.kind !== "sealDirectory")
+    return (await unwrap(submit(null))) ?? undefined;
+  const result = await transferOperation(plan, submit, (receipt) => {
+    if (change.kind === "transferMkdir" && receipt.kind === "directory") return receipt.work;
+    if (change.kind === "sealDirectory" && receipt.kind === "sealed") return null;
+    throw new Error("Invalid folder transfer receipt.");
+  });
+  return result ?? undefined;
 }
 
 function transferLocations(
@@ -263,9 +293,8 @@ function filesClient(plan?: number): FilesClient {
     close: (id) => commands.sftpClose(id).then(() => {}),
     list: (id, path) => unwrap(commands.sftpList(id, path)),
     change: (id, change) =>
-      selected(
-        changeLocations(id, change),
-        async (p) => (await unwrap(commands.sftpChange(id, change, p))) ?? undefined,
+      selected(changeLocations(id, change), (p) =>
+        changeFiles(p, change, (operation) => commands.sftpChange(id, change, p, operation)),
       ),
     localList: (path) => unwrap(commands.localList(path)),
     localEntry: (path) => unwrap(commands.localEntry(path)),
@@ -275,9 +304,8 @@ function filesClient(plan?: number): FilesClient {
       ),
     localHome: () => unwrap(commands.localHome()),
     localChange: (change) =>
-      selected(
-        changeLocations(null, change),
-        async (p) => (await unwrap(commands.localChange(change, p))) ?? undefined,
+      selected(changeLocations(null, change), (p) =>
+        changeFiles(p, change, (operation) => commands.localChange(change, p, operation)),
       ),
     pick: (folder) => unwrap(commands.transferPick(folder)),
     localCopy: (path, into) =>

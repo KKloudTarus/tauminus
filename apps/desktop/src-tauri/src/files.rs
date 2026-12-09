@@ -415,7 +415,7 @@ pub(crate) enum ChangeSpec {
 }
 
 /// One change to the server's files.
-#[derive(Debug, Serialize, Type)]
+#[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DirectoryWork {
     pub(crate) id: u32,
@@ -431,11 +431,23 @@ pub(crate) async fn sftp_change(
     id: u32,
     change: ChangeSpec,
     plan: u32,
+    operation: Option<u32>,
 ) -> Result<Option<DirectoryWork>, CommandError> {
     let grants = grants.plan(plan)?;
-    check_sftp_change(&grants, &files, id, &change).await?;
+    grants.begin_change(&change, operation)?;
+    let result = change_remote(&grants, &files, id, &change).await;
+    grants.finish_change(operation, result)
+}
+
+async fn change_remote(
+    grants: &grants::TransferPlan,
+    files: &Arc<Files>,
+    id: u32,
+    change: &ChangeSpec,
+) -> Result<Option<DirectoryWork>, CommandError> {
+    check_sftp_change(grants, files, id, change).await?;
     let sftp = || files.sftp(session(id));
-    let result = match &change {
+    let result = match change {
         ChangeSpec::Mkdir { path } => {
             let path = checked(path)?;
             sftp()?.mkdir(path).await
@@ -466,11 +478,7 @@ pub(crate) async fn sftp_change(
                     *interactive,
                 )
                 .await?;
-            grants.stage(&files, row, None);
-            return Ok(Some(DirectoryWork {
-                id: u32::try_from(row).map_err(invalid)?,
-                work_path,
-            }));
+            return grants.directory_work(files, row, work_path, None).map(Some);
         }
         ChangeSpec::SealDirectory { .. } => {
             return Err(invalid("Seal the copy through the transfer queue"));

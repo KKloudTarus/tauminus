@@ -121,10 +121,8 @@ fn a_local_file_copies_between_paths_returned_by_native_listings() {
             Some(37),
         )
         .unwrap();
-        assert_eq!(
-            grants.plan(plan).unwrap().receipt(37, false).unwrap(),
-            Some(id)
-        );
+        assert!(matches!(grants.plan(plan).unwrap().receipt(37, false),
+            Some(grants::TransferReceipt::File { id: queued }) if queued == id));
         let files = app.state::<Arc<Files>>();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -516,7 +514,6 @@ async fn remote_folder_component_uses_the_download_name_policy() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(unix)]
 async fn wait_for_transfer_status(files: &Files, id: u32, status: TransferStatus) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while !files
@@ -529,6 +526,61 @@ async fn wait_for_transfer_status(files: &Files, id: u32, status: TransferStatus
     })
     .await
     .unwrap_or_else(|_| panic!("waiting for {status:?}: {:?}", files.transfers()));
+}
+
+#[test]
+fn retiring_a_plan_discards_only_its_unsealed_private_directory() {
+    use tauri::Manager as _;
+
+    let (app, _scratch) = crate::ipc_tests::app("unconfirmed-directory");
+    let root =
+        std::env::temp_dir().join(format!("pane-unconfirmed-directory-{}", std::process::id()));
+    let source = root.join("source");
+    let dest = root.join("dest");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    tauri::async_runtime::block_on(async {
+        let registry = app.state::<TransferGrants>();
+        let plan = registry.selected_plan(&source, &dest);
+        let held = registry.plan(plan).unwrap();
+        let work = local::local_change(
+            app.state(),
+            app.state(),
+            ChangeSpec::TransferMkdir {
+                interactive: false,
+                parent: dest.to_str().unwrap().into(),
+                name: "folder".into(),
+                local_source: true,
+                source_sessions: vec![],
+                mode: None,
+                modified: None,
+            },
+            plan,
+            Some(6),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let files = app.state::<Arc<Files>>();
+        assert!(files.unsealed_directory(u64::from(work.id)));
+        assert!(Path::new(&work.work_path).is_dir());
+        registry.release_plan(Some(plan)).unwrap();
+        assert!(registry.plan(plan).is_err());
+        wait_for_transfer_status(&files, work.id, TransferStatus::Cancelled).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while Path::new(&work.work_path).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            held.directory_work(&files, u64::from(work.id), work.work_path.clone(), None)
+                .is_err()
+        );
+        assert!(!dest.join("folder").exists());
+    });
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -579,11 +631,14 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
                 modified: Some(1_600_000_000),
             },
             plan,
+            Some(81),
         )
         .await
         .unwrap()
         .unwrap();
         let work = Path::new(&folder.work_path);
+        assert!(matches!(grants.plan(plan).unwrap().receipt(81, false),
+            Some(grants::TransferReceipt::Directory { work }) if work.id == folder.id && work.work_path == folder.work_path));
         let folder = folder.id;
         assert!(!target.exists());
         assert_eq!(mode(work), 0o700);
@@ -608,9 +663,14 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
                 children: vec![file],
             },
             plan,
+            Some(82),
         )
         .await
         .unwrap();
+        assert!(matches!(
+            grants.plan(plan).unwrap().receipt(82, false),
+            Some(grants::TransferReceipt::Sealed)
+        ));
         grants.release_plan(Some(plan)).unwrap();
         wait_for_transfer_status(&files, file, TransferStatus::Failed).await;
         assert_eq!(mode(work), 0o700);
