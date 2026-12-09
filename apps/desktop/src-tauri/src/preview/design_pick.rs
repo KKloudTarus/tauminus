@@ -65,6 +65,8 @@ pub(super) fn pick<R: Runtime>(
                             let refusal = match text.as_str() {
                                 "!origin" => Some("The preview navigated. Pick the element again."),
                                 "!target" => Some("This element has no inspectable HTML container."),
+                                "!frame" => Some("This element is in an embedded frame. Pick an element in the main preview."),
+                                "!focused-frame" => Some("Keyboard focus is inside a protected frame. Click outside the frame and pick again."),
                                 "!protected" => Some("This element contains protected content. Pick a surrounding element."),
                                 "!hidden" => Some("This element is hidden or fully clipped."),
                                 "!depth" => Some("This element is too deeply nested to identify safely."),

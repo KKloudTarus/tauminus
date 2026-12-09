@@ -49,6 +49,8 @@ async function pickDesignElement(expectedOrigin) {
       css.visibility === "collapse" ||
       css.contentVisibility === "hidden" ||
       Number(css.opacity) === 0 ||
+      // Computed filters normalize percentages, calc() and CSS variables to numbers.
+      /(?:^|\s)opacity\(0%?\)(?=\s|$)/.test(css.filter) ||
       (clips(css.overflowX) && el.clientWidth === 0) ||
       (clips(css.overflowY) && el.clientHeight === 0)
     );
@@ -131,6 +133,7 @@ async function pickDesignElement(expectedOrigin) {
     return false;
   }
   function snapshot(el) {
+    if (el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement) return "!frame";
     // An SVG icon is often the hit target inside a button. Inspect its HTML
     // container; keep the SVG itself out of the serialized markup.
     for (let i = 0; el instanceof Element && !(el instanceof HTMLElement) && i < 32; i++) {
@@ -245,15 +248,19 @@ async function pickDesignElement(expectedOrigin) {
       cleanup();
       resolve("");
     }
-    function select(target) {
+    function select(x, y) {
       cleanup();
       try {
-        resolve(snapshot(target));
+        resolve(snapshot(document.elementFromPoint(x, y)));
       } catch (error) {
         reject(error);
       }
     }
     const release = globalThis.armDesignInput(select, cancel);
+    if (!release) {
+      resolve("!focused-frame");
+      return;
+    }
     const timer = setTimeout(cancel, 30000);
     globalThis.cancelDesignPick = cancel;
     window.addEventListener("pagehide", cancel, true);

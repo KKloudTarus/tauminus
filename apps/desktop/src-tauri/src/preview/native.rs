@@ -330,6 +330,7 @@ fn serve(
 <span style="display:inline-block;pointer-events:none;clip-path:ellipse(90% 100%)">visible-ellipse-label</span>
 <span style="position:relative;display:inline-block;width:100px;height:20px;clip-path:circle(2px at 2px 2px)"><span style="position:absolute;left:70px">unpainted-circle-corner</span></span>
 <span style="display:inline-block;overflow:hidden;transform:translate(2px,1px)">translated-visible-sample</span>
+<span style="filter:opacity(0)">filtered-private-sample</span><span>visible-filter-sibling</span>
 <span style="position:absolute;clip:rect(0 0 0 0)">legacy-clip-sample</span>
 <span style="clip-path:polygon(0 0,0 0,0 0)">polygon-sample</span>
 <span style="clip-path:inset(20% round 8px)">rounded-inset-sample</span>
@@ -342,6 +343,7 @@ fn serve(
 <input id="private-field" value="never-send-sample" style="position:absolute;left:150px;top:55px;width:75px;height:25px">
 <div id="deep" style="position:absolute;left:250px;top:55px"></div>
 <div id="wide" style="position:absolute;left:380px;top:55px"></div>
+<iframe id="embedded" src="/design-frame" title="Embedded form" style="position:absolute;left:470px;top:5px;width:120px;height:60px;border:0"></iframe>
 <button id="inspect" data-events="" data-presses="0" style="position:absolute;left:5px;top:55px">Inspect control</button><script>
 document.getElementById("shadow-host").attachShadow({mode:"open"}).innerHTML="<b>shadow view</b>";
 let nested=document.getElementById("deep");
@@ -363,6 +365,19 @@ fetch('/report?who=design-ready',{method:'POST',body:'true'});
             ),
         ),
         (_, "/probe") => ("200 OK", page(&format!("probe{}", probe_script(names)))),
+        (_, "/design-frame") => (
+            "200 OK",
+            page(
+                r#"<form data-submissions="0"><button>Submit</button></form><script>
+document.querySelector("form").addEventListener("submit", e => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  form.dataset.submissions = String(Number(form.dataset.submissions) + 1);
+  fetch("/report?who=frame-submit", {method:"POST", body:form.dataset.submissions});
+});
+</script>"#,
+            ),
+        ),
         (_, "/index.html") => (
             "200 OK",
             format!(
@@ -1202,6 +1217,15 @@ fn design_gesture(
     port: u16,
     point: Option<(f64, f64)>,
 ) -> Result<Option<String>, PreviewHostError> {
+    let receive = arm_design_pick(app, host, port);
+    finish_design_gesture(app, receive, point)
+}
+
+fn arm_design_pick(
+    app: &mut App<Wry>,
+    host: &TauriPreviewHost<Wry>,
+    port: u16,
+) -> tokio::sync::oneshot::Receiver<Result<Option<String>, PreviewHostError>> {
     let (send, mut receive) = tokio::sync::oneshot::channel();
     host.pick_element("preview-1", port, send).unwrap();
     let until = Instant::now() + Duration::from_secs(8);
@@ -1216,6 +1240,15 @@ fn design_gesture(
         }
         assert!(Instant::now() < until, "picker did not arm");
     }
+    receive
+}
+
+fn finish_design_gesture(
+    app: &mut App<Wry>,
+    mut receive: tokio::sync::oneshot::Receiver<Result<Option<String>, PreviewHostError>>,
+    point: Option<(f64, f64)>,
+) -> Result<Option<String>, PreviewHostError> {
+    let until = Instant::now() + Duration::from_secs(8);
     let mut input = Command::new("xdotool");
     match point {
         Some((x, y)) => {
@@ -1282,6 +1315,7 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 "{html}"
             );
             assert!(html.contains("Visible summary") && html.contains("visible-expanded-content"));
+            assert!(html.contains("visible-filter-sibling"), "{html}");
             assert!(
                 html.contains("narrow-visible-sample")
                     && html.contains("pointer-transparent-sample"),
@@ -1303,6 +1337,7 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 "reference-box-sample",
                 "unslotted-text-sample",
                 "unslotted-element-sample",
+                "filtered-private-sample",
                 "never-send-sample",
                 "canvas-fallback-sample",
                 "comment-sample",
@@ -1384,11 +1419,53 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 assert!(Instant::now() < end, "ordinary gesture events: {events}");
             }
             app.get_webview("main").unwrap().set_focus().unwrap();
+            let submissions = "document.querySelector('iframe').contentDocument.querySelector('form').dataset.submissions";
+            // The selected click must not run the embedded form's submit handler.
+            let refusal =
+                design_gesture(&mut app, &host, fixture.port, Some((495.0, 24.0))).unwrap_err();
+            assert!(refusal.0.contains("embedded frame"), "{refusal:?}");
+            assert_eq!(design_value(&mut app, &host, submissions), "0");
+            let point = screen_point(&app, bounds().x + 495.0, bounds().y + 24.0);
+            let click_frame = || {
+                assert!(
+                    Command::new("xdotool")
+                        .args(["mousemove", &point[0], &point[1], "click", "1"])
+                        .status()
+                        .unwrap()
+                        .success()
+                )
+            };
+            click_frame();
+            assert_eq!(next_report(&mut app, &fixture, "frame-submit", 5), 1);
+            assert_eq!(design_value(&mut app, &host, submissions), "1");
+            // Create a replacement document after arming. It must be protected
+            // immediately, then regain ordinary input after Escape.
+            let armed = arm_design_pick(&mut app, &host, fixture.port);
+            design_value(
+                &mut app,
+                &host,
+                "const old = document.querySelector('iframe'); old.replaceWith(old.cloneNode()); true",
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while design_value(
+                &mut app,
+                &host,
+                "!!document.querySelector('iframe').contentDocument?.querySelector('form')",
+            ) != "true"
+            {
+                assert!(Instant::now() < deadline, "replacement frame did not load");
+            }
+            let refusal = finish_design_gesture(&mut app, armed, Some((495.0, 24.0))).unwrap_err();
+            assert!(refusal.0.contains("embedded frame"), "{refusal:?}");
+            assert_eq!(design_value(&mut app, &host, submissions), "0");
             assert!(
                 design_gesture(&mut app, &host, fixture.port, None)
                     .unwrap()
                     .is_none()
             );
+            click_frame();
+            assert_eq!(next_report(&mut app, &fixture, "frame-submit", 5), 1);
+            assert_eq!(design_value(&mut app, &host, submissions), "1");
             design_value(
                 &mut app,
                 &host,
