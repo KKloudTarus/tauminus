@@ -1778,7 +1778,7 @@ export class TerminalController {
     let lookup = this.#readingDirectory;
     const match = await stableSuggestions(() => this.#typedLine(), COMMANDS, loadSpec);
     if (!match || request !== this.#completionRequest) return false;
-    const { line, typed, items } = match;
+    let { line, typed, items } = match;
     let validPath: (() => boolean) | undefined;
     if (
       dir &&
@@ -1793,7 +1793,7 @@ export class TerminalController {
       this.#marks.promptMarker === prompt &&
       items.length < MAX_SUGGESTIONS
     ) {
-      const query = pathQuery(line, typed, dir.path, scope.root);
+      let query = pathQuery(line, typed, dir.path, scope.root);
       if (query) {
         const current = () => {
           const now = paths.current();
@@ -1804,7 +1804,6 @@ export class TerminalController {
             this.#session === session &&
             this.#promptDirectory === dir &&
             this.#marks.promptMarker === prompt &&
-            this.#typedLine() === line &&
             now?.project === scope.project &&
             now.root === scope.root &&
             now.host === scope.host
@@ -1822,7 +1821,8 @@ export class TerminalController {
             await lookup.result.catch(() => {});
             lookup = undefined;
           }
-          if (request !== this.#completionRequest || !current()) return false;
+          if (request !== this.#completionRequest || !current() || this.#typedLine() === undefined)
+            return false;
           if (!lookup) {
             lookup = {
               directory: dir,
@@ -1834,15 +1834,31 @@ export class TerminalController {
             this.#readingDirectory = lookup;
           }
           const result = await lookup.result;
-          if (current()) {
-            const names = new Set(items.map((item) => item.name));
-            items.push(
-              ...pathSuggestions(query, result.entries, MAX_SUGGESTIONS - items.length).filter(
-                (item) => !names.has(item.name),
-              ),
-            );
-            validPath = current;
+          if (request !== this.#completionRequest || !current()) return false;
+          if (this.#typedLine() !== line) {
+            // A key sent before the shortcut may only have echoed while the directory
+            // was loading. Reuse these names only for an extension of that same argument.
+            const echoed = await stableSuggestions(() => this.#typedLine(), COMMANDS, loadSpec);
+            if (
+              !echoed ||
+              request !== this.#completionRequest ||
+              !current() ||
+              !echoed.line.startsWith(line) ||
+              echoed.typed.current !== typed.current + echoed.line.slice(line.length)
+            )
+              return false;
+            const next = pathQuery(echoed.line, echoed.typed, dir.path, scope.root);
+            if (!next || next.folder !== query.folder) return false;
+            query = next;
+            ({ line, typed, items } = echoed);
           }
+          const names = new Set(items.map((item) => item.name));
+          items.push(
+            ...pathSuggestions(query, result.entries, MAX_SUGGESTIONS - items.length).filter(
+              (item) => !names.has(item.name),
+            ),
+          );
+          validPath = current;
         } catch {
           // A closed SFTP link, revoked scope or oversized listing leaves the static entries usable.
         }

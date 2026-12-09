@@ -40,6 +40,15 @@ describe("path completion", () => {
     ).toEqual(["lib++/libstdc++.so"]);
   });
 
+  it("keeps a literal equals inside arguments and leaves shell expansion to the shell", () => {
+    const first = query("cat year")!;
+    expect(pathSuggestions(first, [entry("year=2026", "dir")], 1)[0]?.name).toBe("year=2026/");
+    expect(query("cat year=2026/pa")?.folder).toBe("src/year=2026");
+    expect(query("cat =cmd")).toBeUndefined();
+    expect(query("X=7 y")).toBeUndefined();
+    expect(pathSuggestions(query("cat ")!, [entry("=cmd")], 1)).toEqual([]);
+  });
+
   it.each([
     "cat ../na",
     "cat $HOME/na",

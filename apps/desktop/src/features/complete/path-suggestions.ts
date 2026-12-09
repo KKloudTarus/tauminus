@@ -26,6 +26,19 @@ export interface DirectoryReport {
   path: string;
 }
 
+/** Compare address literals without resolving names or changing the selected transport. */
+function hostKey(host: string): string | undefined {
+  const name = host.toLowerCase();
+  if (!name.includes(":")) return /^[a-z0-9.-]+$/u.test(name) ? name : undefined;
+  const literal = name.startsWith("[") && name.endsWith("]") ? name.slice(1, -1) : name;
+  if (!/^[a-f0-9:.]+$/u.test(literal)) return undefined;
+  try {
+    return new URL("http://[" + literal + "]/").hostname;
+  } catch {
+    return undefined;
+  }
+}
+
 /** OSC 7 is a file URI from the shell. Never resolve its authority or use it to select a host. */
 export function directoryReport(data: string): DirectoryReport | undefined {
   if (data.length > 4096) return undefined;
@@ -35,7 +48,8 @@ export function directoryReport(data: string): DirectoryReport | undefined {
     const path = decodeURIComponent(parts[2]!);
     if (/[\p{Cc}\p{Cf}]/u.test(path) || path.split("/").includes("..") || path.startsWith("//"))
       return undefined;
-    return { authority: parts[1]!.toLowerCase(), path };
+    const authority = parts[1] ? hostKey(parts[1]) : "";
+    return authority === undefined ? undefined : { authority, path };
   } catch {
     return undefined;
   }
@@ -48,8 +62,7 @@ export function matchesAuthority(
 ): boolean {
   return (
     report.authority !== "" &&
-    (report.authority === initialHost ||
-      report.authority === (scope.host?.toLowerCase() ?? "localhost"))
+    (report.authority === initialHost || report.authority === hostKey(scope.host ?? "localhost"))
   );
 }
 
@@ -77,10 +90,10 @@ export function pathQuery(
   root: string,
 ): PathQuery | undefined {
   if (
-    !typed.words.length ||
+    !typed.words.some((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) ||
     typed.quoted ||
-    !/^[\p{L}\p{N}_./:+@,% -]+$/u.test(line) ||
-    typed.current.startsWith("-") ||
+    !/^[\p{L}\p{N}_./:+@,%= -]+$/u.test(line) ||
+    /^[=-]/u.test(typed.current) ||
     typed.current.startsWith("//") ||
     typed.current.split("/").includes("..")
   )
@@ -130,11 +143,11 @@ export function pathSuggestions(
     if (
       (kind !== "file" && kind !== "dir") ||
       !rawName.startsWith(query.prefix) ||
-      !/^[\p{L}\p{N}_.:+@,%-]+$/u.test(rawName) ||
+      !/^[\p{L}\p{N}_.:+@,%=-]+$/u.test(rawName) ||
       rawName === "." ||
       rawName === ".." ||
       (!query.prefix.startsWith(".") && rawName.startsWith(".")) ||
-      (!query.base && rawName.startsWith("-"))
+      (!query.base && /^[=-]/u.test(rawName))
     )
       continue;
     items.push({

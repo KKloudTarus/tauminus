@@ -246,7 +246,10 @@ directory. It offers ordinary unquoted argument words, excluding links,
 parent traversal and names needing shell quoting. Literal punctuation such as the plus signs in
 `libstdc++.so` is supported. Hidden entries need a dot prefix.
 
-The menu holds at most 50 entries including the static results. Accepting a
+On a slow connection, the newest shortcut can reuse the same folder listing
+when the shell echoes the rest of that argument. A fresh prompt or a different
+project or folder invalidates the result. The menu holds at most 50 entries
+including the static results. Accepting a
 directory adds a slash so the user can complete the next component. Accepting
 a file adds a space. Both use the typed-input send gate without Enter and
 recheck the session, prompt, line, current directory and project. With the
