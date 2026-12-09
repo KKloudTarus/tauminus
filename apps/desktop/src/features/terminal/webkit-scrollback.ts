@@ -57,6 +57,8 @@ type Viewport = {
 };
 
 type DomRowFactory = {
+  _coreBrowserService: { isFocused: boolean };
+  _coreService: { isCursorInitialized: boolean; isCursorHidden: boolean };
   _selectionStart?: [number, number];
   _selectionEnd?: [number, number];
   _themeService: {
@@ -83,6 +85,7 @@ type DomRowFactory = {
 type DomRenderer = {
   _rowFactory: DomRowFactory;
   _rowElements: HTMLDivElement[];
+  _handleOptionsChanged(): void;
   clear(): void;
   dispose(): void;
   handleCharSizeChanged(): void;
@@ -423,13 +426,15 @@ function reuseRenderedRows(core: BrowserCore): void {
   if (
     !renderer ||
     typeof renderer._rowFactory?.createRow !== "function" ||
-    !Array.isArray(renderer._rowElements)
+    !Array.isArray(renderer._rowElements) ||
+    typeof renderer._handleOptionsChanged !== "function"
   )
     return;
 
   const factory = renderer._rowFactory;
   const decorations = factory._decorationService._decorations;
   const createRow = factory.createRow.bind(factory);
+  const optionsChanged = renderer._handleOptionsChanged.bind(renderer);
   const resize = renderer.handleResize.bind(renderer);
   const clear = renderer.clear.bind(renderer);
   const charSizeChanged = renderer.handleCharSizeChanged.bind(renderer);
@@ -437,7 +442,15 @@ function reuseRenderedRows(core: BrowserCore): void {
   const inspected = new WeakSet<HTMLDivElement>();
   const rows = new Map<
     number,
-    { cells: Uint32Array; colors: object; width: number; nodes: HTMLSpanElement[] }
+    {
+      cells: Uint32Array;
+      colors: object;
+      width: number;
+      nodes: HTMLSpanElement[];
+      cursorColumn: number;
+      cursorVisible: boolean;
+      inactiveStyle: string | undefined;
+    }
   >();
 
   function guardReplacement(elements: readonly HTMLDivElement[]): void {
@@ -459,6 +472,10 @@ function reuseRenderedRows(core: BrowserCore): void {
   }
 
   guardReplacement(renderer._rowElements);
+  renderer._handleOptionsChanged = () => {
+    rows.clear();
+    optionsChanged();
+  };
   const colorsChanged = factory._themeService.onChangeColors(() => rows.clear());
   renderer.dispose = () => {
     colorsChanged.dispose();
@@ -494,8 +511,14 @@ function reuseRenderedRows(core: BrowserCore): void {
   ) => {
     const row = absoluteRow - core._bufferService.buffer.ydisp;
     const colors = factory._themeService.colors;
+    // The unfocused cursor is static. Its column still changes how xterm
+    // groups cells, even when the terminal has hidden the cursor.
+    const cursorColumn = cursor ? cursorX : -1;
+    const cursorVisible =
+      cursor && factory._coreService.isCursorInitialized && !factory._coreService.isCursorHidden;
+    const inactiveStyle = cursor ? inactive : undefined;
     const eligible =
-      !cursor &&
+      (!cursor || !factory._coreBrowserService.isFocused) &&
       linkStart === -1 &&
       linkEnd === -1 &&
       !factory._selectionStart &&
@@ -511,6 +534,9 @@ function reuseRenderedRows(core: BrowserCore): void {
       eligible &&
       previous?.colors === colors &&
       previous.width === width &&
+      previous.cursorColumn === cursorColumn &&
+      previous.cursorVisible === cursorVisible &&
+      previous.inactiveStyle === inactiveStyle &&
       previous.cells.length === cells.length
     ) {
       let offset = 0;
@@ -534,7 +560,15 @@ function reuseRenderedRows(core: BrowserCore): void {
       const saved =
         previous?.cells.length === cells.length ? previous.cells : new Uint32Array(cells.length);
       saved.set(cells);
-      rows.set(row, { cells: saved, colors, width, nodes });
+      rows.set(row, {
+        cells: saved,
+        colors,
+        width,
+        nodes,
+        cursorColumn,
+        cursorVisible,
+        inactiveStyle,
+      });
     } else {
       rows.delete(row);
     }
