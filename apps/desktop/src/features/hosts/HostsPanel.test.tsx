@@ -80,6 +80,7 @@ interface Options {
   list?: ProjectsClient["list"];
   createWorktree?: ProjectsClient["createWorktree"];
   removeWorktree?: ProjectsClient["removeWorktree"];
+  githubIssues?: ProjectsClient["githubIssues"];
   taskStatus?: ProjectsClient["taskStatus"];
   taskDiff?: ProjectsClient["taskDiff"];
   taskPullRequestText?: ProjectsClient["taskPullRequestText"];
@@ -141,6 +142,7 @@ async function setup(options: Options = {}): Promise<Setup> {
       ...(options.list && { list: options.list }),
       ...(options.createWorktree && { createWorktree: options.createWorktree }),
       ...(options.removeWorktree && { removeWorktree: options.removeWorktree }),
+      ...(options.githubIssues && { githubIssues: options.githubIssues }),
       ...(options.taskStatus && { taskStatus: options.taskStatus }),
       ...(options.taskDiff && { taskDiff: options.taskDiff }),
       ...(options.taskPullRequestText && { taskPullRequestText: options.taskPullRequestText }),
@@ -1305,6 +1307,44 @@ describe("HostsPanel", () => {
       await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
     },
   );
+
+  it("lists GitHub issues for the chosen project and creates only the selected task", async () => {
+    const githubIssues = vi
+      .fn<ProjectsClient["githubIssues"]>()
+      .mockRejectedValueOnce(new Error("GitHub CLI unavailable"))
+      .mockResolvedValueOnce([[], true])
+      .mockResolvedValueOnce([
+        [["https://github.com/octo/notes/issues/71", "Fix wrapped lines"]],
+        false,
+      ]);
+    const { app, projects } = await setup({ githubIssues });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const dialog = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    expect(githubIssues).not.toHaveBeenCalled();
+    const list = dialog.getByRole("button", { name: "List open issues" });
+    await list.click();
+    await expect.element(dialog.getByRole("alert")).toHaveTextContent("GitHub CLI unavailable");
+    await list.click();
+    await dialog.getByRole("button", { name: "Next page" }).click();
+    await dialog.getByRole("button", { name: "#71 Fix wrapped lines" }).click();
+    expect(githubIssues.mock.calls).toEqual([
+      [added.id, added.path, 1],
+      [added.id, added.path, 1],
+      [added.id, added.path, 2],
+    ]);
+    expect(await projects.taskWorktrees(added.id)).toEqual([]);
+    await expect
+      .element(dialog.getByRole("textbox", { name: "Task name" }))
+      .toHaveValue("https://github.com/octo/notes/issues/71");
+    await dialog.getByRole("button", { name: "Create worktree" }).click();
+    await expect
+      .element(page.getByRole("treeitem", { name: "task/gh-71", exact: true }))
+      .toBeVisible();
+    expect((await projects.taskWorktrees(added.id))[0]?.path).toBe("/home/me/notes-task-gh-71");
+  });
 
   it("reads the selected task file and discards a delayed diff after the checkout is replaced", async () => {
     const taskStatus = vi

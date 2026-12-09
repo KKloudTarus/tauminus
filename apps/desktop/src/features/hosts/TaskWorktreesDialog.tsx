@@ -12,6 +12,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
 import type { ProjectView, TaskWorktreeView } from "@/ipc/projects.ts";
 import { messageOf } from "./hosts-store.ts";
+import { ProjectIssuePicker } from "./ProjectIssuePicker.tsx";
 import { projectKey } from "./tree-state.ts";
 
 /** Derive a Git-safe task name locally. No request is made to the issue tracker. */
@@ -237,6 +238,12 @@ export function TaskWorktreesDialog({
           ))}
         </ul>
       )}
+      <ProjectIssuePicker
+        key={JSON.stringify([project.id, project.path])}
+        load={(page) => shell.projects.githubIssues(project, page)}
+        choose={setInput}
+        disabled={pending || !entries}
+      />
       <form
         id="create-task-worktree"
         onSubmit={(event) => {

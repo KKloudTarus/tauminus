@@ -636,6 +636,21 @@ impl From<tauminus_app::TaskWorktree> for TaskWorktreeView {
 
 #[tauri::command]
 #[specta::specta]
+pub(crate) async fn project_github_issues(
+    state: State<'_, ProjectsState>,
+    id: String,
+    expected_path: String,
+    page: u32,
+) -> Result<(Vec<(String, String)>, bool), CommandError> {
+    state
+        .projects()?
+        .github_issues(&project_id(&id)?, &expected_path, page)
+        .await
+        .map_err(invalid)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub(crate) async fn project_task_worktrees(
     state: State<'_, ProjectsState>,
     id: String,

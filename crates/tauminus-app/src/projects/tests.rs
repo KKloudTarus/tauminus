@@ -29,6 +29,19 @@ struct MemoryProjects {
 }
 
 impl ProjectStore for MemoryProjects {
+    fn hold_project<'a>(
+        &'a self,
+        id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<(crate::ports::StoreLock, Option<Project>), StoreError>> {
+        let project = self
+            .saved
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|saved| saved.get(id).cloned());
+        Box::pin(async move { Ok((Box::new(()) as _, project)) })
+    }
+
     fn hold_membership<'a>(
         &'a self,
         id: &'a ProjectId,
@@ -238,7 +251,7 @@ impl HostExec for FakeExec {
         let sub = request
             .argv
             .iter()
-            .find(|a| *a == "rev-parse" || *a == "symbolic-ref" || *a == "get-url")
+            .find(|a| matches!(a.as_str(), "rev-parse" | "symbolic-ref" | "get-url" | "api"))
             .cloned()
             .unwrap_or_default();
         self.calls.lock().unwrap().push((host.clone(), request));
@@ -1244,6 +1257,75 @@ async fn a_root_that_never_comes_leaves_no_git_info() {
     let added = add(&r, &r.web, "/srv/api").await.unwrap();
     assert_eq!(added.git, None);
     assert_eq!(r.projects.list().await.len(), 2, "the project is saved");
+}
+
+#[tokio::test]
+async fn issue_picker_uses_the_saved_origin_and_excludes_pull_requests() {
+    let r = rig().await;
+    r.exec.repo("/srv/api", Some("main"));
+    let p = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
+    r.exec.answer(
+        "get-url",
+        Ok(ok(
+            0,
+            "https://fixture-user:fixture-token@github.com/Octo/notes.git\n",
+        )),
+    );
+    r.exec.answer("api", Ok(ok(0, r#"[{"number":9,"title":"open issue","pr":false},{"number":3,"title":"a PR","pr":true}]"#)));
+    let (issues, more) = r
+        .projects
+        .github_issues(&p.id, "/srv/api", 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        issues,
+        vec![(
+            "https://github.com/octo/notes/issues/9".to_owned(),
+            "open issue".to_owned()
+        )]
+    );
+    assert!(!more);
+    let (where_, req) = r
+        .exec
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, req)| req.argv.first().is_some_and(|x| x == "gh"))
+        .cloned()
+        .unwrap();
+    assert_eq!(where_, HostRef::Local);
+    assert_eq!(
+        req.argv.last().unwrap(),
+        "repos/octo/notes/issues?state=open&per_page=50&page=2"
+    );
+    assert!(req.argv.iter().all(|arg| !arg.contains("fixture-token")));
+    assert!(
+        r.projects
+            .github_issues(&p.id, "/stale/location", 2)
+            .await
+            .is_err()
+    );
+    r.exec.answer(
+        "get-url",
+        Ok(ok(0, "https://other.example/Octo/notes.git\n")),
+    );
+    assert!(
+        r.projects
+            .github_issues(&p.id, "/srv/api", 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        r.exec
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, req)| req.argv.first().is_some_and(|x| x == "gh"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

@@ -113,6 +113,10 @@ export class ProjectsStore {
     return true;
   }
 
+  githubIssues(project: ProjectView, page: number) {
+    return this.#needClient().githubIssues(project.id, project.path, page);
+  }
+
   taskWorktrees(id: string) {
     return this.#needClient().taskWorktrees(id);
   }

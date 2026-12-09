@@ -697,6 +697,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
       return project.path;
     },
+    githubIssues: async () => [[], false],
     taskWorktrees: async (id) => worktrees.get(find(id).path) ?? [],
     taskStatus: async (selection) => {
       const project = find(selection.projectId);

@@ -66,6 +66,11 @@ export const BROWSE_LIMIT = 5000;
  */
 export interface ProjectsClient {
   list(): Promise<ProjectView[]>;
+  githubIssues(
+    id: string,
+    expectedPath: string,
+    page: number,
+  ): Promise<[[string, string][], boolean]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
   taskPullRequestText(selection: TaskCheckoutSelection, base: string): Promise<string>;
   taskStatus(selection: TaskCheckoutSelection): Promise<GitStatusView>;
@@ -138,6 +143,8 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 
 export const tauriProjects: ProjectsClient = {
   list: () => unwrap(commands.projectsList()),
+  githubIssues: (id, expectedPath, page) =>
+    unwrap(commands.projectGithubIssues(id, expectedPath, page)),
   taskWorktrees: (id) => unwrap(commands.projectTaskWorktrees(id)),
   taskPullRequestText: (selection, base) =>
     unwrap(commands.projectTaskPullRequestText(selection, base)),

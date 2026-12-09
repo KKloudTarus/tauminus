@@ -122,6 +122,26 @@ impl Forge {
     }
 }
 
+/// The canonical GitHub owner and repository, without credentials, scheme or query.
+pub fn github_repository(remote: &str) -> Option<String> {
+    let Forge::GitHub(owner) = Forge::of_remote(remote)? else {
+        return None;
+    };
+    let (_, path) = split_remote(remote)?;
+    let (_, name) = path.trim_matches('/').split_once('/')?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    if name.is_empty()
+        || name.len() > 100
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
 /// The host and the path of a remote, without scheme, user, port, query or
 /// fragment.
 fn split_remote(remote: &str) -> Option<(&str, &str)> {

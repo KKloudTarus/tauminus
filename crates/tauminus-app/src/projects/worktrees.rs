@@ -103,6 +103,12 @@ pub enum TaskWorktreeError {
     Occupied,
     #[error("The task branch already exists. Inspect it in Git or choose a different task name.")]
     BranchExists,
+    #[error("This project needs a GitHub origin to list issues.")]
+    GithubOrigin,
+    #[error(
+        "GitHub issues could not be read. Check the GitHub CLI installation, sign-in and repository access."
+    )]
+    IssueList,
     #[error("Git could not list the project's worktrees.")]
     List,
     #[error("The selected task worktree changed. Reopen Task worktrees and select it again.")]
@@ -145,6 +151,13 @@ pub enum TaskWorktreeError {
     },
 }
 
+#[derive(serde::Deserialize)]
+struct GithubIssueRow {
+    number: u64,
+    title: String,
+    pr: bool,
+}
+
 fn task_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -178,6 +191,82 @@ impl Projects {
             .filter(|git| git.confirmed && git.root == project.path)
             .ok_or(TaskWorktreeError::Repository)?;
         Ok(root.root)
+    }
+
+    /// Read a single bounded page from GitHub using the local user's authenticated CLI.
+    pub async fn github_issues(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        page: u32,
+    ) -> Result<(Vec<(String, String)>, bool), TaskWorktreeError> {
+        use tauminus_domain::forge::github_repository;
+        if page == 0 {
+            return Err(TaskWorktreeError::IssueList);
+        }
+        let root = self.local_task_root(id, Some(expected_path)).await?;
+        // Check the durable project on both sides of the network wait without holding its writer lock.
+        drop(self.hold_task_project(id, &root).await?);
+        let origin = || async {
+            self.git_line_or_unreachable(
+                &HostRef::Local,
+                &root,
+                &["remote", "get-url", "origin"],
+                true,
+            )
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(github_repository)
+            .ok_or(TaskWorktreeError::GithubOrigin)
+        };
+        let repo = origin().await?;
+        let endpoint = format!("repos/{repo}/issues?state=open&per_page=50&page={page}");
+        let mut request = crate::ports::ExecRequest::new(vec![
+            "gh".into(),
+            "api".into(),
+            "--hostname".into(),
+            "github.com".into(),
+            "--jq".into(),
+            "[.[] | {number,title,pr:has(\"pull_request\")}]".into(),
+            endpoint,
+        ])
+        .limited(256 * 1024, Duration::from_secs(25));
+        request.env.push(("GH_PROMPT_DISABLED".into(), "1".into()));
+        let out = self
+            .exec
+            .run(&HostRef::Local, request)
+            .await
+            .map_err(|_| TaskWorktreeError::IssueList)?;
+        if out.code != Some(0) || out.truncated || out.stopped_at_cap {
+            return Err(TaskWorktreeError::IssueList);
+        }
+        let rows: Vec<GithubIssueRow> =
+            serde_json::from_slice(&out.stdout).map_err(|_| TaskWorktreeError::IssueList)?;
+        if rows.len() > 50
+            || rows
+                .iter()
+                .any(|r| r.number == 0 || r.title.is_empty() || r.title.len() > 4096)
+        {
+            return Err(TaskWorktreeError::IssueList);
+        }
+        let more = rows.len() == 50;
+        let entries = rows
+            .into_iter()
+            .filter(|r| !r.pr)
+            .map(|r| {
+                (
+                    format!("https://github.com/{repo}/issues/{}", r.number),
+                    r.title,
+                )
+            })
+            .collect();
+        if origin().await? != repo {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        let _guard = self.hold_task_project(id, &root).await?;
+        Ok((entries, more))
     }
 
     /// Creates a new branch and sibling checkout without reusing an existing branch.
