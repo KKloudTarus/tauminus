@@ -3,6 +3,7 @@
 
 import { expect, test } from "@playwright/test";
 import type { Seed } from "../src/ipc/fake-seed.ts";
+import { expectCleanBrowserStorage } from "./fixtures/browser-storage.ts";
 import { demoRepository } from "./fixtures/demo-repository.ts";
 import { frame, settings } from "./pages/index.ts";
 
@@ -32,6 +33,7 @@ test("the project keeps its tmux session through a guard review, commit, transfe
   );
 
   const host = "dev-box";
+  const commandMarker = "fixture-228-private-review";
   const readme = "# Demo\n";
   const repository = await demoRepository(page, info.outputPath("repository"), readme);
   repository.finishSave();
@@ -96,7 +98,7 @@ test("the project keeps its tmux session through a guard review, commit, transfe
     has: page.getByRole("img", { name: "tmux session on dev-box" }),
   });
   await test.step("Review and deny a held tool call from the attached project", async () => {
-    const command = "pwd";
+    const command = `pwd # ${commandMarker}`;
     const call = await page.evaluate(
       ({ hostId, line }) => {
         const guard = window.tauminusFakeGuard;
@@ -222,6 +224,14 @@ test("the project keeps its tmux session through a guard review, commit, transfe
   const prefs = settings(page);
   await prefs.openFromAppMenu();
   await expect(prefs.dialog).toBeVisible();
+  await prefs.group("About & diagnostics");
+  await prefs.dialog.getByRole("button", { name: "View diagnostics" }).click();
+  const diagnostics = prefs.dialog.getByLabel("Diagnostics", { exact: true });
+  await expect(diagnostics).toContainText("Hosts: 1 (1 SSH)");
+  const report = await diagnostics.innerText();
+  for (const privateText of [commandMarker, "reconnect.test", "/srv/demo"]) {
+    expect(report).not.toContain(privateText);
+  }
   await expect.poll(attached).toEqual(expected);
   await page.keyboard.press("Escape");
   await expect(prefs.dialog).toHaveCount(0);
@@ -307,6 +317,10 @@ test("the project keeps its tmux session through a guard review, commit, transfe
     await expect(source.getByRole("textbox", { name: "Source path" })).toHaveValue("/home/ops");
     const log = source.getByRole("row").filter({ hasText: "app.log" });
     await expect(log.getByRole("gridcell", { name: "5.0 MB" })).toBeVisible();
+    const sourceBytes = await page.evaluate(() =>
+      window.tauminusFileSize?.("remote", "/home/ops/app.log"),
+    );
+    expect(sourceBytes).toBe(5_000_000);
     await transfers.getByRole("button", { name: "Next: destination" }).tap();
     const dest = transfers.getByRole("region", { name: "Destination", exact: true });
     const destHost = dest.getByRole("combobox", { name: "Destination host" });
@@ -333,6 +347,9 @@ test("the project keeps its tmux session through a guard review, commit, transfe
     await expect(destPath).toHaveValue("/home/me");
     await expect(received).toHaveAttribute("aria-selected", "true");
     await expect(received.getByRole("gridcell", { name: "5.0 MB" })).toBeVisible();
+    expect(await page.evaluate(() => window.tauminusFileSize?.("local", "/home/me/app.log"))).toBe(
+      sourceBytes,
+    );
     await nav.getByRole("button", { name: "Terminal", exact: true }).tap();
     await expectWorkspace();
     await expect(ui.focusedPane).toHaveAttribute("data-pane-id", attachedPane);
@@ -372,6 +389,27 @@ test("the project keeps its tmux session through a guard review, commit, transfe
     await address.press("Enter");
     await expect(address).toHaveValue(previewOrigin + "/phone-check");
     await expect(preview.getByLabel("Isolated preview view")).toBeInViewport();
+    await expect
+      .poll(() =>
+        page.evaluate((childOrigin) => {
+          const child = window
+            .tauminusPreviewViews?.()
+            .find((view) => view.project === "project-1" && view.origin === childOrigin);
+          if (!child) return null;
+          const { x, y, width, height } = child.bounds;
+          return {
+            path: child.path,
+            inViewport:
+              x !== null &&
+              y !== null &&
+              width !== null &&
+              height !== null &&
+              Math.min(innerWidth, x + width) > Math.max(0, x) &&
+              Math.min(innerHeight, y + height) > Math.max(0, y),
+          };
+        }, previewOrigin),
+      )
+      .toEqual({ path: "/phone-check", inViewport: true });
     await preview.getByRole("button", { name: "Open in external browser" }).tap();
     await expect
       .poll(() => page.evaluate(() => window.tauminusOpenedLinks))
@@ -427,10 +465,6 @@ test("the project keeps its tmux session through a guard review, commit, transfe
       window.tauminusFakeRuntime?.commands().filter((cmd) => cmd.startsWith("attach ")),
     ),
   ).toEqual(["attach $0"]);
-  const storedKeys = await page.evaluate(() => ({
-    local: Object.keys(localStorage).filter((key) => key.startsWith("tauminus.")),
-    session: Object.keys(sessionStorage).filter((key) => key.startsWith("tauminus.")),
-  }));
-  expect(storedKeys).toEqual({ local: [], session: [] });
+  await expectCleanBrowserStorage(page, commandMarker);
   expect(external).toEqual([]);
 });

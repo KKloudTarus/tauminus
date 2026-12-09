@@ -13,10 +13,58 @@ use tauri::ipc::{CallbackFn, Channel, InvokeResponseBody};
 use tauri::test::{MockRuntime, mock_builder};
 use tauri::{App, Manager as _};
 
-use super::{SecretFlowCanaries, app_with_builder, attach_terminal, call};
+use super::{Scratch, SecretFlowCanaries, app_with_builder, attach_terminal, call};
+
+#[cfg(unix)]
+mod snippet;
 
 const PRIVATE: &str = "fixture-228-private-playback-input";
 const VISIBLE: &str = "ordinary playback output";
+
+type Chunks = std::sync::mpsc::Receiver<(u32, Option<Vec<u8>>)>;
+
+fn recording_app(name: &str) -> (App<MockRuntime>, Scratch, Chunks) {
+    recording_app_with(name, mock_builder())
+}
+
+fn recording_app_with(
+    name: &str,
+    builder: tauri::Builder<MockRuntime>,
+) -> (App<MockRuntime>, Scratch, Chunks) {
+    let (send, chunks) = std::sync::mpsc::channel();
+    let builder = builder.channel_interceptor(move |_, CallbackFn(id), _, body| {
+        let raw = if let InvokeResponseBody::Raw(bytes) = body {
+            Some(bytes.clone())
+        } else {
+            None
+        };
+        send.send((id, raw)).unwrap();
+        true
+    });
+    let (app, scratch) = app_with_builder(name, |_| {}, builder);
+    (app, scratch, chunks)
+}
+
+fn cast_output(app: &App<MockRuntime>, chunks: &Chunks, callback: u32) -> String {
+    let mut bytes = Vec::new();
+    for (id, chunk) in chunks.try_iter() {
+        assert_eq!(id, callback);
+        bytes.extend(chunk.expect("recording_read must send raw bytes"));
+    }
+    app.state::<SecretFlowCanaries>()
+        .check("recording_read", &bytes);
+    let cast = std::str::from_utf8(&bytes).unwrap();
+    let mut lines = cast.lines();
+    let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(header["version"], 2);
+    let mut output = String::new();
+    for line in lines {
+        let event: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event[1], "o");
+        output.push_str(event[2].as_str().unwrap());
+    }
+    output
+}
 
 async fn completed_recording(app: &App<MockRuntime>) -> String {
     let sessions = app.state::<Arc<SessionManager>>();
@@ -66,17 +114,7 @@ fn recording_read_streams_only_output_and_sends_no_chunks_when_locked() {
     if canaries.checked_child(recording_read_streams_only_output_and_sends_no_chunks_when_locked) {
         return;
     }
-    let (send, chunks) = std::sync::mpsc::channel();
-    let builder = mock_builder().channel_interceptor(move |_, CallbackFn(id), _, body| {
-        let raw = if let InvokeResponseBody::Raw(bytes) = body {
-            Some(bytes.clone())
-        } else {
-            None
-        };
-        send.send((id, raw)).unwrap();
-        true
-    });
-    let (app, _dir) = app_with_builder("recording-playback", |_| {}, builder);
+    let (app, _dir, chunks) = recording_app("recording-playback");
     app.manage(canaries);
     call(&app, "vault_create", json!({"password": MASTER})).unwrap();
     let id = tauri::async_runtime::block_on(async {
@@ -93,23 +131,7 @@ fn recording_read_streams_only_output_and_sends_no_chunks_when_locked() {
     };
     assert_eq!(read(41).unwrap(), json!({"complete": true}));
 
-    let mut bytes = Vec::new();
-    for (callback, chunk) in chunks.try_iter() {
-        assert_eq!(callback, 41);
-        bytes.extend(chunk.expect("recording_read must send raw bytes"));
-    }
-    app.state::<SecretFlowCanaries>()
-        .check("recording_read", &bytes);
-    let cast = std::str::from_utf8(&bytes).unwrap();
-    let mut lines = cast.lines();
-    let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-    assert_eq!(header["version"], 2);
-    let mut output = String::new();
-    for line in lines {
-        let event: Value = serde_json::from_str(line).unwrap();
-        assert_eq!(event[1], "o");
-        output.push_str(event[2].as_str().unwrap());
-    }
+    let output = cast_output(&app, &chunks, 41);
     assert_eq!(output, VISIBLE);
 
     let checkpoints = |callback: u32| {
@@ -149,4 +171,27 @@ fn recording_read_streams_only_output_and_sends_no_chunks_when_locked() {
         [(45, Some(VISIBLE.as_bytes().to_vec()))]
     );
     assert_eq!(bookmarks().unwrap(), marks);
+
+    let command = "recording_save_checkpoints";
+    let header = "x-tauminus-recording-id";
+    let snapshot = vec![b'r'; 10 * 1024 * 1024 + 1];
+    let save = |id: &str, bytes| {
+        super::call_raw_header(
+            &app,
+            command,
+            header,
+            id,
+            tauri::ipc::InvokeBody::Raw(bytes),
+        )
+    };
+    assert!(save("invalid", b"sample".to_vec()).is_err());
+    assert!(save(&id, vec![0xff]).is_err());
+    save(&id, snapshot.clone()).unwrap();
+    assert_eq!(checkpoints(46).unwrap(), json!(true));
+    assert_eq!(
+        chunks.try_iter().collect::<Vec<_>>(),
+        [(46, Some(snapshot))]
+    );
 }
+
+mod import;

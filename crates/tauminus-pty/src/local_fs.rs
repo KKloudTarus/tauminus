@@ -36,6 +36,8 @@ mod platform;
 mod platform;
 
 mod replacement;
+mod transfer_root;
+pub use transfer_root::TransferDirectory;
 pub mod transfer_recovery;
 pub use platform::LocalCopyStage;
 #[cfg(target_os = "macos")]
@@ -169,6 +171,7 @@ enum RenameMode {
 #[derive(Debug, Default)]
 pub struct LocalProjectFs {
     root: Option<Arc<Root>>,
+    selected_read: Option<(PathBuf, Arc<Mutex<File>>)>,
     #[cfg(all(test, unix))]
     after_copy: Option<fn(&Path)>,
 }
@@ -178,6 +181,7 @@ impl LocalProjectFs {
     pub const fn new() -> Self {
         Self {
             root: None,
+            selected_read: None,
             #[cfg(all(test, unix))]
             after_copy: None,
         }
@@ -232,6 +236,7 @@ impl ProjectFs for LocalProjectFs {
             let root = run_blocking(move || Root::open(root)).await?;
             Ok(Arc::new(Self {
                 root: Some(Arc::new(root)),
+                selected_read: None,
                 #[cfg(all(test, unix))]
                 after_copy: self.after_copy,
             }) as Arc<dyn ProjectFs>)
@@ -280,6 +285,16 @@ impl ProjectFs for LocalProjectFs {
         path: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn ProjectReadHandle>, FsError>> {
         let path = PathBuf::from(path);
+        if let Some((selected, file)) = &self.selected_read {
+            let file = Arc::clone(file);
+            let matches = selected.file_name() == path.file_name();
+            return Box::pin(async move {
+                if !matches {
+                    return Err(FsError::EscapesRoot);
+                }
+                Ok(Box::new(LocalRead { file, path }) as Box<dyn ProjectReadHandle>)
+            });
+        }
         self.rooted(move |root| {
             let file = root.locate(&path)?.open_regular(false)?;
             Ok(Box::new(LocalRead {
@@ -1129,6 +1144,7 @@ mod tests {
     #[tokio::test]
     async fn replacement_queue_reports_which_bytes_reached_the_destination() {
         use std::{fs, path::Path};
+        use tauminus_app::notify::TransferNotice;
         use tauminus_app::project_files::contract::project_files_for_test;
         use tauminus_app::{FileVersion, ProjectScope, TransferStatus};
         use tauminus_domain::{HostRef, OsFamily};
@@ -1176,6 +1192,7 @@ mod tests {
             };
             let state = root.path().join("state");
             let queue = local_transfer_queue().with_recovery_directory(state.clone());
+            let mut notices = queue.notice_events();
             let id = queue
                 .download_project_as(
                     Arc::new(project),
@@ -1194,12 +1211,17 @@ mod tests {
             let original = workspace.join("original").join(name);
             if name == "occupied" {
                 assert_eq!(row.status, TransferStatus::Failed, "{row:?}");
+                assert_eq!(notices.try_recv().unwrap(), (None, TransferNotice::Failed));
                 assert!(row.cause.unwrap().contains(&original.display().to_string()));
                 assert!(row.note.is_none());
                 assert_eq!(fs::read(destination).unwrap(), b"late arrival");
                 assert_eq!(fs::read(original).unwrap(), b"original");
             } else {
                 assert_eq!(row.status, TransferStatus::Completed, "{row:?}");
+                assert_eq!(
+                    notices.try_recv().unwrap(),
+                    (None, TransferNotice::CompletedWithWarning)
+                );
                 assert_eq!(fs::read(destination).unwrap(), b"incoming");
                 assert!(queue.retry(id).is_err());
                 let note = row.note.unwrap();

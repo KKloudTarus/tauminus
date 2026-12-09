@@ -378,7 +378,7 @@ Removed commands: `ai_settings_get`, `ai_settings_set`, `ai_key_set`, `ai_key_cl
 
 Added command families: `project_*`, `workspace_*`, `layout_*`, `settings_*`, `link_*` (status stream, reconnect, disable), `host_test`, `host_duplicate`, `preflight_*`, `inventory_*`, `runtime_*`, `agent_*`, `guard_*` (approval reply, mode), `fs_*`, `git_*`, `transfer_pause`, `transfer_resume`, `transfer_resolve`, `tunnel_*`, `port_scan`, `preview_*`, `deps_*`, `update_restart`, `lifecycle_*`, `diagnostics_copy`, `known_hosts_*`.
 
-Streams use `Channel` subscriptions: host status, agent sessions, transfers, tunnels, guard requests. Each new command gets its generated `allow-*` permission and the main capability grants only commands the view calls.
+Host status, agent sessions and guard requests use `Channel` subscriptions. The transfer queue reads snapshots. Tunnel status reads can wait up to ten seconds for the first entry. Each new command gets its generated `allow-*` permission and the main capability grants only commands the view calls.
 
 ### 3.10 Frontend structure
 
@@ -703,7 +703,6 @@ Issue [#233](https://github.com/KKloudTarus/tauminus/issues/233) tracks the 73 d
 | 12-R7 | Merge, push and conflict resolution need the review flow. Conflicted files show in Changes with an alert (`M7-09`, `M7-10`). | Worktrees and the task loop |
 | 14.3-R3, 14.3-R4 | Design Mode and the emulator view. | Chat view and browser |
 | 14.3-R5 (PDF part) | Images and Markdown ship in `M7-07`. PDF needs a renderer decision. | Chat view and browser |
-| 15-R4 (paths part) | The shell's Tab completes paths. [ADR 0023](../adr/0023-command-completion.md#paths-stay-out-of-completion) removed file and directory paths from Tauminus autocomplete. | Roadmap, Later |
 | 16-R4 (import and notes part) | Search, bookmarks and export ship (`M9-04`). | Hub, teams and automations |
 | 16-R5 | The sealed events exist after `M6-09`. The timeline view is part of agent-run replay. | Worktrees and the task loop |
 | 16-R6 | No team log exists before the Hub. | Hub, teams and automations |

@@ -8,13 +8,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tauminus_app::Files;
-use tauminus_domain::{HostId, TransferStatus};
+use tauminus_app::notify::TransferNotice;
+use tauminus_domain::HostId;
 use tauri::test::MockRuntime;
 use tauri::{App, Manager as _};
 use tokio::sync::broadcast;
 
 use super::status_subscriptions::app_with_events;
 use super::{SecretFlowCanaries, call, project_with_remote, save_password_identity};
+
+#[cfg(target_os = "linux")]
+#[path = "../../../../../crates/tauminus-ssh/tests/support/mod.rs"]
+mod sshd;
 
 const MASTER: &str = "fixture-228-transfer-vault-master";
 const PASSWORD: &str = "fixture-228-transfer-identity-password";
@@ -23,11 +28,11 @@ const BODY_ONLY: &str = "fixture-228-transfer-body-only";
 const NOTE: &str = "notes.txt";
 const WAIT: Duration = Duration::from_secs(10);
 
-fn queue_note(app: &App<MockRuntime>, source: &Path, into: &Path) -> u64 {
+fn queue_note(app: &App<MockRuntime>, plan: u32, source: &Path, into: &Path) -> u64 {
     call(
         app,
         "transfer_sftp_file",
-        json!({"spec": {"from": null, "path": source, "to": null, "into": into,
+        json!({"plan": plan, "spec": {"from": null, "path": source, "to": null, "into": into,
             "name": NOTE, "replace": null}}),
     )
     .unwrap()
@@ -45,26 +50,27 @@ fn transfer_row(app: &App<MockRuntime>, id: u64) -> Value {
         .clone()
 }
 
-fn expect_completion(events: &mut broadcast::Receiver<(Option<HostId>, TransferStatus)>) {
+fn expect_completion(events: &mut broadcast::Receiver<(Option<HostId>, TransferNotice)>) {
     let event = tauri::async_runtime::block_on(async {
         tokio::time::timeout(WAIT, events.recv())
             .await
             .unwrap()
             .unwrap()
     });
-    assert_eq!(event, (None, TransferStatus::Completed));
+    assert_eq!(event, (None, TransferNotice::Completed));
 }
 
 fn copy_folder(
     app: &App<MockRuntime>,
+    plan: u32,
     source: &Path,
     into: &Path,
-    events: &mut broadcast::Receiver<(Option<HostId>, TransferStatus)>,
+    events: &mut broadcast::Receiver<(Option<HostId>, TransferNotice)>,
 ) {
     let staged = call(
         app,
         "local_change",
-        json!({"change": {"kind": "transferMkdir", "parent": into, "name": "release",
+        json!({"plan": plan, "change": {"kind": "transferMkdir", "parent": into, "name": "release",
             "local_source": true, "mode": null, "modified": null}}),
     )
     .unwrap();
@@ -72,7 +78,12 @@ fn copy_folder(
     call(app, "transfer_pause", json!({"id": folder})).unwrap();
     assert_eq!(transfer_row(app, folder)["status"]["kind"], "paused");
 
-    let child = queue_note(app, source, Path::new(staged["workPath"].as_str().unwrap()));
+    let child = queue_note(
+        app,
+        plan,
+        source,
+        Path::new(staged["workPath"].as_str().unwrap()),
+    );
     expect_completion(events);
     let file = transfer_row(app, child);
     assert_eq!(file["status"]["kind"], "completed");
@@ -97,7 +108,7 @@ fn copy_folder(
     call(
         app,
         "local_change",
-        json!({"change": {"kind": "sealDirectory", "id": folder, "children": [child]}}),
+        json!({"plan": plan, "change": {"kind": "sealDirectory", "id": folder, "children": [child]}}),
     )
     .unwrap();
     expect_completion(events);
@@ -107,11 +118,11 @@ fn copy_folder(
     assert_eq!(transfer_row(app, child)["publicationPending"], false);
 }
 
-fn copy_again(app: &App<MockRuntime>, source: &Path, into: &Path) -> u64 {
+fn copy_again(app: &App<MockRuntime>, plan: u32, source: &Path, into: &Path) -> u64 {
     let existing = call(
         app,
         "transfer_existing_entries",
-        json!({"id": null, "folder": into, "names": [NOTE], "fingerprint": true}),
+        json!({"plan": plan, "id": null, "folder": into, "names": [NOTE], "fingerprint": true}),
     )
     .unwrap();
     assert_eq!(existing.as_array().unwrap().len(), 1);
@@ -122,7 +133,7 @@ fn copy_again(app: &App<MockRuntime>, source: &Path, into: &Path) -> u64 {
         existing[0]["digest"].as_str().map(str::len),
         replaceable.then_some(64)
     );
-    let id = queue_note(app, source, into);
+    let id = queue_note(app, plan, source, into);
     let deadline = Instant::now() + WAIT;
     let revision = loop {
         let row = transfer_row(app, id);
@@ -210,14 +221,17 @@ fn local_project_transfer_reports_progress_and_preserves_both_copies() {
     assert_eq!(note["name"], NOTE);
     assert_eq!(note["kind"], "file");
     let source = source.join(note["rawName"].as_str().unwrap());
+    // The native user selection precedes enqueue, as it does in the SFTP pane.
+    let grants = app.state::<crate::files::grants::TransferGrants>();
+    let plan = grants.selected_plan(&source, &into);
     let mut events = app.state::<Arc<Files>>().notice_events();
-    copy_folder(&app, &source, &into, &mut events);
+    copy_folder(&app, plan, &source, &into, &mut events);
 
     let folder = into.join("release");
     let original = folder.join(NOTE);
     assert_eq!(fs::read(&original).unwrap(), body.as_bytes());
     fs::write(&original, b"locally edited notes\n").unwrap();
-    let duplicate = copy_again(&app, &source, &folder);
+    let duplicate = copy_again(&app, plan, &source, &folder);
     expect_completion(&mut events);
     let copy = folder.join("notes (1).txt");
     let row = transfer_row(&app, duplicate);
@@ -237,4 +251,80 @@ fn local_project_transfer_reports_progress_and_preserves_both_copies() {
         Err(broadcast::error::TryRecvError::Empty)
     ));
     assert_eq!(prompts.try_iter().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn transfer_upload_replies_exclude_vault_secrets() {
+    let Some(sshd) = sshd::sshd_binary() else {
+        return;
+    };
+    let Some((app, scratch)) = super::app_with_saved_credentials(
+        "files-pane-upload",
+        transfer_upload_replies_exclude_vault_secrets,
+    ) else {
+        return;
+    };
+    sshd::keygen(&scratch.0, &["-q", "-t", "ed25519", "-N", "", "-f", "id"]);
+    let server = sshd::Sshd::start(
+        &sshd,
+        &[&scratch.0.join("id.pub")],
+        None,
+        sshd::SshdOptions {
+            extra: vec!["Subsystem sftp internal-sftp".into()],
+            ..Default::default()
+        },
+    );
+    fs::write(
+        scratch.0.join("home/.ssh/known_hosts"),
+        format!("[127.0.0.1]:{} {}", server.port, server.host_public_key()),
+    )
+    .unwrap();
+    let hosts = call(
+        &app,
+        "host_save",
+        json!({"host": {"label": "Upload fixture", "address": "127.0.0.1", "settings": {
+            "user": sshd::current_user(), "port": server.port, "identityFiles": [scratch.0.join("id")],
+            "identitiesOnly": true
+        }}}),
+    )
+    .unwrap();
+    let host = hosts["hosts"][0]["id"].as_str().unwrap();
+    let opened = call(
+        &app,
+        "sftp_open",
+        json!({"host": host, "onPrompt": "__CHANNEL__:61", "onClosed": "__CHANNEL__:62"}),
+    )
+    .unwrap();
+    let session = opened["id"].as_u64().unwrap();
+    let source = scratch.0.join(NOTE);
+    let into = scratch.0.join("incoming");
+    let body = b"Release notes\n";
+    fs::write(&source, body).unwrap();
+    fs::create_dir(&into).unwrap();
+    let upload = || {
+        call(
+            &app,
+            "transfer_upload",
+            json!({"id": session, "local": source, "into": into, "overwrite": false}),
+        )
+    };
+    let mut notices = app.state::<Arc<Files>>().notice_events();
+    let id = tauri::async_runtime::block_on(async {
+        let id = upload().unwrap().as_u64().unwrap();
+        let (owner, status) = tokio::time::timeout(WAIT, notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.as_ref().map(HostId::as_str), Some(host));
+        assert_eq!(status, TransferNotice::Completed);
+        id
+    });
+    let row = transfer_row(&app, id);
+    assert_eq!(row["direction"], "upload");
+    assert_eq!(row["status"]["kind"], "completed");
+    assert_eq!(fs::read(into.join(NOTE)).unwrap(), body);
+
+    call(&app, "sftp_close", json!({"id": session})).unwrap();
+    assert_eq!(upload().unwrap_err()["code"], "not_found");
 }

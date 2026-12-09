@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { Channel } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 import {
   type ActiveRecording,
@@ -12,6 +12,7 @@ import {
   type RecordingView,
   commands,
 } from "./bindings.ts";
+import { isCommandError } from "./command-error.ts";
 import { SessionCommandError } from "./sessions.ts";
 
 export type { BookmarkSpec, RecordingView };
@@ -35,6 +36,7 @@ export interface RecordingsClient {
   stop(session: number): Promise<RecordingView | null>;
   active(): Promise<ActiveRecording[]>;
   list(): Promise<RecordingView[]>;
+  importCast(): Promise<RecordingView | null>;
   /** The asciicast text, piece by piece; `true` when it ended cleanly. */
   read(id: string, onChunk: (bytes: Uint8Array) => void): Promise<boolean>;
   /** The checkpoints the player saved last, or `null`. */
@@ -75,6 +77,7 @@ export const tauriRecordings: RecordingsClient = {
   stop: async (session) => commands.recordingStop(session),
   active: async () => commands.recordingsActive(),
   list: () => unwrap(commands.recordingsList()),
+  importCast: () => unwrap(commands.recordingImport()),
   read: async (id, onChunk) => {
     const channel = new Channel<ArrayBuffer>();
     channel.onmessage = (buffer) => onChunk(new Uint8Array(buffer));
@@ -91,7 +94,13 @@ export const tauriRecordings: RecordingsClient = {
     return sent ? text : null;
   },
   saveCheckpoints: async (id, checkpoints) => {
-    await unwrap(commands.recordingSaveCheckpoints(id, checkpoints));
+    try {
+      // The transport reserves capacity before encoding and preserves save order.
+      await invoke<void>("recording_save_checkpoints", { id, checkpoints });
+    } catch (error) {
+      if (isCommandError(error)) throw new SessionCommandError(error);
+      throw error;
+    }
   },
   bookmarks: (id) => unwrap(commands.recordingBookmarks(id)),
   saveBookmarks: async (id, bookmarks) => {

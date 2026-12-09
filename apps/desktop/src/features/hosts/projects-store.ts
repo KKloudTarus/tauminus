@@ -16,10 +16,13 @@ import type {
   ProjectView,
   ProjectsClient,
 } from "@/ipc/index.ts";
+import type { TaskWorktreeView } from "@/ipc/projects.ts";
 import type { PromptHandler } from "@/ipc/sessions.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 
 import type { MoveOutcome } from "./reorder.ts";
+
+type WorktreesListener = (project: ProjectView, entries: readonly TaskWorktreeView[]) => void;
 
 export interface ProjectsSnapshot {
   readonly status: "loading" | "ready" | "failed";
@@ -44,6 +47,7 @@ export const HOME_ONLY: readonly ProjectView[] = [
 export class ProjectsStore {
   readonly #client: ProjectsClient | undefined;
   readonly #listeners = new Set<() => void>();
+  readonly #worktreesListeners = new Set<WorktreesListener>();
   #snapshot: ProjectsSnapshot;
   #loads = 0;
   #moveQueue: Promise<unknown> = Promise.resolve();
@@ -64,23 +68,28 @@ export class ProjectsStore {
 
   /**
    * Reads the list again. Only the last of overlapping loads lands. A list
-   * that failed shows as loading again while it is read.
+   * that failed shows as loading again while it is read. A launcher can keep
+   * its previous list on error and disable the action until the next open.
+   * Returns true only when this read supplied the current list.
    */
-  async load(): Promise<void> {
-    if (!this.#client) return;
+  async load({ keepOnError = false, refresh = false } = {}): Promise<boolean> {
+    if (!this.#client) return false;
     const load = ++this.#loads;
-    if (this.#snapshot.status === "failed") this.#set({ status: "loading", projects: HOME_ONLY });
+    if (!keepOnError && this.#snapshot.status === "failed")
+      this.#set({ status: "loading", projects: HOME_ONLY });
     try {
-      const projects = await this.#client.list();
-      if (load !== this.#loads) return;
+      const projects = await this.#client.list({ refresh });
+      if (load !== this.#loads) return false;
       this.#set({ status: "ready", projects });
+      return true;
     } catch (error) {
-      if (load !== this.#loads) return;
+      if (load !== this.#loads || keepOnError) return false;
       this.#set({
         status: "failed",
         projects: HOME_ONLY,
         error: error instanceof Error ? error.message : String(error),
       });
+      return false;
     }
   }
 
@@ -88,6 +97,36 @@ export class ProjectsStore {
   async checkLocal(project: ProjectView): Promise<ProjectCheck | undefined> {
     if (project.host === null && project.path) return this.#client?.check(project.id);
     return undefined;
+  }
+
+  onTaskWorktrees(listener: WorktreesListener): () => void {
+    this.#worktreesListeners.add(listener);
+    return () => this.#worktreesListeners.delete(listener);
+  }
+
+  /** Share the dialog's Git results with an already expanded project tree. */
+  publishTaskWorktrees(project: ProjectView, entries: readonly TaskWorktreeView[]): boolean {
+    const current = this.#snapshot.projects.find((p) => p.id === project.id);
+    if (current?.path !== project.path || current.host !== null) return false;
+    for (const listener of this.#worktreesListeners) listener(project, entries);
+    return true;
+  }
+
+  taskWorktrees(id: string) {
+    return this.#needClient().taskWorktrees(id);
+  }
+
+  createWorktree(id: string, expectedPath: string, name: string) {
+    return this.#needClient().createWorktree(id, expectedPath, name);
+  }
+
+  async removeWorktree(project: ProjectView, entry: TaskWorktreeView): Promise<string> {
+    const current = this.#snapshot.projects.find((p) => p.id === project.id);
+    if (current?.path !== project.path || current.host !== null)
+      throw new Error(
+        "The project folder changed. Reopen Task worktrees to review the new location.",
+      );
+    return this.#needClient().removeWorktree(project.id, project.path, entry.branch, entry.path);
   }
 
   async remove(id: string): Promise<void> {

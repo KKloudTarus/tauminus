@@ -16,15 +16,27 @@ use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
 use crate::{Paths, install, invoke_handler};
 
+mod broadcast;
+#[cfg(target_os = "linux")]
+mod clipboard;
+mod diff_note_delivery;
+#[cfg(target_os = "linux")]
+mod git_sync;
+mod herdr_attach;
 mod identity_delete;
+mod identity_install;
 mod inspector_reads;
 mod local_transfer;
-mod oversized_inputs;
+pub(crate) mod oversized_inputs;
 mod password_fill;
 mod path_confinement;
 mod recording_playback;
+mod s3_sync;
 mod saved_host_status;
+#[cfg(target_os = "linux")]
+mod session_discovery;
 mod status_subscriptions;
+mod task_worktrees;
 mod transfer_recovery;
 mod workbench;
 
@@ -54,8 +66,11 @@ pub(crate) fn app_with_builder(
 ) -> (App<tauri::test::MockRuntime>, Scratch) {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    // A home whose ssh config names nothing, so no `ssh -G` runs.
+    // Each mock desktop gets its own SSH configuration.
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
+    // Git and SQLite need the same physical directory when TMPDIR is a POSIX alias.
+    #[cfg(unix)]
+    let dir = dir.canonicalize().unwrap();
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     seed(&dir.join("config"));
     let app = builder
@@ -66,6 +81,11 @@ pub(crate) fn app_with_builder(
     let consent = Arc::new(TestConsent::default());
     tauri::Manager::manage(&app, Arc::clone(&consent));
     tauri::Manager::manage::<crate::secrets::Consent>(&app, consent);
+    // The system ssh reads the OS user's home even when the mock desktop has another home.
+    let home = dir.join("home");
+    app.manage(crate::hosts::SshConfig(Some(
+        tauminus_ssh::OpenSshConfig::file(home.join(".ssh/config"), home, "tester".into(), None),
+    )));
     install(
         &app,
         Paths {
@@ -81,13 +101,21 @@ pub(crate) fn app_with_builder(
 
 #[test]
 fn forwards_status_returns_the_failed_rule_to_the_webview() {
+    const MASTER: &str = "fixture-228-forward-master";
+    const PASSWORD: &str = r"fixture-228\forward-password";
+    let canaries = SecretFlowCanaries(vec![MASTER, PASSWORD]);
+    if canaries.checked_child(forwards_status_returns_the_failed_rule_to_the_webview) {
+        return;
+    }
     let (app, _scratch) = app("forward-status-snapshot");
+    app.manage(canaries);
+    let identity = save_password_identity(&app, MASTER, PASSWORD);
     let status = || call(&app, "forwards_status", json!({"waitIfEmpty": false})).unwrap();
     let saved = call(
         &app,
         "host_save",
         json!({"host": {
-            "label": "Forward fixture", "address": "127.0.0.1", "settings": {"user": "fixture"},
+            "label": "Forward fixture", "address": "127.0.0.1", "settings": {"user": "fixture", "identity": identity},
             "forwards": [{"label": "Local fixture", "kind": "dynamic", "bind": "loopback", "port": 0}]
         }}),
     )
@@ -120,6 +148,230 @@ fn forwards_status_returns_the_failed_rule_to_the_webview() {
         false
     );
     assert_eq!(status(), json!([]));
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs each username environment in an isolated child process"
+)]
+fn saved_ssh_user_and_jump_fallback_reach_the_connection_checks() {
+    const CASE: &str = "TAUMINUS_TEST_SAVED_SSH_USER_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        let name = "ipc_tests::saved_ssh_user_and_jump_fallback_reach_the_connection_checks";
+        for case in ["missing", "known"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", name, "--nocapture", "--color", "never"])
+                .env(CASE, case);
+            for variable in ["USER", "LOGNAME", "USERNAME"] {
+                child.env_remove(variable);
+            }
+            if case == "known" {
+                child.env("LOGNAME", "local-fixture");
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed;"),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    check_saved_ssh_user_and_jump_fallback(&case);
+}
+
+fn check_saved_ssh_user_and_jump_fallback(case: &str) {
+    let local = (case == "known").then_some("local-fixture");
+    let (app, _scratch) = app("saved-ssh-user");
+    call(
+        &app,
+        "group_save",
+        json!({"group": {
+            "id": "team", "name": "Team", "settings": {"user": "team-user"}
+        }}),
+    )
+    .unwrap();
+    for (id, group, settings, destination, jump) in [
+        (
+            "explicit",
+            Some("team"),
+            json!({"user": "host-user"}),
+            Some("host-user"),
+            None,
+        ),
+        (
+            "inherited",
+            Some("team"),
+            json!({}),
+            Some("team-user"),
+            None,
+        ),
+        ("fallback", None, json!({}), local, None),
+        (
+            "named-hop",
+            None,
+            json!({"user": "host-user", "jumps": ["hop-user@127.0.0.1"]}),
+            Some("host-user"),
+            Some("hop-user"),
+        ),
+        (
+            "local-hop",
+            None,
+            json!({"user": "host-user", "jumps": ["127.0.0.1"]}),
+            local.map(|_| "host-user"),
+            local,
+        ),
+    ] {
+        let saved = call(
+            &app,
+            "host_save",
+            json!({"host": {
+                "id": id, "label": id, "address": "127.0.0.1", "group": group, "settings": settings,
+                "forwards": [{"label": "Fixture", "kind": "dynamic", "bind": "loopback", "port": 0}]
+            }}),
+        )
+        .unwrap();
+        call(&app, "link_disable", json!({"id": id, "disabled": true})).unwrap();
+        let login = tauri::async_runtime::block_on(crate::ssh::login(
+            &app.state::<crate::hosts::Hosts>(),
+            &app.state::<Arc<tauminus_app::vault::Vault>>(),
+            &app.state::<crate::sync::Gate>(),
+            id,
+        ));
+        let host = saved["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == id)
+            .unwrap();
+        let refused = call(
+            &app,
+            "forward_start",
+            json!({
+                "host": id, "ruleId": host["forwards"][0]["id"], "onPrompt": "__CHANNEL__:1"
+            }),
+        )
+        .unwrap_err();
+        if let Some(destination) = destination {
+            let target = login.unwrap().target;
+            assert_eq!(target.destination.user.as_str(), destination, "{id}");
+            assert_eq!(
+                target.jumps.first().map(|hop| hop.user.as_str()),
+                jump,
+                "{id}"
+            );
+            assert_eq!(host["target"]["destination"]["user"], destination);
+            assert_eq!(refused["code"], "not_allowed", "{id}: {refused}");
+        } else {
+            assert_eq!(
+                login.unwrap_err().message,
+                "no user name given and the local one is unknown"
+            );
+            assert!(host["target"].is_null());
+            assert_eq!(refused["code"], "invalid_argument", "{id}: {refused}");
+        }
+    }
+    check_vault_user_and_jumps(&app, local);
+    if let Some(local) = local {
+        check_equal_saved_user_revision(&app, local);
+    }
+}
+
+fn check_vault_user_and_jumps(app: &App<tauri::test::MockRuntime>, local: Option<&str>) {
+    call(
+        app,
+        "vault_create",
+        json!({"password":"saved login fixture passphrase"}),
+    )
+    .unwrap();
+    let identity = call(
+        app,
+        "identity_save",
+        json!({"identity":{"name":"deploy login","user":"deploy"}}),
+    )
+    .unwrap();
+    call(
+        app,
+        "group_save",
+        json!({"group":{"id":"vault-group","name":"Vault group","settings":{"identity":identity}}}),
+    )
+    .unwrap();
+    for (id, jumps, expected) in [
+        ("vault-direct", json!([]), Some(None)),
+        ("vault-named", json!(["via@127.0.0.1"]), Some(Some("via"))),
+        ("vault-unnamed", json!(["127.0.0.1"]), local.map(Some)),
+    ] {
+        let host = json!({"id":id,"label":id,"address":"127.0.0.1","group":"vault-group",
+            "settings":{"jumps":jumps},"forwards":[{"label":"Fixture","kind":"dynamic","bind":"loopback","port":0}]});
+        let saved = call(app, "host_save", json!({"host":host})).unwrap();
+        let host_view = saved["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        call(app, "link_disable", json!({"id":id,"disabled":true})).unwrap();
+        let login = tauri::async_runtime::block_on(crate::ssh::login(
+            &app.state::<crate::hosts::Hosts>(),
+            &app.state::<Arc<tauminus_app::vault::Vault>>(),
+            &app.state::<crate::sync::Gate>(),
+            id,
+        ));
+        let refused = call(
+            app,
+            "forward_start",
+            json!({"host":id,"ruleId":host_view["forwards"][0]["id"],"onPrompt":"__CHANNEL__:1"}),
+        )
+        .unwrap_err();
+        if let Some(jump) = expected {
+            assert!(host_view["problem"].is_null(), "{host_view}");
+            let target = login.unwrap().target;
+            assert_eq!(target.destination.user.as_str(), "deploy");
+            assert_eq!(target.jumps.first().map(|hop| hop.user.as_str()), jump);
+            assert_eq!(refused["code"], "not_allowed", "{refused}");
+            let preview = call(app, "host_login", json!({"host":host})).unwrap();
+            assert_eq!(preview["identity"]["user"], "deploy");
+        } else {
+            assert_eq!(refused["code"], "invalid_argument", "{refused}");
+            assert_eq!(
+                host_view["problem"],
+                tauminus_domain::HostsError::MissingLocalUser.to_string()
+            );
+            assert_eq!(
+                login.unwrap_err().message,
+                tauminus_domain::HostsError::MissingLocalUser.to_string()
+            );
+        }
+    }
+}
+
+fn check_equal_saved_user_revision(app: &App<tauri::test::MockRuntime>, local: &str) {
+    let mut host = json!({"id":"same-account","label":"Same account","address":"127.0.0.1","settings":{"user":local}});
+    call(app, "host_save", json!({"host":host})).unwrap();
+    let login = tauri::async_runtime::block_on(crate::ssh::login(
+        &app.state::<crate::hosts::Hosts>(),
+        &app.state::<Arc<tauminus_app::vault::Vault>>(),
+        &app.state::<crate::sync::Gate>(),
+        "same-account",
+    ))
+    .unwrap();
+    let key = tauminus_app::LiveKey::of(&login);
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let epoch = connections.host_epoch(&login.host);
+    host["settings"] = json!({});
+    call(app, "host_save", json!({"host":host})).unwrap();
+    connections.check_authorized(&key, epoch).unwrap();
+    host["settings"] = json!({"user":"different"});
+    call(app, "host_save", json!({"host":host})).unwrap();
+    assert!(matches!(
+        connections.check_authorized(&key, epoch),
+        Err(tauminus_app::ports::ConnectError::LoginChanged)
+    ));
 }
 
 #[test]
@@ -181,10 +433,19 @@ fn sync_status_hides_the_token_of_a_saved_git_remote() {
     prefs["automatic"] = false.into();
     call(&app, "sync_preferences", json!({"preferences": prefs})).unwrap();
 
-    // An unfinished private checkout makes Git print the marker before it can fetch.
+    // Git versions disagree on the diagnostic for a missing gitdir. A malformed
+    // repository format includes its rejected value in the raw error before any fetch.
     let checkout = dir.0.join("config/sync/git-snippets-v2");
-    std::fs::create_dir_all(&checkout).unwrap();
-    std::fs::write(checkout.join(".git"), format!("gitdir: {TOKEN}\n")).unwrap();
+    let private = checkout.join("private-checkout");
+    std::fs::create_dir_all(private.join("objects")).unwrap();
+    std::fs::create_dir_all(private.join("refs")).unwrap();
+    std::fs::write(private.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        private.join("config"),
+        format!("[core]\n\trepositoryformatversion = {TOKEN}\n"),
+    )
+    .unwrap();
+    std::fs::write(checkout.join(".git"), "gitdir: private-checkout\n").unwrap();
 
     let vault = app.state::<Arc<Vault>>();
     let setup = SyncSetup {
@@ -243,6 +504,7 @@ fn sync_status_hides_the_token_of_a_saved_git_remote() {
             && event["setup"] == status["setup"]
             && event["last"]["error"] == after["last"]["error"]
     });
+    status_subscriptions::finish_status(&app, &events, &canaries, vec![]);
 }
 
 #[test]
@@ -277,12 +539,7 @@ fn identity_delete_preserves_the_identity_when_the_host_book_cannot_open() {
         std::fs::write(config.join("hosts.json"), b"broken host inventory").unwrap();
     });
     assert!(call(&app, "hosts_list", json!({})).is_err());
-    call(
-        &app,
-        "vault_create",
-        json!({"password":"test vault password"}),
-    )
-    .unwrap();
+    create_checked_vault(&app, "test vault password");
     let id = call(
         &app,
         "identity_save",
@@ -363,29 +620,60 @@ fn save_password_identity(
     identity
 }
 
+/// Run the workflow with an unlocked vault and inspect its IPC replies and process output.
+fn app_with_saved_credentials(
+    name: &str,
+    fixture: impl Fn(),
+) -> Option<(App<tauri::test::MockRuntime>, Scratch)> {
+    const MASTER: &str = "fixture-228-workflow-master";
+    const PASSWORD: &str = r"fixture-228\workflow-password";
+    let canaries = SecretFlowCanaries(vec![MASTER, PASSWORD]);
+    if canaries.checked_child(fixture) {
+        return None;
+    }
+    let (app, scratch) = app(name);
+    app.manage(canaries);
+    save_password_identity(&app, MASTER, PASSWORD);
+    Some((app, scratch))
+}
+
 #[derive(Clone)]
-struct SecretFlowCanaries(Vec<&'static str>);
+pub(crate) struct SecretFlowCanaries(pub(crate) Vec<&'static str>);
+
+/// Check the create reply and later mock IPC replies for this fixture's vault password.
+fn create_checked_vault(app: &App<tauri::test::MockRuntime>, password: &'static str) {
+    assert!(app.manage(SecretFlowCanaries(vec![password])));
+    call(app, "vault_create", json!({"password": password})).unwrap();
+}
 
 impl SecretFlowCanaries {
     /// On Linux the parent observes both streams through process exit. Only the child runs the fixture.
+    fn checked_child(&self, fixture: impl Fn()) -> bool {
+        self.checked_child_with(fixture, |_| ())
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "the synchronous libtest parent waits for both output streams and the child exit"
     )]
-    fn checked_child(&self, fixture: impl Fn()) -> bool {
+    fn checked_child_with<T>(
+        &self,
+        fixture: impl Fn(),
+        configure: impl FnOnce(&mut std::process::Command) -> T,
+    ) -> bool {
         const CHILD: &str = "TAUMINUS_TEST_SECRET_FLOW_CHILD";
         let qualified = std::any::type_name_of_val(&fixture);
         let (_, name) = qualified.split_once("::").expect("named test function");
         if !cfg!(target_os = "linux") || std::env::var(CHILD).as_deref() == Ok(name) {
             return false;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", name, "--nocapture", "--color", "never"])
-            .env(CHILD, name)
-            .output()
-            .unwrap();
-        self.check("fixture stdout", &output.stdout);
-        self.check("fixture stderr", &output.stderr);
+            .env(CHILD, name);
+        let _fixture = configure(&mut command);
+        let output = command.output().unwrap();
+        self.check_output(&output);
         assert!(
             output.status.success(),
             "{name} exited with {}\n{}{}",
@@ -402,7 +690,26 @@ impl SecretFlowCanaries {
         true
     }
 
-    fn check(&self, receiver: impl std::fmt::Display, bytes: &[u8]) {
+    pub(crate) fn check_output(&self, output: &std::process::Output) {
+        for (name, bytes) in [
+            ("fixture stdout", &output.stdout),
+            ("fixture stderr", &output.stderr),
+        ] {
+            self.check(name, bytes);
+            for marker in &self.0 {
+                let quoted = serde_json::to_string(marker).unwrap();
+                let escaped = &quoted.as_bytes()[1..quoted.len() - 1];
+                if escaped != marker.as_bytes() {
+                    assert!(
+                        !bytes.windows(escaped.len()).any(|w| w == escaped),
+                        "secret in {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn check(&self, receiver: impl std::fmt::Display, bytes: &[u8]) {
         for marker in &self.0 {
             assert!(
                 !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
@@ -433,7 +740,6 @@ impl SecretFlowCanaries {
 }
 
 #[test]
-#[should_panic(expected = "secret in hosts_list")]
 fn the_reply_check_detects_an_escaped_marker_in_a_returned_host_label() {
     const MARKER: &str = r"fixture-228\reply";
     let (app, _scratch) = app("decoded-host-label");
@@ -444,8 +750,15 @@ fn the_reply_check_detects_an_escaped_marker_in_a_returned_host_label() {
     )
     .unwrap();
     assert_eq!(saved["hosts"][0]["label"], MARKER);
-    app.manage(SecretFlowCanaries(vec![MARKER]));
-    call(&app, "hosts_list", json!({})).unwrap();
+    create_checked_vault(&app, MARKER);
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call(&app, "hosts_list", json!({}))
+    }))
+    .expect_err("the listed host label contains the fixture's vault password");
+    assert_eq!(
+        failure.downcast_ref::<String>().map(String::as_str),
+        Some("secret in hosts_list")
+    );
 }
 
 #[test]
@@ -540,7 +853,12 @@ fn pending_saved_host_commands_share_admission_and_settle_without_a_prompt() {
     use crate::host_opens::PendingOpens;
     use std::time::{Duration, Instant};
 
-    let (app, _dir) = app("pending-host-open");
+    let Some((app, _dir)) = app_with_saved_credentials(
+        "pending-host-open",
+        pending_saved_host_commands_share_admission_and_settle_without_a_prompt,
+    ) else {
+        return;
+    };
     let inserted = call(
         &app,
         "host_save",
@@ -670,7 +988,12 @@ fn agent_user_send_commands_use_the_managed_input_gate() {
 
 #[test]
 fn git_diff_notes_commands_save_format_and_remove_project_notes() {
-    let (app, _dir) = app("git-diff-notes");
+    let Some((app, _dir)) = app_with_saved_credentials(
+        "git-diff-notes",
+        git_diff_notes_commands_save_format_and_remove_project_notes,
+    ) else {
+        return;
+    };
     let project = tauminus_domain::ProjectId::parse("home").unwrap();
     let scope = json!({"projectId": project.as_str()});
     assert_eq!(
@@ -733,7 +1056,12 @@ fn removing_a_project_clears_its_persisted_notes_and_rejects_late_saves() {
 
 #[test]
 fn git_diff_notes_commands_consume_the_revisions_in_the_prepared_paste() {
-    let (app, _dir) = app("git-diff-notes-prepare-consume");
+    let Some((app, _dir)) = app_with_saved_credentials(
+        "git-diff-notes-prepare-consume",
+        git_diff_notes_commands_consume_the_revisions_in_the_prepared_paste,
+    ) else {
+        return;
+    };
     let scope = json!({"projectId": "home"});
     assert_eq!(
         call(&app, "git_diff_notes_prepare_send", scope.clone()),
@@ -835,7 +1163,11 @@ fn agent_input_guards_cross_ipc_and_a_bad_output_count_is_refused() {
 
 #[test]
 fn hosts_commands_run_against_the_managed_state() {
-    let (app, _dir) = app("hosts");
+    let Some((app, _dir)) =
+        app_with_saved_credentials("hosts", hosts_commands_run_against_the_managed_state)
+    else {
+        return;
+    };
     assert_eq!(call(&app, "ssh_config_aliases", json!({})), Ok(json!(0)));
     assert_eq!(
         call(&app, "hosts_list", json!({})),
@@ -887,12 +1219,79 @@ fn hosts_commands_run_against_the_managed_state() {
     assert!(revision(&emptied) > revision(&after), "{emptied}");
 }
 
+#[test]
+fn chosen_ssh_alias_reaches_the_saved_book_without_the_vault_credentials() {
+    use tauminus_app::ports::HostStore as _;
+
+    const MASTER: &str = "fixture-228-import-master";
+    const PASSWORD: &str = "fixture-228-import-login";
+    let canaries = SecretFlowCanaries(vec![MASTER, PASSWORD]);
+    if canaries.checked_child(chosen_ssh_alias_reaches_the_saved_book_without_the_vault_credentials)
+    {
+        return;
+    }
+    let (app, dir, events) = status_subscriptions::app_with_events("chosen-ssh-alias");
+    app.manage(canaries.clone());
+    save_password_identity(&app, MASTER, PASSWORD);
+    std::fs::write(
+        dir.0.join("home/.ssh/config"),
+        "Host reports\n  HostName reports.invalid\n  User reviewer\n  Port 2201\nHost other\n  HostName other.invalid\n",
+    )
+    .unwrap();
+    let shown = call(&app, "ssh_config_preview", json!({})).unwrap();
+    assert_eq!(shown["total"], 2);
+    let rows = shown["hosts"].as_array().unwrap();
+    let selected = rows
+        .iter()
+        .position(|row| row["alias"] == "reports")
+        .unwrap();
+    assert_eq!(rows[selected]["address"], "reports.invalid");
+    assert_eq!(rows[selected]["port"], 2201);
+    assert_eq!(rows[selected]["state"]["kind"], "new");
+    let reply = call(
+        &app,
+        "hosts_import_ssh_config_chosen",
+        json!({"token": shown["previewId"], "chosen": [selected], "onSettled": "__CHANNEL__:9"}),
+    )
+    .unwrap();
+    let done = if reply.is_null() {
+        let (id, event) = events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(id, 9);
+        canaries.check_json("SSH import settlement", &event);
+        assert_eq!(event["kind"], "complete");
+        event["done"].clone()
+    } else {
+        reply
+    };
+    assert_eq!(done["result"]["added"], 1);
+    assert_eq!(done["result"]["skippedCount"], 0);
+    assert_eq!(done["preview"]["hosts"][selected]["state"]["kind"], "added");
+    let listed = call(&app, "hosts_list", json!({})).unwrap();
+    assert_eq!(listed["hosts"], done["result"]["view"]["hosts"]);
+    let file = dir.0.join("config/hosts.json");
+    canaries.check("saved SSH import", &std::fs::read(&file).unwrap());
+    let store = tauminus_store::JsonHostStore::new(file);
+    let (book, _) = tauri::async_runtime::block_on(store.load()).unwrap();
+    let labels: Vec<_> = book.hosts().map(|host| host.label.as_str()).collect();
+    assert_eq!(labels, ["reports"]);
+    for (_, event) in events.try_iter() {
+        canaries.check_json("trailing SSH import callback", &event);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     use tauminus_agents::config_entry::{Answer, Change, ConfigEntry, Consent};
     use tauminus_domain::{HostRef, agent_launch::AgentCli};
-    let (app, dir) = app("settings-hook-receipt");
+    let Some((app, dir)) = app_with_saved_credentials(
+        "settings-hook-receipt",
+        settings_removes_only_a_registered_hook_through_the_actual_local_adapter,
+    ) else {
+        return;
+    };
     let file = dir.0.join("user-hooks");
     let user = "keep = original\n";
     std::fs::write(&file, user).unwrap();
@@ -1684,7 +2083,16 @@ fn a_host_saved_with_an_ipv6_address_new_input_refuses_lists_and_can_be_correcte
 
 #[test]
 fn triggers_fire_on_lines_and_notify_only_from_the_backend_s_own_text() {
+    const MASTER: &str = "fixture-228-trigger-master";
+    const PASSWORD: &str = r"fixture-228\trigger-password";
+    const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let canaries = SecretFlowCanaries(vec![MASTER, PASSWORD, TOKEN]);
+    if canaries.checked_child(triggers_fire_on_lines_and_notify_only_from_the_backend_s_own_text) {
+        return;
+    }
     let (app, _dir) = app("triggers");
+    app.manage(canaries);
+    save_password_identity(&app, MASTER, PASSWORD);
     let rule = |pattern: &str, action: Value| json!({"name": pattern, "pattern": pattern, "enabled": true, "action": action});
     let sets = call(
         &app,
@@ -1716,7 +2124,7 @@ fn triggers_fire_on_lines_and_notify_only_from_the_backend_s_own_text() {
         json!({"handle": handle, "lines": [
             "ERROR only colours",
             "deploy done in 3s",
-            "login ok, token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            format!("login ok, token={TOKEN}"),
             "Continue? [y/N]",
         ]}),
     )
@@ -1726,10 +2134,7 @@ fn triggers_fire_on_lines_and_notify_only_from_the_backend_s_own_text() {
     assert_eq!(rules, [0, 1, 2]);
     // A captured line comes back with the secret hidden, as history hides it.
     let captured = fired[1]["text"].as_str().unwrap();
-    assert!(
-        !captured.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
-        "{captured}"
-    );
+    assert!(!captured.contains(TOKEN), "{captured}");
 
     // No system notification while the window has focus; then one, made of
     // the rule's name only, and not again within 30 s.
@@ -1939,6 +2344,10 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
         call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
         let status = call(app, "sync_status", json!({})).unwrap();
         assert_eq!(status["setup"]["kind"], "off");
+        // This fixture explicitly drives each sync and checks the review state between passes.
+        let mut preferences = status["preferences"].clone();
+        preferences["automatic"] = false.into();
+        call(app, "sync_preferences", json!({"preferences": preferences})).unwrap();
     }
     let host = share_a_host(&a, &target);
 
@@ -2159,6 +2568,16 @@ fn a_shared_identity_syncs_and_its_change_waits_for_review() {
     for (device, password) in [(&a, SYNC_MASTER_A), (&b, SYNC_MASTER_B)] {
         assert!(device.manage(canaries.clone()));
         call(device, "vault_create", json!({"password": password})).unwrap();
+        // The assertions below read both devices between explicit syncs.
+        let status = call(device, "sync_status", json!({})).unwrap();
+        let mut preferences = status["preferences"].clone();
+        preferences["automatic"] = false.into();
+        call(
+            device,
+            "sync_preferences",
+            json!({"preferences": preferences}),
+        )
+        .unwrap();
     }
     call(
         &a,
@@ -2290,12 +2709,7 @@ fn a_shared_identity_syncs_and_its_change_waits_for_review() {
 #[test]
 fn a_password_manager_reference_needs_the_user_s_own_yes() {
     let (app, _dir) = app("refs");
-    call(
-        &app,
-        "vault_create",
-        json!({"password": "vault password 1"}),
-    )
-    .unwrap();
+    create_checked_vault(&app, "vault password 1");
     let reference =
         json!({"password": {"manager": "onePassword", "reference": "op://Ops/db/password"}});
     let save = |identity: Value| call(&app, "identity_save", json!({ "identity": identity }));
@@ -2444,7 +2858,11 @@ fn shared_settings_syncs_through_the_vault_and_holds_clipboard_access_for_review
 
 #[test]
 fn settings_commands_run_against_the_managed_state() {
-    let (app, _dir) = app("settings");
+    let Some((app, _dir)) =
+        app_with_saved_credentials("settings", settings_commands_run_against_the_managed_state)
+    else {
+        return;
+    };
     let list = call(&app, "settings_list", json!({"host": null})).unwrap();
     assert_eq!(setting(&list, "appearance.theme")["source"], "default");
 
@@ -2547,7 +2965,11 @@ fn settings_commands_run_against_the_managed_state() {
 /// first; an id the store would not take is refused before it is written.
 #[test]
 fn recent_projects_round_trip_through_state_db() {
-    let (app, _dir) = app("recents");
+    let Some((app, _dir)) =
+        app_with_saved_credentials("recents", recent_projects_round_trip_through_state_db)
+    else {
+        return;
+    };
     assert_eq!(call(&app, "recent_projects", json!({})).unwrap(), json!([]));
     for project in ["api", "web", "api", "home"] {
         call(&app, "recent_project_note", json!({"project": project})).unwrap();
@@ -3121,7 +3543,7 @@ fn project_move_syncs_the_saved_host_order_to_the_second_devices_disk() {
             json!({"input": {"host": null, "path": path.to_str().unwrap(), "name": name}}),
         )
         .unwrap();
-        call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
+        create_checked_vault(app, "vault password 1");
     }
     let shared = dir_a.0.join("shared");
     std::fs::create_dir_all(&shared).unwrap();
@@ -3439,7 +3861,12 @@ fn the_sidebar_loads_back_from_state_db_clamped() {
 
 #[test]
 fn the_inspector_loads_back_from_state_db_clamped_beside_the_sidebar() {
-    let (app, _dir) = app("inspector-layout");
+    let Some((app, _dir)) = app_with_saved_credentials(
+        "inspector-layout",
+        the_inspector_loads_back_from_state_db_clamped_beside_the_sidebar,
+    ) else {
+        return;
+    };
     // Nothing saved yet.
     assert_eq!(
         call(&app, "layout_inspector", json!({})).unwrap(),
@@ -3496,7 +3923,12 @@ fn the_inspector_loads_back_from_state_db_clamped_beside_the_sidebar() {
 
 #[test]
 fn the_open_tree_branches_load_back_from_state_db() {
-    let (app, _dir) = app("tree-layout");
+    let Some((app, _dir)) = app_with_saved_credentials(
+        "tree-layout",
+        the_open_tree_branches_load_back_from_state_db,
+    ) else {
+        return;
+    };
     // Nothing saved: hosts open, tab lists closed.
     assert_eq!(
         call(&app, "layout_open_branches", json!({})).unwrap(),
@@ -3534,12 +3966,7 @@ fn the_open_tree_branches_load_back_from_state_db() {
 fn a_project_finds_a_live_connection_without_the_vault() {
     use tauminus_app::{BookLogins, LoginSource};
     let (app, _dir) = app("gated-live-key");
-    call(
-        &app,
-        "vault_create",
-        json!({"password": "vault password 1"}),
-    )
-    .unwrap();
+    create_checked_vault(&app, "vault password 1");
     let identity = call(
         &app,
         "identity_save",
@@ -3691,12 +4118,25 @@ pub(crate) fn call_raw_write(
     meta: &Value,
     body: InvokeBody,
 ) -> Result<Value, Value> {
+    call_raw_header(
+        app,
+        cmd,
+        crate::fs::FS_WRITE_META_HEADER,
+        &meta.to_string(),
+        body,
+    )
+}
+
+fn call_raw_header(
+    app: &App<tauri::test::MockRuntime>,
+    cmd: &str,
+    header: &'static str,
+    value: &str,
+    body: InvokeBody,
+) -> Result<Value, Value> {
     let webview = tauri::Manager::get_webview_window(app, "main").unwrap();
     let mut headers = HeaderMap::new();
-    headers.insert(
-        crate::fs::FS_WRITE_META_HEADER,
-        tauri::http::HeaderValue::from_str(&meta.to_string()).unwrap(),
-    );
+    headers.insert(header, tauri::http::HeaderValue::from_str(value).unwrap());
     invoke_from(&webview, cmd, body, headers)
 }
 
@@ -3954,7 +4394,12 @@ fn git_commit_receipt_uses_published_objects_after_external_staging() {
 
 #[test]
 fn git_ipc_round_trips_unborn_index_diffs_and_commit() {
-    let (app, scratch) = app("git-round-trip");
+    let Some((app, scratch)) = app_with_saved_credentials(
+        "git-round-trip",
+        git_ipc_round_trips_unborn_index_diffs_and_commit,
+    ) else {
+        return;
+    };
     let root = scratch.0.join("repo");
     std::fs::create_dir_all(&root).unwrap();
     for args in [
@@ -4127,6 +4572,13 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     const PRIVATE_PARENT: &str = "private-picked-source-directory";
+    const PAYLOAD: &str = "fixture-228-selected-file-contents";
+    const MASTER: &str = "fixture-228-upload-master";
+    const PASSWORD: &str = r"fixture-228\upload-password";
+    let canaries = SecretFlowCanaries(vec![MASTER, PASSWORD, PRIVATE_PARENT, PAYLOAD]);
+    if canaries.checked_child(agent_upload_ipc_picks_natively_and_keeps_the_source_path_private) {
+        return;
+    }
     let selected = Arc::new(std::sync::OnceLock::<std::path::PathBuf>::new());
     let picked = Arc::new(AtomicUsize::new(0));
     let picker: crate::inspector::AgentUploadPicker<tauri::test::MockRuntime> = {
@@ -4139,11 +4591,13 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
     };
     let (app, scratch) =
         app_with_builder("agent-upload-picker", |_| {}, mock_builder().manage(picker));
+    app.manage(canaries);
+    save_password_identity(&app, MASTER, PASSWORD);
     let project = git_test_project(&app, &scratch.0.join("project"));
     let private = scratch.0.join(PRIVATE_PARENT);
     std::fs::create_dir(&private).unwrap();
     let source = private.join("flight plan.txt");
-    std::fs::write(&source, b"selected through native picker").unwrap();
+    std::fs::write(&source, PAYLOAD).unwrap();
     selected.set(source.clone()).unwrap();
     let request = json!({ "projectId": project, "host": null });
     assert!(!request.to_string().contains(PRIVATE_PARENT));
@@ -4171,9 +4625,9 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        std::fs::read(path).unwrap(),
-        b"selected through native picker"
+    assert!(
+        std::fs::read(path).unwrap() == PAYLOAD.as_bytes(),
+        "the selected file did not arrive intact"
     );
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(path.parent().unwrap()).unwrap();
@@ -5526,7 +5980,7 @@ fn host_metadata_omission_clear_and_favourite_edits_use_the_saved_record() {
 #[test]
 fn keys_page_ipc_exposes_only_public_metadata() {
     let (app, _dir) = app("keys-page-metadata");
-    call(&app, "vault_create", json!({"password":"correct horse"})).unwrap();
+    create_checked_vault(&app, "correct horse");
     call(
         &app,
         "identity_save",

@@ -3,6 +3,17 @@
 
 use super::*;
 
+impl AgentsState {
+    pub(crate) fn list_task_handles(&self) -> Vec<tokio::task::AbortHandle> {
+        self.streams
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|task| task.inner().abort_handle())
+            .collect()
+    }
+}
+
 #[test]
 fn separate_failed_turns_reach_the_view_with_distinct_result_serials() {
     use tauminus_domain::agent_status::{AgentState, Evidence, Stamp};
@@ -467,7 +478,7 @@ mod sessions {
 
 /// A start through the commands, with the real use case and the real
 /// runtime, over a fake of the host's tmux and of its inventory.
-mod runtime {
+pub(super) mod runtime {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -673,6 +684,16 @@ mod runtime {
         Events,
     ) {
         app_with(name, |builder| builder)
+    }
+
+    pub(crate) fn app_with_test_agents(
+        name: &str,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        crate::ipc_tests::Scratch,
+    ) {
+        let (app, scratch, _, _) = app(name);
+        (app, scratch)
     }
 
     /// As [`app`], with more managed on the builder: the sources of status the
