@@ -67,6 +67,7 @@ import {
   type HistorySuggestionSource,
 } from "@/features/complete/history-suggestion.ts";
 import { MAX_SUGGESTIONS, type Suggestion, stableSuggestions } from "@/features/complete/match.ts";
+import { tokenize } from "@/features/complete/tokenize.ts";
 import {
   directoryReport,
   matchesAuthority,
@@ -149,10 +150,87 @@ export interface CompletionState {
 
 interface PathEdit {
   before: string;
-  to: number;
-  shortest: number;
-  longest: number;
+  kept: number;
+  key: Promise<CryptoKey | undefined>;
+  ready: Promise<boolean>;
+  prefixes: Uint8Array<ArrayBuffer>;
+  added: number;
   erased: number;
+  changed: boolean;
+  longestEcho: number;
+  endingErase: boolean;
+  queued: number;
+  invalid: boolean;
+}
+
+const PATH_BLOCK = 16;
+const MAX_PATH_EDIT = 4096;
+const PATH_ORIGIN = new Uint8Array(PATH_BLOCK);
+
+function pathEchoKey(): Promise<CryptoKey | undefined> {
+  try {
+    return crypto.subtle
+      .generateKey({ name: "AES-CBC", length: 128 }, false, ["encrypt"])
+      .catch(() => undefined);
+  } catch {
+    // Plain HTTP and restricted webviews may lack SubtleCrypto. Keyboard delivery stays available.
+    return Promise.resolve(undefined);
+  }
+}
+
+// Each encrypted block commits to the entire prefix through that code point, using a
+// new non-extractable, encrypt-only key for this lookup. Backspace can rewind without
+// retaining input text. A multi-character input takes one provider call.
+function pathBlocks(text: string): Uint8Array<ArrayBuffer> {
+  const chars = Array.from(text);
+  const bytes = new Uint8Array(chars.length * PATH_BLOCK);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < chars.length; i++) view.setUint32(i * PATH_BLOCK, chars[i]!.codePointAt(0)!);
+  return bytes;
+}
+
+function appendPathEdit(edit: PathEdit, text: string): void {
+  if (edit.queued >= 64) {
+    edit.invalid = true;
+    return;
+  }
+  edit.queued++;
+  const bytes = pathBlocks(text);
+  const at = edit.added * PATH_BLOCK;
+  edit.added += bytes.length / PATH_BLOCK;
+  edit.ready = edit.ready
+    .then(async (ready) => {
+      const key = await edit.key;
+      if (!ready || !key) return false;
+      const iv = at === 0 ? PATH_ORIGIN : edit.prefixes.subarray(at - PATH_BLOCK, at);
+      const output = await crypto.subtle.encrypt({ name: "AES-CBC", iv }, key, bytes);
+      const end = at + bytes.length;
+      if (edit.prefixes.length < end) {
+        const grown = new Uint8Array(
+          Math.min(MAX_PATH_EDIT * PATH_BLOCK, Math.max(end, edit.prefixes.length * 2)),
+        );
+        grown.set(edit.prefixes);
+        edit.prefixes = grown;
+      }
+      // The provider appends a padding block; only the data blocks describe prefixes.
+      edit.prefixes.set(new Uint8Array(output, 0, bytes.length), at);
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => {
+      edit.queued--;
+    });
+}
+
+async function matchesPathSuffix(edit: PathEdit, suffix: string): Promise<boolean> {
+  const bytes = pathBlocks(suffix);
+  if (bytes.length !== edit.added * PATH_BLOCK) return false;
+  const key = await edit.key;
+  if (!key || !(await edit.ready)) return false;
+  const result = await crypto.subtle.encrypt({ name: "AES-CBC", iv: PATH_ORIGIN }, key, bytes);
+  const end = bytes.length;
+  const last = new Uint8Array(result, end - PATH_BLOCK, PATH_BLOCK);
+  return last.every((value, i) => value === edit.prefixes[end - PATH_BLOCK + i]);
 }
 
 /** What a pane shows about filling a password; see `TerminalController.getFill`. */
@@ -954,6 +1032,14 @@ export class TerminalController {
     this.terminal.onWriteParsed(() => {
       this.#checkFill();
       this.#parses += 1;
+      const listing = this.#readingDirectory;
+      if (listing?.edit && listing.current()) {
+        const line = this.#completionLine(listing.edit.erased);
+        if (line !== undefined) {
+          listing.edit.longestEcho = Math.max(listing.edit.longestEcho, line.length);
+          if (line !== listing.edit.before) listing.edit.changed = true;
+        }
+      }
       this.#checkPathEcho?.();
       for (const waiter of this.#parseWaiters) waiter();
       this.#parseWaiters.clear();
@@ -1793,10 +1879,38 @@ export class TerminalController {
     const scope = paths?.current();
     const session = this.#session;
     let lookup = this.#readingDirectory;
-    const read = () => this.#completionLine(lookup?.current() ? (lookup.edit?.erased ?? 0) : 0);
+    const edit = lookup?.current() ? lookup.edit : undefined;
+    const erased = edit?.erased ?? 0;
+    const read = () => this.#completionLine(erased);
+    if (lookup && edit) {
+      // A shortcut may arrive with the cursor inside an unfinished erase or folder name.
+      // Wait for the accepted input before deciding which directory this shortcut needs.
+      const active = lookup;
+      await active.result.catch(() => {});
+      if (request !== this.#completionRequest || !active.current()) return false;
+      this.#readingDirectory = active;
+      try {
+        if (
+          !(await this.#waitForPathEcho(
+            edit,
+            () => request === this.#completionRequest && active.current(),
+          ))
+        )
+          return false;
+      } finally {
+        if (this.#readingDirectory === active) this.#readingDirectory = undefined;
+      }
+      if (request !== this.#completionRequest || !active.current()) return false;
+    }
     const match = await stableSuggestions(read, COMMANDS, loadSpec);
     if (!match || request !== this.#completionRequest) return false;
     let { line, typed, items } = match;
+    if (
+      edit &&
+      line.slice(0, line.length - typed.current.length) !==
+        edit.before.slice(0, edit.before.length - tokenize(edit.before).current.length)
+    )
+      return false;
     let validPath: (() => boolean) | undefined;
     if (
       dir &&
@@ -1827,46 +1941,30 @@ export class TerminalController {
             now.host === scope.host
           );
         };
-        const key = JSON.stringify([
-          this.#openEpoch,
-          scope.project,
-          scope.root,
-          scope.host,
-          query.folder,
-        ]);
+        const keyFor = (folder: string) =>
+          JSON.stringify([this.#openEpoch, scope.project, scope.root, scope.host, folder]);
+        const listDirectory = (folder: string) => {
+          const reading = {
+            directory: dir,
+            key: keyFor(folder),
+            current,
+            result: paths.list(scope.project, folder).finally(() => {
+              if (this.#readingDirectory === reading) this.#readingDirectory = undefined;
+            }),
+          };
+          this.#readingDirectory = reading;
+          return reading;
+        };
         try {
-          if (lookup && (lookup.key !== key || lookup.directory !== dir)) {
+          if (lookup && (lookup.key !== keyFor(query.folder) || lookup.directory !== dir)) {
             await lookup.result.catch(() => {});
             lookup = undefined;
           }
           if (request !== this.#completionRequest || !current() || read() === undefined)
             return false;
-          if (!lookup) {
-            lookup = {
-              directory: dir,
-              key,
-              current,
-              result: paths.list(scope.project, query.folder).finally(() => {
-                this.#readingDirectory = undefined;
-              }),
-            };
-            this.#readingDirectory = lookup;
-          }
+          lookup ??= listDirectory(query.folder);
           const result = await lookup.result.catch(() => undefined);
           if (request !== this.#completionRequest || !current()) return false;
-          if (lookup.edit) {
-            // Another shortcut during the echo wait shares both this result and its pending edit.
-            this.#readingDirectory = lookup;
-            try {
-              const echoed = await this.#waitForPathEcho(
-                lookup.edit,
-                () => request === this.#completionRequest && current(),
-              );
-              if (!echoed || request !== this.#completionRequest || !current()) return false;
-            } finally {
-              if (this.#readingDirectory === lookup) this.#readingDirectory = undefined;
-            }
-          }
           if (read() !== line) {
             // Only the current argument may have changed while the directory was loading.
             const echoed = await stableSuggestions(read, COMMANDS, loadSpec);
@@ -1910,7 +2008,7 @@ export class TerminalController {
     const buffer = this.terminal.buffer.active;
     this.#clearGhost();
     this.#completionPrompt = prompt;
-    this.#completionErased = lookup?.edit?.erased ?? 0;
+    this.#completionErased = erased;
     this.#pathStillCurrent = validPath;
     this.#completion = {
       items,
@@ -2152,27 +2250,54 @@ export class TerminalController {
     promptRevision = this.#snippetMarks.revision,
     original633Prompt = this.#snippetMarks.original633Prompt,
   ): void {
-    if (this.#checkPathEcho) this.#closeCompletion();
     const listing = this.#readingDirectory;
-    if (listing?.current()) {
+    if (data && listing?.current()) {
+      this.#closeCompletion();
       const line = this.#completionLine(listing.edit?.erased ?? 0);
-      if (line !== undefined && data !== "") {
-        // Compare the already visible line and cursor displacement, without retaining sent keys.
-        const length = Array.from(line).length;
-        const edit = (listing.edit ??= {
-          before: line,
-          to: length,
-          shortest: length,
-          longest: length,
-          erased: 0,
-        });
-        if (data === "\u007f" || data === "\b") {
-          edit.to = Math.max(0, edit.to - 1);
-          edit.erased += 1;
-        } else if (/^[\p{L}\p{N}_./:+@,%= -]+$/u.test(data)) edit.to += Array.from(data).length;
-        else edit.to = Number.NaN;
-        edit.shortest = Math.min(edit.shortest, edit.to);
-        edit.longest = Math.max(edit.longest, edit.to);
+      // A split erase can temporarily leave a cell after the cursor. Continue an existing
+      // observation there, but never start one on an unreadable or hidden prompt.
+      if (
+        this.atSecretPrompt ||
+        this.terminal.buffer.active.type === "alternate" ||
+        !this.#marks.input
+      ) {
+        if (listing.edit) listing.edit.invalid = true;
+      } else if (line !== undefined || listing.edit) {
+        let edit = listing.edit;
+        if (!edit && line !== undefined) {
+          edit = {
+            before: line,
+            kept: line.length,
+            key: pathEchoKey(),
+            ready: Promise.resolve(true),
+            prefixes: new Uint8Array(0),
+            added: 0,
+            erased: 0,
+            changed: false,
+            longestEcho: line.length,
+            endingErase: false,
+            queued: 0,
+            invalid: false,
+          };
+          listing.edit = edit;
+        }
+        if (edit && !edit.invalid) {
+          if (line !== undefined && line !== edit.before) edit.changed = true;
+          if (data === "\u007f" || data === "\b") {
+            if (edit.added === 0) {
+              const last = Array.from(edit.before.slice(0, edit.kept)).at(-1);
+              edit.kept -= last?.length ?? 0;
+            } else edit.added--;
+            edit.erased++;
+            edit.endingErase = true;
+          } else if (
+            edit.added + data.length <= MAX_PATH_EDIT &&
+            /^[\p{L}\p{N}_./:+@,%= -]+$/u.test(data)
+          ) {
+            appendPathEdit(edit, data);
+            edit.endingErase = false;
+          } else edit.invalid = true;
+        }
       }
     }
     if (/[\r\n]/u.test(data)) {
@@ -2221,12 +2346,55 @@ export class TerminalController {
         this.#checkPathEcho = undefined;
         resolve(ready);
       };
+      let comparing: string | undefined;
       const check = () => {
-        const line = current() ? this.#completionLine(edit.erased) : undefined;
-        if (line === undefined || !Number.isFinite(edit.to)) return finish(false);
-        const length = Array.from(line).length;
-        if (length === edit.to && line !== edit.before) finish(true);
-        else if (length < edit.shortest || length > edit.longest) finish(false);
+        if (
+          !current() ||
+          edit.invalid ||
+          this.atSecretPrompt ||
+          this.terminal.buffer.active.type === "alternate"
+        )
+          return finish(false);
+        const line = this.#completionLine(edit.erased);
+        if (line === undefined) return;
+        edit.longestEcho = Math.max(edit.longestEcho, line.length);
+        if (line !== edit.before) edit.changed = true;
+        // A fragmented append can briefly equal the final, shortened argument before
+        // any erase reaches the terminal. Require a longer visible line or erased cells.
+        if (edit.endingErase && edit.longestEcho <= line.length) {
+          const screen = this.terminal.buffer.active;
+          const tail = screen
+            .getLine(screen.baseY + screen.cursorY)
+            ?.translateToString(true, screen.cursorX);
+          if (!tail || /[^ ]/u.test(tail)) return;
+          edit.changed = true;
+        }
+        if (
+          !edit.changed ||
+          line.length < edit.kept + edit.added ||
+          !line.startsWith(edit.before.slice(0, edit.kept)) ||
+          line === comparing
+        )
+          return;
+        if (!edit.added) {
+          if (line.length === edit.kept) finish(true);
+          return;
+        }
+        comparing = line;
+        void matchesPathSuffix(edit, line.slice(edit.kept)).then(
+          (matches) => {
+            if (
+              matches &&
+              this.#checkPathEcho === check &&
+              current() &&
+              this.#completionLine(edit.erased) === line
+            )
+              finish(true);
+          },
+          () => {
+            if (this.#checkPathEcho === check) finish(false);
+          },
+        );
       };
       // Missing echo leaves no safe suffix to offer. Release the observation even on a silent link.
       const timer = setTimeout(() => finish(false), 3000);

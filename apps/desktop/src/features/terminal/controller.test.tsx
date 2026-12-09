@@ -2158,6 +2158,144 @@ describe("TerminalController completing the command being typed", () => {
     },
   );
 
+  describe.each(["listing first", "echo first"])("%s", (order) => {
+    it.each([
+      {
+        name: "replacement",
+        start: "n",
+        keys: ["i", "\x7f", "o"],
+        partial: ["i", "\b", " ", "\b"],
+        end: "o",
+        names: ["notes.md"],
+        suffix: "tes.md ",
+      },
+      {
+        name: "two corrections before echo",
+        start: "n",
+        keys: ["otxx", "\x7f", "\x7f"],
+        partial: ["otxx", "\b \b", "\b", " "],
+        end: "\b",
+        names: ["notes.md"],
+        suffix: "es.md ",
+      },
+      {
+        name: "split erase",
+        start: "no",
+        keys: ["\x7f"],
+        partial: ["\b", " "],
+        end: "\b",
+        names: ["nine.md", "notes.md"],
+        suffix: "ine.md ",
+      },
+      {
+        name: "nested folder",
+        start: "n",
+        keys: ["ested/no"],
+        partial: ["ested/"],
+        end: "no",
+        names: ["nested/notes.md"],
+        suffix: "tes.md ",
+      },
+      {
+        name: "shortcut during nested path echo",
+        start: "n",
+        keys: ["ested/no"],
+        beforeShortcut: "ested/n",
+        partial: ["\x1b]2;waiting\x07"],
+        end: "o",
+        names: ["nested/notes.md"],
+        suffix: "tes.md ",
+      },
+      {
+        name: "shortcut during erase",
+        start: "no",
+        keys: ["\x7f"],
+        beforeShortcut: "\b",
+        partial: [" "],
+        end: "\b",
+        names: ["nine.md", "notes.md"],
+        suffix: "ine.md ",
+      },
+      {
+        name: "new key during erase",
+        start: "no",
+        keys: ["\x7f"],
+        beforeShortcut: "\b",
+        extraKey: "i",
+        partial: [" ", "\b"],
+        end: "i",
+        names: ["nine.md"],
+        suffix: "ne.md ",
+      },
+    ])("waits for the full SSH redraw before offering the latest path ($name)", async (example) => {
+      const held = deferred();
+      const nested = example.names[0]?.startsWith("nested/");
+      const list = vi.fn<PathSource["list"]>(async (_project, folder) => {
+        if (folder === "src/nested")
+          return {
+            entries: [
+              { rawName: "nine.md", kind: "file" },
+              { rawName: "notes.md", kind: "file" },
+            ],
+          };
+        await held.promise;
+        if (nested) return { entries: [{ rawName: "not-in-nested.md", kind: "file" }] };
+        return {
+          entries: [
+            { rawName: "nine.md", kind: "file" },
+            { rawName: "notes.md", kind: "file" },
+          ],
+        };
+      });
+      const { sessions, controller } = setup({
+        spec: sshTo("db.example"),
+        paths: { current: () => ({ project: "db", host: "db.example", root: "/work" }), list },
+      });
+      await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      const show = async (text: string) => {
+        sessions.events.onOutput(new TextEncoder().encode(text));
+        await new Promise<void>((done) => controller.terminal.write("", done));
+      };
+      await show(
+        "\x1b]133;A\x07\x1b]7;file://db.example/work/src\x07$ \x1b]133;B\x07cat " + example.start,
+      );
+      const stale = controller.complete();
+      await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+      for (const key of example.keys) controller.type(key);
+      await expect.poll(() => writtenTo(sessions)).toBe(example.keys.join(""));
+      if (example.beforeShortcut) await show(example.beforeShortcut);
+      if (example.extraKey) controller.type(example.extraKey);
+      const typedKeys = example.keys.join("") + (example.extraKey ?? "");
+      await expect.poll(() => writtenTo(sessions)).toBe(typedKeys);
+      let finished = false;
+      const latest = controller.complete().then((opened) => {
+        finished = true;
+        return opened;
+      });
+      if (order === "listing first") {
+        held.resolve();
+        await stale;
+      }
+      for (const intermediate of example.partial) {
+        // oxlint-disable-next-line no-await-in-loop -- observe each paint before delivering the next SSH chunk.
+        await show(intermediate);
+        expect(controller.getCompletion()).toBeUndefined();
+        expect(finished).toBe(false);
+      }
+      await show(example.end);
+      if (order === "echo first") held.resolve();
+      expect(await stale).toBe(false);
+      expect(await latest).toBe(true);
+      expect(controller.getCompletion()?.items.map((item) => item.name)).toEqual(example.names);
+      const folders = nested ? ["src", "src/nested"] : ["src"];
+      expect(list.mock.calls.map(([, folder]) => folder)).toEqual(folders);
+      controller.acceptCompletion();
+      await expect.poll(() => writtenTo(sessions)).toBe(typedKeys + example.suffix);
+    });
+  });
+
   it("discards a pending directory's entries when another marked prompt claims the same path", async () => {
     const held = deferred();
     const list = vi.fn<PathSource["list"]>(async () => ({
