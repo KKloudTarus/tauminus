@@ -661,7 +661,37 @@ in reverse order. All four retained 64 streams, rejected the 65th, and
 delivered the status event in 12.91–22.63 ms p95. The two CPU comparisons
 favored the wait, but all four runs exceeded both resource budgets.
 
-A standalone GTK3 process on the same Xvfb host used 124.43 MiB RSS with
+On Ubuntu 22.04 under WSL2 (Ryzen 7 7800X3D, WebKitGTK 2.50.4), a production
+release with the session fixture compared the 64 KiB heap buffer with a
+64 KiB anonymous mapping for each Linux PTY reader. All six trials retained
+the original 64 PTYs and used the Bench renderer on Xvfb.
+
+| Linux reader buffer, in run order | Backend peak RSS, 1 / 64 PTYs | WebKit peak RSS, 64 PTYs | Full-load idle CPU | Status p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Heap control | 172.86 / 194.36 MiB | 630.59 MiB | 2.150% | 29.13 ms |
+| Anonymous mapping | 176.49 / 183.32 MiB | 624.01 MiB | 2.150% | 24.78 ms |
+| Anonymous mapping, repeat | 175.18 / 190.12 MiB | 632.64 MiB | 2.166% | 38.09 ms |
+| Heap control, repeat | 173.87 / 192.71 MiB | 629.79 MiB | 2.200% | 21.10 ms |
+| Anonymous mapping, additional pair | 172.38 / 188.75 MiB | 631.32 MiB | 2.183% | 26.54 ms |
+| Heap control, additional pair | 170.45 / 191.91 MiB | 631.78 MiB | 2.216% | 27.58 ms |
+
+The mapped reader saved 11.04 and 2.59 MiB of full-load backend RSS against
+the adjacent controls. One-tab backend RSS rose in both pairs. Separate
+measurements found 3,840 KiB of resident pages wholly inside the 64 heap
+buffers. The mapped buffers occupied 256 KiB in total, one 4 KiB page per
+reader. The additional pair saved 3.16 MiB of full-load RSS. The first pair
+had no observed compiler activity and had essentially identical idle CPU.
+The repeated control had an eight-second gap in compiler observation, and
+the additional mapped run overlapped compilation. All six samples exceeded
+128 MiB backend RSS and 1% idle CPU. The cap stays at 64.
+
+Exposing the WSL graphics driver on the Ryzen runner gave the X11 display an
+accelerated D3D12 AMD Radeon renderer. Tauminus and WebKit both opened the
+GPU device. The original full fixture used 295.66 MiB of backend RSS and
+4.183% CPU with shipping renderer settings. A standalone GTK3 window
+displaying one paragraph through WebKit used 222.88 MiB on that hardware path.
+
+A standalone GTK3 process on the earlier Intel Xvfb host used 124.43 MiB RSS with
 one WebKitGTK webview displaying a single paragraph. The sample came from
 `/proc/<pid>/status` three seconds after `WEBKIT_LOAD_FINISHED`, at a
 1,100 × 720 window size with `WEBKIT_DISABLE_DMABUF_RENDERER=1`. The LLVM
