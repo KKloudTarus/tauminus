@@ -5831,6 +5831,7 @@ dependencies = [
  "tauminus-cli",
  "tauminus-domain",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
