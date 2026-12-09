@@ -23,82 +23,97 @@ pub(super) async fn query(instance: &Instance, capture: bool) -> Result<Vec<u8>,
     tokio::time::timeout(TOOL_TIMEOUT, async {
         let stream = verified_stream(&instance.ad).await?;
         let address = stream.peer_addr().map_err(|_| missing())?;
-        let (mut client, connection) = h2::client::handshake(stream)
-            .await
-            .map_err(|_| unavailable())?;
-        // Dropping the request (including timeout) also cancels its driver.
-        let mut drivers = tokio::task::JoinSet::new();
-        drivers.spawn(connection);
-        let method = if capture { SCREEN } else { STATUS };
-        let credential = auth::credential(&instance.ad.auth, method).await?;
-        let mut request = tauri::http::Request::post(format!("http://{address}{method}"))
-            .header(CONTENT_TYPE, "application/grpc")
-            .header("te", "trailers");
-        if let Some(credential) = &credential {
-            request = request.header(AUTHORIZATION, credential.header.clone());
-        }
-        // Both unary requests are a single empty protobuf message, uncompressed.
-        let request = request.body(()).map_err(|_| unavailable())?;
-        let (response, mut send) = client
-            .send_request(request, false)
-            .map_err(|_| unavailable())?;
-        send.send_data(Bytes::from_static(&[0; 5]), true)
-            .map_err(|_| unavailable())?;
-        let response = response.await.map_err(|_| unavailable())?;
-        if response.status() != tauri::http::StatusCode::OK
-            || !response.headers().get(CONTENT_TYPE).is_some_and(|v| {
-                matches!(
-                    v.as_bytes(),
-                    b"application/grpc" | b"application/grpc+proto"
-                )
-            })
-        {
-            return Err(unavailable());
-        }
-        let (headers, mut body) = response.into_parts();
-        let limit = if capture {
-            PNG_LIMIT + 64 * 1024
+        if let Some(cert) = &instance.ad.server_cert {
+            let secured = tls::connect(stream, instance.ad.pid, cert).await?;
+            rpc(instance, capture, "https", address, secured).await
         } else {
-            LIST_LIMIT
-        };
-        let mut wire = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.map_err(|_| unavailable())?;
-            if chunk.len() > limit.saturating_sub(wire.len()) {
-                return Err(CommandError::new(
-                    ErrorCode::LimitReached,
-                    "Emulator output exceeded the size limit.",
-                ));
-            }
-            wire.extend_from_slice(&chunk);
-            body.flow_control()
-                .release_capacity(chunk.len())
-                .map_err(|_| unavailable())?;
+            rpc(instance, capture, "http", address, stream).await
         }
-        let trailers = body.trailers().await.map_err(|_| unavailable())?;
-        let status = trailers
-            .as_ref()
-            .and_then(|h| h.get("grpc-status"))
-            .or_else(|| headers.headers.get("grpc-status"));
-        if !status.is_some_and(|s| s == "0") || wire.len() < 5 || wire[0] != 0 {
-            return Err(unavailable());
-        }
-        let mut message = Bytes::from(wire);
-        message.advance(1);
-        if message.get_u32() as usize != message.len() {
-            return Err(unavailable());
-        }
-        if !capture {
-            return Ok(Vec::new());
-        }
-        let image = Image::decode(message).map_err(|_| unavailable())?.image;
-        if image.len() > PNG_LIMIT {
-            return Err(unavailable());
-        }
-        Ok(image.to_vec())
     })
     .await
     .map_err(|_| CommandError::new(ErrorCode::TimedOut, "The local emulator tool timed out."))?
+}
+
+async fn rpc(
+    instance: &Instance,
+    capture: bool,
+    scheme: &str,
+    address: SocketAddr,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+) -> Result<Vec<u8>, CommandError> {
+    let (mut client, connection) = h2::client::handshake(stream)
+        .await
+        .map_err(|_| unavailable())?;
+    // Dropping the request (including timeout) also cancels its driver.
+    let mut drivers = tokio::task::JoinSet::new();
+    drivers.spawn(connection);
+    let method = if capture { SCREEN } else { STATUS };
+    let credential = auth::credential(&instance.ad.auth, method).await?;
+    let mut request = tauri::http::Request::post(format!("{scheme}://{address}{method}"))
+        .header(CONTENT_TYPE, "application/grpc")
+        .header("te", "trailers");
+    if let Some(credential) = &credential {
+        request = request.header(AUTHORIZATION, credential.header.clone());
+    }
+    // Both unary requests are a single empty protobuf message, uncompressed.
+    let request = request.body(()).map_err(|_| unavailable())?;
+    let (response, mut send) = client
+        .send_request(request, false)
+        .map_err(|_| unavailable())?;
+    send.send_data(Bytes::from_static(&[0; 5]), true)
+        .map_err(|_| unavailable())?;
+    let response = response.await.map_err(|_| unavailable())?;
+    if response.status() != tauri::http::StatusCode::OK
+        || !response.headers().get(CONTENT_TYPE).is_some_and(|v| {
+            matches!(
+                v.as_bytes(),
+                b"application/grpc" | b"application/grpc+proto"
+            )
+        })
+    {
+        return Err(unavailable());
+    }
+    let (headers, mut body) = response.into_parts();
+    let limit = if capture {
+        PNG_LIMIT + 64 * 1024
+    } else {
+        LIST_LIMIT
+    };
+    let mut wire = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|_| unavailable())?;
+        if chunk.len() > limit.saturating_sub(wire.len()) {
+            return Err(CommandError::new(
+                ErrorCode::LimitReached,
+                "Emulator output exceeded the size limit.",
+            ));
+        }
+        wire.extend_from_slice(&chunk);
+        body.flow_control()
+            .release_capacity(chunk.len())
+            .map_err(|_| unavailable())?;
+    }
+    let trailers = body.trailers().await.map_err(|_| unavailable())?;
+    let status = trailers
+        .as_ref()
+        .and_then(|h| h.get("grpc-status"))
+        .or_else(|| headers.headers.get("grpc-status"));
+    if status.is_none_or(|s| s != "0") || wire.len() < 5 || wire[0] != 0 {
+        return Err(unavailable());
+    }
+    let mut message = Bytes::from(wire);
+    message.advance(1);
+    if message.get_u32() as usize != message.len() {
+        return Err(unavailable());
+    }
+    if !capture {
+        return Ok(Vec::new());
+    }
+    let image = Image::decode(message).map_err(|_| unavailable())?.image;
+    if image.len() > PNG_LIMIT {
+        return Err(unavailable());
+    }
+    Ok(image.to_vec())
 }
 
 async fn verified_stream(ad: &Advertisement) -> Result<TcpStream, CommandError> {

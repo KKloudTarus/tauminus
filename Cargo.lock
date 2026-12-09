@@ -5695,11 +5695,13 @@ dependencies = [
  "tauri-plugin-updater",
  "tauri-specta",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "webkit2gtk",
  "windows-sys 0.101.0",
  "x11rb",
+ "x509-parser",
  "zeroize",
 ]
 

@@ -11,6 +11,24 @@ pub(super) struct Process {
     pub(super) latest_start: SystemTime,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    pub(super) static TEST_WALL_TIME: SystemTime;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    pub(super) static TEST_START_TICKS: (u32, u64);
+}
+
+pub(super) fn wall_time() -> SystemTime {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Ok(now) = TEST_WALL_TIME.try_with(|now| *now) {
+        return now;
+    }
+    SystemTime::now()
+}
+
 #[cfg(target_os = "linux")]
 pub(super) async fn read(pid: u32) -> Option<Process> {
     use nix::time::{ClockId, clock_gettime};
@@ -24,6 +42,14 @@ pub(super) async fn read(pid: u32) -> Option<Process> {
         .nth(22 - 3)?
         .parse::<u64>()
         .ok()?;
+    #[cfg(test)]
+    let ticks = TEST_START_TICKS
+        .try_with(
+            |&(owner, replacement)| {
+                if owner == pid { replacement } else { ticks }
+            },
+        )
+        .unwrap_or(ticks);
     let hz = u64::try_from(sysconf(SysconfVar::CLK_TCK).ok()??).ok()?;
     if hz == 0 {
         return None;
@@ -40,7 +66,7 @@ pub(super) async fn read(pid: u32) -> Option<Process> {
         boot.tv_sec().try_into().ok()?,
         boot.tv_nsec().try_into().ok()?,
     );
-    let latest_start = SystemTime::now().checked_sub(uptime.checked_sub(from_boot)?)?;
+    let latest_start = wall_time().checked_sub(uptime.checked_sub(from_boot)?)?;
     Some(Process {
         birth: u128::from(ticks),
         latest_start,

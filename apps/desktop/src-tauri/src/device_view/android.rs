@@ -10,6 +10,9 @@ use std::collections::{HashMap, HashSet};
 mod auth;
 mod control;
 mod lifetime;
+#[cfg(target_os = "linux")]
+mod registration_history;
+mod tls;
 
 const ANDROID: LocalDeviceViewPlatform = LocalDeviceViewPlatform::Android;
 const AD_LIMIT: u64 = 64 * 1024;
@@ -74,6 +77,7 @@ struct Advertisement {
     pid: u32,
     launch: String,
     grpc_port: u16,
+    server_cert: Option<PathBuf>,
     auth: auth::Mode,
 }
 
@@ -153,9 +157,11 @@ async fn advertisement(path: &Path) -> Option<Advertisement> {
         return None;
     }
     let mut contents = String::new();
-    let file = tokio::fs::File::open(path).await.ok()?;
-    let modified = file.metadata().await.ok()?.modified().ok()?;
-    file.take(AD_LIMIT + 1)
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let metadata = file.metadata().await.ok()?;
+    let modified = metadata.modified().ok()?;
+    (&mut file)
+        .take(AD_LIMIT + 1)
         .read_to_string(&mut contents)
         .await
         .ok()?;
@@ -171,6 +177,16 @@ async fn advertisement(path: &Path) -> Option<Advertisement> {
         it.next().is_none().then_some(value)
     };
     let port = value("port.serial")??.parse::<u16>().ok()?;
+    // grpc.ca_root configures mandatory client certificates, which this
+    // picker has no credentials for. Never retry such a registration in clear.
+    if value("grpc.ca_root")?.is_some() {
+        return None;
+    }
+    let server_cert = match value("grpc.server_cert")? {
+        Some("") => return None,
+        Some(path) => Some(PathBuf::from(path)),
+        None => None,
+    };
     let auth = match (
         value("grpc.token")?,
         value("grpc.jwks")?,
@@ -195,7 +211,18 @@ async fn advertisement(path: &Path) -> Option<Advertisement> {
         // never cause an unauthenticated retry.
         (None, None, None) => {
             let process = lifetime::read(pid).await?;
-            if modified < process.latest_start || modified > std::time::SystemTime::now() {
+            let current = process.latest_start <= modified && modified <= lifetime::wall_time();
+            #[cfg(target_os = "linux")]
+            let current = registration_history::check(
+                pid,
+                process.birth,
+                &contents,
+                file,
+                &metadata,
+                current,
+            )
+            .await?;
+            if !current {
                 return None;
             }
             auth::Mode::Open {
@@ -214,6 +241,7 @@ async fn advertisement(path: &Path) -> Option<Advertisement> {
         pid,
         launch,
         grpc_port,
+        server_cert,
         auth,
     })
 }
@@ -352,3 +380,6 @@ mod tests {
 
 #[cfg(test)]
 mod receiver_tests;
+
+#[cfg(test)]
+mod tls_receiver_tests;

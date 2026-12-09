@@ -37,6 +37,10 @@ h2 = "0.4"
 prost = "0.14"
 # Already locked through rustls. ES256 signs per-method emulator JWTs.
 ring = "0.17"
+# The verified emulator socket can advertise a PEM server certificate.
+# Both crates are already locked. Use the existing ring crypto provider.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+x509-parser = { version = "0.18", default-features = false }
 
 # Already in the dependency tree via tauri-plugin-updater; used to reverify
 # persisted Windows updates offline on the next start after Later.

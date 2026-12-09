@@ -725,3 +725,69 @@ async fn open_control_endpoint_is_bound_to_the_verified_process_lifetime() {
     );
     replacement.kill().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn known_open_emulator_survives_a_wall_clock_step() {
+    let fixture = Fixture(
+        std::env::temp_dir().join(format!("tauminus-clock-avd-{:x}", rand::random::<u128>())),
+    );
+    fs::create_dir(&fixture.0).unwrap();
+    let dirs = std::slice::from_ref(&fixture.0);
+    let (mut child, _) = open_receiver(&fixture.0, 0).await;
+    let pid = child.id().unwrap();
+    let record = fixture.0.join(format!("pid_{pid}.ini"));
+    let birth = u64::try_from(lifetime::read(pid).await.unwrap().birth).unwrap();
+    let original = list(LISTING, dirs).await.unwrap();
+    assert_eq!(original.len(), 1);
+    let future = std::time::SystemTime::now() + Duration::from_secs(60);
+    lifetime::TEST_WALL_TIME
+        .scope(future, async {
+            assert_eq!(list(LISTING, dirs).await.unwrap(), original);
+            assert_eq!(
+                STANDARD.encode(
+                    capture_listed(LISTING, &original[0].id, dirs)
+                        .await
+                        .unwrap()
+                ),
+                SECOND
+            );
+            // The pathname, open inode, contents, PID and port are unchanged.
+            // Model PID reuse one kernel tick later, on the same receiver.
+            lifetime::TEST_START_TICKS
+                .scope((pid, birth + 1), async {
+                    assert_eq!(list(LISTING, dirs).await.unwrap(), []);
+                    assert!(
+                        capture_listed(LISTING, &original[0].id, dirs)
+                            .await
+                            .is_err()
+                    );
+                })
+                .await;
+            let copied = fixture.0.join("copy.ini");
+            fs::copy(&record, &copied).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&copied)
+                .unwrap()
+                .set_modified(fs::metadata(&record).unwrap().modified().unwrap())
+                .unwrap();
+            fs::rename(copied, &record).unwrap();
+            assert_eq!(list(LISTING, dirs).await.unwrap(), []);
+            assert!(
+                capture_listed(LISTING, &original[0].id, dirs)
+                    .await
+                    .is_err()
+            );
+        })
+        .await;
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("events-5558"))
+            .unwrap()
+            .matches(control::SCREEN)
+            .count(),
+        1,
+        "only the unchanged registration reached the screenshot receiver"
+    );
+    child.kill().await.unwrap();
+}
