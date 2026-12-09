@@ -31,10 +31,12 @@ pub(super) async fn query(instance: &Instance, capture: bool) -> Result<Vec<u8>,
         drivers.spawn(connection);
         let method = if capture { SCREEN } else { STATUS };
         let credential = auth::credential(&instance.ad.auth, method).await?;
-        let request = tauri::http::Request::post(format!("http://{address}{method}"))
+        let mut request = tauri::http::Request::post(format!("http://{address}{method}"))
             .header(CONTENT_TYPE, "application/grpc")
-            .header("te", "trailers")
-            .header(AUTHORIZATION, credential.header.clone());
+            .header("te", "trailers");
+        if let Some(credential) = &credential {
+            request = request.header(AUTHORIZATION, credential.header.clone());
+        }
         // Both unary requests are a single empty protobuf message, uncompressed.
         let request = request.body(()).map_err(|_| unavailable())?;
         let (response, mut send) = client
@@ -113,6 +115,13 @@ async fn verified_stream(ad: &Advertisement) -> Result<TcpStream, CommandError> 
         // already connected socket before writing even the HTTP/2 preface.
         for _ in 0..4 {
             if owner(ad.pid, server, client).await {
+                if let auth::Mode::Open { birth } = ad.auth
+                    && !lifetime::read(ad.pid)
+                        .await
+                        .is_some_and(|p| p.birth == birth)
+                {
+                    return Err(missing());
+                }
                 return Ok(stream);
             }
             tokio::time::sleep(Duration::from_millis(15)).await;

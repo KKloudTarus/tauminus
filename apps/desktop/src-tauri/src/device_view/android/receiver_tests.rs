@@ -19,7 +19,9 @@ const SECOND: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
 fn registration(dir: &Path, pid: u32, serial: u16, grpc: u16, launch: &str) -> String {
-    let auth = if serial == 5556 {
+    let auth = if serial == 5558 {
+        String::new()
+    } else if serial == 5556 {
         let jwks = dir.join(pid.to_string()).join("jwks").join(launch);
         format!(
             "grpc.jwks={}\ngrpc.jwk_active={}\n",
@@ -88,6 +90,7 @@ fn jwt_is_valid(header: &tauri::http::HeaderMap, active: &Path, method: &str) ->
     verify() == Some(true)
 }
 
+#[cfg(not(target_os = "linux"))]
 async fn acknowledge_public_keys(dir: PathBuf, root: PathBuf) {
     loop {
         let mut keys = Vec::new();
@@ -112,6 +115,64 @@ async fn acknowledge_public_keys(dir: PathBuf, root: PathBuf) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn start_key_watcher(dir: PathBuf, root: PathBuf) {
+    use nix::sys::inotify::{AddWatchFlags as Event, InitFlags, Inotify};
+    let watcher = Inotify::init(InitFlags::IN_CLOEXEC).unwrap();
+    watcher
+        .add_watch(&dir, Event::IN_CREATE | Event::IN_MODIFY | Event::IN_DELETE)
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        let mut keys = std::collections::BTreeMap::new();
+        loop {
+            for event in watcher.read_events().unwrap() {
+                let Some(name) = event.name else {
+                    continue;
+                };
+                let path = Path::new(&name);
+                if path.extension().is_none_or(|e| e != "jwk") || name == "active.jwk" {
+                    continue;
+                }
+                if event.mask.contains(Event::IN_DELETE) {
+                    keys.remove(&name);
+                } else {
+                    // Only load the file named in the kernel event, as the emulator
+                    // does. A rename from an ignored .tmp file cannot trigger this.
+                    let Ok(bytes) = fs::read(dir.join(&name)) else {
+                        continue;
+                    };
+                    let Ok(set) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                        continue;
+                    };
+                    let Some(public) = set["keys"].as_array() else {
+                        continue;
+                    };
+                    assert!(public.iter().all(|jwk| jwk.get("d").is_none()));
+                    if event.mask.contains(Event::IN_CREATE) {
+                        fs::write(root.join("complete-final-name-create"), []).unwrap();
+                    }
+                    keys.insert(name, public.clone());
+                }
+                let active: Vec<_> = if root.join("no-ack").exists() {
+                    Vec::new()
+                } else {
+                    keys.values().flatten().collect()
+                };
+                fs::write(
+                    dir.join("active.jwk"),
+                    serde_json::json!({"keys":active}).to_string(),
+                )
+                .unwrap();
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_key_watcher(dir: PathBuf, root: PathBuf) {
+    tokio::spawn(acknowledge_public_keys(dir, root));
+}
+
 async fn serve(socket: TcpStream, dir: PathBuf, serial: u16) {
     let mut first = [0];
     if socket.peek(&mut first).await.unwrap_or(0) == 0 {
@@ -124,7 +185,10 @@ async fn serve(socket: TcpStream, dir: PathBuf, serial: u16) {
         tokio::spawn(async move {
             let (headers, mut body) = request.into_parts();
             let method = headers.uri.path();
-            let valid = if serial == 5556 {
+            let valid = if serial == 5558 {
+                !headers.headers.contains_key("authorization")
+                    && !dir.join("auth-required").exists()
+            } else if serial == 5556 {
                 let active = dir
                     .join(std::process::id().to_string())
                     .join("jwks")
@@ -221,7 +285,15 @@ async fn emulator_process() {
     };
     let socket = match socket {
         Some(s) => s,
-        None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+        None => {
+            let port = std::env::var("TAUMINUS_TEST_GRPC_PORT")
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap()
+        }
     };
     let grpc = socket.local_addr().unwrap().port();
     let pid = std::process::id();
@@ -233,7 +305,11 @@ async fn emulator_process() {
     if serial == 5556 {
         let key_dir = dir.join(pid.to_string()).join("jwks").join(launch);
         fs::create_dir_all(&key_dir).unwrap();
-        tokio::spawn(acknowledge_public_keys(key_dir, dir.clone()));
+        start_key_watcher(key_dir, dir.clone());
+    }
+    if serial == 5558 {
+        // Keep the test registration beyond the Linux kernel start tick.
+        tokio::time::sleep(Duration::from_millis(30)).await;
     }
     fs::write(
         dir.join(format!("pid_{pid}.ini")),
@@ -329,6 +405,8 @@ async fn shared_wifi_keeps_each_emulator_on_its_own_control_socket() {
         format!("{}\n{}\n", control::STATUS, control::SCREEN)
     );
     assert_eq!(logs(5556), logs(5554));
+    #[cfg(target_os = "linux")]
+    assert!(dir.join("complete-final-name-create").exists());
     let keys = dir
         .join(children[1].id().unwrap().to_string())
         .join("jwks")
@@ -525,4 +603,125 @@ async fn finds_and_captures_a_live_registration_in_either_linux_directory() {
         FIRST
     );
     server.abort();
+}
+
+async fn open_receiver(dir: &Path, port: u16) -> (tokio::process::Child, u16) {
+    let ready = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "device_view::android::receiver_tests::emulator_process",
+            "--ignored",
+        ])
+        .env("TAUMINUS_TEST_EMULATOR_INSTANCE", dir)
+        .env("TAUMINUS_TEST_EMULATOR_PORT", "5558")
+        .env("TAUMINUS_TEST_GRPC_PORT", port.to_string())
+        .env(
+            "TAUMINUS_TEST_SHARED_WIFI",
+            ready.local_addr().unwrap().port().to_string(),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (mut guest, _) = tokio::time::timeout(Duration::from_secs(15), ready.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(guest.read_u16().await.unwrap(), 5558);
+    guest.write_u16(5558).await.unwrap();
+    let port = fs::read_to_string(dir.join("control-5558"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    (child, port)
+}
+
+#[tokio::test]
+async fn open_control_endpoint_is_bound_to_the_verified_process_lifetime() {
+    let fixture = Fixture(
+        std::env::temp_dir().join(format!("tauminus-open-avd-{:x}", rand::random::<u128>())),
+    );
+    fs::create_dir(&fixture.0).unwrap();
+    let dir = &fixture.0;
+    let dirs = std::slice::from_ref(dir);
+    let (mut first, port) = open_receiver(dir, 0).await;
+    let first_pid = first.id().unwrap();
+    let first_birth = lifetime::read(first_pid).await.unwrap().birth;
+    let original = list(LISTING, dirs).await.unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].name, "emulator-5558");
+    assert_eq!(
+        STANDARD.encode(
+            capture_listed(LISTING, &original[0].id, dirs)
+                .await
+                .unwrap()
+        ),
+        SECOND
+    );
+    fs::write(dir.join("auth-required"), []).unwrap();
+    assert!(
+        capture_listed(LISTING, &original[0].id, dirs)
+            .await
+            .is_err()
+    );
+    assert!(list(LISTING, dirs).await.unwrap().is_empty());
+    fs::remove_file(dir.join("auth-required")).unwrap();
+    let record = dir.join(format!("pid_{first_pid}.ini"));
+    let raw = fs::read_to_string(&record).unwrap();
+    for malformed in [
+        "grpc.token=\n",
+        "grpc.jwks=\n",
+        "grpc.jwk_active=\n",
+        "grpc.token=x\ngrpc.token=y\n",
+        "grpc.port=1\n",
+    ] {
+        fs::write(&record, format!("{raw}{malformed}")).unwrap();
+        assert!(list(LISTING, dirs).await.unwrap().is_empty());
+    }
+    fs::write(&record, &raw).unwrap();
+    first.kill().await.unwrap();
+    let (mut replacement, reused) = open_receiver(dir, port).await;
+    assert_eq!(port, reused);
+    assert_ne!(first_pid, replacement.id().unwrap());
+    assert!(
+        capture_listed(LISTING, &original[0].id, dirs)
+            .await
+            .is_err()
+    );
+    let current = list(LISTING, dirs).await.unwrap();
+    assert_eq!(current.len(), 1);
+    assert_ne!(current[0].id, original[0].id);
+    assert_eq!(
+        STANDARD.encode(capture_listed(LISTING, &current[0].id, dirs).await.unwrap()),
+        SECOND
+    );
+    let replacement_pid = replacement.id().unwrap();
+    let current_record = dir.join(format!("pid_{replacement_pid}.ini"));
+    assert_eq!(fs::read_to_string(&current_record).unwrap(), raw);
+    // Model numeric PID reuse with the first process's real stamp, while
+    // the second process owns the exact tuple and identical registration.
+    let mut stale = inventory(dirs, LISTING).await.unwrap().pop().unwrap();
+    stale.ad.auth = auth::Mode::Open { birth: first_birth };
+    stale.ad.launch = auth::launch_id(raw.as_bytes(), &stale.ad.auth);
+    assert_ne!(stale.id(), current[0].id);
+    assert!(capture_listed(LISTING, &stale.id(), dirs).await.is_err());
+    assert!(control::query(&stale, true).await.is_err());
+    // A record written by an earlier owner cannot introduce the new PID.
+    fs::File::options()
+        .write(true)
+        .open(current_record)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    assert!(list(LISTING, dirs).await.unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.join("events-5558"))
+            .unwrap()
+            .matches(control::SCREEN)
+            .count(),
+        2
+    );
+    replacement.kill().await.unwrap();
 }

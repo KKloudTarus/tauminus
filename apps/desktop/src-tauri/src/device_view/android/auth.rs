@@ -16,14 +16,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::http::HeaderValue;
 
 pub(super) enum Mode {
+    Open { birth: u128 },
     Token(String),
     Jwt { root: PathBuf, dir: PathBuf },
 }
 
-pub(super) fn launch_id(registration: &[u8]) -> String {
+pub(super) fn launch_id(registration: &[u8], mode: &Mode) -> String {
     static KEY: LazyLock<hmac::Key> =
         LazyLock::new(|| hmac::Key::new(hmac::HMAC_SHA256, &rand::random::<[u8; 32]>()));
-    B64.encode(&hmac::sign(&KEY, registration).as_ref()[..16])
+    let mut digest = hmac::Context::with_key(&KEY);
+    if let Mode::Open { birth } = mode {
+        digest.update(b"open-emulator\0");
+        digest.update(&birth.to_be_bytes());
+    }
+    digest.update(registration);
+    B64.encode(&digest.sign().as_ref()[..16])
 }
 
 pub(super) struct Credential {
@@ -46,11 +53,19 @@ impl PublishedKey {
         drop(file);
         let path = dir.join(format!("tauminus-{:032x}.jwk", rand::random::<u128>()));
         // The emulator watches .jwk files. Publish only a complete public key.
-        if written
-            .and_then(|()| std::fs::rename(&temporary, &path))
-            .is_err()
-        {
+        #[cfg(target_os = "linux")]
+        let publish = || std::fs::hard_link(&temporary, &path);
+        #[cfg(not(target_os = "linux"))]
+        let publish = || std::fs::rename(&temporary, &path);
+        // The emulator's inotify watch accepts CREATE/MODIFY/DELETE but
+        // not MOVED_TO. Linking the finished inode emits CREATE on the .jwk.
+        if written.and_then(|()| publish()).is_err() {
             let _ = std::fs::remove_file(temporary);
+            return Err(unavailable());
+        }
+        #[cfg(target_os = "linux")]
+        if std::fs::remove_file(temporary).is_err() {
+            let _ = std::fs::remove_file(path);
             return Err(unavailable());
         }
         Ok(Self { path, contents })
@@ -83,14 +98,18 @@ fn bearer(token: &str) -> Result<HeaderValue, CommandError> {
     Ok(value)
 }
 
-pub(super) async fn credential(mode: &Mode, method: &str) -> Result<Credential, CommandError> {
+pub(super) async fn credential(
+    mode: &Mode,
+    method: &str,
+) -> Result<Option<Credential>, CommandError> {
     let (root, dir) = match mode {
+        Mode::Open { .. } => return Ok(None),
         Mode::Jwt { root, dir } => (root, dir),
         Mode::Token(token) => {
-            return Ok(Credential {
+            return Ok(Some(Credential {
                 header: bearer(token)?,
                 _published: None,
-            });
+            }));
         }
     };
     let resolved_root = tokio::fs::canonicalize(root)
@@ -136,10 +155,10 @@ pub(super) async fn credential(mode: &Mode, method: &str) -> Result<Credential, 
     let sig = signer
         .sign(&rng, signed.as_bytes())
         .map_err(|_| unavailable())?;
-    Ok(Credential {
+    Ok(Some(Credential {
         header: bearer(&format!("{signed}.{}", B64.encode(sig.as_ref())))?,
         _published: Some(published),
-    })
+    }))
 }
 
 async fn acknowledged(active: &Path, ours: &Value) -> bool {

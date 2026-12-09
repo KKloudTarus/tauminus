@@ -5698,6 +5698,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webkit2gtk",
+ "windows-sys 0.101.0",
  "x11rb",
  "zeroize",
 ]

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 mod auth;
 mod control;
+mod lifetime;
 
 const ANDROID: LocalDeviceViewPlatform = LocalDeviceViewPlatform::Android;
 const AD_LIMIT: u64 = 64 * 1024;
@@ -152,10 +153,9 @@ async fn advertisement(path: &Path) -> Option<Advertisement> {
         return None;
     }
     let mut contents = String::new();
-    tokio::fs::File::open(path)
-        .await
-        .ok()?
-        .take(AD_LIMIT + 1)
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let modified = file.metadata().await.ok()?.modified().ok()?;
+    file.take(AD_LIMIT + 1)
         .read_to_string(&mut contents)
         .await
         .ok()?;
@@ -167,34 +167,48 @@ async fn advertisement(path: &Path) -> Option<Advertisement> {
             .lines()
             .filter_map(|line| line.split_once('='))
             .filter(|(k, _)| *k == key);
-        let (_, value) = it.next()?;
+        let value = it.next().map(|(_, v)| v);
         it.next().is_none().then_some(value)
     };
-    let port = value("port.serial")?.parse::<u16>().ok()?;
-    let auth = if let Some(token) = value("grpc.token").filter(|token| !token.is_empty()) {
-        auth::Mode::Token(token.to_owned())
-    } else {
-        let dir = Path::new(value("grpc.jwks")?);
-        let active = Path::new(value("grpc.jwk_active")?);
-        if !udid(dir.file_name()?.to_str()?)
-            || dir.parent()? != path.parent()?.join(pid.to_string()).join("jwks")
-            || active != dir.join("active.jwk")
-        {
-            return None;
+    let port = value("port.serial")??.parse::<u16>().ok()?;
+    let auth = match (
+        value("grpc.token")?,
+        value("grpc.jwks")?,
+        value("grpc.jwk_active")?,
+    ) {
+        (Some(token), _, _) if !token.is_empty() => auth::Mode::Token(token.to_owned()),
+        (None, Some(keys), Some(active)) => {
+            let dir = Path::new(keys);
+            if !udid(dir.file_name()?.to_str()?)
+                || dir.parent()? != path.parent()?.join(pid.to_string()).join("jwks")
+                || Path::new(active) != dir.join("active.jwk")
+            {
+                return None;
+            }
+            auth::Mode::Jwt {
+                root: path.parent()?.to_owned(),
+                dir: dir.to_owned(),
+            }
         }
-        auth::Mode::Jwt {
-            root: path.parent()?.to_owned(),
-            dir: dir.to_owned(),
+        // With explicit -grpc and no authentication flags, QEMU publishes
+        // grpc.port and omits all three credentials. A partial record must
+        // never cause an unauthenticated retry.
+        (None, None, None) => {
+            let process = lifetime::read(pid).await?;
+            if modified < process.latest_start || modified > std::time::SystemTime::now() {
+                return None;
+            }
+            auth::Mode::Open {
+                birth: process.birth,
+            }
         }
+        _ => return None,
     };
-    let grpc_port = value("grpc.port")?.parse::<u16>().ok()?;
+    let grpc_port = value("grpc.port")??.parse::<u16>().ok()?;
     if grpc_port == 0 {
         return None;
     }
-    // Both launch modes publish fresh material on every run. Fingerprint the
-    // whole registration using a process-private key. A webview never receives
-    // an emulator credential or an identifier usable across app sessions.
-    let launch = auth::launch_id(contents.as_bytes());
+    let launch = auth::launch_id(contents.as_bytes(), &auth);
     Some(Advertisement {
         port,
         pid,
