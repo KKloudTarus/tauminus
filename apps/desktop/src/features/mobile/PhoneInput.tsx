@@ -48,6 +48,7 @@ export function PhoneInput({
   terminal,
   tab,
   project,
+  uploadProject,
   host,
   branch,
   composing,
@@ -58,6 +59,7 @@ export function PhoneInput({
   terminal: TerminalController;
   tab: Tab;
   project: string;
+  uploadProject: string | undefined;
   host: string;
   branch: string | null | undefined;
   composing: boolean;
@@ -169,13 +171,9 @@ export function PhoneInput({
     spec.kind === "serial" ? spec.port.path : spec.kind === "plain-agent" ? spec.hostLabel : host;
   const context = project + " on " + hostName + (branch ? ", " + branch : "");
   const uploadTarget =
-    composing &&
-    !disabled &&
-    !secret &&
-    shell.files?.uploadForAgent &&
-    shell.diffNotes.resolveTargetProject(tab.project)?.path
+    composing && !disabled && !secret && shell.files?.uploadForAgent && uploadProject
       ? shell.diffNotes
-          .targets(tab.project, agents)
+          .targets(uploadProject, agents)
           .find((target) => target.paneId === tab.focused && target.sessionId === session)
       : undefined;
 
@@ -211,14 +209,14 @@ export function PhoneInput({
             }}
           />
         )}
-        {uploadTarget && (
+        {uploadProject && uploadTarget && (
           <button
             type="button"
             className="tm-btn"
             disabled={listening}
             onClick={() => {
               if (live() && !terminal.atSecretPrompt)
-                shell.agentContext.showAgentUpload(tab.project, uploadTarget);
+                shell.agentContext.showAgentUpload(uploadProject, uploadTarget);
             }}
           >
             Upload file or image
