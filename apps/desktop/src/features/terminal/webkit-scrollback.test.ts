@@ -116,31 +116,39 @@ test("full repeated history retains independent wrap flags and reuses the live r
   const live = () =>
     Array.from({ length: options.rows }, (_, i) => row(candidate.buffer.active.baseY + i));
   const writeBoth = (data: string) => Promise.all(terminals.map(write(data)));
+  const fullRow = "1234567890123";
+  // Identical cells on either side of a soft wrap, then a hard line break.
+  const pairOfRows = fullRow + fullRow + "\r\n";
   try {
-    await writeBoth("plain row\\r\\n".repeat(40));
+    await writeBoth(pairOfRows.repeat(20));
     const liveBefore = new Set(live());
-    await writeBoth("plain row\\r\\n".repeat(10_080));
+    await writeBoth(pairOfRows.repeat(5_040));
     expect(candidate.buffer.active.baseY).toBe(10_000);
     expect(candidate.buffer.active.length).toBe(control.buffer.active.length);
     expect(live().every((entry) => liveBefore.has(entry))).toBe(true);
     const headers = Array.from({ length: 10_000 }, (_, i) => row(i));
     expect(new Set(headers).size).toBe(10_000);
+    expect(new Set(headers.map((header) => header.isWrapped))).toEqual(new Set([false, true]));
     expect(new Set(headers.map((header) => header._data)).size).toBe(1);
     expect(new Set(headers.map((header) => header._combined)).size).toBeLessThanOrEqual(2);
     expect(new Set(headers.map((header) => header._extendedAttrs)).size).toBeLessThanOrEqual(2);
     // Once the ring is full, rotate the existing row headers instead of
     // allocating new headers or copying a shared row just to overwrite it.
     const all = new Set([...headers, ...live()]);
-    await writeBoth("plain row\\r\\n".repeat(283));
+    await writeBoth(pairOfRows.repeat(141) + fullRow + "\r\n");
     for (let i = 0; i < candidate.buffer.active.length; i++) {
       expect(all.has(row(i))).toBe(true);
       expect(candidate.buffer.active.getLine(i)?.translateToString(true)).toBe(
         control.buffer.active.getLine(i)?.translateToString(true),
       );
     }
-    await writeBoth(
-      "wide 界 e\\u0301\\r\\n" + "1234567890123456".repeat(5) + "\\x1b[1;13H\\x1b[1J",
-    );
+    await writeBoth("wide 界 e\u0301");
+    const active = candidate.buffer.active;
+    const last = active.getLine(active.baseY + active.cursorY);
+    expect(last?.getCell(5)?.getWidth()).toBe(2);
+    expect(last?.getCell(8)?.getChars()).toBe("e\u0301");
+    await writeBoth("\r\n" + "1234567890123456".repeat(5) + "\x1b[1;13H\x1b[1J");
+    expect(active.getLine(active.baseY)?.translateToString(true)).toBe("");
     for (const terminal of terminals) terminal.resize(19, 7);
     for (const terminal of terminals) terminal.resize(8, 4);
     expect(candidate.buffer.active.length).toBe(control.buffer.active.length);
