@@ -243,10 +243,11 @@ function commandAt(receiver: ReturnType<typeof fixture>, checkpoints = false) {
     !("cmd" in meta) ||
     typeof meta.cmd !== "string" ||
     !("ticket" in meta) ||
-    typeof meta.ticket !== "string"
+    typeof meta.ticket !== "string" ||
+    !("headers" in meta)
   )
     throw new Error("Invalid descriptor");
-  return { cmd: meta.cmd, ticket: meta.ticket };
+  return { cmd: meta.cmd, ticket: meta.ticket, headers: meta.headers };
 }
 
 async function framePermit(ticket: string) {
@@ -728,12 +729,11 @@ it.each(["headers", "body"] as const)(
         2,
         expect.objectContaining({ code: "unavailable" }),
       );
-      await vi.waitFor(() => expect(commandAt(receiver, true)).not.toBeNull());
-      const [descriptor] = JSON.parse(receiver.pull(null, 0, undefined, true)!) as [string, string];
-      const meta = JSON.parse(descriptor) as { headers: Record<string, string> };
       expect(directOrder).toMatch(/^\d+-1$/);
-      expect(meta.headers["x-tauminus-checkpoint-order"]).toBe(
-        String(directOrder).replace(/-1$/, "-2"),
+      await vi.waitFor(() =>
+        expect(commandAt(receiver, true)?.headers).toMatchObject({
+          "x-tauminus-checkpoint-order": String(directOrder).replace(/-1$/, "-2"),
+        }),
       );
       const second = await take(receiver, true);
       receiver.evaluate(nativeSignal(receiver.epoch, second.ticket, 3, "deliver"));
