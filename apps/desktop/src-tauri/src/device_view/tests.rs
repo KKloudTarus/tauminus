@@ -107,6 +107,39 @@ mod process {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn android_finds_a_registration_only_in_the_discovery_override() {
+        let fixture = Fixture::new();
+        let explicit = fixture.0.join("emulator");
+        let legacy = fixture.0.join("runtime");
+        for root in [&explicit, &legacy] {
+            fs::create_dir_all(root.join("avd/running")).unwrap();
+        }
+        let file = "pid_123.ini";
+        fs::write(
+            explicit.join("avd/running").join(file),
+            "port.serial=5554\n",
+        )
+        .unwrap();
+        let lookup = |configured: Option<PathBuf>| {
+            android::discovery_dir_with(|key| match key {
+                "ANDROID_EMULATOR_DISCOVERY_DIR" => configured.clone(),
+                "XDG_RUNTIME_DIR" => Some(legacy.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            fs::read_to_string(lookup(Some(explicit)).join(file)).unwrap(),
+            "port.serial=5554\n"
+        );
+        assert_eq!(lookup(None), legacy.join("avd/running"));
+        assert_eq!(
+            lookup(Some(PathBuf::from("relative"))),
+            legacy.join("avd/running")
+        );
+    }
+
     #[tokio::test]
     async fn android_verifies_the_host_process_and_the_guest_that_returns_the_frame() {
         use std::net::Ipv4Addr;

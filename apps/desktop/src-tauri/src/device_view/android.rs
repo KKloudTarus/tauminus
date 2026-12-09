@@ -17,22 +17,24 @@ const AD_LIMIT: u64 = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(super) fn discovery_dir() -> PathBuf {
-    let var = |key| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
+    discovery_dir_with(|key| std::env::var_os(key).map(PathBuf::from))
+}
+
+pub(super) fn discovery_dir_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    let var = |key: &str| lookup(key).filter(|p| p.is_absolute());
     #[cfg(windows)]
     let root = var("LOCALAPPDATA").map(|p| p.join("Temp"));
     #[cfg(target_os = "macos")]
     let root = var("HOME").map(|p| p.join("Library/Caches/TemporaryItems"));
     #[cfg(target_os = "linux")]
-    let root = var("XDG_RUNTIME_DIR").or_else(|| {
-        use std::os::unix::fs::MetadataExt as _;
-        let uid = std::fs::metadata("/proc/self").ok()?.uid();
-        let dir = PathBuf::from(format!("/run/user/{uid}"));
-        dir.is_dir().then_some(dir)
-    });
+    let root = var("ANDROID_EMULATOR_DISCOVERY_DIR")
+        .or_else(|| var("XDG_RUNTIME_DIR"))
+        .or_else(|| {
+            use std::os::unix::fs::MetadataExt as _;
+            let uid = std::fs::metadata("/proc/self").ok()?.uid();
+            let dir = PathBuf::from(format!("/run/user/{uid}"));
+            dir.is_dir().then_some(dir)
+        });
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let root: Option<PathBuf> = None;
     root.or_else(|| var("ANDROID_EMULATOR_HOME"))
