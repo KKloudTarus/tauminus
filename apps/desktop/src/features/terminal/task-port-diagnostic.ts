@@ -87,7 +87,7 @@ export class TaskPortDiagnostics {
         if (this.#revision === revision)
           this.#publish(
             busy
-              ? `127.0.0.1:${port} was in use after the failed command in ${command.checker.branch}. Local worktrees share this port.`
+              ? `Output in ${command.checker.branch} mentioned a bind error. A local check found 127.0.0.1:${port} in use.`
               : undefined,
           );
       })
