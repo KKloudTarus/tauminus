@@ -307,6 +307,16 @@ class MacosProcessTest(unittest.TestCase):
                 owners={10: 5, 11: 5, 12: 5},
             )
 
+    def test_mixed_direct_and_runner_owned_webcontent_is_ambiguous(self):
+        extra_content = f"  22  1 {self.start} 2048 WebContent /XPC/com.apple.WebKit.WebContent"
+        owners = {10: 1, 11: 10, 12: 10, 22: 1}
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            parse_macos_ps(
+                10,
+                "\n".join((self.desktop, self.network, self.content, extra_content)),
+                owners=owners,
+            )
+
     def test_macos_webkit_owners_falls_back_to_sudo_launchctl(self):
         calls = []
 
@@ -380,6 +390,28 @@ class MacosProcessTest(unittest.TestCase):
             self.assertEqual(macos_webkit_owners([11], cache=pid_cache), {11: 111})
             self.assertEqual(macos_webkit_owners([11], cache=pid_cache), {11: 111})
             self.assertEqual(len(calls), 4)
+
+    def test_macos_webkit_owners_does_not_cache_failed_lookups(self):
+        calls = []
+        results = iter([
+            subprocess.CompletedProcess(["launchctl", "procinfo", "12"], 1, stdout="", stderr="not ready"),
+            subprocess.CompletedProcess(["sudo", "-n", "launchctl", "procinfo", "12"], 1, stdout="", stderr="not ready"),
+            subprocess.CompletedProcess(["launchctl", "procinfo", "12"], 0, stdout="domain = pid/10\n", stderr=""),
+        ])
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            return next(results)
+
+        with mock.patch.object(bench_mixed.subprocess, "run", side_effect=fake_run):
+            cache = {}
+            starts = {12: self.start}
+            self.assertEqual(macos_webkit_owners([12], cache=cache, pid_starts=starts), {})
+            self.assertNotIn((12, self.start), cache)
+            self.assertEqual(macos_webkit_owners([12], cache=cache, pid_starts=starts), {12: 10})
+            self.assertEqual(cache[(12, self.start)], 10)
+            self.assertEqual(macos_webkit_owners([12], cache=cache, pid_starts=starts), {12: 10})
+            self.assertEqual(len(calls), 3)
 
     def test_is_foreign_macos_webkit_host_ignores_safari_widget_extension(self):
         widget_ext = (
@@ -475,7 +507,9 @@ class WindowsProcessTest(unittest.TestCase):
             self.assertIn("pid=12 start=120 baseline_kib=1200.0 peak_kib=3500 delta_kib=2300.0", text)
             self.assertIn("pid=14 start=140 baseline_kib=2200.0 peak_kib=2600 delta_kib=400.0", text)
             self.assertIn("ProcessId : 12", text)
-            self.assertIn("ProcessId=10", run_mock.call_args[0][0][-1])
+            ps_cmd = run_mock.call_args[0][0][-1]
+            self.assertIn("ProcessId=10 or ProcessId=12 or ProcessId=14", ps_cmd)
+            self.assertNotIn("msedgewebview2.exe", ps_cmd)
 
             with mock.patch.object(
                 bench_mixed.subprocess,
@@ -514,7 +548,7 @@ class NetworkAuditTest(unittest.TestCase):
                 "12:00:00.100 (lo0, proc tauminus-deskto:100) IP 127.0.0.1.50000 > 1.1.1.1.443: Flags [S]"
             )
 
-    def test_windows_firewall_log_accepts_loopback_and_blocked_measured_pids(self):
+    def test_windows_firewall_log_accepts_loopback_and_ignores_unmeasured_drop(self):
         log = "\n".join((
             "#Version: 1.5",
             "#Software: Microsoft Windows Firewall",
@@ -523,9 +557,23 @@ class NetworkAuditTest(unittest.TestCase):
             "2026-12-08 12:00:01 ALLOW TCP 10.0.0.2 168.63.129.16 50000 443 52 S 0 0 8192 - - - SEND 4076",
             "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 2222 52 S 0 0 8192 - - - SEND 7720",
             "2026-12-08 12:00:03 ALLOW TCP ::1 ::1 50002 2222 52 S 0 0 8192 - - - SEND 7720",
-            "2026-12-08 12:00:04 DROP TCP 10.0.0.2 93.184.216.34 50003 443 52 S 0 0 8192 - - - SEND 7720",
+            "2026-12-08 12:00:04 DROP TCP 10.0.0.2 93.184.216.34 50003 443 52 S 0 0 8192 - - - SEND 9999",
         ))
-        check_windows_firewall_log(log, measured_pids={7720})
+        check_windows_firewall_log(log, measured_pids={7720}, sftp_port=2222)
+
+    def test_windows_firewall_log_rejects_blocked_packet_from_measured_pid(self):
+        for extra in (
+            "2026-12-08 12:00:04 DROP UDP 10.0.0.2 1.1.1.1 50003 53 60 - - - - - - - SEND 7720",
+            "2026-12-08 12:00:04 DROP TCP 10.0.0.2 93.184.216.34 50004 443 52 S 0 0 8192 - - - SEND 7720",
+        ):
+            with self.subTest(extra=extra):
+                log = "\n".join((
+                    "#Software: Microsoft Windows Firewall",
+                    "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 2222 52 S 0 0 8192 - - - SEND 7720",
+                    extra,
+                ))
+                with self.assertRaisesRegex(RuntimeError, "blocked Windows packet"):
+                    check_windows_firewall_log(log, measured_pids={7720}, sftp_port=2222)
 
     def test_windows_firewall_log_rejects_missing_header_and_allowed_non_loopback_for_measured_pids(self):
         with self.assertRaisesRegex(RuntimeError, "header"):
@@ -555,8 +603,21 @@ class NetworkAuditTest(unittest.TestCase):
             "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) "
             "IP 127.0.0.1.50000 > 127.0.0.1.9999: Flags [S]"
         )
-        with self.assertRaisesRegex(RuntimeError, "SFTP port 2222"):
+        with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 2222"):
             check_macos_network_log(log, measured_pids={100}, sftp_port=2222)
+
+    def test_macos_network_log_rejects_unrelated_loopback_listener_alongside_sftp(self):
+        for extra in (
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP 127.0.0.1.50001 > 127.0.0.1.8080: Flags [S]",
+            "12:00:00.200 (lo0, proc com.apple.WebKi:101, svc BE, out) IP6 ::1.50001 > ::1.80: Flags [S]",
+        ):
+            with self.subTest(extra=extra):
+                log = "\n".join((
+                    "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.62433: Flags [S]",
+                    extra,
+                ))
+                with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 62433"):
+                    check_macos_network_log(log, measured_pids={100, 101}, sftp_port=62433)
 
     def test_macos_network_log_rejects_workload_child_by_name_or_measured_pid(self):
         xtask_log = (
@@ -609,8 +670,22 @@ class NetworkAuditTest(unittest.TestCase):
             "#Software: Microsoft Windows Firewall",
             "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 9999 52 S 0 0 8192 - - - SEND 7720",
         ))
-        with self.assertRaisesRegex(RuntimeError, "SFTP port 2222"):
+        with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 2222"):
             check_windows_firewall_log(no_port, measured_pids={7720}, sftp_port=2222)
+
+    def test_windows_firewall_log_rejects_unrelated_loopback_listener_alongside_sftp(self):
+        for extra in (
+            "2026-12-08 12:00:03 ALLOW TCP ::1 ::1 50002 80 52 S 0 0 8192 - - - SEND 7721",
+            "2026-12-08 12:00:03 ALLOW TCP 127.0.0.1 127.0.0.1 50002 8080 52 S 0 0 8192 - - - SEND 7721",
+        ):
+            with self.subTest(extra=extra):
+                log = "\n".join((
+                    "#Software: Microsoft Windows Firewall",
+                    "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 62433 52 S 0 0 8192 - - - SEND 7720",
+                    extra,
+                ))
+                with self.assertRaisesRegex(RuntimeError, "outside fixture SFTP endpoint 62433"):
+                    check_windows_firewall_log(log, measured_pids={7720, 7721}, sftp_port=62433)
 
     def test_windows_firewall_log_accepts_loopback_with_sftp_port(self):
         log = "\n".join((

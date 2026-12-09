@@ -122,7 +122,7 @@ def macos_webkit_owners(pids, cache=None, pid_starts=None):
             owner = cache[key]
         else:
             owner, _ = _macos_procinfo(pid)
-            if cache is not None:
+            if cache is not None and owner is not None:
                 cache[key] = owner
         if owner is not None:
             owners[pid] = owner
@@ -134,6 +134,7 @@ def parse_macos_ps(root_pid, text, pre_existing=frozenset(), owners=None):
     webview = {}
     web_content = False
     foreign = False
+    direct_roles = set()
     unattributed = defaultdict(int)
     root_owner = owners.get(root_pid) if owners is not None else None
     for line in text.splitlines():
@@ -151,14 +152,15 @@ def parse_macos_ps(root_pid, text, pre_existing=frozenset(), owners=None):
             foreign = True
         if "com.apple.WebKit" not in comm and "com.apple.WebKit" not in args:
             continue
+        role = "Networking" if "Networking" in row else ("GPU" if "GPU" in row else "WebContent")
         if owners is not None and pid in owners:
             if owners[pid] == root_pid:
+                direct_roles.add(role)
                 webview[(pid, start)] = (0, int(rss), comm)
                 web_content |= "WebContent" in comm or "WebContent" in args
                 continue
             if root_owner is None or owners[pid] != root_owner:
                 continue  # Owned by another app, not this benchmark's desktop.
-        role = "Networking" if "Networking" in row else ("GPU" if "GPU" in row else "WebContent")
         unattributed[role] += 1
         if (pid, start) in pre_existing:
             raise RuntimeError("ambiguous macOS WebKit process set")
@@ -166,7 +168,11 @@ def parse_macos_ps(root_pid, text, pre_existing=frozenset(), owners=None):
         web_content |= "WebContent" in comm or "WebContent" in args
     if not backend:
         raise RuntimeError("desktop exited during sampling")
-    if unattributed and (foreign or any(count > 1 for count in unattributed.values())):
+    if unattributed and (
+        foreign
+        or any(count > 1 for count in unattributed.values())
+        or any(role in direct_roles for role in unattributed)
+    ):
         raise RuntimeError("ambiguous macOS WebKit process set")
     if not web_content:
         raise RuntimeError("no live WebKit WebContent process")
@@ -408,8 +414,10 @@ def _write_windows_webview_debug(path, root_pid, web_samples, raw_path):
                     f"pid={pid} start={start} baseline_kib=n/a peak_kib={peak_kib} "
                     f"first_kib={first_kib} last_kib={last_kib} samples={len(points)}"
                 )
+        tracked_pids = sorted({int(root_pid), *(int(pid) for _, sample in web_samples for pid, _ in sample)})
+        cim_filter = " or ".join(f"ProcessId={pid}" for pid in tracked_pids)
         ps_cmd = (
-            f"Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe' or ProcessId={int(root_pid)}\" "
+            f'Get-CimInstance Win32_Process -Filter "{cim_filter}" '
             "| Select-Object ProcessId,ParentProcessId,WorkingSetSize,CommandLine | Format-List"
         )
         lines.extend(["", "=== Win32_Process snapshot ==="])
@@ -670,8 +678,14 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
             USERPROFILE=str(home),
             WEBVIEW2_USER_DATA_FOLDER=str(webview_data),
             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
+                '--host-resolver-rules="MAP * ~NOTFOUND" --proxy-server=direct:// --no-proxy-server '
                 "--disable-background-networking --disable-component-update "
-                "--disable-domain-reliability --disable-sync --no-first-run"
+                "--disable-domain-reliability --disable-sync --no-first-run "
+                "--dns-prefetch-disable --disable-client-side-phishing-detection "
+                "--disable-default-apps --disable-breakpad "
+                "--disable-features=msEdgeSmartScreen,OptimizationHints,"
+                "CertificateTransparencyComponentUpdater,NetworkTimeServiceQuerying,"
+                "PreconnectToSearch,LoadingPredictor,InterestFeedContentSuggestions,MediaRouter"
             ),
         )
     else:
@@ -825,7 +839,9 @@ def check_macos_network_log(text, measured_pids=None, sftp_port=None):
         endpoints = [addr for token in tokens if (addr := _parse_tcpdump_ip(token)) is not None]
         if iface != "lo0" or any(not addr.is_loopback for addr in endpoints):
             raise RuntimeError(f"non-loopback macOS packet: {line.strip()}")
-        if sftp_port is not None and any(_is_loopback_port_token(token, sftp_port) for token in tokens):
+        if sftp_port is not None:
+            if not any(_is_loopback_port_token(token, sftp_port) for token in tokens):
+                raise RuntimeError(f"macOS packet outside fixture SFTP endpoint {sftp_port}: {line.strip()}")
             sftp_seen = True
     if not matched:
         raise RuntimeError("macOS network log contained no tcpdump pktap metadata")
@@ -847,10 +863,15 @@ def check_windows_firewall_log(text, measured_pids=None, sftp_port=None):
         if not stripped or stripped.startswith("#"):
             continue
         fields = stripped.split()
-        if len(fields) <= 2 or fields[2].upper() != "ALLOW":
+        if len(fields) <= 2:
             continue
         pid = int(fields[17]) if len(fields) > 17 and fields[17].isdigit() else None
         if pids is not None and pid not in pids:
+            continue
+        action = fields[2].upper()
+        if action == "DROP":
+            raise RuntimeError(f"blocked Windows packet from measured workload: {stripped}")
+        if action != "ALLOW":
             continue
         path = fields[16].upper() if len(fields) > 16 else ""
         if path == "SEND":
@@ -869,20 +890,18 @@ def check_windows_firewall_log(text, measured_pids=None, sftp_port=None):
                 raise RuntimeError(f"allowed inbound non-loopback Windows packet: {stripped}")
         else:
             continue
+        try:
+            src_ip = ipaddress.ip_address(fields[4])
+            dst_ip = ipaddress.ip_address(fields[5])
+        except (IndexError, ValueError) as error:
+            raise RuntimeError(f"allowed non-loopback Windows packet: {stripped}") from error
+        if not (src_ip.is_loopback and dst_ip.is_loopback):
+            raise RuntimeError(f"allowed non-loopback Windows packet: {stripped}")
         workload_allow += 1
         if port_text is not None:
-            try:
-                src_ip = ipaddress.ip_address(fields[4])
-                dst_ip = ipaddress.ip_address(fields[5])
-            except (IndexError, ValueError):
-                continue
-            if (
-                src_ip.is_loopback
-                and dst_ip.is_loopback
-                and len(fields) > 7
-                and port_text in (fields[6], fields[7])
-            ):
-                sftp_seen = True
+            if len(fields) <= 7 or port_text not in (fields[6], fields[7]):
+                raise RuntimeError(f"Windows packet outside fixture SFTP endpoint {sftp_port}: {stripped}")
+            sftp_seen = True
     if not workload_allow:
         raise RuntimeError("Windows firewall log contained no allowed workload packets")
     if sftp_port is not None and not sftp_seen:
