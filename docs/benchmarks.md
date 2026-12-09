@@ -658,3 +658,33 @@ cannot separate those costs. The blank-page callbacks ran at about 60 Hz
 on both runners. Their power reports omit the physical refresh rate.
 The traces are in the `bench-macos-latest-dom` and `bench-macos-latest-auto`
 artifacts. [Benchmark run](https://github.com/hofang42/tauminus/actions/runs/47991569395)
+
+## 2026-12-09 full-shell terminal budgets on Linux and Windows
+
+Both platforms passed all seven scenarios on release build `9d681984` with
+the `auto` renderer. Four panes shared the window with Hosts, Agents and the
+Project Inspector open. The second 500 MiB flood verified that the spinner
+turned on both platforms, including Windows with reduced motion requested.
+[Product commit](https://github.com/pho-veteran/tauminus/commit/9d681984ebe40c24cd13cafcff4c885ce8fa80a1) · [Run 48404104718](https://github.com/pho-veteran/tauminus/actions/runs/48404104718)
+
+| Scenario | Linux dropped / input p99 | Windows dropped / input p99 | Post-round webview RSS, Linux / Windows (MiB) |
+|---|---:|---:|---:|
+| Blank page, 10 s | 0% / — | 0% / — | — |
+| Full shell idle, 10 s | 0% / — | 0% / — | — |
+| Plain 500 MiB | 0.186% / 23 ms | 0% / 14.9 ms | — |
+| 500 MiB with animated spinner | 0.356% / 26 ms | 0% / 19.4 ms | — |
+| Three panes, 60 s, round 1 | 1.193% / 25 ms | 0.052% / 18.3 ms | 318.46 / 321.79 |
+| Three panes, 60 s, round 2 | 1.350% / 27 ms | 0% / 27.6 ms | 317.66 / 310.88 |
+| Three panes, 60 s, round 3 | 1.090% / 27 ms | 0% / 47.6 ms | 317.59 / 307.05 |
+
+The blank and idle scenarios send no keystrokes. The gate uses unrounded
+measurements. Between successive rounds, settled webview RSS changed by at
+most 0.80 MiB on Linux and 10.91 MiB on Windows, within the 50 MiB limit.
+Ubuntu 22.04 completed on attempt 1. The first Windows job ended before it
+published an artifact, and attempt 2 supplied the Windows measurements.
+[Linux artifact](https://github.com/pho-veteran/tauminus/actions/runs/48404104718/artifacts/16335823591) · [Windows artifact](https://github.com/pho-veteran/tauminus/actions/runs/48404104718/artifacts/16343171860)
+
+The three-platform gate remains open. In the macOS WebGL comparison, the
+instrumented control based on `9d681984` reached 59 ms input p99 when it
+ran first and 81 ms when it ran second, both above the 50 ms limit.
+[macOS run 48389626204](https://github.com/pho-veteran/tauminus/actions/runs/48389626204) · [Issue #429](https://github.com/KKloudTarus/tauminus/issues/429)
