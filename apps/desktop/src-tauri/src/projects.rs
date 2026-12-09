@@ -653,6 +653,27 @@ impl From<tauminus_app::TaskWorktree> for TaskWorktreeView {
 
 #[tauri::command]
 #[specta::specta]
+pub(crate) async fn project_linear_issues(
+    state: State<'_, ProjectsState>,
+    id: String,
+    expected_path: String,
+    expected_project: Option<String>,
+    after: Option<String>,
+) -> Result<(String, Vec<(String, String)>, Option<String>), CommandError> {
+    state
+        .projects()?
+        .linear_issues(
+            &project_id(&id)?,
+            &expected_path,
+            expected_project.as_deref(),
+            after.as_deref(),
+        )
+        .await
+        .map_err(invalid)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub(crate) async fn project_github_issues(
     state: State<'_, ProjectsState>,
     id: String,
@@ -687,10 +708,16 @@ pub(crate) async fn project_create_worktree(
     id: String,
     expected_path: String,
     name: String,
+    linear_project: Option<String>,
 ) -> Result<TaskWorktreeView, CommandError> {
     state
         .projects()?
-        .create_task_worktree(&project_id(&id)?, &expected_path, &name)
+        .create_task_worktree_for_issue(
+            &project_id(&id)?,
+            &expected_path,
+            &name,
+            linear_project.as_deref(),
+        )
         .await
         .map(Into::into)
         .map_err(invalid)

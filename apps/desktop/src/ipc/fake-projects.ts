@@ -697,6 +697,9 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
       return project.path;
     },
+    linearIssues: async () => {
+      throw new Error("Configure a Linear project for this repository.");
+    },
     githubIssues: async () => [[], false],
     taskWorktrees: async (id) => worktrees.get(find(id).path) ?? [],
     taskPortInUse: async () => fail("unavailable", "Local ports are unavailable in this build."),

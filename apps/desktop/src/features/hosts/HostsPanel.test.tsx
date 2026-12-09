@@ -81,6 +81,7 @@ interface Options {
   list?: ProjectsClient["list"];
   createWorktree?: ProjectsClient["createWorktree"];
   removeWorktree?: ProjectsClient["removeWorktree"];
+  linearIssues?: ProjectsClient["linearIssues"];
   githubIssues?: ProjectsClient["githubIssues"];
   taskStatus?: ProjectsClient["taskStatus"];
   taskPortInUse?: ProjectsClient["taskPortInUse"];
@@ -144,6 +145,7 @@ async function setup(options: Options = {}): Promise<Setup> {
       ...(options.list && { list: options.list }),
       ...(options.createWorktree && { createWorktree: options.createWorktree }),
       ...(options.removeWorktree && { removeWorktree: options.removeWorktree }),
+      ...(options.linearIssues && { linearIssues: options.linearIssues }),
       ...(options.githubIssues && { githubIssues: options.githubIssues }),
       ...(options.taskPortInUse && { taskPortInUse: options.taskPortInUse }),
       ...(options.taskStatus && { taskStatus: options.taskStatus }),
@@ -1310,6 +1312,92 @@ describe("HostsPanel", () => {
       await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
     },
   );
+
+  it("lists two Linear pages for the selected project and creates only on confirmation", async () => {
+    const provider = "6622a0fa-7fc7-432a-9f73-e4f0a08c6365";
+    const url = "https://linear.app/octo/issue/ENG-9";
+    const linearIssues = vi
+      .fn<ProjectsClient["linearIssues"]>()
+      .mockRejectedValueOnce(new Error("Linear CLI unavailable"))
+      .mockResolvedValueOnce([provider, [], "next+/="])
+      .mockResolvedValueOnce([provider, [[url, "Fix wrapped lines"]], null]);
+    const { app, projects } = await setup({ linearIssues });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const dialog = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    const list = dialog.getByRole("button", { name: "List Linear issues" });
+    expect(linearIssues).not.toHaveBeenCalled();
+    await list.click();
+    await expect.element(dialog.getByRole("alert")).toHaveTextContent("Linear CLI unavailable");
+    await list.click();
+    await dialog.getByRole("button", { name: "Next Linear page" }).click();
+    await dialog.getByRole("button", { name: "ENG-9 Fix wrapped lines" }).click();
+    expect(linearIssues.mock.calls).toEqual([
+      [added.id, added.path, null, null],
+      [added.id, added.path, null, null],
+      [added.id, added.path, provider, "next+/="],
+    ]);
+    expect(await projects.taskWorktrees(added.id)).toEqual([]);
+    await expect.element(dialog.getByRole("textbox", { name: "Task name" })).toHaveValue(url);
+    const create = vi.spyOn(app.projects, "createWorktree");
+    await dialog.getByRole("button", { name: "Create worktree" }).click();
+    await expect
+      .element(page.getByRole("treeitem", { name: "task/eng-9", exact: true }))
+      .toBeVisible();
+    expect(create.mock.calls).toEqual([[added.id, added.path, "eng-9", provider]]);
+  });
+
+  it("refuses a previous Linear page from a replaced mapping and keeps the draft", async () => {
+    const original = "6622a0fa-7fc7-432a-9f73-e4f0a08c6365";
+    const replacement = "7722a0fa-7fc7-432a-9f73-e4f0a08c6365";
+    const linearIssues = vi
+      .fn<ProjectsClient["linearIssues"]>()
+      .mockResolvedValueOnce([original, [], "page-two"])
+      .mockResolvedValueOnce([
+        original,
+        [["https://linear.app/octo/issue/ENG-9", "Selected issue"]],
+        null,
+      ])
+      .mockImplementationOnce(async (_id, _path, expected) => {
+        if (expected !== replacement && expected !== null)
+          throw new Error("Linear project association changed.");
+        return [replacement, [["https://linear.app/octo/issue/ALT-3", "Selected issue"]], null];
+      })
+      .mockResolvedValueOnce([
+        replacement,
+        [["https://linear.app/octo/issue/ALT-3", "Selected issue"]],
+        null,
+      ]);
+    const { app, projects } = await setup({ linearIssues });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const dialog = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    const draft = dialog.getByRole("textbox", { name: "Task name" });
+    await draft.fill("keep-my-draft");
+    await dialog.getByRole("button", { name: "List Linear issues" }).click();
+    await dialog.getByRole("button", { name: "Next Linear page" }).click();
+    await dialog.getByRole("button", { name: "Previous Linear page" }).click();
+    await vi.waitFor(() =>
+      expect(linearIssues.mock.calls.at(-1)).toEqual([added.id, added.path, original, null]),
+    );
+    await expect
+      .element(dialog.getByText("Linear project association changed.", { exact: true }))
+      .toBeVisible();
+    await expect.element(draft).toHaveValue("keep-my-draft");
+    await expect
+      .element(dialog.getByRole("button", { name: "ALT-3 Selected issue" }))
+      .not.toBeInTheDocument();
+    expect(await projects.taskWorktrees(added.id)).toEqual([]);
+    await dialog.getByRole("button", { name: "List Linear issues" }).click();
+    await expect
+      .element(dialog.getByRole("button", { name: "ALT-3 Selected issue" }))
+      .toBeVisible();
+    expect(linearIssues.mock.calls.at(-1)).toEqual([added.id, added.path, null, null]);
+  });
 
   it("lists GitHub issues for the chosen project and creates only the selected task", async () => {
     const githubIssues = vi

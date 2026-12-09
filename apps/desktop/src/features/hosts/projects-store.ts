@@ -115,6 +115,10 @@ export class ProjectsStore {
     return true;
   }
 
+  linearIssues(project: ProjectView, expectedProject: string | null, after: string | null) {
+    return this.#needClient().linearIssues(project.id, project.path, expectedProject, after);
+  }
+
   githubIssues(project: ProjectView, page: number) {
     return this.#needClient().githubIssues(project.id, project.path, page);
   }
@@ -185,8 +189,10 @@ export class ProjectsStore {
     return this.#needClient().taskDiff(selection, path, scope);
   }
 
-  createWorktree(id: string, expectedPath: string, name: string) {
-    return this.#needClient().createWorktree(id, expectedPath, name);
+  createWorktree(id: string, expectedPath: string, name: string, linearProject?: string) {
+    return linearProject
+      ? this.#needClient().createWorktree(id, expectedPath, name, linearProject)
+      : this.#needClient().createWorktree(id, expectedPath, name);
   }
 
   async removeWorktree(project: ProjectView, entry: TaskWorktreeView): Promise<string> {

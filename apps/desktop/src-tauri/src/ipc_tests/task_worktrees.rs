@@ -948,3 +948,141 @@ fn saved_project_ownership_orders_task_checkout_against_other_windows() {
         assert!(!physical.join("replacement-task-review").exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn linear_picker_uses_the_selected_project_and_rechecks_before_creation() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    const ID: &str = "6622a0fa-7fc7-432a-9f73-e4f0a08c6365";
+    const OTHER: &str = "7722a0fa-7fc7-432a-9f73-e4f0a08c6365";
+    let tag = "TAUMINUS_TEST_LINEAR_PICKER_DIR";
+    let Some(tool_dir) = std::env::var_os(tag) else {
+        let folder = std::env::temp_dir().join(format!("tauminus-linear-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let _cleanup = super::Scratch(folder.clone());
+        let tool = folder.join("linear");
+        std::fs::write(&tool, r#"#!/bin/sh
+set -eu
+dir="$TAUMINUS_TEST_LINEAR_PICKER_DIR"
+test "$LINEAR_GRAPHQL_ENDPOINT" = "https://api.linear.app/graphql"
+test "$#" -eq 4 && test "$1" = api && test "$3" = --variables-json
+printf '%s\n' "$2" > "$dir/query"
+printf '%s\n' "$4" >> "$dir/calls"
+if test -f "$dir/error"; then echo fixture-cli-secret-on-stderr >&2; exit 1; fi
+if test -f "$dir/change"; then git -C "$(cat "$dir/change")" config --local tauminus.linearProject 7722a0fa-7fc7-432a-9f73-e4f0a08c6365; fi
+cat "$dir/response"
+"#).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut paths = vec![folder.clone()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .arg("--nocapture")
+            .env(tag, &folder)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("LINEAR_GRAPHQL_ENDPOINT", "http://127.0.0.1:1/unexpected")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    };
+    let tool_dir = std::path::PathBuf::from(tool_dir);
+    let f = RemovalFixture::new("linear-picker");
+    let list = |expected: Option<&str>, after: Option<&str>, folder: &str| {
+        call(
+            &f.app,
+            "project_linear_issues",
+            json!({"id":f.project["id"],"expectedPath":folder,"expectedProject":expected,"after":after}),
+        )
+    };
+    let folder = f.root.to_str().unwrap();
+    assert!(list(None, None, folder).is_err());
+    assert!(!tool_dir.join("calls").exists());
+    run_test_git(
+        &f.root,
+        &["config", "--local", "tauminus.linearProject", ID],
+    );
+    assert!(list(None, None, "/unrelated").is_err());
+    let page = |next: bool, issues: serde_json::Value| json!({"data":{"project":{"id":ID,"issues":{"nodes":issues,"pageInfo":{"hasNextPage":next,"endCursor":"next+/="}}}}});
+    let item = |key: &str, kind: &str| json!({"identifier":key,"title":"Fix wrapped lines","url":format!("https://linear.app/octo/issue/{key}/title?api_key=fixture-cli-secret"),"state":{"type":kind},"irrelevant":"fixture-cli-secret"});
+    let answer = |value: serde_json::Value| {
+        std::fs::write(tool_dir.join("response"), value.to_string()).unwrap()
+    };
+    answer(page(
+        true,
+        json!([item("ENG-3", "completed"), item("ENG-9", "started")]),
+    ));
+    let first = list(None, None, folder).unwrap();
+    assert_eq!(
+        first,
+        json!([
+            ID,
+            [["https://linear.app/octo/issue/ENG-9", "Fix wrapped lines"]],
+            "next+/="
+        ])
+    );
+    answer(page(false, json!([item("ENG-10", "unstarted")])));
+    assert_eq!(
+        list(Some(ID), Some("next+/="), folder).unwrap(),
+        json!([
+            ID,
+            [["https://linear.app/octo/issue/ENG-10", "Fix wrapped lines"]],
+            null
+        ])
+    );
+    let calls = std::fs::read_to_string(tool_dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            json!({"id":ID,"after":null}),
+            json!({"id":ID,"after":"next+/="})
+        ]
+    );
+    assert!(
+        std::fs::read_to_string(tool_dir.join("query"))
+            .unwrap()
+            .contains("project(id: $id)")
+    );
+    assert!(list(Some(OTHER), Some("next+/="), folder).is_err());
+    assert!(list(None, Some("next+/="), folder).is_err());
+    assert_eq!(
+        std::fs::read_to_string(tool_dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    std::fs::write(tool_dir.join("error"), "").unwrap();
+    let error = list(None, None, folder).unwrap_err();
+    assert!(!error.to_string().contains("fixture-cli-secret"));
+    std::fs::remove_file(tool_dir.join("error")).unwrap();
+    std::fs::write(tool_dir.join("change"), folder).unwrap();
+    assert!(list(None, None, folder).is_err());
+    let create = || {
+        call(
+            &f.app,
+            "project_create_worktree",
+            json!({"id":f.project["id"],"expectedPath":folder,"name":"eng-10","linearProject":ID}),
+        )
+    };
+    assert!(create().is_err());
+    assert!(run_test_git(&f.root, &["branch", "--list", "task/eng-10"]).is_empty());
+    run_test_git(
+        &f.root,
+        &["config", "--local", "tauminus.linearProject", ID],
+    );
+    let created = create().unwrap();
+    assert_eq!(created["branch"], "task/eng-10");
+    assert!(Path::new(created["path"].as_str().unwrap()).is_dir());
+}

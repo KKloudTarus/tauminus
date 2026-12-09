@@ -303,9 +303,10 @@ export const commands = {
 	projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) => typedError<ProjectMoveResult, CommandError>(__TAURI_INVOKE("project_move_relative", { id, target })),
 	/**  Whether the project's folder works now, and its Git root and branch. */
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
+	projectLinearIssues: (id: string, expectedPath: string, expectedProject: string | null, after: string | null) => typedError<[string, ([string, string])[], string | null], CommandError>(__TAURI_INVOKE("project_linear_issues", { id, expectedPath, expectedProject, after })),
 	projectGithubIssues: (id: string, expectedPath: string, page: number) => typedError<[([string, string])[], boolean], CommandError>(__TAURI_INVOKE("project_github_issues", { id, expectedPath, page })),
 	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView_Serialize[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
-	projectCreateWorktree: (id: string, expectedPath: string, name: string) => typedError<TaskWorktreeView_Serialize, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name })),
+	projectCreateWorktree: (id: string, expectedPath: string, name: string, linearProject: string | null) => typedError<TaskWorktreeView_Serialize, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name, linearProject })),
 	projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path })),
 	projectTaskStatus: (selection: TaskCheckoutSelection) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("project_task_status", { selection })),
 	projectTaskPortInUse: (selection: TaskCheckoutSelection, port: number) => typedError<boolean, CommandError>(__TAURI_INVOKE("project_task_port_in_use", { selection, port })),

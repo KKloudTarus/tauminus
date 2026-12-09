@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod linear;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -109,6 +111,14 @@ pub enum TaskWorktreeError {
     BranchExists,
     #[error("This project needs a GitHub origin to list issues.")]
     GithubOrigin,
+    #[error(
+        "Set tauminus.linearProject to the Linear project UUID in this repository?s local Git config."
+    )]
+    LinearProject,
+    #[error(
+        "Linear issues could not be read. Check the Linear CLI installation, sign-in and project access."
+    )]
+    LinearIssues,
     #[error(
         "GitHub issues could not be read. Check the GitHub CLI installation, sign-in and repository access."
     )]
@@ -280,6 +290,18 @@ impl Projects {
         expected_path: &str,
         name: &str,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
+        self.create_task_worktree_for_issue(id, expected_path, name, None)
+            .await
+    }
+
+    /// Create a checkout after rechecking the optional Linear association used to choose its issue.
+    pub async fn create_task_worktree_for_issue(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        name: &str,
+        linear_project: Option<&str>,
+    ) -> Result<TaskWorktree, TaskWorktreeError> {
         if !task_name(name) {
             return Err(TaskWorktreeError::Name);
         }
@@ -320,6 +342,11 @@ impl Projects {
             .await
             .map_err(ProjectsError::from)?;
         if !saved.is_some_and(|project| project.host == HostRef::Local && project.path == root) {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        if let Some(selected) = linear_project
+            && self.linear_project(&root).await? != selected
+        {
             return Err(TaskWorktreeError::ProjectChanged);
         }
         request.dispatch_pins.push(PathPin::Absent {
