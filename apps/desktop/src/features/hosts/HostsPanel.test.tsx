@@ -272,7 +272,7 @@ class HeldInventory implements SessionInventoryClient {
 const rescan = () => page.getByRole("menuitem", { name: "Rescan sessions" });
 const scanning = () => page.getByRole("treeitem", { name: "Scanning sessions" });
 
-const deleteItem = () => page.getByRole("menuitem", { name: "Delete hostâ€¦" });
+const deleteItem = () => page.getByRole("menuitem", { name: "Delete host…" });
 
 describe("phone terminal with a saved host", () => {
   it("refreshes the displayed branch for the same project and ignores an older reply", async () => {
@@ -1098,7 +1098,7 @@ describe("HostsPanel", () => {
     });
     await show(app);
     await page.getByRole("button", { name: "More actions for edge" }).click();
-    await page.getByRole("menuitem", { name: "Check environmentâ€¦" }).click();
+    await page.getByRole("menuitem", { name: "Check environment…" }).click();
     const dialog = page.getByRole("dialog", { name: "Check edge" });
     await expect.element(dialog).toBeVisible();
     await expect
@@ -1259,7 +1259,7 @@ describe("HostsPanel", () => {
 
     const before = projects.commandsRun();
     await page.getByRole("button", { name: "More actions for api" }).click();
-    await page.getByRole("menuitem", { name: "Remove from workspaceâ€¦" }).click();
+    await page.getByRole("menuitem", { name: "Remove from workspace…" }).click();
     const dialog = page.getByRole("dialog", { name: "Remove api from the workspace?" });
     await expect.element(dialog).toHaveAccessibleDescription("/srv/api on web is not deleted.");
     await expect.element(dialog.getByRole("listitem")).toHaveTextContent("build");
@@ -1286,7 +1286,7 @@ describe("HostsPanel", () => {
     expect(projects.avatarRequests()).toEqual(["octo"]);
     await page.getByRole("button", { name: "More actions for api" }).click();
     await expect
-      .element(page.getByRole("menuitem", { name: "Remove from workspaceâ€¦" }))
+      .element(page.getByRole("menuitem", { name: "Remove from workspace…" }))
       .toBeVisible();
   });
 
@@ -1316,7 +1316,7 @@ describe("HostsPanel", () => {
     await show(app);
 
     await page.getByRole("button", { name: "More actions for api" }).click();
-    await page.getByRole("menuitem", { name: "Remove from workspaceâ€¦" }).click();
+    await page.getByRole("menuitem", { name: "Remove from workspace…" }).click();
     const dialog = page.getByRole("dialog", { name: "Remove api from the workspace?" });
     await dialog.getByRole("button", { name: "Remove project" }).click();
     await expect
@@ -1563,7 +1563,7 @@ describe("HostsPanel", () => {
     await show(app);
     await page.getByRole("button", { name: "More actions for web" }).click();
     await expect
-      .element(page.getByRole("menuitem", { name: "Connection detailsâ€¦" }))
+      .element(page.getByRole("menuitem", { name: "Connection details…" }))
       .toHaveAttribute("aria-disabled", "true");
     await userEvent.keyboard("{Escape}");
     links.emit(
@@ -1576,7 +1576,7 @@ describe("HostsPanel", () => {
       }),
     );
     await page.getByRole("button", { name: "More actions for web" }).click();
-    await page.getByRole("menuitem", { name: "Connection detailsâ€¦" }).click();
+    await page.getByRole("menuitem", { name: "Connection details…" }).click();
     const dialog = page.getByRole("dialog", { name: "Reconnect: web" });
     await expect.element(dialog.getByText(/^Reconnecting, attempt 3, next try /)).toBeVisible();
     await expect.element(dialog.getByText("Runtime not checked yet")).toBeVisible();
@@ -1586,7 +1586,7 @@ describe("HostsPanel", () => {
     await expect.element(live.getByText("Live")).toBeVisible();
   });
 
-  it.each(["Connection detailsâ€¦", "Review and connect"])(
+  it.each(["Connection details…", "Review and connect"])(
     "verifies a changed key from %s, then reconnects the reviewed host",
     async (entry) => {
       const links = new DrivenLinks();
@@ -1602,7 +1602,7 @@ describe("HostsPanel", () => {
       );
       await page.getByRole("button", { name: "More actions for web" }).click();
       await page.getByRole("menuitem", { name: entry, exact: true }).click();
-      if (entry === "Connection detailsâ€¦") {
+      if (entry === "Connection details…") {
         const review = page.getByRole("dialog", { name: "Review host key: web" });
         await review.getByRole("button", { name: "Verify identity" }).click();
       }
@@ -1643,7 +1643,7 @@ describe("HostsPanel", () => {
       ),
     );
     await page.getByRole("button", { name: "More actions for web" }).click();
-    await page.getByRole("menuitem", { name: "Connection detailsâ€¦" }).click();
+    await page.getByRole("menuitem", { name: "Connection details…" }).click();
     const dialog = page.getByRole("dialog", { name: "Update the runtime: web" });
     await dialog.getByRole("button", { name: "Open updates" }).click();
     const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
@@ -1665,7 +1665,7 @@ describe("HostsPanel", () => {
       }),
     );
     await page.getByRole("button", { name: "More actions for web" }).click();
-    await page.getByRole("menuitem", { name: "Connection detailsâ€¦" }).click();
+    await page.getByRole("menuitem", { name: "Connection details…" }).click();
     const dialog = page.getByRole("dialog", { name: "Unsupported platform: web" });
     await dialog.getByRole("button", { name: "Show requirements" }).click();
     const requirements = dialog.getByRole("region", { name: "Platform requirements" });
