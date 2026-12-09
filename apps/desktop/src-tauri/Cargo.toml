@@ -31,6 +31,11 @@ tauri-build.workspace = true
 [dependencies]
 crc32fast = "1.5"
 anyhow.workspace = true
+# The emulator exposes PNGs through a unary gRPC call. HTTP/2 runs over the
+# already verified local socket, and prost decodes only the image field.
+h2 = "0.4"
+prost = "0.14"
+
 # Already in the dependency tree via tauri-plugin-updater; used to reverify
 # persisted Windows updates offline on the next start after Later.
 base64 = "0.23"

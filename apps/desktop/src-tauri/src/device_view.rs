@@ -233,7 +233,6 @@ async fn listed(
         LocalDeviceViewPlatform::Android => {
             cmd.args(["devices", "-l"]);
             android::list(
-                path,
                 &output(cmd, LIST_LIMIT, TOOL_TIMEOUT).await?,
                 &android::discovery_dir(),
             )
