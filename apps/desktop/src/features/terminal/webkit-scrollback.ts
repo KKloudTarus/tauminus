@@ -48,6 +48,7 @@ type BufferService = {
 };
 
 type Viewport = {
+  _register(disposable: { dispose(): void }): unknown;
   _sync(position?: number): void;
   _renderService: { addRefreshCallback(callback: () => void): number };
   scrollLines(delta: number): void;
@@ -88,6 +89,7 @@ type DomRenderer = {
 };
 
 type BrowserCore = {
+  element?: HTMLElement;
   _bufferService: BufferService;
   _viewport?: Viewport;
   _selectionService?: { _model: { selectionStart?: [number, number] } };
@@ -317,7 +319,10 @@ function deferViewportSync(core: BrowserCore): void {
   };
 
   const viewport = core._viewport;
+  const element = core.element;
   if (
+    !element ||
+    typeof viewport?._register !== "function" ||
     typeof viewport?._sync !== "function" ||
     typeof viewport._renderService?.addRefreshCallback !== "function" ||
     typeof viewport.scrollLines !== "function" ||
@@ -335,6 +340,10 @@ function deferViewportSync(core: BrowserCore): void {
     requestPending = false;
     sync();
   }
+
+  // The native wheel handler reads the scrollbar before the queued paint.
+  element.addEventListener("wheel", flush, { capture: true, passive: true });
+  viewport._register({ dispose: () => element.removeEventListener("wheel", flush, true) });
 
   viewport._sync = (position) => {
     if (position !== undefined || service.isUserScrolling || core.options.screenReaderMode) {
