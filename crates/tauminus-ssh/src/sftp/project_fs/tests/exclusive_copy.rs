@@ -203,6 +203,21 @@ async fn cancelling_after_the_server_writes_preserves_the_completed_stage() {
 }
 
 #[tokio::test]
+async fn exclusive_copy_falls_back_after_generic_failure_at_offset_zero() {
+    let block = CHUNK as usize;
+    let run = sample(
+        Some(true),
+        2 * block + 17,
+        block / 2,
+        Duration::ZERO,
+        Some(PeerFailure::CopyFirstDeclined),
+    )
+    .await;
+    assert_eq!((run.copies, run.reads, run.writes), (1, 5, 5));
+    assert!(run.peak <= 2);
+}
+
+#[tokio::test]
 async fn exclusive_copy_preserves_partial_failures_and_resumes_after_a_clean_decline() {
     let block = CHUNK as usize;
     let partial = sample(

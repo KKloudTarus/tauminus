@@ -2946,6 +2946,7 @@ enum OpenHandle {
 #[derive(PartialEq, Eq)]
 enum PeerFailure {
     CancelPublicWrite,
+    CopyFirstDeclined,
     CopyPartial,
     CopySecondDenied,
     LinkUnsupported,
@@ -3791,6 +3792,11 @@ impl Handler for Peer {
                 let bytes = src.get(at..end).ok_or(StatusCode::Failure)?.to_vec();
                 let path = self.file_handle(&to, OpenFlags::WRITE)?.to_owned();
                 let destination = self.files.get_mut(&path).unwrap();
+                if self.failure == Some(PeerFailure::CopyFirstDeclined) {
+                    assert_eq!((at, offset, destination.data.len()), (0, 0, 0));
+                    self.failure = None;
+                    return Err(StatusCode::Failure.into());
+                }
                 destination.payload_started = true;
                 if self.failure == Some(PeerFailure::CopySecondDenied) && at > 0 {
                     return Err(StatusCode::PermissionDenied.into());
