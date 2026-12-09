@@ -4,6 +4,7 @@
 import { useEffect, useEffectEvent, useMemo, useState } from "react";
 
 import { TaskServicePort } from "./TaskServicePort.tsx";
+import { TaskReviewFeedback } from "./TaskReviewFeedback.tsx";
 import { PullRequestDraft } from "@/features/inspector/PullRequestDraft.tsx";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
 import type { GitClient, GitStatusView, GitStatusEntryView } from "@/ipc/git.ts";
@@ -382,6 +383,14 @@ export function TaskWorktreeDetails({
         <output>Reading changes…</output>
       ) : (
         <>
+          {status.branch.oid && !status.stale && (
+            <TaskReviewFeedback
+              key={JSON.stringify([selection, status.branch.oid])}
+              shell={shell}
+              selection={selection}
+              head={status.branch.oid}
+            />
+          )}
           {status.branch.oid && !status.stale && (
             <PullRequestDraft
               key={status.branch.oid}

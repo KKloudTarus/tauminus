@@ -80,6 +80,7 @@
     "allow-project-task-port-in-use",
     "allow-project-task-diff",
     "allow-project-task-pull-request-text",
+    "allow-project-task-review-feedback",
     "allow-project-forge",
     "allow-forge-avatar",
     "allow-project-browse",

@@ -89,6 +89,7 @@ const COMMANDS: &[&str] = &[
     "project_task_port_in_use",
     "project_task_diff",
     "project_task_pull_request_text",
+    "project_task_review_feedback",
     "project_forge",
     "forge_avatar",
     "project_browse",

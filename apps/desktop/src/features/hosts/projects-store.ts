@@ -173,6 +173,10 @@ export class ProjectsStore {
     };
   }
 
+  taskReviewFeedback(selection: TaskCheckoutSelection, head: string, pr: string) {
+    return this.#needClient().taskReviewFeedback(selection, head, pr);
+  }
+
   taskPullRequestText(selection: TaskCheckoutSelection, base: string) {
     return this.#needClient().taskPullRequestText(selection, base);
   }

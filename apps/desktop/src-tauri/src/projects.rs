@@ -825,6 +825,29 @@ pub(crate) async fn project_task_pull_request_text(
 
 #[tauri::command]
 #[specta::specta]
+pub(crate) async fn project_task_review_feedback(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+    head: String,
+    pr: String,
+) -> Result<String, CommandError> {
+    let projects = state.projects()?;
+    selection
+        .resolve(&state)
+        .await?
+        .review_feedback(
+            projects,
+            &selection.project_path,
+            &selection.branch,
+            &head,
+            &pr,
+        )
+        .await
+        .map_err(invalid)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub(crate) async fn project_task_port_in_use(
     state: State<'_, ProjectsState>,
     selection: TaskCheckoutSelection,

@@ -19,6 +19,9 @@ use tokio::sync::{Notify, watch};
 
 use super::{app, call, init_test_git, run_test_git};
 
+#[cfg(target_os = "linux")]
+mod review_feedback;
+
 #[test]
 fn project_task_port_observes_a_real_loopback_conflict_for_the_selected_checkout() {
     let fixture = RemovalFixture::new("task-service-port");
