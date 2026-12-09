@@ -161,6 +161,7 @@ impl Start {
         preflight: &crate::preflight::PreflightState,
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
+        checkout: Option<tauminus_app::ports::TaskAgentPin>,
         size: TerminalSize,
     ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
         if link.is_some_and(tauminus_app::ports::AgentLink::retired) {
@@ -170,7 +171,24 @@ impl Start {
             Self::Local(process, stop) => {
                 let local = shells.clone();
                 let mut stream = tauri::async_runtime::spawn_blocking(move || {
-                    local.launch_agent(&process, size)
+                    #[cfg(windows)]
+                    let (process, _guards) = if let Some(pin) = checkout {
+                        let mut process = process;
+                        let folder = process
+                            .cwd
+                            .as_deref()
+                            .ok_or_else(|| launch_error("Missing task folder."))?;
+                        let (cwd, guards) =
+                            tauminus_pty::hold_task_agent_directory(folder, pin.directory)
+                                .map_err(launch_error)?;
+                        process.cwd = Some(cwd);
+                        (process, Some(guards))
+                    } else {
+                        (process, None)
+                    };
+                    #[cfg(not(windows))]
+                    let _ = checkout;
+                    local.launch_agent(&process, size).map_err(launch_error)
                 })
                 .await
                 .map_err(launch_error)??;
@@ -203,6 +221,7 @@ impl Start {
     reason = "Tauri injects separate services and terminal channels"
 )]
 pub(crate) async fn agent_open_plain(
+    projects: State<'_, crate::projects::ProjectsState>,
     agents: State<'_, AgentsState>,
     sessions: State<'_, Arc<SessionManager>>,
     shells: State<'_, LocalShells>,
@@ -214,10 +233,11 @@ pub(crate) async fn agent_open_plain(
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
+    let selection = request.task_checkout.clone();
     let mut request: StartRequest = request.try_into()?;
     let size = TerminalSize::try_from(size)?;
     let host = request.host.clone();
-    let link = super::launch_link(&hosts, &links, &host).await?;
+    let mut link = super::launch_link(&hosts, &links, &host).await?;
     check_plain_host(&agents, &hosts, &host, request.cli).await?;
     request.mode = super::resolved_host_mode(agents.state_store.as_ref(), &host).await;
     let (preflight_book, folders) = preflight
@@ -256,11 +276,42 @@ pub(crate) async fn agent_open_plain(
         .map_err(launch_error)?;
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
-    let launch = start_of(plan, &host, family, request.folder.as_deref())?;
+    let selected = if let Some(selection) = selection {
+        Some(selection.agent_target(&projects, &request).await?)
+    } else {
+        None
+    };
+    let pin = selected.as_ref().map(|(_, pin)| *pin);
+    if let Some(link) = &mut link {
+        link.1 = pin;
+    }
+    let mut plan = plan;
+    if let Some(pin) = pin
+        && family == OsFamily::Posix
+    {
+        plan.argv = pin.posix_argv(&plan.argv);
+    }
+    // Windows inherits the pinned native cwd. The launcher script must not re-enter
+    // a pathname after the native spawn releases its handles.
+    let windows_checkout = pin.is_some() && family == OsFamily::Windows;
+    if windows_checkout && host != HostRef::Local {
+        return Err(launch_error("Remote Windows task agents are unavailable."));
+    }
+    let folder = request.folder.as_deref();
+    let mut launch = start_of(
+        plan,
+        &host,
+        family,
+        if windows_checkout { None } else { folder },
+    )?;
+    if windows_checkout && let Start::Local(process, _) = &mut launch {
+        process.cwd = folder.map(Into::into);
+    }
     let session_slot = sessions.reserve()?;
     let (stream, mut meta) = launch
-        .open(&shells, &preflight, &host, link.as_ref(), size)
+        .open(&shells, &preflight, &host, link.as_ref(), pin, size)
         .await?;
+    drop(selected);
     meta.agent = true;
     let (sink, handle) = agents.sessions.sink(ChannelSink {
         output: on_output,

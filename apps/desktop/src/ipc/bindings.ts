@@ -1378,6 +1378,7 @@ export type AgentRowView_Serialize = {
 
 /**  What to start. */
 export type AgentStartView = {
+	taskCheckout?: TaskCheckoutSelection | null,
 	/**  The saved host; `null` for this computer. */
 	hostId: string | null,
 	/**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */

@@ -37,7 +37,10 @@ impl Repository {
             &[&client.scratch.path("id.pub")],
             None,
             SshdOptions {
-                extra: vec![format!("Subsystem sftp {subsystem}")],
+                extra: vec![
+                    format!("Subsystem sftp {subsystem}"),
+                    format!("SetEnv TMUX_TMPDIR={}", client.scratch.0.display()),
+                ],
                 ..SshdOptions::default()
             },
         );
@@ -230,6 +233,139 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .iter()
             .any(|task| task.path == added.path && task.branch == "task/chosen")
     );
+
+    let identity = added.identity.as_deref().unwrap();
+    let (guard, pin) = projects
+        .task_agent_target(
+            &id,
+            host,
+            root,
+            &added.branch,
+            added.path.as_str(),
+            identity,
+        )
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(
+        new_projects
+            .task_agent_target(
+                &id,
+                host,
+                root,
+                &added.branch,
+                added.path.as_str(),
+                identity
+            )
+            .await
+            .is_err()
+    );
+    struct Permit(tokio::sync::watch::Sender<u64>);
+    impl tauminus_app::ports::AgentAdmission for Permit {
+        fn admit<'a>(
+            &'a self,
+            _: &'a HostId,
+        ) -> BoxFuture<
+            'a,
+            Result<tauminus_app::ports::AdmissionFence, tauminus_app::ports::AgentRuntimeError>,
+        > {
+            Box::pin(async {
+                Ok(tauminus_app::ports::AdmissionFence::new(
+                    self.0.subscribe(),
+                    Arc::new(Mutex::new(())),
+                ))
+            })
+        }
+    }
+    let permit = Arc::new(Permit(tokio::sync::watch::channel(1).0));
+    access.set_agent_admission(permit.clone());
+    new_access.set_agent_admission(permit);
+    let (lifetime, lease) = tokio::sync::watch::channel(());
+    let lease = tauminus_app::ports::AgentLink(lease, Some(pin));
+    let marker = repo.client.scratch.path("agent-cwd");
+    let argv = pin.posix_argv(&[
+        "/bin/sh".into(),
+        "-c".into(),
+        r#"pwd -P >> "$1""#.into(),
+        "fixture".into(),
+        marker.display().to_string(),
+    ]);
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let command = format!(
+        "cd -- {} && exec {}",
+        quote(added.path.as_str()),
+        argv.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+    );
+    assert!(
+        new_access
+            .open_plain_agent(host, Some(&lease), SIZE(), &command, None)
+            .await
+            .is_err()
+    );
+    assert!(!marker.exists());
+    let mut stream = access
+        .open_plain_agent(host, Some(&lease), SIZE(), &command, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while stream.events.recv().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    let expected = format!("{}\n", added.path);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
+    let tmux_start = |name: &str, byte: u8, hold: &Path| tauminus_app::ports::AgentTmuxStart {
+        name: tauminus_domain::SessionName::parse(name).unwrap(),
+        folder: Some(added.path.to_string()),
+        cli: tauminus_domain::agent_launch::AgentCli::Custom,
+        session: tauminus_domain::agent_launch::LaunchToken::from_bytes([byte; 16]),
+        agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([byte + 1; 16]),
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"pwd -P >> "$1"; while test -e "$2"; do sleep 1; done"#.into(),
+            "fixture".into(),
+            marker.display().to_string(),
+            hold.display().to_string(),
+        ],
+    };
+    use tauminus_app::ports::AgentTmux as _;
+    let tmux_available = which("tmux").is_some();
+    assert!(
+        tmux_available || std::env::var_os("CI").is_none(),
+        "CI needs tmux"
+    );
+    let gate = repo.client.scratch.path("keep-agent-alive");
+    let mut expected = expected;
+    if tmux_available {
+        std::fs::write(&gate, b"hold").unwrap();
+        let start = tmux_start("selected-agent", 7, &gate);
+        assert!(new_access.start(host, Some(&lease), &start).await.is_err());
+        access.start(host, Some(&lease), &start).await.unwrap();
+        expected.push_str(&format!("{}\n", added.path));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
+        std::fs::remove_file(&gate).unwrap();
+    }
+    // Replace the directory after the application checked its selection, before remote exec.
+    let moved_task = repo.client.scratch.path("selected-task-before-replacement");
+    std::fs::rename(added.path.as_str(), &moved_task).unwrap();
+    std::fs::create_dir(added.path.as_str()).unwrap();
+    let mut stream = access
+        .open_plain_agent(host, Some(&lease), SIZE(), &command, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while stream.events.recv().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
+    if tmux_available {
+        let start = tmux_start("replaced-agent", 11, &gate);
+        assert!(access.start(host, Some(&lease), &start).await.is_err());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
+    }
+    drop(lifetime);
 
     // Retain the original directory and expose a different committed repository at its old name.
     let moved = repo.client.scratch.path("original");

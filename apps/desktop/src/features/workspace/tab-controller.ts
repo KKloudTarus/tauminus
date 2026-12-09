@@ -699,6 +699,35 @@ export class TabController {
     return this.newLocalTerminal(shell);
   }
 
+  openTaskAgentPicker(
+    opener: HTMLElement,
+    project: ProjectView,
+    task: import("@/ipc/projects.ts").TaskWorktreeView,
+  ): void {
+    const current = this.#currentProject(project);
+    if (!task.identity || !current || current.path !== project.path) {
+      this.#app.hosts.notify("The selected checkout changed. Reopen Task worktrees.");
+      return;
+    }
+    const rect = opener.getBoundingClientRect();
+    this.#app.setState({
+      ...this.#state,
+      tabLauncher: {
+        at: { x: rect.left + 16, y: rect.bottom + 2, opener },
+        target: { kind: "project", project },
+        menuId: undefined,
+        fromStrip: false,
+        taskCheckout: {
+          projectId: project.id,
+          projectPath: project.path,
+          branch: task.branch,
+          path: task.path,
+          identity: task.identity,
+        },
+      },
+    });
+  }
+
   openTabLauncher(opener: HTMLElement, project?: ProjectView, menuId?: string): void {
     if (this.#state.tabLauncher?.at.opener === opener) {
       this.closeTabLauncher(true);

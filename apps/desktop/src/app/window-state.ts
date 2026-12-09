@@ -218,6 +218,7 @@ export interface LaunchPlace {
 }
 
 export interface TabLauncher {
+  readonly taskCheckout?: import("@/ipc/projects.ts").TaskCheckoutSelection;
   readonly worktreeUnavailable?: string;
   readonly at: MenuAnchor;
   readonly target: NewTabTarget;

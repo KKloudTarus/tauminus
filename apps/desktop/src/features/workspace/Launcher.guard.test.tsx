@@ -212,6 +212,56 @@ it.each([
   });
 });
 
+it("starts only the selected installed agent in the chosen task folder", async () => {
+  const { shell, hostId, view } = await launcherOn(() => {}, []);
+  await view.unmount();
+  const project = {
+    id: "saved-project",
+    name: "Work",
+    path: "/work",
+    host: hostId,
+    home: false,
+    hostKnown: true,
+    order: 0,
+    origin: { kind: "manual" as const },
+  };
+  const selection = {
+    projectId: project.id,
+    projectPath: project.path,
+    branch: "task/one",
+    path: "/work-task-one",
+    identity: "reviewed-checkout",
+  };
+  const request = vi.spyOn(shell.tabs, "openPlainAgent");
+  const menu = await render(
+    <Launcher
+      shell={shell}
+      launcher={{
+        at: { x: 0, y: 0, opener: document.body },
+        menuId: undefined,
+        fromStrip: false,
+        target: { kind: "project", project },
+        taskCheckout: selection,
+      }}
+    />,
+  );
+  const option = menu.getByRole("menuitem", { name: "OpenCode", exact: true });
+  await expect.element(option).toBeVisible();
+  expect(request).not.toHaveBeenCalled();
+  await option.click();
+  await vi.waitFor(() =>
+    expect(request.mock.calls.map(([launch]) => launch)).toEqual([
+      expect.objectContaining({
+        hostId,
+        projectId: project.id,
+        folder: selection.path,
+        cli: "opencode",
+        taskCheckout: selection,
+      }),
+    ]),
+  );
+});
+
 it("keeps agents unavailable after a failed capability read and retries on reopening", async () => {
   const read = vi.spyOn(FakeAgents.prototype, "capabilities").mockRejectedValueOnce(new Error());
   try {
@@ -265,10 +315,7 @@ it("disables Codex on a guarded host when an unverified version is installed", a
   const reopened = await open();
   await expect
     .element(codex(reopened))
-    .toHaveAttribute(
-      "data-reason",
-      "Guarded Codex requires Codex CLI 0.172.0 or 0.174.0.",
-    );
+    .toHaveAttribute("data-reason", "Guarded Codex requires Codex CLI 0.172.0 or 0.174.0.");
   await expect.element(codex(reopened)).toHaveAttribute("aria-disabled", "true");
 });
 

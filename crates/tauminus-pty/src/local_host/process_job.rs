@@ -314,6 +314,17 @@ fn setup_directory(
     Ok((terminated(path.as_os_str())?, guards))
 }
 
+/// Hold the actual cwd and its ancestors until a native PTY inherits that directory.
+pub fn hold_task_agent_directory(
+    path: &Path,
+    identity: DirIdentity,
+) -> io::Result<(std::path::PathBuf, Vec<std::fs::File>)> {
+    use std::os::windows::ffi::OsStringExt as _;
+    let (wide, guards) = setup_directory(path, identity)?;
+    let path = std::ffi::OsString::from_wide(&wide[..wide.len() - 1]);
+    Ok((path.into(), guards))
+}
+
 pub(super) fn open_pinned_file(
     path: &Path,
     update: bool,

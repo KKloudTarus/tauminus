@@ -4086,7 +4086,34 @@ pub struct Reconciled {
 /// A saved host link for an agent launch. Reconnects keep the channel;
 /// removing and restoring the host creates a different one, even for the same ID.
 #[derive(Debug, Clone)]
-pub struct AgentLink(pub watch::Receiver<()>);
+pub struct AgentLink(pub watch::Receiver<()>, pub Option<TaskAgentPin>);
+
+/// Native identity verified for the checkout where a user chose to start an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskAgentPin {
+    pub directory: DirIdentity,
+    pub connection: Option<u64>,
+}
+
+impl TaskAgentPin {
+    /// POSIX launcher code, evaluated only after the process has entered its working directory.
+    /// Both numbers come from native stat. No project path or user argument becomes shell code.
+    #[must_use]
+    pub fn posix_argv(self, argv: &[String]) -> Vec<String> {
+        let check = format!(
+            r#"d=$(/usr/bin/stat -Lc '%d:%i' . 2>/dev/null || /usr/bin/stat -Lf '%d:%i' .) && test "$d" = '{}:{}' || exit 97; exec "$@""#,
+            self.directory.device, self.directory.inode
+        );
+        let mut result = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            check,
+            "tauminus-worktree".into(),
+        ];
+        result.extend_from_slice(argv);
+        result
+    }
+}
 
 impl AgentLink {
     #[must_use]
@@ -4097,7 +4124,7 @@ impl AgentLink {
 
 impl PartialEq for AgentLink {
     fn eq(&self, other: &Self) -> bool {
-        self.0.same_channel(&other.0)
+        self.0.same_channel(&other.0) && self.1 == other.1
     }
 }
 

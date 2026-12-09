@@ -466,6 +466,19 @@ function TaskWorktreesForm({
           {entries.map((entry) => (
             <li key={entry.path}>
               <strong>{entry.branch}</strong> <span className="break-all">{entry.path}</span>
+              {entry.identity && (
+                <Button
+                  size="sm"
+                  aria-label={`Choose agent for ${entry.branch}`}
+                  disabled={pending}
+                  onClick={(event) => {
+                    shell.tabs.openTaskAgentPicker(event.currentTarget, project, entry);
+                    onClose();
+                  }}
+                >
+                  Choose agent
+                </Button>
+              )}
               {project.host === null && (
                 <Button
                   size="sm"
@@ -557,7 +570,7 @@ export function TaskWorktreeDetails({
   const [file, setFile] = useState<GitStatusEntryView>();
   const selection = useMemo(
     () =>
-      task.identity
+      task.identity && project.host === null
         ? {
             projectId: project.id,
             projectPath: project.path,
@@ -566,7 +579,7 @@ export function TaskWorktreeDetails({
             identity: task.identity,
           }
         : undefined,
-    [project.id, project.path, task],
+    [project.id, project.path, project.host, task],
   );
   const git = useMemo<Pick<GitClient, "diff"> | undefined>(
     () =>
@@ -606,7 +619,7 @@ export function TaskWorktreeDetails({
       {selection && (
         <TaskServicePort check={(port) => shell.projects.taskPortInUse(selection, port)} />
       )}
-      {!selection || error ? (
+      {project.host !== null ? null : !selection || error ? (
         <p role="alert">
           {error ?? "This checkout is unavailable. Reopen Task worktrees to refresh the list."}
         </p>

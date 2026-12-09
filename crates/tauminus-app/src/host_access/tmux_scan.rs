@@ -857,6 +857,7 @@ async fn stage_plain(
 /// action on it is raced against: the host being disabled or its sign-in
 /// changing.
 pub(crate) struct AgentLink {
+    task_checkout: Option<crate::ports::TaskAgentPin>,
     pub(crate) host: HostId,
     pub(crate) connection: Arc<dyn SshConnection>,
     /// The host's admission epoch.
@@ -967,6 +968,7 @@ impl SshHosts {
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
         start: &AgentTmuxStart,
+        checkout: Option<crate::ports::TaskAgentPin>,
         sent: &Arc<AtomicBool>,
         fence: &AdmissionFence,
     ) -> Result<AgentTmuxCreated, TmuxError> {
@@ -979,10 +981,13 @@ impl SshHosts {
         let tmux = self
             .check_launch_on_host(host, connection, first, start.folder.as_deref())
             .await?;
+        // tmux enters the selected directory in its launch wrapper. Verify that actual cwd
+        // inside the pane before allowing the already approved agent argv to execute.
+        let guarded_argv = checkout.map(|pin| pin.posix_argv(&start.argv));
         let launch = Launch {
             cli: Some(start.cli),
             agent: start.agent.as_str(),
-            argv: &start.argv,
+            argv: guarded_argv.as_deref().unwrap_or(&start.argv),
             tmux: &tmux,
         };
         check_launch(&launch)?;
@@ -1278,6 +1283,7 @@ impl SshHosts {
             .map_err(|e| unavailable(e.to_string()))?
             .ok_or_else(|| unavailable("the host is not connected: connect to it first".into()))?;
         Ok(AgentLink {
+            task_checkout: None,
             host: id.clone(),
             connection: live.connection,
             mode,
@@ -1293,11 +1299,24 @@ impl SshHosts {
         host: &HostRef,
         expected: Option<&crate::ports::AgentLink>,
     ) -> Result<AgentLink, AgentRuntimeError> {
-        let lease = self.agent_link(host).await?;
+        let mut lease = self.agent_link(host).await?;
         if expected.is_some_and(crate::ports::AgentLink::retired) {
             return Err(AgentRuntimeError::Unavailable(
                 "the saved host link was removed".into(),
             ));
+        }
+        if let Some(pin) = expected.and_then(|link| link.1) {
+            if pin.connection
+                != Some(
+                    self.exec_channels(&lease.host, &lease.connection)
+                        .generation,
+                )
+            {
+                return Err(AgentRuntimeError::Unavailable(
+                    "The selected SSH connection changed.".into(),
+                ));
+            }
+            lease.task_checkout = Some(pin);
         }
         Ok(lease)
     }
@@ -1387,7 +1406,7 @@ impl SshHosts {
                      nothing was started, start again"
                         .into(),
                 )),
-                started = self.start_agent_session(&link.host, &link.connection, start, &sent, &fence) => {
+                started = self.start_agent_session(&link.host, &link.connection, start, link.task_checkout, &sent, &fence) => {
                     started
                 }
             }

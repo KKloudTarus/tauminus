@@ -815,7 +815,7 @@ pub(crate) async fn project_remove_worktree(
         .map_err(invalid)
 }
 
-#[derive(Debug, Deserialize, Type)]
+#[derive(Debug, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TaskCheckoutSelection {
     project_id: String,
@@ -826,6 +826,37 @@ pub(crate) struct TaskCheckoutSelection {
 }
 
 impl TaskCheckoutSelection {
+    pub(crate) async fn agent_target(
+        &self,
+        state: &ProjectsState,
+        request: &tauminus_app::agents::StartRequest,
+    ) -> Result<
+        (
+            tauminus_app::ports::StoreLock,
+            tauminus_app::ports::TaskAgentPin,
+        ),
+        CommandError,
+    > {
+        let id = project_id(&self.project_id)?;
+        if request.project.as_ref() != Some(&id)
+            || request.folder.as_deref() != Some(self.path.as_str())
+        {
+            return Err(invalid("The selected task checkout changed."));
+        }
+        state
+            .projects()?
+            .task_agent_target(
+                &id,
+                &request.host,
+                &self.project_path,
+                &self.branch,
+                &self.path,
+                &self.identity,
+            )
+            .await
+            .map_err(invalid)
+    }
+
     async fn resolve(
         &self,
         state: &ProjectsState,

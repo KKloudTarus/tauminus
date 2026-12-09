@@ -830,6 +830,9 @@ fn setup_directory(
 }
 
 #[cfg(windows)]
+pub use process_job::hold_task_agent_directory;
+
+#[cfg(windows)]
 use process_job::spawn as spawn_process_at;
 
 #[path = "local_host/git_snapshot.rs"]
