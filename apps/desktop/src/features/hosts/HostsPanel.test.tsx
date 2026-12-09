@@ -867,16 +867,26 @@ describe("HostsPanel", () => {
   it("opens the EC2 worktree machine inventory from the Hosts menu", async () => {
     const client = {
       scopes: vi.fn<CloudMachinesClient["scopes"]>(async () => []),
-      list: vi.fn<CloudMachinesClient["list"]>(async () => []),
+      forget: vi.fn<CloudMachinesClient["forget"]>(),
+      list: vi.fn<CloudMachinesClient["list"]>(async () => ({ machines: [], incomplete: false })),
       create: vi.fn<CloudMachinesClient["create"]>(),
       terminate: vi.fn<CloudMachinesClient["terminate"]>(),
       ssh: vi.fn<CloudMachinesClient["ssh"]>(),
     } satisfies CloudMachinesClient;
-    const { app } = await setup({ cloudMachines: client });
+    const { app, projects } = await setup({ cloudMachines: client });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await projects.createWorktree(added.id, added.path, "alpha");
+    await projects.createWorktree(added.id, added.path, "beta");
     await show(app);
     await page.getByRole("button", { name: "More host actions" }).click();
     await page.getByRole("menuitem", { name: "Worktree machines" }).click();
     await expect.element(page.getByRole("dialog", { name: "Worktree machines" })).toBeVisible();
+    await page.getByRole("button", { name: "New EC2 machine" }).click();
+    await page.getByRole("button", { name: "Local project", exact: true }).click();
+    await page.getByRole("option", { name: /Notes/u }).click();
+    await page.getByRole("button", { name: "Checkout", exact: true }).click();
+    await expect.element(page.getByRole("option", { name: /task\/alpha/u })).toBeVisible();
+    await expect.element(page.getByRole("option", { name: /task\/beta/u })).toBeVisible();
     expect(client.create).not.toHaveBeenCalled();
     expect(client.terminate).not.toHaveBeenCalled();
   });

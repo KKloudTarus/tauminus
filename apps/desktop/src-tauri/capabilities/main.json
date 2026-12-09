@@ -162,6 +162,7 @@
     "allow-cloud-import",
     "allow-cloud-machine-scopes",
     "allow-cloud-machine-list",
+    "allow-cloud-machine-forget",
     "allow-cloud-machine-create",
     "allow-cloud-machine-terminate",
     "allow-cloud-machine-ssh",

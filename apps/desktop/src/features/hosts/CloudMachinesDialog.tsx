@@ -13,10 +13,11 @@ import type {
   CloudMachineSshView,
 } from "@/ipc/cloud-machines.ts";
 import { type ProjectView, SessionCommandError } from "@/ipc/index.ts";
+import type { TaskWorktreeView } from "@/ipc/projects.ts";
 import { type CloudMachinesStore, machineKey, scopeLabel } from "./cloud-machines-store.ts";
 import { messageOf } from "./hosts-store.ts";
 
-type LaunchField = keyof Omit<CloudMachineAsk, "scope" | "worktree" | "ttlHours">;
+type LaunchField = keyof Omit<CloudMachineAsk, "scope" | "worktree" | "checkout" | "ttlHours">;
 const launchFields: [LaunchField, string, string][] = [
   ["imageId", "Linux AMI ID", "ami-…"],
   ["instanceType", "Instance type", "t3.micro"],
@@ -67,17 +68,54 @@ function readScope(data: FormData): CloudMachineScope {
 export function CloudMachinesDialog({
   store,
   projects,
+  listCheckouts,
   onClose,
 }: {
   store: CloudMachinesStore;
   projects: readonly ProjectView[];
+  listCheckouts: (projectId: string) => Promise<readonly TaskWorktreeView[]>;
   onClose: () => void;
 }) {
   const inventory = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [creating, setCreating] = useState(false);
-  const [projectId, setProjectId] = useState("");
+  const [selectedProject, setSelectedProject] = useState<ProjectView>();
+  const [checkout, setCheckout] = useState<string>();
+  const [checkouts, setCheckouts] = useState<readonly TaskWorktreeView[]>();
+  const [checkoutError, setCheckoutError] = useState("");
+  const lookup = useRef(0);
   const local = projects.filter((project) => project.host === null && !project.home);
-  const project = local.find((entry) => entry.id === projectId);
+  const project = local.find(
+    (entry) => entry.id === selectedProject?.id && entry.path === selectedProject.path,
+  );
+  const checkoutOptions = project
+    ? [
+        { value: project.path, label: `Project checkout — ${project.path}` },
+        ...(checkouts ?? []).map((task) => ({
+          value: task.path,
+          label: `${task.branch} — ${task.path}`,
+        })),
+      ]
+    : [];
+  const chosenCheckout = checkoutOptions.find((entry) => entry.value === checkout);
+
+  async function chooseProject(id: string) {
+    const selected = local.find((entry) => entry.id === id);
+    const request = ++lookup.current;
+    setSelectedProject(selected);
+    setCheckout(undefined);
+    setCheckouts(undefined);
+    setCheckoutError("");
+    if (!selected) return;
+    try {
+      const entries = await listCheckouts(id);
+      if (lookup.current === request) setCheckouts(entries);
+    } catch (failure) {
+      if (lookup.current === request) {
+        setCheckouts([]);
+        setCheckoutError(`Could not list registered task checkouts: ${messageOf(failure)}`);
+      }
+    }
+  }
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const [notice, setNotice] = useState("");
@@ -115,11 +153,12 @@ export function CloudMachinesDialog({
 
   function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!project) return;
+    if (!project || !chosenCheckout) return;
     const form = new FormData(event.currentTarget);
     const ask = {
       scope: readScope(form),
       worktree: project.id,
+      checkout: chosenCheckout.value === project.path ? null : chosenCheckout.value,
       imageId: value(form, "imageId"),
       instanceType: value(form, "instanceType"),
       subnetId: value(form, "subnetId"),
@@ -165,7 +204,7 @@ export function CloudMachinesDialog({
             </p>
             <fieldset disabled={locked} className="m-0 flex min-w-0 flex-col gap-3 border-0 p-0">
               <Field
-                label="Local worktree"
+                label="Local project"
                 hint={
                   local.length ? undefined : "Add a local project in Hosts to launch a machine."
                 }
@@ -174,7 +213,7 @@ export function CloudMachinesDialog({
                   <Select
                     {...control}
                     value={project?.id}
-                    onChange={setProjectId}
+                    onChange={(id) => void chooseProject(id)}
                     disabled={locked || !local.length}
                     placeholder="Choose a project folder"
                     options={local.map((entry) => ({
@@ -184,6 +223,24 @@ export function CloudMachinesDialog({
                   />
                 )}
               </Field>
+              {project && (
+                <Field
+                  label="Checkout"
+                  hint={checkouts === undefined ? "Loading registered task checkouts…" : undefined}
+                >
+                  {(control) => (
+                    <Select
+                      {...control}
+                      value={chosenCheckout?.value}
+                      onChange={setCheckout}
+                      disabled={locked || checkouts === undefined}
+                      options={checkoutOptions}
+                      placeholder="Choose a checkout"
+                    />
+                  )}
+                </Field>
+              )}
+              {project && checkoutError && <p role="alert">{checkoutError}</p>}
               <ScopeFields />
               <div className="grid gap-2 sm:grid-cols-2">
                 {launchFields.map(([name, label, placeholder]) => (
@@ -217,7 +274,7 @@ export function CloudMachinesDialog({
               <Button onClick={() => switchForm(false)} disabled={locked}>
                 Back to machines
               </Button>
-              <Button type="submit" variant="primary" disabled={locked || !project}>
+              <Button type="submit" variant="primary" disabled={locked || !chosenCheckout}>
                 Review launch
               </Button>
             </div>
@@ -244,7 +301,7 @@ export function CloudMachinesDialog({
             <ul className="m-0 flex list-none flex-col gap-2 p-0">
               {inventory.machines.map((machine) => {
                 const key = machineKey(machine);
-                const worktree = projects.find((entry) => entry.id === machine.worktree);
+                const worktree = projects.find((entry) => entry.id === machine.projectId);
                 const ssh = pinned?.key === key ? pinned.ssh : undefined;
                 const expiry = new Date(machine.expiresAt * 1000);
                 return (
@@ -252,7 +309,9 @@ export function CloudMachinesDialog({
                     <strong>{machine.instanceId}</strong>
                     <span>{scopeLabel(machine.scope)}</span>
                     <span>
-                      Worktree {worktree ? `${worktree.name} — ${worktree.path}` : machine.worktree}
+                      Worktree{" "}
+                      {machine.checkout ??
+                        (worktree ? `${worktree.name} — ${worktree.path}` : machine.worktree)}
                     </span>
                     <span>
                       Expiry <time dateTime={expiry.toISOString()}>{expiry.toLocaleString()}</time>
@@ -313,6 +372,29 @@ export function CloudMachinesDialog({
                 );
               })}
             </ul>
+            {inventory.emptySaved.length > 0 && (
+              <details>
+                <summary>Saved AWS scopes with no tagged instances</summary>
+                {inventory.emptySaved.map((scope) => (
+                  <div key={scopeLabel(scope)} className="flex flex-wrap items-center gap-2 py-1">
+                    <span>{scopeLabel(scope)}</span>
+                    <Button
+                      size="sm"
+                      disabled={locked}
+                      aria-label={`Forget ${scopeLabel(scope)}`}
+                      onClick={() =>
+                        void run(async () => {
+                          await store.forget(scope);
+                          setNotice(`Forgot ${scopeLabel(scope)}.`);
+                        })
+                      }
+                    >
+                      Forget scope
+                    </Button>
+                  </div>
+                ))}
+              </details>
+            )}
             <details>
               <summary>Check another AWS account or region</summary>
               <form className="mt-2 flex flex-col items-start gap-2" onSubmit={find}>

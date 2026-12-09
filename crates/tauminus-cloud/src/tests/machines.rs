@@ -49,6 +49,7 @@ case "$*" in
     exit 0 ;;
   *--profile*|*fixture-secret*|*fixture-session*) exit 4 ;;
 esac
+[ -z "${AWS_PROFILE+x}" ] && [ -z "${AWS_DEFAULT_PROFILE+x}" ] || exit 7
 [ "$AWS_CONFIG_FILE" = /dev/null ] && [ "$AWS_SHARED_CREDENTIALS_FILE" = /dev/null ] &&
   [ "$AWS_SECRET_ACCESS_KEY" = fixture-secret ] && [ "$AWS_SESSION_TOKEN" = fixture-session ] &&
   [ "$AWS_SECURITY_TOKEN" = fixture-session ] || exit 5
@@ -96,10 +97,9 @@ async fn approved_parameters_and_the_pinned_key_reach_the_provider_boundary() {
         &json!({"TerminatingInstances":[{"InstanceId":id,"CurrentState":{"Name":"shutting-down"}}]}),
     );
     let machine = clis.ec2_create(&request).await.unwrap();
-    assert_eq!(
-        clis.ec2_machines(&request.scope).await.unwrap().as_slice(),
-        std::slice::from_ref(&machine)
-    );
+    let listing = clis.ec2_machines(&request.scope).await.unwrap();
+    assert!(!listing.incomplete);
+    assert_eq!(listing.machines.as_slice(), std::slice::from_ref(&machine));
     assert_eq!(clis.ec2_host_key(&machine).await.unwrap(), key);
     clis.ec2_terminate(&machine).await.unwrap();
     let log = dir.log("aws");
@@ -208,7 +208,53 @@ async fn wrong_console_receipts_partial_inventory_and_unconfirmed_termination_ar
     let mut paged = inventory(&row());
     paged["NextToken"] = json!("more");
     fixture(&dir, &paged, &Value::Null, &Value::Null);
-    assert!(clis.ec2_machines(&m.scope).await.is_err());
+    let listing = clis.ec2_machines(&m.scope).await.unwrap();
+    assert!(listing.incomplete);
+    assert_eq!(listing.machines, vec![m]);
+}
+
+#[tokio::test]
+async fn a_damaged_sibling_leaves_verified_rows_available_for_exact_cleanup() {
+    let dir = Dir::new("ec2-damaged-sibling");
+    let clis = dir.clis();
+    let receipt = fixture_machine(&dir).await;
+    let mut damaged = row();
+    damaged["InstanceId"] = json!("i-00000000000000099");
+    damaged["Tags"].as_array_mut().unwrap().pop();
+    let mut list = inventory(&row());
+    list["Reservations"][0]["Instances"]
+        .as_array_mut()
+        .unwrap()
+        .push(damaged);
+    let mut current = row();
+    current["PublicIpAddress"] = json!("192.0.2.17");
+    let exact = inventory(&current);
+    let ack = json!({"TerminatingInstances":[{"InstanceId":receipt.instance_id,"CurrentState":{"Name":"shutting-down"}}]});
+    machine_cli(
+        &dir,
+        &format!(
+            r#"case "$*" in
+*get-caller-identity*) echo '{{"Account":"111122223333"}}' ;;
+*describe-instances*"--instance-ids i-00000000000000001"*) echo '{exact}' ;;
+*describe-instances*--filters*) echo '{list}' ;;
+*terminate-instances*"--instance-ids i-00000000000000001"*) echo '{ack}' ;;
+*) exit 2 ;;
+esac"#
+        ),
+    );
+    let listing = clis.ec2_machines(&receipt.scope).await.unwrap();
+    assert!(listing.incomplete);
+    assert_eq!(listing.machines.as_slice(), std::slice::from_ref(&receipt));
+    let selected = clis.ec2_machine(&receipt).await.unwrap();
+    assert_eq!(selected.address.as_deref(), Some("192.0.2.17"));
+    clis.ec2_terminate(&selected).await.unwrap();
+    let log = dir.log("aws");
+    assert_eq!(
+        log.matches("terminate-instances|--instance-ids|i-00000000000000001|")
+            .count(),
+        1
+    );
+    assert!(!log.contains("terminate-instances|--instance-ids|i-00000000000000099|"));
 }
 
 #[tokio::test]
@@ -217,6 +263,11 @@ async fn only_a_run_instances_service_refusal_releases_a_new_reservation() {
     let dir = Dir::new("ec2-create-errors");
     let request = launch();
     for (reply, status, rejected) in [
+        (
+            "An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: capacity unavailable",
+            254,
+            true,
+        ),
         (
             "An error occurred (InvalidAMIID.NotFound) when calling the RunInstances operation: absent image",
             254,

@@ -3,6 +3,7 @@
 
 import {
   type CloudMachineAsk,
+  type CloudMachineInventory,
   type CloudMachineScope,
   type CloudMachineSshView,
   type CloudMachineView,
@@ -15,7 +16,8 @@ export type { CloudMachineAsk, CloudMachineScope, CloudMachineSshView, CloudMach
 
 export interface CloudMachinesClient {
   scopes(): Promise<CloudMachineScope[]>;
-  list(scope: CloudMachineScope): Promise<CloudMachineView[]>;
+  forget(scope: CloudMachineScope): Promise<void>;
+  list(scope: CloudMachineScope): Promise<CloudMachineInventory>;
   create(ask: CloudMachineAsk): Promise<CloudMachineView>;
   terminate(machine: CloudMachineView): Promise<void>;
   ssh(machine: CloudMachineView): Promise<CloudMachineSshView>;
@@ -31,6 +33,9 @@ async function unwrap<T>(
 
 export const tauriCloudMachines: CloudMachinesClient = {
   scopes: () => unwrap(commands.cloudMachineScopes()),
+  forget: async (scope) => {
+    await unwrap(commands.cloudMachineForget(scope));
+  },
   list: (scope) => unwrap(commands.cloudMachineList(scope)),
   create: (ask) => unwrap(commands.cloudMachineCreate(ask)),
   terminate: async (machine) => {

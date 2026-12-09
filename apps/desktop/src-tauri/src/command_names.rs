@@ -170,6 +170,7 @@ const COMMANDS: &[&str] = &[
     "cloud_import",
     "cloud_machine_scopes",
     "cloud_machine_list",
+    "cloud_machine_forget",
     "cloud_machine_create",
     "cloud_machine_terminate",
     "cloud_machine_ssh",

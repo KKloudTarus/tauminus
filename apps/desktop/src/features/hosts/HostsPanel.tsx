@@ -1012,6 +1012,7 @@ export function HostsPanel({
         <CloudMachinesDialog
           store={shell.cloudMachines}
           projects={projects.projects}
+          listCheckouts={(id) => shell.projects.taskWorktrees(id)}
           onClose={() => setShowMachines(false)}
         />
       )}

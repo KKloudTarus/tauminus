@@ -241,6 +241,7 @@ macro_rules! registered_commands {
             cloud::cloud_import,
             cloud::machines::cloud_machine_scopes,
             cloud::machines::cloud_machine_list,
+            cloud::machines::cloud_machine_forget,
             cloud::machines::cloud_machine_create::<tauri::Wry>,
             cloud::machines::cloud_machine_terminate::<tauri::Wry>,
             cloud::machines::cloud_machine_ssh,

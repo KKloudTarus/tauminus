@@ -4,6 +4,7 @@
 //! User-initiated EC2 worktree machines. The caller records the approved request
 //! before creation, retains its client token for retries, and enforces its quota.
 
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::net::IpAddr;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -45,6 +46,14 @@ pub struct Ec2Machine {
     pub client_token: String,
     pub expires_at: u64,
     pub address: Option<String>,
+}
+
+/// Individually verified inventory rows and whether the provider omitted or could
+/// not identify any records. Only a complete inventory may authorize new capacity.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Ec2Inventory {
+    pub machines: Vec<Ec2Machine>,
+    pub incomplete: bool,
 }
 
 const OWNER_TAG: &str = "tauminus:managed";
@@ -98,6 +107,7 @@ fn refused(run: &tauminus_cli::Run) -> Ec2CreateError {
         | "InvalidKeyPair.NotFound"
         | "UnauthorizedOperation"
         | "InstanceLimitExceeded"
+        | "InsufficientInstanceCapacity"
         | "VcpuLimitExceeded"),
         _,
     )) = rejection
@@ -265,30 +275,52 @@ impl Clis {
     /// Lists managed machines including stopped machines that still occupy quota.
     ///
     /// # Errors
-    /// Any incomplete listing, malformed managed record, or account mismatch.
-    pub async fn ec2_machines(&self, scope: &Ec2Scope) -> Result<Vec<Ec2Machine>, String> {
+    /// The CLI, account check or top-level inventory response failed.
+    pub async fn ec2_machines(&self, scope: &Ec2Scope) -> Result<Ec2Inventory, String> {
         let session = Session::open(self, scope).await?;
         let filter = format!("Name=tag:{OWNER_TAG},Values={OWNER}");
         let json = session
             .json(&["ec2", "describe-instances", "--filters", &filter, ACTIVE])
             .await?;
-        let mut machines = Vec::new();
-        for res in reservations(&json)? {
-            for row in reservation(scope, res)? {
-                if machines.len() >= MAX_INSTANCES {
-                    return Err("too many tagged EC2 machines".into());
+        let reservations = json["Reservations"]
+            .as_array()
+            .ok_or("EC2 returned no reservations list")?;
+        let mut incomplete = !json["NextToken"].is_null();
+        let mut machines = BTreeMap::new();
+        let mut count = 0;
+        'inventory: for res in reservations {
+            let Ok(rows) = reservation(scope, res) else {
+                incomplete = true;
+                continue;
+            };
+            for row in rows {
+                count += 1;
+                if count > MAX_INSTANCES {
+                    incomplete = true;
+                    break 'inventory;
                 }
-                machines.push(parse_machine(scope, row)?);
+                let Some(id) = row["InstanceId"].as_str() else {
+                    incomplete = true;
+                    continue;
+                };
+                match machines.entry(id) {
+                    Entry::Vacant(entry) => {
+                        let machine = parse_machine(scope, row).ok();
+                        incomplete |= machine.is_none();
+                        entry.insert(machine);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        // Conflicting receipts for one id must never identify a cleanup target.
+                        incomplete = true;
+                        entry.insert(None);
+                    }
+                }
             }
         }
-        machines.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
-        if machines
-            .windows(2)
-            .any(|pair| pair[0].instance_id == pair[1].instance_id)
-        {
-            return Err("EC2 returned duplicate instances".into());
-        }
-        Ok(machines)
+        Ok(Ec2Inventory {
+            machines: machines.into_values().flatten().collect(),
+            incomplete,
+        })
     }
 
     /// Finds a launch by its native, immutable client token even if the tags changed.
@@ -331,10 +363,19 @@ impl Clis {
         Ok(state)
     }
 
+    /// Reads the current address and ownership for a selected receipt by exact instance ID.
+    ///
+    /// # Errors
+    /// The account, instance, worktree, client token or expiry cannot be verified.
+    pub async fn ec2_machine(&self, expected: &Ec2Machine) -> Result<Ec2Machine, String> {
+        let (_, machine) = self.verified_machine_session(expected).await?;
+        Ok(machine)
+    }
+
     async fn verified_machine_session<'a>(
         &self,
         expected: &'a Ec2Machine,
-    ) -> Result<Session<'a>, String> {
+    ) -> Result<(Session<'a>, Ec2Machine), String> {
         if !aws_id(&expected.instance_id, "i-")
             || !word(&expected.worktree, 128)
             || !word(&expected.client_token, 64)
@@ -349,6 +390,8 @@ impl Clis {
                 "describe-instances",
                 "--instance-ids",
                 &expected.instance_id,
+                "--filters",
+                ACTIVE,
             ])
             .await?;
         let [res] = reservations(&response)? else {
@@ -366,7 +409,7 @@ impl Clis {
         {
             return Err("the EC2 machine identity or ownership tags changed".into());
         }
-        Ok(session)
+        Ok((session, actual))
     }
 
     /// Reads an OpenSSH Ed25519 public key from the exact instance's EC2 console.
@@ -375,7 +418,7 @@ impl Clis {
     /// # Errors
     /// Missing or conflicting keys, a mismatched receipt, or a provider error.
     pub async fn ec2_host_key(&self, machine: &Ec2Machine) -> Result<String, String> {
-        let session = self.verified_machine_session(machine).await?;
+        let (session, _) = self.verified_machine_session(machine).await?;
         let json = session
             .json(&[
                 "ec2",
@@ -401,7 +444,7 @@ impl Clis {
     /// # Errors
     /// A changed account, instance, token or ownership tag, or an unconfirmed reply.
     pub async fn ec2_terminate(&self, machine: &Ec2Machine) -> Result<(), String> {
-        let session = self.verified_machine_session(machine).await?;
+        let (session, _) = self.verified_machine_session(machine).await?;
         let reply = session
             .json(&[
                 "ec2",

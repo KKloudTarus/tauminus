@@ -23,6 +23,7 @@ fn ask(id: &str) -> CloudMachineAsk {
             region: "eu-west-1".into(),
         },
         worktree: id.into(),
+        checkout: None,
         image_id: "ami-01234567".into(),
         instance_type: "t3.micro".into(),
         subnet_id: "subnet-01234567".into(),
@@ -57,7 +58,7 @@ case "$*" in
   done
   printf '%s\n' "$token" >> launches
   case "$(cat mode)" in
-    reject) echo 'An error occurred (InvalidAMIID.NotFound) when calling the RunInstances operation: image unavailable' >&2; exit 254 ;;
+    reject) echo 'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: image unavailable' >&2; exit 254 ;;
     ambiguous) echo 'incomplete receipt' ;;
     success)
       expiry=${tags##*tauminus:expires,Value=}
@@ -95,7 +96,7 @@ esac
             .await
             .unwrap_err()
             .message
-            .contains("InvalidAMIID.NotFound")
+            .contains("InsufficientInstanceCapacity")
     );
     request.image_id = "ami-76543210".into();
     std::fs::write(dir.0.join("mode"), "ambiguous").unwrap();
@@ -219,7 +220,10 @@ async fn a_shutdown_ack_keeps_an_expired_reservation_until_ec2_confirms_terminat
     };
     let empty = inventory(vec![]);
     let write = |name, value| std::fs::write(dir.0.join(name), value).unwrap();
-    write("tagged", inventory(vec![row.clone()]));
+    let mut damaged = row.clone();
+    damaged["InstanceId"] = json!("i-76543210");
+    damaged["Tags"].as_array_mut().unwrap().pop();
+    write("tagged", inventory(vec![damaged, row.clone()]));
     write("target", inventory(vec![row.clone()]));
     write("empty", empty.clone());
     let aws = dir.0.join("aws");
@@ -245,8 +249,21 @@ esac
         ledger.clone(),
         Clis::in_dirs(vec![dir.0.clone()], std::time::Duration::from_secs(5)),
     );
-    let target = service.inventory(&request.scope).await.unwrap().remove(0);
-    let receipt = CloudMachineView::from_provider(&target).unwrap();
+    let listed = service.list(&request.scope).await.unwrap();
+    assert!(listed.incomplete);
+    assert_eq!(listed.machines.len(), 1);
+    let receipt = listed.machines.into_iter().next().unwrap();
+    assert_eq!(receipt.instance_id, id);
+    assert!(
+        service
+            .create(&ask("different"), Path::new("/different"))
+            .await
+            .unwrap_err()
+            .message
+            .contains("incomplete inventory")
+    );
+    assert!(service.forget(&request.scope).await.is_err());
+    assert!(!dir.0.join("writes").exists());
     let before = std::fs::read(ledger.join("reservations.json")).unwrap();
     let denied = approved_termination(&service, &receipt, async |_| {
         Err(CommandError::new(ErrorCode::Cancelled, "Cancelled"))
@@ -458,7 +475,7 @@ async fn declining_or_changing_the_project_during_native_confirmation_never_rese
     let result = approved_create(
         &service,
         &request,
-        || Ok(PathBuf::from("/work/a")),
+        || std::future::ready(Ok(PathBuf::from("/work/a"))),
         async |question| {
             for field in [
                 "billable",
@@ -487,11 +504,11 @@ async fn declining_or_changing_the_project_during_native_confirmation_never_rese
         || {
             let n = calls.get();
             calls.set(n + 1);
-            Ok(PathBuf::from(if n == 0 {
+            std::future::ready(Ok(PathBuf::from(if n == 0 {
                 "/work/a"
             } else {
                 "/work/replacement"
-            }))
+            })))
         },
         async |_| Ok(()),
     )
@@ -503,4 +520,95 @@ async fn declining_or_changing_the_project_during_native_confirmation_never_rese
             .contains("changed during confirmation")
     );
     assert!(!dir.0.exists());
+}
+
+#[test]
+fn sibling_checkouts_keep_their_own_tags_tokens_and_receipt_labels_across_restart() {
+    let dir = Scratch::new();
+    let parent = ask("project-a");
+    let mut first = parent.clone();
+    first.checkout = Some("/work/notes-task-one".into());
+    let mut second = parent.clone();
+    second.checkout = Some("/work/notes-task-two".into());
+    let mut book = Book::open(&dir.0).unwrap();
+    let (primary, _) = book
+        .reserve(&parent, Path::new("/work/notes"), &[], 10)
+        .unwrap();
+    assert_eq!(primary.worktree, parent.worktree);
+    let first_path = Path::new(first.checkout.as_deref().unwrap());
+    let second_path = Path::new(second.checkout.as_deref().unwrap());
+    let (one, _) = book.reserve(&first, first_path, &[], 11).unwrap();
+    let (two, _) = book.reserve(&second, second_path, &[], 12).unwrap();
+    assert_ne!(one.worktree, two.worktree);
+    assert_ne!(one.client_token, two.client_token);
+    assert!(!one.worktree.contains("notes-task-one"));
+    assert!(first.question(first_path).contains("/work/notes-task-one"));
+    assert!(
+        second
+            .question(second_path)
+            .contains("/work/notes-task-two")
+    );
+    drop(book);
+    let mut book = Book::open(&dir.0).unwrap();
+    let (retry, fresh) = book.reserve(&first, first_path, &[], 30).unwrap();
+    assert!(!fresh);
+    assert_eq!(retry, one);
+    let machine = Ec2Machine {
+        scope: one.scope,
+        worktree: one.worktree,
+        instance_id: "i-01234567".into(),
+        client_token: one.client_token,
+        expires_at: one.expires_at,
+        address: None,
+    };
+    let view = book.view(&machine).unwrap();
+    assert_eq!(view.project_id.as_deref(), Some("project-a"));
+    assert_eq!(view.checkout, first.checkout);
+}
+
+#[tokio::test]
+async fn forgetting_a_checked_empty_scope_at_capacity_preserves_unresolved_aliases() {
+    use std::future::ready;
+    use tauminus_cloud::machines::Ec2LaunchState::{Absent, Active, Terminated};
+    let dir = Scratch::new();
+    let mut book = Book::open(&dir.0).unwrap();
+    for i in 0..32 {
+        let mut r = ask(&format!("tree-{i}"));
+        r.scope.account = format!("{i:012}");
+        let (_, fresh) = book.reserve(&r, Path::new(&r.worktree), &[], 100).unwrap();
+        assert!(fresh);
+    }
+    let mut next = ask("new");
+    next.scope.account = "999999999999".into();
+    assert!(book.reserve(&next, Path::new("new"), &[], 101).is_err());
+    let scope = book.scopes()[0].clone();
+    for state in [Absent, Active] {
+        assert!(
+            book.forget(&scope, 101, |_, _| ready(Ok(state)))
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        book.forget(&scope, 101, |_, _| ready(Err("partial lookup".into())))
+            .await
+            .is_err()
+    );
+    assert_eq!(book.scopes().len(), 32);
+    book.forget(&scope, 101, |s, token| {
+        assert_eq!(s, (&scope).into());
+        assert!(!token.is_empty());
+        ready(Ok(Terminated))
+    })
+    .await
+    .unwrap();
+    drop(book);
+    let mut recovered = Book::open(&dir.0).unwrap();
+    assert!(!recovered.scopes().contains(&scope));
+    assert!(
+        recovered
+            .reserve(&next, Path::new("new"), &[], 102)
+            .unwrap()
+            .1
+    );
 }

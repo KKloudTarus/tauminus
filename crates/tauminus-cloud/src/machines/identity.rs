@@ -88,8 +88,6 @@ impl<'a> Session<'a> {
             ("AWS_SECRET_ACCESS_KEY", credentials.secret_access_key),
             ("AWS_SESSION_TOKEN", token),
             ("AWS_SECURITY_TOKEN", token),
-            ("AWS_PROFILE", "default"),
-            ("AWS_DEFAULT_PROFILE", "default"),
             ("AWS_CONFIG_FILE", empty_config),
             ("AWS_SHARED_CREDENTIALS_FILE", empty_config),
             ("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true"),
@@ -99,11 +97,14 @@ impl<'a> Session<'a> {
         ];
         let mut scoped = vec!["--region", &self.scope.region, "--output", "json"];
         scoped.extend_from_slice(args);
-        tauminus_cli::run(
+        tauminus_cli::run_with_env(
             "aws",
             &self.program,
             &scoped,
-            &env,
+            tauminus_cli::ChildEnv {
+                set: &env,
+                remove: &["AWS_PROFILE", "AWS_DEFAULT_PROFILE"],
+            },
             self.deadline,
             MAX_OUTPUT,
             0,
@@ -120,5 +121,43 @@ impl<'a> Session<'a> {
             ));
         }
         serde_json::from_slice(&run.stdout).map_err(|_| "AWS returned unreadable JSON".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::ExitStatus;
+
+    #[tokio::test]
+    #[ignore = "requires a locally installed AWS CLI v2; configure list only, no AWS service calls"]
+    async fn real_cli_accepts_the_bound_environment_without_profile_files() {
+        let scope = Ec2Scope {
+            profile: "fixture".into(),
+            account: "111122223333".into(),
+            region: "us-east-1".into(),
+        };
+        // Bypass profile export and STS: no real profile or account is used.
+        let session = Session {
+            scope: &scope,
+            program: Clis::new().aws_program().unwrap(),
+            deadline: Duration::from_secs(20),
+            snapshot: Run {
+                status: ExitStatus::default(),
+                stdout: br#"{"Version":1,"AccessKeyId":"fixture-id","SecretAccessKey":"fixture-local-secret","SessionToken":"fixture-session"}"#.to_vec().into(),
+                error: String::new(),
+            },
+        };
+        let result = session.run(&["configure", "list"]).await.unwrap();
+        assert!(
+            result.status.success(),
+            "configure list exited {}",
+            result.status
+        );
+        let output = std::str::from_utf8(&result.stdout).unwrap();
+        for key in ["access_key", "secret_key"] {
+            assert!(output.lines().any(|line| line.contains(key)
+                && line.split_ascii_whitespace().any(|field| field == "env")));
+        }
     }
 }

@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_cloud::Clis;
-use tauminus_cloud::machines::{Ec2CreateError, Ec2Launch, Ec2Machine, Ec2Scope};
+use tauminus_cloud::machines::{Ec2CreateError, Ec2Inventory, Ec2Launch, Ec2Machine, Ec2Scope};
 use tauri::State;
 
 use crate::ipc::{CommandError, ErrorCode};
@@ -44,6 +44,8 @@ impl From<&CloudMachineScope> for Ec2Scope {
 pub(crate) struct CloudMachineAsk {
     scope: CloudMachineScope,
     worktree: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkout: Option<String>,
     image_id: String,
     instance_type: String,
     subnet_id: String,
@@ -57,6 +59,10 @@ pub(crate) struct CloudMachineAsk {
 pub(crate) struct CloudMachineView {
     scope: CloudMachineScope,
     worktree: String,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    checkout: Option<String>,
     instance_id: String,
     client_token: String,
     expires_at: u32,
@@ -72,6 +78,8 @@ impl CloudMachineView {
                 region: m.scope.region.clone(),
             },
             worktree: m.worktree.clone(),
+            project_id: None,
+            checkout: None,
             instance_id: m.instance_id.clone(),
             client_token: m.client_token.clone(),
             expires_at: m
@@ -107,32 +115,75 @@ impl Machines {
         Self { directory, clis }
     }
 
-    async fn inventory(&self, scope: &CloudMachineScope) -> Result<Vec<Ec2Machine>, CommandError> {
+    async fn inventory(&self, scope: &CloudMachineScope) -> Result<Ec2Inventory, CommandError> {
         self.clis.ec2_machines(&scope.into()).await.map_err(failed)
     }
+
     async fn current(&self, receipt: &CloudMachineView) -> Result<Ec2Machine, CommandError> {
-        let rows = self.inventory(&receipt.scope).await?;
-        for row in rows {
-            let actual = CloudMachineView::from_provider(&row)?;
-            if actual.instance_id == receipt.instance_id
-                && actual.worktree == receipt.worktree
-                && actual.client_token == receipt.client_token
-                && actual.expires_at == receipt.expires_at
-            {
-                return Ok(row);
+        let expected = Ec2Machine {
+            scope: (&receipt.scope).into(),
+            instance_id: receipt.instance_id.clone(),
+            worktree: receipt.worktree.clone(),
+            client_token: receipt.client_token.clone(),
+            expires_at: u64::from(receipt.expires_at),
+            address: None,
+        };
+        self.clis.ec2_machine(&expected).await.map_err(failed)
+    }
+
+    async fn list(&self, scope: &CloudMachineScope) -> Result<CloudMachineInventory, CommandError> {
+        let inventory = self.inventory(scope).await?;
+        let book = Book::open(&self.directory)?;
+        let mut result = CloudMachineInventory {
+            machines: Vec::new(),
+            incomplete: inventory.incomplete,
+        };
+        for machine in inventory.machines {
+            match book.view(&machine) {
+                Ok(view) => result.machines.push(view),
+                Err(_) => result.incomplete = true,
             }
         }
-        Err(failed(
-            "The instance or its ownership tags changed. Refresh the inventory.",
-        ))
+        Ok(result)
     }
+
+    async fn forget(&self, scope: &CloudMachineScope) -> Result<(), CommandError> {
+        let mut book = Book::open(&self.directory)?;
+        if !book.scopes().contains(scope) {
+            return Ok(());
+        }
+        let inventory = self.inventory(scope).await?;
+        if inventory.incomplete || !inventory.machines.is_empty() {
+            return Err(failed(
+                "Only a fully checked, empty AWS scope can be forgotten.",
+            ));
+        }
+        let clis = self.clis.clone();
+        book.forget(scope, now()?, move |scope, token| {
+            let clis = clis.clone();
+            async move { clis.ec2_launch_state(&scope, &token).await }
+        })
+        .await
+    }
+
     async fn create(
         &self,
         ask: &CloudMachineAsk,
         folder: &Path,
     ) -> Result<CloudMachineView, CommandError> {
         let mut book = Book::open(&self.directory)?;
-        let rows = self.inventory(&ask.scope).await?;
+        let inventory = self.inventory(&ask.scope).await?;
+        if inventory.incomplete
+            || inventory
+                .machines
+                .iter()
+                .any(|m| u32::try_from(m.expires_at).is_err())
+        {
+            return Err(failed(
+                "EC2 returned an incomplete inventory. Resolve unreadable instances before launching.",
+            ));
+        }
+        let rows = inventory.machines;
         let time = now()?;
         let clis = self.clis.clone();
         book.reconcile(ask, folder, &rows, time, move |scope, token| {
@@ -143,7 +194,7 @@ impl Machines {
         let (request, fresh) = book.reserve(ask, folder, &rows, now()?)?;
         if let Some(existing) = rows
             .iter()
-            .find(|m| m.worktree == ask.worktree && m.client_token == request.client_token)
+            .find(|m| m.worktree == request.worktree && m.client_token == request.client_token)
         {
             if existing.expires_at != request.expires_at {
                 return Err(failed(
@@ -151,7 +202,7 @@ impl Machines {
                 ));
             }
             book.observed(existing, now()?)?;
-            return CloudMachineView::from_provider(existing);
+            return book.view(existing);
         }
         let machine = match self.clis.ec2_create(&request).await {
             Ok(machine) => machine,
@@ -165,7 +216,7 @@ impl Machines {
             Err(Ec2CreateError::Uncertain(reason)) => return Err(failed(reason)),
         };
         book.observed(&machine, now()?)?;
-        CloudMachineView::from_provider(&machine)
+        book.view(&machine)
     }
 }
 
@@ -178,7 +229,33 @@ fn safe_word(text: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CloudMachineInventory {
+    machines: Vec<CloudMachineView>,
+    incomplete: bool,
+}
+
 impl CloudMachineAsk {
+    fn tag(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        match &self.checkout {
+            None => self.worktree.clone(),
+            Some(checkout) => {
+                let mut hash = Sha256::new();
+                hash.update(self.worktree.as_bytes());
+                hash.update([0]);
+                hash.update(checkout.as_bytes());
+                use std::fmt::Write as _;
+                let mut tag = String::from("task-");
+                for byte in hash.finalize() {
+                    write!(&mut tag, "{byte:02x}").expect("writing to String");
+                }
+                tag
+            }
+        }
+    }
+
     fn validate(&self) -> Result<(), CommandError> {
         if !(1..=24).contains(&self.ttl_hours)
             || !safe_word(&self.worktree, 128)
@@ -247,31 +324,61 @@ async fn approve<R: tauri::Runtime>(
     }
 }
 
-async fn approved_create(
+async fn approved_create<F>(
     machines: &Machines,
     ask: &CloudMachineAsk,
-    resolve: impl Fn() -> Result<PathBuf, CommandError>,
+    resolve: impl Fn() -> F,
+
     consent: impl AsyncFnOnce(String) -> Result<(), CommandError>,
-) -> Result<CloudMachineView, CommandError> {
+) -> Result<CloudMachineView, CommandError>
+where
+    F: Future<Output = Result<PathBuf, CommandError>>,
+{
     ask.validate()?;
-    let folder = resolve()?;
+    let folder = resolve().await?;
     consent(ask.question(&folder)).await?;
-    if resolve()? != folder {
+    if resolve().await? != folder {
         return Err(failed("The project folder changed during confirmation."));
     }
     machines.create(ask, &folder).await
 }
 
-fn project_folder(projects: &ProjectsState, id: &str) -> Result<PathBuf, CommandError> {
-    let scope = crate::fs::resolve_scope(projects, id)?;
+pub(crate) async fn project_folder(
+    projects: &ProjectsState,
+    project: &str,
+    checkout: Option<&str>,
+) -> Result<PathBuf, CommandError> {
+    let scope = crate::fs::resolve_scope(projects, project)?;
     if scope.host != tauminus_domain::HostRef::Local || scope.root.is_network() {
         return Err(invalid("Choose a local project."));
     }
-    let folder = std::fs::canonicalize(scope.root.as_str()).map_err(failed)?;
+    let selected = if let Some(checkout) = checkout {
+        let id = tauminus_domain::ProjectId::parse(project).map_err(failed)?;
+        let tasks = projects
+            .projects()?
+            .task_worktrees(&id)
+            .await
+            .map_err(failed)?;
+        registered_checkout(checkout, &tasks)?
+    } else {
+        PathBuf::from(scope.root.as_str())
+    };
+    let folder = std::fs::canonicalize(selected).map_err(failed)?;
     if !folder.is_dir() {
         return Err(invalid("The project folder is unavailable."));
     }
     Ok(folder)
+}
+
+fn registered_checkout(
+    path: &str,
+    tasks: &[tauminus_app::TaskWorktree],
+) -> Result<PathBuf, CommandError> {
+    tasks
+        .iter()
+        .find(|tree| tree.path.as_str() == path)
+        .map(|tree| PathBuf::from(tree.path.as_str()))
+        .ok_or_else(|| invalid("The selected checkout is no longer registered for this project."))
 }
 
 #[tauri::command]
@@ -285,7 +392,7 @@ pub(crate) async fn cloud_machine_create<R: tauri::Runtime>(
     approved_create(
         &machines,
         &ask,
-        || project_folder(&projects, &ask.worktree),
+        || project_folder(&projects, &ask.worktree, ask.checkout.as_deref()),
         async |question| approve(app, question, "Create instance").await,
     )
     .await
@@ -304,13 +411,17 @@ pub(crate) async fn cloud_machine_scopes(
 pub(crate) async fn cloud_machine_list(
     machines: State<'_, Machines>,
     scope: CloudMachineScope,
-) -> Result<Vec<CloudMachineView>, CommandError> {
-    machines
-        .inventory(&scope)
-        .await?
-        .iter()
-        .map(CloudMachineView::from_provider)
-        .collect()
+) -> Result<CloudMachineInventory, CommandError> {
+    machines.list(&scope).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn cloud_machine_forget(
+    machines: State<'_, Machines>,
+    scope: CloudMachineScope,
+) -> Result<(), CommandError> {
+    machines.forget(&scope).await
 }
 
 #[tauri::command]
