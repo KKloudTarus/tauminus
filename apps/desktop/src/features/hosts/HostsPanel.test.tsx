@@ -1304,7 +1304,7 @@ describe("HostsPanel", () => {
   });
 
   it("updates the worktree command when the picked project changes while searching", async () => {
-    const { app, api, projects } = await setup();
+    const { app, projects } = await setup();
     const { added: notes } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
     const { added: archive } = await app.projects.add({
       path: "/home/me/archive",
@@ -1317,11 +1317,13 @@ describe("HostsPanel", () => {
     await expect
       .element(page.getByRole("option", { name: /Create task worktree.*Notes/ }))
       .toBeVisible();
+    const home = app.projects.getSnapshot().projects.find((project) => project.home);
+    if (!home) throw new Error("Home project missing");
     // The selection changes before the palette handles the same Enter event.
     page
       .getByRole("combobox", { name: "Search commands" })
       .element()
-      .addEventListener("keydown", () => app.tabs.selectProject(api), {
+      .addEventListener("keydown", () => app.tabs.selectProject(home), {
         capture: true,
         once: true,
       });
@@ -1329,9 +1331,7 @@ describe("HostsPanel", () => {
     await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
     await expect
       .element(page.getByRole("status"))
-      .toHaveTextContent("Select a local project to create a task worktree.");
-    const home = app.projects.getSnapshot().projects.find((project) => project.home);
-    if (!home) throw new Error("Home project missing");
+      .toHaveTextContent("Select a saved project to create a task worktree.");
     app.tabs.selectProject(home);
     await expect
       .element(page.getByRole("option", { name: /Create task worktree.*Home/ }))
@@ -1381,21 +1381,44 @@ describe("HostsPanel", () => {
       .toBeVisible();
   });
 
-  it.each(["remote", "home"] as const)(
-    "keeps the worktree palette command unavailable for %s",
-    async (target) => {
-      const { app, api } = await setup();
-      if (target === "remote") app.tabs.selectProject(api);
+  it("opens the saved host from the palette and creates only after the user submits", async () => {
+    const create = vi.fn<ProjectsClient["createWorktree"]>().mockResolvedValue({
+      branch: "task/remote",
+      path: "/srv/api-task-remote",
+      identity: null,
+    });
+    const preview = vi
+      .fn<ProjectsClient["worktreeSetup"]>()
+      .mockResolvedValue(["connection-and-source", []]);
+    const { app, api } = await setup({ createWorktree: create, worktreeSetup: preview });
+    const { added: local } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    app.tabs.selectProject(local);
+    await render(<Palette shell={app} />);
+    const open = async () => {
       app.setPaletteOpen(true);
-      await render(<Palette shell={app} />);
       await page.getByRole("combobox", { name: "Search commands" }).fill("create task worktree");
       await userEvent.keyboard("{Enter}");
+      const initial = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+      await initial.getByRole("combobox", { name: "Host and project" }).selectOptions(api.id);
+      const dialog = page.getByRole("dialog", { name: `Task worktrees for ${api.name}` });
       await expect
-        .element(page.getByRole("status"))
-        .toHaveTextContent("Select a local project to create a task worktree.");
-      await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
-    },
-  );
+        .element(dialog.getByRole("combobox", { name: "Host and project" }))
+        .toHaveValue(api.id);
+      await dialog.getByRole("textbox", { name: "Task name" }).fill("remote");
+      return dialog;
+    };
+    const first = await open();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(first).not.toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+    const second = await open();
+    await second.getByRole("button", { name: "Create worktree" }).click();
+    await expect.element(second).not.toBeInTheDocument();
+    expect(preview).toHaveBeenCalledWith(api.id, api.path, api.host);
+    expect(create.mock.calls).toEqual([
+      [api.id, api.path, "remote", undefined, "connection-and-source", api.host],
+    ]);
+  });
 
   it("lists two Linear pages for the selected project and creates only on confirmation", async () => {
     const provider = "6622a0fa-7fc7-432a-9f73-e4f0a08c6365";

@@ -48,7 +48,10 @@ export const HOME_ONLY: readonly ProjectView[] = [
 export class ProjectsStore {
   readonly #client: ProjectsClient | undefined;
   readonly #listeners = new Set<() => void>();
-  readonly #knownTasks = new Map<string, { path: string; entries: readonly TaskWorktreeView[] }>();
+  readonly #knownTasks = new Map<
+    string,
+    { path: string; host: string | null; entries: readonly TaskWorktreeView[] }
+  >();
   readonly #worktreesListeners = new Set<WorktreesListener>();
   #snapshot: ProjectsSnapshot;
   #loads = 0;
@@ -109,8 +112,8 @@ export class ProjectsStore {
   /** Share the dialog's Git results with an already expanded project tree. */
   publishTaskWorktrees(project: ProjectView, entries: readonly TaskWorktreeView[]): boolean {
     const current = this.#snapshot.projects.find((p) => p.id === project.id);
-    if (current?.path !== project.path || current.host !== null) return false;
-    this.#knownTasks.set(project.id, { path: project.path, entries });
+    if (current?.path !== project.path || current.host !== project.host) return false;
+    this.#knownTasks.set(project.id, { path: project.path, host: project.host, entries });
     for (const listener of this.#worktreesListeners) listener(project, entries);
     return true;
   }
@@ -131,7 +134,8 @@ export class ProjectsStore {
   taskPortChecker(id: string, directory: string) {
     const project = this.#snapshot.projects.find((p) => p.id === id && p.host === null);
     const known = this.#knownTasks.get(id);
-    if (!project || !known || known.path !== project.path) return undefined;
+    if (!project || !known || known.host !== project.host || known.path !== project.path)
+      return undefined;
     const windows = /^[a-z]:[\\/]/iu.test(project.path);
     const normalize = (path: string) =>
       windows
@@ -193,7 +197,9 @@ export class ProjectsStore {
     return this.#needClient().taskDiff(selection, path, scope);
   }
 
-  worktreeSetup(id: string, expectedPath: string) {
+  worktreeSetup(id: string, expectedPath: string, expectedHost?: string) {
+    if (expectedHost !== undefined)
+      return this.#needClient().worktreeSetup(id, expectedPath, expectedHost);
     return this.#needClient().worktreeSetup(id, expectedPath);
   }
 
@@ -219,7 +225,17 @@ export class ProjectsStore {
     name: string,
     linearProject?: string,
     reviewedOrigin?: string,
+    expectedHost?: string,
   ) {
+    if (expectedHost !== undefined)
+      return this.#needClient().createWorktree(
+        id,
+        expectedPath,
+        name,
+        linearProject,
+        reviewedOrigin,
+        expectedHost,
+      );
     if (reviewedOrigin !== undefined)
       return this.#needClient().createWorktree(
         id,

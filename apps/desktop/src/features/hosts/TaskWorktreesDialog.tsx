@@ -35,17 +35,41 @@ function taskName(input: string): string | undefined {
   return linear?.[1]?.toLowerCase();
 }
 
-export function TaskWorktreesDialog({
-  shell,
-  project,
-  onClose,
-  revealInTree = false,
-}: {
+type TaskDialogProps = {
   shell: Workbench;
   project: ProjectView;
   onClose: () => void;
   revealInTree?: boolean;
-}) {
+};
+
+export function TaskWorktreesDialog(props: TaskDialogProps) {
+  const [selection, setSelection] = useState<ProjectView>();
+  const project = selection ?? props.project;
+  return (
+    <TaskWorktreesForm
+      key={JSON.stringify([project.id, project.host, project.path])}
+      {...props}
+      project={project}
+      chooseProject={setSelection}
+    />
+  );
+}
+
+function TaskWorktreesForm({
+  shell,
+  project,
+  onClose,
+  revealInTree = false,
+  chooseProject,
+}: TaskDialogProps & { chooseProject: (target: ProjectView) => void }) {
+  const projects = shell.projects.getSnapshot().projects.filter((p) => !p.home);
+  const hosts = shell.hosts.getSnapshot().view.hosts;
+  const hostLabel =
+    project.host === null
+      ? "This computer"
+      : (shell.hosts.getSnapshot().view.hosts.find((host) => host.id === project.host)?.label ??
+        project.host);
+  const [remoteOrigin, setRemoteOrigin] = useState<string>();
   const [entries, setEntries] = useState<TaskWorktreeView[]>();
   const [comparing, setComparing] = useState(false);
   const [input, setInput] = useState("");
@@ -93,7 +117,16 @@ export function TaskWorktreesDialog({
   });
   useEffect(() => {
     let active = true;
-    void shell.projects.taskWorktrees(project.id).then(
+    // Capture the connection and repository with the displayed target before accepting a name.
+    const load = async () => {
+      if (project.host !== null) {
+        const [origin] = await shell.projects.worktreeSetup(project.id, project.path, project.host);
+        if (!active) return [];
+        setRemoteOrigin(origin);
+      }
+      return shell.projects.taskWorktrees(project.id);
+    };
+    void load().then(
       (trees) => {
         if (active) received(trees);
       },
@@ -104,7 +137,7 @@ export function TaskWorktreesDialog({
     return () => {
       active = false;
     };
-  }, [shell, project.id]);
+  }, [shell, project.id, project.path, project.host]);
   const selectionCurrent =
     !linearSelection ||
     (linearSelection.id === project.id && linearSelection.path === project.path);
@@ -131,6 +164,7 @@ export function TaskWorktreesDialog({
               plan.name,
               plan.linear,
               plan.origin,
+              ...(project.host === null ? [] : [project.host]),
             ),
             null,
           ] as const);
@@ -163,6 +197,11 @@ export function TaskWorktreesDialog({
       origin: "",
     };
     try {
+      if (project.host !== null) {
+        if (remoteOrigin === undefined) return;
+        await create({ ...plan, origin: remoteOrigin }, false);
+        return;
+      }
       const [origin, commands] = await shell.projects.worktreeSetup(plan.id, plan.path);
       plan.origin = origin;
       if (commands === null) {
@@ -398,6 +437,36 @@ export function TaskWorktreesDialog({
         </>
       }
     >
+      {projects.length > 1 ? (
+        <Field label="Host and project">
+          {(control) => (
+            <select
+              {...control}
+              value={project.id}
+              disabled={pending}
+              onChange={(event) => {
+                const next = projects.find((p) => p.id === event.currentTarget.value);
+                if (next) chooseProject(next);
+              }}
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.host === null
+                    ? "This computer"
+                    : (hosts.find((h) => h.id === p.host)?.label ?? p.host)}{" "}
+                  ? {p.name} · {p.path}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
+      ) : (
+        project.host !== null && (
+          <p>
+            Host <strong>{hostLabel}</strong> · <code>{project.path}</code>
+          </p>
+        )
+      )}
       {!entries && !error && <output>Reading worktrees...</output>}
       {entries && entries.filter((entry) => entry.identity).length >= 2 && (
         <Button disabled={pending} onClick={() => setComparing(true)}>
@@ -414,37 +483,43 @@ export function TaskWorktreesDialog({
           {entries.map((entry) => (
             <li key={entry.path}>
               <strong>{entry.branch}</strong> <span className="break-all">{entry.path}</span>
-              <Button
-                size="sm"
-                aria-label={`Remove ${entry.branch}`}
-                disabled={pending}
-                onClick={() => {
-                  setError(undefined);
-                  setInspectPath(undefined);
-                  setRemoving(entry);
-                }}
-              >
-                Remove
-              </Button>
+              {project.host === null && (
+                <Button
+                  size="sm"
+                  aria-label={`Remove ${entry.branch}`}
+                  disabled={pending}
+                  onClick={() => {
+                    setError(undefined);
+                    setInspectPath(undefined);
+                    setRemoving(entry);
+                  }}
+                >
+                  Remove
+                </Button>
+              )}
             </li>
           ))}
         </ul>
       )}
-      <ProjectIssuePicker
-        key={JSON.stringify([project.id, project.path])}
-        load={(page) => shell.projects.githubIssues(project, page)}
-        choose={enter}
-        disabled={pending || !entries}
-      />
-      <LinearIssuePicker
-        key={JSON.stringify(["linear", project.id, project.path])}
-        load={(provider, after) => shell.projects.linearIssues(project, provider, after)}
-        choose={(url, provider) => {
-          setInput(url);
-          setLinearSelection({ id: project.id, path: project.path, provider });
-        }}
-        disabled={pending || !entries}
-      />
+      {project.host === null && (
+        <>
+          <ProjectIssuePicker
+            key={JSON.stringify([project.id, project.path])}
+            load={(page) => shell.projects.githubIssues(project, page)}
+            choose={enter}
+            disabled={pending || !entries}
+          />
+          <LinearIssuePicker
+            key={JSON.stringify(["linear", project.id, project.path])}
+            load={(provider, after) => shell.projects.linearIssues(project, provider, after)}
+            choose={(url, provider) => {
+              setInput(url);
+              setLinearSelection({ id: project.id, path: project.path, provider });
+            }}
+            disabled={pending || !entries}
+          />
+        </>
+      )}
       <form
         id="create-task-worktree"
         onSubmit={(event) => {

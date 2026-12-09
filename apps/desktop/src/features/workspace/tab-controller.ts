@@ -753,8 +753,8 @@ export class TabController {
   /** Worktree creation uses the project and path named when New tab opened. */
   launcherWorktreeReason({ target, worktreeUnavailable }: TabLauncher): string | undefined {
     if (worktreeUnavailable) return worktreeUnavailable;
-    if (target.kind !== "project" || target.project.host !== null || target.project.home) {
-      return "Select a saved local project other than Home to create a task worktree.";
+    if (target.kind !== "project" || target.project.home) {
+      return "Select a saved project other than Home to create a task worktree.";
     }
     const current = this.#currentProject(target.project);
     if (!current || current.path !== target.project.path) {

@@ -90,7 +90,11 @@ export interface ProjectsClient {
     path: string,
     scope: GitDiffScopeSpec,
   ): Promise<GitDiffView>;
-  worktreeSetup(id: string, expectedPath: string): Promise<[string, string[][] | null]>;
+  worktreeSetup(
+    id: string,
+    expectedPath: string,
+    expectedHost?: string,
+  ): Promise<[string, string[][] | null]>;
   createWorktreeWithSetup(
     id: string,
     expectedPath: string,
@@ -104,6 +108,7 @@ export interface ProjectsClient {
     name: string,
     linearProject?: string,
     reviewedOrigin?: string,
+    expectedHost?: string,
   ): Promise<TaskWorktreeView>;
   /** Moves the checkout to a private folder and detaches its HEAD. */
   removeWorktree(id: string, expectedPath: string, branch: string, path: string): Promise<string>;
@@ -181,7 +186,8 @@ export const tauriProjects: ProjectsClient = {
     unwrap(commands.projectTaskReviewFeedback(selection, head, pr)),
   taskStatus: (selection) => unwrap(commands.projectTaskStatus(selection)),
   taskDiff: (selection, path, scope) => unwrap(commands.projectTaskDiff(selection, path, scope)),
-  worktreeSetup: (id, expectedPath) => unwrap(commands.projectWorktreeSetup(id, expectedPath)),
+  worktreeSetup: (id, expectedPath, expectedHost) =>
+    unwrap(commands.projectWorktreeSetup(id, expectedPath, expectedHost ?? null)),
   createWorktreeWithSetup: (id, expectedPath, name, reviewed, linearProject) =>
     unwrap(
       commands.projectCreateWorktreeWithSetup(
@@ -192,7 +198,7 @@ export const tauriProjects: ProjectsClient = {
         reviewed,
       ),
     ),
-  createWorktree: (id, expectedPath, name, linearProject, reviewedOrigin) =>
+  createWorktree: (id, expectedPath, name, linearProject, reviewedOrigin, expectedHost) =>
     unwrap(
       commands.projectCreateWorktree(
         id,
@@ -200,6 +206,7 @@ export const tauriProjects: ProjectsClient = {
         name,
         linearProject ?? null,
         reviewedOrigin ?? null,
+        expectedHost ?? null,
       ),
     ),
   removeWorktree: (id, expectedPath, branch, path) =>
