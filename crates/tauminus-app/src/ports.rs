@@ -3151,6 +3151,11 @@ pub type LocalSetupDispatch =
 
 /// An execution lease pinned to the same machine or SSH connection.
 pub trait BoundHostExec: Send + Sync + 'static {
+    /// Identifies one authenticated SSH connection across bindings in this app process.
+    fn ssh_connection_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Run a user-approved setup command inside the identified local directory.
     /// Adapters without a pinned local working directory cannot dispatch it.
     fn run_local_setup(

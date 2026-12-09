@@ -1504,16 +1504,14 @@ describe("New tab launcher", () => {
     ]);
   });
 
-  it("explains why a remote project's New tab cannot create a worktree", async () => {
+  it("opens the selected saved host project from New tab", async () => {
     const { app, api } = await setup();
     open(app, api, 1);
     await show(app);
     await openLauncher();
-    const action = page.getByRole("menuitem", { name: "Create task worktree…" });
-    await expect.element(action).toHaveAttribute("aria-disabled", "true");
-    expect(rowDescription(action.element())).toBe(
-      "Select a saved local project other than Home to create a task worktree.",
-    );
+    const action = page.getByRole("menuitem", { name: /Create task worktree/ });
+    await action.click();
+    expect(app.getState().launcherWorktree).toEqual(api);
     expect(await app.projects.taskWorktrees(api.id)).toEqual([]);
   });
 
@@ -1591,7 +1589,7 @@ describe("New tab launcher", () => {
     await userEvent.keyboard("{ArrowDown}");
     expect(focusedRow()).toBe("Create task worktree…");
     expect(rowDescription(document.activeElement!)).toBe(
-      "Select a saved local project other than Home to create a task worktree.",
+      "Select a saved project other than Home to create a task worktree.",
     );
     await userEvent.keyboard("{Enter}");
     expect(launcher()).not.toBeNull();

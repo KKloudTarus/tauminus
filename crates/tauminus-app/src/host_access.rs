@@ -85,6 +85,7 @@ struct OpenSlots {
 
 #[derive(Clone)]
 struct ExecChannels {
+    generation: u64,
     opens: OpenSlots,
     active: Arc<Semaphore>,
     passive: Arc<Semaphore>,
@@ -92,7 +93,10 @@ struct ExecChannels {
 
 impl ExecChannels {
     fn new(mode: watch::Receiver<u64>) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Self {
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             opens: OpenSlots {
                 permits: Arc::new(Semaphore::new(OPENS_PER_HOST)),
                 mode,
@@ -2061,6 +2065,10 @@ struct SshBoundExec {
 }
 
 impl BoundHostExec for SshBoundExec {
+    fn ssh_connection_generation(&self) -> Option<u64> {
+        Some(self.channels.generation)
+    }
+
     fn default_git_ignore(&self) -> BoxFuture<'_, Result<Option<String>, ExecError>> {
         Box::pin(async {
             let script = concat!(

@@ -1329,7 +1329,7 @@ describe("HostsPanel", () => {
     await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
     await expect
       .element(page.getByRole("status"))
-      .toHaveTextContent("Select a local project to create a task worktree.");
+      .toHaveTextContent("Select a saved project to create a task worktree.");
     const home = app.projects.getSnapshot().projects.find((project) => project.home);
     if (!home) throw new Error("Home project missing");
     app.tabs.selectProject(home);
@@ -1381,21 +1381,41 @@ describe("HostsPanel", () => {
       .toBeVisible();
   });
 
-  it.each(["remote", "home"] as const)(
-    "keeps the worktree palette command unavailable for %s",
-    async (target) => {
-      const { app, api } = await setup();
-      if (target === "remote") app.tabs.selectProject(api);
+  it("opens the saved host from the palette and creates only after the user submits", async () => {
+    const create = vi.fn<ProjectsClient["createWorktree"]>().mockResolvedValue({
+      branch: "task/remote",
+      path: "/srv/api-task-remote",
+      identity: null,
+    });
+    const preview = vi
+      .fn<ProjectsClient["worktreeSetup"]>()
+      .mockResolvedValue(["connection-and-source", []]);
+    const { app, api } = await setup({ createWorktree: create, worktreeSetup: preview });
+    const { added: local } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    app.tabs.selectProject(local);
+    await render(<Palette shell={app} />);
+    const open = async () => {
       app.setPaletteOpen(true);
-      await render(<Palette shell={app} />);
       await page.getByRole("combobox", { name: "Search commands" }).fill("create task worktree");
       await userEvent.keyboard("{Enter}");
-      await expect
-        .element(page.getByRole("status"))
-        .toHaveTextContent("Select a local project to create a task worktree.");
-      await expect.element(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
-    },
-  );
+      const initial = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+      await initial.getByRole("combobox", { name: "Host and project" }).selectOptions(api.id);
+      const dialog = page.getByRole("dialog", { name: `Task worktrees for ${api.name}` });
+      await expect.element(dialog).toHaveTextContent("web");
+      await dialog.getByRole("textbox", { name: "Task name" }).fill("remote");
+      return dialog;
+    };
+    const first = await open();
+    await first.getByRole("button", { name: "Close" }).click();
+    expect(create).not.toHaveBeenCalled();
+    const second = await open();
+    await second.getByRole("button", { name: "Create worktree" }).click();
+    await expect.element(second).not.toBeInTheDocument();
+    expect(preview).toHaveBeenCalledWith(api.id, api.path, api.host);
+    expect(create.mock.calls).toEqual([
+      [api.id, api.path, "remote", undefined, "connection-and-source", api.host],
+    ]);
+  });
 
   it("lists two Linear pages for the selected project and creates only on confirmation", async () => {
     const provider = "6622a0fa-7fc7-432a-9f73-e4f0a08c6365";

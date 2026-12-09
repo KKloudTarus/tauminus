@@ -120,6 +120,148 @@ impl Repository {
 }
 
 #[tokio::test]
+async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repository() {
+    use tauminus_app::ports::ProjectStore;
+    use tauminus_app::{HostBook, Projects};
+    use tauminus_domain::ProjectOrigin;
+    use tauminus_store::{JsonHostStore, JsonProjectStore};
+
+    let Some(repo) = Repository::start("internal-sftp").await else {
+        return;
+    };
+    let id = ProjectId::parse("saved-project").unwrap();
+    let root = repo.scope.root.as_str();
+    let host = &repo.scope.host;
+    let store = Arc::new(JsonProjectStore::new(
+        repo.client.scratch.path("projects.json"),
+    ));
+    let mut saved = store.load().await.unwrap();
+    saved
+        .add(
+            id.clone(),
+            host.clone(),
+            repo.scope.root.clone(),
+            Label::parse("Demo").unwrap(),
+            ProjectOrigin::Manual,
+        )
+        .unwrap();
+    store.save(&saved).await.unwrap();
+    let hosts = Arc::new(
+        HostBook::open(Arc::new(JsonHostStore::new(
+            repo.client.scratch.path("hosts.json"),
+        )))
+        .await
+        .unwrap(),
+    );
+    let open = |connections| {
+        let access = Arc::new(SshHosts::new(
+            Arc::new(DemoLogin(repo.login.clone())),
+            connections,
+        ));
+        let store = store.clone();
+        let hosts = hosts.clone();
+        async move {
+            let projects = Projects::open(store, access.clone(), access.clone(), hosts, None)
+                .await
+                .unwrap();
+            (projects, access)
+        }
+    };
+    let (projects, access) = open(repo.connections.clone()).await;
+    assert!(
+        projects
+            .remote_worktree_source(&id, root, host)
+            .await
+            .is_err()
+    );
+    access
+        .connect(host, prompter(&ScriptedPrompter::trust()))
+        .await
+        .unwrap();
+    let origin = projects
+        .remote_worktree_source(&id, root, host)
+        .await
+        .unwrap();
+    let other = HostRef::Saved(HostId::parse("other").unwrap());
+    assert!(
+        projects
+            .create_remote_task_worktree(&id, root, &other, "wrong", &origin)
+            .await
+            .is_err()
+    );
+    let (new_projects, new_access) = open(Arc::new(Connections::new(Arc::new(
+        repo.client.connector.clone(),
+    ))))
+    .await;
+    new_access
+        .connect(host, prompter(&ScriptedPrompter::trust()))
+        .await
+        .unwrap();
+    assert!(
+        new_projects
+            .create_remote_task_worktree(&id, root, host, "wrong", &origin)
+            .await
+            .is_err()
+    );
+    assert!(!repo.client.scratch.path("demo-task-wrong").exists());
+    assert!(
+        repo.git(&["branch", "--list", "task/wrong"])
+            .await
+            .is_empty()
+    );
+
+    let added = projects
+        .create_remote_task_worktree(&id, root, host, "chosen", &origin)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(Path::new(added.path.as_str()).join(FILE)).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(
+        repo.git(&["rev-parse", "task/chosen"]).await,
+        repo.git(&["rev-parse", "HEAD"]).await
+    );
+    assert!(
+        projects
+            .task_worktrees(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|task| task.path == added.path && task.branch == "task/chosen")
+    );
+
+    // Retain the original directory and expose a different committed repository at its old name.
+    let moved = repo.client.scratch.path("original");
+    std::fs::rename(root, &moved).unwrap();
+    std::fs::create_dir(root).unwrap();
+    repo.git(&["init", "-q", "-b", "main"]).await;
+    repo.git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "replacement",
+    ])
+    .await;
+    assert!(
+        projects
+            .create_remote_task_worktree(&id, root, host, "replaced", &origin)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.git(&["branch", "--list", "task/replaced"])
+            .await
+            .is_empty()
+    );
+    assert!(!repo.client.scratch.path("demo-task-replaced").exists());
+}
+
+#[tokio::test]
 async fn demo_m7_commits_the_editor_bytes_through_saved_host_git() {
     let Some(repo) = Repository::start("internal-sftp").await else {
         return;

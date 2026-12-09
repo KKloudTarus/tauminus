@@ -42,31 +42,7 @@ impl Projects {
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        let root_id = super::directory_identity(bound.as_ref(), &root).await?;
-        let mut pins = vec![PathPin::Dir {
-            path: root.to_string(),
-            id: root_id,
-        }];
-        let repo = super::worktree_repository(bound.as_ref(), &root, &pins, None).await?;
-        let common = super::directory_identity(bound.as_ref(), &repo.common_dir).await?;
-        let admin = super::directory_identity(bound.as_ref(), &repo.git_dir).await?;
-        pins.push(PathPin::Dir {
-            path: repo.common_dir.to_string(),
-            id: common,
-        });
-        pins.push(PathPin::Dir {
-            path: repo.git_dir.to_string(),
-            id: admin,
-        });
-        let dot_git = super::git_path(&root, ".git")?;
-        if dot_git != repo.git_dir {
-            let link = super::inspect_git_file(bound.as_ref(), &dot_git).await?;
-            pins.push(super::file_pin(&dot_git, &link));
-        }
-        let identity = format!(
-            "{:x}-{:x}-{:x}-{:x}-{:x}-{:x}",
-            root_id.device, root_id.inode, common.device, common.inode, admin.device, admin.inode
-        );
+        let (identity, pins) = source_pins(bound.as_ref(), &root).await?;
         let (commands, invalid) = match Self::setup_at(bound.as_ref(), &root, &pins).await {
             Ok(commands) => (commands, false),
             Err(TaskWorktreeError::SetupConfig) => (Vec::new(), true),
@@ -265,4 +241,36 @@ impl Projects {
         }
         Ok(())
     }
+}
+
+pub(super) async fn source_pins(
+    bound: &dyn crate::ports::BoundHostExec,
+    root: &HostPath,
+) -> Result<(String, Vec<PathPin>), TaskWorktreeError> {
+    let root_id = super::directory_identity(bound, root).await?;
+    let mut pins = vec![PathPin::Dir {
+        path: root.to_string(),
+        id: root_id,
+    }];
+    let repo = super::worktree_repository(bound, root, &pins, None).await?;
+    let common = super::directory_identity(bound, &repo.common_dir).await?;
+    let admin = super::directory_identity(bound, &repo.git_dir).await?;
+    pins.push(PathPin::Dir {
+        path: repo.common_dir.to_string(),
+        id: common,
+    });
+    pins.push(PathPin::Dir {
+        path: repo.git_dir.to_string(),
+        id: admin,
+    });
+    let dot_git = super::git_path(root, ".git")?;
+    if dot_git != repo.git_dir {
+        let link = super::inspect_git_file(bound, &dot_git).await?;
+        pins.push(super::file_pin(&dot_git, &link));
+    }
+    let identity = format!(
+        "{:x}-{:x}-{:x}-{:x}-{:x}-{:x}",
+        root_id.device, root_id.inode, common.device, common.inode, admin.device, admin.inode
+    );
+    Ok((identity, pins))
 }
