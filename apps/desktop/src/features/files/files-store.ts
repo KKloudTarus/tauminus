@@ -102,6 +102,7 @@ export class FilesStore {
   readonly #onResolution: ((row: TransferView) => void) | undefined;
   readonly #unlock: (retry: () => void) => void;
   readonly #listeners = new Set<() => void>();
+  readonly #groupCancellations = new Map<string, Promise<void>>();
   #session: { id: number; owners: number } | undefined;
   #timer: { id: ReturnType<typeof setInterval>; interval: number } | undefined;
   /** A status read is under way; a tick meanwhile is skipped. */
@@ -445,11 +446,23 @@ export class FilesStore {
   }
 
   /** Cancels a group, such as every transfer still active, and reads the queue again. */
-  async cancelGroup(transfers: readonly number[]): Promise<void> {
-    await this.#act(
-      () => this.#client.cancelGroup(transfers),
+  cancelGroup(transfers: readonly number[]): Promise<void> {
+    // A group can be reconstructed by a queue read while its first request is in flight.
+    const key = transfers.join(",");
+    const pending = this.#groupCancellations.get(key);
+    if (pending) return pending;
+    const action = this.#act(
+      () =>
+        Promise.resolve()
+          .then(() => this.#client.cancelGroup(transfers))
+          .finally(() => {
+            // Once the native reply settles, retry is available even if the queue refresh is slow.
+            this.#groupCancellations.delete(key);
+          }),
       "Could not confirm cancellation for this group. Try cancelling it again.",
     );
+    this.#groupCancellations.set(key, action);
+    return action;
   }
 
   async pause(transfer: number): Promise<void> {

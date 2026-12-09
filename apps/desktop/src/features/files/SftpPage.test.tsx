@@ -1284,7 +1284,11 @@ it("restarts once after reopening Host tools and retries only the old group's ca
   const upload = vi.spyOn(client, "copyFile");
   const previous = (await client.transfers()).map((row) => row.id);
   const cancel = vi.spyOn(client, "cancelGroup");
-  cancel.mockRejectedValueOnce(new Error("Receiver unavailable"));
+  const firstReply = deferred<void>();
+  cancel.mockImplementationOnce(async () => {
+    await firstReply.promise;
+    throw new Error("Receiver unavailable");
+  });
   await form.getByLabelText("New folder name").fill("Restart");
   await form.getByRole("button", { name: "Restart copy" }).click();
   await expect.poll(() => upload.mock.calls.length).toBe(1);
@@ -1296,8 +1300,10 @@ it("restarts once after reopening Host tools and retries only the old group's ca
     ),
   ).toBe(true);
   await expect.element(form).not.toBeInTheDocument();
-  expect(cancel).toHaveBeenCalledExactlyOnceWith(previous);
+  await reopened.getByRole("button", { name: "Cancel group" }).click();
+  firstReply.resolve();
   await expect.element(reopened.getByText(/could not confirm cancellation/i)).toBeVisible();
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(previous);
   await reopened.unmount();
   const resumed = await render(<SftpPage {...props} />);
   await resumed.getByRole("button", { name: /^Transfers / }).click();
@@ -1306,6 +1312,9 @@ it("restarts once after reopening Host tools and retries only the old group's ca
     .not.toBeInTheDocument();
   await resumed.getByRole("button", { name: "Cancel group" }).first().click();
   await expect.poll(() => cancel.mock.calls).toEqual([[previous], [previous]]);
+  await expect
+    .element(resumed.getByText(/could not confirm cancellation/i))
+    .not.toBeInTheDocument();
   expect(upload).toHaveBeenCalledOnce();
 });
 
