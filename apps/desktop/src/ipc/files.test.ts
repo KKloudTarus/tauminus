@@ -11,6 +11,90 @@ import { SessionCommandError } from "./sessions.ts";
 
 const requests = [{ session: null, paths: ["/notes"], access: "read" as const }];
 
+describe("native transfer group cancellation", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it.each([2_000, 2_001, 65_536, 65_537, 100_001])(
+    "reaches the first and last retained rows of a %i-ID history",
+    async (size) => {
+      const ids = Array.from({ length: size }, (_, index) => index + 1);
+      const retained = new Set([1, size, size + 1]);
+      const cancel = vi.spyOn(commands, "transferCancelGroup").mockImplementation(async (batch) => {
+        if (batch.length > 65_536) throw new Error("IPC array limit exceeded");
+        return batch.slice(0, 2_000).filter((id) => retained.delete(id)).length;
+      });
+      expect(await tauriFiles.cancelGroup(ids)).toBe(2);
+      expect([...retained]).toEqual([size + 1]);
+      expect(cancel.mock.calls.flatMap(([batch]) => batch)).toEqual(ids);
+      expect(Math.max(...cancel.mock.calls.map(([batch]) => batch.length))).toBeLessThanOrEqual(
+        2_000,
+      );
+    },
+  );
+
+  it.each(["before", "after"] as const)(
+    "confirms every batch when a reply is lost %s cancellation",
+    async (loss) => {
+      const ids = Array.from({ length: 4_001 }, (_, index) => index + 1);
+      const retained = new Set([1, 2_001, 4_001, 4_002]);
+      let lost = false;
+      const cancel = vi.spyOn(commands, "transferCancelGroup").mockImplementation(async (batch) => {
+        const drop = batch[0] === 2_001 && !lost;
+        if (drop) lost = true;
+        if (drop && loss === "before") throw new Error("Request lost");
+        const count = batch.filter((id) => retained.delete(id)).length;
+        if (drop) throw new Error("Reply lost");
+        return count;
+      });
+      await expect(tauriFiles.cancelGroup(ids)).resolves.toBeUndefined();
+      expect([...retained]).toEqual([4_002]);
+      expect(cancel.mock.calls.map(([batch]) => batch[0])).toEqual([1, 2_001, 4_001, 2_001]);
+    },
+  );
+
+  it("reports a missing batch and lets a second cancellation finish only the remaining work", async () => {
+    const ids = Array.from({ length: 4_001 }, (_, index) => index + 1);
+    const retained = new Set([1, 2_001, 4_001, 4_002]);
+    let reachable = false;
+    vi.spyOn(commands, "transferCancelGroup").mockImplementation(async (batch) => {
+      if (!reachable && batch[0] === 2_001) throw new Error("Receiver unavailable");
+      return batch.filter((id) => retained.delete(id)).length;
+    });
+    await expect(tauriFiles.cancelGroup(ids)).rejects.toMatchObject({ code: "unconfirmed" });
+    expect([...retained]).toEqual([2_001, 4_002]);
+    reachable = true;
+    await expect(tauriFiles.cancelGroup(ids)).resolves.toBe(1);
+    expect([...retained]).toEqual([4_002]);
+  });
+
+  it("releases the selection five seconds after cleanup starts even if a later batch stalls", async () => {
+    vi.useFakeTimers();
+    const ids = Array.from({ length: 4_001 }, (_, index) => index + 1);
+    const authorize = vi
+      .spyOn(commands, "transferAuthorize")
+      .mockResolvedValue({ status: "ok", data: 17 });
+    const cancel = vi
+      .spyOn(commands, "transferCancelGroup")
+      .mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(0), 3_000)))
+      .mockImplementation(() => new Promise(() => {}));
+    const outcome = vi.fn<(result: unknown) => void>();
+    const result = withFileAccess(tauriFiles, requests, (client) => client.cancelGroup(ids));
+    void result.then(outcome, outcome);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(outcome).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ code: "unconfirmed" }));
+    expect(authorize).toHaveBeenLastCalledWith(null, [], "read", 17);
+    const attempts = cancel.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(cancel).toHaveBeenCalledTimes(attempts);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 describe("transfer plan release", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -392,7 +476,7 @@ it.each([
       expect(
         lookup.mock.calls.filter(([, operation, ack]) => operation === sealOperation && !ack),
       ).toHaveLength(reads);
-      expect(cancel).toHaveBeenCalledTimes(refuse ? 1 : 0);
+      expect(cancel.mock.calls).toEqual(refuse ? [[[42, 43]], [[42, 43]]] : []);
       expect(authorize.mock.calls.at(-1)).toEqual([null, [], "read", 17]);
       expect(retired).toBe(true);
       expect(child).toBe(accepted ? "running" : "cancelled");

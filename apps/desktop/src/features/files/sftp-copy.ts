@@ -573,6 +573,13 @@ class CopyRegistry {
       : previous;
     this.#publish({ ...this.#state, groups, working: false });
   }
+
+  restarted(id: number) {
+    const groups = this.#state.groups.map((group) =>
+      group.ids[0] === id ? { ...group, roots: [] } : group,
+    );
+    this.#publish({ ...this.#state, groups });
+  }
 }
 
 // A reopened page observes enqueues started by earlier pages using the same backend.

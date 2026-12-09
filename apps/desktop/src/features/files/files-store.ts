@@ -446,8 +446,10 @@ export class FilesStore {
 
   /** Cancels a group, such as every transfer still active, and reads the queue again. */
   async cancelGroup(transfers: readonly number[]): Promise<void> {
-    await this.#client.cancelGroup(transfers);
-    await this.#afterAction();
+    await this.#act(
+      () => this.#client.cancelGroup(transfers),
+      "Could not confirm cancellation for this group. Try cancelling it again.",
+    );
   }
 
   async pause(transfer: number): Promise<void> {
@@ -485,12 +487,13 @@ export class FilesStore {
   }
 
   /** Runs a queue action, shows why it was refused, and reads the queue. */
-  async #act(action: () => Promise<void>): Promise<void> {
+  async #act(action: () => Promise<unknown>, context?: string): Promise<void> {
     try {
       await action();
       this.#set({ ...this.#state, notice: undefined });
     } catch (error) {
-      this.#set({ ...this.#state, notice: messageOf(error) });
+      const detail = messageOf(error);
+      this.#set({ ...this.#state, notice: context ? context + " " + detail : detail });
     }
     await this.#afterAction();
   }

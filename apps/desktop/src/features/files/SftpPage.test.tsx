@@ -1258,7 +1258,7 @@ it("enqueues the same reviewed files and destination through compact steps and d
   expect(desktop.upload.mock.calls).toEqual(phone.upload.mock.calls);
 });
 
-it("restarts the original selection in a fresh folder after reopening Host tools", async () => {
+it("restarts once after reopening Host tools and retries only the old group's cancellation", async () => {
   const client = fakeFiles({ failOnce: ["notes.txt"], tickMs: 15 });
   const props = { client, shell, hosts, target: "db", links: new Map(), compact: false };
   const first = await render(<SftpPage {...props} />);
@@ -1282,6 +1282,9 @@ it("restarts the original selection in a fresh folder after reopening Host tools
   const form = reopened.getByRole("form", { name: "Restart transfer group" });
   const mkdir = vi.spyOn(client, "change");
   const upload = vi.spyOn(client, "copyFile");
+  const previous = (await client.transfers()).map((row) => row.id);
+  const cancel = vi.spyOn(client, "cancelGroup");
+  cancel.mockRejectedValueOnce(new Error("Receiver unavailable"));
   await form.getByLabelText("New folder name").fill("Restart");
   await form.getByRole("button", { name: "Restart copy" }).click();
   await expect.poll(() => upload.mock.calls.length).toBe(1);
@@ -1292,6 +1295,18 @@ it("restarts the original selection in a fresh folder after reopening Host tools
       ([, change]) => change.kind === "transferMkdir" && change.name === "Restart",
     ),
   ).toBe(true);
+  await expect.element(form).not.toBeInTheDocument();
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(previous);
+  await expect.element(reopened.getByText(/could not confirm cancellation/i)).toBeVisible();
+  await reopened.unmount();
+  const resumed = await render(<SftpPage {...props} />);
+  await resumed.getByRole("button", { name: /^Transfers / }).click();
+  await expect
+    .element(resumed.getByRole("button", { name: "Restart group in a new folder" }))
+    .not.toBeInTheDocument();
+  await resumed.getByRole("button", { name: "Cancel group" }).first().click();
+  await expect.poll(() => cancel.mock.calls).toEqual([[previous], [previous]]);
+  expect(upload).toHaveBeenCalledOnce();
 });
 
 it.each(["retry", "resume"] as const)(

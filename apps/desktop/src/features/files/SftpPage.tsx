@@ -632,8 +632,11 @@ export function SftpPage({
                   created,
                   recordRoots,
                 );
-                await queue.cancelGroup(group.ids);
+                // The replacement has been queued. Retrying an uncertain cancellation
+                // must never submit that copy a second time, even after reopening this page.
+                registry.restarted(group.ids[0]!);
                 setRestart(undefined);
+                await queue.cancelGroup(group.ids);
               },
               group.roots,
               [...sourcePanes.values()],
