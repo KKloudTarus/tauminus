@@ -1127,9 +1127,18 @@ export class TerminalController {
       }
       return false;
     });
+    const localTaskFolder = (dir: DirectoryReport | undefined) =>
+      dir &&
+      (dir.authority === "" ||
+        dir.authority === "localhost" ||
+        dir.authority === this.#initialDirectoryHost)
+        ? dir.path
+        : undefined;
     this.terminal.parser.registerOscHandler(7, (data) => {
       if (this.#config.shellIntegration && this.#parsingCurrentOutput()) {
         this.#nextDirectory = this.#directoryReportsAllowed ? directoryReport(data) : undefined;
+        if (this.#directoryReportsAllowed)
+          this.#taskPorts.prompt(localTaskFolder(this.#nextDirectory));
         this.#promptDirectory = undefined;
       }
       return false;
@@ -1143,17 +1152,11 @@ export class TerminalController {
       // Shell integration off for this session: its marks mean nothing here.
       if (!this.#config.shellIntegration) return false;
       if (this.#parsingCurrentOutput()) {
-        if (data === "C" && options.taskPortChecker && this.spec.kind === "local") {
-          const dir = this.#promptDirectory;
+        if (/^C(?:;|$)/u.test(data) && options.taskPortChecker && this.spec.kind === "local") {
           const screen = this.terminal.buffer.active;
           const folder =
-            dir &&
-            (dir.authority === "" ||
-              dir.authority === "localhost" ||
-              dir.authority === this.#initialDirectoryHost) &&
-            screen.type === "normal" &&
-            screen.cursorX === 0
-              ? dir.path
+            screen.type === "normal" && screen.cursorX === 0
+              ? localTaskFolder(this.#promptDirectory)
               : undefined;
           this.#taskPorts.start(folder, folder ? options.taskPortChecker(folder) : undefined, mark);
         } else if (/^D(?:;|$)/u.test(data)) {
@@ -1170,7 +1173,6 @@ export class TerminalController {
         } else if (this.#marks.promptMarker && this.#marks.promptMarker !== previous) {
           this.#directoryReportsAllowed = false;
           this.#promptDirectory = this.#nextDirectory;
-          this.#taskPorts.prompt(this.#promptDirectory?.path);
           // The login shell may report its machine name even for a local pane
           // or an SSH alias. Learn that spelling only from the first marked prompt
           // before user input, never from a later shell or a nested SSH command.
@@ -1180,6 +1182,7 @@ export class TerminalController {
             this.#typingRevision === this.#directoryStartInput
           )
             this.#initialDirectoryHost = this.#nextDirectory?.authority;
+          this.#taskPorts.prompt(localTaskFolder(this.#promptDirectory));
           this.#firstDirectoryPrompt = false;
           this.#nextDirectory = undefined;
         }

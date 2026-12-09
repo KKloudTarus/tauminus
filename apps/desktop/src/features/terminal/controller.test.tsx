@@ -700,7 +700,8 @@ describe("TerminalController with TerminalView", () => {
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     const closed = "\x1b]133;D;";
     const cwd = "\x1b]7;file://localhost/task\x07";
-    const opened = cwd + "\x1b]133;A\x07$ \x1b]133;B\x07start\r\n\x1b]133;C\x07";
+    const prompt = (attrs = "") => cwd + "\x1b]133;A" + attrs + "\x07$ \x1b]133;B" + attrs + "\x07";
+    const opened = prompt() + "start\r\n\x1b]133;C\x07";
     const diagnostic = "Error: listen EADDRINUSE: address already in use 127.0.0.1:3000";
     const send = async (chunk: string) => {
       sessions.events.onOutput(new TextEncoder().encode(chunk));
@@ -711,10 +712,25 @@ describe("TerminalController with TerminalView", () => {
     );
     await send(opened + diagnostic + "\r\n" + closed + "0\x07");
     expect(verify).not.toHaveBeenCalled();
-    await send(opened + diagnostic + "\r\n" + diagnostic + "\r\n" + closed + "1\x07");
+    // Logs can quote a real bind error while cat fails for a different reason.
+    const aid = ";aid=395";
+    await send(
+      prompt(aid) +
+        "cat prior-server.log missing-file\r\n\x1b]133;C" +
+        aid +
+        "\x07" +
+        diagnostic +
+        "\r\n" +
+        diagnostic +
+        "\r\ncat: missing-file: No such file or directory\r\n" +
+        closed +
+        "1" +
+        aid +
+        "\x07",
+    );
     await vi.waitFor(() => expect(verify.mock.calls).toEqual([[3000]]));
     const notice = view.getByText(
-      "127.0.0.1:3000 was in use after the failed command in task/web. Local worktrees share this port.",
+      "Output in task/web mentioned a bind error. A local check found 127.0.0.1:3000 in use.",
       { exact: true },
     );
     await expect.element(notice).toBeVisible();
@@ -738,6 +754,47 @@ describe("TerminalController with TerminalView", () => {
     resolveLate(true);
     await Promise.resolve();
     expect(controller.getTaskPortConflict()).toBeUndefined();
+  });
+
+  it.each([
+    [
+      "a new command with an iTerm2 identifier",
+      "\x1b]7;file://localhost/task\x07\x1b]133;A;aid=395\x07$ \x1b]133;B;aid=395\x07sleep 2\r\n\x1b]133;C;aid=395\x07",
+    ],
+    [
+      "a foreign prompt at the same path",
+      "\x1b]7;file://remote.example/task\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+    ],
+  ])("discards a pending task port result after %s", async (_description, next) => {
+    let resolveCheck!: (busy: boolean) => void;
+    const verify = vi.fn<(port: number) => Promise<boolean>>().mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveCheck = resolve;
+        }),
+    );
+    const { sessions, controller } = setup({
+      spec: { kind: "local", project: "notes" },
+      taskPortChecker: (folder: string) =>
+        folder === "/task" ? { branch: "task/web", identity: "checkout-1", verify } : undefined,
+    });
+    const view = await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const send = async (chunk: string) => {
+      sessions.events.onOutput(new TextEncoder().encode(chunk));
+      await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    };
+    await send(
+      "\x1b]7;file://localhost/task\x07\x1b]133;A\x07$ \x1b]133;B\x07go run .\r\n\x1b]133;C\x07" +
+        "listen tcp 0.0.0.0:3000: bind: address already in use\r\n\x1b]133;D;1\x07",
+    );
+    expect(verify.mock.calls).toEqual([[3000]]);
+    await send(next);
+    resolveCheck(true);
+    await Promise.resolve();
+    expect(controller.getTaskPortConflict()).toBeUndefined();
+    await expect.element(view.getByText(/A local check found/u)).not.toBeInTheDocument();
   });
 
   it("emits command completion from a hidden pane only on a shell end marker", async () => {
