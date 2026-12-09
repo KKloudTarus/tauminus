@@ -13,6 +13,7 @@ import type {
 import { onGitRefresh, notifyGitRefresh } from "@/ipc/git-refresh.ts";
 
 import { gitRoot } from "./git-root.ts";
+import { stagedMessage } from "./staged-message.ts";
 const groups = ["Merge conflicts", "Staged", "Changes", "Unversioned files"] as const;
 const groupOf = (entry: GitStatusEntryView) =>
   entry.state === "conflicted"
@@ -305,6 +306,18 @@ export function ChangesPanel({
           })}
           {!!rows.length && (
             <footer>
+              <button
+                disabled={
+                  locked ||
+                  !!message ||
+                  !staged.length ||
+                  staged.some((e) => !e.exactPath) ||
+                  rows.some((e) => e.state === "conflicted")
+                }
+                onClick={() => setMessage(stagedMessage(staged))}
+              >
+                Draft commit message
+              </button>
               <textarea
                 aria-label={"Commit message for " + branch}
                 placeholder="Message"

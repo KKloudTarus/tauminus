@@ -90,6 +90,29 @@ it("requires staged files and a message, then commits with Ctrl+Enter", async ()
   );
   await expect.element(view.getByText("Stage at least one file")).toBeVisible();
 });
+it("drafts from staged changes, preserves edits and only commits on confirmation", async () => {
+  const git = new FakeGitClient();
+  const commit = vi.spyOn(git, "commit");
+  await git.stage("p", ["conflict.txt"]);
+  await git.unstage("p", ["conflict.txt"]);
+  const { view } = await setup(git);
+  const draft = view.getByRole("button", { name: "Draft commit message" });
+  const field = view.getByRole("textbox");
+  await draft.click();
+  await expect
+    .element(field)
+    .toHaveValue(
+      "Rename old name.txt to new name.txt\n\n- Rename old name.txt to new name.txt (+1, -0)",
+    );
+  expect(commit).not.toHaveBeenCalled();
+  await field.fill("Keep the rename history");
+  await expect.element(draft).toBeDisabled();
+  await view.getByRole("button", { name: "Commit (1)" }).click();
+  await vi.waitFor(() =>
+    expect(commit).toHaveBeenCalledExactlyOnceWith("p", "Keep the rename history"),
+  );
+});
+
 it("refreshes for a successful project file save and project command end", async () => {
   const { git, view } = await setup();
   await expect.element(view.getByText("Resolve", { exact: true })).toBeVisible();
