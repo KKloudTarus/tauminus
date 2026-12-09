@@ -54,6 +54,18 @@ interface ScenarioResult {
   };
 }
 
+interface ProbeTimeoutDebug {
+  cols: number;
+  rows: number;
+  x: number;
+  y: number;
+  cursorX: number;
+  cursorY: number;
+  cell: string | null;
+  chunksHex: string;
+  tail: string;
+}
+
 interface ProbeTiming {
   key: string;
   ambiguous: boolean;
@@ -65,6 +77,7 @@ interface ProbeTiming {
   finishedAt: number;
   rendered: boolean;
   latencyMs: number;
+  timeoutDebug?: ProbeTimeoutDebug;
 }
 
 const epoch = () => performance.timeOrigin + performance.now();
@@ -132,13 +145,17 @@ export async function probe(
   const key = ambiguous ? previous.key : alternate;
   const byte = key.charCodeAt(0);
   const buffer = terminal.buffer.active;
-  const row = buffer.baseY + buffer.cursorY;
+  const cursorRow = buffer.baseY + buffer.cursorY;
   // The last erase can arrive in the same IPC message as this echo.
+  // Windows ConPTY wraps immediately after writing the last column, leaving
+  // the cursor at column 0 of the next row instead of deferred-wrapping at cols.
   const erasing =
-    previous?.y === row &&
-    buffer.cursorX === previous.x + 1 &&
-    buffer.getLine(row)?.getCell(previous.x)?.getChars() === previous.key;
+    previous !== undefined &&
+    ((previous.y === cursorRow && buffer.cursorX === previous.x + 1) ||
+      (previous.x === terminal.cols - 1 && cursorRow === previous.y + 1 && buffer.cursorX === 0)) &&
+    buffer.getLine(previous.y)?.getCell(previous.x)?.getChars() === previous.key;
   const column = erasing ? previous.x : buffer.cursorX;
+  const row = erasing ? previous.y : cursorRow;
   const wrap = column >= terminal.cols;
   const x = wrap ? 0 : column;
   const y = row + Number(wrap);
@@ -146,7 +163,11 @@ export async function probe(
   previousProbes.set(terminal, current);
   const matchingCell = () =>
     terminal.buffer.active === buffer && buffer.getLine(y)?.getCell(x)?.getChars() === key;
-  const matchingCursor = () => buffer.baseY + buffer.cursorY === y && buffer.cursorX === x + 1;
+  const matchingCursor = () => {
+    const activeRow = buffer.baseY + buffer.cursorY;
+    if (activeRow === y && buffer.cursorX === x + 1) return true;
+    return x === terminal.cols - 1 && activeRow === y + 1 && buffer.cursorX === 0;
+  };
   return new Promise((resolve) => {
     // Each native IPC message has its own ArrayBuffer. The scheduler may
     // split it into subarrays, preserving that buffer through the write callback.
@@ -154,6 +175,7 @@ export async function probe(
       ArrayBufferLike,
       { outputAt: number; messageIndex: number | null }
     >();
+    const receivedBytes: number[] = [];
     let firstOutputAt: number | null = null;
     let hadKey = matchingCell();
     let cellEcho: { outputAt: number; messageIndex: number | null; parsedAt: number } | undefined;
@@ -162,6 +184,10 @@ export async function probe(
       received(data, messageIndex) {
         const outputAt = epoch();
         firstOutputAt ??= outputAt;
+        if (receivedBytes.length < 256) {
+          const limit = Math.min(data.length, 256 - receivedBytes.length);
+          for (let i = 0; i < limit; i += 1) receivedBytes.push(data[i]!);
+        }
         arrivals.set(data.buffer, { outputAt, messageIndex: messageIndex ?? null });
       },
       parsed(chunk) {
@@ -185,6 +211,19 @@ export async function probe(
       pane.benchmarkOutput = undefined;
       rendered.dispose();
       clearTimeout(timer);
+      const timeoutDebug: ProbeTimeoutDebug | undefined = painted
+        ? undefined
+        : {
+            cols: terminal.cols,
+            rows: terminal.rows,
+            x,
+            y,
+            cursorX: buffer.cursorX,
+            cursorY: buffer.baseY + buffer.cursorY,
+            cell: buffer.getLine(y)?.getCell(x)?.getChars() ?? null,
+            chunksHex: receivedBytes.map((b) => b.toString(16).padStart(2, "0")).join(""),
+            tail: tail(pane, 4),
+          };
       terminal.input("\u007f");
       resolve({
         key,
@@ -197,6 +236,7 @@ export async function probe(
         finishedAt: performance.timeOrigin + finished,
         rendered: painted,
         latencyMs: finished - started,
+        ...(timeoutDebug && { timeoutDebug }),
       });
     };
     const rendered = terminal.onRender(({ start, end }) => {
@@ -331,6 +371,7 @@ export async function scenario(
     stopObserving?.();
   }
   const { latencyMs, p99Probe, lastProbe } = summarizeProbes(probes);
+  const firstTimeout = probes.find((p) => !p.rendered);
   const endedAt = performance.timeOrigin + end;
   if (quiet && probes.length) {
     const timing = {
@@ -341,6 +382,7 @@ export async function scenario(
       endedAt,
       p99Probe,
       lastProbe,
+      ...(firstTimeout && { firstTimeout }),
     };
     note(quiet, `${name} timing: ${JSON.stringify(timing)}`);
   }

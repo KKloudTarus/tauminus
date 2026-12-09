@@ -12,6 +12,9 @@ from unittest import mock
 
 import bench_mixed
 from bench_mixed import (
+    _is_foreign_macos_webkit_host,
+    _macos_procinfo,
+    _write_windows_webview_debug,
     check,
     check_macos_network_log,
     check_windows_firewall_log,
@@ -331,6 +334,72 @@ class MacosProcessTest(unittest.TestCase):
             ],
         )
 
+    def test_macos_procinfo_prefers_domain_pid_over_responsible_pid(self):
+        procinfo_both = (
+            "program path = /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc\n"
+            "responsible pid = 900\n"
+            "domain = pid/80714 [tauminus-deskto]\n"
+        )
+        procinfo_responsible_only = "responsible pid = 900\n"
+        with mock.patch.object(
+            bench_mixed.subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess(["launchctl", "procinfo", "12"], 0, stdout=procinfo_both, stderr=""),
+                subprocess.CompletedProcess(["launchctl", "procinfo", "13"], 0, stdout=procinfo_responsible_only, stderr=""),
+            ],
+        ):
+            owner_both, _ = _macos_procinfo(12)
+            owner_fallback, _ = _macos_procinfo(13)
+        self.assertEqual(owner_both, 80714)
+        self.assertEqual(owner_fallback, 900)
+
+    def test_macos_webkit_owners_reuses_cache_without_reinvoking_launchctl(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=f"domain = pid/{100 + int(argv[-1])}\n", stderr="",
+            )
+
+        with mock.patch.object(bench_mixed.subprocess, "run", side_effect=fake_run):
+            cache = {}
+            starts = {11: self.start, 12: self.start}
+            self.assertEqual(macos_webkit_owners([11, 12], cache=cache, pid_starts=starts), {11: 111, 12: 112})
+            self.assertEqual(macos_webkit_owners([11, 12], cache=cache, pid_starts=starts), {11: 111, 12: 112})
+            self.assertEqual(len(calls), 2)
+
+            # A reused PID with a different start timestamp is not served from the stale entry.
+            restarted = {11: self.start, 12: "Tue Dec  8 12:01:00 2026"}
+            self.assertEqual(macos_webkit_owners([11, 12], cache=cache, pid_starts=restarted), {11: 111, 12: 112})
+            self.assertEqual(len(calls), 3)
+
+            # Backward-compatible pid-keyed cache when pid_starts is omitted.
+            pid_cache = {}
+            self.assertEqual(macos_webkit_owners([11], cache=pid_cache), {11: 111})
+            self.assertEqual(macos_webkit_owners([11], cache=pid_cache), {11: 111})
+            self.assertEqual(len(calls), 4)
+
+    def test_is_foreign_macos_webkit_host_ignores_safari_widget_extension(self):
+        widget_ext = (
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"
+            "/Contents/Extensions/SafariWidgetExtension.appex/Contents/MacOS/SafariWidgetExtension"
+        )
+        safari_browser = "/Applications/Safari.app/Contents/MacOS/Safari"
+        self.assertFalse(_is_foreign_macos_webkit_host(widget_ext, widget_ext))
+        self.assertTrue(_is_foreign_macos_webkit_host(safari_browser, safari_browser))
+
+        widget_row = f"  25  1 {self.start} 512 {widget_ext} {widget_ext}"
+        backend, webview = parse_macos_ps(
+            10, "\n".join((self.desktop, self.network, self.content, widget_row)),
+        )
+        self.assertEqual(backend, {(10, self.start): (0, 512, "/tmp/tauminus-desktop")})
+        self.assertEqual(webview, {
+            (11, self.start): (0, 768, "/XPC/com.apple.WebKit.Networking"),
+            (12, self.start): (0, 1024, "WebContent"),
+        })
+
     def test_macos_descendant_pids_collects_full_process_tree(self):
         child = f"  14 13 {self.start} 256 /tmp/mixed-agent /tmp/mixed-agent"
         other = f"  99  1 {self.start} 256 /usr/bin/Runner.Worker /usr/bin/Runner.Worker"
@@ -381,6 +450,42 @@ class WindowsProcessTest(unittest.TestCase):
         agent = (14, 11, "mixed-agent.exe", 0, 0)
         entries = (self.desktop, self.shell, agent, self.unrelated)
         self.assertEqual(windows_descendant_pids(10, entries), {10, 11, 14})
+
+    def test_write_windows_webview_debug_records_baseline_peak_and_cim_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            debug_path = root / "win-webview-debug.txt"
+            raw_path = root / "mixed-native.json"
+            raw_path.write_text(json.dumps({"baseline": [1000, 3000]}), encoding="utf-8")
+            web_samples = [
+                (1000, {(12, 120): 1000, (14, 140): 2000}),
+                (2000, {(12, 120): 1200, (14, 140): 2400}),
+                (3000, {(12, 120): 1400, (14, 140): 2200}),
+                (5000, {(12, 120): 3500, (14, 140): 2600}),
+            ]
+            with mock.patch.object(
+                bench_mixed.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["powershell"], 0, stdout="ProcessId : 12\nWorkingSetSize : 3584000\n", stderr="",
+                ),
+            ) as run_mock:
+                _write_windows_webview_debug(debug_path, 10, web_samples, raw_path)
+            text = debug_path.read_text(encoding="utf-8")
+            self.assertIn("pid=12 start=120 baseline_kib=1200.0 peak_kib=3500 delta_kib=2300.0", text)
+            self.assertIn("pid=14 start=140 baseline_kib=2200.0 peak_kib=2600 delta_kib=400.0", text)
+            self.assertIn("ProcessId : 12", text)
+            self.assertIn("ProcessId=10", run_mock.call_args[0][0][-1])
+
+            with mock.patch.object(
+                bench_mixed.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired("powershell", 10),
+            ):
+                _write_windows_webview_debug(debug_path, 10, web_samples, root / "missing.json")
+            fallback_text = debug_path.read_text(encoding="utf-8")
+            self.assertIn("pid=12 start=120 baseline_kib=n/a peak_kib=3500", fallback_text)
+            self.assertIn("powershell failed:", fallback_text)
 
 
 class NetworkAuditTest(unittest.TestCase):

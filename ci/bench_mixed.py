@@ -44,8 +44,8 @@ MACOS_PS_ROW = re.compile(
 # Every mutable host that can run a WebKit content process outside our desktop.
 MACOS_FOREIGN_WEBKIT_HOSTS = frozenset({"tauminus-desktop", "safari", "minibrowser", "webkittestrunner"})
 MACOS_FOREIGN_WEBKIT_BUNDLES = (
-    "/safari.app/",
-    "/safari technology preview.app/",
+    "/safari.app/contents/macos/",
+    "/safari technology preview.app/contents/macos/",
     "/minibrowser.app/",
     "/webkittestrunner.app/",
 )
@@ -98,17 +98,32 @@ def _macos_procinfo(pid):
             continue
         notes.append(f"$ {' '.join(argv)} (rc={listing.returncode})\n{listing.stdout}{listing.stderr}")
         if listing.returncode == 0:
-            match = re.search(r"responsible pid = (\d+)", listing.stdout)
+            # Prefer launchd domain ownership (exact desktop PID) over responsible pid (CI runner).
+            match = re.search(r"\bdomain = pid/(\d+)\b", listing.stdout) or re.search(
+                r"responsible pid = (\d+)", listing.stdout
+            )
             if match:
                 return int(match.group(1)), "\n".join(notes)
     return None, "\n".join(notes)
 
 
-def macos_webkit_owners(pids):
+def macos_webkit_owners(pids, cache=None, pid_starts=None):
     """Ask launchctl which app is responsible for each WebKit helper PID."""
     owners = {}
-    for pid in pids:
-        owner, _ = _macos_procinfo(pid)
+    for item in pids:
+        if isinstance(item, tuple):
+            pid, start = item
+            key = (pid, start)
+        else:
+            pid = item
+            start = pid_starts.get(pid) if pid_starts is not None else None
+            key = (pid, start) if start is not None else pid
+        if cache is not None and key in cache:
+            owner = cache[key]
+        else:
+            owner, _ = _macos_procinfo(pid)
+            if cache is not None:
+                cache[key] = owner
         if owner is not None:
             owners[pid] = owner
     return owners
@@ -352,7 +367,68 @@ def windows_process_entries(root_pid):
     return entries
 
 
-def sample_processes(root_pid, pre_existing=frozenset(), collected_pids=None):
+def _write_windows_webview_debug(path, root_pid, web_samples, raw_path):
+    """Save best-effort per-process WebView2 RSS and CIM diagnostics before taskkill."""
+    with suppress(OSError):
+        baseline_window = None
+        if raw_path.is_file():
+            with suppress(OSError, ValueError, TypeError):
+                native = json.loads(raw_path.read_text(encoding="utf-8"))
+                baseline = native.get("baseline") if isinstance(native, dict) else None
+                if (
+                    isinstance(baseline, list)
+                    and len(baseline) == 2
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in baseline)
+                ):
+                    baseline_window = (baseline[0], baseline[1])
+        per_proc = defaultdict(list)
+        for ts_ms, proc_rss in web_samples:
+            for key, rss in proc_rss.items():
+                per_proc[key].append((ts_ms, rss))
+        lines = ["=== WebView2 per-process RSS (KiB) ==="]
+        if not per_proc:
+            lines.append("(no WebView2 samples recorded)")
+        for (pid, start), points in sorted(per_proc.items()):
+            peak_kib = max(rss for _, rss in points)
+            first_kib = points[0][1]
+            last_kib = points[-1][1]
+            if baseline_window is not None:
+                base_points = [rss for ts, rss in points if baseline_window[0] <= ts <= baseline_window[1]]
+            else:
+                base_points = []
+            if base_points:
+                base_kib = statistics.median(base_points)
+                delta_kib = peak_kib - base_kib
+                lines.append(
+                    f"pid={pid} start={start} baseline_kib={base_kib:.1f} peak_kib={peak_kib} "
+                    f"delta_kib={delta_kib:.1f} first_kib={first_kib} last_kib={last_kib} samples={len(points)}"
+                )
+            else:
+                lines.append(
+                    f"pid={pid} start={start} baseline_kib=n/a peak_kib={peak_kib} "
+                    f"first_kib={first_kib} last_kib={last_kib} samples={len(points)}"
+                )
+        ps_cmd = (
+            f"Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe' or ProcessId={int(root_pid)}\" "
+            "| Select-Object ProcessId,ParentProcessId,WorkingSetSize,CommandLine | Format-List"
+        )
+        lines.extend(["", "=== Win32_Process snapshot ==="])
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True, text=True, errors="replace", timeout=10, check=False,
+            )
+            lines.append(f"rc={proc.returncode}")
+            if proc.stdout:
+                lines.append(proc.stdout.rstrip())
+            if proc.stderr:
+                lines.append(f"stderr: {proc.stderr.rstrip()}")
+        except (OSError, subprocess.SubprocessError) as error:
+            lines.append(f"powershell failed: {error}")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def sample_processes(root_pid, pre_existing=frozenset(), collected_pids=None, owner_cache=None):
     if sys.platform == "linux":
         if collected_pids is not None:
             collected_pids.update(linux_descendant_pids(root_pid))
@@ -365,13 +441,17 @@ def sample_processes(root_pid, pre_existing=frozenset(), collected_pids=None):
         if collected_pids is not None:
             collected_pids.update(macos_descendant_pids(root_pid, listing))
         webkit_pids = []
+        pid_starts = {}
         for line in listing.splitlines():
             match = MACOS_PS_ROW.match(line)
             if match:
-                pid, _, _, _, comm, args = match.groups()
+                pid, _, start, _, comm, args = match.groups()
+                pid_int = int(pid)
+                if pid_int == root_pid or "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
+                    pid_starts[pid_int] = start
                 if "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
-                    webkit_pids.append(int(pid))
-        owners = macos_webkit_owners([root_pid, *webkit_pids])
+                    webkit_pids.append(pid_int)
+        owners = macos_webkit_owners([root_pid, *webkit_pids], cache=owner_cache, pid_starts=pid_starts)
         if collected_pids is not None:
             collected_pids.update(pid for pid, owner in owners.items() if owner == root_pid)
         return parse_macos_ps(root_pid, listing, pre_existing=pre_existing, owners=owners)
@@ -620,6 +700,8 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
         pre_existing = macos_webkit_snapshot() if macos else frozenset()
         with running([binary], out / "mixed-app.log", env=env, cwd=home) as app:
             measured_pids = {app.pid, server.pid}
+            owner_cache = {}
+            win_web_samples = []
             if macos:
                 threading.Thread(target=focus_macos, args=(app,), daemon=True).start()
             last_sample_error = None
@@ -630,7 +712,7 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                         raise RuntimeError(f"mixed report missing, desktop exit {app.poll()}")
                     try:
                         backend, web = sample_processes(
-                            app.pid, pre_existing, collected_pids=measured_pids,
+                            app.pid, pre_existing, collected_pids=measured_pids, owner_cache=owner_cache,
                         )
                     except RuntimeError as error:
                         last_sample_error = str(error)
@@ -639,8 +721,11 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                     else:
                         for pid, _ in (*backend, *web):
                             measured_pids.add(pid)
+                        ts_ms = round(time.time() * 1000)
+                        if windows:
+                            win_web_samples.append((ts_ms, {key: vals[1] for key, vals in web.items()}))
                         ids = ",".join(f"{pid}/{start}" for pid, start in sorted(web))
-                        sample = [round(time.time() * 1000), rss_kib(backend), rss_kib(web), ids]
+                        sample = [ts_ms, rss_kib(backend), rss_kib(web), ids]
                     report["samples"].append(sample)
                     time.sleep(1)
             finally:
@@ -650,6 +735,8 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                     report["lastSampleError"] = last_sample_error
                 if macos and (not raw.exists() or (last_sample_error and no_web_samples)):
                     _write_macos_ps_debug(out / "macos-ps-debug.txt", app.pid)
+                if windows:
+                    _write_windows_webview_debug(out / "win-webview-debug.txt", app.pid, win_web_samples, raw)
                 if windows and app.poll() is None:
                     best_effort_command(["taskkill", "/PID", str(app.pid), "/T", "/F"])
                     if app.poll() is None:

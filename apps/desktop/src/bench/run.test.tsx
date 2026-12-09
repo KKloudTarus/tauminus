@@ -167,6 +167,7 @@ it.each(["echo", "wrong", "silent", "overwritten"] as const)(
     expect(stages).toEqual(stages.toSorted((a, b) => a - b));
     expect(timing.latencyMs).toBeCloseTo(timing.finishedAt - timing.inputAt, 2);
     expect(timing.latencyMs).toBeGreaterThanOrEqual(timing.rendered ? 0 : 1990);
+    expect("timeoutDebug" in timing).toBe(!timing.rendered);
     expect(pane.benchmarkOutput).toBeUndefined();
   },
 );
@@ -219,6 +220,17 @@ it("ignores a title containing the key when that letter was already in the cell"
   expect(sample.echoOutputAt).toBeNull();
   expect(sample.echoParsedAt).toBeNull();
   expect(sample.rendered).toBe(false);
+  expect(sample.timeoutDebug).toMatchObject({
+    cols: 40,
+    rows: 8,
+    x: 7,
+    y: 0,
+    cell: "X",
+    cursorX: 8,
+    cursorY: 0,
+    chunksHex: toHex(`\x1b]0;${sample.key}\x07\x1b[C`),
+  });
+  expect(sample.timeoutDebug?.tail).toContain("ready> X");
 });
 
 it("recognises the new echo when the preceding backspace arrives in the same output", async () => {
@@ -236,6 +248,43 @@ it("recognises the new echo when the preceding backspace arrives in the same out
   expect(pane.terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
     "ready> " + next.key,
   );
+});
+
+it("completes cleanly when ConPTY wraps immediately from the right edge", async () => {
+  const pane = await readyPane();
+  const buffer = pane.terminal.buffer.active;
+  const pad = "a".repeat(pane.terminal.cols - 1 - buffer.cursorX);
+  await new Promise<void>((done) => pane.terminal.write(pad, done));
+  expect(buffer.cursorX).toBe(pane.terminal.cols - 1);
+
+  let pendingReposition = "";
+  pane.terminal.onData((input) => {
+    if (input === "\u007f") {
+      pendingReposition = `\x1b[1;${pane.terminal.cols}H`;
+      return;
+    }
+    output(pane, `${pendingReposition}${input}\r\n`);
+    pendingReposition = "";
+  });
+
+  const first = await probe(pane);
+  expect(first.rendered).toBe(true);
+  expect(first.echoOutputAt).not.toBeNull();
+  expect(first.timeoutDebug).toBeUndefined();
+  expect(buffer.cursorX).toBe(0);
+  expect(buffer.baseY + buffer.cursorY).toBe(1);
+
+  const second = await probe(pane);
+  expect(second.rendered).toBe(true);
+  expect(second.echoOutputAt).not.toBeNull();
+  expect(
+    buffer
+      .getLine(0)
+      ?.getCell(pane.terminal.cols - 1)
+      ?.getChars(),
+  ).toBe(second.key);
+  expect(buffer.cursorX).toBe(0);
+  expect(buffer.baseY + buffer.cursorY).toBe(1);
 });
 
 it("does not count a timed-out input's late echo as the next probe", async () => {
